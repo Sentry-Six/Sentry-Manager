@@ -1,8 +1,28 @@
 {
   "versions": [
     {
-      "version": "2026.11-viewer",
+      "version": "2026.11-edit-lists",
       "build": "next",
+      "date": "2026-11-29",
+      "title": "Trimmed recordings and a faster big-job update",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Encoder: recordings that are missing a picture are now kept as recorded even when the car's own play range trims their last frame. Before, these failed instead."
+        },
+        {
+          "type": "improvement",
+          "description": "Encoder: when the converter can't confirm why frames are missing, the log now says which check stopped it."
+        },
+        {
+          "type": "improvement",
+          "description": "From the main Sentry Manager project: big shrinking jobs track their progress with less work, database backups no longer slow the app down, footage scans use less memory, and Flux and Aurora open their pages faster."
+        }
+      ]
+    },
+    {
+      "version": "2026.11-viewer",
+      "build": 34,
       "date": "2026-11-29",
       "title": "Mixed video settings, Viewer playback, What's new",
       "changes": [
