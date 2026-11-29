@@ -204,6 +204,21 @@ test('trimmed snapshots retain source-specific kept totals separately from faile
   assert.equal(result.damaged,450);assert.equal(result.kept,450);assert.equal(result.attention,50);assert.equal(result.items.length,0);
 });
 
+test('mixed video settings explain kept recordings while unsupported failures still need attention', () => {
+  const reason = 'The car changed its video settings partway through this recording. Left as is so nothing is lost.';
+  const items = [
+    {state:'skipped', resultCode:'source-mixed-video-settings', relativePath:'RecentClips/generated-a.mp4'},
+    {state:'completed', resultCode:'source-mixed-video-settings', relativePath:'SavedClips/generated-b.mp4'},
+    {state:'failed', resultCode:'unsupported-container'}, {state:'failed', resultCode:'unsupported-codec'},
+  ];
+  const result = model.clipFailures({items});
+  assert.deepEqual(result.keptGroups, [{reason, count:2, paths:items.slice(0, 2).map(i => i.relativePath)}]);
+  assert.equal(result.attention, 2);
+  assert.equal(model.currentRunSummary({items:[], itemsTruncated:true,
+    itemKeptCounts:{'source-mixed-video-settings':4}, itemStateCounts:{failed:0}}),
+    'Current run: 0 converted, 4 kept as recorded, 0 failed');
+});
+
 test('no playable frames are kept with a precise reason; empty encoder output still needs attention', () => {
   const items=['skipped','completed'].map(state=>({state,resultCode:'source-no-playable-frames',relativePath:'RecentClips/generated.mp4'}));
   items.push({state:'failed',resultCode:'encoded-no-video-samples'});

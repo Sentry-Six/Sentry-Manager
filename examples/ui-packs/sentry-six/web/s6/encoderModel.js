@@ -17,6 +17,7 @@ export const KEPT_REASONS = {
   'source-duplicate-timestamp': 'The car recorded two frames at the same moment.',
   'source-nal-boundary': unfinished,
   'source-unfinished-sample-table': unfinished,
+  'source-mixed-video-settings': 'The car changed its video settings partway through this recording. Left as is so nothing is lost.',
 };
 const codeOf = (item) => item.resultCode || item.failure?.code || item.code;
 

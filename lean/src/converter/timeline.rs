@@ -140,10 +140,33 @@ fn read_ordinary_box(b: &[u8], c: usize, end: usize, ctx: &str) -> CResult<([u8;
     Ok((t, c + 8, c + size))
 }
 
+/// A damaged count alone is not proof. Walk exactly the declared entries,
+/// checking each visual sample header and its one-based data reference.
+fn complete_visual_descriptions(mut entries: &[u8], count: u32) -> bool {
+    for _ in 0..count {
+        if entries.len() < 8 {
+            return false;
+        }
+        let (header, size) = match be32(entries, 0) {
+            1 if entries.len() >= 16 => (16, mp4w::be64(entries, 8)),
+            size => (8, u64::from(size)),
+        };
+        if size < header + 78 || size > entries.len() as u64 || matches!(&entries[4..8], b"free" | b"skip" | b"wide") {
+            return false;
+        }
+        let sample_entry = &entries[header as usize..size as usize];
+        if sample_entry[..6] != [0; 6] || mp4w::be16(sample_entry, 6) == 0 {
+            return false;
+        }
+        entries = &entries[size as usize..];
+    }
+    entries.is_empty()
+}
+
 /// readAvcConfig: (NAL length size, avcC record)
 fn read_avc_config<'a>(tree: &Tree<'a>, track: usize) -> CResult<(usize, &'a [u8])> {
     let b = tree.find(track, b"stsd");
-    if b.len() != 1 {
+    if b.len() != 1 || tree.node(b[0]).parent != Some(mp4w::sample_table(tree, track)?) {
         return Err(terr("UNSUPPORTED_CONTAINER", "Video track must contain exactly one stsd box"));
     }
     let n = tree.node(b[0]);
@@ -155,10 +178,18 @@ fn read_avc_config<'a>(tree: &Tree<'a>, track: usize) -> CResult<(usize, &'a [u8
     if buf[s] != 0 {
         return Err(terr("UNSUPPORTED_CONTAINER", "Unsupported stsd version"));
     }
-    if be32(buf, s + 4) != 1 {
-        return Err(terr("UNSUPPORTED_CONTAINER", "Exactly one AVC sample description is required"));
+    let count = be32(buf, s + 4);
+    let wrong_count = || terr("UNSUPPORTED_CONTAINER", "Exactly one AVC sample description is required");
+    if count != 1 {
+        if count > 1 && complete_visual_descriptions(&buf[s + 8..e], count) {
+            return Err(terr("SOURCE_MIXED_VIDEO_SETTINGS", format!("Video track contains {count} sample descriptions")));
+        }
+        return Err(wrong_count());
     }
     let (t, cs, ce) = read_ordinary_box(buf, s + 8, e, "sample description")?;
+    if ce != e {
+        return Err(wrong_count());
+    }
     if &t != b"avc1" && &t != b"avc3" {
         return Err(terr("UNSUPPORTED_CODEC", format!("Unsupported video sample description: {}", mp4w::type_str(&t))));
     }

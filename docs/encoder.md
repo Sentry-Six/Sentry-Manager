@@ -207,6 +207,14 @@ a sample table whose header or declared entries are missing bytes
 (`source-unfinished-sample-table`). That reason requires proof from the original;
 it does not describe a complete two-sample recorder shutdown stub.
 
+**The car changed its video settings partway through this recording. Left as is
+so nothing is lost.** This reason (`source-mixed-video-settings`) appears when
+the original video track lists multiple sample descriptions. Shrinking stops
+before encoding because the converter can't verify the pictures and driving
+data across that change. Replace mode leaves the file in place. Separate-folder
+mode copies the original bytes. The next eligible automatic run rechecks
+previous failures and remembers each recording it keeps.
+
 An H.264 recording can start between keyframes and stop before the next one.
 Before encoding, the converter checks originals shorter than one second, plus
 clips declaring exactly two frames. Using the duration and frame count already

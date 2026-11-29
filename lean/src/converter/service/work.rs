@@ -1335,7 +1335,8 @@ impl Service {
         let r = self.convert(rt, &item, &source, staged_own.as_ref(), expected.as_ref(), &inspected, &mut timing, lane);
         if let Err(e) = r {
             let check_original = e.is("ENCODER_CRASHED") || e.is("ENCODED_NO_VIDEO_SAMPLES");
-            if check_original || e.is("SOURCE_NO_PLAYABLE_FRAMES") || e.is("SOURCE_MISSING_REFERENCE_FRAMES") || e.is("KEEP_ORIGINAL") {
+            let kept_source = e.code.as_deref().and_then(tools::kept_code).is_some();
+            if check_original || kept_source || e.is("KEEP_ORIGINAL") {
                 // The child or verifier may already have released the candidate.
                 // Reconcile its recorded reservation and staged input before keeping the original.
                 let recorded = rt.lock().item(&id).map(|i| ownership_of(&i));

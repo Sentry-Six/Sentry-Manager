@@ -466,10 +466,19 @@ fn truncated_sample_table(bytes:&[u8])->bool {
         size==0 && (p.len() as u64)<12+u64::from(count)*4
     })
 }
-pub fn kept_code(code:&str)->Option<&'static str>{match code {
-    "SOURCE_NO_PLAYABLE_FRAMES"=>Some("source-no-playable-frames"),
-    "SOURCE_MISSING_REFERENCE_FRAMES"=>Some("source-missing-reference-frames"),
-    "SOURCE_DUPLICATE_TIMESTAMP"=>Some("source-duplicate-timestamp"),
-    "SOURCE_NAL_BOUNDARY"=>Some("source-nal-boundary"),
-    "SOURCE_UNFINISHED_SAMPLE_TABLE"=>Some("source-unfinished-sample-table"),_=>None}}
-pub fn is_kept(code:&str)->bool{["no-savings","too-short","source-no-playable-frames","source-missing-reference-frames","source-duplicate-timestamp","source-nal-boundary","source-unfinished-sample-table"].contains(&code)}
+const KEPT_SOURCE_CODES: &[(&str, &str)] = &[
+    ("SOURCE_NO_PLAYABLE_FRAMES", "source-no-playable-frames"),
+    ("SOURCE_MISSING_REFERENCE_FRAMES", "source-missing-reference-frames"),
+    ("SOURCE_DUPLICATE_TIMESTAMP", "source-duplicate-timestamp"),
+    ("SOURCE_NAL_BOUNDARY", "source-nal-boundary"),
+    ("SOURCE_UNFINISHED_SAMPLE_TABLE", "source-unfinished-sample-table"),
+    ("SOURCE_MIXED_VIDEO_SETTINGS", "source-mixed-video-settings"),
+];
+
+pub fn kept_code(code: &str) -> Option<&'static str> {
+    KEPT_SOURCE_CODES.iter().find_map(|&(error, reason)| (error == code).then_some(reason))
+}
+
+pub fn is_kept(code: &str) -> bool {
+    matches!(code, "no-savings" | "too-short") || KEPT_SOURCE_CODES.iter().any(|&(_, reason)| reason == code)
+}

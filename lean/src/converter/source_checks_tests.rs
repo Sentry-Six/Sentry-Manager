@@ -895,3 +895,6 @@ fn no_playable_stub_proof_does_not_accept_failed_or_limited_processes() {
 
 #[path = "folder_scope_tests.rs"]
 mod folder_scope_tests;
+
+#[path = "mixed_video_settings_tests.rs"]
+mod mixed_video_settings_tests;
