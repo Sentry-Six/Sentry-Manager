@@ -182,7 +182,12 @@ impl Packs {
         }
         let text = std::fs::read_to_string(self.meta_file(id)).ok()?;
         match serde_json::from_str::<Value>(&text).ok()? {
-            Value::Object(m) if m.get("id").and_then(Value::as_str) == Some(id) => Some(m),
+            // an uploaded pack says so, whatever its pack.json holds (older ones have no key),
+            // so an interface can offer Delete for it and only for it
+            Value::Object(mut m) if m.get("id").and_then(Value::as_str) == Some(id) => {
+                m.insert("builtin".into(), json!(false));
+                Some(m)
+            }
             _ => None,
         }
     }
@@ -233,7 +238,7 @@ impl Packs {
     }
 
     fn pick(&self, saved: Option<String>) -> Option<String> {
-        [saved, self.default_id.clone()].into_iter().flatten().find(|id| valid_id(id) && self.read_meta(id).is_some())
+        [saved, self.default_id.clone()].into_iter().flatten().find(|id| valid_id(id) && (self.builtin.contains_key(id) || self.read_meta(id).is_some()))
     }
 
     /// The choice kept; Err((400, refusal)), or Err((500, what failed)) when it was not kept.
@@ -252,12 +257,17 @@ impl Packs {
     /// The folder the chosen pack serves `kind` from, or None.
     pub fn root(&self, kind: &str) -> Option<PathBuf> {
         let id = self.active()?;
+        self.root_of(&id, kind)
+    }
+
+    /// The folder pack `id` (the chosen one) serves `kind` from, or None.
+    pub fn root_of(&self, id: &str, kind: &str) -> Option<PathBuf> {
         if !KINDS.contains(&kind) {
             return None;
         }
-        let folder = match self.builtin.get(&id) {
+        let folder = match self.builtin.get(id) {
             Some(b) => b.root.join(kind),
-            None => self.dir.join(&id).join("files").join(kind),
+            None => self.dir.join(id).join("files").join(kind),
         };
         folder.exists().then_some(folder)
     }
@@ -635,6 +645,7 @@ pub mod tests {
         let id = meta["id"].as_str().unwrap().to_string();
         assert!(id.starts_with("dark-mint-") && id.len() == "dark-mint-".len() + 6);
         assert_eq!(packs.list().iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), [json!(id)]);
+        assert_eq!(packs.list()[0]["builtin"], false, "an uploaded pack is marked, so it can be deleted");
         assert_eq!(packs.active(), None, "installing does not switch");
         packs.set_active(Some(&id)).unwrap();
         assert_eq!(packs.active().as_deref(), Some(id.as_str()));

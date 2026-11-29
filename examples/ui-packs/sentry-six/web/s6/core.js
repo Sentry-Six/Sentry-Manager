@@ -19,17 +19,55 @@ const wait = (ms, signal) =>
       { once: true },
     );
   });
-export async function api(path, { method, body, check = () => {}, ...rest } = {}, retried = false) {
+/** One signal that aborts when any of these does (AbortSignal.any is
+ *  missing before Safari 17.4 and Chromium 116, so it is built by hand there). */
+export const anySignal = (signals) => {
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any(signals);
+  const c = new AbortController();
+  for (const s of signals) {
+    if (s.aborted) {
+      c.abort(s.reason);
+      break;
+    }
+    s.addEventListener('abort', () => c.abort(s.reason), { once: true, signal: c.signal });
+  }
+  return c.signal;
+};
+/** A signal that aborts after ms (AbortSignal.timeout is missing before
+ *  Safari 16 and Chromium 103). */
+export const timeoutSignal = (ms) => {
+  if (typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms);
+  const c = new AbortController();
+  setTimeout(() => c.abort(new DOMException('The operation timed out.', 'TimeoutError')), ms);
+  return c.signal;
+};
+/** How long a read may wait for its answer; a change waits (some run long,
+ *  and one given up on could still happen on the server). */
+export const READ_TIMEOUT = 20000;
+export const LATE_TEXT = 'The server took too long to answer. Try again in a moment.';
+export async function api(path, { method, body, check = () => {}, timeout, ...rest } = {}, retried = false) {
   check();
   rest.signal?.throwIfAborted();
   const verb = method || (body === undefined ? 'GET' : 'POST');
+  const ms = timeout ?? (verb === 'GET' ? READ_TIMEOUT : 0);
   let res, data;
   // a busy server can drop a connection now and then: reads are tried again
   // quietly; a change (POST, PUT, DELETE) is not, so it never happens twice
   for (let attempt = 0; ; attempt++) {
+    const clock = ms ? new AbortController() : null;
+    const timer = clock ? setTimeout(() => clock.abort(), ms) : null;
+    // the caller giving up stops this attempt too (forwarded by hand: works
+    // on every browser, and the listener goes with the attempt)
+    const forward = clock && rest.signal ? () => clock.abort(rest.signal.reason) : null;
+    if (forward) {
+      if (rest.signal.aborted) forward();
+      else rest.signal.addEventListener('abort', forward, { once: true });
+    }
+    const signal = clock ? clock.signal : rest.signal;
     try {
       res = await fetch(path, {
         ...rest,
+        ...(signal ? { signal } : {}),
         method: verb,
         credentials: 'same-origin',
         headers: {
@@ -47,11 +85,19 @@ export async function api(path, { method, body, check = () => {}, ...rest } = {}
       });
       break;
     } catch (e) {
-      if (e?.name === 'AbortError' || rest.signal?.aborted) throw e;
+      // the caller gave up: never retried
+      if (rest.signal?.aborted) throw e;
+      // no answer in time: shown at once, with Try again (offline)
+      if (clock?.signal.aborted)
+        throw Object.assign(new Error(LATE_TEXT), { offline: true, timeout: true, cause: e });
+      if (e?.name === 'AbortError') throw e;
       if (verb !== 'GET' || attempt >= 3)
         throw Object.assign(new Error(OFFLINE_TEXT), { offline: true, cause: e });
       await wait([500, 1500, 4000][attempt], rest.signal);
       check();
+    } finally {
+      clearTimeout(timer);
+      if (forward) rest.signal.removeEventListener('abort', forward);
     }
   }
   check();
@@ -62,7 +108,8 @@ export async function api(path, { method, body, check = () => {}, ...rest } = {}
       throw new DOMException('Cancelled', 'AbortError');
     check();
     rest.signal?.throwIfAborted();
-    return api(path, { method, body, check, ...rest }, true);
+    // (the same time limit as the first ask)
+    return api(path, { method, body, check, timeout, ...rest }, true);
   }
   if (!res.ok)
     throw Object.assign(new Error(data.error || res.statusText), {
@@ -225,7 +272,7 @@ export function scope(keyParts = () => [], { signal, alive = () => true } = {}) 
       ...options,
       check,
       signal: options.signal
-        ? AbortSignal.any([controller.signal, options.signal])
+        ? anySignal([controller.signal, options.signal])
         : controller.signal,
     }),
   );
@@ -234,7 +281,7 @@ export function scope(keyParts = () => [], { signal, alive = () => true } = {}) 
     const yes = await confirmDialog({
       ...options,
       signal: options.signal
-        ? AbortSignal.any([controller.signal, options.signal])
+        ? anySignal([controller.signal, options.signal])
         : controller.signal,
     });
     return valid() && yes;

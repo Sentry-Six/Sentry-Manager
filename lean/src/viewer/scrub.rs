@@ -27,6 +27,10 @@ pub const FRAME_WIDTH: u32 = 240;
 const MAX_CACHED: usize = 6_000;
 const MAX_QUEUED: usize = 200;
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the keyframe probe (ffprobe over every packet) may take
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A keyframe sample larger than this is not read (a damaged sample table)
+const MAX_PICK_BYTES: u32 = 16 << 20;
 const SETTLE_MS: f64 = 2.0 * 60_000.0;
 
 /// A keyframe: (sample index, pts, duration, offset, size)
@@ -166,6 +170,9 @@ fn write_picks(path: &Path, plan: &Plan, out: &mut dyn Write) -> std::io::Result
     let (ls, sets) = plan.config.as_ref().unwrap();
     let mut last: Option<(u32, Vec<u8>)> = None;
     for k in &plan.picks {
+        if k.size > MAX_PICK_BYTES {
+            continue;
+        }
         if last.as_ref().map_or(true, |l| l.0 != k.index) {
             let mut buf = vec![0u8; k.size as usize];
             let n = read_some(&file, &mut buf, k.offset)?;
@@ -225,6 +232,36 @@ fn wait(mut child: Child, limit: Duration) -> i32 {
     }
 }
 
+/// A child fed on its stdin by `feed` on a thread of its own, so the deadline runs from the
+/// start: one that stops reading is killed, and the writer then ends on the closed pipe. (The
+/// writer is not waited for: it may be stuck in a read of the share.)
+fn wait_fed(mut child: Child, limit: Duration, feed: impl FnOnce(&mut std::process::ChildStdin) + Send + 'static) -> i32 {
+    if let Some(mut stdin) = child.stdin.take() {
+        let spawned = std::thread::Builder::new().name("scrub-feed".into()).spawn(move || feed(&mut stdin));
+        if spawned.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return -1;
+        }
+    }
+    wait(child, limit)
+}
+
+/// A child's whole stdout when it exits well within the limit; None when it fails or is killed
+/// at the limit. (stdout is read on a thread so a full pipe cannot hold the deadline up.)
+fn output_within(mut child: Child, limit: Duration) -> Option<Vec<u8>> {
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        out
+    });
+    let code = wait(child, limit);
+    let out = reader.join().unwrap_or_default();
+    (code == 0).then_some(out)
+}
+
 fn lower_priority(child: &Child) {
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, child.id(), 10);
@@ -261,8 +298,38 @@ pub struct ScrubFrames {
     pub dir: PathBuf,
     ffmpeg: String,
     ffprobe: Option<String>,
+    /// ffmpeg's and the keyframe probe's time limits (TIMEOUT, PROBE_TIMEOUT)
+    run_limit: Duration,
+    probe_limit: Duration,
     most: Box<dyn Fn() -> usize + Send + Sync>,
     q: Mutex<Queue>,
+    /// folders' clip names as listed lately (next_clip_of), by folder
+    listings: Mutex<HashMap<PathBuf, Listing>>,
+}
+
+/// The folders whose clip names are kept (a RecentClips folder can hold tens of thousands).
+const LISTINGS_KEPT: usize = 4;
+
+/// A folder's stamp: (device, inode, mtime, mtime ns, ctime, ctime ns). An entry made, removed or
+/// renamed in it changes its mtime and ctime.
+type DirStamp = (u64, u64, i64, i64, i64, i64);
+
+/// A folder's clip names (is_clip_name), sorted, as listed while it had this stamp.
+struct Listing {
+    stamp: DirStamp,
+    used: u64,
+    names: Arc<Vec<String>>,
+}
+
+fn dir_stamp(md: &std::fs::Metadata) -> DirStamp {
+    (md.dev(), md.ino(), md.mtime(), md.mtime_nsec(), md.ctime(), md.ctime_nsec())
+}
+
+/// A folder unchanged for the last few seconds (an entry made now cannot keep its stamp), on a
+/// local disk (where the stamp is the kernel's own, not a network or FUSE mount's cached copy).
+fn listing_keepable(dir: &Path, md: &std::fs::Metadata, now: SystemTime) -> bool {
+    let settled = now.duration_since(std::time::UNIX_EPOCH).is_ok_and(|d| md.ctime() <= d.as_secs() as i64 - 3);
+    settled && crate::api::local_disk_at(dir)
 }
 
 fn is_clip_name(name: &str) -> Option<String> {
@@ -278,7 +345,7 @@ fn is_clip_name(name: &str) -> Option<String> {
 
 impl ScrubFrames {
     pub fn new(dir: PathBuf, ffmpeg: String, ffprobe: Option<String>, most: impl Fn() -> usize + Send + Sync + 'static) -> Arc<ScrubFrames> {
-        Arc::new(ScrubFrames { dir, ffmpeg, ffprobe, most: Box::new(most), q: Mutex::new(Queue::default()) })
+        Arc::new(ScrubFrames { dir, ffmpeg, ffprobe, run_limit: TIMEOUT, probe_limit: PROBE_TIMEOUT, most: Box::new(most), q: Mutex::new(Queue::default()), listings: Mutex::default() })
     }
 
     fn prune(&self) {
@@ -317,20 +384,21 @@ impl ScrubFrames {
     /// The longest gap between keyframes from the packets' flags (ffprobe); infinity when unknown.
     fn keyframe_gap(&self, video: &Path) -> f64 {
         let Some(probe) = &self.ffprobe else { return f64::INFINITY };
-        let Ok(out) = Command::new(probe)
+        let Ok(child) = Command::new(probe)
             .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", "-protocol_whitelist", "file"])
             .arg(video)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .spawn()
         else {
             return f64::INFINITY;
         };
-        if !out.status.success() {
-            return f64::INFINITY;
-        }
+        lower_priority(&child);
+        // (one that hangs, on a stalled share or an odd file, is killed: the gap is unknown)
+        let Some(out) = output_within(child, self.probe_limit) else { return f64::INFINITY };
         let (mut last, mut gap) = (None::<f64>, 0f64);
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
+        for line in String::from_utf8_lossy(&out).lines() {
             let mut it = line.split(',');
             let (t, flags) = (it.next().unwrap_or(""), it.next());
             if !flags.is_some_and(|f| f.contains('K')) {
@@ -363,13 +431,14 @@ impl ScrubFrames {
                 Some(p) => {
                     let mut cmd = Command::new(&self.ffmpeg);
                     cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "2", "-f", "h264", "-framerate", "1", "-i", "pipe:0", "-vf", &vf_tile]).args(tail).arg(&tmp);
-                    let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return None };
+                    let Ok(child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return None };
                     lower_priority(&child);
-                    let mut stdin = child.stdin.take().unwrap();
-                    // (ffmpeg may stop reading once it has its grid: a closed pipe is no error)
-                    let _ = write_picks(video, p, &mut stdin);
-                    drop(stdin);
-                    wait(child, TIMEOUT)
+                    let (clip, picks) = (video.to_path_buf(), Plan { gap: p.gap, picks: p.picks.clone(), config: p.config.clone() });
+                    // (ffmpeg may stop reading once it has its grid: a closed pipe is no error; the
+                    // deadline counts from the start, the writing included)
+                    wait_fed(child, self.run_limit, move |stdin| {
+                        let _ = write_picks(&clip, &picks, stdin);
+                    })
                 }
                 None => {
                     let mut cmd = Command::new(&self.ffmpeg);
@@ -382,7 +451,7 @@ impl ScrubFrames {
                     cmd.args(["-threads", "2", "-protocol_whitelist", "file", "-i"]).arg(video).args(["-vf", &format!("fps=1:eof_action=pass,{vf_tile}")]).args(tail).arg(&tmp);
                     let Ok(child) = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return None };
                     lower_priority(&child);
-                    wait(child, TIMEOUT)
+                    wait(child, self.run_limit)
                 }
             };
             if status != 0 || std::fs::metadata(&tmp).map_or(true, |m| m.len() == 0) {
@@ -429,14 +498,49 @@ impl ScrubFrames {
     }
 
     /// The next clip of the same camera in the same folder, if any.
-    fn next_clip_of(video: &Path) -> Option<PathBuf> {
+    fn next_clip_of(&self, video: &Path) -> Option<PathBuf> {
         let name = video.file_name()?.to_string_lossy().into_owned();
         let cam = is_clip_name(&name)?;
         let suffix = format!("-{cam}.mp4");
         let dir = video.parent()?;
-        let mut names: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| is_clip_name(n).is_some() && n.to_lowercase().ends_with(&suffix) && *n > name).collect();
+        let names = self.clip_names(dir)?;
+        let from = names.partition_point(|n| *n <= name);
+        names[from..].iter().find(|n| n.to_lowercase().ends_with(&suffix)).map(|n| dir.join(n))
+    }
+
+    /// A folder's clip names, sorted: as listed before while its stamp is the same, else listed now.
+    fn clip_names(&self, dir: &Path) -> Option<Arc<Vec<String>>> {
+        self.clip_names_at(dir, SystemTime::now())
+    }
+
+    fn clip_names_at(&self, dir: &Path, now: SystemTime) -> Option<Arc<Vec<String>>> {
+        let before = std::fs::metadata(dir).ok();
+        if let Some(md) = &before {
+            let mut kept = self.listings.lock().unwrap();
+            let tick = kept.values().map(|l| l.used).max().unwrap_or(0) + 1;
+            if let Some(l) = kept.get_mut(dir).filter(|l| l.stamp == dir_stamp(md)) {
+                l.used = tick;
+                return Some(l.names.clone());
+            }
+        }
+        let mut names: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| is_clip_name(n).is_some()).collect();
         names.sort();
-        names.first().map(|n| dir.join(n))
+        let names = Arc::new(names);
+        // (kept only when the folder did not change while it was listed)
+        let after = std::fs::metadata(dir).ok();
+        if let (Some(b), Some(a)) = (&before, &after) {
+            if dir_stamp(b) == dir_stamp(a) && listing_keepable(dir, b, now) {
+                let mut kept = self.listings.lock().unwrap();
+                let tick = kept.values().map(|l| l.used).max().unwrap_or(0) + 1;
+                if kept.len() >= LISTINGS_KEPT && !kept.contains_key(dir) {
+                    if let Some(oldest) = kept.iter().min_by_key(|(_, l)| l.used).map(|(p, _)| p.clone()) {
+                        kept.remove(&oldest);
+                    }
+                }
+                kept.insert(dir.to_path_buf(), Listing { stamp: dir_stamp(b), used: tick, names: names.clone() });
+            }
+        }
+        Some(names)
     }
 
     /// The grid of a clip, made first when needed (None when it cannot be made).
@@ -458,7 +562,7 @@ impl ScrubFrames {
         }
         let target = self.cache_path_for(video)?;
         if next {
-            if let Some(n) = Self::next_clip_of(video) {
+            if let Some(n) = self.next_clip_of(video) {
                 let me = self.clone();
                 std::thread::spawn(move || {
                     me.get(&n, false, false, true);
@@ -499,15 +603,42 @@ impl ScrubFrames {
             }
         };
         self.pump();
+        // (never waited for forever: a worker stuck past every limit of its own gives no grid;
+        // the time counts from when the job left the queue, so a wait in line is no failure)
+        let limit = self.run_limit * 2 + self.probe_limit;
+        let look = Duration::from_millis(500).min(limit);
+        let mut deadline = Instant::now() + limit;
         let mut r = waiter.0.lock().unwrap();
         while r.is_none() {
-            r = waiter.1.wait(r).unwrap();
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (got, timed_out) = waiter.1.wait_timeout(r, (deadline - now).min(look)).unwrap();
+            r = got;
+            if r.is_none() && timed_out.timed_out() {
+                // (still in line: the time starts again)
+                drop(r);
+                if self.q.lock().unwrap().jobs.iter().any(|j| j.target == target) {
+                    deadline = Instant::now() + limit;
+                }
+                r = waiter.0.lock().unwrap();
+            }
         }
-        r.clone().unwrap()
+        let out = r.clone().unwrap();
+        drop(r);
+        // a grid asked for now is kept longest, also when it was being made ahead (with the clip's time)
+        if touch {
+            if let Some(p) = &out {
+                let _ = std::fs::File::options().write(true).open(p).and_then(|f| f.set_modified(SystemTime::now()));
+            }
+        }
+        out
     }
 }
 
-/// Previews made ahead after each scan: the newest `days` days, newest clip first, one at a time.
+/// Previews made ahead after each scan: the newest `days` days, newest clip first, a few at a
+/// time (`at_once`).
 pub struct ScrubPrepare {
     ctx: Arc<dyn Ctx>,
     frames: Arc<ScrubFrames>,
@@ -553,7 +684,7 @@ impl ScrubPrepare {
                 if !days.contains(&f.day.as_str()) || now - f.mtime_ms < SETTLE_MS {
                     continue;
                 }
-                all.push((v.root.join(&f.rel), format!("{}/{}", f.size, js::num(js::js_round(f.mtime_ms))), f.day.clone(), f.rel.clone()));
+                all.push((v.root.join(&f.rel), format!("{}/{}", f.size, js::num(js::js_round(f.mtime_ms))), f.day.to_string(), f.rel.to_string()));
             }
         }
         all.sort_by(|a, b| if a.2 == b.2 { js::locale_cmp(&b.3, &a.3) } else { js::locale_cmp(&b.2, &a.2) });
@@ -562,20 +693,29 @@ impl ScrubPrepare {
         all.into_iter().filter(|c| done.get(&c.0) != Some(&c.1)).collect()
     }
 
+    /// How many previews are made ahead at once: one fewer than the scrubPreviews limit, so one
+    /// is always free for a clip someone opens, and at least one.
+    fn at_once(&self) -> usize {
+        (self.frames.most)().max(1).saturating_sub(1).max(1)
+    }
+
     fn pass(&self) -> usize {
-        let mut made = 0;
-        for (real, key, _, _) in self.todo() {
-            use std::sync::atomic::Ordering;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let todo = self.todo();
+        let (next, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        // each maker takes the newest clip not taken yet
+        let one = || loop {
             if self.stopped.load(Ordering::SeqCst) {
-                break;
+                return;
             }
+            let Some((real, key, _, _)) = todo.get(next.fetch_add(1, Ordering::SeqCst)) else { return };
             while !(self.idle)() && !self.stopped.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_secs(5));
             }
             let started = Instant::now();
-            let grid = self.frames.get(&real, false, false, false);
+            let grid = self.frames.get(real, false, false, false);
             let mut done = self.done.lock().unwrap();
-            done.insert(real, key);
+            done.insert(real.clone(), key.clone());
             if done.len() > 50_000 {
                 if let Some(k) = done.keys().next().cloned() {
                     done.remove(&k);
@@ -583,13 +723,23 @@ impl ScrubPrepare {
             }
             drop(done);
             if grid.is_some() && started.elapsed() > Duration::from_millis(20) {
-                made += 1;
+                made.fetch_add(1, Ordering::SeqCst);
                 if self.pause_ms > 0 {
                     std::thread::sleep(Duration::from_millis(self.pause_ms));
                 }
             }
+        };
+        let n = self.at_once().min(todo.len().max(1));
+        if n <= 1 {
+            one();
+        } else {
+            std::thread::scope(|s| {
+                for _ in 0..n {
+                    s.spawn(one);
+                }
+            });
         }
-        made
+        made.into_inner()
     }
 
     /// Prepare what is new; again after this pass if more came meanwhile.
@@ -678,6 +828,78 @@ mod tests {
         assert!(keyframe_plan(&dir.join("bad.mp4")).is_none());
     }
 
+    fn script(path: &Path, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_child_that_stops_reading_or_hangs_is_killed_at_the_limit() {
+        let began = Instant::now();
+        let child = Command::new("sleep").arg("30").stdin(Stdio::piped()).spawn().unwrap();
+        let code = wait_fed(child, Duration::from_millis(300), |stdin| {
+            let _ = stdin.write_all(&vec![0u8; 4 << 20]);
+        });
+        assert_eq!(code, -1);
+        assert!(began.elapsed() < Duration::from_secs(5), "the writing is inside the deadline");
+        let began = Instant::now();
+        let child = Command::new("sh").args(["-c", "echo hi; exec sleep 30"]).stdout(Stdio::piped()).spawn().unwrap();
+        assert_eq!(output_within(child, Duration::from_millis(300)), None);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        let child = Command::new("sh").args(["-c", "echo hi"]).stdout(Stdio::piped()).spawn().unwrap();
+        assert_eq!(output_within(child, Duration::from_secs(5)), Some(b"hi\n".to_vec()));
+    }
+
+    #[test]
+    fn a_hung_keyframe_probe_does_not_hold_the_grid_and_a_grid_asked_for_now_is_kept_longest() {
+        let dir = testkit::tmp("scrub-hung-probe");
+        let ffmpeg = crate::thumbnails::fake::ffmpeg(&dir, &dir.join("runs.log"));
+        let ffprobe = script(&dir.join("ffprobe"), "exec sleep 30\n");
+        let mut frames = ScrubFrames::new(dir.join("scrub"), ffmpeg, Some(ffprobe), || 1);
+        Arc::get_mut(&mut frames).unwrap().probe_limit = Duration::from_millis(300);
+        let clip = dir.join("2026-10-01_10-00-00-front.mp4");
+        std::fs::write(&clip, b"not parsed: the probe decides").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(30 * 86400);
+        std::fs::File::options().write(true).open(&clip).unwrap().set_modified(old).unwrap();
+        let began = Instant::now();
+        let (f, c) = (frames.clone(), clip.clone());
+        let ahead = std::thread::spawn(move || f.get(&c, false, false, false));
+        std::thread::sleep(Duration::from_millis(50));
+        let grid = frames.get(&clip, true, false, true).expect("a grid");
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        assert_eq!(ahead.join().unwrap(), Some(grid.clone()));
+        let at = std::fs::metadata(&grid).unwrap().modified().unwrap();
+        assert!(at > SystemTime::now() - Duration::from_secs(600), "made ahead with the clip's time, then used now");
+    }
+
+    #[test]
+    fn a_wait_in_line_behind_other_grids_is_not_given_up() {
+        let dir = testkit::tmp("scrub-wait-in-line");
+        let ffmpeg = crate::thumbnails::fake::ffmpeg(&dir, &dir.join("runs.log"));
+        let ffprobe = script(&dir.join("ffprobe"), "exec sleep 30\n");
+        let mut frames = ScrubFrames::new(dir.join("scrub"), ffmpeg, Some(ffprobe), || 1);
+        {
+            let f = Arc::get_mut(&mut frames).unwrap();
+            f.probe_limit = Duration::from_millis(1000);
+            f.run_limit = Duration::from_millis(1000);
+        }
+        // each grid takes about 1.3 s, the limit is 3 s: the last of four waits longer in line
+        let mut asks = Vec::new();
+        for i in 0..4 {
+            let clip = dir.join(format!("2026-10-01_10-0{i}-00-front.mp4"));
+            std::fs::write(&clip, b"not parsed: the probe decides").unwrap();
+            let f = frames.clone();
+            asks.push(std::thread::spawn(move || f.get(&clip, false, false, false)));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let began = Instant::now();
+        for (i, a) in asks.into_iter().enumerate() {
+            assert!(a.join().unwrap().is_some(), "ask {i} after {:?}", began.elapsed());
+        }
+    }
+
     #[test]
     fn names_and_the_next_clip() {
         assert_eq!(is_clip_name("2026-10-01_10-00-00-FRONT.mp4").as_deref(), Some("front"));
@@ -688,8 +910,37 @@ mod tests {
         for n in ["2026-10-01_10-00-00-front.mp4", "2026-10-01_10-01-00-back.mp4", "2026-10-01_10-02-00-front.mp4", "2026-10-01_10-03-00-front.mp4"] {
             std::fs::write(dir.join(n), b"x").unwrap();
         }
-        assert_eq!(ScrubFrames::next_clip_of(&dir.join("2026-10-01_10-00-00-front.mp4")), Some(dir.join("2026-10-01_10-02-00-front.mp4")));
-        assert_eq!(ScrubFrames::next_clip_of(&dir.join("2026-10-01_10-03-00-front.mp4")), None);
+        let frames = ScrubFrames::new(dir.join("scrub"), "ffmpeg".into(), None, || 1);
+        assert_eq!(frames.next_clip_of(&dir.join("2026-10-01_10-00-00-front.mp4")), Some(dir.join("2026-10-01_10-02-00-front.mp4")));
+        assert_eq!(frames.next_clip_of(&dir.join("2026-10-01_10-03-00-front.mp4")), None);
+        assert_eq!(frames.next_clip_of(&dir.join("2026-10-01_10-00-30-FRONT.mp4")), Some(dir.join("2026-10-01_10-02-00-front.mp4")), "any case");
+        assert_eq!(frames.next_clip_of(&dir.join("2026-10-01_09-00-00-back.mp4")), Some(dir.join("2026-10-01_10-01-00-back.mp4")));
+        assert!(frames.listings.lock().unwrap().is_empty(), "a folder changed in the last seconds is listed every time");
+    }
+
+    #[test]
+    fn a_folder_listed_lately_is_listed_again_once_it_changes() {
+        let dir = testkit::tmp("scrub-listing");
+        for n in ["2026-10-01_10-00-00-front.mp4", "2026-10-01_10-02-00-front.mp4", "notes.txt", "2026-10-01_10-01-00-front.MP4"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let frames = ScrubFrames::new(dir.join("scrub"), "ffmpeg".into(), None, || 1);
+        let later = SystemTime::now() + Duration::from_secs(10);
+        let names = frames.clip_names_at(&dir, later).unwrap();
+        assert_eq!(*names, ["2026-10-01_10-00-00-front.mp4", "2026-10-01_10-01-00-front.MP4", "2026-10-01_10-02-00-front.mp4"]);
+        // (kept only on a local disk)
+        let local = crate::api::local_disk_at(&dir);
+        assert_eq!(Arc::ptr_eq(&names, &frames.clip_names_at(&dir, later).unwrap()), local, "kept while the folder is the same");
+        std::fs::write(dir.join("2026-10-01_10-00-30-front.mp4"), b"x").unwrap();
+        assert_eq!(frames.next_clip_of(&dir.join("2026-10-01_10-00-00-front.mp4")), Some(dir.join("2026-10-01_10-00-30-front.mp4")), "a clip added since");
+        std::fs::remove_file(dir.join("2026-10-01_10-00-30-front.mp4")).unwrap();
+        assert_eq!(frames.next_clip_of(&dir.join("2026-10-01_10-00-00-front.mp4")), Some(dir.join("2026-10-01_10-01-00-front.MP4")), "and removed");
+        for i in 0..LISTINGS_KEPT + 2 {
+            let d = dir.join(format!("d{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            frames.clip_names_at(&d, later + Duration::from_secs(10)).unwrap();
+        }
+        assert_eq!(frames.listings.lock().unwrap().len(), if local { LISTINGS_KEPT } else { 0 }, "only a few folders kept");
     }
 
     #[test]

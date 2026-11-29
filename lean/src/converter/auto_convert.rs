@@ -432,6 +432,8 @@ pub struct Auto {
     speed_backend: Mutex<Option<Arc<dyn speed::Backend>>>,
     speed_write: Mutex<()>,
     settings_edit: Mutex<()>,
+    /// set when one of its jobs ended: the timer ticks at once instead of at its next interval
+    wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
 
 fn num_eq(a: &Value, b: &Value) -> bool {
@@ -453,7 +455,7 @@ impl Auto {
             "activeSource": null, "round": [], "sources": {}, "pending": {}, "active": {},
             "heldManual": [], "handledManual": []
         });
-        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), timer: None, calendar: [Value::Null, Value::Null], round_open: false, round_at: None, catch_up_retry: Default::default() }), ticking: Mutex::new(()), sweep_abort: Mutex::new(None), speed_backend: Mutex::new(None), speed_write: Mutex::new(()), settings_edit: Mutex::new(()) })
+        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), timer: None, calendar: [Value::Null, Value::Null], round_open: false, round_at: None, catch_up_retry: Default::default() }), ticking: Mutex::new(()), sweep_abort: Mutex::new(None), speed_backend: Mutex::new(None), speed_write: Mutex::new(()), settings_edit: Mutex::new(()), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -1373,6 +1375,29 @@ impl Auto {
         drop(guard);
     }
 
+    /// a tick of its own, after the one running now (if any) has ended
+    fn tick_after_any(&self) {
+        let guard = self.ticking.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(e) = self.tick_once() {
+            self.lock().status["error"] = json!(e);
+        }
+        drop(guard);
+    }
+
+    /// jobEnded(jobId): one of its jobs reached its end; its timer ticks now (the next job
+    /// starts without waiting for the interval). Without its own timer (tests): nothing.
+    pub fn job_ended(&self, id: &str) {
+        if !self.o.timer {
+            return;
+        }
+        let ours = self.lock().status["active"].as_object().is_some_and(|m| m.values().any(|e| e["jobId"] == id));
+        if !ours {
+            return;
+        }
+        *self.wake.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.wake.1.notify_all();
+    }
+
     fn tick_soon(self: &Arc<Self>) {
         // (without its own timer, as in tests: at once)
         if !self.o.timer {
@@ -1383,18 +1408,18 @@ impl Auto {
         std::thread::spawn(move || me.tick());
     }
 
-    fn write_saved(&self, list: Vec<Value>) {
-        let next = {
-            let s = self.lock();
-            let automatic: Vec<String> = s.settings["configs"].as_array().cloned().unwrap_or_default().iter().filter_map(|c| c["sourceRoot"].as_str().map(str::to_string)).collect();
-            let next: Vec<Value> = normalize_configs(&json!({ "configs": list })).into_iter().filter(|c| !automatic.iter().any(|a| c["sourceRoot"] == a.as_str())).collect();
-            if Value::Array(next.clone()).to_string() == Value::Array(s.saved.clone()).to_string() {
-                return;
-            }
-            next
-        };
-        self.lock().saved = next.clone();
-        let _ = self.write_json(SAVED_FILE, &Value::Array(next));
+    /// The vehicles' saved (not automatic) settings: kept on disk first, then used, so a write
+    /// that fails changes nothing and is answered as an error.
+    fn write_saved(&self, list: Vec<Value>) -> Result<(), String> {
+        let mut s = self.lock();
+        let automatic: Vec<String> = s.settings["configs"].as_array().cloned().unwrap_or_default().iter().filter_map(|c| c["sourceRoot"].as_str().map(str::to_string)).collect();
+        let next: Vec<Value> = normalize_configs(&json!({ "configs": list })).into_iter().filter(|c| !automatic.iter().any(|a| c["sourceRoot"] == a.as_str())).collect();
+        if Value::Array(next.clone()).to_string() == Value::Array(s.saved.clone()).to_string() {
+            return Ok(());
+        }
+        self.write_json(SAVED_FILE, &Value::Array(next.clone())).map_err(|e| super::owned::code_of(&e).to_string())?;
+        s.saved = next;
+        Ok(())
     }
 
     /// start(): the saved settings, the automatic jobs still running when the app closed, the ticks
@@ -1488,12 +1513,20 @@ impl Auto {
             self.lock().timer = Some(stop.clone());
             let me = Arc::downgrade(self);
             let every = Duration::from_millis(self.o.tick_ms);
+            let wake = self.wake.clone();
             std::thread::spawn(move || loop {
-                std::thread::sleep(every);
+                let woken = {
+                    let mut w = wake.0.lock().unwrap_or_else(|p| p.into_inner());
+                    w = wake.1.wait_timeout_while(w, every, |woken| !*woken).unwrap_or_else(|p| p.into_inner()).0;
+                    std::mem::take(&mut *w)
+                };
                 if stop.load(Ordering::SeqCst) {
                     return;
                 }
                 match me.upgrade() {
+                    // (woken: a tick already running may have looked before the job ended, so
+                    // this one waits for it and then looks again)
+                    Some(a) if woken => a.tick_after_any(),
                     Some(a) => a.tick(),
                     None => return,
                 }
@@ -1505,7 +1538,10 @@ impl Auto {
 
     /// configure(next): the shared schedule and window, plus one vehicle's folder
     pub fn configure(self: &Arc<Self>, next: &Value) -> Result<Value, String> {
-        let edit = self.settings_edit.lock().unwrap();
+        self.configure_locked(next, self.settings_edit.lock().unwrap())
+    }
+
+    fn configure_locked(self: &Arc<Self>, next: &Value, edit: MutexGuard<'_, ()>) -> Result<Value, String> {
         let mut configs: Vec<Value> = self.lock().settings["configs"].as_array().cloned().unwrap_or_default();
         let mut keep: Option<Value> = None;
         if let Some(a) = next.get("configs").and_then(Value::as_array) {
@@ -1534,10 +1570,7 @@ impl Auto {
         input.insert("configs".into(), Value::Array(configs));
         let stored = self.lock().settings.clone();
         Self::inherit_calendar(&mut input, &stored)?;
-        let mut normalized = normalize_settings(&Value::Object(input))?;
-        for c in normalized["configs"].as_array_mut().unwrap() {
-            self.note_speed_settings(c, false);
-        }
+        let normalized = normalize_settings(&Value::Object(input))?;
         let (was, calendar) = (calendar_of(&stored), calendar_of(&normalized));
         for c in normalized["configs"].as_array().unwrap() {
             self.load_index(c);
@@ -1555,6 +1588,7 @@ impl Auto {
         // otherwise check at once)
         let (new_calendar, catch_up_changed) = {
             let mut s = self.lock();
+            self.write_json(SETTINGS_FILE, &normalized).map_err(|e| super::owned::code_of(&e).to_string())?;
             s.settings = normalized.clone();
             let now = (self.o.now)();
             let next = Self::follow_calendar(&mut s, was.as_ref(), calendar.as_ref(), now);
@@ -1571,10 +1605,13 @@ impl Auto {
             }
             (next, s.status.get("catchUp").cloned() != had)
         };
+        // Speed-test labels describe the settings that actually made it to disk.
+        for c in normalized["configs"].as_array().unwrap() {
+            self.note_speed_settings(c, false);
+        }
         if new_calendar || catch_up_changed {
             self.save_state();
         }
-        self.write_json(SETTINGS_FILE, &normalized).map_err(|e| super::owned::code_of(&e).to_string())?;
         let saved = self.lock().saved.clone();
         let list = match keep {
             Some(k) => {
@@ -1584,7 +1621,8 @@ impl Auto {
             }
             None => saved,
         };
-        self.write_saved(list);
+        // (the automatic settings are kept either way; the vehicle's saved ones not kept is told)
+        let kept = self.write_saved(list);
         // With a calendar schedule a save starts no work by itself: changed vehicles wait for
         // the next scheduled check, except those in their catch-up run, which start now.
         let queued: Vec<String> = if calendar.is_some() {
@@ -1610,6 +1648,7 @@ impl Auto {
         if calendar.is_none() || !queued.is_empty() {
             self.tick_soon();
         }
+        kept?;
         Ok(self.get_state())
     }
 
@@ -1690,13 +1729,16 @@ impl Auto {
     }
 
     fn replace_config(&self, current: &Value, next: Value) -> Result<(), String> {
-        let settings = {
+        {
+            // (kept on disk first: a change that could not be saved is not used)
             let mut s = self.lock();
-            let configs: Vec<Value> = s.settings["configs"].as_array().cloned().unwrap_or_default().into_iter().map(|c| if &c == current { next.clone() } else { c }).collect();
-            s.settings["configs"] = Value::Array(configs);
-            s.settings.clone()
-        };
-        self.write_json(SETTINGS_FILE, &settings).map_err(|e| super::owned::code_of(&e).to_string())?;
+            let mut settings = s.settings.clone();
+            let configs: Vec<Value> = settings["configs"].as_array().cloned().unwrap_or_default().into_iter().map(|c| if &c == current { next.clone() } else { c }).collect();
+            settings["configs"] = Value::Array(configs);
+            self.write_json(SETTINGS_FILE, &settings).map_err(|e| super::owned::code_of(&e).to_string())?;
+            s.settings = settings;
+        }
+        self.note_speed_settings(&next, true);
         self.changed();
         Ok(())
     }
@@ -1713,7 +1755,6 @@ impl Auto {
         c.shift_remove("lanes");
         c.insert("concurrency".into(), value.clone());
         c.shift_remove("deviceSettingsSource");
-        self.note_speed_settings(&Value::Object(c.clone()), true);
         self.replace_config(&current, Value::Object(c))?;
         Ok(self.get_state())
     }
@@ -1749,7 +1790,6 @@ impl Auto {
             ordered.insert("nodesOff".into(), json!(off));
         }
         ordered.shift_remove("deviceSettingsSource");
-        self.note_speed_settings(&Value::Object(ordered.clone()), true);
         self.replace_config(&current, Value::Object(ordered))?;
         Ok(self.get_state())
     }
@@ -1759,6 +1799,7 @@ impl Auto {
         if !is_config(config) {
             return Err("INVALID_AUTO_SETTINGS".into());
         }
+        let edit = self.settings_edit.lock().unwrap();
         let (automatic, schedule, saved) = {
             let s = self.lock();
             let automatic = s.settings["configs"].as_array().is_some_and(|a| a.iter().any(|c| c["sourceRoot"] == config["sourceRoot"]));
@@ -1770,10 +1811,8 @@ impl Auto {
             let mut next = schedule;
             next.insert("enabled".into(), json!(true));
             next.insert("config".into(), config.clone());
-            return self.configure(&Value::Object(next));
+            return self.configure_locked(&Value::Object(next), edit);
         }
-        let _edit = self.settings_edit.lock().unwrap();
-        self.note_speed_settings(config, false);
         if !saved.iter().any(|c| c["sourceRoot"] == config["sourceRoot"]) && saved.len() >= MAX_SOURCES {
             return Err("TOO_MANY_AUTO_SOURCES".into());
         }
@@ -1782,19 +1821,20 @@ impl Auto {
         inherit_keep_recent(&mut sent, saved.iter().find(|c| c["sourceRoot"] == config["sourceRoot"]));
         let mut list: Vec<Value> = saved.into_iter().filter(|c| c["sourceRoot"] != config["sourceRoot"]).collect();
         sent.shift_remove("deviceSettingsSource");
-        let sent = Value::Object(sent);
-        list.push(sent);
-        self.write_saved(list);
+        list.push(Value::Object(sent));
+        self.write_saved(list)?;
+        self.note_speed_settings(config, false);
         self.changed();
         Ok(self.get_state())
     }
 
     /// forgetVehicle(sourceRoot)
-    pub fn forget_vehicle(&self, root: &str) -> Value {
+    pub fn forget_vehicle(&self, root: &str) -> Result<Value, String> {
+        let _edit = self.settings_edit.lock().unwrap();
         let list: Vec<Value> = self.lock().saved.iter().filter(|c| c["sourceRoot"] != root).cloned().collect();
-        self.write_saved(list);
+        self.write_saved(list)?;
         self.changed();
-        self.get_state()
+        Ok(self.get_state())
     }
 
     /// checkNow()
@@ -1813,6 +1853,8 @@ impl Auto {
     pub fn stop(&self) {
         if let Some(t) = self.lock().timer.take() {
             t.store(true, Ordering::SeqCst);
+            *self.wake.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            self.wake.1.notify_all();
         }
         if let Some(a) = self.sweep_abort.lock().unwrap().as_ref() {
             a.store(true, Ordering::SeqCst);

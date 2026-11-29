@@ -13,7 +13,7 @@ use crate::core::db::{JobUpdate, NewJob, NewNotification};
 use crate::core::http::{error_json, ApiRaw, Res};
 use crate::core::{Ctx as CoreCtx, HttpError, Reply};
 use axum::body::Body;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -37,6 +37,22 @@ pub struct Conv {
     snaps: Mutex<HashMap<String, Value>>,
     /// index.js converterListed: the jobs from before the start were listed
     listed: std::sync::atomic::AtomicBool,
+    /// the jobs whose folder is in no vehicle, said once each
+    unmatched: Mutex<std::collections::HashSet<String>>,
+    /// jobId -> the revision of the newest live snapshot taken in, each job under its own lock.
+    /// A job's lock is held while its snapshot is mirrored, so an older snapshot delivered late
+    /// (the delayed one, after the urgent one of the job's end) is dropped instead of reopening
+    /// the finished row; the map itself is locked only to find a job's lock, so one job's
+    /// Activity write never waits on another's.
+    revs: Mutex<HashMap<String, JobRev>>,
+}
+
+/// a job's live-snapshot lock: the revision of its newest snapshot taken in
+type JobRev = Arc<Mutex<Option<i64>>>;
+
+/// The lock of job `id`'s live snapshots (made on its first)
+fn job_rev(revs: &Mutex<HashMap<String, JobRev>>, id: &str) -> JobRev {
+    revs.lock().unwrap_or_else(|p| p.into_inner()).entry(id.to_string()).or_default().clone()
 }
 
 pub struct CoreConverter {
@@ -152,8 +168,13 @@ fn counts(s: &Value) -> (u64, u64, u64) {
         let n = |k: &str| c[k].as_u64().unwrap_or(0);
         return (n("converted"), n("skipped"), n("failed"));
     }
+    clip_counts(s["items"].as_array().into_iter().flatten())
+}
+
+/// (converted, skipped, failed) of a job's clips
+fn clip_counts<'a>(items: impl Iterator<Item = &'a Value>) -> (u64, u64, u64) {
     let (mut ok, mut skipped, mut failed) = (0, 0, 0);
-    for it in s["items"].as_array().into_iter().flatten() {
+    for it in items {
         if it["kind"] != "video" {
             continue;
         }
@@ -176,47 +197,119 @@ pub fn job_progress(s: &Value) -> (f64, f64) {
     (counts(s).0 as f64, saved)
 }
 
-fn vehicle_of(srv: &Server, src: &str) -> Option<crate::footage::vehicles::Vehicle> {
-    if src.is_empty() {
-        return None;
+/// What a job freed on its vehicle's share so far, as (clips, bytes): a copy to another folder
+/// (outputMode "separate") leaves the originals there, so it frees nothing.
+fn freed(s: &Value) -> (f64, f64) {
+    if s["config"]["outputMode"] == "separate" {
+        return (0.0, 0.0);
     }
-    srv.app().vehicles.vehicle_for_path(std::path::Path::new(src))
+    job_progress(s)
+}
+
+/// The vehicle a job's sourceRoot is in (the converter keeps the real path, so a vehicle whose
+/// folder is a symlink is found by its real folder too). It runs in each job snapshot, under the
+/// job's own lock: it never waits long on a share, and asks no share that is not healthy
+/// (vehicle_in_quick). Err: the vehicles could not be read, or a share that may hold it has not
+/// answered yet (the job's savings are kept and its vehicle looked up again).
+pub fn try_vehicle_of(srv: &Server, src: &str) -> Result<Option<crate::footage::vehicles::Vehicle>, String> {
+    if src.is_empty() {
+        return Ok(None);
+    }
+    let vehicles = &srv.app().vehicles;
+    let list = vehicles.try_list().map_err(|e| e.to_string())?;
+    crate::footage::vehicles::vehicle_in_quick(list, std::path::Path::new(src), |v| vehicles.share(&v.id).is_none_or(|s| s.is_healthy()))
+}
+
+fn vehicle_of(srv: &Server, src: &str) -> Option<crate::footage::vehicles::Vehicle> {
+    try_vehicle_of(srv, src).ok().flatten()
 }
 
 /// index.js slimJob: a job as kept, its counts without its clip list
 fn slim(s: &Value) -> Value {
     let Some(m) = s.as_object() else { return s.clone() };
-    let mut out = Value::Object(m.iter().map(|(k, v)| {
-        (k.clone(), if k == "items" && v.is_array() { json!([]) } else { v.clone() })
-    }).collect());
-    if s["items"].as_array().is_some_and(|a| !a.is_empty()) {
-        let (converted, skipped, failed) = counts(s);
-        let (clips, _) = job_progress(s);
-        out["items"] = json!([]);
-        out["itemCounts"] = json!({ "converted": converted, "skipped": skipped, "failed": failed });
-        out["progressClips"] = json!(clips);
+    let items = s["items"].as_array().filter(|a| !a.is_empty());
+    // (the fields but the clip list, in their order)
+    let mut out: Map<String, Value> = m.iter().map(|(k, v)| (k.clone(), if k == "items" && items.is_some() { json!([]) } else { v.clone() })).collect();
+    if let Some(items) = items {
+        slim_counts(&mut out, items.iter());
     }
-    out
+    Value::Object(out)
+}
+
+/// slim(snap.to_value()), the clips not copied
+fn slim_snap(snap: &crate::converter::service::Snap) -> Value {
+    let mut out = snap.head().clone();
+    out.insert("items".into(), json!([]));
+    if !snap.is_empty() {
+        slim_counts(&mut out, (0..snap.len()).map(|n| snap.stored(n)));
+    }
+    Value::Object(out)
+}
+
+/// the counts slim keeps of a job's clips (counts and job_progress of the full job)
+fn slim_counts<'a>(out: &mut Map<String, Value>, items: impl Iterator<Item = &'a Value> + Clone) {
+    let (converted, skipped, failed) = clip_counts(items.clone());
+    out.insert("itemCounts".into(), json!({ "converted": converted, "skipped": skipped, "failed": failed }));
+    out.insert("progressClips".into(), json!(converted as f64));
+    let (kept, waiting) = crate::converter::service::kept_and_waiting(items);
+    if !kept.is_empty() { out.insert("itemKeptCounts".into(), json!(kept)); }
+    if waiting > 0 { out.insert("itemFolderWaitCount".into(), json!(waiting)); }
 }
 
 /// What index.js does with each job snapshot: the savings and the stats' job mark (ops), and,
 /// for a live snapshot (not a job listed at the start), its Activity line (mirrorConverterJob).
+/// A live snapshot is handed slimmed: what each of these reads of it is the same (slim keeps
+/// the counts of the clips).
 fn on_snapshot(srv: &Server, conv: &Conv, s: &Value, live: bool) {
     let Some(id) = s["id"].as_str() else { return };
+    let src = s["config"]["sourceRoot"].as_str().unwrap_or("");
+    // (looked up before the job's lock is taken: it may wait on a share for a moment)
+    let found = try_vehicle_of(srv, src);
+    // (a job's live snapshots one at a time, the newest wins: the service can deliver an older
+    // one after a newer one; each job by itself)
+    let rev = job_rev(&conv.revs, id);
+    let mut last = rev.lock().unwrap_or_else(|p| p.into_inner());
+    // A summary listed at startup can arrive after a live snapshot of the same revision.
+    // Keep the live reasons and never reopen an older accounting mark.
+    if !take_newer(&mut last, s, live) {
+        return;
+    }
     let st = s["state"].as_str().unwrap_or("");
     conv.jobs.lock().unwrap().insert(id.to_string(), st.to_string());
-    let src = s["config"]["sourceRoot"].as_str().unwrap_or("");
-    let v = vehicle_of(srv, src);
+    if live && !src.is_empty() && matches!(found, Ok(None)) && conv.unmatched.lock().unwrap().insert(id.to_string()) {
+        srv.state.logger.scope("converter").warn(format!("Conversion {id}: its folder {src} is in no vehicle, so its space saved is not counted"));
+    }
+    let vehicle_unread = found.is_err();
+    let v = found.ok().flatten();
     if let Some(ops) = srv.ops() {
-        let (clips, saved) = job_progress(s);
-        ops.job_snapshot(&crate::ops::JobSnapshot { id: id.to_string(), running: RUNNING.contains(&st), vehicle_id: v.as_ref().map(|v| v.id.clone()), saved_bytes: saved, clips });
+        let (clips, saved) = freed(s);
+        let running = RUNNING.contains(&st);
+        ops.job_snapshot(&crate::ops::JobSnapshot {
+            id: id.to_string(),
+            running,
+            vehicle_id: v.as_ref().map(|v| v.id.clone()),
+            saved_bytes: saved,
+            clips,
+            source_root: src.to_string(),
+            vehicle_unread,
+            // a job that does not run now saved what it did by its last change (a job listed at the start)
+            at_ms: if running { None } else { s["updatedAt"].as_i64().filter(|t| *t > 0) },
+        });
     }
     if live {
         mirror(srv, s, id, st, src, v.as_ref());
-        conv.snaps.lock().unwrap().insert(id.to_string(), slim(s));
-    } else {
-        conv.snaps.lock().unwrap().entry(id.to_string()).or_insert_with(|| slim(s));
     }
+    conv.snaps.lock().unwrap().insert(id.to_string(), slim(s));
+}
+
+/// Whether live snapshot `s` of a job is not older than its newest taken in, `last` (kept as the newest)
+fn take_newer(last: &mut Option<i64>, s: &Value, live: bool) -> bool {
+    let Some(r) = s["revision"].as_i64() else { return live || last.is_none() };
+    if last.is_some_and(|last| last > r || (!live && last == r)) {
+        return false;
+    }
+    *last = Some(r);
+    true
 }
 
 /// index.js settleConversionRows: once the converter has listed its jobs, a conversion's
@@ -242,17 +335,27 @@ pub fn settle(srv: &Server, conv: &Conv) -> usize {
             continue;
         }
         let id = &ext["converter:".len()..];
+        let source = |s: &Value| s["config"]["sourceRoot"].as_str().unwrap_or("").to_string();
+        // (the vehicle looked up before the job's lock is taken: it may wait on a share for a moment)
+        let looked = conv.snaps.lock().unwrap().get(id).filter(|s| !ACTIVE.contains(&s["state"].as_str().unwrap_or(""))).map(source);
+        let v = looked.as_deref().and_then(|src| vehicle_of(srv, src));
+        // (not between a live snapshot of this job's checks and its mirror)
+        let rev = job_rev(&conv.revs, id);
+        let _live = rev.lock().unwrap_or_else(|p| p.into_inner());
         let snap = conv.snaps.lock().unwrap().get(id).cloned();
         match snap {
             Some(s) if ACTIVE.contains(&s["state"].as_str().unwrap_or("")) => continue,
             Some(s) => {
                 // Only a still-running Activity row needs its final detail after a restart.
                 // The cached summary has no clip reasons. Use the manifest if it is available.
-                let s = conv.runtime.service.get(id).unwrap_or(s);
+                let s = conv.runtime.service.get_snap(id).map(|snap| slim_snap(&snap)).unwrap_or(s);
                 let st = s["state"].as_str().unwrap_or("").to_string();
                 if ACTIVE.contains(&st.as_str()) { continue; }
-                let src = s["config"]["sourceRoot"].as_str().unwrap_or("").to_string();
-                let v = vehicle_of(srv, &src);
+                let src = source(&s);
+                if looked.as_deref() != Some(src.as_str()) {
+                    // (its snapshot came since the vehicle was looked up: settled on a later call)
+                    continue;
+                }
                 mirror(srv, &s, id, &st, &src, v.as_ref());
             }
             None => {
@@ -273,13 +376,18 @@ pub fn settle(srv: &Server, conv: &Conv) -> usize {
 
 /// Keep reason counts alongside the original Activity detail so each UI can format it.
 fn activity_result(s: &Value, previous: &Value, energy: Option<Value>) -> Value {
-    let items = s["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let (kept, waiting) = crate::converter::service::kept_and_waiting(items);
     let mut result = previous.as_object().cloned().unwrap_or_default();
     result.remove("itemKeptCounts");
     result.remove("itemFolderWaitCount");
-    if !kept.is_empty() { result.insert("itemKeptCounts".into(), json!(kept)); }
-    if waiting > 0 { result.insert("itemFolderWaitCount".into(), json!(waiting)); }
+    if let Some(items) = s["items"].as_array().filter(|a| !a.is_empty()) {
+        let (kept, waiting) = crate::converter::service::kept_and_waiting(items);
+        if !kept.is_empty() { result.insert("itemKeptCounts".into(), json!(kept)); }
+        if waiting > 0 { result.insert("itemFolderWaitCount".into(), json!(waiting)); }
+    } else {
+        for k in ["itemKeptCounts", "itemFolderWaitCount"] {
+            if let Some(v) = s.get(k) { result.insert(k.into(), v.clone()); }
+        }
+    }
     if let Some(e) = energy { result.insert("energy".into(), e); }
     if result.is_empty() { Value::Null } else { Value::Object(result) }
 }
@@ -368,6 +476,20 @@ fn mirror(srv: &Server, s: &Value, id: &str, st: &str, src: &str, v: Option<&cra
             if let Err(e) = raised {
                 state.logger.scope("converter").warn(format!("The notification of conversion {id}'s failed clips was not kept: {e}"));
             }
+        } else if status == "done" {
+            // (a Retry failed that converted every clip: the warning of the run before is over.
+            // A retry that failed as a whole or was cancelled left its clips unconverted, so the
+            // warning stays.)
+            if let Err(e) = state.notes.resolve(&format!("conversion-failed:{id}")) {
+                state.logger.scope("converter").warn(format!("The notification of conversion {id}'s failed clips was not resolved: {e}"));
+            }
+        }
+    } else if !terminal && job.status != "running" {
+        // (the same job running again, after Retry failed: its row is under way once more, and
+        // its next end is told again)
+        let line = format!("{st}: {detail}");
+        if let Err(e) = state.jobs.update(job.id, JobUpdate { status: Some("running".into()), detail: Some(line), result: Some(activity_result(s, &job.result, None)), reopen: true, ..Default::default() }) {
+            failed_row("reopened", e);
         }
     } else if !terminal {
         let line = format!("{st}: {detail}");
@@ -483,9 +605,11 @@ pub fn spawn(srv: &Arc<Server>) {
                 jobs: Mutex::new(HashMap::new()),
                 snaps: Mutex::new(HashMap::new()),
                 listed: std::sync::atomic::AtomicBool::new(false),
+                unmatched: Mutex::new(Default::default()),
+                revs: Mutex::new(HashMap::new()),
             });
             let (w, c) = (Arc::downgrade(&s), Arc::downgrade(&conv));
-            conv.runtime.service.subscribe(Arc::new(move |event: &Value| {
+            conv.runtime.service.subscribe(Arc::new(move |event: &crate::converter::service::Event| {
                 let (Some(srv), Some(conv)) = (w.upgrade(), c.upgrade()) else { return };
                 // the heartbeat's conversion speed and device (convertStats.js; at most a sample every 30 s)
                 if event["type"] == "progress" {
@@ -494,7 +618,10 @@ pub fn spawn(srv: &Arc<Server>) {
                     return;
                 }
                 if event["type"] == "snapshot" && event["snapshot"].is_object() {
-                    on_snapshot(&srv, &conv, &event["snapshot"], true);
+                    match event.snap() {
+                        Some(snap) => on_snapshot(&srv, &conv, &slim_snap(snap), true),
+                        None => on_snapshot(&srv, &conv, &event["snapshot"], true),
+                    }
                 }
             }));
             let _ = s.converter.set(conv.clone());
@@ -523,6 +650,7 @@ pub fn invoke(srv: &Arc<Server>, c: &mut CoreCtx) -> Result<Reply, HttpError> {
 struct Stream {
     conv: Arc<Conv>,
     client: String,
+    alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 // A slow browser reconnects and fetches current state instead of retaining the job's
@@ -530,19 +658,72 @@ struct Stream {
 const EVENT_QUEUE_FRAMES: usize = 4;
 const MAX_EVENT_FRAME_BYTES: usize = crate::converter::ipc::MAX_SNAPSHOT_BYTES + 1024;
 
-fn event_queue() -> (crate::converter::ipc::Sink, tokio::sync::mpsc::Receiver<String>) {
-    let (tx, rx) = tokio::sync::mpsc::channel::<String>(EVENT_QUEUE_FRAMES);
-    let _ = tx.try_send("event: hello\ndata: {}\n\n".into());
-    let sender = Mutex::new(Some(tx));
-    (Box::new(move |text: &str| {
-        let mut sender = sender.lock().unwrap();
-        if text.len() <= MAX_EVENT_FRAME_BYTES && sender.as_ref().is_some_and(|tx| tx.try_send(text.to_string()).is_ok()) {
-            return true;
+#[cfg(test)]
+mod event_queue_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn slow_progress_client_is_disconnected_instead_of_queuing_forever() {
+        let (q, mut rx) = EventQueue::new(MAX_QUEUED_BYTES);
+        for _ in 0..EVENT_QUEUE_FRAMES {
+            assert!(q.push("progress"));
         }
-        // Close even though the bridge's ping task may still hold this sink.
-        sender.take();
-        false
-    }), rx)
+        assert!(!q.push("one more"));
+        while rx.try_recv().is_ok() {}
+        assert_eq!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected));
+        assert!(!q.push("later"), "an overflowed connection stays closed");
+        let (q, _rx) = EventQueue::new(MAX_QUEUED_BYTES);
+        assert!(!q.push(&"x".repeat(MAX_EVENT_FRAME_BYTES + 1)));
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.conv.bridge.detach(&self.client, &self.alive);
+        *self.conv.streams.lock().unwrap() -= 1;
+    }
+}
+
+/// How much one live-update stream may hold unsent before it is closed: a page that stops reading
+/// (a phone gone off Wi-Fi with the connection still half open) must not grow memory without limit.
+const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+
+/// One stream's unsent updates, bounded by bytes. Once full it closes for good: what is queued is
+/// still sent, then the stream ends and the page's EventSource reconnects for a fresh snapshot.
+#[derive(Clone)]
+struct EventQueue {
+    tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<String>>>>,
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+    limit: usize,
+}
+
+impl EventQueue {
+    fn new(limit: usize) -> (EventQueue, tokio::sync::mpsc::Receiver<String>) {
+        let (tx, rx) = tokio::sync::mpsc::channel::<String>(EVENT_QUEUE_FRAMES);
+        (EventQueue { tx: Arc::new(Mutex::new(Some(tx))), queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)), limit }, rx)
+    }
+
+    /// queue one update; false once the stream is closed (gone or overflowed)
+    fn push(&self, text: &str) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut tx = self.tx.lock().unwrap();
+        let Some(t) = tx.as_ref() else { return false };
+        if text.len() > MAX_EVENT_FRAME_BYTES || self.queued.load(SeqCst).saturating_add(text.len()) > self.limit {
+            *tx = None;
+            return false;
+        }
+        self.queued.fetch_add(text.len(), SeqCst);
+        if t.try_send(text.to_string()).is_err() {
+            *tx = None;
+            return false;
+        }
+        true
+    }
+
+    /// one update left the queue
+    fn taken(&self, n: usize) {
+        let _ = self.queued.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |q| Some(q.saturating_sub(n)));
+    }
 }
 
 #[cfg(test)]
@@ -550,34 +731,27 @@ mod event_queue_tests {
     use super::*;
 
     #[test]
-    fn slow_progress_client_is_disconnected_instead_of_queuing_forever() {
-        let (sink, mut rx) = event_queue();
-        assert_eq!(rx.try_recv().unwrap(), "event: hello\ndata: {}\n\n");
-        let mut refused = false;
-        for _ in 0..64 {
-            if !sink("event: converter:progress\ndata: {}\n\n") { refused = true; break; }
-        }
-        assert!(refused, "a stalled browser must not retain every update of a long job");
-        while rx.try_recv().is_ok() {}
-        assert_eq!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected));
-        assert!(!sink("later"), "an overflowed connection stays closed");
-        let (oversized, _large_rx) = event_queue();
-        assert!(!oversized(&"x".repeat(1024 * 1024)), "one oversized frame cannot bypass the queue's byte bound");
-        let (fast, mut rx) = event_queue();
-        rx.try_recv().unwrap();
-        for _ in 0..1000 {
-            assert!(fast("progress"));
-            assert_eq!(rx.try_recv().unwrap(), "progress");
+    fn a_page_that_stops_reading_is_closed_not_buffered_forever() {
+        let (q, mut rx) = EventQueue::new(10);
+        assert!(q.push("12345"));
+        assert!(q.push("12345"));
+        assert!(!q.push("x"), "over the limit: closed");
+        assert!(!q.push(""), "stays closed");
+        assert_eq!(rx.try_recv().unwrap(), "12345");
+        assert_eq!(rx.try_recv().unwrap(), "12345");
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)), "the stream ends after what was queued");
+    }
+
+    #[test]
+    fn a_page_that_keeps_reading_keeps_its_stream() {
+        let (q, mut rx) = EventQueue::new(10);
+        for _ in 0..100 {
+            assert!(q.push("12345678"));
+            let t = rx.try_recv().unwrap();
+            q.taken(t.len());
         }
         drop(rx);
-        assert!(!fast("closed"));
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        self.conv.bridge.detach(&self.client);
-        *self.conv.streams.lock().unwrap() -= 1;
+        assert!(!q.push("1"), "the page went: closed");
     }
 }
 
@@ -593,13 +767,17 @@ pub async fn events(srv: Arc<Server>, a: ApiRaw) -> Res {
         *n += 1;
     }
     let client: String = a.ctx.query.get("client").map(|c| c.encode_utf16().take(64).collect::<Vec<u16>>()).map(|u| String::from_utf16_lossy(&u)).unwrap_or_default();
-    let (sink, rx) = event_queue();
-    conv.bridge.attach_events(&client, sink);
-    let guard = Stream { conv, client };
-    // (the stream ends when the page goes: the receiver is dropped, the bridge forgets the client)
-    let body = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
+    let (queue, rx) = EventQueue::new(MAX_QUEUED_BYTES);
+    queue.push("event: hello\ndata: {}\n\n");
+    let q = queue.clone();
+    let alive = conv.bridge.attach_events(&client, Box::new(move |text: &str| q.push(text)));
+    let guard = Stream { conv, client, alive };
+    // (the stream ends when the page goes: the receiver is dropped, the bridge forgets the client;
+    // or when the page stops reading: the queue overflows, closes, and the page reconnects)
+    let body = futures_util::stream::unfold((rx, queue, guard), |(mut rx, queue, guard)| async move {
         let text = rx.recv().await?;
-        Some((Ok::<_, std::convert::Infallible>(bytes::Bytes::from(text)), (rx, guard)))
+        queue.taken(text.len());
+        Some((Ok::<_, std::convert::Infallible>(bytes::Bytes::from(text)), (rx, queue, guard)))
     });
     axum::http::Response::builder()
         .status(200)
@@ -631,6 +809,13 @@ mod cheap_now_tests {
     use super::*;
 
     #[test]
+    fn only_a_job_that_replaces_the_originals_frees_space() {
+        let job = |mode: &str| json!({ "config": { "outputMode": mode }, "progressClips": 3, "counters": { "savedBytes": 900 } });
+        assert_eq!(freed(&job("replace")), (3.0, 900.0));
+        assert_eq!(freed(&job("separate")), (0.0, 0.0), "the originals stay on the share");
+    }
+
+    #[test]
     fn rates_that_cannot_be_read_are_not_cheap_and_are_said_once_until_they_can() {
         let db = Arc::new(crate::core::db::Db::memory().unwrap());
         let logger = crate::core::log::Logger::with("info", 100, true, None, 1);
@@ -644,5 +829,93 @@ mod cheap_now_tests {
         db.conn().execute_batch("CREATE TABLE gone (x); ALTER TABLE settings RENAME TO settings_kept; CREATE VIEW settings AS SELECT * FROM gone; DROP TABLE gone;").unwrap();
         cheap(90_000);
         assert_eq!(said(), 2, "again after it could be read");
+    }
+}
+
+#[cfg(test)]
+mod snapshot_order_tests {
+    use super::*;
+
+    #[test]
+    fn an_older_snapshot_delivered_late_is_dropped() {
+        let (mut j, mut other) = (None, None);
+        let snap = |r: i64| json!({ "id": "j", "state": if r < 9 { "verifying" } else { "completed" }, "revision": r });
+        assert!(take_newer(&mut j, &snap(8), true));
+        assert!(take_newer(&mut j, &snap(9), true), "the job's end");
+        assert!(!take_newer(&mut j, &snap(8), true), "the delayed 'verifying' after the end: it would reopen the row");
+        assert!(take_newer(&mut j, &snap(9), true), "the same revision again");
+        assert!(!take_newer(&mut j, &snap(9), false), "a startup summary must not erase live clip reasons");
+        assert!(!take_newer(&mut j, &snap(8), false), "a late startup listing must not reopen a terminal job");
+        assert!(take_newer(&mut j, &snap(10), true), "a retry runs it again");
+        assert!(take_newer(&mut other, &snap(1), true), "each job by itself");
+        assert!(take_newer(&mut j, &json!({ "id": "j" }), true), "no revision: taken as before");
+    }
+
+    #[test]
+    fn each_job_has_its_own_snapshot_lock() {
+        let revs: Mutex<HashMap<String, JobRev>> = Mutex::new(HashMap::new());
+        let get = |id: &str| job_rev(&revs, id);
+        let a = get("a");
+        let _held = a.lock().unwrap();
+        // (job a's snapshot is being mirrored: job b's is not held up, and a is the same lock again)
+        assert!(get("b").try_lock().is_ok(), "another job's lock is free");
+        assert!(get("a").try_lock().is_err(), "the same job's lock");
+    }
+}
+
+#[cfg(test)]
+mod slim_tests {
+    //! A live snapshot is slimmed from its Snap as slim did from the whole snapshot.
+    use super::*;
+    use crate::converter::service::{snap_tests as jobs, Snap};
+
+    fn reference_slim(s: &Value) -> Value {
+        let mut out = s.clone();
+        if s["items"].as_array().is_some_and(|a| !a.is_empty()) {
+            let (converted, skipped, failed) = counts(s);
+            let (clips, _) = job_progress(s);
+            out["items"] = json!([]);
+            out["itemCounts"] = json!({ "converted": converted, "skipped": skipped, "failed": failed });
+            out["progressClips"] = json!(clips);
+            let result = activity_result(s, &Value::Null, None);
+            for k in ["itemKeptCounts", "itemFolderWaitCount"] {
+                if let Some(v) = result.get(k) { out[k] = v.clone(); }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn run_summary_live_snap_carries_kept_and_waiting_reasons_into_activity() {
+        let m = jobs::job("kept-and-waiting", 600);
+        let full = jobs::reference_public_snapshot(&m);
+        let want = activity_result(&full, &Value::Null, None);
+        assert!(want["itemKeptCounts"]["too-short"].as_u64().unwrap() > 0);
+        assert!(want["itemFolderWaitCount"].as_u64().unwrap() > 0);
+        let snap = slim_snap(&Snap::of(&m));
+        assert_eq!(snap["items"], json!([]));
+        assert_eq!(activity_result(&snap, &Value::Null, None), want);
+        assert_eq!(slim(&full), snap);
+        assert_eq!(slim(&snap), snap);
+    }
+
+    #[test]
+    fn slim_keeps_what_it_kept() {
+        for n in [0, 3, 300] {
+            let m = jobs::job(&format!("slim-{n}"), n);
+            let full = jobs::reference_public_snapshot(&m);
+            let want = reference_slim(&full);
+            let text = serde_json::to_string(&want).unwrap();
+            assert_eq!(serde_json::to_string(&slim(&full)).unwrap(), text, "{n} clips");
+            let from_snap = slim_snap(&Snap::of(&m));
+            assert_eq!(serde_json::to_string(&from_snap).unwrap(), text, "{n} clips");
+            // what on_snapshot reads of a live snapshot is the same slimmed
+            assert_eq!(job_progress(&from_snap), job_progress(&full));
+            assert_eq!(counts(&from_snap), counts(&full));
+            assert_eq!(serde_json::to_string(&slim(&from_snap)).unwrap(), text);
+        }
+        for odd in [json!(null), json!({ "items": 3 }), json!({ "items": [], "itemCounts": { "converted": 2 }, "progressClips": 7 }), json!({ "a": 1, "items": [{ "kind": "video", "state": "completed" }], "b": 2, "itemCounts": 1 })] {
+            assert_eq!(serde_json::to_string(&slim(&odd)).unwrap(), serde_json::to_string(&reference_slim(&odd)).unwrap());
+        }
     }
 }

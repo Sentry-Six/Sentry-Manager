@@ -377,7 +377,7 @@ impl App {
         // (files the Recycle Bin moved in this source while this scan walked are not put back)
         let moved: HashSet<String> = std::mem::take(&mut *lock.moved.lock().unwrap()).into_iter().filter(|(s, _)| *s == key).map(|(_, r)| r).collect();
         if !moved.is_empty() {
-            res.files.retain(|f| !moved.contains(&f.rel));
+            res.files.retain(|f| !moved.contains(f.rel.as_str()));
         }
         // (the mounts footage is on, and all mounts here, noted for the next scans)
         let found_on = self.footage_mounts(&v.root, &res.files);
@@ -423,6 +423,8 @@ impl App {
             self.jobs.submit(format!("codecs:{vid}"), Priority::Normal, move || app.probe_codecs(&id));
         }
         footage::integrity::resume(self, vid);
+        // (the scan's earlier file list goes once the last answer made with it is out)
+        crate::core::trim::soon();
         Ok(entry)
     }
 
@@ -569,8 +571,8 @@ impl App {
         let lock = self.footage.scan_lock(vid);
         let writing = lock.writing.lock().unwrap();
         let Some(root) = self.vehicle(vid).filter(|v| v.source_key() == source).map(|v| v.root) else { return };
-        let away: HashSet<&String> = gone.iter().filter(|rel| matches!(file_at(&root, rel), Ok(false))).collect();
-        self.rebuild_locked(vid, writing, |e| (e.root == source).then(|| e.file_list.iter().filter(|f| !away.contains(&f.rel)).cloned().collect()));
+        let away: HashSet<&str> = gone.iter().filter(|rel| matches!(file_at(&root, rel), Ok(false))).map(String::as_str).collect();
+        self.rebuild_locked(vid, writing, |e| (e.root == source).then(|| e.file_list.iter().filter(|f| !away.contains(f.rel.as_str())).cloned().collect()));
     }
 
     fn rebuild_by(&self, vid: &str, files: impl FnOnce(&VehicleState) -> Option<Vec<FileEntry>>) {
@@ -662,7 +664,12 @@ impl App {
     }
 
     fn codec_map(&self, vid: &str, list: &Arc<FileList>) -> Codecs {
-        Codecs::new(list.clone(), self.catalog.codecs(vid).map(|m| m.into_iter().map(|(rel, (_, _, c))| (rel, c)).collect::<Vec<_>>()).unwrap_or_default())
+        // (the rows as they are read; none when they cannot all be read, as codecs() fails)
+        let mut codecs = Codecs::none(list.clone());
+        match self.catalog.each_codec(vid, |rel, _, _, c| codecs.set(rel, c)) {
+            Ok(()) => codecs,
+            Err(_) => Codecs::none(list.clone()),
+        }
     }
 
     /// Read the codec of every clip that is new or changed since it was last read; forget clips that are gone.
@@ -673,12 +680,14 @@ impl App {
         for _ in 0..4 {
             let list = self.state.read().unwrap().get(vid).map(|e| e.file_list.clone());
             let Some(list) = list else { return };
-            let known = self.catalog.codecs(vid).unwrap_or_default();
-            let gone: Vec<String> = known.keys().filter(|r| !list.contains_key(r)).cloned().collect();
+            let known = KnownCodecs::read(&self.catalog, vid, &list);
+            let gone: Vec<String> = known.gone.iter().map(|(rel, ..)| rel.clone()).collect();
             let todo: Vec<&FileEntry> = list
                 .iter()
-                .filter(|f| f.kind == footage::Kind::Clip && f.rel.to_lowercase().ends_with(".mp4"))
-                .filter(|f| known.get(&f.rel).is_none_or(|(s, m, _)| *s != f.size || *m != f.mtime_ms))
+                .enumerate()
+                .filter(|(_, f)| f.kind == footage::Kind::Clip && f.rel.to_lowercase().ends_with(".mp4"))
+                .filter(|(i, f)| known.read[*i].is_none_or(|(s, m)| s != f.size || m != f.mtime_ms))
+                .map(|(_, f)| f)
                 .collect();
             let save = |rows: &[(String, u64, f64, Option<String>)], gone: &[String]| match self.catalog.update_codecs(vid, rows, gone) {
                 Ok(()) => true,
@@ -693,11 +702,11 @@ impl App {
                 most_codec_checks(),
                 &slots,
                 crate::catalog::BATCH,
-                |f| mp4::video_codec(&v.root.join(&f.rel)).ok().map(|c| (f.rel.clone(), f.size, f.mtime_ms, c)),
+                |f| mp4::video_codec(&v.root.join(&f.rel)).ok().map(|c| (f.rel.to_string(), f.size, f.mtime_ms, c)),
                 |rows| save(rows, &[]),
             );
             let (codecs, known) = if n_read == 0 && gone.is_empty() {
-                (Codecs::new(list.clone(), known.into_iter().map(|(rel, (_, _, c))| (rel, c))), None)
+                (known.codecs, None)
             } else {
                 save(&rest, &gone);
                 // (a save that failed after committing some of its 1,000-row chunks still changed the
@@ -708,7 +717,7 @@ impl App {
             // a newer list: the rows forgotten for this one that it still holds come back first
             let back: Option<Vec<_>> = match self.state.write().unwrap().get_mut(vid) {
                 Some(e) if !Arc::ptr_eq(&e.file_list, &list) => Some(
-                    known.map_or_else(Vec::new, |k| gone.iter().filter(|r| e.file_list.contains_key(r)).filter_map(|r| k.get(r).map(|(s, m, c)| (r.clone(), *s, *m, c.clone()))).collect()),
+                    known.map_or_else(Vec::new, |k| k.gone.into_iter().filter(|(r, ..)| e.file_list.contains_key(r)).collect()),
                 ),
                 Some(e) => {
                     e.codecs = Arc::new(codecs);
@@ -727,6 +736,30 @@ impl App {
             self.core.announce("inventory");
         }
         // (the speed index is the viewer area's: speeds in the Node server's day files)
+    }
+}
+
+/// The clip codecs the catalog has (catalog.codecs()), by the places of their files in a file list:
+/// what was read of each (size, mtime), the codecs, and the rows of files not in the list.
+struct KnownCodecs {
+    read: Vec<Option<(u64, f64)>>,
+    codecs: Codecs,
+    gone: Vec<(String, u64, f64, Option<String>)>,
+}
+
+impl KnownCodecs {
+    /// None known when the rows cannot all be read (as catalog.codecs() fails).
+    fn read(catalog: &crate::catalog::Catalog, vid: &str, list: &Arc<FileList>) -> KnownCodecs {
+        let none = || KnownCodecs { read: vec![None; list.len()], codecs: Codecs::none(list.clone()), gone: Vec::new() };
+        let mut k = none();
+        let read = catalog.each_codec(vid, |rel, size, m, c| match list.position(rel) {
+            Some(i) => {
+                k.read[i] = Some((size, m));
+                k.codecs.set_at(i, c);
+            }
+            None => k.gone.push((rel.to_string(), size, m, c.map(String::from))),
+        });
+        if read.is_ok() { k } else { none() }
     }
 }
 

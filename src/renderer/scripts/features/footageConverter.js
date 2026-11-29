@@ -119,6 +119,11 @@ function apiError(code, details) {
     return error;
 }
 
+// Cancel failures that are about the connection or the moment, not the job:
+// these never lead to the offer to set the job aside.
+const CANCEL_NOT_JOB_FAULT = new Set(['NETWORK_ERROR', 'SIGNED_OUT', 'JOB_ACTIVE', 'SERVICE_SHUTDOWN', 'CANCELLED', 'CONVERTER_STARTING']);
+export const cancelFailureOffersDiscard = (code) => !CANCEL_NOT_JOB_FAULT.has(code);
+
 function unwrap(result) {
     if (result && typeof result === 'object' && Object.prototype.hasOwnProperty.call(result, 'ok')) {
         if (result.ok === true) return result.value;
@@ -2085,6 +2090,20 @@ function createFootageConverterController(options = {}) {
         setText(elements.autoStatus, text);
     }
 
+    // The automatic-conversion status is polled only while the page is shown:
+    // a host that puts the page away (setVisible(false)) stops the poll, and
+    // showing it again reads the status at once and starts the poll again.
+    let autoReady = false;
+    let autoPaused = false;
+    function startAutoPoll() {
+        if (autoTimer || autoPaused || !autoReady) return;
+        autoTimer = setInterval(() => { void refreshAuto(); }, options.autoPollMs || 30_000);
+    }
+    function stopAutoPoll() {
+        if (autoTimer) clearInterval(autoTimer);
+        autoTimer = null;
+    }
+
     async function refreshAuto() {
         if (typeof api.getConverterAuto !== 'function') return;
         try {
@@ -2273,8 +2292,17 @@ function createFootageConverterController(options = {}) {
             if (next) applySnapshot(next, next.revision);
             return;
         } catch (error) {
-            if (typeof api.discardConverterJob !== 'function') {
+            // Only a job the server could not end is offered for setting aside:
+            // a lost connection, a sign-out or a busy job says nothing about the
+            // job itself (the cancel may still be finishing on the server).
+            if (typeof api.discardConverterJob !== 'function' || !cancelFailureOffersDiscard(error?.code)) {
                 notify(describeError(error), { type: 'error' });
+                if (error?.code === 'NETWORK_ERROR' && typeof api.getCurrentConverterJob === 'function') {
+                    try {
+                        const current = unwrap(await api.getCurrentConverterJob());
+                        if (current) applySnapshot(current, current.revision);
+                    } catch { /* the live updates show it when the server answers */ }
+                }
                 return;
             }
         }
@@ -2425,7 +2453,8 @@ function createFootageConverterController(options = {}) {
         }
         await refreshAuto();
         if (typeof api.getConverterAuto === 'function' && options.autoPollMs !== 0) {
-            autoTimer = setInterval(() => { void refreshAuto(); }, options.autoPollMs || 30_000);
+            autoReady = true;
+            startAutoPoll();
         }
         try {
             updateCapabilities(unwrap(await api.getConverterCapabilities()));
@@ -2444,7 +2473,19 @@ function createFootageConverterController(options = {}) {
             if (!initPromise) initPromise = initialize();
             return initPromise;
         },
-        setVisible(nextVisible) { visible = Boolean(nextVisible); },
+        setVisible(nextVisible) {
+            visible = Boolean(nextVisible);
+            if (!visible) {
+                autoPaused = true;
+                stopAutoPoll();
+                return;
+            }
+            const resumed = autoPaused;
+            autoPaused = false;
+            if (!autoReady || autoTimer) return;
+            if (resumed) void refreshAuto();
+            startAutoPoll();
+        },
         /** The devices again (see loadDevices): 'reload' when the page must start over. */
         refreshDevices() {
             return initialized ? loadDevices({ again: true }).catch(() => undefined) : Promise.resolve(undefined);
@@ -2452,8 +2493,8 @@ function createFootageConverterController(options = {}) {
         get visible() { return visible; },
         get snapshot() { return snapshot; },
         destroy() {
-            if (autoTimer) clearInterval(autoTimer);
-            autoTimer = null;
+            autoReady = false;
+            stopAutoPoll();
             unsubscribe?.();
             unsubscribe = null;
             unsubscribeLanguage?.();

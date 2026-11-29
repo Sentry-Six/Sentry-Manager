@@ -37,6 +37,7 @@ const ERRORS = {
   CONVERTER_STARTING: 'The converter is still starting. Try again in a moment.',
   RECOVERY_REQUIRED: 'This job stopped in the middle of replacing a file. Resume it so it can finish safely.',
   NETWORK_ERROR: 'Can’t reach the server.',
+  TIMEOUT: 'The server took too long to answer.',
   CANCELLED: 'Cancelled.'
 };
 export function explain(err) {
@@ -138,7 +139,8 @@ function open() {
     if (es.readyState !== EventSource.CLOSED) return;
     live.es = null;
     live.subscribed = false;
-    if (live.listeners.size || live.bench.size) setTimeout(open, live.retry);
+    // (asked again when the wait is over: the page that followed may have been left meanwhile)
+    if (live.listeners.size || live.bench.size) setTimeout(() => { if (live.listeners.size || live.bench.size) open(); }, live.retry);
     live.retry = Math.min(live.retry * 2, 30000);
   });
 }

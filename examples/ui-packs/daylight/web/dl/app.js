@@ -175,7 +175,11 @@ async function render() {
   try {
     mod = await ROUTES[route].load();
   } catch (err) {
-    view.innerHTML = `<div class="page"><div class="note note-bad">${icon('alert')}<span>This page couldn’t load: ${esc(err.message)}</span></div></div>`;
+    // a page left before its code arrived leaves the next page alone
+    if (seq !== current.seq) return;
+    view.innerHTML = `<div class="page"><div class="note note-bad">${icon('alert')}<span>This page couldn’t load: ${esc(err.message)}</span></div><p style="margin-top:16px"><button class="btn" type="button" id="retry">Reload the page</button></p></div>`;
+    // (the browser keeps a module that failed to load as failed: only a reload fetches it again)
+    $('#retry')?.addEventListener('click', () => location.reload());
     return;
   }
   if (seq !== current.seq) return;
@@ -201,11 +205,29 @@ async function render() {
 window.addEventListener('hashchange', render);
 
 // ---------- live updates ----------
+async function onTopics(topics) {
+  // every topic for the shared Viewer parts too (web/viewerExtras.js: "Car data in the Viewer")
+  window.dispatchEvent(new CustomEvent('sentry:changed', { detail: { topics } }));
+  const jobs = [];
+  if (topics.some((t) => ['vehicles', 'inventory', 'bin'].includes(t))) jobs.push(loadVehicles().catch(() => {}));
+  if (topics.includes('notifications')) jobs.push(loadNotes().catch(() => {}));
+  if (topics.includes('jobs')) jobs.push(loadJobs().catch(() => {}));
+  await Promise.all(jobs);
+  updateBadges();
+  emit('topics', topics);
+}
 function connect() {
   let retry = 1000;
+  // the server keeps no replay: every reconnect after the first (the
+  // browser's own, or the one below) catches up once on what was missed
+  let opened = false;
   const open = () => {
     const es = new EventSource('/api/events');
-    es.addEventListener('open', () => { retry = 1000; });
+    es.addEventListener('open', () => {
+      retry = 1000;
+      if (opened) onTopics(['vehicles', 'inventory', 'notifications', 'bin', 'jobs']);
+      opened = true;
+    });
     es.addEventListener('changed', async (e) => {
       let topics = [];
       try { topics = JSON.parse(e.data).topics || []; } catch { return; }
@@ -213,15 +235,7 @@ function connect() {
         location.reload();
         return;
       }
-      // every topic for the shared Viewer parts too (web/viewerExtras.js: "Car data in the Viewer")
-      window.dispatchEvent(new CustomEvent('sentry:changed', { detail: { topics } }));
-      const jobs = [];
-      if (topics.some((t) => ['vehicles', 'inventory', 'bin'].includes(t))) jobs.push(loadVehicles().catch(() => {}));
-      if (topics.includes('notifications')) jobs.push(loadNotes().catch(() => {}));
-      if (topics.includes('jobs')) jobs.push(loadJobs().catch(() => {}));
-      await Promise.all(jobs);
-      updateBadges();
-      emit('topics', topics);
+      await onTopics(topics);
     });
     es.addEventListener('error', () => {
       if (es.readyState !== EventSource.CLOSED) return;
@@ -274,7 +288,12 @@ document.addEventListener('error', (e) => {
   view.innerHTML = '<div class="page"><div class="loading"><span class="spin"></span><span>Getting things ready…</span></div></div>';
   try {
     const [settings] = await Promise.all([api('/api/settings').catch(() => null), loadVehicles(), loadNotes(), loadJobs()]);
-    if (settings?.appearance?.reduceEffects) document.documentElement.classList.add('calm');
+    // the server's value wins over this browser's copy (theme.js applies that before the first paint)
+    if (settings?.appearance) {
+      const calm = Boolean(settings.appearance.reduceEffects);
+      document.documentElement.classList.toggle('calm', calm);
+      store.set('calm', calm);
+    }
     clockPref.h24 = Boolean(settings?.appearance?.clock24);
     state.power = settings?.power || null;
   } catch (err) {

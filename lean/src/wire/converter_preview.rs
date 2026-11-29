@@ -143,7 +143,7 @@ fn pick_clips_with(inv: &Inventory<'_>, vehicle_tz: &str, exclude: &[String], wa
         if cancel.load(Ordering::SeqCst) { return Vec::new(); }
         if checked == 8 { break; }
         let day = &inv.state.file_list.get(rel).unwrap().day;
-        let speeds = days.entry(day.clone()).or_insert_with(|| index.day(&inv.vehicle.id, day).into_iter().collect());
+        let speeds = days.entry(day.to_string()).or_insert_with(|| index.day(&inv.vehicle.id, day).into_iter().collect());
         let Some(speeds) = speeds.get(rel).and_then(Value::as_array) else { continue };
         // The speed index's values are metres/second, not km/h.
         let Some(second) = speeds.iter().position(|s| s.as_f64().is_some_and(|s| s.is_finite() && s > 10.0 / 3.6)) else { continue };
@@ -208,7 +208,7 @@ mod tests {
             self.0.scan();
             let list = self.0.ctx.files.lock().unwrap()["v1"].clone();
             let codecs = Codecs::new(list.clone(), list.iter().filter(|f| f.kind == crate::footage::Kind::Clip)
-                .map(|f| (f.rel.clone(), crate::mp4::video_codec(&self.0.root.join(&f.rel)).unwrap())));
+                .map(|f| (f.rel.to_string(), crate::mp4::video_codec(&self.0.root.join(&f.rel)).unwrap())));
             let v = folder_vehicle("v1", "Synthetic car", "America/New_York", self.0.root.clone());
             let state = VehicleState { recordings: self.0.ctx.recs.lock().unwrap()["v1"].clone(), codecs: Arc::new(codecs),
                 file_list: list, scanned: true, root: v.source_key(), ..Default::default() };
@@ -220,7 +220,7 @@ mod tests {
             let mut days = std::collections::BTreeMap::<String, serde_json::Map<String, Value>>::new();
             for (rel, speeds, stale) in entries {
                 let f = list.get(rel).unwrap();
-                days.entry(f.day.clone()).or_default().insert(rel.to_string(),
+                days.entry(f.day.to_string()).or_default().insert(rel.to_string(),
                     json!([f.size + u64::from(*stale), crate::viewer::js::js_round(f.mtime_ms), speeds, null]));
             }
             for (day, data) in days {
@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(ids(&select(&v, &st, None, &[], 2)), [good.clone()]);
         // A stale H.264 catalog entry must not admit an already converted source.
         let stale = VehicleState { codecs: Arc::new(Codecs::new(st.file_list.clone(), st.file_list.iter()
-            .map(|f| (f.rel.clone(), Some("h264".into()))))), ..st.clone() };
+            .map(|f| (f.rel.to_string(), Some("h264".into()))))), ..st.clone() };
         assert_eq!(ids(&select(&v, &stale, None, &[], 2)), [good]);
         let unknown = VehicleState { codecs: Arc::new(Codecs::default()), ..st };
         assert!(select(&v, &unknown, None, &[], 2).is_empty());
@@ -1089,7 +1089,7 @@ mod channel_tests {
         h.previews.progress = Arc::new(move |e| { if let Some(b) = weak.upgrade() { b.preview_progress(e); } });
         bridge.mount_previews(Arc::new(h.previews.clone()));
         let stream = Arc::new(Mutex::new(String::new())); let sink = stream.clone();
-        bridge.attach_events("preview-test", Box::new(move |text| { sink.lock().unwrap().push_str(text); true }));
+        let alive = bridge.attach_events("preview-test", Box::new(move |text| { sink.lock().unwrap().push_str(text); true }));
         assert_eq!(bridge.invoke("subscribeProgress", None, Some("preview-test"))["ok"], true);
         let answer = bridge.invoke("previewStart", Some(json!({"vehicleId":"car", "levels":["med"]})), None);
         assert_eq!(answer["ok"], true); let id = answer["value"].clone();
@@ -1102,7 +1102,7 @@ mod channel_tests {
         let id = bridge.invoke("previewStart", Some(json!({"vehicleId":"car"})), None)["value"].clone();
         h.until(&id, "running");
         assert_eq!(bridge.invoke("previewCancel", Some(id.clone()), None)["ok"], true);
-        h.until(&id, "cancelled"); bridge.detach("preview-test");
+        h.until(&id, "cancelled"); bridge.detach("preview-test", &alive);
     }
     #[test]
     fn waits_behind_conversion() {

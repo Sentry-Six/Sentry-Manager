@@ -41,15 +41,15 @@ fn input_of(i: &Value) -> (Files, Input<'static>) {
     for x in i["files"].as_array().unwrap() {
         let rel = x["rel"].as_str().unwrap().to_string();
         files.push(FileEntry {
-            rel,
+            rel: rel.into(),
             size: x["size"].as_f64().unwrap_or(0.0) as u64,
             mtime_ms: f(&x["mtimeMs"]),
             ctime_ms: f(&x["ctimeMs"]),
             birthtime_ms: f(&x["birthtimeMs"]),
             kind: if x["kind"] == json!("clip") { Kind::Clip } else { Kind::Asset },
             typ: leak(x["type"].as_str().unwrap_or("")),
-            day: x["day"].as_str().unwrap_or("").to_string(),
-            camera: x["camera"].as_str().map(String::from),
+            day: x["day"].as_str().unwrap_or("").into(),
+            camera: x["camera"].as_str().map(Into::into),
             event_id: None,
         });
     }

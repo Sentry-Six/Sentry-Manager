@@ -237,6 +237,9 @@ impl Service {
                     let base = Self::ownership_for(rt, item_id).unwrap_or_else(|| own.clone());
                     Self::set_ownership(rt, item_id, Some(compose(&base, &json!({}), &keys)));
                 } else {
+                    // (a kept file is never silent: say which clip and which of its files)
+                    let rel = m.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string)).unwrap_or_default();
+                    super::log_line(format!("[CONVERTER] Cleanup kept the files of clip {rel:?} ({} {item_id}): {}", m.id(), r.cleanup_pending.join(", ")));
                     let base = Self::ownership_for(rt, item_id).unwrap_or_default();
                     let mut incoming = result_own.to_value();
                     if !r.clear_owned_keys.is_empty() {
@@ -599,18 +602,29 @@ impl Service {
             if stopped(rt) {
                 return false;
             }
+            // a clip passed over: the clips found before it still go to the workers on time
+            // (the same batches' rule as after a clip found, by the time since the last one)
+            let mut passed = |pending: &mut Vec<Value>, pending_work: &mut usize, last_flush: &mut i64| -> bool {
+                if *pending_work > 0 && self.discovery_due(rt, pending.len(), *last_flush, *pending_work) {
+                    if let Err(e) = flush(pending, pending_work, last_flush) {
+                        failure = Some(e);
+                        return false;
+                    }
+                }
+                true
+            };
             if let Some(after) = &resume_after {
                 if super::super::scanner::compare_scan_paths(d.value["relativePath"].as_str().unwrap_or(""), after, &order) != std::cmp::Ordering::Greater {
-                    return true;
+                    return passed(&mut pending, &mut pending_work, &mut last_flush);
                 }
             }
             let key = identity(&d.value);
             if known.contains(&key) {
-                return true;
+                return passed(&mut pending, &mut pending_work, &mut last_flush);
             }
             if let Some(skip) = &self.0.o.skip_discovered {
                 if skip(&config, &d.value) {
-                    return true;
+                    return passed(&mut pending, &mut pending_work, &mut last_flush);
                 }
             }
             if known.len() >= self.0.o.job_clip_limit {

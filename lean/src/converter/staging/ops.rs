@@ -519,6 +519,14 @@ impl Tx {
             persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::RollbackStarted).artifact(persisted.as_ref()))?;
             // stopped between linking the backup and the rename over the original
             self.drop_backup_alias(&source, &backup)?;
+            // the copy at the original's name and the original gone from its backup name: a
+            // removal of the backup stopped, or refused and not put back, after it renamed the
+            // original to its quarantine name. The original goes back to its backup name first.
+            // (also when the original's name is empty: the original is never given up while a
+            // quarantine name of it is left)
+            if lstat_or_none(&backup)?.is_none() && !lstat_or_none(&source)?.is_some_and(|ss| is_original_at(&ss, arts.get("replacementBackup"), arts.get("replacementCandidate"))) {
+                self.restore_quarantined(&backup, arts.get("replacementBackup"))?;
+            }
             if let (Some(bm), Some(e)) = (arts.get("replacementBackup"), op.expected_source.as_ref()) {
                 self.drop_split_backup(&source, &backup, bm, e)?;
             }
@@ -553,6 +561,24 @@ impl Tx {
                     arts.shift_remove("replacementBackup");
                 }
             } else {
+                // no backup name: the file at the original's name must be the original (the
+                // backup's file when one was made; never the copy), or the records stay
+                match lstat_or_none(&source)? {
+                    Some(ss) if !is_original_at(&ss, arts.get("replacementBackup"), arts.get("replacementCandidate")) => {
+                        // The mover may have split the two original links before rollback.
+                        // An earlier attempt may already have removed the proven backup.
+                        let bm = arts.get("replacementBackup").filter(|b| backup_made(Some(b)) && b.path == backup);
+                        let e = op.expected_source.as_ref().filter(|e| bm.is_some_and(|b| b.size == Some(e.size) && b.sha256.as_ref() == Some(&e.sha256)))
+                            .ok_or_else(|| txe("ROLLBACK_FAILED"))?;
+                        if matches_identity(arts.get("replacementCandidate"), &ss) {
+                            return Err(txe("ROLLBACK_FAILED"));
+                        }
+                        self.prove_single_copy(&source, e.size, &e.sha256, "ROLLBACK_FAILED", None)?;
+                    }
+                    // the backup was made and neither name holds it now: its record is kept
+                    None if backup_made(arts.get("replacementBackup")) => return Err(txe("ROLLBACK_FAILED")),
+                    _ => {}
+                }
                 paths.shift_remove("replacementBackup");
                 arts.shift_remove("replacementBackup");
             }
@@ -779,12 +805,26 @@ impl Tx {
             }
             let pend: Vec<String> = if source_removed { vec![] } else { vec!["replacementCandidate".into()] };
             persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::CandidatePromoted).artifact(Some(artifact)).pending(&pend))?;
-            if op.verify_readable.is_some() {
-                self.validate_readable(source, artifact, op.verify_readable, "FINAL_VALIDATION_FAILED")?;
-                persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::FinalValidated).artifact(Some(artifact)))?;
-            }
+            // the clip now at the original's name is read in full before the original goes
+            // (as a separate-folder publication and recovery always do)
+            self.validate_readable(source, artifact, op.verify_readable, "FINAL_VALIDATION_FAILED")?;
+            persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::FinalValidated).artifact(Some(artifact)))?;
             let ef = if source_removed { arts.get("replacementCandidate").cloned() } else { None };
-            self.remove_replacement_backup(backup, arts.get("replacementBackup"), source, artifact, ef.as_ref(), quick.as_ref().and_then(|q| q.mtime_ns.as_deref()), backup_mtime.as_deref())?;
+            if let Err(e) = self.remove_replacement_backup(backup, arts.get("replacementBackup"), source, artifact, ef.as_ref(), quick.as_ref().and_then(|q| q.mtime_ns.as_deref()), backup_mtime.as_deref()) {
+                // the original already gone (removed, then its folder not synced): the validated
+                // copy is the clip now, never rolled back over a missing original
+                if matches!(lstat_or_none(backup), Ok(None)) && self.find_quarantined(backup, arts.get("replacementBackup")).is_ok_and(|q| q.is_empty()) {
+                    paths.shift_remove("replacementBackup");
+                    arts.shift_remove("replacementBackup");
+                    // (the copy's own name went with its promotion, as on success)
+                    if !arts.get("replacementCandidate").is_some_and(|m| m.state == ArtifactState::CleanupPending) {
+                        paths.shift_remove("replacementCandidate");
+                        arts.shift_remove("replacementCandidate");
+                    }
+                    backup_deleted = true;
+                }
+                return Err(e);
+            }
             paths.shift_remove("replacementBackup");
             arts.shift_remove("replacementBackup");
             backup_deleted = true;
@@ -949,4 +989,19 @@ impl Tx {
         }
         Ok(Saved { final_path: p.destination.clone(), output_bytes: p.artifact.size, phase: None, owned_paths: paths, owned_artifacts: arts, cleanup_pending: pending })
     }
+}
+
+/// The file at the original's name after a rollback with no backup name left is the original:
+/// the backup's own file when the backup was made (a rename or a link keeps it), otherwise
+/// anything but the copy.
+fn is_original_at(st: &fs::Metadata, backup: Option<&Meta>, candidate: Option<&Meta>) -> bool {
+    if backup_made(backup) {
+        return matches_identity(backup, st);
+    }
+    !matches_identity(candidate, st)
+}
+
+/// The backup record names a file that was made (its identity recorded).
+fn backup_made(backup: Option<&Meta>) -> bool {
+    backup.is_some_and(|b| b.state != ArtifactState::Intent && b.device.is_some() && b.inode.is_some())
 }

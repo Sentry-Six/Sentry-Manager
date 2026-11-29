@@ -134,13 +134,22 @@ pub struct Vehicles {
     unread: std::sync::atomic::AtomicBool,
 }
 
-/// Refused when `root` overlaps the footage of one of `list` (other than `ignore`).
+/// real_or, giving up after a moment on a share that does not answer (the path as written then)
+fn real_soon(p: &Path) -> PathBuf {
+    let q = p.to_path_buf();
+    super::share::with_timeout(std::time::Duration::from_secs(3), "Resolving the folder", move || std::fs::canonicalize(&q)).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Refused when `root` overlaps the footage of one of `list` (other than `ignore`), as
+/// written or as it really is (a symlink to another vehicle's folder is that folder).
 fn overlap(list: &[Vehicle], root: &Path, ignore: Option<&str>) -> Res<()> {
+    let root_real = real_soon(root);
     for v in list {
         if Some(v.id.as_str()) == ignore {
             continue;
         }
-        if is_inside(root, &v.root) || is_inside(&v.root, root) {
+        let v_real = real_soon(&v.root);
+        if [(root, v.root.as_path()), (root_real.as_path(), v_real.as_path())].iter().any(|(a, b)| is_inside(a, b) || is_inside(b, a)) {
             return Err(bad(format!("That folder overlaps the footage of {} ({}).", v.name, v.root.display())));
         }
     }
@@ -515,6 +524,134 @@ impl Vehicles {
     }
 }
 
+/// vehicleForReal, then vehicleForPath: the vehicle of `list` that `p` is in, found by each
+/// share's real folder first (a converter job's sourceRoot and a confined path are real paths,
+/// while a vehicle's root may go through a symlink), then by the folder it is named by; with
+/// the root it matched.
+pub fn vehicle_in(list: Vec<Vehicle>, p: &Path) -> Option<(Vehicle, PathBuf)> {
+    let abs = super::safe_fs::resolve(p);
+    let real = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+    let reals: Vec<PathBuf> = list.iter().map(|v| std::fs::canonicalize(&v.root).unwrap_or_else(|_| v.root.clone())).collect();
+    if let Some(i) = reals.iter().position(|r| is_inside(&real, r)) {
+        let root = reals[i].clone();
+        return list.into_iter().nth(i).map(|v| (v, root));
+    }
+    list.into_iter().find(|v| is_inside(&abs, &v.root)).map(|v| {
+        let root = v.root.clone();
+        (v, root)
+    })
+}
+
+/// How long a vehicle folder's real path is kept before it is looked up again.
+const REAL_ROOT_KEEP: std::time::Duration = std::time::Duration::from_secs(300);
+/// The longest one look-up of a vehicle folder's real path may wait on its share.
+const REAL_ROOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Each vehicle folder's real path as last found (None: no answer yet; Some(None): it could not
+/// be found), when it was looked up, and the flag that keeps a look-up stuck on a hung share
+/// from being started twice.
+type RealRoots = HashMap<PathBuf, (Option<Option<PathBuf>>, Option<std::time::Instant>, Arc<std::sync::atomic::AtomicBool>)>;
+
+fn real_roots() -> &'static Mutex<RealRoots> {
+    static R: OnceLock<Mutex<RealRoots>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The real path of a vehicle folder without waiting long on its share: a recent answer is kept;
+/// a share that is not healthy is not asked (its last answer stands); otherwise one look-up at a
+/// time, given REAL_ROOT_WAIT, and a share that does not answer keeps its last answer.
+/// None: its share has not answered yet, so it is not known.
+fn real_root(root: &Path, healthy: bool) -> Option<Option<PathBuf>> {
+    let now = std::time::Instant::now();
+    let busy = {
+        let mut m = real_roots().lock().unwrap();
+        let e = m.entry(root.to_path_buf()).or_insert_with(|| (None, None, Arc::new(std::sync::atomic::AtomicBool::new(false))));
+        if !healthy {
+            // (a folder not found earlier may only be out of reach now: not known, not "nowhere")
+            return e.0.clone().filter(Option::is_some);
+        }
+        if e.1.is_some_and(|t| now.duration_since(t) < REAL_ROOT_KEEP) {
+            return e.0.clone();
+        }
+        e.2.clone()
+    };
+    let r = root.to_path_buf();
+    let found = super::share::with_timeout_one(&busy, REAL_ROOT_WAIT, "Finding a vehicle folder's real path", move || std::fs::canonicalize(r));
+    let mut m = real_roots().lock().unwrap();
+    let e = m.get_mut(root)?;
+    keep_real_root(&mut e.0, &mut e.1, found, std::time::Instant::now());
+    e.0.clone()
+}
+
+/// The real path of a vehicle folder as `real_root` finds it (kept, and never asked of a share
+/// `healthy` says is not answering); None when it is not known or not there.
+pub fn real_root_quick(root: &Path, healthy: bool) -> Option<PathBuf> {
+    real_root(root, healthy).flatten()
+}
+
+/// How soon a vehicle folder whose share gave an error (not a definite answer) is asked again.
+const REAL_ROOT_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Keeps one look-up's answer: a real path, or that the folder is not there (NotFound or
+/// NotADirectory), for REAL_ROOT_KEEP. Any other error (timed out, EIO, EHOSTDOWN, ESTALE, a
+/// thread that could not start) is no answer: the last answer stands, and the folder is asked
+/// again after REAL_ROOT_RETRY.
+fn keep_real_root(answer: &mut Option<Option<PathBuf>>, asked: &mut Option<std::time::Instant>, found: std::io::Result<PathBuf>, now: std::time::Instant) {
+    use std::io::ErrorKind;
+    match found {
+        Ok(real) => {
+            *answer = Some(Some(real));
+            *asked = Some(now);
+        }
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            *answer = Some(None);
+            *asked = Some(now);
+        }
+        Err(_) => *asked = now.checked_sub(REAL_ROOT_KEEP - REAL_ROOT_RETRY),
+    }
+}
+
+/// vehicle_in for a converter job's sourceRoot (a real path) where nothing may wait on a share
+/// (a job's snapshot, under the job's own lock): the folder it is named by first, with no disk
+/// read, then each vehicle folder's real path as `real_root` finds it, asked only of a share
+/// `healthy` says is answering. (Two vehicles never share or nest in each other's folders, so
+/// the order does not change which vehicle is found.) Err: it is in none of the vehicles whose
+/// real folder is known, and the share of another has not answered yet, so it is not known
+/// (the caller looks again later rather than count the job as in no vehicle).
+pub fn vehicle_in_quick(list: Vec<Vehicle>, p: &Path, healthy: impl Fn(&Vehicle) -> bool) -> Result<Option<Vehicle>, String> {
+    Ok(vehicle_root_in_quick(list, p, healthy)?.map(|(v, _)| v))
+}
+
+/// vehicle_in_quick, with the root it matched: the folder the vehicle is named by when `p` is
+/// spelled under it, else that folder's real path (so a path below it is relative to the root
+/// returned, whichever spelling `p` has).
+pub fn vehicle_root_in_quick(list: Vec<Vehicle>, p: &Path, healthy: impl Fn(&Vehicle) -> bool) -> Result<Option<(Vehicle, PathBuf)>, String> {
+    vehicle_root_or_unknown(list, p, healthy).map_err(|unknown| format!("the real folder of vehicle {} is not known yet: its share has not answered", unknown[0].name))
+}
+
+/// vehicle_root_in_quick, Err naming every vehicle whose real folder is not known yet (at least one)
+pub fn vehicle_root_or_unknown(list: Vec<Vehicle>, p: &Path, healthy: impl Fn(&Vehicle) -> bool) -> Result<Option<(Vehicle, PathBuf)>, Vec<Vehicle>> {
+    let abs = super::safe_fs::resolve(p);
+    if let Some(i) = list.iter().position(|v| is_inside(&abs, &v.root)) {
+        return Ok(list.into_iter().nth(i).map(|v| {
+            let root = v.root.clone();
+            (v, root)
+        }));
+    }
+    let mut unknown = Vec::new();
+    for (i, v) in list.iter().enumerate() {
+        match real_root(&v.root, healthy(v)) {
+            Some(Some(r)) if is_inside(&abs, &r) => return Ok(list.into_iter().nth(i).map(|v| (v, r))),
+            None => unknown.push(i),
+            _ => {}
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(None);
+    }
+    Err(list.into_iter().enumerate().filter(|(i, _)| unknown.contains(i)).map(|(_, v)| v).collect())
+}
+
 /// index.js describeSource (audit lines)
 pub fn describe_source(src: &Value) -> String {
     let s = |k: &str| src.get(k).map(js::string).unwrap_or_else(|| "undefined".into());
@@ -529,6 +666,43 @@ pub fn describe_source(src: &Value) -> String {
 mod tests {
     use super::*;
     use crate::footage::ctx::LocalCore;
+
+    #[test]
+    fn only_a_definite_answer_about_a_vehicle_folder_s_real_path_is_kept() {
+        use std::io::{Error, ErrorKind};
+        let now = std::time::Instant::now() + REAL_ROOT_KEEP;
+        let (mut answer, mut asked) = (None, None);
+        for kind in [ErrorKind::TimedOut, ErrorKind::HostUnreachable, ErrorKind::Other, ErrorKind::StaleNetworkFileHandle] {
+            keep_real_root(&mut answer, &mut asked, Err(Error::from(kind)), now);
+            assert_eq!(answer, None, "{kind:?} is no answer: the folder stays not known");
+            let t = asked.expect("asked again soon");
+            assert!(now.duration_since(t) < REAL_ROOT_KEEP && now.duration_since(t) + REAL_ROOT_RETRY >= REAL_ROOT_KEEP);
+        }
+        keep_real_root(&mut answer, &mut asked, Ok(PathBuf::from("/real/car")), now);
+        assert_eq!(answer, Some(Some(PathBuf::from("/real/car"))));
+        assert_eq!(asked, Some(now));
+        keep_real_root(&mut answer, &mut asked, Err(Error::from_raw_os_error(libc::EIO)), now);
+        assert_eq!(answer, Some(Some(PathBuf::from("/real/car"))), "an error keeps the last answer");
+        keep_real_root(&mut answer, &mut asked, Err(Error::from(ErrorKind::NotFound)), now);
+        assert_eq!(answer, Some(None), "a folder that is not there is a definite answer");
+        assert_eq!(asked, Some(now));
+    }
+
+    #[test]
+    fn a_vehicle_folder_not_found_on_a_share_that_stopped_answering_is_not_known() {
+        let d = std::env::temp_dir().join(format!("lean-real-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let root = d.join("gone");
+        assert_eq!(real_root(&root, true), Some(None));
+        assert_eq!(real_root(&root, true), Some(None), "kept");
+        assert_eq!(real_root(&root, false), None, "its share is not answering: not known");
+        let job = d.join("elsewhere/job");
+        let car = folder_vehicle("car", "Car", "UTC", root.clone());
+        assert!(vehicle_in_quick(vec![car.clone()], &job, |_| false).is_err());
+        assert!(matches!(vehicle_in_quick(vec![car], &job, |_| true), Ok(None)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn a_vehicle_s_source_is_its_folder_and_for_a_share_which_share() {
@@ -551,6 +725,71 @@ mod tests {
         })
     }
 
+    // a converter job keeps its sourceRoot as the real path: a vehicle whose folder goes
+    // through a symlink still owns it (vehicleForReal before vehicleForPath)
+    #[cfg(unix)]
+    #[test]
+    fn a_real_path_finds_the_vehicle_whose_folder_is_a_symlink() {
+        let dir = std::env::temp_dir().join(format!("lean-vehicle-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tank/car/TeslaCam")).unwrap();
+        std::fs::create_dir_all(dir.join("plain")).unwrap();
+        std::os::unix::fs::symlink(dir.join("tank"), dir.join("footage")).unwrap();
+        let v = |id: &str, root: PathBuf| Vehicle { id: id.into(), name: id.into(), timezone: "UTC".into(), root, source: json!({ "type": "path" }), raw: json!({}) };
+        let list = || vec![v("plain", dir.join("plain")), v("car", dir.join("footage/car"))];
+        let real = std::fs::canonicalize(dir.join("tank/car/TeslaCam")).unwrap();
+        let (found, root) = vehicle_in(list(), &real).unwrap();
+        assert_eq!((found.id.as_str(), root), ("car", std::fs::canonicalize(dir.join("tank/car")).unwrap()));
+        assert_eq!(vehicle_in(list(), &dir.join("footage/car/TeslaCam")).unwrap().0.id, "car", "the path it is named by too");
+        assert_eq!(vehicle_in(list(), &dir.join("footage/gone")).map(|(v, _)| v.id), None);
+        assert!(vehicle_in(list(), &dir.join("elsewhere")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // a job's snapshot finds its vehicle without waiting on a share: the folder it is named by
+    // with no disk read, a symlinked folder by its real path, and a share that is not healthy
+    // is not asked at all
+    #[cfg(unix)]
+    #[test]
+    fn a_job_s_vehicle_is_found_without_asking_a_share_that_is_not_healthy() {
+        let dir = std::env::temp_dir().join(format!("lean-vehicle-quick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tank/car/TeslaCam")).unwrap();
+        std::fs::create_dir_all(dir.join("tank/van/TeslaCam")).unwrap();
+        std::fs::create_dir_all(dir.join("plain")).unwrap();
+        std::fs::create_dir_all(dir.join("footage")).unwrap();
+        std::os::unix::fs::symlink(dir.join("tank/car"), dir.join("footage/car")).unwrap();
+        std::os::unix::fs::symlink(dir.join("tank/van"), dir.join("footage/van")).unwrap();
+        let v = |id: &str, root: PathBuf| Vehicle { id: id.into(), name: id.into(), timezone: "UTC".into(), root, source: json!({ "type": "path" }), raw: json!({}) };
+        let list = || vec![v("plain", dir.join("plain")), v("car", dir.join("footage/car")), v("van", dir.join("footage/van"))];
+        let asked = Mutex::new(vec![]);
+        let healthy = |x: &Vehicle| {
+            asked.lock().unwrap().push(x.id.clone());
+            x.id != "van"
+        };
+        assert_eq!(vehicle_in_quick(list(), &dir.join("plain/TeslaCam"), &healthy).unwrap().unwrap().id, "plain");
+        assert!(asked.lock().unwrap().is_empty(), "the folder it is named by needs no share");
+        let real = std::fs::canonicalize(dir.join("tank/car/TeslaCam")).unwrap();
+        assert_eq!(vehicle_in_quick(list(), &real, &healthy).unwrap().unwrap().id, "car", "a symlinked folder by its real path");
+        // with the root each spelling is below (a path relative to it is the clip's rel)
+        let (car, root) = vehicle_root_in_quick(list(), &real, &healthy).unwrap().unwrap();
+        assert_eq!((car.id.as_str(), root), ("car", std::fs::canonicalize(dir.join("tank/car")).unwrap()));
+        let (car, root) = vehicle_root_in_quick(list(), &dir.join("footage/car/TeslaCam"), &healthy).unwrap().unwrap();
+        assert_eq!((car.id.as_str(), root), ("car", dir.join("footage/car")));
+        // a share that is not healthy is not asked for its real path: until it has answered, a
+        // job that may be in it is not known to be in no vehicle (its savings are kept to retry)
+        let van = std::fs::canonicalize(dir.join("tank/van/TeslaCam")).unwrap();
+        assert!(vehicle_in_quick(list(), &van, &healthy).is_err());
+        assert!(vehicle_in_quick(list(), &dir.join("elsewhere"), &healthy).is_err());
+        // once it is healthy and has answered, it is found, and a folder in no vehicle is in none
+        let all = |_: &Vehicle| true;
+        assert_eq!(vehicle_in_quick(list(), &van, all).unwrap().unwrap().id, "van");
+        assert!(vehicle_in_quick(list(), &dir.join("elsewhere"), all).unwrap().is_none());
+        // and it is not asked again while it is not healthy: its last answer stands
+        assert_eq!(vehicle_in_quick(list(), &van, &healthy).unwrap().unwrap().id, "van");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn folder_vehicles_and_their_checks() {
         let dir = std::env::temp_dir().join(format!("lean-vehicles-{}", std::process::id()));
@@ -569,6 +808,11 @@ mod tests {
         assert_eq!(err(json!({ "name": "x", "source": { "type": "path", "path": path("footage/b/c") } })), format!("That folder overlaps the footage of Daily Driver ({}).", path("footage/b")));
         assert_eq!(err(json!({ "name": "x", "source": { "type": "path", "path": path("outside") } })), format!("Folder vehicles must be inside {} (mount the folder there with a Docker volume).", path("footage")));
         assert!(err(json!({ "name": "x", "source": { "type": "path", "path": path("footage/data") } })).contains("it overlaps"));
+        // a link to another vehicle's folder (or into it) is that folder
+        std::os::unix::fs::symlink(dir.join("footage/a"), dir.join("footage/alias")).unwrap();
+        std::os::unix::fs::symlink(dir.join("footage/b/c"), dir.join("footage/into-b")).unwrap();
+        assert!(err(json!({ "name": "x", "source": { "type": "path", "path": path("footage/alias") } })).starts_with("That folder overlaps the footage of Daily Driver"));
+        assert!(err(json!({ "name": "x", "source": { "type": "path", "path": path("footage/into-b") } })).starts_with("That folder overlaps the footage of Daily Driver"));
         assert_eq!(err(json!({ "name": " ", "source": { "type": "path", "path": path("footage/a") } })), "Give the vehicle a name.");
         assert_eq!(err(json!({ "name": "x", "timezone": "Mars/Base" })), "Unknown time zone \"Mars/Base\".");
         assert_eq!(err(json!({ "name": "x", "source": { "type": "path", "path": "rel" } })), "The folder must be an absolute path inside the container, e.g. /footage/car.");

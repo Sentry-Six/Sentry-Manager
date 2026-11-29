@@ -42,15 +42,24 @@ export default {
     }
     async function restore(ids) {
       let done = 0;
+      let files = 0;
       let clash = 0;
+      let missing = 0;
+      let failed = 0;
+      let error = '';
       for (const id of ids) {
         try {
           const out = await api(`/api/bin/${encodeURIComponent(id)}/restore`, { body: {} });
           done++;
+          files += out.restored || 0;
           clash += out.conflicts || 0;
+          missing += out.missing || 0;
+          failed += out.failed || 0;
+          if (out.failed && !error) error = out.error || 'unknown error';
         } catch (err) { toast(err.message, 'bad'); }
       }
-      if (done) toast(clash ? `Restored ${done}; ${clash} file(s) could not be (name taken).` : `Restored ${count(done, 'item')}.`, clash ? 'bad' : 'ok');
+      const why = [clash ? `${clash} file(s) could not be (name taken)` : '', missing ? `${missing} file(s) not found in the Recycle Bin` : '', failed ? `${failed} file(s) could not be moved back: ${error}` : ''].filter(Boolean).join('; ');
+      if (done) toast(why ? `Restored ${files} file(s); ${why}.` : `Restored ${count(done, 'item')}.`, why ? 'bad' : 'ok');
       ids.forEach((id) => sel.delete(id));
       await loadCars().catch(() => {});
       await load();

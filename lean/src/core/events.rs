@@ -12,7 +12,9 @@ use tokio::sync::mpsc;
 pub const MAX_EVENT_CLIENTS: usize = 200;
 pub const BATCH_MS: u64 = 400;
 pub const PING_MS: u64 = 20_000;
-const QUEUED_CHANGES: usize = 64;
+/// Frames a stream may have waiting; a client that stops reading is dropped beyond this (its
+/// page reconnects and starts again from hello) rather than its frames piling up.
+pub const MAX_QUEUED_FRAMES: usize = 64;
 
 #[derive(Default)]
 struct Inner {
@@ -59,7 +61,7 @@ impl Hub {
         if i.clients.len() >= MAX_EVENT_CLIENTS {
             return None;
         }
-        let (tx, rx) = mpsc::channel(QUEUED_CHANGES);
+        let (tx, rx) = mpsc::channel(MAX_QUEUED_FRAMES);
         i.next += 1;
         let id = i.next;
         i.clients.push((id, tx));
@@ -100,8 +102,7 @@ impl Hub {
             return;
         }
         let frame = Bytes::from(changed_frame(&topics));
-        // A stalled client reconnects for current state, rather than retaining every
-        // inventory/job change for the rest of a long conversion.
+        // a full queue (the client stopped reading) ends that stream, as a closed one does
         i.clients.retain(|(_, tx)| tx.try_send(frame.clone()).is_ok());
     }
 
@@ -158,6 +159,24 @@ mod tests {
         assert_eq!(&a.rx.recv().await.unwrap()[..], b"event: changed\ndata: {\"topics\":[\"bin\"]}\n\n");
         drop(a);
         assert_eq!(hub.clients(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_reading_is_dropped_not_queued_for() {
+        let hub = Hub::new();
+        let mut stalled = hub.subscribe().unwrap();
+        let mut reading = hub.subscribe().unwrap();
+        for n in 0..MAX_QUEUED_FRAMES + 1 {
+            hub.announce(&format!("t{n}"));
+            tokio::time::sleep(Duration::from_millis(401)).await;
+            assert!(reading.rx.recv().await.is_some());
+        }
+        assert_eq!(hub.clients(), 1, "the stalled stream left the hub");
+        let mut queued = 0;
+        while stalled.rx.recv().await.is_some() {
+            queued += 1;
+        }
+        assert_eq!(queued, MAX_QUEUED_FRAMES, "what was queued arrives, then the stream ends");
     }
 
     #[test]

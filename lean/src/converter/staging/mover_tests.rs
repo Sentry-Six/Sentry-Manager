@@ -131,6 +131,35 @@ fn mover_during_the_two_name_swap_rolls_back_without_losing_the_original() {
 }
 
 #[test]
+fn mover_rollback_with_no_backup_requires_the_recorded_original_bytes() {
+    let env = setup("mover-rollback-proof");
+    let rec = env.recorder();
+    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    let old = fs::metadata(&env.source).unwrap();
+    let mut paths = p.owned_paths.clone();
+    paths.insert("replacementBackup".into(), p.backup.clone());
+    let mut arts = p.owned_artifacts.clone();
+    arts.insert("replacementBackup".into(), artifact_metadata(&p.backup, &p.backup_nonce, ArtifactState::Owned,
+        Some(&old), Some(&env.expected.sha256), old.size(), None));
+    let op = Op { owned_paths: paths, owned_artifacts: arts, ..env.op(&rec) };
+
+    // Restart after removing a proven split backup. The source inode has moved.
+    relocate(Path::new(&env.source));
+    let mut wrong = env.original.clone();
+    wrong[0] ^= 1;
+    fs::write(&env.source, &wrong).unwrap();
+    assert_eq!(env.tx.rollback_replacement(&op).unwrap_err().code, "ROLLBACK_FAILED");
+    assert_eq!(fs::read(&env.source).unwrap(), wrong);
+    assert!(Path::new(&p.owned_paths["replacementCandidate"]).exists() && Path::new(&env.artifact.path).exists());
+
+    fs::write(&env.source, &env.original).unwrap();
+    let restored = env.tx.rollback_replacement(&op).unwrap();
+    assert_eq!(restored.phase, Some(ReplacementPhase::BackupRestored));
+    assert_eq!(fs::read(&env.source).unwrap(), env.original);
+    assert_eq!(env.names().len(), 1);
+}
+
+#[test]
 fn mover_never_authorizes_wrong_bytes_with_the_proven_mtime() {
     let env = setup("mover-wrong");
     let p = env.tx.prepare_replacement(&env.op(&env.recorder())).unwrap();

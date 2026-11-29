@@ -20,15 +20,41 @@ const NETWORK_FS: [&str; 6] = ["cifs", "smb3", "smbfs", "nfs", "nfs4", "fuse.ssh
 
 /// Run `f` on a thread of its own, giving up after `ms` (share.js withTimeout): the
 /// answer, or the time-out error ("<what> timed out after 15s (share not responding)").
+/// (A thread the system will not start is an error here, never a panic.)
 pub fn with_timeout<T: Send + 'static>(limit: Duration, what: &str, f: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> std::io::Result<T> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
+    std::thread::Builder::new()
+        .name("share-probe".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .map_err(|e| std::io::Error::other(format!("{what} could not start: {e}")))?;
     match rx.recv_timeout(limit) {
         Ok(r) => r,
         Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{what} timed out after {}s (share not responding)", limit.as_secs()))),
     }
+}
+
+/// Clears a probe's busy flag when the probe ends (or never started).
+struct ProbeDone(Arc<AtomicBool>);
+
+impl Drop for ProbeDone {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// with_timeout, one at a time on `busy`: while an earlier probe is still stuck on a hung
+/// mount, the answer is the time-out at once, and no other thread is left waiting behind it.
+pub fn with_timeout_one<T: Send + 'static>(busy: &Arc<AtomicBool>, limit: Duration, what: &str, f: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> std::io::Result<T> {
+    if busy.swap(true, Ordering::SeqCst) {
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{what} timed out: an earlier check has not answered yet (share not responding)")));
+    }
+    let done = ProbeDone(busy.clone());
+    with_timeout(limit, what, move || {
+        let _done = done;
+        f()
+    })
 }
 
 use std::collections::HashSet;
@@ -317,20 +343,111 @@ pub fn errno_name(n: i32) -> &'static str {
     }
 }
 
+/// How old a probe file left in a share's root by an earlier write test must be before it is removed
+/// (one still being written by a test on another thread is newer than this).
+const OLD_PROBE: Duration = Duration::from_secs(600);
+
+/// The tag of a write test's probe name: `.sentry-six-manager-check-<12 hex>-a` or `-b`, nothing else.
+fn probe_tag(name: &std::ffi::OsStr) -> Option<&str> {
+    let rest = name.to_str()?.strip_prefix(".sentry-six-manager-check-")?;
+    let tag = rest.strip_suffix("-a").or_else(|| rest.strip_suffix("-b"))?;
+    (tag.len() == 12 && tag.bytes().all(|c| c.is_ascii_hexdigit())).then_some(tag)
+}
+
+/// The tags of the write tests this process is running now, on any mount: their probes are never
+/// taken for left-over ones, whatever the share's clock says.
+static PROBES_IN_FLIGHT: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Holds a tag in PROBES_IN_FLIGHT until the test is done with its probes.
+struct InFlight(String);
+
+impl InFlight {
+    fn new(tag: &str) -> Self {
+        PROBES_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).insert(tag.to_string());
+        InFlight(tag.to_string())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        PROBES_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// A file's status-change time, the one time no one can set back.
+fn changed_time(m: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    (m.ctime() >= 0).then(|| std::time::UNIX_EPOCH + Duration::new(m.ctime() as u64, m.ctime_nsec().clamp(0, 999_999_999) as u32))
+}
+
+/// Removes the probe files earlier write tests left in `root` when the share stopped answering
+/// mid-test: only entries named as a probe, only a file or a link (a link is unlinked, never
+/// followed), and only ones not changed for OLD_PROBE. (A test sets its probe's modified time
+/// back to 2020, so the status-change time, which no one can set back, must be old as well: a
+/// probe another test on the same folder is still using is never taken for a left-over one.)
+/// `now` is the share's own clock (the status-change time of a probe made just now), never this
+/// machine's: a share whose clock runs behind would make a probe in use look old. Probes of tests
+/// this process is running are skipped whatever their times.
+fn remove_old_probes(root: &Path, now: std::time::SystemTime) {
+    let Ok(dir) = std::fs::read_dir(root) else { return };
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let Some(tag) = probe_tag(&name) else { continue };
+        if PROBES_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).contains(tag) {
+            continue;
+        }
+        let p = entry.path();
+        let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+        let changed = changed_time(&m);
+        let old_since = |t: Option<std::time::SystemTime>| t.and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= OLD_PROBE);
+        let old = old_since(m.modified().ok()) && old_since(changed);
+        if old && (m.is_file() || m.file_type().is_symlink()) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// checkWritable: every step of a real save in `root`, on two files that are removed again.
 pub fn check_writable(root: &Path) -> WriteCheck {
+    check_writable_one(root, &Arc::new(AtomicBool::new(false)))
+}
+
+/// check_writable, one probe at a time on `busy` (with_timeout_one).
+fn check_writable_one(root: &Path, busy: &Arc<AtomicBool>) -> WriteCheck {
     let root = root.to_path_buf();
     let state = Arc::new(Mutex::new(("write", None::<bool>)));
     let s2 = state.clone();
     let r2 = root.clone();
-    let res = with_timeout(FS_TIMEOUT, "Write test", move || {
-        use std::io::Write;
-        let a = r2.join(".sentry-six-manager-check-a");
-        let b = r2.join(".sentry-six-manager-check-b");
+    let res = with_timeout_one(busy, FS_TIMEOUT, "Write test", move || {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::OpenOptionsExt;
+        // (names no one can guess, made new and opened without following a link: the share is
+        // not trusted, a link planted under a probe's name never has its target written)
+        let tag = super::random_hex(6);
+        let _in_flight = InFlight::new(&tag);
+        let a = r2.join(format!(".sentry-six-manager-check-{tag}-a"));
+        let b = r2.join(format!(".sentry-six-manager-check-{tag}-b"));
+        let create = |p: &Path| std::fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(p);
+        let open = |p: &Path, write: bool| std::fs::OpenOptions::new().read(!write).write(write).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(p);
+        // (the fixed names older versions used: a file left behind goes, a link is only unlinked)
+        for old in [".sentry-six-manager-check-a", ".sentry-six-manager-check-b"] {
+            let p = r2.join(old);
+            if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() || m.file_type().is_symlink()) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        // (a failed test removes its files here, on this thread: when the share stopped
+        // answering, that waits here too, never on the share's own thread)
+        let steps = || -> std::io::Result<()> {
         let set = |step: &'static str| s2.lock().unwrap().0 = step;
         let fail = |e: std::io::Error, call: &str, p: &Path| std::io::Error::new(e.kind(), node_message(&e, call, p));
-        std::fs::write(&a, "old").map_err(|e| fail(e, "open", &a))?;
-        let mut fh = std::fs::File::create(&b).map_err(|e| fail(e, "open", &b))?;
+        let fa = create(&a).and_then(|mut f| f.write_all(b"old").map(|()| f)).map_err(|e| fail(e, "open", &a))?;
+        // (left-overs are judged by the share's clock: the probe just made says what "now" is there)
+        if let Some(now) = fa.metadata().ok().as_ref().and_then(changed_time) {
+            remove_old_probes(&r2, now);
+        }
+        drop(fa);
+        let mut fh = create(&b).map_err(|e| fail(e, "open", &b))?;
         fh.write_all(b"new")?;
         set("sync");
         fh.sync_all()?;
@@ -347,21 +464,28 @@ pub fn check_writable(root: &Path) -> WriteCheck {
         }
         set("utime");
         let when = std::time::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
-        std::fs::File::options().write(true).open(&a).and_then(|f| f.set_times(std::fs::FileTimes::new().set_accessed(when).set_modified(when))).map_err(|e| fail(e, "utime", &a))?;
+        open(&a, true).and_then(|f| f.set_times(std::fs::FileTimes::new().set_accessed(when).set_modified(when))).map_err(|e| fail(e, "utime", &a))?;
         set("read");
-        if std::fs::read_to_string(&a).map_err(|e| fail(e, "open", &a))? != "new" {
+        let mut back = String::new();
+        open(&a, false).and_then(|mut f| f.read_to_string(&mut back)).map_err(|e| fail(e, "open", &a))?;
+        if back != "new" {
             return Err(std::io::Error::other("what was read back differs from what was written"));
         }
         set("remove");
         std::fs::remove_file(&a).map_err(|e| fail(e, "unlink", &a))?;
         Ok(())
+        };
+        let r = steps();
+        if r.is_err() {
+            let _ = std::fs::remove_file(&a);
+            let _ = std::fs::remove_file(&b);
+        }
+        r
     });
     let (step, rename_overwrite) = *state.lock().unwrap();
     match res {
         Ok(()) => WriteCheck { ok: true, step: None, error: None, hint: None, rename_overwrite },
         Err(e) => {
-            let _ = std::fs::remove_file(root.join(".sentry-six-manager-check-a"));
-            let _ = std::fs::remove_file(root.join(".sentry-six-manager-check-b"));
             let msg = e.to_string();
             let denied = msg.starts_with("EACCES") || msg.starts_with("EPERM") || msg.starts_with("EROFS");
             WriteCheck {
@@ -433,6 +557,10 @@ pub struct Share {
     inner: Mutex<Inner>,
     /// one mount or check at a time (share.js queue)
     work: Mutex<()>,
+    /// a probe of the share (listing, free space, write test) still running: one at a time,
+    /// so a hung mount leaves at most one thread stuck on it (a new mount starts afresh: a
+    /// probe stuck on the old one does not hold it up)
+    probe: Mutex<Arc<AtomicBool>>,
     stopped: AtomicBool,
     events: Events,
 }
@@ -453,9 +581,14 @@ impl Share {
             ctx,
             inner: Mutex::new(Inner { st: ShareState::default(), mounted_by_us: false, failures: 0, next_mount_at: 0.0, backoff_ms: CHECK_INTERVAL_MS, read_only_now: false }),
             work: Mutex::new(()),
+            probe: Mutex::new(Arc::new(AtomicBool::new(false))),
             stopped: AtomicBool::new(false),
             events,
         })
+    }
+
+    fn probe(&self) -> Arc<AtomicBool> {
+        self.probe.lock().unwrap().clone()
     }
 
     fn smb_mode(&self) -> bool {
@@ -561,6 +694,7 @@ impl Share {
             None => MountResult { code: -1, output: "An SMB vehicle needs a mounter.".into(), ..Default::default() },
         };
         if res.code == 0 {
+            *self.probe.lock().unwrap() = Arc::new(AtomicBool::new(false));
             let mut i = self.inner.lock().unwrap();
             i.mounted_by_us = true;
             i.backoff_ms = CHECK_INTERVAL_MS;
@@ -620,7 +754,7 @@ impl Share {
             i.st.warning = None;
         }
         let root = self.root.clone();
-        let listed = with_timeout(FS_TIMEOUT, "Listing the share", move || std::fs::read_dir(&root).map(drop));
+        let listed = with_timeout_one(&self.probe(), FS_TIMEOUT, "Listing the share", move || std::fs::read_dir(&root).map(drop));
         let local = !self.smb_mode();
         if let Err(e) = listed {
             let mounted = {
@@ -653,7 +787,7 @@ impl Share {
             return;
         }
         let root = self.root.clone();
-        let space = with_timeout(FS_TIMEOUT, "Reading free space", move || disk_space(&root));
+        let space = with_timeout_one(&self.probe(), FS_TIMEOUT, "Reading free space", move || disk_space(&root));
         let due = {
             let mut i = self.inner.lock().unwrap();
             match space {
@@ -691,7 +825,7 @@ impl Share {
             self.read_only(&format!("{} is mounted read-only", self.root.display()));
             return;
         }
-        let r = check_writable(&self.root);
+        let r = check_writable_one(&self.root, &self.probe());
         if r.ok {
             let was = {
                 let mut i = self.inner.lock().unwrap();
@@ -874,5 +1008,99 @@ mod tests {
         assert_eq!(r.step.as_deref(), Some("writing a file"));
         assert!(r.error.unwrap().starts_with("ENOENT: no such file or directory, open"));
         assert_eq!(r.hint, None);
+    }
+
+    #[test]
+    fn probes_an_earlier_test_left_behind_are_removed_and_nothing_else() {
+        let d = std::env::temp_dir().join(format!("lean-share-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("share")).unwrap();
+        std::fs::write(d.join("manager.db"), b"precious").unwrap();
+        let s = d.join("share");
+        let left = [".sentry-six-manager-check-0123456789ab-a", ".sentry-six-manager-check-0123456789ab-b"];
+        for n in left {
+            std::fs::write(s.join(n), b"old").unwrap();
+        }
+        std::os::unix::fs::symlink(d.join("manager.db"), s.join(".sentry-six-manager-check-abcdefabcdef-a")).unwrap();
+        let kept = [".sentry-six-manager-check-0123-a", ".sentry-six-manager-check-0123456789ab-c", ".sentry-six-manager-check-0123456789xz-a", "clip.mp4"];
+        for n in kept {
+            std::fs::write(s.join(n), b"keep").unwrap();
+        }
+        std::fs::create_dir(s.join(".sentry-six-manager-check-fedcba987654-b")).unwrap();
+        remove_old_probes(&s, std::time::SystemTime::now());
+        assert_eq!(std::fs::read_dir(&s).unwrap().count(), 8, "a probe changed just now may be another test's");
+        // (a probe another test is using, past the step that sets its modified time back to 2020)
+        let live = s.join(".sentry-six-manager-check-00000000000a-a");
+        std::fs::write(&live, b"new").unwrap();
+        let when = std::time::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+        std::fs::File::options().write(true).open(&live).unwrap().set_times(std::fs::FileTimes::new().set_accessed(when).set_modified(when)).unwrap();
+        remove_old_probes(&s, std::time::SystemTime::now());
+        assert!(live.exists(), "a probe in use is kept though its modified time is old");
+        // (the share's clock runs far behind: by its times the probe looks old, but this process
+        // is still using it)
+        let held = InFlight::new("00000000000a");
+        remove_old_probes(&s, std::time::SystemTime::now() + OLD_PROBE * 3);
+        assert!(live.exists(), "a probe of a test in flight is kept whatever the clock says");
+        drop(held);
+        std::fs::remove_file(&live).unwrap();
+        remove_old_probes(&s, std::time::SystemTime::now() + OLD_PROBE);
+        for n in left {
+            assert!(!s.join(n).exists(), "{n}");
+        }
+        assert!(std::fs::symlink_metadata(s.join(".sentry-six-manager-check-abcdefabcdef-a")).is_err(), "the link is unlinked");
+        assert_eq!(std::fs::read(d.join("manager.db")).unwrap(), b"precious");
+        for n in kept {
+            assert!(s.join(n).exists(), "{n}");
+        }
+        assert!(s.join(".sentry-six-manager-check-fedcba987654-b").is_dir(), "a folder is never removed");
+        let r = check_writable(&s);
+        assert!(r.ok, "{r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_link_planted_under_a_probe_name_never_has_its_target_written() {
+        let d = std::env::temp_dir().join(format!("lean-share-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("share")).unwrap();
+        std::fs::write(d.join("manager.db"), b"precious").unwrap();
+        for n in ["a", "b"] {
+            std::os::unix::fs::symlink(d.join("manager.db"), d.join(format!("share/.sentry-six-manager-check-{n}"))).unwrap();
+        }
+        let r = check_writable(&d.join("share"));
+        assert!(r.ok, "{r:?}");
+        assert_eq!(std::fs::read(d.join("manager.db")).unwrap(), b"precious");
+        assert_eq!(std::fs::read_dir(d.join("share")).unwrap().count(), 0, "the links are unlinked, the probes removed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_stuck_probe_leaves_one_thread_waiting_and_answers_at_once_until_it_ends() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let first = with_timeout_one(&busy, Duration::from_millis(50), "Listing the share", move || {
+            let _ = wait.recv();
+            Ok(())
+        });
+        assert_eq!(first.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(busy.load(Ordering::SeqCst), "the stuck probe still runs");
+        let ran = Arc::new(AtomicBool::new(false));
+        let r2 = ran.clone();
+        let second = with_timeout_one(&busy, Duration::from_secs(5), "Listing the share", move || {
+            r2.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(second.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(!ran.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(2), "no second thread, no waiting");
+        release.send(()).unwrap();
+        for _ in 0..200 {
+            if !busy.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(with_timeout_one(&busy, Duration::from_secs(5), "Listing the share", || Ok(7)).unwrap() == 7, "free again once it ended");
+        assert!(!busy.load(Ordering::SeqCst));
     }
 }

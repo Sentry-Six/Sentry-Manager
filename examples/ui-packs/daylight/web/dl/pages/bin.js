@@ -43,7 +43,8 @@ export async function render(ctx) {
       row.querySelector('[data-restore]').onclick = (e) => busy(e.currentTarget, async () => {
         try {
           const out = await api(`/api/bin/${enc(item.id)}/restore`, { body: {} });
-          toast(out.conflicts ? `Restored ${out.restored} file(s). ${out.conflicts} couldn’t be, because a file with that name exists.` : 'Restored. It’s back in Footage.', { kind: out.conflicts ? 'bad' : 'good' });
+          const why = [out.conflicts ? `${out.conflicts} couldn’t be, because a file with that name exists` : '', out.missing ? `${out.missing} weren’t found in the Recycle Bin` : '', out.failed ? `${out.failed} couldn’t be moved back: ${out.error || 'unknown error'}` : ''].filter(Boolean).join('. ');
+          toast(why ? `Restored ${out.restored} file(s). ${why}.` : 'Restored. It’s back in Footage.', { kind: why ? 'bad' : 'good' });
         } catch (err) { fail(err); }
         await loadVehicles().catch(() => {});
         refresh();
@@ -78,7 +79,10 @@ export async function render(ctx) {
   // (a refresh while the vehicle picker is open closed it: wait until it is left)
   let held = false;
   const picking = () => Boolean(document.activeElement?.matches('select, input, textarea') && view.contains(document.activeElement));
-  view.addEventListener('focusout', () => setTimeout(() => { if (held && ctx.alive() && !picking()) { held = false; refresh(); } }, 0));
+  // (on the shared #view, so it goes when the page is left)
+  const onOut = () => setTimeout(() => { if (held && ctx.alive() && !picking()) { held = false; refresh(); } }, 0);
+  view.addEventListener('focusout', onOut);
+  ctx.cleanup(() => view.removeEventListener('focusout', onOut));
   ctx.on('topics', (t) => {
     if (!t.includes('bin') || document.querySelector('dialog[open]')) return;
     if (picking()) held = true; else liveDraw(view.firstElementChild || view, () => ctx.alive() && refresh(), 'dl:bin');

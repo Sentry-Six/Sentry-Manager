@@ -2,6 +2,13 @@
 
 (() => {
   const $ = (id) => document.getElementById(id);
+  // AbortSignal.timeout is missing on older phones (before Safari 16, Chromium 103)
+  const timeoutSignal = (ms) => {
+    if (typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms);
+    const c = new AbortController();
+    setTimeout(() => c.abort(new DOMException('The operation timed out.', 'TimeoutError')), ms);
+    return c.signal;
+  };
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const icon = (name) => `<svg class="i" aria-hidden="true"><use href="#i-${name}"/></svg>`;
   const store = {
@@ -159,13 +166,37 @@
     store.set('collapsed', app.classList.contains('collapsed'));
     setTimeout(() => fitFrames(), 50);
   });
-  $('reduce-effects').addEventListener('change', (e) => {
-    document.documentElement.classList.toggle('reduce-effects', e.target.checked);
-    api('/api/settings/appearance', { method: 'PUT', body: { reduceEffects: e.target.checked } }).catch(() => {});
+  $('reduce-effects').addEventListener('change', async (e) => {
+    const on = e.target.checked;
+    document.documentElement.classList.toggle('reduce-effects', on);
+    // one save at a time, so a failed one puts back the value the server has
+    e.target.disabled = true;
+    try {
+      await api('/api/settings/appearance', { method: 'PUT', body: { reduceEffects: on } });
+    } catch (err) {
+      // not saved: back as it was
+      e.target.checked = !on;
+      document.documentElement.classList.toggle('reduce-effects', !on);
+      toast(err.message, true);
+    } finally {
+      e.target.disabled = false;
+    }
   });
-  $('clock-24').addEventListener('change', (e) => {
-    clockPref.h24 = e.target.checked;
-    api('/api/settings/appearance', { method: 'PUT', body: { clock24: clockPref.h24 } }).catch(() => {});
+  $('clock-24').addEventListener('change', async (e) => {
+    const on = e.target.checked;
+    // applied once saved (the Viewer, Encoder and exports read the saved setting); one save
+    // at a time, so a failed one puts back the value the server has
+    e.target.disabled = true;
+    try {
+      await api('/api/settings/appearance', { method: 'PUT', body: { clock24: on } });
+    } catch (err) {
+      e.target.checked = !on;
+      toast(err.message, true);
+      return;
+    } finally {
+      e.target.disabled = false;
+    }
+    clockPref.h24 = on;
     // the Viewer and Encoder read it when they load
     for (const f of Object.values(frames)) f?.remove?.();
     for (const k of Object.keys(frames)) delete frames[k];
@@ -769,7 +800,8 @@
    */
   /** Space saved by conversions (a vehicle's `saved`, or all of theirs together). */
   const savedTotal = (list) => list.reduce((t, v) => ({ bytes: t.bytes + (v.saved?.bytes || 0), clips: t.clips + (v.saved?.clips || 0) }), { bytes: 0, clips: 0 });
-  const savedText = (sv) => (sv?.bytes > 0 ? `${size(sv.bytes)} · ${plural(sv.clips, 'clip')}` : 'none yet');
+  // (counted as this app's conversions replace clips: not the H.265/AV1 clips on the share now)
+  const savedText = (sv) => (sv?.bytes > 0 ? `${size(sv.bytes)} · ${plural(sv.clips, 'clip')} replaced` : 'none yet');
 
   function fullInText(st) {
     if (!st || !fin(st.free)) return '—';
@@ -793,8 +825,8 @@
     const inventory = ndTile('Inventory', 'last discovered', ndBig(inv && fin(inv.bytes) ? size(inv.bytes) : '—', 'all categories')
       + ndKv([
         ['Recordings', inv ? Number(inv.recordings || 0).toLocaleString() : '—'],
-        ['Space saved', savedText(v.saved)],
-        ...(all.length > 1 ? [['All vehicles saved', savedText(savedTotal(all))]] : []),
+        ['Freed by conversions', savedText(v.saved)],
+        ...(all.length > 1 ? [['Freed, all vehicles', savedText(savedTotal(all))]] : []),
         // days with any footage, and since when
         ['Days of footage', inv && fin(inv.days) ? `${inv.days.toLocaleString()}${inv.firstDay ? ` <span class="muted small">since ${esc(new Date(`${inv.firstDay}T12:00:00`).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }))}</span>` : ''}` : '—'],
         ...(all.length > 1 && fin(allDays) ? [['All vehicles, days', allDays.toLocaleString()]] : []),
@@ -1884,7 +1916,8 @@
       row.querySelector('[data-restore]').onclick = async () => {
         try {
           const out = await api(`/api/bin/${encodeURIComponent(id)}/restore`, { body: {} });
-          toast(out.conflicts ? `Restored ${out.restored} file(s); ${out.conflicts} could not be (a file with that name exists).` : 'Restored.', out.conflicts > 0);
+          const why = [out.conflicts ? `${out.conflicts} could not be (a file with that name exists)` : '', out.missing ? `${out.missing} not found in the Recycle Bin` : '', out.failed ? `${out.failed} could not be moved back: ${out.error || 'unknown error'}` : ''].filter(Boolean).join('; ');
+          toast(why ? `Restored ${out.restored} file(s); ${why}.` : 'Restored.', Boolean(why));
         } catch (err) {
           toast(err.message, true);
         }
@@ -2179,7 +2212,7 @@
         ${n.resolvedAt ? '<span></span>' : `<button class="btn sm" data-dismiss="${n.id}">Dismiss</button>`}</li>`).join('')}</ul>` : '<p>No notifications.</p>'}</div>`;
     page.querySelectorAll('[data-dismiss]').forEach((b) => {
       b.onclick = async () => {
-        await api(`/api/notifications/${b.dataset.dismiss}/dismiss`, { body: {} }).catch(() => {});
+        await api(`/api/notifications/${encodeURIComponent(b.dataset.dismiss)}/dismiss`, { body: {} }).catch((err) => toast(err.message, true));
         await loadNotes();
         render();
       };
@@ -2840,38 +2873,65 @@
   });
 
   // ---------- live updates ----------
+  // The browser retries a dropped stream by itself, but an answer that is not
+  // the stream (signed out, too many connections, a proxy's 502 while the app
+  // restarts) closes it for good: it is opened again here, with backoff. The
+  // server keeps no replay, so after every reconnect (the browser's own, or
+  // this one) the pages are redrawn once for what was missed meanwhile.
+  let eventsRetry = 1000;
+  let eventsOpened = false;
   function connect() {
     const es = new EventSource('/api/events');
-    es.addEventListener('changed', async (e) => {
-      const { topics } = JSON.parse(e.data);
-      // the interface was switched (Settings > Interface): its pages, now
-      if (topics.includes('interface')) {
-        location.reload();
-        return;
-      }
-      // every topic for the shared Viewer parts too (web/viewerExtras.js: "Car data in the Viewer")
-      window.dispatchEvent(new CustomEvent('sentry:changed', { detail: { topics } }));
-      if (topics.includes('vehicles') || topics.includes('inventory') || topics.includes('bin')) await loadVehicles().catch(() => {});
-      if (topics.includes('notifications')) await loadNotes().catch(() => {});
-      const affects = {
-        overview: ['vehicles', 'inventory', 'notifications', 'bin'], footage: ['inventory'], jobs: ['jobs'],
-        bin: ['bin'], notifications: ['notifications'], policies: policiesTab === 'per-car' ? [] : ['inventory']
-      }[state.route] || [];
-      // (not while the reader fills in a field: the redraw would take it
-      // away; a switch the page keeps itself, data-kept, is redrawn as it is)
-      if (topics.some((t) => affects.includes(t)) && !document.querySelector('dialog[open]') && !document.activeElement?.matches('input:not([data-kept]), select, textarea')) {
-        // a highlight on the page: the update waits until it is gone
-        if (selecting(page)) held.page = true;
-        else render();
-      }
-      if (topics.includes('jobs') && state.route !== 'jobs') {
-        api('/api/jobs?limit=50').then(({ jobs }) => {
-          const running = jobs.filter((j) => j.status === 'running');
-          setBadge('badge-jobs', running.length ? String(running.length) : '', 'busy');
-          setBadge('badge-encoder', running.some((j) => j.type === 'conversion') ? '●' : '', 'busy');
-        }).catch(() => {});
-      }
+    es.addEventListener('open', () => {
+      eventsRetry = 1000;
+      if (eventsOpened) onChanged(['vehicles', 'inventory', 'notifications', 'bin', 'jobs']);
+      eventsOpened = true;
     });
+    es.addEventListener('error', () => {
+      if (es.readyState !== EventSource.CLOSED) return; // the browser is trying again itself
+      const wait = eventsRetry;
+      eventsRetry = Math.min(eventsRetry * 2, 30000);
+      fetch('/api/auth/me', { credentials: 'same-origin', signal: timeoutSignal(10000) })
+        .then((r) => (r.ok ? r.json() : r.status === 401 ? {} : { user: true }))
+        .then((me) => {
+          if (me.user) setTimeout(() => connect(), wait);
+          else location.href = `/login?next=${encodeURIComponent(location.pathname + location.hash)}`;
+        }, () => setTimeout(() => connect(), wait));
+    });
+    es.addEventListener('changed', (e) => {
+      let topics;
+      try { topics = JSON.parse(e.data).topics || []; } catch { return; }
+      onChanged(topics);
+    });
+  }
+  async function onChanged(topics) {
+    // the interface was switched (Settings > Interface): its pages, now
+    if (topics.includes('interface')) {
+      location.reload();
+      return;
+    }
+    // every topic for the shared Viewer parts too (web/viewerExtras.js: "Car data in the Viewer")
+    window.dispatchEvent(new CustomEvent('sentry:changed', { detail: { topics } }));
+    if (topics.includes('vehicles') || topics.includes('inventory') || topics.includes('bin')) await loadVehicles().catch(() => {});
+    if (topics.includes('notifications')) await loadNotes().catch(() => {});
+    const affects = {
+      overview: ['vehicles', 'inventory', 'notifications', 'bin'], footage: ['inventory'], jobs: ['jobs'],
+      bin: ['bin'], notifications: ['notifications'], policies: policiesTab === 'per-car' ? [] : ['inventory']
+    }[state.route] || [];
+    // (not while the reader fills in a field: the redraw would take it
+    // away; a switch the page keeps itself, data-kept, is redrawn as it is)
+    if (topics.some((t) => affects.includes(t)) && !document.querySelector('dialog[open]') && !document.activeElement?.matches('input:not([data-kept]), select, textarea')) {
+      // a highlight on the page: the update waits until it is gone
+      if (selecting(page)) held.page = true;
+      else render();
+    }
+    if (topics.includes('jobs') && state.route !== 'jobs') {
+      api('/api/jobs?limit=50').then(({ jobs }) => {
+        const running = jobs.filter((j) => j.status === 'running');
+        setBadge('badge-jobs', running.length ? String(running.length) : '', 'busy');
+        setBadge('badge-encoder', running.some((j) => j.type === 'conversion') ? '●' : '', 'busy');
+      }).catch(() => {});
+    }
   }
 
   (async () => {

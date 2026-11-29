@@ -24,8 +24,18 @@
   const clientId = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2)).slice(0, 64);
   const headers = { 'Content-Type': 'application/json', 'X-Requested-With': 'sentry-six-manager', 'X-Client-Id': clientId };
 
-  async function post(url, body) {
-    const res = await fetch(url, { method: 'POST', headers, body: body === undefined ? '' : JSON.stringify(body), credentials: 'same-origin' });
+  // timeoutMs: give up after that long (reading the answer included); only
+  // for quick read-only calls, never for ones that run long on purpose
+  async function post(url, body, { timeoutMs = 0 } = {}) {
+    // (AbortSignal.timeout is missing on older phones: a timer does the same there)
+    let signal;
+    if (timeoutMs && typeof AbortSignal.timeout === 'function') signal = AbortSignal.timeout(timeoutMs);
+    else if (timeoutMs) {
+      const c = new AbortController();
+      setTimeout(() => c.abort(new DOMException('The operation timed out.', 'TimeoutError')), timeoutMs);
+      signal = c.signal;
+    }
+    const res = await fetch(url, { method: 'POST', headers, body: body === undefined ? '' : JSON.stringify(body), credentials: 'same-origin', signal });
     if (res.status === 401) {
       top.location.href = '/login';
       throw new Error('Signed out');
@@ -43,10 +53,18 @@
   let contextPromise = null;
   const context = () => (contextPromise ||= fetch('/api/studio/context', { credentials: 'same-origin' }).then((r) => r.json()).catch(() => ({})));
   let settingsPromise = null;
+  // saves per key: the newest save's number, how many are still running, whether the newest
+  // failed, and the last value the server is known to have (put back once none is running)
+  const saveState = new Map();
+  // per key, when a failed save was last shown
+  const saveWarnedAt = new Map();
+  const SAVE_WARN_EVERY_MS = 30000;
   const settings = () => (settingsPromise ||= fetch('/api/studio/settings', { credentials: 'same-origin' }).then((r) => r.json()).catch(() => ({})));
 
   // ---- converter: invoke + live progress
-  const invoke = (name, payload) => post(`/api/converter/invoke/${name}`, payload).catch((err) => ({ ok: false, error: { code: err.status === 401 ? 'SIGNED_OUT' : 'NETWORK_ERROR' } }));
+  // (the read-only calls the Encoder waits on to start: a stuck one ends as NETWORK_ERROR instead of a skeleton forever)
+  const QUICK = new Set(['getCurrent', 'getCapabilities', 'getAuto']);
+  const invoke = (name, payload) => post(`/api/converter/invoke/${name}`, payload, { timeoutMs: QUICK.has(name) ? 15000 : 0 }).catch((err) => ({ ok: false, error: { code: err.status === 401 ? 'SIGNED_OUT' : 'NETWORK_ERROR' } }));
   const converterListeners = { 'converter:progress': new Set(), 'converter:benchmarkProgress': new Set() };
   let source = null;
   let subscribed = false;
@@ -326,9 +344,54 @@
     setSetting: async (key, value) => {
       if (key === 'defaultFolder') return true; // chosen by the manager per vehicle
       const all = await settings();
+      let st = saveState.get(key);
+      if (!st) {
+        st = { seq: 0, pending: 0, lastFailed: false, had: false, known: undefined };
+        saveState.set(key, st);
+      }
+      if (!st.pending) {
+        st.had = Object.prototype.hasOwnProperty.call(all, key);
+        st.known = all[key];
+      }
+      const seq = ++st.seq;
+      st.pending += 1;
       all[key] = value;
-      await post('/api/studio/settings', { key, value }).catch(() => {});
-      return true;
+      // once no save of this key is running and the newest one failed, the cache goes back to
+      // the last value the server took (or had), so it never shows a value the server refused
+      const settle = (ok) => {
+        st.pending -= 1;
+        if (ok) {
+          st.had = true;
+          st.known = value;
+        }
+        if (seq === st.seq) st.lastFailed = !ok;
+        if (!st.pending && st.lastFailed) {
+          if (st.had) all[key] = st.known;
+          else delete all[key];
+        }
+      };
+      // false when the server did not save it, such as a watch-only account's 403: not thrown,
+      // as some Studio callers do not catch. Studio callers do not read the answer, so the
+      // failure is shown here, once a while per setting.
+      try {
+        await post('/api/studio/settings', { key, value });
+        settle(true);
+        return true;
+      } catch (err) {
+        settle(false);
+        const why = err?.message || String(err);
+        console.warn(`[settings] ${key} was not saved: ${why}`);
+        const now = Date.now();
+        if (now - (saveWarnedAt.get(key) || 0) > SAVE_WARN_EVERY_MS) {
+          saveWarnedAt.set(key, now);
+          try {
+            if (typeof window.showNotification === 'function') window.showNotification(`This setting was not saved: ${why}`, { type: 'error' });
+          } catch {
+            // no toast on this page: the console line above stays
+          }
+        }
+        return false;
+      }
     },
     relaunchApp: async () => location.reload(),
     notifyMapProviderFallback: () => {},

@@ -24,22 +24,37 @@ pub struct Codecs {
 impl Codecs {
     /// `known`: (rel, codec) as the catalog has them; rels not in the list are left out
     pub fn new(list: std::sync::Arc<crate::scanner::FileList>, known: impl IntoIterator<Item = (String, Option<String>)>) -> Codecs {
-        let mut code = vec![0u16; list.len()];
-        let mut names: Vec<String> = Vec::new();
+        let mut codecs = Codecs::none(list);
         for (rel, c) in known {
-            let Some(i) = list.position(&rel) else { continue };
-            code[i] = match c {
-                None => 1,
-                Some(c) => match names.iter().position(|n| *n == c) {
-                    Some(n) => n as u16 + 2,
-                    None => {
-                        names.push(c);
-                        names.len() as u16 + 1
-                    }
-                },
-            };
+            codecs.set(&rel, c.as_deref());
         }
-        Codecs { list, code, names }
+        codecs
+    }
+
+    /// No codec read yet of any file of the list.
+    pub fn none(list: std::sync::Arc<crate::scanner::FileList>) -> Codecs {
+        Codecs { code: vec![0u16; list.len()], list, names: Vec::new() }
+    }
+
+    /// The codec read of `rel` (a rel not in the list is left out).
+    pub fn set(&mut self, rel: &str, c: Option<&str>) {
+        if let Some(i) = self.list.position(rel) {
+            self.set_at(i, c);
+        }
+    }
+
+    /// set() of the file at place `i` of the list.
+    pub fn set_at(&mut self, i: usize, c: Option<&str>) {
+        self.code[i] = match c {
+            None => 1,
+            Some(c) => match self.names.iter().position(|n| *n == c) {
+                Some(n) => n as u16 + 2,
+                None => {
+                    self.names.push(c.to_string());
+                    self.names.len() as u16 + 1
+                }
+            },
+        };
     }
 
     fn name(&self, c: u16) -> Option<&str> {
@@ -82,6 +97,8 @@ pub struct Recording {
     pub end: Option<String>,
     pub event_at: Option<String>,
     pub day: String,
+    /// the day of its newest clip (a session can run past midnight): what cleanup ages it by
+    pub last_day: String,
     /// the scan's file list, which the positions below point into
     list: Arc<FileList>,
     /// every file, sorted by rel
@@ -140,7 +157,7 @@ fn hash_id(s: &str) -> String {
 fn dirname(rel: &str) -> &str {
     rel.rfind('/').map_or(".", |i| &rel[..i])
 }
-fn basename(rel: &str) -> &str {
+pub(crate) fn basename(rel: &str) -> &str {
     rel.rfind('/').map_or(rel, |i| &rel[i + 1..])
 }
 
@@ -163,11 +180,13 @@ fn finish(out: &mut Vec<Recording>, files: &Arc<FileList>, vehicle: &str, key: S
     let mut file_at: Vec<u32> = at.to_vec();
     file_at.sort_by(|&a, &b| entry(a).rel.cmp(&entry(b).rel));
     let event_json_at = file_at.iter().copied().find(|&n| entry(n).rel.len() >= 11 && entry(n).rel.as_bytes()[entry(n).rel.len() - 11..].eq_ignore_ascii_case(b"/event.json"));
-    let cameras: BTreeSet<String> = clips.iter().filter_map(|f| f.camera.clone()).collect();
+    let cameras: BTreeSet<String> = clips.iter().filter_map(|f| f.camera.as_deref().map(String::from)).collect();
     let thumb = list.iter().find(|f| f.rel.to_lowercase().ends_with("/thumb.png"));
     let first = stamps.first().copied().or(start_key);
-    let event_id = list[0].event_id.clone();
+    let event_id = list[0].event_id.as_deref().map(String::from);
     let typ = list[0].typ;
+    let day = first.map(|s| s[0..10].to_string()).filter(|d| !d.is_empty()).unwrap_or_else(|| list[0].day.to_string());
+    let last_day = stamps.last().map(|s| s[0..10].to_string()).filter(|d| *d > day).unwrap_or_else(|| day.clone());
     out.push(Recording {
         id: hash_id(&format!("{vehicle}|{key}")),
         key,
@@ -180,13 +199,14 @@ fn finish(out: &mut Vec<Recording>, files: &Arc<FileList>, vehicle: &str, key: S
         end: display(stamps.last().copied().or(start_key)),
         event_at: if event_id.is_some() { display(start_key) } else { None },
         event_id,
-        day: first.map(|s| s[0..10].to_string()).filter(|d| !d.is_empty()).unwrap_or_else(|| list[0].day.clone()),
+        day,
+        last_day,
         clip_count: clips.len(),
         minutes: stamps.iter().collect::<BTreeSet<_>>().len(),
         bytes: list.iter().map(|f| f.size).sum(),
         cameras: cameras.into_iter().collect(),
-        thumb_rel: thumb.map(|f| f.rel.clone()),
-        front_rel: clips.iter().find(|f| f.camera.as_deref() == Some("front")).or(clips.first()).map(|f| f.rel.clone()),
+        thumb_rel: thumb.map(|f| f.rel.to_string()),
+        front_rel: clips.iter().find(|f| f.camera.as_deref() == Some("front")).or(clips.first()).map(|f| f.rel.to_string()),
         protected: false,
         mtime_ms: list.iter().map(|f| f.mtime_ms).fold(f64::NEG_INFINITY, f64::max),
         list: files.clone(),
@@ -445,7 +465,7 @@ mod codec_tests {
     use std::sync::Arc;
 
     fn list(rels: &[&str]) -> Arc<FileList> {
-        Arc::new(rels.iter().map(|r| FileEntry { rel: r.to_string(), size: 1, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: Kind::Clip, typ: "RecentClips", day: "2026-11-16".into(), camera: None, event_id: None }).collect::<Vec<_>>().into())
+        Arc::new(rels.iter().map(|r| FileEntry { rel: (*r).into(), size: 1, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: Kind::Clip, typ: "RecentClips", day: "2026-11-16".into(), camera: None, event_id: None }).collect::<Vec<_>>().into())
     }
 
     #[test]
@@ -472,7 +492,7 @@ mod codec_tests {
             .iter()
             .map(|rel| {
                 let c = crate::footage::classify(rel).unwrap();
-                FileEntry { rel: rel.clone(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-10".into(), camera: c.camera, event_id: c.event_id }
+                FileEntry { rel: rel.into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-10".into(), camera: c.camera, event_id: c.event_id }
             })
             .collect();
         let l = Arc::new(FileList::from(files.clone()));

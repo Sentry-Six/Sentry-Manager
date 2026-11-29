@@ -696,6 +696,9 @@ fn failed_encode(
             assert_eq!(converter.service.cancel(&id).unwrap()["state"], "cancelled");
         } else {
             let rt = converter.service.ensure_runtime(&id).unwrap();
+            // The child can write its candidate before spawn returns in the parent.
+            // This direct termination targets registered children; cancel sets a job flag as well.
+            assert!(until(|| !rt.lock().children.is_empty()), "the test encoder registered");
             converter.service.terminate_children(&rt);
         }
     }

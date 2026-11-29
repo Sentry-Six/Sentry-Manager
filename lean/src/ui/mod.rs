@@ -110,6 +110,53 @@ struct Prefetch {
     /// openings a newer one replaced before their window ended (their timers still save them)
     retired: HashMap<u64, Learning>,
     serial: u64,
+    /// counts the snapshots of `learnt` made for saving, so an older one is never saved over a newer
+    snapshots: u64,
+}
+
+/// The end of an opening's learning window: what it asked for becomes the page's hints. The
+/// settings write happens after the lock is let go: every signed-in API GET takes that lock on
+/// an async worker, and a write can wait seconds for a busy manager.db. `saved` (taken only
+/// here) is the newest snapshot kept.
+fn finish_learning(state: &Mutex<Prefetch>, saved: &Mutex<u64>, ctx: &dyn UiCtx, h: &str, serial: u64) {
+    let (snapshot, m) = {
+        let mut g = state.lock().unwrap();
+        let l = if g.learning.get(h).is_some_and(|l| l.serial == serial) { g.learning.remove(h) } else { g.retired.remove(&serial) };
+        let Some(l) = l else { return };
+        let (key, urls) = (l.key, l.urls);
+        let had = g.learnt.iter().position(|e| e.0 == key);
+        // only what the last two openings both asked for
+        let hints: Vec<String> = match had {
+            Some(i) => urls.iter().filter(|u| g.learnt[i].1.contains(u)).cloned().collect(),
+            None => Vec::new(),
+        };
+        let same_set = |a: &Vec<String>, b: &Vec<String>| a.len() == b.len() && a.iter().all(|u| b.contains(u));
+        let same = had.is_some_and(|i| same_set(&g.learnt[i].2, &hints) && same_set(&g.learnt[i].1, &urls));
+        if let Some(i) = had {
+            g.learnt.remove(i);
+        }
+        g.learnt.push((key, urls, hints));
+        if g.learnt.len() > 200 {
+            g.learnt.remove(0);
+        }
+        if same {
+            return;
+        }
+        let mut m = Map::new();
+        for (k, last, hints) in &g.learnt {
+            m.insert(k.clone(), json!({ "last": last, "hints": hints }));
+        }
+        g.snapshots += 1;
+        (g.snapshots, m)
+    };
+    let mut kept = saved.lock().unwrap();
+    if *kept > snapshot {
+        return;
+    }
+    match ctx.set_setting("prefetch", &Value::Object(m)) {
+        Ok(()) => *kept = snapshot,
+        Err(e) => ctx.log(Level::Warn, "ui", &format!("Page start hints were not kept: {e}")),
+    }
 }
 
 /// A path without its /v/<version>/ prefix, and whether it may be kept a year.
@@ -128,6 +175,7 @@ pub struct Ui {
     pub exporter: Arc<exporter::Exporter>,
     boot_id: String,
     prefetch: Arc<Mutex<Prefetch>>,
+    prefetch_saved: Arc<Mutex<u64>>,
     original_zip: Mutex<Option<Arc<Vec<u8>>>>,
 }
 
@@ -185,6 +233,7 @@ impl Ui {
             exporter,
             boot_id,
             prefetch: Arc::new(Mutex::new(prefetch)),
+            prefetch_saved: Arc::new(Mutex::new(0)),
             original_zip: Mutex::new(None),
         })
     }
@@ -202,9 +251,14 @@ impl Ui {
         parse_cookies(req.header("cookie").unwrap_or("")).get(UI_COOKIE).map(String::as_str) == Some("1")
     }
 
+    /// The chosen interface (Packs::active), read once per request.
+    fn shown(&self, req: &Req) -> Option<String> {
+        req.shown.get_or_init(|| self.packs.active()).clone()
+    }
+
     /// The version in /v/<version>/ links: this build and the interface this browser is shown.
     pub fn asset_version(&self, req: &Req) -> String {
-        let which = if self.original_only(req) { "original".to_string() } else { self.packs.active().unwrap_or_else(|| "builtin".into()) };
+        let which = if self.original_only(req) { "original".to_string() } else { self.shown(req).unwrap_or_else(|| "builtin".into()) };
         let digest = sha2::Sha256::digest(format!("{}|{which}", self.boot_id).as_bytes());
         base64url(&digest).chars().take(12).collect()
     }
@@ -281,37 +335,11 @@ impl Ui {
             serial
         };
         let state = self.prefetch.clone();
+        let saved = self.prefetch_saved.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(PREFETCH_WINDOW_MS + 100));
-            let mut g = state.lock().unwrap();
-            let l = if g.learning.get(&h).is_some_and(|l| l.serial == serial) { g.learning.remove(&h) } else { g.retired.remove(&serial) };
-            let Some(l) = l else { return };
-            let (key, urls) = (l.key, l.urls);
-            let had = g.learnt.iter().position(|e| e.0 == key);
-            // only what the last two openings both asked for
-            let hints: Vec<String> = match had {
-                Some(i) => urls.iter().filter(|u| g.learnt[i].1.contains(u)).cloned().collect(),
-                None => Vec::new(),
-            };
-            let same_set = |a: &Vec<String>, b: &Vec<String>| a.len() == b.len() && a.iter().all(|u| b.contains(u));
-            let same = had.is_some_and(|i| same_set(&g.learnt[i].2, &hints) && same_set(&g.learnt[i].1, &urls));
-            if let Some(i) = had {
-                g.learnt.remove(i);
-            }
-            g.learnt.push((key, urls, hints));
-            if g.learnt.len() > 200 {
-                g.learnt.remove(0);
-            }
-            if !same {
-                let mut m = Map::new();
-                for (k, last, hints) in &g.learnt {
-                    m.insert(k.clone(), json!({ "last": last, "hints": hints }));
-                }
-                if let Err(e) = ctx.set_setting("prefetch", &Value::Object(m)) {
-                    ctx.log(Level::Warn, "ui", &format!("Page start hints were not kept: {e}"));
-                }
-            }
+            finish_learning(&state, &saved, ctx.as_ref(), &h, serial);
         });
     }
 
@@ -354,11 +382,12 @@ impl Ui {
                 let key = format!("{}|{}", user.clone().unwrap_or_else(|| "null".into()), self.asset_version(req));
                 self.start_learning(self.ctx.session_hash(&info), key.clone());
                 let hints = self.hints(&key);
-                return self.ui(req, u, "web", &web, "index.html", Some(Arc::new(move |html: &str| html::with_prefetch(html, &hints))), None);
+                let hints_key = format!("prefetch|{}", serde_json::to_string(&hints).unwrap_or_default());
+                return self.ui(req, u, "web", &web, "index.html", Some(Arc::new(move |html: &str| html::with_prefetch(html, &hints))), &hints_key, None);
             }
-            "/login" => return self.ui(req, u, "web", &web, "login.html", None, None),
-            "/login/code" => return self.ui(req, u, "web", &web, "login-code.html", None, None),
-            "/login/two-factor" => return self.ui(req, u, "web", &web, "login-two-factor.html", None, None),
+            "/login" => return self.ui(req, u, "web", &web, "login.html", None, "", None),
+            "/login/code" => return self.ui(req, u, "web", &web, "login-code.html", None, "", None),
+            "/login/two-factor" => return self.ui(req, u, "web", &web, "login-two-factor.html", None, "", None),
             // always the built-in one: an interface pack cannot replace the bar
             "/web/critical.js" => return self.serve(req, u, &web, "critical.js", ServeParts::default()),
             "/studio" | "/studio/" => return redirect(StatusCode::FOUND, &format!("/studio/index.html{}", req.search), &[]),
@@ -366,7 +395,7 @@ impl Ui {
         }
         if let Some(rel) = p.strip_prefix("/web/") {
             let cache = if p.contains("/fonts/") { "public, max-age=604800" } else { "no-cache" };
-            return self.ui(req, u, "web", &web, rel, None, Some(cache.into()));
+            return self.ui(req, u, "web", &web, rel, None, "", Some(cache.into()));
         }
         if p == "/studio/index.html" && req.query.get("embed").map(String::as_str) == Some("encoder") {
             return redirect(StatusCode::FOUND, &format!("{ENCODER_PAGE}{}", req.search), &[]);
@@ -385,16 +414,17 @@ impl Ui {
             };
         }
         if let Some(rel) = p.strip_prefix("/studio/") {
-            let transform: Option<PageTransform> = match rel {
-                "index.html" => Some(Arc::new(html::studio_html)),
+            let (transform, key): (Option<PageTransform>, String) = match rel {
+                "index.html" => (Some(Arc::new(html::studio_html)), "studio".into()),
                 "encoder.html" => {
                     let skeleton = std::fs::read_to_string(web.join("encoderSkeleton.css")).ok();
-                    Some(Arc::new(move |h: &str| html::encoder_html(h, skeleton.as_deref())))
+                    let key = format!("encoder|{}", serde_json::to_string(&skeleton).unwrap_or_default());
+                    (Some(Arc::new(move |h: &str| html::encoder_html(h, skeleton.as_deref()))), key)
                 }
-                _ => None,
+                _ => (None, String::new()),
             };
             let cache = rel.starts_with("fonts/").then(|| "public, max-age=604800".to_string());
-            return self.ui(req, u, "studio", &renderer, rel, transform, cache);
+            return self.ui(req, u, "studio", &renderer, rel, transform, &key, cache);
         }
         if let Some(rel) = p.strip_prefix("/shared/") {
             return self.serve(req, u, &self.cfg.app_root.join("src").join("shared"), rel, ServeParts::default());
@@ -421,7 +451,7 @@ impl Ui {
     /// The options of one serveFile call, with versionedScript applied.
     fn opts(&self, u: &Unversioned, p: &str, parts: &ServeParts) -> ServeOpts {
         let script_version = u.version.as_ref().filter(|_| is_script(p));
-        let mut o = ServeOpts { transform: parts.transform.clone().map(|t| Box::new(move |s: &str| t(s)) as http::Transform), transform_key: None, cache: parts.cache.clone() };
+        let mut o = ServeOpts { transform: parts.transform.clone().map(|t| Box::new(move |s: &str| t(s)) as http::Transform), transform_key: None, page_key: parts.page_key.clone(), cache: parts.cache.clone() };
         if let (Some(v), None) = (script_version, &parts.transform) {
             let v = v.clone();
             o.transform_key = Some(v.clone());
@@ -441,14 +471,17 @@ impl Ui {
     }
 
     /// ui: the chosen interface's file first, else the built-in one; pages rewritten.
-    fn ui(&self, req: &Req, u: &Unversioned, kind: &str, root: &Path, rel: &str, inner: Option<PageTransform>, cache: Option<String>) -> Res {
+    /// (`inner_key`: everything `inner` makes differ)
+    #[allow(clippy::too_many_arguments)]
+    fn ui(&self, req: &Req, u: &Unversioned, kind: &str, root: &Path, rel: &str, inner: Option<PageTransform>, inner_key: &str, cache: Option<String>) -> Res {
         let p = u.path.as_str();
-        let mut parts = ServeParts { transform: inner.clone(), cache };
+        let mut parts = ServeParts { transform: inner.clone(), page_key: None, cache };
         if is_html(rel) {
             let version = self.asset_version(req);
             let page_dir = if p.ends_with('/') { p.to_string() } else { format!("{}/", html::posix_dirname(p)).replace("//", "/") };
             // sign-in pages have no authenticated status yet
             let critical = !LOGIN_PAGES.contains(&rel);
+            parts.page_key = Some(format!("{critical}|{page_dir}|{version}|{inner_key}"));
             parts.transform = Some(Arc::new(move |h: &str| {
                 let page = match &inner {
                     Some(t) => t(h),
@@ -457,9 +490,9 @@ impl Ui {
                 html::version_links(&if critical { html::with_critical_bar(&page) } else { page }, &page_dir, &version)
             }));
         }
-        let own = if self.original_only(req) { None } else { self.packs.root(kind) };
+        let own = if self.original_only(req) { None } else { self.shown(req).and_then(|id| self.packs.root_of(&id, kind)) };
         if let Some(own) = own {
-            let own_parts = ServeParts { transform: parts.transform.clone(), cache: Some(if u.long_cache { LONG_CACHE.into() } else { "no-cache".into() }) };
+            let own_parts = ServeParts { transform: parts.transform.clone(), page_key: parts.page_key.clone(), cache: Some(if u.long_cache { LONG_CACHE.into() } else { "no-cache".into() }) };
             let o = self.opts(u, p, &own_parts);
             if let Some(r) = self.files.serve_file(req, &own, rel, o) {
                 return r;
@@ -629,14 +662,17 @@ impl Ui {
                 (Ok(appearance), Ok(power)) => ok(settings::settings(appearance, power)),
                 (Err(e), _) | (_, Err(e)) => self.internal(req, &e),
             },
-            ("PUT", ["settings", "appearance"]) => match self.ctx.setting("appearance").map(|a| settings::put_appearance(a, body.as_ref())) {
-                Ok(Ok(next)) => match self.ctx.set_setting("appearance", &next) {
-                    Ok(()) => ok(next),
+            ("PUT", ["settings", "appearance"]) => {
+                let _edit = crate::setting_edit();
+                match self.ctx.setting("appearance").map(|a| settings::put_appearance(a, body.as_ref())) {
+                    Ok(Ok(next)) => match self.ctx.set_setting("appearance", &next) {
+                        Ok(()) => ok(next),
+                        Err(e) => self.internal(req, &e),
+                    },
+                    Ok(Err(())) => self.internal(req, "appearance: not an object"),
                     Err(e) => self.internal(req, &e),
-                },
-                Ok(Err(())) => self.internal(req, "appearance: not an object"),
-                Err(e) => self.internal(req, &e),
-            },
+                }
+            }
             ("GET", ["dashboards"]) => match (self.ctx.setting(&format!("dash:{user}")), self.ctx.viewer_car_data()) {
                 (Ok(boards), Ok(car_data)) => ok(settings::dashboards(boards, car_data)),
                 (Err(e), _) | (_, Err(e)) => self.internal(req, &e),
@@ -681,6 +717,8 @@ type PageTransform = Arc<dyn Fn(&str) -> String + Send + Sync>;
 #[derive(Default, Clone)]
 struct ServeParts {
     transform: Option<PageTransform>,
+    /// what makes the transformed page differ (it is kept ready)
+    page_key: Option<String>,
     cache: Option<String>,
 }
 
@@ -747,6 +785,33 @@ mod tests {
     use axum::body::Bytes;
     use std::sync::atomic::Ordering;
 
+    // The settings write at the end of a learning window waits on a busy manager.db (here the
+    // settings table held by the test); the lock every API GET takes must be free meanwhile.
+    #[test]
+    fn a_slow_hints_write_does_not_hold_the_lock_api_calls_take() {
+        let ctx = Arc::new(MemCtx::default());
+        let state = Arc::new(Mutex::new(Prefetch::default()));
+        let saved = Arc::new(Mutex::new(0u64));
+        state.lock().unwrap().learning.insert("h".into(), Learning { key: "u|v".into(), until: std::time::Instant::now(), urls: vec!["/api/a".into()], serial: 1 });
+        let busy = ctx.0.lock().unwrap();
+        let t = {
+            let (state, saved, ctx) = (state.clone(), saved.clone(), ctx.clone());
+            std::thread::spawn(move || finish_learning(&state, &saved, ctx.as_ref(), "h", 1))
+        };
+        let start = std::time::Instant::now();
+        while state.lock().unwrap().snapshots == 0 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the snapshot was never made");
+            std::thread::yield_now();
+        }
+        // the writer is parked on the settings table now; the prefetch lock stays free
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(state.try_lock().is_ok(), "the prefetch lock is held across the settings write");
+        drop(busy);
+        t.join().unwrap();
+        assert_eq!(*saved.lock().unwrap(), 1);
+        assert_eq!(ctx.0.lock().unwrap()["prefetch"]["u|v"]["last"], json!(["/api/a"]));
+    }
+
     #[test]
     fn the_interface_routes_answer_500_when_the_choice_cannot_be_read_and_pages_keep_the_default() {
         let dir = std::env::temp_dir().join(format!("lean-ui-choice-{}", std::process::id()));
@@ -756,7 +821,7 @@ mod tests {
         let cfg = UiConfig { app_root: dir.join("app"), data: dir.join("data"), default_ui: None, app_version: String::new(), ffmpeg: "ffmpeg".into(), ffprobe: None, export_gpu: false, build_sha: None };
         let ui = Ui::new(cfg, ctx.clone());
         let ask = |method: Method, path: &str, body: &str| {
-            let req = Req { method, raw_path: path.into(), search: String::new(), query: HashMap::new(), headers: HeaderMap::new(), body: Bytes::from(body.to_string()), peer: None };
+            let req = Req { method, raw_path: path.into(), search: String::new(), query: HashMap::new(), headers: HeaderMap::new(), body: Bytes::from(body.to_string()), peer: None, shown: Default::default() };
             ui.api(&req, path).expect("a route of this area").status().as_u16()
         };
         assert_eq!(ask(Method::GET, "/api/ui-packs", ""), 200);

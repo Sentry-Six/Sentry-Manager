@@ -41,14 +41,71 @@ const DIRECTORY_SYNC_UNSUPPORTED: [&str; 6] = ["EISDIR", "EINVAL", "EPERM", "EAC
 pub struct Item {
     value: Value,
     budget: Budget,
+    /// value["id"] (the value never changes): looked up once, not on every change of the job
+    id: Box<str>,
+    /// the id hashed once (with this process's random key), for the check that no two clips
+    /// of a job share an id
+    id_hash: u64,
 }
+
+/// The key every clip's id is hashed with: random per process (as a HashSet's own is).
+fn id_hasher() -> &'static std::collections::hash_map::RandomState {
+    static K: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+    K.get_or_init(std::collections::hash_map::RandomState::new)
+}
+
+/// A clip's id with its hash taken once (`Item::id_key`): equal when the ids are.
+pub struct IdKey<'a> {
+    hash: u64,
+    id: &'a str,
+}
+impl PartialEq for IdKey<'_> {
+    fn eq(&self, o: &Self) -> bool {
+        self.id == o.id
+    }
+}
+impl Eq for IdKey<'_> {}
+impl std::hash::Hash for IdKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        h.write_u64(self.hash);
+    }
+}
+
+/// Hashes an `IdKey` as the hash it carries.
+#[derive(Default)]
+pub struct IdKeyHasher(u64);
+impl std::hash::Hasher for IdKeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        // (only write_u64 is used; anything else still hashes every byte)
+        for b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*b);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+pub type IdKeySet<'a> = std::collections::HashSet<IdKey<'a>, std::hash::BuildHasherDefault<IdKeyHasher>>;
 
 impl Item {
     fn normalize(raw: &Value) -> R<Arc<Item>> {
         let scope = format!("items.{}", normalize::field_name(raw.get("id").and_then(Value::as_str).unwrap_or("unknown")));
-        let value = normalize::normalize_item(raw).map_err(|e| normalize::at(&scope, e))?;
+        let value = match normalize::normalize_item(raw).map_err(|e| normalize::at(&scope, e))? {
+            // (its fields held at their number: a map filled one field at a time keeps room for
+            // up to half as many again, about 1 KB a clip; the order is kept)
+            Value::Object(m) => Value::Object(m.into_iter().collect()),
+            v => v,
+        };
         let budget = normalize::preflight(&value).map_err(|e| normalize::at(&scope, e))?;
-        Ok(Arc::new(Item { value, budget }))
+        let id: Box<str> = value["id"].as_str().unwrap_or("").into();
+        let id_hash = std::hash::BuildHasher::hash_one(id_hasher(), &*id);
+        Ok(Arc::new(Item { value, budget, id, id_hash }))
+    }
+    pub fn id_key(&self) -> IdKey<'_> {
+        IdKey { hash: self.id_hash, id: &self.id }
     }
     pub fn value(&self) -> &Value {
         &self.value
@@ -57,7 +114,7 @@ impl Item {
         self.value.get(key)
     }
     pub fn id(&self) -> &str {
-        self.value["id"].as_str().unwrap_or("")
+        &self.id
     }
     /// Its state, as the store validated it.
     pub fn state(&self) -> ItemState {
@@ -312,10 +369,11 @@ fn check_moves(current: &Manifest, next: &Manifest) -> R<()> {
     current.state().to(next.state())?;
     let mut by_id: Option<HashMap<&str, &Arc<Item>>> = None;
     for (i, item) in next.items.iter().enumerate() {
-        let at = current.items.get(i).filter(|c| c.id() == item.id());
-        if at.is_some_and(|c| Arc::ptr_eq(c, item)) {
+        // (the same clip at the same place: not looked into)
+        if current.items.get(i).is_some_and(|c| Arc::ptr_eq(c, item)) {
             continue;
         }
+        let at = current.items.get(i).filter(|c| c.id() == item.id());
         let before = match at {
             Some(c) => Some(c),
             None => by_id.get_or_insert_with(|| current.items.iter().map(|c| (c.id(), c)).collect()).get(item.id()).copied(),
@@ -762,13 +820,23 @@ impl JobStore {
         r.map_err(|_| se("MANIFEST_READ_FAILED"))
     }
 
+    /// A damaged job file (or journal) is copied aside once: the copy is named by its content, so the
+    /// same damage read again (every poll lists the jobs) is not copied again and the data disk does
+    /// not fill. The job file and journal themselves stay as they are.
     fn quarantine(&self, paths: &Paths, bytes: &[u8]) -> R<bool> {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(bytes);
+        let tag: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        let target = paths.directory.join(format!("{}.corrupt-{}", MANIFEST_NAME, tag));
+        if fs::symlink_metadata(&target).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64) {
+            return Ok(true);
+        }
         let mut created: Option<PathBuf> = None;
         let r = (|| -> io::Result<()> {
             let mut file = None;
             for _ in 0..1000 {
                 let seq = self.quarantine_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                let p = paths.directory.join(format!("{}.corrupt-{}-{}-{}", MANIFEST_NAME, base36(now_ms()), std::process::id(), seq));
+                let p = paths.directory.join(format!("{}.corrupt-{}-{}-{}-{}.tmp", MANIFEST_NAME, tag, base36(now_ms()), std::process::id(), seq));
                 match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p) {
                     Ok(f) => {
                         created = Some(p);
@@ -783,6 +851,9 @@ impl JobStore {
             f.write_all(bytes)?;
             f.sync_all()?;
             drop(f);
+            // (a copy torn by an earlier stop, at the same name, is replaced whole)
+            fs::rename(created.as_ref().unwrap(), &target)?;
+            created = None;
             Self::sync_directory(&paths.directory)
         })();
         match r {
@@ -1052,31 +1123,39 @@ impl JobStore {
 
     /// summaries(): every job without its clip list, the clip results counted.
     pub fn summaries(&self) -> R<Vec<Arc<Value>>> {
-        self.summaries_with_live(&HashMap::new())
+        Ok(self.summaries_but(&|_| false)?.into_iter().filter_map(|s| s.ok()).collect())
     }
 
-    /// The service already has live jobs' accepted state. Do not parse their full
-    /// manifests and replay journals on a polling thread just to discard the answer.
-    /// Inactive jobs keep the normal disk validation and summary cache, in folder order.
+    /// List the accepted runtime summaries in place of their manifests on disk.
     pub fn summaries_with_live(&self, live: &HashMap<String, Value>) -> R<Vec<Arc<Value>>> {
+        let listed = self.summaries_but(&|name| live.contains_key(name))?;
+        Ok(listed.into_iter().map(|row| row.unwrap_or_else(|name| Arc::new(live[&name].clone()))).collect())
+    }
+
+    /// List a job the caller holds as Err(id), in folder order. Its accepted runtime
+    /// supplies the summary without reading or replaying its changing manifest.
+    pub fn summaries_but(&self, held: &dyn Fn(&str) -> bool) -> R<Vec<Result<Arc<Value>, String>>> {
         let names = self.job_folders()?;
         let mut out = Vec::new();
         for name in &names {
-            if let Some(summary) = live.get(name) {
-                out.push(Arc::new(summary.clone()));
+            if held(name) {
+                out.push(Err(name.clone()));
                 continue;
             }
-            let r = (|| -> R<Option<Arc<Value>>> {
+            let mut read_at: Option<String> = None;
+            let r = (|| -> R<Option<Result<Arc<Value>, String>>> {
                 let stamp = self.stamp_of(name)?;
+                read_at = Some(stamp.clone());
                 if let Some((s, v)) = self.summary_cache.lock().unwrap().get(name) {
                     if *s == stamp {
-                        return Ok(Some(v.clone()));
+                        // (null: this job's files, as they are, were found damaged; not read again)
+                        return Ok(if v.is_null() { None } else { Some(Ok(v.clone())) });
                     }
                 }
                 if let Some(saved) = self.saved_summary(name, &stamp) {
                     let v = Arc::new(saved);
                     self.summary_cache.lock().unwrap().insert(name.clone(), (stamp, v.clone()));
-                    return Ok(Some(v));
+                    return Ok(Some(Ok(v)));
                 }
                 let Some(m) = self.exclusive(name, || self.read_manifest(name))? else {
                     self.summary_cache.lock().unwrap().remove(name);
@@ -1086,13 +1165,22 @@ impl JobStore {
                 self.save_summary(name, &stamp, &summary);
                 let v = Arc::new(summary);
                 self.summary_cache.lock().unwrap().insert(name.clone(), (stamp, v.clone()));
-                Ok(Some(v))
+                Ok(Some(Ok(v)))
             })();
             match r {
                 Ok(Some(v)) => out.push(v),
                 Ok(None) => {}
                 Err(e) => {
-                    self.summary_cache.lock().unwrap().remove(name);
+                    // a damaged job is remembered by its files' stamp, so the next poll neither reads
+                    // it nor copies it aside again; it is read again once either file changes
+                    match read_at.filter(|_| e.code == "CORRUPT_MANIFEST") {
+                        Some(stamp) => {
+                            self.summary_cache.lock().unwrap().insert(name.clone(), (stamp, Arc::new(Value::Null)));
+                        }
+                        None => {
+                            self.summary_cache.lock().unwrap().remove(name);
+                        }
+                    }
                     if e.code != "CORRUPT_MANIFEST" {
                         (self.on_unreadable)(name, &e);
                     }

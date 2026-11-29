@@ -138,7 +138,8 @@ async function renderPage(el, ctx) {
   let shared;
   try {
     if (unavailable) {
-      box.innerHTML = `<div class="card">${esc(loadError || 'This page is not available to this account.')} <a href="#/settings/account">Open Account</a></div>`;
+      box.innerHTML = `<div class="card">${esc(loadError || 'This page is not available to this account.')} <a href="#/settings/account">Open Account</a>${loadError ? '<div class="form-actions"><button class="btn solid" data-again>Try again</button></div>' : ''}</div>`;
+      box.querySelector('[data-again]')?.addEventListener('click', () => ctx.render());
     } else if (key === 'vehicles') {
       box.innerHTML = `<div class="card"><div class="row"><h2 class="grow">Vehicles</h2><a class="btn" href="#/settings/vehicle-new">Add vehicle</a></div>${state.vehicles.map((v) => `<div class="health-check row"><div class="grow"><b>${esc(v.name)}</b><p>${esc(v.timezone)} · ${v.share?.healthy ? (v.share.writable === false ? 'Read-only' : 'Connected') : 'Unavailable'}</p><p>${esc(v.source.type === 'smb' ? v.source.share : v.source.path)}</p></div><a href="#/settings/vehicle/${encodeURIComponent(v.id)}">Edit</a></div>`).join('') || '<p>Add the car and the folder where its footage arrives.</p>'}${editing ? f.vehicleForm(editing === 'new' ? null : state.vehicles.find((v) => v.id === editing)) : ''}</div>`;
       f.wireSettings(editing);
@@ -320,7 +321,7 @@ authorization: { credentials: '${esc(token)}' }</pre><p>For HTTPS, install the <
       }
       await draw();
     } else if (key === 'look') {
-      box.innerHTML = `<div class="card"><h2>Look & interface</h2><label class="setting-row">Glass effect <input type="range" min="0" max="100" value="${state.glass}" data-glass></label><label class="setting-row">24-hour clock <input type="checkbox" class="toggle-switch" role="switch" data-clock ${state.h24 ? 'checked' : ''}></label><label class="setting-row">Reduce motion and effects <input type="checkbox" class="toggle-switch" role="switch" data-reduce ${settings.appearance?.reduceEffects ? 'checked' : ''}></label><label class="setting-row">Units <select data-units><option value="mi">Miles · °F · psi</option><option value="km" ${globalThis.SentryUnits.metric() ? 'selected' : ''}>Kilometres · °C · bar</option></select></label></div><h3>Interface for everyone</h3><div class="pack-grid">${ui.packs.map((p, i) => `<div class="pack-card ${p.id === (ui.active || '') ? 'in-use' : ''}"><button data-pack="${esc(p.id)}" ${p.id === (ui.active || '') ? 'disabled' : ''}>${PREVIEWS.includes(p.id) ? `<span class="pack-preview shot"><img alt="" loading="lazy" src="/web/s6/previews/${p.id}.jpg"></span>` : `<span class="pack-preview" style="--preview-hue:${[145, 150, 260, 210, 35, 175][i % 6]}"><i></i><span><b></b><b></b><b></b></span></span>`}<strong>${esc(p.name)}</strong><small>${p.id === (ui.active || '') ? '✓ In use' : 'Use this interface'}</small></button><p>${esc(p.description || '')}</p>${p.builtin === false ? `<button class="danger" data-delete-pack="${esc(p.id)}">Delete pack</button>` : ''}</div>`).join('')}</div><div class="toolbar"><input type="file" accept=".zip,application/zip" hidden data-file><button data-upload>Upload a pack…</button><a href="/api/ui-packs/original.zip" download>Download Original</a></div><p>Something wrong? <a href="/original">Open Original in this browser</a>.</p>`;
+      box.innerHTML = `<div class="card"><h2>Look & interface</h2><label class="setting-row">Glass effect <input type="range" min="0" max="100" value="${state.glass}" data-glass></label><label class="setting-row">24-hour clock <input type="checkbox" class="toggle-switch" role="switch" data-clock ${state.h24 ? 'checked' : ''}></label><label class="setting-row">Reduce motion and effects <input type="checkbox" class="toggle-switch" role="switch" data-reduce ${settings.appearance?.reduceEffects ? 'checked' : ''}></label><label class="setting-row">Units <select data-units><option value="mi">Miles · °F · psi</option><option value="km" ${globalThis.SentryUnits.metric() ? 'selected' : ''}>Kilometres · °C · bar</option></select></label></div><h3>Interface for everyone</h3><div class="pack-grid">${ui.packs.map((p, i) => `<div class="pack-card ${p.id === (ui.active || '') ? 'in-use' : ''}"><button data-pack="${esc(p.id)}" ${p.id === (ui.active || '') ? 'disabled' : ''}>${PREVIEWS.includes(p.id) ? `<span class="pack-preview shot"><img alt="" loading="lazy" src="/web/s6/previews/${p.id}.jpg"></span>` : `<span class="pack-preview" style="--preview-hue:${[145, 150, 260, 210, 35, 175][i % 6]}"><i></i><span><b></b><b></b><b></b></span></span>`}<strong>${esc(p.name)}</strong><small>${p.id === (ui.active || '') ? '✓ In use' : 'Use this interface'}</small></button><p>${esc(p.description || '')}</p>${!p.builtin ? `<button class="danger" data-delete-pack="${esc(p.id)}">Delete pack</button>` : ''}</div>`).join('')}</div><div class="toolbar"><input type="file" accept=".zip,application/zip" hidden data-file><button data-upload>Upload a pack…</button><a href="/api/ui-packs/original.zip" download>Download Original</a></div><p>Something wrong? <a href="/original">Open Original in this browser</a>.</p>`;
       const use = async (id) => {
         await confirmPassword();
         await api('/api/ui-packs/active', {
@@ -336,19 +337,38 @@ authorization: { credentials: '${esc(token)}' }</pre><p>For HTTPS, install the <
         document.documentElement.style.setProperty('--lg-glass', state.glass / 50);
         document.documentElement.style.setProperty('--lg-glow', state.glass / 50);
       };
+      // a refused save puts the switch back, then the error toast shows
       box.querySelector('[data-clock]').onchange = act(async (e) => {
-        await api('/api/settings/appearance', {
-          method: 'PUT',
-          body: { clock24: e.target.checked },
-        });
-        state.h24 = e.target.checked;
+        const on = e.target.checked;
+        e.target.disabled = true;
+        try {
+          await api('/api/settings/appearance', {
+            method: 'PUT',
+            body: { clock24: on },
+          });
+        } catch (err) {
+          e.target.checked = !on;
+          throw err;
+        } finally {
+          e.target.disabled = false;
+        }
+        state.h24 = on;
       });
       box.querySelector('[data-reduce]').onchange = act(async (e) => {
-        await api('/api/settings/appearance', {
-          method: 'PUT',
-          body: { reduceEffects: e.target.checked },
-        });
-        document.documentElement.classList.toggle('reduce-effects', e.target.checked);
+        const on = e.target.checked;
+        e.target.disabled = true;
+        try {
+          await api('/api/settings/appearance', {
+            method: 'PUT',
+            body: { reduceEffects: on },
+          });
+        } catch (err) {
+          e.target.checked = !on;
+          throw err;
+        } finally {
+          e.target.disabled = false;
+        }
+        document.documentElement.classList.toggle('reduce-effects', on);
       });
       box.querySelector('[data-units]').onchange = (e) =>
         globalThis.SentryUnits.set(e.target.value === 'km');

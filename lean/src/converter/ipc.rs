@@ -70,6 +70,11 @@ type R<T> = Result<T, IpcError>;
 pub trait ServiceApi: Send + Sync {
     fn start(&self, config: &Value) -> SResult<String>;
     fn get(&self, id: &str) -> SResult<Value>;
+    /// get(id) sanitized for the window (sanitize_snapshot), when the service can do it
+    /// without a copy of every clip; None: it cannot (then get is used)
+    fn get_sanitized(&self, _id: &str) -> Option<SResult<Result<Value, IpcError>>> {
+        None
+    }
     fn list(&self) -> SResult<Vec<Value>>;
     fn list_summaries(&self) -> SResult<Vec<Value>>;
     fn pause(&self, id: &str) -> SResult<Value>;
@@ -117,6 +122,9 @@ impl ServiceApi for Service {
     }
     fn get(&self, id: &str) -> SResult<Value> {
         Service::get(self, id)
+    }
+    fn get_sanitized(&self, id: &str) -> Option<SResult<Result<Value, IpcError>>> {
+        Some(Service::get_snap(self, id).map(|s| sanitize_snap(&s)))
     }
     fn list(&self) -> SResult<Vec<Value>> {
         Service::list(self)
@@ -235,29 +243,73 @@ pub fn sanitize_snapshot(snapshot: &Value) -> R<Value> {
     let Some(m) = snapshot.as_object() else { return fail("INVALID_SNAPSHOT") };
     let items = m.get("items").and_then(Value::as_array);
     let Some(items) = items.filter(|i| i.len() > 256) else { return bounded(snapshot, MAX_SNAPSHOT_BYTES, true, true) };
-    let count = items.len();
+    // (the fields in their order, the clip list's place kept for the shortened list)
+    let head: Map<String, Value> = m.iter().map(|(k, v)| (k.clone(), if k == "items" { Value::Null } else { v.clone() })).collect();
+    truncated(&head, items.len(), |n| &items[n], |n| items[n].clone())
+}
+
+/// sanitize_snapshot(snap.to_value()), the clips not copied but the ones sent
+pub fn sanitize_snap(snap: &super::service::Snap) -> R<Value> {
+    if snap.len() <= 256 {
+        return bounded(&snap.to_value(), MAX_SNAPSHOT_BYTES, true, true);
+    }
+    let mut head = snap.head().clone();
+    head.insert("items".into(), Value::Null);
+    truncated(&head, snap.len(), |n| snap.stored(n), |n| snap.item(n))
+}
+
+/// A snapshot of more than 256 clips (head: its fields, "items" among them): the active clip,
+/// the latest failed ones and the last ones. Count reasons from the stored clips; only the
+/// selected rows need a public copy with private fields stripped and failure detail added.
+fn truncated<'a>(head: &Map<String, Value>, count: usize, stored: impl Fn(usize) -> &'a Value, item: impl Fn(usize) -> Value) -> R<Value> {
     let mut state_counts = Map::new();
-    for k in ITEM_STATE_KEYS {
-        state_counts.insert(k.into(), json!(items.iter().filter(|i| i["state"] == k).count()));
-    }
-    state_counts.insert("active".into(), json!(items.iter().filter(|i| i["state"] == "processing").count()));
-    let cleanup_pending = items.iter().filter(|i| i.get("resultCode").and_then(Value::as_str).unwrap_or("").contains("cleanup-pending")).count();
-    let active_index = items.iter().position(|i| i.get("id").is_some() && i.get("id") == m.get("activeItemId"));
-    let failed: Vec<usize> = items.iter().enumerate().filter(|(_, i)| i["state"] == "failed").map(|(n, _)| n).collect();
-    // Preserve reasons from the complete manifest, not only the visible window.
-    // An absent retryable flag stays unknown rather than becoming false.
+    let mut by_state = [0usize; ITEM_STATE_KEYS.len()];
+    let mut processing = 0usize;
+    let mut cleanup_pending = 0usize;
+    let mut active_index = None;
+    let mut failed: Vec<usize> = Vec::new();
     let mut failures = BTreeMap::new();
-    for &n in &failed {
-        let i = &items[n];
-        let key = (i["failure"]["code"].as_str().unwrap_or("").to_string(),
-            i["resultCode"].as_str().unwrap_or("").to_string(), i["failure"]["retryable"].as_bool(), i["encoder"].as_str().unwrap_or("").to_string());
-        *failures.entry(key).or_insert(0usize) += 1;
+    let mut gpu_retries = 0;
+    let active = head.get("activeItemId");
+    for n in 0..count {
+        let clip = stored(n);
+        let st = &clip["state"];
+        let result = clip["resultCode"].as_str().unwrap_or("");
+        for (i, k) in ITEM_STATE_KEYS.iter().enumerate() {
+            if st == k {
+                by_state[i] += 1;
+            }
+        }
+        if st == "processing" {
+            processing += 1;
+        }
+        if st == "failed" {
+            failed.push(n);
+            let failure = &clip["failure"];
+            let key = (failure["code"].as_str().unwrap_or(""), result, failure["retryable"].as_bool(), clip["encoder"].as_str().unwrap_or(""));
+            *failures.entry(key).or_insert(0usize) += 1;
+        }
+        if (st == "queued" || st == "processing") && result == "gpu-memory-retry" {
+            gpu_retries += 1;
+        }
+        if result.contains("cleanup-pending") {
+            cleanup_pending += 1;
+        }
+        if active_index.is_none() {
+            let id = clip.get("id");
+            if id.is_some() && id == active {
+                active_index = Some(n);
+            }
+        }
     }
-    let failure_counts = json!(failures.into_iter().map(|((code,result,retryable,encoder),count)|
-        json!({"code":code,"resultCode":result,"retryable":retryable,"encoder":encoder,"count":count})).collect::<Vec<_>>());
-    let gpu_retries=items.iter().filter(|i| (i["state"]=="queued" || i["state"]=="processing") && i["resultCode"]=="gpu-memory-retry").count();
-    let (kept_counts, folder_waits) = kept_and_waiting(items);
-    let too_short = kept_counts.get("too-short").copied().unwrap_or(0);
+    let (kept_counts, folder_waits) = kept_and_waiting((0..count).map(stored));
+    let failure_counts = Value::Array(failures.into_iter().map(|((code, result, retryable, encoder), count)| {
+        json!({"code":code, "resultCode":result, "retryable":retryable, "encoder":encoder, "count":count})
+    }).collect());
+    for (i, k) in ITEM_STATE_KEYS.iter().enumerate() {
+        state_counts.insert((*k).into(), json!(by_state[i]));
+    }
+    state_counts.insert("active".into(), json!(processing));
     let mut limit = 256usize;
     loop {
         let mut selected: Vec<usize> = Vec::new();
@@ -281,15 +333,14 @@ pub fn sanitize_snapshot(snapshot: &Value) -> R<Value> {
             add(i, &mut selected);
         }
         selected.sort_unstable();
-        // Do not clone the whole clip list just to replace it with the selected rows.
-        let mut prepared: Map<String, Value> = m.iter().filter(|(k, _)| k.as_str() != "items").map(|(k, v)| (k.clone(), v.clone())).collect();
-        prepared.insert("items".into(), Value::Array(selected.iter().map(|n| items[*n].clone()).collect()));
+        let mut prepared = head.clone();
+        prepared.insert("items".into(), Value::Array(selected.iter().map(|n| item(*n)).collect()));
         prepared.insert("itemCount".into(), json!(count));
         prepared.insert("itemStateCounts".into(), Value::Object(state_counts.clone()));
         prepared.insert("itemFailureCounts".into(), failure_counts.clone());
-        prepared.insert("itemGpuRetryCount".into(),json!(gpu_retries));
-        prepared.insert("itemTooShortCount".into(),json!(too_short));
-        prepared.insert("itemKeptCounts".into(),json!(kept_counts));
+        prepared.insert("itemGpuRetryCount".into(), json!(gpu_retries));
+        prepared.insert("itemTooShortCount".into(), json!(kept_counts.get("too-short").copied().unwrap_or(0)));
+        prepared.insert("itemKeptCounts".into(), json!(kept_counts));
         prepared.insert("itemFolderWaitCount".into(), json!(folder_waits));
         prepared.insert("cleanupPendingCount".into(), json!(cleanup_pending));
         prepared.insert("itemsTruncated".into(), json!(true));
@@ -627,7 +678,7 @@ impl Bridge {
         let b = Arc::new(Bridge { service: service.clone(), ctx: ctx.clone(), capabilities, clients: Mutex::new(HashMap::new()), senders: Arc::new(Mutex::new(HashMap::new())), vetted: Mutex::new(HashMap::new()), extras: Mutex::new(Extras::default()), previews: Mutex::new(None) });
         let senders = b.senders.clone();
         let dropped_logged = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        service.subscribe(Arc::new(move |event: &Value| {
+        service.subscribe(Arc::new(move |event: &super::service::Event| {
             let kind = event["type"].as_str().unwrap_or("");
             if kind == "item_timing" {
                 if let Some(p) = event.get("outputPath").and_then(Value::as_str) {
@@ -643,7 +694,7 @@ impl Bridge {
             let id = event["jobId"].as_str().unwrap_or("");
             let rev = super::jobstore::normalize::safe_int_of(&event["revision"]);
             let (Some(rev), true) = (rev.filter(|r| *r >= 0), super::jobstore::normalize::is_safe_id(id) && !super::jobstore::normalize::is_windows_reserved(id)) else { return };
-            let snapshot = if kind == "snapshot" { sanitize_snapshot(&event["snapshot"]) } else { sanitize_live_progress(&event["progress"]).map(|p| json!({ "id": id, "revision": rev, "progress": p })) };
+            let snapshot = if kind == "snapshot" { event.snap().map_or_else(|| sanitize_snapshot(&event["snapshot"]), sanitize_snap) } else { sanitize_live_progress(&event["progress"]).map(|p| json!({ "id": id, "revision": rev, "progress": p })) };
             let snapshot = match snapshot {
                 Ok(s) => s,
                 Err(e) => {
@@ -657,7 +708,11 @@ impl Bridge {
             let list: Vec<(String, Arc<Sink>, Arc<std::sync::atomic::AtomicBool>)> = senders.lock().unwrap().iter().map(|(k, s)| (k.clone(), s.sink.clone(), s.alive.clone())).collect();
             for (k, sink, alive) in list {
                 if !alive.load(std::sync::atomic::Ordering::SeqCst) || !sink(&text) {
-                    senders.lock().unwrap().remove(&k);
+                    // (only that stream's: a page that reconnected meanwhile keeps its new one)
+                    let mut s = senders.lock().unwrap();
+                    if s.get(&k).is_some_and(|e| Arc::ptr_eq(&e.alive, &alive)) {
+                        s.remove(&k);
+                    }
                 }
             }
         }));
@@ -700,30 +755,47 @@ impl Bridge {
     }
 
     /// attachEvents(clientId, res): `sink` writes SSE text and answers false once the client is gone.
-    pub fn attach_events(self: &Arc<Bridge>, client: &str, sink: Sink) {
+    /// Answers this attachment's own flag, which `detach` takes: a page that reconnects with the
+    /// same client id replaces its old stream, and the old stream's cleanup then leaves the new one alone.
+    pub fn attach_events(self: &Arc<Bridge>, client: &str, sink: Sink) -> Arc<std::sync::atomic::AtomicBool> {
         let sink = Arc::new(sink);
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        self.clients.lock().unwrap().insert(client.to_string(), (sink.clone(), alive.clone()));
+        {
+            let mut clients = self.clients.lock().unwrap();
+            if let Some((_, old)) = clients.insert(client.to_string(), (sink.clone(), alive.clone())) {
+                // the replaced stream gets nothing more, and its progress subscription goes with it
+                old.store(false, std::sync::atomic::Ordering::SeqCst);
+                let mut senders = self.senders.lock().unwrap();
+                if senders.get(client).is_some_and(|s| Arc::ptr_eq(&s.alive, &old)) {
+                    senders.remove(client);
+                }
+            }
+        }
         let me = self.clone();
         let client = client.to_string();
+        let mine = alive.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(15));
             if !alive.load(std::sync::atomic::Ordering::SeqCst) || !sink(": ping\n\n") {
-                alive.store(false, std::sync::atomic::Ordering::SeqCst);
-                me.detach(&client);
+                me.detach(&client, &alive);
                 return;
             }
         });
+        mine
     }
 
-    /// the client's SSE stream closed
-    pub fn detach(&self, client: &str) {
+    /// the client's SSE stream closed: `mine` is the flag `attach_events` answered for that stream.
+    /// Only that stream's entries go; a newer stream under the same client id stays.
+    pub fn detach(&self, client: &str, mine: &Arc<std::sync::atomic::AtomicBool>) {
+        mine.store(false, std::sync::atomic::Ordering::SeqCst);
         let mut clients = self.clients.lock().unwrap();
-        if let Some((_, alive)) = clients.get(client) {
-            alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        if clients.get(client).is_some_and(|(_, a)| Arc::ptr_eq(a, mine)) {
+            clients.remove(client);
         }
-        clients.remove(client);
-        self.senders.lock().unwrap().remove(client);
+        let mut senders = self.senders.lock().unwrap();
+        if senders.get(client).is_some_and(|s| Arc::ptr_eq(&s.alive, mine)) {
+            senders.remove(client);
+        }
     }
 
     fn check_paths(&self, payload: &mut Option<Value>, added: &mut Vec<String>) -> Result<(), ()> {
@@ -794,8 +866,10 @@ impl Bridge {
     fn current_job(&self) -> R<Value> {
         let summaries = self.service.list_summaries()?;
         let Some(chosen) = choose_current(&summaries)? else { return Ok(Value::Null) };
-        match self.service.get(chosen["id"].as_str().unwrap_or("")) {
-            Ok(s) => sanitize_snapshot(&s),
+        let id = chosen["id"].as_str().unwrap_or("");
+        let got = self.service.get_sanitized(id).unwrap_or_else(|| self.service.get(id).map(|s| sanitize_snapshot(&s)));
+        match got {
+            Ok(s) => s,
             Err(_) => Ok(choose_current(&self.service.list()?)?.unwrap_or(Value::Null)),
         }
     }
@@ -882,10 +956,13 @@ impl Bridge {
                     if let Some(auto) = self.extras().auto {
                         let root = snap["config"]["sourceRoot"].as_str();
                         let lanes = snap["config"]["lanes"].as_array().filter(|a| !a.is_empty()).map(|_| snap["config"]["lanes"].clone());
-                        let _ = match lanes {
+                        let kept = match lanes {
                             Some(l) => auto.set_lanes(&l, root),
                             None => auto.set_concurrency(&m["concurrency"], root),
                         };
+                        if let Err(e) = kept {
+                            eprintln!("[CONVERTER] The running conversion uses the new number of clips at once, but later automatic conversions will not: it could not be saved ({e})");
+                        }
                     }
                 }
                 sanitize_snapshot(&snap)
@@ -899,7 +976,9 @@ impl Bridge {
                 let snap = self.service.set_lanes(&safe_job_id(m.get("jobId"))?, &lanes)?;
                 if snap["config"]["autoConvert"] == true {
                     if let Some(auto) = self.extras().auto {
-                        let _ = auto.set_lanes(&lanes, snap["config"]["sourceRoot"].as_str());
+                        if let Err(e) = auto.set_lanes(&lanes, snap["config"]["sourceRoot"].as_str()) {
+                            eprintln!("[CONVERTER] The running conversion uses the new lanes at once, but later automatic conversions will not: they could not be saved ({e})");
+                        }
                     }
                 }
                 sanitize_snapshot(&snap)
@@ -937,7 +1016,14 @@ impl Bridge {
                 let entry = client.and_then(|c| self.clients.lock().unwrap().get(c).cloned().map(|s| (c.to_string(), s)));
                 let Some((c, (sink, alive))) = entry.filter(|(_, (_, a))| a.load(std::sync::atomic::Ordering::SeqCst)) else { return fail("INVALID_SENDER") };
                 let mut s = self.senders.lock().unwrap();
-                s.entry(c).and_modify(|e| e.count += 1).or_insert(Sender { sink, alive, count: 1 });
+                match s.get_mut(&c) {
+                    // the same stream subscribing again
+                    Some(e) if Arc::ptr_eq(&e.alive, &alive) => e.count += 1,
+                    // none yet, or one left from an earlier stream of this client: this stream's own
+                    _ => {
+                        s.insert(c, Sender { sink, alive, count: 1 });
+                    }
+                }
                 Ok(Value::Null)
             }
             "unsubscribeProgress" => {
@@ -985,7 +1071,7 @@ impl Bridge {
                 let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
                 let Some(m) = p.and_then(Value::as_object).filter(|m| m.len() == 1) else { return fail("INVALID_REQUEST") };
                 let Some(root) = m.get("forgetSource").and_then(Value::as_str).filter(|r| !r.is_empty() && js_len(r) <= 4096) else { return fail("INVALID_REQUEST") };
-                bounded(&auto.forget_vehicle(root), MAX_PAYLOAD_BYTES, false, true)
+                bounded(&auto.forget_vehicle(root).map_err(code_err)?, MAX_PAYLOAD_BYTES, false, true)
             }
             "checkAutoNow" => {
                 no_payload(p)?;
@@ -1135,6 +1221,99 @@ pub fn clamp_verify(v: &mut Value) {
     }
 }
 
+
+#[cfg(test)]
+mod snap_tests {
+    //! sanitize_snapshot and sanitize_snap answer as sanitize_snapshot did before either
+    //! stopped copying every clip.
+    use super::*;
+    use crate::converter::service::{snap_tests as jobs, Snap};
+
+    // (sanitize_snapshot as it was)
+    fn reference_sanitize_snapshot(snapshot: &Value) -> R<Value> {
+        let Some(m) = snapshot.as_object() else { return fail("INVALID_SNAPSHOT") };
+        let items = m.get("items").and_then(Value::as_array);
+        let Some(items) = items.filter(|i| i.len() > 256) else { return bounded(snapshot, MAX_SNAPSHOT_BYTES, true, true) };
+        let count = items.len();
+        let mut state_counts = Map::new();
+        for k in ITEM_STATE_KEYS {
+            state_counts.insert(k.into(), json!(items.iter().filter(|i| i["state"] == k).count()));
+        }
+        state_counts.insert("active".into(), json!(items.iter().filter(|i| i["state"] == "processing").count()));
+        let cleanup_pending = items.iter().filter(|i| i.get("resultCode").and_then(Value::as_str).unwrap_or("").contains("cleanup-pending")).count();
+        let active_index = items.iter().position(|i| i.get("id").is_some() && i.get("id") == m.get("activeItemId"));
+        let failed: Vec<usize> = items.iter().enumerate().filter(|(_, i)| i["state"] == "failed").map(|(n, _)| n).collect();
+        // Preserve reasons from the complete manifest, not only the visible window.
+        // An absent retryable flag stays unknown rather than becoming false.
+        let mut failures = BTreeMap::new();
+        for &n in &failed {
+            let i = &items[n];
+            let key = (i["failure"]["code"].as_str().unwrap_or("").to_string(),
+                i["resultCode"].as_str().unwrap_or("").to_string(), i["failure"]["retryable"].as_bool(), i["encoder"].as_str().unwrap_or("").to_string());
+            *failures.entry(key).or_insert(0usize) += 1;
+        }
+        let failure_counts = json!(failures.into_iter().map(|((code,result,retryable,encoder),count)|
+            json!({"code":code,"resultCode":result,"retryable":retryable,"encoder":encoder,"count":count})).collect::<Vec<_>>());
+        let gpu_retries=items.iter().filter(|i| (i["state"]=="queued" || i["state"]=="processing") && i["resultCode"]=="gpu-memory-retry").count();
+        let (kept_counts, folder_waits) = kept_and_waiting(items);
+        let too_short = kept_counts.get("too-short").copied().unwrap_or(0);
+        let mut limit = 256usize;
+        loop {
+            let mut selected: Vec<usize> = Vec::new();
+            let add = |n: usize, sel: &mut Vec<usize>| {
+                if !sel.contains(&n) {
+                    sel.push(n);
+                }
+            };
+            if let Some(a) = active_index {
+                add(a, &mut selected);
+            }
+            for &f in failed.iter().rev() {
+                if selected.len() >= limit {
+                    break;
+                }
+                add(f, &mut selected);
+            }
+            let mut i = count;
+            while i > 0 && selected.len() < limit {
+                i -= 1;
+                add(i, &mut selected);
+            }
+            selected.sort_unstable();
+            let mut prepared = m.clone();
+            prepared.insert("items".into(), Value::Array(selected.iter().map(|n| items[*n].clone()).collect()));
+            prepared.insert("itemCount".into(), json!(count));
+            prepared.insert("itemStateCounts".into(), Value::Object(state_counts.clone()));
+            prepared.insert("itemFailureCounts".into(), failure_counts.clone());
+            prepared.insert("itemGpuRetryCount".into(), json!(gpu_retries));
+            prepared.insert("itemTooShortCount".into(), json!(too_short));
+            prepared.insert("itemKeptCounts".into(), json!(kept_counts));
+            prepared.insert("itemFolderWaitCount".into(), json!(folder_waits));
+            prepared.insert("cleanupPendingCount".into(), json!(cleanup_pending));
+            prepared.insert("itemsTruncated".into(), json!(true));
+            match bounded(&Value::Object(prepared), MAX_SNAPSHOT_BYTES, true, true) {
+                Ok(v) => return Ok(v),
+                Err(e) if e.code == "PAYLOAD_TOO_LARGE" && limit > 1 => limit = (limit / 2).max(1),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[test]
+    fn the_shortened_snapshot_is_the_one_it_was() {
+        for n in [0, 3, 256, 257, 900, 5000] {
+            let m = jobs::job(&format!("ipc-snap-{n}"), n);
+            let full = jobs::reference_public_snapshot(&m);
+            let want = serde_json::to_string(&reference_sanitize_snapshot(&full).unwrap()).unwrap();
+            assert_eq!(serde_json::to_string(&sanitize_snapshot(&full).unwrap()).unwrap(), want, "{n} clips");
+            assert_eq!(serde_json::to_string(&sanitize_snap(&Snap::of(&m)).unwrap()).unwrap(), want, "{n} clips");
+        }
+        // a value whose clip list is not last, and clips that are not objects or lack an id
+        let mut odd = json!({ "id": "j", "items": [], "state": "encoding", "activeItemId": null });
+        odd["items"] = Value::Array((0..300).map(|i| if i % 50 == 0 { json!(i) } else if i % 7 == 0 { json!({ "state": "failed", "id": null }) } else { json!({ "id": format!("i{i}"), "state": "queued" }) }).collect());
+        assert_eq!(serde_json::to_string(&sanitize_snapshot(&odd).unwrap()).unwrap(), serde_json::to_string(&reference_sanitize_snapshot(&odd).unwrap()).unwrap());
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1603,6 +1782,40 @@ mod tests {
             assert_eq!(bridge.invoke("failedClips",Some(bad),None)["error"]["code"], "INVALID_REQUEST");
         }
         assert_eq!(fake.get_("job-1").unwrap(), original);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_page_that_reconnects_with_the_same_client_id_keeps_its_live_updates() {
+        let base = std::env::temp_dir().join(format!("lean-bridge-reconnect-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let caps = capabilities(&json!({ "separatePublication": "native-atomic", "ownershipCleanup": "atomic-expected-ownership", "replacement": "available" }));
+        let bridge = Bridge::new(Arc::new(Fake::default()), Arc::new(Guard(base.clone())), caps);
+        let sent = |tag: &'static str, log: Arc<Mutex<Vec<&'static str>>>| -> Sink { Box::new(move |_t: &str| { log.lock().unwrap().push(tag); true }) };
+        let log = Arc::new(Mutex::new(vec![]));
+        let first = bridge.attach_events("page", sent("old", log.clone()));
+        assert_eq!(bridge.invoke("subscribeProgress", None, Some("page")), json!({ "ok": true, "value": null }));
+        // the page reconnects before the server sees the old connection close, and subscribes again
+        let second = bridge.attach_events("page", sent("new", log.clone()));
+        assert!(!first.load(std::sync::atomic::Ordering::SeqCst), "the replaced stream is marked gone");
+        assert_eq!(bridge.invoke("subscribeProgress", None, Some("page")), json!({ "ok": true, "value": null }));
+        {
+            let s = bridge.senders.lock().unwrap();
+            let e = s.get("page").unwrap();
+            assert!(Arc::ptr_eq(&e.alive, &second) && e.count == 1, "progress goes to the new stream");
+            (e.sink)("x");
+        }
+        assert_eq!(*log.lock().unwrap(), vec!["new"]);
+        // the old stream's cleanup (its Drop, its ping thread) leaves the new stream alone
+        bridge.detach("page", &first);
+        assert!(second.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(bridge.clients.lock().unwrap().get("page").is_some_and(|(_, a)| Arc::ptr_eq(a, &second)));
+        assert!(bridge.senders.lock().unwrap().get("page").is_some_and(|e| Arc::ptr_eq(&e.alive, &second)));
+        // the same stream subscribing twice is counted, and its own close removes it
+        assert_eq!(bridge.invoke("subscribeProgress", None, Some("page")), json!({ "ok": true, "value": null }));
+        assert_eq!(bridge.senders.lock().unwrap().get("page").unwrap().count, 2);
+        bridge.detach("page", &second);
+        assert!(bridge.clients.lock().unwrap().is_empty() && bridge.senders.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

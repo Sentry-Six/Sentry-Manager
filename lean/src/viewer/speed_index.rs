@@ -163,7 +163,14 @@ pub struct SpeedIndex {
     full_reads: Arc<super::telemetry_api::Limiter>,
     /// clips that could not be read: vehicle/rel -> (size, mtime, when)
     failed: Mutex<HashMap<String, (u64, f64, Instant)>>,
+    /// progress: the front-camera clips of each day of a vehicle's file list (their places in
+    /// it), while it is that list
+    fronts: Mutex<HashMap<String, FrontsOf>>,
 }
+
+/// The file list the day's front clips were found in (held weakly: its place is not reused
+/// while this is kept) and, by day, their places in it.
+type FrontsOf = (std::sync::Weak<crate::scanner::FileList>, Arc<HashMap<String, Vec<u32>>>);
 
 fn key_of(vid: &str, day: &str) -> String {
     format!("{vid}/{day}")
@@ -274,6 +281,43 @@ pub fn speeds_read(real: &Path, size: u64, mode: Mode, full: &super::telemetry_a
     }
 }
 
+/// The rest between two clips started: `pause_ms` shared by the `at_once` reads the pace allows,
+/// so each reader still rests about `pause_ms` between its clips. (One rest for all of them held
+/// the whole index to 1000 / pause_ms clips a second however many it read at once, so a step up
+/// never read more and the pace took it back.)
+fn start_gap(pause_ms: u64, at_once: usize) -> Duration {
+    Duration::from_millis(pause_ms / at_once.max(1) as u64)
+}
+
+/// The readers in use, as the pace counts them: a reader resting after a clip is in use too, so
+/// a step up is tried when reads are quicker than the rest (none else fills every place).
+struct Started {
+    rest: Duration,
+    at: VecDeque<Instant>,
+}
+
+impl Started {
+    fn new(rest: Duration) -> Started {
+        Started { rest, at: VecDeque::new() }
+    }
+
+    /// A clip started now.
+    fn one(&mut self) {
+        if !self.rest.is_zero() {
+            self.at.push_back(Instant::now());
+        }
+    }
+
+    /// The readers reading (`in_flight`) or still resting after their clip: no fewer than the
+    /// clips started within one rest.
+    fn in_use(&mut self, in_flight: usize) -> usize {
+        while self.at.front().is_some_and(|t| t.elapsed() >= self.rest) {
+            self.at.pop_front();
+        }
+        in_flight.max(self.at.len())
+    }
+}
+
 /// A clip the speed index could not read is read again after this long (or once it changed).
 const RETRY_AFTER: Duration = Duration::from_secs(3600);
 
@@ -303,6 +347,7 @@ impl SpeedIndex {
             names: Mutex::new(HashMap::new()),
             full_reads,
             failed: Mutex::new(HashMap::new()),
+            fronts: Mutex::new(HashMap::new()),
         })
     }
 
@@ -371,7 +416,7 @@ impl SpeedIndex {
         let mut out: Vec<(String, String, u64, f64)> = files
             .values()
             .filter(|f| f.kind == Kind::Clip && f.camera.as_deref() == Some("front") && f.size > 0 && is_day_shape(&f.day))
-            .map(|f| (f.day.clone(), f.rel.clone(), f.size, js::js_round(f.mtime_ms)))
+            .map(|f| (f.day.to_string(), f.rel.to_string(), f.size, js::js_round(f.mtime_ms)))
             .collect();
         out.sort_by(|a, b| if a.0 == b.0 { locale_cmp(&b.1, &a.1) } else { locale_cmp(&b.0, &a.0) });
         out
@@ -537,6 +582,7 @@ impl SpeedIndex {
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel::<()>();
             let mut in_flight = 0usize;
+            let mut resting = Started::new(Duration::from_millis(self.pause_ms));
             let mut next = |queues: &mut HashMap<String, VecDeque<Todo>>| -> Option<Todo> {
                 while first < order.len() && queues[&order[first]].is_empty() {
                     first += 1;
@@ -557,8 +603,8 @@ impl SpeedIndex {
                 queues.get_mut(&k).unwrap().pop_front()
             };
             while !self.stopped.load(Ordering::SeqCst) {
-                self.pace.demand(in_flight, left > 0);
-                let cap = self.pace.allowed() as usize;
+                self.pace.demand(resting.in_use(in_flight), left > 0);
+                let mut cap = self.pace.allowed() as usize;
                 while in_flight < cap && left > 0 && !self.stopped.load(Ordering::SeqCst) {
                     let Some(c) = next(&mut queues) else { break };
                     left -= 1;
@@ -566,6 +612,7 @@ impl SpeedIndex {
                     *self.inner.lock().unwrap().reading.entry(key_of(&c.vid, &c.day)).or_default() += 1;
                     let tx = tx.clone();
                     in_flight += 1;
+                    resting.one();
                     scope.spawn(move || {
                         let key = key_of(&c.vid, &c.day);
                         self.read_one(&c);
@@ -585,14 +632,17 @@ impl SpeedIndex {
                         }
                         let _ = tx.send(());
                     });
-                    self.pace.demand(in_flight, left > 0);
+                    self.pace.demand(resting.in_use(in_flight), left > 0);
                     if self.pause_ms > 0 {
-                        std::thread::sleep(Duration::from_millis(self.pause_ms));
+                        std::thread::sleep(start_gap(self.pause_ms, cap));
                     }
                     while rx.try_recv().is_ok() {
                         in_flight -= 1;
-                        self.pace.demand(in_flight, left > 0);
+                        self.pace.demand(resting.in_use(in_flight), left > 0);
                     }
+                    // (asked again before each clip: reads done within the rest kept this loop
+                    // going on the number it began with, past a step up, a pause or the Viewer)
+                    cap = self.pace.allowed() as usize;
                 }
                 if in_flight == 0 && left == 0 {
                     break;
@@ -605,11 +655,11 @@ impl SpeedIndex {
                 let wait = if in_flight > 0 { 1000 } else { 2000 };
                 if rx.recv_timeout(Duration::from_millis(wait)).is_ok() {
                     in_flight -= 1;
-                    self.pace.demand(in_flight, left > 0);
+                    self.pace.demand(resting.in_use(in_flight), left > 0);
                 }
                 while rx.try_recv().is_ok() {
                     in_flight -= 1;
-                    self.pace.demand(in_flight, left > 0);
+                    self.pace.demand(resting.in_use(in_flight), left > 0);
                 }
             }
         });
@@ -633,6 +683,8 @@ impl SpeedIndex {
         std::thread::Builder::new()
             .name("speed-index".into())
             .spawn(move || {
+                // (its readers too: they start from this thread)
+                crate::jobs::background_priority();
                 loop {
                     me.run.lock().unwrap().again = false;
                     let n = me.pass();
@@ -951,14 +1003,14 @@ impl SpeedIndex {
     /// How far each day is indexed: { day: (clips, indexed) } (front-camera clips).
     pub fn progress(&self, vid: &str, list: &[String]) -> HashMap<String, (u64, u64)> {
         let Some(files) = self.ctx.files(vid) else { return HashMap::new() };
+        let by_day = self.fronts_of(vid, &files);
         let mut wanted: Vec<&str> = list.iter().map(String::as_str).collect();
         wanted.sort_unstable();
+        wanted.dedup();
         let mut per: HashMap<&str, Vec<(&str, f64, f64)>> = HashMap::new();
-        for f in files.values() {
-            if f.kind != Kind::Clip || f.camera.as_deref() != Some("front") || f.size == 0 || wanted.binary_search(&f.day.as_str()).is_err() {
-                continue;
-            }
-            per.entry(f.day.as_str()).or_default().push((f.rel.as_str(), f.size as f64, js::js_round(f.mtime_ms)));
+        for d in wanted {
+            let Some(at) = by_day.get(d) else { continue };
+            per.insert(d, at.iter().map(|&i| &files[i as usize]).map(|f| (f.rel.as_str(), f.size as f64, js::js_round(f.mtime_ms))).collect());
         }
         let mut out = HashMap::new();
         for (d, fs) in per {
@@ -968,6 +1020,32 @@ impl SpeedIndex {
             out.insert(d.to_string(), (fs.len() as u64, indexed as u64));
         }
         out
+    }
+
+    /// The front-camera clips (with bytes) of each day of a file list, by their places in it:
+    /// found once per list.
+    fn fronts_of(&self, vid: &str, files: &Files) -> Arc<HashMap<String, Vec<u32>>> {
+        let mut kept = self.fronts.lock().unwrap();
+        if let Some((list, by_day)) = kept.get(vid) {
+            if std::ptr::eq(list.as_ptr(), Arc::as_ptr(files)) {
+                return by_day.clone();
+            }
+        }
+        let mut by_day: HashMap<String, Vec<u32>> = HashMap::new();
+        for (i, f) in files.values().enumerate() {
+            if f.kind != Kind::Clip || f.camera.as_deref() != Some("front") || f.size == 0 {
+                continue;
+            }
+            match by_day.get_mut(f.day.as_str()) {
+                Some(at) => at.push(i as u32),
+                None => {
+                    by_day.insert(f.day.to_string(), vec![i as u32]);
+                }
+            }
+        }
+        let by_day = Arc::new(by_day);
+        kept.insert(vid.to_string(), (Arc::downgrade(files), by_day.clone()));
+        by_day
     }
 
     /// Index one clip now (the viewer asked before the background got there): its speeds.

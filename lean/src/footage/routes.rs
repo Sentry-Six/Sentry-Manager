@@ -82,6 +82,26 @@ pub fn wire(app: &Arc<App>) {
     });
 }
 
+/// The bytes of a file list's files by day, oldest day first: found once per list (per vehicle).
+fn day_bytes(vid: &str, list: &Arc<crate::scanner::FileList>) -> Arc<Vec<(String, u64)>> {
+    type Kept = HashMap<String, (std::sync::Weak<crate::scanner::FileList>, Arc<Vec<(String, u64)>>)>;
+    static KEPT: std::sync::LazyLock<std::sync::Mutex<Kept>> = std::sync::LazyLock::new(Default::default);
+    let mut kept = KEPT.lock().unwrap();
+    // (the list is held weakly, so its place is not another list's while this is kept)
+    if let Some((was, days)) = kept.get(vid) {
+        if std::ptr::eq(was.as_ptr(), Arc::as_ptr(list)) {
+            return days.clone();
+        }
+    }
+    let mut by: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    for f in list.iter() {
+        *by.entry(f.day.as_str()).or_insert(0) += f.size;
+    }
+    let days = Arc::new(by.into_iter().map(|(d, b)| (d.to_string(), b)).collect::<Vec<_>>());
+    kept.insert(vid.to_string(), (Arc::downgrade(list), days.clone()));
+    days
+}
+
 /// index.js storageOf: days until full, from the free space and the footage a day lately.
 fn storage_of(app: &App, v: &Vehicle, policy: &Value) -> Value {
     let Some(share) = app.vehicles.share(&v.id) else { return Value::Null };
@@ -93,13 +113,11 @@ fn storage_of(app: &App, v: &Vehicle, policy: &Value) -> Value {
     let mut bytes = 0u64;
     let mut first: Option<String> = None;
     if let Some(inv) = app.state_of(&v.id) {
-        for f in inv.file_list.iter() {
-            if f.day.is_empty() || f.day < since {
-                continue;
-            }
-            bytes += f.size;
-            if first.as_ref().map_or(true, |x| f.day < *x) {
-                first = Some(f.day.clone());
+        // (each day's bytes, oldest first: the files' days from `since` on, the oldest of them first)
+        for (day, b) in day_bytes(&v.id, &inv.file_list).iter().filter(|(d, _)| !d.is_empty() && *d >= since) {
+            bytes += b;
+            if first.is_none() {
+                first = Some(day.clone());
             }
         }
     }
@@ -171,7 +189,7 @@ fn say_car(c: &Value) -> String {
 }
 
 /// smbTest.js: mount once with the typed details, read, look for footage, try a write, unmount.
-fn test_smb(app: &App, source: Option<&Value>, vehicle_id: Option<&str>) -> Res<Value> {
+fn test_smb(app: &App, who: &Caller, source: Option<&Value>, vehicle_id: Option<&str>) -> Res<Value> {
     let existing = match vehicle_id {
         Some(id) => app.vehicles.try_get(id)?.map(|v| v.source),
         None => None,
@@ -182,6 +200,10 @@ fn test_smb(app: &App, source: Option<&Value>, vehicle_id: Option<&str>) -> Res<
         Ok(s) => s,
         Err(e) => return Ok(json!({ "ok": false, "stage": "details", "error": e.message })),
     };
+    // (the saved password goes only to the server it was saved for, unless the admin confirms)
+    if super::smb::reuses_password_elsewhere(source.unwrap_or(&empty), prev, &smb) {
+        who.require_confirmed()?;
+    }
     let test_id = super::vehicles::TEST_ID;
     if app.vehicles.try_get(test_id)?.is_some() {
         return Ok(json!({ "ok": false, "stage": "details", "error": format!("A vehicle uses the id \"{test_id}\", which the test needs. Rename that vehicle first.") }));
@@ -269,7 +291,7 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             if let Some(id) = vid {
                 tri!(vehicle_or_404(app, id));
             }
-            let result = tri!(test_smb(app, b.get("source"), vid));
+            let result = tri!(test_smb(app, who, b.get("source"), vid));
             let share: String = b.get("source").and_then(|s| s.get("share")).filter(|s| js::truthy(Some(s))).map(js::string).unwrap_or_default()
                 .chars().map(|c| if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) { ' ' } else { c }).collect();
             let outcome = if result["ok"] == true { "connected".to_string() } else { format!("failed ({})", js::string(&result["stage"])) };
@@ -351,6 +373,12 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
                 .filter_map(|x| x.as_str().and_then(|rid| st.as_ref()?.recordings.iter().find(|r| r.id == rid).cloned()))
                 .collect();
             let rels: Vec<String> = recs.iter().flat_map(|r| r.files().map(|(f, _)| f.to_string())).collect();
+            if on {
+                // (protected by hand now: removing a star no longer unprotects these; noted
+                // first, so a failure after it leaves them protected, never unprotected later)
+                let ids: Vec<String> = recs.iter().map(|r| r.id.clone()).collect();
+                tri!(super::stars::protected_by_hand(app, &v.id, &ids));
+            }
             tri!(bin::set_protected(app, &v.id, &rels, on));
             app.rebuild(&v.id, None);
             app.core.announce("inventory");
@@ -427,11 +455,16 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
         }
         ("PUT", ["vehicles", id, "policy"]) => {
             let v = tri!(vehicle_or_404(app, id));
-            let policy = tri!(super::policies::set(app, &v.id, b));
+            let policy = tri!(super::policies::set(app, who, &v.id, b));
             ok(json!({ "policy": policy, "preview": tri!(super::policies::preview(app, &v.id)) }))
         }
         ("POST", ["vehicles", id, "policy", "run"]) => {
-            tri!(vehicle_or_404(app, id));
+            let v = tri!(vehicle_or_404(app, id));
+            // (a run with binDays deletes for good what sat in the bin longer: the password again,
+            // as emptying the Recycle Bin)
+            if js::truthy(tri!(super::policies::get(app, &v.id)).get("binDays")) {
+                tri!(who.require_confirmed());
+            }
             let expect = b.get("expect").filter(|e| e.is_object() || e.is_array());
             let out = super::policies::run(app, id, expect);
             // (a run that stopped at its scan changed the vehicle's state too: its error)
@@ -454,7 +487,7 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
         ("GET", ["stars"]) => Some(super::stars::list(app, qv("vehicle")).map(Reply::Json)),
         ("POST", ["stars"]) => Some(super::stars::add(app, who, b).map(Reply::Json)),
         ("PATCH", ["stars", id]) => Some(super::stars::edit(app, id, b).map(Reply::Json)),
-        ("DELETE", ["stars", id]) => Some(super::stars::remove(app, id).map(Reply::Json)),
+        ("DELETE", ["stars", id]) => Some(super::stars::remove(app, who, id).map(Reply::Json)),
         _ => None,
     }
 }
@@ -489,24 +522,45 @@ fn trash_days(app: &Arc<App>, who: &Caller, id: &str, b: &Value) -> Option<Res<R
         summary.insert("started".into(), json!(false));
         return ok(Value::Object(summary));
     }
+    // (what would refuse the move is answered now: once started, Activity shows the rest)
+    tri!(bin::ready(app, &v.id));
     let with_can = b.get("withCan") == Some(&Value::Bool(true));
     let ids: Vec<String> = movable.iter().map(|r| r.id.clone()).collect();
     let files: HashMap<String, Vec<String>> = movable.iter().map(|r| (r.id.clone(), r.files().map(|(f, _)| f.to_string()).collect())).collect();
     let a = app.clone();
     let by = who.by();
     std::thread::spawn(move || {
-        match bin::trash(&a, &v.id, &ids, "manual") {
-            Ok(out) => {
-                // only when footage really moved, and only the minutes of the recordings that did
-                if with_can && !out.moved.is_empty() {
-                    let rels: Vec<String> = out.moved.iter().flat_map(|m| files.get(m).cloned().unwrap_or_default()).collect();
-                    if let Some(r) = a.core.can_delete_with(&v.id, &rels, until, &by) {
-                        a.core.log("server", Level::Info, &format!("CAN data with {}'s footage: {r}", v.name));
+        let mut can_ran = false;
+        // only when footage really moved, and only the minutes of the recordings that did; the
+        // result goes on the run's Activity row
+        let after = |out: &bin::Trashed| {
+            if !with_can || out.moved.is_empty() {
+                return None;
+            }
+            can_ran = true;
+            let rels: Vec<String> = out.moved.iter().flat_map(|m| files.get(m).cloned().unwrap_or_default()).collect();
+            let r = a.core.can_delete_with(&v.id, &rels, until, &by);
+            if let Some(r) = &r {
+                a.core.log("server", Level::Info, &format!("CAN data with {}'s footage: {r}", v.name));
+            }
+            r
+        };
+        match bin::trash_then(&a, &v.id, &ids, "manual", after) {
+            Ok(_) => {}
+            Err(e) => {
+                a.core.log("server", Level::Warn, &format!("Moving {}'s footage to the Recycle Bin failed: {}", v.name, e.message));
+                // (refused before its Activity row was made, e.g. the share stopped being
+                // writable just now: a row says so instead of nothing showing; a run that
+                // stopped after it started answers 500 and has finished its own row)
+                if e.status != 500 {
+                    if let Ok(job) = a.core.job_start("trash", Some(&v.id), &format!("Move {} recording(s) to the Recycle Bin", ids.len())) {
+                        a.core.job_finish(job, "failed", &e.message, None);
                     }
-                    a.core.announce("can");
                 }
             }
-            Err(e) => a.core.log("server", Level::Warn, &format!("Moving {}'s footage to the Recycle Bin failed: {}", v.name, e.message)),
+        }
+        if can_ran {
+            a.core.announce("can");
         }
         a.core.announce("inventory");
         a.core.announce("bin");

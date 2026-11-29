@@ -189,14 +189,66 @@ fn item_id() -> String {
     format!("{}-{}", crate::media::base36(super::js::now() as u64), super::random_hex(4))
 }
 
-/// Move recordings to the bin. Protected or busy recordings are refused.
-pub fn trash(app: &Arc<App>, vid: &str, ids: &[String], reason: &str) -> Res<Trashed> {
+/// Put the files a failed move took into a bin item back at their names, never over a file
+/// that has the name now, then rmdir the item's folders left empty (never a file in them).
+/// The files that could not go back, still in the bin (`pending` false).
+fn put_back(root: &Path, planned: &[BinFile], moved: &[BinFile]) -> Vec<BinFile> {
+    let mut stuck: Vec<BinFile> = moved
+        .iter()
+        .rev()
+        .filter(|m| {
+            let back = (|| -> std::io::Result<()> {
+                let (from, to) = (safe_join(root, &m.bin_rel)?, safe_join(root, &m.rel)?);
+                // (its folder removed meanwhile is made again)
+                safe_fs::mkdirp_inside(root, to.parent().unwrap_or(root))?;
+                safe_fs::rename_inside_noreplace(root, &from, &to)
+            })();
+            back.is_err()
+        })
+        .map(|m| BinFile { pending: false, ..m.clone() })
+        .collect();
+    stuck.reverse();
+    let mut dirs: Vec<&str> = Vec::new();
+    for f in planned {
+        let mut d = dirname(&f.bin_rel);
+        while d.starts_with(&format!("{BIN_DIR}/")) {
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+            d = dirname(d);
+        }
+    }
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.split('/').count()));
+    for d in dirs {
+        if let Ok(abs) = safe_join(root, d) {
+            let _ = safe_fs::rmdir_inside(root, &abs);
+        }
+    }
+    stuck
+}
+
+/// What a move to the bin needs before it starts: the vehicle, its folder (refused while its
+/// share is not writable) and its scanned footage. A caller that answers before the move runs
+/// asks this first, so a refusal reaches the user instead of only the log.
+pub fn ready(app: &App, vid: &str) -> Res<(Vehicle, PathBuf, crate::app::VehicleState)> {
     let (vehicle, root) = root_of(app, vid)?;
     let inv = app.state_of(vid).filter(|s| s.scanned).ok_or_else(|| Fail::new(409, "Footage has not been scanned yet."))?;
     // (the recordings of the footage the vehicle had before are not paths in this one)
     if inv.root != vehicle.source_key() {
         return Err(Fail::new(409, "The footage folder changed and has not been scanned yet."));
     }
+    Ok((vehicle, root, inv))
+}
+
+/// Move recordings to the bin. Protected or busy recordings are refused.
+pub fn trash(app: &Arc<App>, vid: &str, ids: &[String], reason: &str) -> Res<Trashed> {
+    trash_then(app, vid, ids, reason, |_| None)
+}
+
+/// `trash`, then `after` with what moved, before the Activity row is finished: what it
+/// returns (the "also delete its CAN data" result) is kept on that row as `can`.
+pub fn trash_then(app: &Arc<App>, vid: &str, ids: &[String], reason: &str, after: impl FnOnce(&Trashed) -> Option<Value>) -> Res<Trashed> {
+    let (vehicle, root, inv) = ready(app, vid)?;
     let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let recordings: Vec<_> = inv.recordings.iter().filter(|r| wanted.contains(r.id.as_str())).cloned().collect();
     let sizes: std::collections::HashMap<&str, u64> = inv.file_list.iter().map(|f| (f.rel.as_str(), f.size)).collect();
@@ -267,13 +319,19 @@ pub fn trash(app: &Arc<App>, vid: &str, ids: &[String], reason: &str) -> Res<Tra
             let failed = planned.iter().find_map(|f| step(f, &mut moved).err());
             if let Some(err) = failed {
                 // put back whatever moved so a recording is never split
-                for m in moved.iter().rev() {
-                    if let (Ok(a), Ok(b)) = (safe_join(&root, &m.bin_rel), safe_join(&root, &m.rel)) {
-                        let _ = safe_fs::rename_inside(&root, &a, &b);
+                let stuck = put_back(&root, &planned, &moved);
+                if !stuck.is_empty() {
+                    // (a file that could not go back stays in the bin, listed so it can be restored:
+                    // never deleted)
+                    let bytes = stuck.iter().map(|m| m.size).sum();
+                    if let Err(e) = app.core.db().update_bin_files(&id, &stuck, bytes) {
+                        db_failed = Some(e);
                     }
-                }
-                if let Ok(dir) = safe_join(&root, &format!("{BIN_DIR}/{id}")) {
-                    let _ = safe_fs::rmrf_inside(&root, &dir);
+                    gone.extend(stuck.iter().map(|m| m.rel.clone()));
+                    app.footage.scan_lock(vid).moved.lock().unwrap().extend(stuck.iter().map(|m| (inv.root.clone(), m.rel.clone())));
+                    log(app, Level::Warn, &format!("{}: {} file(s) of a recording could not be put back after a failed move; they are in the Recycle Bin as item {id}: {}", vehicle.name, stuck.len(), stuck.iter().map(|m| m.rel.as_str()).collect::<Vec<_>>().join(", ")));
+                    result.skipped.push(Skip { id: rec.id.clone(), reason: "error", message: Some(format!("{err}; {} file(s) could not be put back and are in the Recycle Bin", stuck.len())) });
+                    return;
                 }
                 // (left listed, its files still to move: a restart's settling drops it)
                 if let Err(e) = app.core.db().remove_bin_item(&id) {
@@ -307,7 +365,18 @@ pub fn trash(app: &Arc<App>, vid: &str, ids: &[String], reason: &str) -> Res<Tra
     let failed = db_failed.is_some() || result.skipped.iter().any(|s| s.reason == "error");
     let skipped = if result.skipped.is_empty() { String::new() } else { format!(", {} skipped: {}", result.skipped.len(), skip_why(&result.skipped)) };
     let stopped = db_failed.as_ref().map(|e| format!(", stopped: {e}")).unwrap_or_default();
-    app.core.job_finish(job, if failed { "failed" } else { "done" }, &format!("{} moved ({}){skipped}{stopped}", result.moved.len(), format_bytes(result.bytes as f64)), Some(result.json()));
+    let mut out = result.json();
+    let mut can_note = String::new();
+    if db_failed.is_none() {
+        if let Some(can) = after(&result) {
+            can_note = match can.get("skip").and_then(Value::as_str) {
+                Some(why) => format!(", CAN data not deleted: {why}"),
+                None => format!(", CAN data: {} log(s) deleted", can.get("removed").and_then(Value::as_u64).unwrap_or(0)),
+            };
+            out["can"] = can;
+        }
+    }
+    app.core.job_finish(job, if failed { "failed" } else { "done" }, &format!("{} moved ({}){skipped}{stopped}{can_note}", result.moved.len(), format_bytes(result.bytes as f64)), Some(out));
     if !result.skipped.is_empty() {
         log(app, Level::Warn, &format!("{}: {} recording(s) not moved to the Recycle Bin: {}", vehicle.name, result.skipped.len(), skip_why(&result.skipped)));
     }
@@ -540,26 +609,49 @@ fn still_moving() -> Fail {
     Fail::new(409, "This item is still being moved to the Recycle Bin.")
 }
 
+/// Whether none of the item's files (nor its folder) is in this folder's Recycle Bin: the
+/// vehicle's folder or share changed since, most likely, and the files are in the old one's.
+fn none_here(root: &Path, item: &BinItem) -> bool {
+    let dir_here = safe_join(root, &format!("{BIN_DIR}/{}", item.id)).map_or(false, |d| exists(&d));
+    !dir_here && !item.files.iter().any(|f| safe_join(root, &f.bin_rel).is_ok_and(|p| exists(&p)))
+}
+
+fn not_here(vehicle: &str) -> Fail {
+    Fail::new(409, format!("This item's files are not in the Recycle Bin of {vehicle}'s current folder (was its folder or share changed?). It stays listed; set the folder back to reach them."))
+}
+
 /// Put an item back where it was; files whose spot is taken stay in the bin.
 /// { restored, conflicts }; a full scan follows in the background.
 pub fn restore(app: &Arc<App>, item_id: &str) -> Res<Value> {
     let item = app.core.db().bin_item(item_id)?.ok_or_else(not_in_bin)?;
     let vid = item.vehicle_id.clone();
-    let (out, kept) = with_lock(app, &vid, || -> Res<((usize, usize), DbResult<()>)> {
+    let (out, kept) = with_lock(app, &vid, || -> Res<(Value, DbResult<()>)> {
         let item = app.core.db().bin_item(item_id)?.ok_or_else(not_in_bin)?;
         if item.files.iter().any(|f| f.pending) {
             return Err(still_moving());
         }
         let (vehicle, root) = root_of(app, &item.vehicle_id)?;
+        if !item.files.is_empty() && none_here(&root, &item) {
+            return Err(not_here(&vehicle.name));
+        }
         let mut left: Vec<BinFile> = Vec::new();
+        let mut missing = 0;
         let mut restored = 0;
+        // (could not be moved back, a name taken aside: the first reason is told)
+        let mut failed = 0;
+        let mut error: Option<String> = None;
         let mut back: Vec<String> = Vec::new();
         for f in &item.files {
             let (Ok(from), Ok(to)) = (safe_join(&root, &f.bin_rel), safe_join(&root, &f.rel)) else {
-                left.push(BinFile { conflict: true, ..f.clone() });
+                failed += 1;
+                error.get_or_insert_with(|| format!("{} is not a name inside the vehicle's folder", f.rel));
+                left.push(BinFile { conflict: false, ..f.clone() });
                 continue;
             };
+            // (a bin copy that is not there stays listed: it is not restored, nor forgotten)
             if !exists(&from) {
+                missing += 1;
+                left.push(f.clone());
                 continue;
             }
             if exists(&to) {
@@ -569,8 +661,12 @@ pub fn restore(app: &Arc<App>, item_id: &str) -> Res<Value> {
             // following no symlink out of the share (safe_fs)
             let r = safe_fs::mkdirp_inside(&root, to.parent().unwrap_or(&root)).and_then(|_| safe_fs::rename_inside(&root, &from, &to));
             if let Err(e) = r {
-                log(app, Level::Warn, &format!("Restore of {} refused: {}", f.rel, if safe_fs::is_escape(&e) { e.to_string() } else { io_message(&e, "rename", &from, Some(&to)) }));
-                left.push(BinFile { conflict: true, ..f.clone() });
+                let why = if safe_fs::is_escape(&e) { e.to_string() } else { io_message(&e, "rename", &from, Some(&to)) };
+                log(app, Level::Warn, &format!("Restore of {} refused: {why}", f.rel));
+                failed += 1;
+                error.get_or_insert(why);
+                // (not a name taken: the file stays in the bin, to be restored again)
+                left.push(BinFile { conflict: false, ..f.clone() });
                 continue;
             }
             restored += 1;
@@ -586,13 +682,26 @@ pub fn restore(app: &Arc<App>, item_id: &str) -> Res<Value> {
         let source = vehicle.source_key();
         lock.moved.lock().unwrap().retain(|(s, r)| !(*s == source && back.contains(r)));
         lock.restores.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let detail = format!("{restored} file(s) restored{}", if left.is_empty() { String::new() } else { format!(", {} could not (a file with that name exists)", left.len()) });
+        let taken = left.len() - missing - failed;
+        let detail = format!(
+            "{restored} file(s) restored{}{}{}",
+            if taken == 0 { String::new() } else { format!(", {taken} could not (a file with that name exists)") },
+            if missing == 0 { String::new() } else { format!(", {missing} not found in the Recycle Bin") },
+            match &error {
+                Some(e) if failed > 0 => format!(", {failed} could not be moved back: {e}"),
+                _ => String::new(),
+            }
+        );
         // (the files are back either way: an Activity row that was not kept is only logged)
         match app.core.job_start("restore", Some(&item.vehicle_id), &format!("Restore {}", item.label)) {
             Ok(job) => app.core.job_finish(job, if left.is_empty() { "done" } else { "failed" }, &detail, None),
             Err(e) => log(app, Level::Warn, &format!("Restore of {} ({detail}): its Activity row was not kept: {e}", item.label)),
         }
-        Ok(((restored, left.len()), kept))
+        let mut out = json!({ "restored": restored, "conflicts": taken, "missing": missing, "failed": failed });
+        if let Some(e) = error {
+            out["error"] = json!(e);
+        }
+        Ok((out, kept))
     })?;
     // the files are back: a full scan (as inventory.scan(id)), in the background, that walks after
     // they are (not one that began before)
@@ -603,7 +712,7 @@ pub fn restore(app: &Arc<App>, item_id: &str) -> Res<Value> {
         a.core.announce("inventory");
     });
     kept?;
-    Ok(json!({ "restored": out.0, "conflicts": out.1 }))
+    Ok(out)
 }
 
 /// Delete one item for good (someone's action, or the bin emptied after N days). { bytes }
@@ -623,7 +732,11 @@ pub fn delete_files(app: &App, item_id: &str) -> Res<(u64, DbResult<()>)> {
         if item.files.iter().any(|f| f.pending) {
             return Err(still_moving());
         }
-        let (_, root) = root_of(app, &item.vehicle_id)?;
+        let (vehicle, root) = root_of(app, &item.vehicle_id)?;
+        // (nothing of it here: its files are elsewhere, and are not forgotten as deleted)
+        if !item.files.is_empty() && none_here(&root, &item) {
+            return Err(not_here(&vehicle.name));
+        }
         let mut bytes = 0;
         for f in &item.files {
             let target = safe_join(&root, &f.bin_rel).map_err(|e| Fail::internal(e.to_string()))?;
@@ -695,6 +808,33 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_cannot_be_put_back_stays_in_the_bin() {
+        let root = std::env::temp_dir().join(format!("lean-bin-putback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rels = ["TeslaCam/SentryClips/ev/a.mp4", "TeslaCam/SentryClips/ev/b.mp4", "TeslaCam/SentryClips/ev/c.mp4"];
+        let files: Vec<BinFile> = rels.iter().map(|r| BinFile { rel: r.to_string(), bin_rel: format!("{BIN_DIR}/it-1/{r}.binned"), size: 4, pending: false, conflict: false }).collect();
+        // a and b moved (c failed); the event folder was removed meanwhile and a new file has a's name
+        for f in &files[..2] {
+            std::fs::create_dir_all(root.join(&f.bin_rel).parent().unwrap()).unwrap();
+            std::fs::write(root.join(&f.bin_rel), f.rel.as_bytes()).unwrap();
+        }
+        std::fs::create_dir_all(root.join("TeslaCam/SentryClips/ev")).unwrap();
+        std::fs::write(root.join(rels[0]), b"newcomer").unwrap();
+        let stuck = put_back(&root, &files, &files[..2]);
+        assert_eq!(stuck.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), vec![rels[0]]);
+        assert_eq!(std::fs::read(root.join(rels[0])).unwrap(), b"newcomer", "never over a file that has the name");
+        assert_eq!(std::fs::read(root.join(&files[0].bin_rel)).unwrap(), rels[0].as_bytes(), "kept in the bin");
+        assert_eq!(std::fs::read(root.join(rels[1])).unwrap(), rels[1].as_bytes(), "put back");
+        assert!(!root.join(&files[1].bin_rel).exists());
+        // every file back: the item's folders go
+        std::fs::remove_file(root.join(rels[0])).unwrap();
+        assert!(put_back(&root, &files, &stuck).is_empty());
+        assert_eq!(std::fs::read(root.join(rels[0])).unwrap(), rels[0].as_bytes());
+        assert!(!root.join(BIN_DIR).join("it-1").exists() && root.join(BIN_DIR).is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn an_encoder_original_is_listed_under_its_clip_and_restores_once_the_copy_is_gone() {
         use std::os::unix::fs::MetadataExt;
         let c = crate::footage::testing::on_core("bin-orig");
@@ -728,10 +868,10 @@ mod tests {
         assert_eq!(std::fs::metadata(car.join(&f.bin_rel)).unwrap().ino(), st.ino(), "the same file, moved");
         assert!(holds_original(&c.app, &x) && !holds_original(&c.app, &ev.join("2026-08-30_20-53-04-back.mp4")));
         // Restore: refused while the converted copy has the name, then the original back as the clip
-        assert_eq!(restore(&c.app, &id).unwrap(), json!({ "restored": 0, "conflicts": 1 }));
+        assert_eq!(restore(&c.app, &id).unwrap(), json!({ "restored": 0, "conflicts": 1, "missing": 0, "failed": 0 }));
         assert_eq!(std::fs::read(&x).unwrap(), b"converted");
         std::fs::remove_file(&x).unwrap();
-        assert_eq!(restore(&c.app, &id).unwrap(), json!({ "restored": 1, "conflicts": 0 }));
+        assert_eq!(restore(&c.app, &id).unwrap(), json!({ "restored": 1, "conflicts": 0, "missing": 0, "failed": 0 }));
         assert_eq!(std::fs::read(&x).unwrap(), b"original");
         assert!(c.app.core.db().bin_item(&id).unwrap().is_none());
         // and deleted for good
@@ -741,5 +881,31 @@ mod tests {
         assert_eq!(delete_forever(&c.app, &id).unwrap(), 12);
         assert!(c.app.core.db().bin_item(&id).unwrap().is_none());
         assert_eq!(std::fs::read(&x).unwrap(), b"original", "the clip is untouched");
+    }
+
+    #[test]
+    fn an_item_whose_files_are_not_in_this_folder_stays_listed_and_is_not_noted_deleted() {
+        use std::os::unix::fs::MetadataExt;
+        let c = crate::footage::testing::on_core("bin-elsewhere");
+        let car = std::fs::canonicalize(c.dir.join("footage/car")).unwrap();
+        let ev = car.join("TeslaCam/RecentClips");
+        std::fs::create_dir_all(&ev).unwrap();
+        let x = ev.join("2026-08-30_20-53-04-front.mp4");
+        let backup = ev.join("BACKUP-2026-08-30_20-53-04-front.mp4");
+        std::fs::write(&x, b"converted").unwrap();
+        std::fs::write(&backup, b"original").unwrap();
+        let st = std::fs::metadata(&backup).unwrap();
+        let id = adopt_original(&c.app, &backup, &x, st.dev(), st.ino()).unwrap();
+        std::fs::remove_file(&x).unwrap();
+        // the bin as it is in another folder now (the vehicle's folder changed, say)
+        std::fs::rename(car.join(BIN_DIR), c.dir.join("old-bin")).unwrap();
+        assert_eq!(restore(&c.app, &id).unwrap_err().status, 409);
+        assert_eq!(delete_forever(&c.app, &id).unwrap_err().status, 409);
+        assert!(c.app.core.db().bin_item(&id).unwrap().is_some(), "still listed");
+        assert!(super::super::deleted_clips::list(c.app.core.db(), "car", super::super::js::now()).unwrap().is_empty(), "not noted as deleted for good");
+        // back where it was: restored
+        std::fs::rename(c.dir.join("old-bin"), car.join(BIN_DIR)).unwrap();
+        assert_eq!(restore(&c.app, &id).unwrap(), json!({ "restored": 1, "conflicts": 0, "missing": 0, "failed": 0 }));
+        assert_eq!(std::fs::read(&x).unwrap(), b"original");
     }
 }

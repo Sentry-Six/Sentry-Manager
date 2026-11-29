@@ -277,8 +277,8 @@ impl Car {
                 let Some(c) = footage::classify(&rel) else { continue };
                 let md = std::fs::metadata(&p).unwrap();
                 let mtime_ms = ms_of(md.mtime(), md.mtime_nsec());
-                let day = c.day.clone().unwrap_or_else(|| footage::local_day(mtime_ms));
-                out.push(FileEntry { rel, size: md.size(), mtime_ms, ctime_ms: mtime_ms, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day, camera: c.camera, event_id: c.event_id });
+                let day = c.day.clone().unwrap_or_else(|| footage::local_day(mtime_ms).into());
+                out.push(FileEntry { rel: rel.into(), size: md.size(), mtime_ms, ctime_ms: mtime_ms, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day, camera: c.camera, event_id: c.event_id });
             }
         }
         walk(&self.root, &self.root, &mut list);
@@ -353,8 +353,7 @@ impl Ctx for TestCtx {
         }
         Ok(true)
     }
-    #[allow(clippy::type_complexity)]
-    fn has_can(&self, _id: &str) -> Result<Option<Box<dyn Fn(Vec<String>, Option<&str>) -> bool>>, String> {
+    fn has_can(&self, _id: &str) -> Result<Option<super::ctx::CanCovers>, String> {
         if self.can_fails.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("the CAN settings could not be read".into());
         }
