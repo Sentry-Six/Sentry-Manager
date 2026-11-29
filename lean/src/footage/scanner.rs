@@ -262,8 +262,10 @@ pub fn ms_of(sec: i64, nsec: i64) -> f64 {
 }
 
 enum Task {
-    Dir(String),
-    Stat(Vec<(String, Class)>),
+    /// a folder to list, and its number in the walk's tree
+    Dir(String, u32),
+    /// files to stat, each with its place in the tree (`place`)
+    Stat(Vec<(String, Class, u64)>),
 }
 
 struct Queue {
@@ -271,17 +273,26 @@ struct Queue {
     busy: usize,
 }
 
-/// A folder's entries that take part in the scan, in Node's order.
+/// A folder's entries that take part in the scan, in Node's order: a folder by its number, a
+/// file by its place in the list (its folder's number and its own position, `place`), so the
+/// walk keeps no second copy of every path to put the files in order by.
 enum Child {
-    Dir(String),
-    Stat(String),
-    Kept(String),
+    Dir(u32),
+    Stat,
+    Kept,
+}
+
+/// A file's place in the walk's tree: its folder's number and its position among the folder's entries.
+fn place(dir: u32, at: usize) -> u64 {
+    (dir as u64) << 32 | at as u64
 }
 
 #[derive(Default)]
 struct Out {
     files: Vec<FileEntry>,
-    tree: HashMap<String, Vec<Child>>,
+    /// each file's place (`place`), in the order of `files`
+    places: Vec<u64>,
+    tree: HashMap<u32, Vec<Child>>,
     dirs: HashMap<String, f64>,
     errors: Vec<(String, String)>,
     unread: Unread,
@@ -305,11 +316,14 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
     let started = now_ms();
     // "the last two hours" reach back from when the previous scan started (the first after a restart)
     let recent_from = started.min(previous.and_then(|p| p.started_ms).unwrap_or(started)) - RECENT_MS;
-    let queue = Mutex::new(Queue { tasks: VecDeque::from([Task::Dir(String::new())]), busy: 0 });
+    let queue = Mutex::new(Queue { tasks: VecDeque::from([Task::Dir(String::new(), 0)]), busy: 0 });
+    let dir_numbers = std::sync::atomic::AtomicU32::new(1);
     let wake = Condvar::new();
-    let out = Mutex::new(Out::default());
+    // (room for as many files as the last scan saw: the list is not copied as it grows)
+    let expect = previous.map_or(0, |p| p.files.len());
+    let out = Mutex::new(Out { files: Vec::with_capacity(expect), places: Vec::with_capacity(expect), ..Out::default() });
 
-    let visit_dir = |rel: String, more: &mut Vec<Task>| {
+    let visit_dir = |rel: String, number: u32, more: &mut Vec<Task>| {
         let abs = root.join(&rel);
         let mtime = std::fs::metadata(&abs).ok().map(|m| ms_of(m.mtime(), m.mtime_nsec()));
         let list = match std::fs::read_dir(&abs) {
@@ -354,8 +368,9 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
             }
             if ft.is_dir() {
                 if !footage::should_skip_dir(&name) {
-                    children.push(Child::Dir(child.clone()));
-                    more.push(Task::Dir(child));
+                    let n = dir_numbers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    children.push(Child::Dir(n));
+                    more.push(Task::Dir(child, n));
                 }
                 continue;
             }
@@ -365,13 +380,13 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
             let Some(class) = footage::classify(&child) else { continue };
             if let Some(known) = unchanged.and_then(|p| p.files.get(&child)) {
                 if known.mtime_ms < recent_from {
-                    children.push(Child::Kept(child));
-                    kept.push(known.clone());
+                    kept.push((known.clone(), place(number, children.len())));
+                    children.push(Child::Kept);
                     continue;
                 }
             }
-            children.push(Child::Stat(child.clone()));
-            batch.push((child, class));
+            batch.push((child, class, place(number, children.len())));
+            children.push(Child::Stat);
             if batch.len() == STAT_BATCH {
                 more.push(Task::Stat(std::mem::take(&mut batch)));
             }
@@ -392,25 +407,31 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
                 o.unread.dirs.insert(rel.clone());
             }
         }
-        o.tree.insert(rel, children);
+        o.tree.insert(number, children);
         if !kept.is_empty() {
             o.reused += kept.len();
-            o.files.extend(kept);
+            for (f, at) in kept {
+                o.files.push(f);
+                o.places.push(at);
+            }
         }
     };
-    let stat_files = |batch: Vec<(String, Class)>| {
+    let stat_files = |batch: Vec<(String, Class, u64)>| {
         let mut done = Vec::with_capacity(batch.len());
         let mut errors = Vec::new();
         let mut gone = Vec::new();
-        for (rel, class) in batch {
+        for (rel, class, at) in batch {
             match std::fs::metadata(root.join(&rel)) {
-                Ok(md) => done.push(entry(rel, &md, class)),
+                Ok(md) => done.push((entry(rel, &md, class), at)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone.push(rel),
                 Err(e) => errors.push((rel, e.to_string())),
             }
         }
         let mut o = out.lock().unwrap();
-        o.files.extend(done);
+        for (f, at) in done {
+            o.files.push(f);
+            o.places.push(at);
+        }
         o.gone.extend(gone);
         o.unread.files.extend(errors.iter().map(|(r, _)| r.clone()));
         o.errors.extend(errors);
@@ -438,7 +459,7 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
                 };
                 let mut more = Vec::new();
                 match task {
-                    Task::Dir(rel) => visit_dir(rel, &mut more),
+                    Task::Dir(rel, number) => visit_dir(rel, number, &mut more),
                     Task::Stat(b) => stat_files(b),
                 }
                 let mut q = queue.lock().unwrap();
@@ -455,7 +476,7 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
     for rel in &o.unread.files {
         o.dirs.remove(parent(rel));
     }
-    let files = node_order(o.files, &mut o.tree);
+    let files = node_order(o.files, &o.places, &mut o.tree);
     ScanResult {
         files,
         dirs: o.dirs,
@@ -470,29 +491,52 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
     }
 }
 
-/// The files in the order the Node server's scan sees them (see the top of this file).
-fn node_order(mut files: Vec<FileEntry>, tree: &mut HashMap<String, Vec<Child>>) -> Vec<FileEntry> {
-    let mut seq: HashMap<String, usize> = HashMap::with_capacity(files.len());
-    let seen = |rel: String, seq: &mut HashMap<String, usize>| {
-        let n = seq.len();
-        seq.entry(rel).or_insert(n);
+/// The files in the order the Node server's scan sees them (see the top of this file): `places`
+/// holds each file's place in the walk's tree.
+fn node_order(mut files: Vec<FileEntry>, places: &[u64], tree: &mut HashMap<u32, Vec<Child>>) -> Vec<FileEntry> {
+    debug_assert_eq!(files.len(), places.len());
+    // each file's turn, by its place: a folder's files kept from the last scan the moment the
+    // folder is listed, the others (and its folders) queued in the folder's order
+    let mut turn: HashMap<u64, usize> = HashMap::with_capacity(files.len());
+    let seen = |at: u64, turn: &mut HashMap<u64, usize>| {
+        let n = turn.len();
+        turn.entry(at).or_insert(n);
     };
-    let mut queue: VecDeque<Child> = VecDeque::from([Child::Dir(String::new())]);
+    enum Queued {
+        Dir(u32),
+        File(u64),
+    }
+    let mut queue: VecDeque<Queued> = VecDeque::from([Queued::Dir(0)]);
     while let Some(item) = queue.pop_front() {
         match item {
-            Child::Dir(rel) => {
-                for c in tree.remove(&rel).unwrap_or_default() {
+            Queued::Dir(number) => {
+                for (i, c) in tree.remove(&number).unwrap_or_default().into_iter().enumerate() {
                     match c {
-                        Child::Kept(r) => seen(r, &mut seq),
-                        other => queue.push_back(other),
+                        Child::Kept => seen(place(number, i), &mut turn),
+                        Child::Stat => queue.push_back(Queued::File(place(number, i))),
+                        Child::Dir(n) => queue.push_back(Queued::Dir(n)),
                     }
                 }
             }
-            Child::Stat(r) | Child::Kept(r) => seen(r, &mut seq),
+            Queued::File(at) => seen(at, &mut turn),
         }
     }
-    // (one lookup per file, not per comparison; stable as sort_by_key)
-    files.sort_by_cached_key(|f| seq.get(f.rel.as_str()).copied().unwrap_or(usize::MAX));
+    // (stable, as sort_by_key: by turn, then by where the walk put the file)
+    let mut order: Vec<(usize, u32)> = places.iter().enumerate().map(|(i, at)| (turn.get(at).copied().unwrap_or(usize::MAX), i as u32)).collect();
+    drop(turn);
+    order.sort_unstable();
+    // the files moved into that order where they are (each cycle of the permutation in turn)
+    let mut to: Vec<u32> = order.into_iter().map(|(_, i)| i).collect();
+    for start in 0..to.len() {
+        let mut at = start;
+        while to[at] as usize != start {
+            let from = to[at] as usize;
+            files.swap(at, from);
+            to[at] = at as u32;
+            at = from;
+        }
+        to[at] = at as u32;
+    }
     files
 }
 
