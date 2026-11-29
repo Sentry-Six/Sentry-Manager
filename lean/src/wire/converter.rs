@@ -242,7 +242,8 @@ fn slim_snap(snap: &crate::converter::service::Snap) -> Value {
     let mut out = snap.head().clone();
     out.insert("items".into(), json!([]));
     if !snap.is_empty() {
-        slim_counts(&mut out, clip_counts((0..snap.len()).map(|n| snap.stored(n))));
+        // (each clip's tally was found when the clip was made: no field of every clip read again)
+        slim_counts(&mut out, snap.clip_tally());
     }
     Value::Object(out)
 }
@@ -815,7 +816,10 @@ mod slim_tests {
             let want = reference_slim(&full);
             let text = serde_json::to_string(&want).unwrap();
             assert_eq!(serde_json::to_string(&slim(&full)).unwrap(), text, "{n} clips");
-            let from_snap = slim_snap(&Snap::of(&m));
+            let snap = Snap::of(&m);
+            // (each clip's tally, found when it was made, counts as its fields do)
+            assert_eq!(snap.clip_tally(), clip_counts((0..snap.len()).map(|k| snap.stored(k))), "{n} clips");
+            let from_snap = slim_snap(&snap);
             assert_eq!(serde_json::to_string(&from_snap).unwrap(), text, "{n} clips");
             // what on_snapshot reads of a live snapshot is the same slimmed
             assert_eq!(job_progress(&from_snap), job_progress(&full));

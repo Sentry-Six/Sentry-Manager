@@ -46,6 +46,33 @@ pub struct Item {
     /// the id hashed once (with this process's random key), for the check that no two clips
     /// of a job share an id
     id_hash: u64,
+    /// what the clip counts as in a job's tally of its videos (`Item::tally`), found once
+    tally: Tally,
+}
+
+/// What a clip counts as in a job's tally of its videos: a video converted (completed, not
+/// marked ineligible), skipped or failed; anything else counts as none of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tally {
+    Converted,
+    Skipped,
+    Failed,
+    Other,
+}
+
+impl Tally {
+    /// the tally of a clip as stored
+    pub fn of(it: &Value) -> Tally {
+        if it["kind"] != "video" {
+            return Tally::Other;
+        }
+        match it["state"].as_str() {
+            Some("completed") if it["eligibleVideo"] != Value::Bool(false) => Tally::Converted,
+            Some("skipped") => Tally::Skipped,
+            Some("failed") => Tally::Failed,
+            _ => Tally::Other,
+        }
+    }
 }
 
 /// The key every clip's id is hashed with: random per process (as a HashSet's own is).
@@ -101,7 +128,12 @@ impl Item {
         let budget = normalize::preflight(&value)?;
         let id: Box<str> = value["id"].as_str().unwrap_or("").into();
         let id_hash = std::hash::BuildHasher::hash_one(id_hasher(), &*id);
-        Ok(Arc::new(Item { value, budget, id, id_hash }))
+        let tally = Tally::of(&value);
+        Ok(Arc::new(Item { value, budget, id, id_hash, tally }))
+    }
+    /// what it counts as in its job's tally of videos (Tally::of its value)
+    pub fn tally(&self) -> Tally {
+        self.tally
     }
     pub fn id_key(&self) -> IdKey<'_> {
         IdKey { hash: self.id_hash, id: &self.id }
@@ -170,7 +202,9 @@ impl ItemIn {
 #[derive(Debug, Clone)]
 pub struct Manifest {
     pub top: Map<String, Value>,
-    pub items: Vec<Arc<Item>>,
+    /// its clips, shared: a copy of the job (the runtime's, the store's last written, each
+    /// snapshot's) is not a copy of its clip list
+    pub items: Arc<Vec<Arc<Item>>>,
 }
 
 impl Manifest {
@@ -305,14 +339,29 @@ pub fn normalize_manifest(value: &Value) -> R<Manifest> {
         if list.len() > normalize::LIMIT_ITEMS {
             return Err(se("INVALID_MANIFEST"));
         }
-        list.iter().map(Item::normalize).collect()
+        Ok((Arc::new(list.iter().map(Item::normalize).collect::<R<Vec<_>>>()?), false))
     })?;
     Ok(Manifest { top, items })
 }
 
+/// The clips of a merged change (`normalize_parts`).
+enum Parts<'a> {
+    /// clips given, made by the store (trusted) or not; with the job they change, when there is
+    /// one: every clip of a job is checked to have an id no other clip has, which a change that
+    /// keeps each clip's id at its place (the same list or one with clips changed in place)
+    /// cannot break, so it is not checked again
+    Given(&'a [ItemIn], Option<&'a Manifest>),
+    /// the clips of `current` unchanged (the same clips, already checked)
+    Same(&'a Manifest),
+}
+
 /// normalizeManifest of a merged change: `top` with `items`, where items the
 /// store made are trusted (their measured budget is added, not walked).
-fn normalize_parts(top: &Map<String, Value>, items: &[ItemIn]) -> R<Manifest> {
+fn normalize_parts(top: &Map<String, Value>, parts: Parts) -> R<Manifest> {
+    let count = match &parts {
+        Parts::Given(i, _) => i.len(),
+        Parts::Same(m) => m.items.len(),
+    };
     // preflightManifest of { ...top, items }
     let mut b = Budget { nodes: 1, string_units: 0, estimated: 0 };
     let keys = top.len() + if top.contains_key("items") { 0 } else { 1 };
@@ -336,21 +385,38 @@ fn normalize_parts(top: &Map<String, Value>, items: &[ItemIn]) -> R<Manifest> {
         x.walk(v, 1)?;
         b.add(&x)?;
     }
-    if items.len() > normalize::LIMIT_ITEMS {
+    if count > normalize::LIMIT_ITEMS {
         return Err(se("INVALID_MANIFEST"));
     }
-    b.add(&Budget { nodes: 1, string_units: 0, estimated: items.len() as u64 + 2 })?;
-    for it in items {
-        match it {
-            ItemIn::Trusted(t) => b.add(&t.budget)?,
-            ItemIn::Raw(v) => {
-                let mut x = Budget::default();
-                x.walk(v, 2)?;
-                b.add(&x)?;
+    b.add(&Budget { nodes: 1, string_units: 0, estimated: count as u64 + 2 })?;
+    match &parts {
+        Parts::Given(items, _) => {
+            for it in items.iter() {
+                match it {
+                    ItemIn::Trusted(t) => b.add(&t.budget)?,
+                    ItemIn::Raw(v) => {
+                        let mut x = Budget::default();
+                        x.walk(v, 2)?;
+                        b.add(&x)?;
+                    }
+                }
+            }
+        }
+        Parts::Same(m) => {
+            for t in m.items.iter() {
+                b.add(&t.budget)?;
             }
         }
     }
-    let (top, items) = normalize::normalize_top(top, || items.iter().map(ItemIn::resolve).collect())?;
+    let (top, items) = normalize::normalize_top(top, || match parts {
+        Parts::Same(m) => Ok((m.items.clone(), true)),
+        Parts::Given(items, current) => {
+            let items: Vec<Arc<Item>> = items.iter().map(ItemIn::resolve).collect::<R<_>>()?;
+            // (each clip's id where the job, whose ids are all different, had it: still all different)
+            let unique = current.is_some_and(|c| c.items.len() == items.len() && c.items.iter().zip(&items).all(|(a, b)| Arc::ptr_eq(a, b) || a.id() == b.id()));
+            Ok((Arc::new(items), unique))
+        }
+    })?;
     Ok(Manifest { top, items })
 }
 
@@ -781,7 +847,7 @@ impl JobStore {
         if !replayed {
             return Ok(base.clone());
         }
-        normalize_parts(&top, &items)
+        normalize_parts(&top, Parts::Given(&items, None))
     }
 
     fn bounded_read(path: &Path) -> R<(ReadOutcome, Option<Identity>)> {
@@ -1273,11 +1339,10 @@ impl JobStore {
                 top.insert(k.clone(), v.clone());
             }
             top.insert("revision".into(), Value::from(current.revision() + 1));
-            let items: Vec<ItemIn> = match &patch.items {
-                Some(i) => i.clone(),
-                None => current.items.iter().cloned().map(ItemIn::Trusted).collect(),
+            let next = match &patch.items {
+                Some(i) => normalize_parts(&top, Parts::Given(i, Some(&current)))?,
+                None => normalize_parts(&top, Parts::Same(&current))?,
             };
-            let next = normalize_parts(&top, &items)?;
             if let Err(e) = check_moves(&current, &next) {
                 eprintln!("[CONVERTER] A change of job {} was refused: {}{}", id, e.message, e.path.as_deref().map(|p| format!(" (clip {p})")).unwrap_or_default());
                 return Err(e);
@@ -1403,8 +1468,7 @@ impl JobStore {
             if reinspect {
                 top.insert("replacementPhase".into(), phase.unwrap().into());
             }
-            let items: Vec<ItemIn> = stored.items.iter().cloned().map(ItemIn::Trusted).collect();
-            let recovered = normalize_parts(&top, &items)?;
+            let recovered = normalize_parts(&top, Parts::Same(&stored))?;
             let paths = self.ensure_job_directory(id)?;
             self.last_written.lock().unwrap().remove(id);
             Self::write_full(&paths, &recovered)?;
@@ -1450,7 +1514,7 @@ pub fn summarize(m: &Manifest) -> Value {
     let mut owned = Map::new();
     own_all(&m.top, &mut owned);
     let (mut converted, mut skipped, mut failed, mut progress) = (0, 0, 0, 0);
-    for item in &m.items {
+    for item in m.items.iter() {
         if let Some(o) = item.value.as_object() {
             own_all(o, &mut owned);
         }

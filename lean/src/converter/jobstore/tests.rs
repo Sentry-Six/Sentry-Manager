@@ -206,7 +206,7 @@ fn frozen_items_are_reused_and_summaries_count() {
         .collect();
     let m = store.transition("job-e", Patch::new().items(items)).unwrap();
     let again = store.transition("job-e", Patch::new().set("state", json!("paused"))).unwrap();
-    for (a, b) in m.items.iter().zip(&again.items) {
+    for (a, b) in m.items.iter().zip(again.items.iter()) {
         assert!(Arc::ptr_eq(a, b));
     }
     let s = store.summaries().unwrap();
@@ -323,7 +323,7 @@ fn node(args: &[&str]) -> Value {
 fn apply_step(store: &JobStore, prev: &Manifest, step: &Value) -> R<Manifest> {
     if step.get("complete") == Some(&json!(true)) {
         let mut counters = super::super::contracts::create_empty_counters();
-        for it in &prev.items {
+        for it in prev.items.iter() {
             counters = super::super::contracts::add_completed_file(&counters, it.value());
         }
         let summary = super::super::contracts::serialize_summary(&counters);
