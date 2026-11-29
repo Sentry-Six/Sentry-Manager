@@ -677,7 +677,7 @@ fn dropped_of(t: &Timeline) -> Vec<usize> {
 }
 
 fn same_timeline(a: &Timeline, b: &Timeline) -> bool {
-    if a.samples.len() != b.samples.len() || a.events.len() != b.events.len() || dropped_of(a) != dropped_of(b) {
+    if a.presentation != b.presentation || a.samples.len() != b.samples.len() || a.events.len() != b.events.len() || dropped_of(a) != dropped_of(b) {
         return false;
     }
     for (x, y) in a.samples.iter().zip(&b.samples) {
@@ -1250,7 +1250,7 @@ pub fn verify_candidate(o: &VerifyOptions) -> Verdict {
 
 #[cfg(test)]
 #[path = "source_checks_tests.rs"]
-mod source_checks_tests;
+pub(super) mod source_checks_tests;
 #[cfg(test)]
 #[path = "frame_num_tests.rs"]
 mod frame_num_tests;

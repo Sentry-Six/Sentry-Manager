@@ -16,7 +16,7 @@ fn generate_at_rate(path: &Path, ticks: &[u64], rate: u32) {
     retime_generated(path, ticks);
 }
 
-pub(super) fn retime_generated(path: &Path, ticks: &[u64]) {
+pub(in crate::converter) fn retime_generated(path: &Path, ticks: &[u64]) {
     let mut bytes = fs::read(path).unwrap();
     if ticks.len() == 1 {
         // A fixed-size stsz is valid for a one-sample stub. No sample-index

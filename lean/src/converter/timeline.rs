@@ -37,11 +37,19 @@ pub struct Event {
     pub fingerprint: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentationCounts {
+    pub samples: u64,
+    /// MOV may read past the edit to the next sync sample.
+    pub packets: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Timeline {
     pub timescale: u32,
     pub length_size: usize,
     pub samples: Vec<TimelineSample>,
+    pub presentation: Option<PresentationCounts>,
     pub events: Vec<Event>,
     pub lead_in: LeadIn,
     pub undecodable: Undecodable,
@@ -276,6 +284,53 @@ pub fn ticks_to_us(ticks: i128, timescale: u32) -> CResult<i64> {
     Ok(r as i64)
 }
 
+/// For a zero-based, rate-one edit, the sample starting at the edit end is
+/// outside the presentation. Work in track ticks, before conversion to µs.
+fn presentation_counts(tree: &Tree, track: usize, samples: &[mp4w::Sample], timescale: u32) -> Option<PresentationCounts> {
+    let total = samples.len() as u64;
+    let edits = tree.find(track, b"elst");
+    if edits.is_empty() { return Some(PresentationCounts { samples: total, packets: total }); }
+    let [edit] = edits.as_slice() else { return None };
+    // parse() validated the entry count, media_time and rate on this track's
+    // edts/elst. A misplaced box, trailing data or reserved flags give no proof.
+    let edts = tree.unique_child(track, b"edts", true).ok()??;
+    let p = tree.payload(*edit).ok()?;
+    if tree.node(*edit).parent != Some(edts) || p.get(1..4)? != [0; 3] { return None; }
+    let duration = match (p[0], p.len()) {
+        (0, 20) => u64::from(be32(p, 8)),
+        (1, 28) => mp4w::be64(p, 8),
+        _ => return None,
+    };
+    let duration = i64::try_from(duration).ok()?;
+    let moov = tree.unique_child(mp4w::ROOT, b"moov", true).ok()??;
+    if tree.node(track).parent != Some(moov) { return None; }
+    let mvhd = tree.unique_child(moov, b"mvhd", true).ok()??;
+    let movie_scale = i32::try_from(lead_in::movie_timescale(tree, mvhd).ok()?).ok()?;
+    let movie_scale = i128::from(movie_scale);
+    let track_scale = i32::try_from(timescale).ok()?;
+    // The MOV demuxer rescales the edit duration to the nearest track tick.
+    let end = (i128::from(duration) * i128::from(track_scale) + movie_scale / 2) / movie_scale;
+    if end <= 0 || end > i128::from(i64::MAX) || samples.iter().any(|s| s.pts != s.dts || s.size == 0) { return None; }
+    let count = samples.partition_point(|s| s.pts < end);
+    let mut packets = count as u64;
+    if count < samples.len() {
+        // With no composition offsets, MOV stops at the first sync sample
+        // whose end reaches/passes the edit end, or at EOF. Those extra
+        // packets are read, but their pictures are discarded. Without stss
+        // every sample is sync. Other sync or reordering rules need more proof.
+        let stbl = mp4w::sample_table(tree, track).ok()?;
+        if [b"ctts", b"stps", b"sbgp"].iter().any(|typ| !tree.children_of(stbl, typ).is_empty()) { return None; }
+        if let Some(sync) = lead_in::sync_sample_numbers(tree, stbl).ok()? {
+            if *sync.first()? == 0 || u64::from(*sync.last()?) > total || !sync.windows(2).all(|w| w[0] < w[1]) {
+                return None;
+            }
+            let next = sync.partition_point(|&n| (n as usize) < count);
+            packets = sync.get(next).map_or(total, |&n| u64::from(n));
+        }
+    }
+    Some(PresentationCounts { samples: count as u64, packets })
+}
+
 /// extractH264TelemetryTimeline(mp4Buffer)
 pub fn extract(buf: &[u8]) -> CResult<Timeline> {
     let tree = mp4w::parse(buf)?;
@@ -306,7 +361,8 @@ pub fn extract(buf: &[u8]) -> CResult<Timeline> {
     }
     let lead = lead_in::describe(&tree, track, &samples, timescale);
     let undecodable = frames.describe(&samples, timescale, &lead);
-    Ok(Timeline { timescale, length_size: ls, samples: out, events, lead_in: lead, undecodable })
+    let presentation = presentation_counts(&tree, track, &samples, timescale);
+    Ok(Timeline { timescale, length_size: ls, samples: out, presentation, events, lead_in: lead, undecodable })
 }
 
 /// An output sample for mapping: its time and (when known) duration, in µs.
@@ -467,7 +523,7 @@ mod tests {
     }
     fn timeline(samples: Vec<(i64, i64, Vec<SeiRecord>)>) -> Timeline {
         let mut events = vec![];
-        let ss = samples
+        let ss: Vec<_> = samples
             .into_iter()
             .enumerate()
             .map(|(i, (pts, dur, seis))| {
@@ -480,6 +536,7 @@ mod tests {
         Timeline {
             timescale: 1000,
             length_size: 4,
+            presentation: Some(PresentationCounts { samples: ss.len() as u64, packets: ss.len() as u64 }),
             samples: ss,
             events,
             lead_in: LeadIn { frames: Some(0), hold: 0, sync_sample_index: Some(0), reason: None, timescale: None, duration_ticks: None },

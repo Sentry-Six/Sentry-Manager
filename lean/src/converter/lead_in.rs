@@ -36,7 +36,7 @@ impl LeadIn {
     }
 }
 
-fn sync_sample_numbers(tree: &Tree, stbl: usize) -> CResult<Option<Vec<u32>>> {
+pub(super) fn sync_sample_numbers(tree: &Tree, stbl: usize) -> CResult<Option<Vec<u32>>> {
     let t = tree.children_of(stbl, b"stss");
     if t.is_empty() {
         return Ok(None);
@@ -195,7 +195,7 @@ fn timed_header_payload(tree: &Tree, node: usize, timescale: Option<u32>, durati
     Ok(out)
 }
 
-fn movie_timescale(tree: &Tree, mvhd: usize) -> CResult<u32> {
+pub(super) fn movie_timescale(tree: &Tree, mvhd: usize) -> CResult<u32> {
     let p = tree.payload(mvhd)?;
     let Some(&version) = p.first() else { return Err(e("INVALID_MP4", "Truncated mvhd box")) };
     if version > 1 {

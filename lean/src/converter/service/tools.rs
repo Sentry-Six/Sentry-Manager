@@ -25,6 +25,12 @@ pub struct Inspected {
     pub duration_seconds: f64,
 }
 
+#[derive(Debug, PartialEq)]
+pub enum SourceFrames {
+    Count(u64),
+    Inconclusive(String),
+}
+
 pub struct VerifyRequest<'a> {
     pub source: &'a str,
     pub candidate: &'a str,
@@ -46,9 +52,11 @@ pub trait Tools: Send + Sync {
     /// Prove the original has packets but no playable frames. An unavailable
     /// or incomplete decode cannot authorize keeping a failed encode's source.
     fn source_has_no_playable_frames(&self, source: &str, cancel: &Arc<AtomicBool>) -> CResult<bool> {
-        Ok(self.decode_source_frames(source, None, cancel)? == Some(0))
+        Ok(self.decode_source_frames(source, None, cancel)? == SourceFrames::Count(0))
     }
-    fn decode_source_frames(&self, _source: &str, _expected_packets: Option<u64>, _cancel: &Arc<AtomicBool>) -> CResult<Option<u64>> { Ok(None) }
+    fn decode_source_frames(&self, _source: &str, _expected_packets: Option<u64>, _cancel: &Arc<AtomicBool>) -> CResult<SourceFrames> {
+        Ok(SourceFrames::Inconclusive("source decoder unavailable".into()))
+    }
     fn read_timeline(&self, source: &str, cancel: &AtomicBool) -> CResult<Timeline>;
     fn write_telemetry(&self, codec: &str, candidate: &str, timeline: &Timeline, cancel: &AtomicBool) -> CResult<()>;
     fn verify(&self, r: &VerifyRequest) -> Verdict;
@@ -244,7 +252,7 @@ pub(super) fn no_playable_frames_error() -> CError {
 }
 
 impl Tools for RealTools {
-    fn decode_source_frames(&self, source: &str, expected_packets: Option<u64>, cancel: &Arc<AtomicBool>) -> CResult<Option<u64>> {
+    fn decode_source_frames(&self, source: &str, expected_packets: Option<u64>, cancel: &Arc<AtomicBool>) -> CResult<SourceFrames> {
         // show_frames forces a full decode and emits an explicit [] for zero
         // frames. A missing nb_read_frames field alone is not a zero count.
         // No interval, packet or frame limit: reaching a bound is inconclusive.
@@ -260,8 +268,13 @@ impl Tools for RealTools {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) || result.as_ref().is_ok_and(|r| r.aborted) {
             return Err(CError::code("CANCELLED"));
         }
-        if before.is_none() || before != version() { return Ok(None); }
-        Ok(result.as_ref().ok().and_then(|r| decoded_frame_count(r, expected_packets)))
+        if before.is_none() { return Ok(SourceFrames::Inconclusive("source identity unavailable before decode".into())); }
+        if before != version() { return Ok(SourceFrames::Inconclusive("source changed during decode".into())); }
+        let count = result.map_err(|_| "source probe could not run".to_owned()).and_then(|r| decoded_frame_count(&r, expected_packets));
+        Ok(match count {
+            Ok(n) => SourceFrames::Count(n),
+            Err(reason) => SourceFrames::Inconclusive(reason),
+        })
     }
     fn video_dimensions(&self, source:&str, cancel:&Arc<AtomicBool>)->Option<(u64,u64)> {
         let args=["-v","error","-select_streams","v:0","-show_entries","stream=width,height","-of","json",source].map(str::to_string);
@@ -295,8 +308,8 @@ impl Tools for RealTools {
         let check_one_frame = inspected.duration_seconds <= 0.1 || probe_frame_count(&probe, "nb_frames") == Some(2);
         if inspected.codec == "h264" && (inspected.duration_seconds < 1.0 || check_one_frame) {
             match self.decode_source_frames(source, None, cancel)? {
-                Some(0) => return Err(no_playable_frames_error()),
-                Some(1) if check_one_frame => return Err(CError::code("SOURCE_TOO_SHORT")),
+                SourceFrames::Count(0) => return Err(no_playable_frames_error()),
+                SourceFrames::Count(1) if check_one_frame => return Err(CError::code("SOURCE_TOO_SHORT")),
                 _ => {}
             }
         }
@@ -376,9 +389,14 @@ pub fn bitrate_floor(codec: &str) -> i64 {
     planner::bitrate_floor(codec)
 }
 
-fn complete_probe(r: &ProcResult) -> Option<Value> {
-    if r.status != Some(0) || r.signal.is_some() || r.error.is_some() || r.timed_out || r.aborted || r.output_limit_exceeded { return None; }
-    serde_json::from_str(&r.stdout).ok()
+fn complete_probe(r: &ProcResult) -> Result<Value, &'static str> {
+    if r.aborted { return Err("probe aborted"); }
+    if r.timed_out { return Err("probe timed out"); }
+    if r.output_limit_exceeded { return Err("probe output limit exceeded"); }
+    if r.error.is_some() { return Err("probe process error"); }
+    if r.signal.is_some() { return Err("probe terminated by signal"); }
+    if r.status != Some(0) { return Err("probe did not exit successfully"); }
+    serde_json::from_str(&r.stdout).map_err(|_| "invalid probe JSON")
 }
 
 fn stream_count(parsed: &Value, field: &str) -> Option<u64> {
@@ -389,19 +407,25 @@ fn stream_count(parsed: &Value, field: &str) -> Option<u64> {
 }
 
 fn probe_frame_count(r: &ProcResult, field: &str) -> Option<u64> {
-    stream_count(&complete_probe(r)?, field)
+    stream_count(&complete_probe(r).ok()?, field)
 }
 
-fn decoded_frame_count(r: &ProcResult, expected_packets: Option<u64>) -> Option<u64> {
-    if !r.stderr.trim().is_empty() { return None; }
+fn decoded_frame_count(r: &ProcResult, expected_packets: Option<u64>) -> Result<u64, String> {
     let parsed = complete_probe(r)?;
-    let frames = parsed.get("frames")?.as_array()?;
-    let packets = stream_count(&parsed, "nb_read_packets")?;
-    if packets == 0 || expected_packets.is_some_and(|n| n != packets) || frames.iter().any(|f| f["media_type"] != "video") { return None; }
+    if !r.stderr.is_empty() { return Err("probe stderr present".into()); }
+    let packets = stream_count(&parsed, "nb_read_packets").ok_or("missing or invalid packet count")?;
+    if let Some(expected) = expected_packets {
+        if packets != expected { return Err(format!("read {packets} packets, expected {expected}")); }
+    }
+    if packets == 0 { return Err("no video packets read".into()); }
+    let frames = parsed["frames"].as_array().ok_or("missing decoded frame list")?;
+    if frames.iter().any(|f| f["media_type"] != "video") { return Err("non-video entry in decoded frame list".into()); }
     // ffprobe omits nb_read_frames for zero. A supplied counter must agree
     // with the explicit frame list, including for the one-frame shutdown case.
-    if frames.is_empty() && parsed["streams"][0].get("nb_read_frames").is_none() { return Some(0); }
-    stream_count(&parsed, "nb_read_frames").filter(|n| *n == frames.len() as u64)
+    if frames.is_empty() && parsed["streams"][0].get("nb_read_frames").is_none() { return Ok(0); }
+    let count = stream_count(&parsed, "nb_read_frames").ok_or("missing or invalid decoded frame count")?;
+    if count != frames.len() as u64 { return Err(format!("frame counter is {count}, frame list has {}", frames.len())); }
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -422,18 +446,18 @@ fn shutdown_stub_partial_probe_counts_are_never_proof() {
 #[test]
 fn no_playable_stub_requires_a_clean_complete_decode_and_packets() {
     let good = ProcResult { status: Some(0), stdout: r#"{"frames":[],"streams":[{"nb_read_packets":"7"}]}"#.into(), ..Default::default() };
-    assert_eq!(decoded_frame_count(&good, None), Some(0));
-    assert_eq!(decoded_frame_count(&good, Some(8)), None, "a short packet read cannot explain lost frames");
-    for incomplete in [
-        ProcResult { status: Some(1), ..good.clone() },
-        ProcResult { status: None, ..good.clone() },
-        ProcResult { timed_out: true, ..good.clone() },
-        ProcResult { aborted: true, ..good.clone() },
-        ProcResult { output_limit_exceeded: true, ..good.clone() },
-        ProcResult { error: Some("PROCESS_START_FAILED".into()), ..good.clone() },
-        ProcResult { signal: Some("SIGTERM".into()), ..good.clone() },
-        ProcResult { stderr: "decoder error".into(), ..good.clone() },
-    ] { assert_eq!(decoded_frame_count(&incomplete, None), None, "{incomplete:?}"); }
+    assert_eq!(decoded_frame_count(&good, None), Ok(0));
+    assert_eq!(decoded_frame_count(&good, Some(8)).unwrap_err(), "read 7 packets, expected 8");
+    for (incomplete, reason) in [
+        (ProcResult { status: Some(1), ..good.clone() }, "exit"),
+        (ProcResult { status: None, ..good.clone() }, "exit"),
+        (ProcResult { timed_out: true, ..good.clone() }, "timed out"),
+        (ProcResult { aborted: true, ..good.clone() }, "aborted"),
+        (ProcResult { output_limit_exceeded: true, ..good.clone() }, "output limit"),
+        (ProcResult { error: Some("PROCESS_START_FAILED".into()), ..good.clone() }, "process error"),
+        (ProcResult { signal: Some("SIGTERM".into()), ..good.clone() }, "signal"),
+        (ProcResult { stderr: "decoder error".into(), ..good.clone() }, "stderr"),
+    ] { assert!(decoded_frame_count(&incomplete, None).unwrap_err().contains(reason), "{incomplete:?}"); }
     for body in [
         r#"{"streams":[{"nb_read_packets":"7"}]}"#, // absent count is not zero
         r#"{"frames":[],"streams":[{"nb_read_packets":"0"}]}"#,
@@ -442,9 +466,10 @@ fn no_playable_stub_requires_a_clean_complete_decode_and_packets() {
         r#"{"frames":[],"streams":[{"nb_read_packets":"7","nb_read_frames":"1"}]}"#,
         r#"{"frames":[],"streams":[{"nb_read_packets":"7"},{"nb_read_packets":"7"}]}"#,
         r#"{"frames":[{"media_type":"video"}],"streams":[{"nb_read_packets":"7"}]}"#,
+        r#"{"frames":[{"media_type":"audio"}],"streams":[{"nb_read_packets":"7","nb_read_frames":"1"}]}"#,
         r#"{"frames":null,"streams":[{"nb_read_packets":"7"}]}"#,
         "not json",
-    ] { assert_eq!(decoded_frame_count(&ProcResult { stdout: body.into(), ..good.clone() }, None), None, "{body}"); }
+    ] { assert!(decoded_frame_count(&ProcResult { stdout: body.into(), ..good.clone() }, None).is_err(), "{body}"); }
 }
 
 /// Only precise defects read from the original qualify. Never classify encoder
