@@ -6,7 +6,6 @@
 //! current one aside (manager.db.before-restore) and puts the snapshot in
 //! its place.
 
-use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -87,7 +86,7 @@ impl Snapshots {
     }
 
     /// Today's snapshot (UTC day, as toISOString), unless there is one already (or `force`).
-    pub fn take(&self, db: &Connection, today: &str, force: bool) -> Result<Option<String>, String> {
+    pub fn take(&self, vacuum_into: &dyn Fn(&str) -> Result<(), String>, today: &str, force: bool) -> Result<Option<String>, String> {
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let name = format!("manager-{today}.db");
         let file = self.dir.join(&name);
@@ -105,11 +104,10 @@ impl Snapshots {
         }
         let tmp = self.dir.join(format!(".{name}.{pid}.tmp"));
         let _ = fs::remove_file(&tmp);
-        let quoted = tmp.to_string_lossy().replace('\'', "''");
         // A failed VACUUM INTO (a full disk) leaves its partial target behind.
-        if let Err(e) = db.execute_batch(&format!("VACUUM INTO '{quoted}'")) {
+        if let Err(e) = vacuum_into(&tmp.to_string_lossy()) {
             let _ = fs::remove_file(&tmp);
-            return Err(e.to_string());
+            return Err(e);
         }
         if let Err(e) = fs::rename(&tmp, &file) {
             let _ = fs::remove_file(&tmp);
@@ -153,6 +151,11 @@ pub fn utc_day(ms: i64) -> String {
 mod tests {
     use super::*;
     use crate::ops::store;
+    use rusqlite::Connection;
+
+    fn vac(db: &Connection) -> impl Fn(&str) -> Result<(), String> + '_ {
+        move |t: &str| db.execute_batch(&format!("VACUUM INTO '{}'", t.replace('\'', "''"))).map_err(|e| e.to_string())
+    }
 
     // test/snapshots.test.js
     #[test]
@@ -165,11 +168,11 @@ mod tests {
         store::ensure_schema(&db).unwrap();
         store::set(&db, "marker", &json!("monday")).unwrap();
         let snaps = Snapshots { db_file: db_file.clone(), dir: dir.join("snapshots"), keep: KEEP };
-        assert_eq!(snaps.take(&db, "2026-11-01", false).unwrap().as_deref(), Some("manager-2026-11-01.db"));
-        assert_eq!(snaps.take(&db, "2026-11-01", false).unwrap(), None, "once a day");
+        assert_eq!(snaps.take(&vac(&db), "2026-11-01", false).unwrap().as_deref(), Some("manager-2026-11-01.db"));
+        assert_eq!(snaps.take(&vac(&db), "2026-11-01", false).unwrap(), None, "once a day");
         for d in 2..=9 {
             store::set(&db, "marker", &json!(format!("day {d}"))).unwrap();
-            snaps.take(&db, &format!("2026-11-0{d}"), false).unwrap();
+            snaps.take(&vac(&db), &format!("2026-11-0{d}"), false).unwrap();
         }
         let days: Vec<String> = snaps.list().iter().map(|x| x["day"].as_str().unwrap().to_string()).collect();
         assert_eq!(days, ["2026-11-09", "2026-11-08", "2026-11-07", "2026-11-06", "2026-11-05", "2026-11-04", "2026-11-03"]);
@@ -200,7 +203,7 @@ mod tests {
         let unrelated = snaps.dir.join(".notes.tmp");
         fs::write(&stale, b"partial").unwrap();
         fs::write(&unrelated, b"x").unwrap();
-        snaps.take(&db, "2026-11-02", false).unwrap();
+        snaps.take(&vac(&db), "2026-11-02", false).unwrap();
         assert!(!stale.exists(), "an earlier process's partial copy is removed");
         assert!(unrelated.exists(), "only our own temp names");
         assert!(!stale_tmp(&format!(".manager-2026-11-01.db.{}.tmp", std::process::id()), std::process::id()));
