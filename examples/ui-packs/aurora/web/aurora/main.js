@@ -4,21 +4,27 @@
 import { $, $$, esc, icon, api, state, loadVehicles, loadNotes, setVehicle, on, emit, toast, store, infoDialog, motionOK, selecting, liveDraw, clockPref, hourOpts } from './core.js';
 import { createSky } from './sky.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
-import sky from './pages/sky.js';
-import footage from './pages/footage.js';
-import viewer from './pages/viewer.js';
-import encoder from './pages/encoder.js';
-import policies from './pages/policies.js';
-import jobs from './pages/jobs.js';
-import bin from './pages/bin.js';
-import alerts from './pages/alerts.js';
-import settings from './pages/settings.js';
-import drives from './pages/drives.js';
-import health from './pages/health.js';
-import account from './pages/account.js';
-import sentryusb from './pages/sentryusb.js';
 
-const PAGES = { sky, footage, viewer, drives, encoder, policies, jobs, bin, alerts, health, account, sentryusb, settings };
+// Each page's code is fetched the first time it is opened (the first page needs
+// only its own). What its window shows before then (the title bar: title,
+// kicker, icon; no bar for chrome: false; wide) is copied here from the page's
+// own export, which keeps it too: the topics it follows and whether it follows
+// the vehicle come from the page once it is loaded.
+const PAGES = {
+  sky: { title: 'Sky', chrome: false, load: () => import('./pages/sky.js') },
+  footage: { title: 'Footage', kicker: 'Filmstrip', icon: 'film', load: () => import('./pages/footage.js') },
+  viewer: { title: 'Viewer', kicker: 'Cockpit', icon: 'cockpit', wide: true, load: () => import('./pages/viewer.js') },
+  drives: { title: 'Drives', kicker: 'Trips', icon: 'route', load: () => import('./pages/drives.js') },
+  encoder: { title: 'Encoder', kicker: 'Orbit', icon: 'orbit', load: () => import('./pages/encoder.js') },
+  policies: { title: 'Policies', kicker: 'Retention', icon: 'shield', load: () => import('./pages/policies.js') },
+  jobs: { title: 'Jobs', kicker: 'Timeline', icon: 'jobs', load: () => import('./pages/jobs.js') },
+  bin: { title: 'Recycle Bin', kicker: 'Nothing is lost', icon: 'trash', load: () => import('./pages/bin.js') },
+  alerts: { title: 'Notifications', kicker: 'Signals', icon: 'bell', load: () => import('./pages/alerts.js') },
+  health: { title: 'Health', kicker: 'Vital signs', icon: 'check', load: () => import('./pages/health.js') },
+  account: { title: 'Account', kicker: 'Keys', icon: 'key', load: () => import('./pages/account.js') },
+  sentryusb: { title: 'Sentry USB', kicker: 'The Pi in the car', icon: 'usb', load: () => import('./pages/sentryusb.js') },
+  settings: { title: 'Settings', kicker: 'Control room', icon: 'gear', load: () => import('./pages/settings.js') }
+};
 // [route, label, icon, key (g + key), primary on phones]
 const DOCK = [
   ['sky', 'Sky', 'sky', 's', true],
@@ -204,19 +210,30 @@ async function render() {
     },
     go
   };
-  let ctl = null;
+  let mod = null;
   try {
-    ctl = await page.mount(ctx);
+    mod = (await page.load()).default;
   } catch (err) {
-    if (my === seq) ctx.body.innerHTML = `<div class="empty"><h3>Something went wrong</h3><p class="muted">${esc(err.message)}</p><button class="btn" type="button" data-retry>Try again</button></div>`;
-    ctx.body.querySelector('[data-retry]')?.addEventListener('click', () => render());
+    console.warn(err);
+    // (the browser keeps a module that failed to load as failed: only a reload fetches it again)
+    if (my === seq) ctx.body.innerHTML = `<div class="empty"><h3>This page couldn’t load</h3><p class="muted">${esc(err.message)}</p><button class="btn" type="button" data-retry>Reload the page</button></div>`;
+    ctx.body.querySelector('[data-retry]')?.addEventListener('click', () => location.reload());
+  }
+  let ctl = null;
+  if (mod && my === seq) {
+    try {
+      ctl = await mod.mount(ctx);
+    } catch (err) {
+      if (my === seq) ctx.body.innerHTML = `<div class="empty"><h3>Something went wrong</h3><p class="muted">${esc(err.message)}</p><button class="btn" type="button" data-retry>Try again</button></div>`;
+      ctx.body.querySelector('[data-retry]')?.addEventListener('click', () => render());
+    }
   }
   if (my !== seq) {
     try { ctl?.destroy?.(); } catch { /* gone */ }
     win.remove();
     return;
   }
-  active = { route, ctl, win, page };
+  active = { route, ctl, win, page: mod || page };
 }
 
 window.addEventListener('hashchange', () => {
