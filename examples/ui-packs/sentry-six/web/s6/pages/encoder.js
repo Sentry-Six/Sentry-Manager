@@ -1,4 +1,4 @@
-import { esc, invoke as previewInvoke, api as previewApi, clientId, scope } from '../core.js';
+import { esc, invoke as previewInvoke, api as previewApi, clientId, scope, sheet } from '../core.js';
 import { icon } from '../icons.js';
 import { size } from '../format.js';
 import { KEEP_CHIPS, LEVELS, fromSaved, toVehicleConfig, toAutoSettings, planSentence, scheduleText, nextCheckLabel, expertSummary, dayStates, levelOf, levelDevice, previewPercent, previewMeasured, previewSource, previewMegabytes, previewProgress, previewFailure, dayHeat, footageEstimate, nextAgingDay, catchUpProgress, speedStatus, speedEstimate, statusNoun, clipFailures, currentFailureExplained, currentRunSummary, folderNotice, folderAccessText, discoveryIssueText } from '../encoderModel.js';
@@ -46,6 +46,13 @@ async function renderStatus(mount, ctx, initial, show) {
   let auto = initial, saved = null, jobs = [], days = [], encoder = null, snapshot = null, nodeWaiting = null;
   let readError = '', commandError = '', busy = false, loading = false, loaded = false, stopped = false;
   let keptKey = '', keptRows = [], keptNext = 0, keptLoading = false, keptError = '';
+  let filesDialog, filesJob, listed;
+  const files = document.createElement('div');
+  files.className = 'encoder-kept-files';
+  files.innerHTML = `<h2 id="encoder-kept-title">Kept clips</h2>
+    <div data-kept-paths role="region" aria-label="File names by reason" tabindex="0"></div>
+    <p data-kept-note role="status"></p><button type="button" data-kept-more>Show more clips</button>`;
+  const more = files.querySelector('[data-kept-more]');
   let share = vehicle.share;
   const valid = () => !stopped && ctx.alive();
   const activeJob = () => snapshot && snapshot.config?.sourceRoot === root && ACTIVE.has(snapshot.state) &&
@@ -59,7 +66,7 @@ async function renderStatus(mount, ctx, initial, show) {
       <p class="encoder-estimate-note" data-current-run></p>
       <p class="encoder-estimate-note" data-discovery-issues hidden></p>
       <p class="encoder-estimate-note" data-savings-note hidden>Recorded savings for this vehicle since its savings counter was last reset.</p>
-      <details class="encoder-kept encoder-estimate-note" data-kept hidden><summary data-kept-summary></summary><p data-kept-explanation></p><ul data-kept-list></ul><p data-kept-note></p><button type="button" data-kept-more hidden>Show more clips</button></details>
+      <details class="encoder-kept encoder-estimate-note" data-kept hidden><summary data-kept-summary></summary><ul data-kept-reasons></ul><button type="button" data-see-clips aria-haspopup="dialog">See clips</button></details>
       <p class="encoder-estimate-note" data-gpu-retrying hidden role="status"></p>
     </section>
     <section class="card" data-folder-block hidden><h3 data-folder-heading></h3><p data-folder-reason></p><button type="button" data-folder-check>Check again</button></section>
@@ -68,10 +75,27 @@ async function renderStatus(mount, ctx, initial, show) {
     <section class="card"><h3>Coming up</h3><div class="encoder-review" data-coming-up></div><p class="encoder-estimate-note" data-next-work></p><small>Check times shown in ${esc(zone)}. Footage dates use ${esc(vehicle.timezone)}.</small></section>
     <section class="card encoder-problems" data-problems hidden aria-labelledby="encoder-problems-heading"><h3 id="encoder-problems-heading">Needs attention</h3><div data-problem-list role="status"></div><div class="form-actions"><button type="button" data-retry-temporary hidden>Retry clips that failed for temporary reasons</button><button type="button" data-refresh>Check again</button><a class="btn" href="#/activity">Activity</a><button type="button" data-problem-expert>Open Expert</button></div></section>
   </div>`;
-  const update = (selector, html) => {
-    const el = mount.querySelector(selector);
+  const update = (selector, html, parent = mount) => {
+    const el = parent.querySelector(selector);
     if (el.innerHTML !== html) el.innerHTML = html;
   };
+  function drawKeptFiles(current, issues) {
+    if (!filesDialog?.open) return;
+    if (filesJob !== current?.id || !issues.kept) { filesDialog.close(); return; }
+    // Progress ticks and status polls can reuse the same item window and previously loaded pages.
+    if (listed?.window !== current.items || listed?.pages !== keptRows) {
+      const byPath = new Map([...keptRows, ...(current.items || [])].map((i) => [i.relativePath, i]));
+      const shown = clipFailures({...current, items:[...byPath.values()]});
+      update('[data-kept-paths]', shown.keptGroups.filter((g) => g.paths.length).map((g) =>
+        `<section><h3>${esc(g.reason)}</h3><ul>${g.paths.map((path) => `<li>${esc(path)}</li>`).join('')}</ul></section>`).join(''), files);
+      listed = {window:current.items, pages:keptRows, count:shown.items.length};
+    }
+    update('[data-kept-note]', esc(keptError || (listed.count < issues.kept
+      ? `Showing ${listed.count.toLocaleString()} of ${issues.kept.toLocaleString()} kept ${statusNoun(issues.kept, 'clip')}.` : '')), files);
+    more.hidden = listed.count >= issues.kept || keptNext == null;
+    more.disabled = keptLoading;
+    more.textContent = keptLoading ? 'Loading clips…' : keptError ? 'Try again' : 'Show more clips';
+  }
   function draw() {
     if (!valid()) return;
     const config = auto.settings?.configs?.find((c) => c.sourceRoot === root);
@@ -129,7 +153,8 @@ async function renderStatus(mount, ctx, initial, show) {
     if (sourceError && !['PATH_UNAVAILABLE', 'SOURCE_UNAVAILABLE', 'FOLDERS_NOT_WRITABLE'].includes(sourceError)) problems.push(describe({ code: sourceError }));
     const issues = clipFailures(current);
     const folders = folderNotice(current && ACTIVE.has(current.state) ? current : null, status.sources?.[root]);
-    update('[data-current-run]', esc(currentRunSummary(current)));
+    const runSummary = currentRunSummary(current, issues);
+    update('[data-current-run]', esc(runSummary));
     const discoveryText = discoveryIssueText(current?.discoveryIssues);
     mount.querySelector('[data-discovery-issues]').hidden = !discoveryText;
     update('[data-discovery-issues]', esc(discoveryText));
@@ -153,22 +178,17 @@ async function renderStatus(mount, ctx, initial, show) {
     retry.title = current && !['paused','completed','failed'].includes(current.state) ? 'Pause shrinking before retrying these clips.' : '';
     const nextKeptKey = `${current?.id || ''}:${issues.kept}:${JSON.stringify(current?.itemKeptCounts || current?.items)}`;
     if (nextKeptKey !== keptKey) { keptKey = nextKeptKey; keptRows = []; keptNext = 0; keptError = ''; }
-    const byPath = new Map([...keptRows, ...(current?.items || [])].map((i) => [i.relativePath, i]));
-    const shown = clipFailures({...current, items:[...byPath.values()]}).items;
     mount.querySelector('[data-kept]').hidden = !issues.kept;
     update('[data-kept-summary]', esc(issues.keptText));
-    update('[data-kept-explanation]', esc(issues.explanation));
-    update('[data-kept-list]', shown.map((i) => `<li><span>${esc(i.relativePath)}</span><small>${esc(i.reason)}</small></li>`).join(''));
-    update('[data-kept-note]', esc(keptError || (shown.length < issues.kept ? `Showing ${shown.length.toLocaleString()} of ${issues.kept.toLocaleString()} kept ${statusNoun(issues.kept, 'clip')}.` : '')));
-    const more = mount.querySelector('[data-kept-more]');
-    more.hidden = shown.length >= issues.kept || keptNext == null;
-    more.disabled = keptLoading; more.textContent = keptLoading ? 'Loading clips…' : keptError ? 'Try listing clips again' : 'Show more clips';
+    update('[data-kept-reasons]', issues.keptGroups.map((g) =>
+      `<li><b>${g.count.toLocaleString()}</b><span>${esc(g.reason)}</span></li>`).join(''));
+    drawKeptFiles(current, issues);
     if (issues.attention) problems.push(issues.attentionText);
     for (const job of jobs.filter((j) => j.vehicleId === vehicle.id && ['conversion', 'convert'].includes(j.type) && j.status === 'failed' && j.externalId === `converter:${current?.id}`)) {
       // The current snapshot explains this row's clip failures, including a
       // finished run containing only damaged originals safely kept as recorded.
       if (currentFailureExplained(job, current)) continue;
-      problems.push(describeJob(job).outcome || 'A previous shrinking run failed. Open Activity for details.');
+      problems.push(describeJob(job, current).outcome || 'A previous shrinking run failed. Open Activity for details.');
     }
     if (status.active?.[root]?.pausedForDevices || (active && nodeWaiting?.jobId === active.id && nodeWaiting.count > 0))
       problems.push('Waiting for an encoding device or GPU to become available.');
@@ -179,7 +199,7 @@ async function renderStatus(mount, ctx, initial, show) {
     if (loaded && !readError) numbers.push([problemCount.toLocaleString(), statusNoun(problemCount, 'problem')]);
     update('[data-status-numbers]', numbers.map(([value, label], i) => `<div class="encoder-stat${i === 0 && Number.isFinite(saved?.bytes) ? ' encoder-stat-saved' : ''}"><b>${esc(value)}</b><span>${label}</span></div>`).join(''));
     mount.querySelector('[data-problems]').hidden = !problems.length;
-    update('[data-problem-list]', [...new Set(problems)].map((message) => `<p>${esc(message)}</p>`).join('') + (current ? `<p>${esc(currentRunSummary(current))}</p>` : ''));
+    update('[data-problem-list]', [...new Set(problems)].map((message) => `<p>${esc(message)}</p>`).join('') + (current ? `<p>${esc(runSummary)}</p>` : ''));
   }
   async function loadKept() {
     const job = snapshot?.config?.sourceRoot === root ? snapshot : null;
@@ -189,7 +209,7 @@ async function renderStatus(mount, ctx, initial, show) {
     try {
       const page = await invoke('keptClips', {jobId:job.id, offset:keptNext});
       if (valid() && keptKey === key) {
-        keptRows.push(...page.items);
+        keptRows = keptRows.concat(page.items);
         keptNext = page.nextOffset;
       }
     } catch (error) { if (valid() && keptKey === key) keptError = `Could not list the clips. ${errorText(error)}`; }
@@ -255,7 +275,15 @@ async function renderStatus(mount, ctx, initial, show) {
   }
   mount.querySelector('[data-refresh]').onclick = checkAgain;
   mount.querySelector('[data-folder-check]').onclick = checkAgain;
-  mount.querySelector('[data-kept-more]').onclick = loadKept;
+  more.onclick = loadKept;
+  mount.querySelector('[data-see-clips]').onclick = (event) => {
+    filesJob = snapshot?.id;
+    sheet(files, {anchor:event.currentTarget});
+    filesDialog = files.closest('dialog');
+    filesDialog.setAttribute('aria-labelledby', 'encoder-kept-title');
+    draw();
+    if (!more.hidden && keptNext === 0) loadKept();
+  };
   mount.querySelector('[data-retry-temporary]').onclick = async () => {
     if (!snapshot || busy) return;
     busy = true; commandError = ''; draw();
@@ -272,7 +300,7 @@ async function renderStatus(mount, ctx, initial, show) {
     draw();
   }, ctx.scope);
   const timer = setInterval(load, 1500);
-  const cleanup = () => { stopped = true; clearInterval(timer); stop(); };
+  const cleanup = () => { stopped = true; clearInterval(timer); stop(); if (filesDialog?.open) filesDialog.close(); };
   ctx.scope.signal.addEventListener('abort', cleanup, { once: true });
   await load();
   return cleanup;

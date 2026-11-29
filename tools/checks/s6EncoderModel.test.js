@@ -26,9 +26,7 @@ test('single-frame clips are listed as kept, without damage or a problem', () =>
     assert.equal(result.attention, 0);
     assert.equal(result.damaged, 0);
     assert.equal(result.kept, snapshot.itemTooShortCount || 2);
-    assert.match(result.keptText, /kept as recorded/);
-    assert.match(result.explanation, /too short to shrink/);
-    assert.doesNotMatch(result.explanation, /damaged/);
+    assert.equal(result.keptText, `${result.kept} clips kept as recorded`);
     assert.equal(result.items.length, snapshot.items.length);
     assert.match(result.items[0].reason, /too short to shrink/i);
   }
@@ -46,7 +44,7 @@ test('no savings is listed as kept, while a verification failure still needs att
     assert.equal(result.damaged, 0);
     assert.equal(result.attention, 1);
     assert.equal(result.items.length, snapshot.items.length - 1);
-    assert.match(result.items[0].reason, /no smaller|did not save space/i);
+    assert.match(result.items[0].reason, /wouldn't get smaller/i);
   }
 });
 
@@ -55,6 +53,70 @@ test('copying an original unchanged adds no conversion to the current run', () =
   for (const snapshot of [{items:[item]}, {items:[], itemStateCounts:{completed:1}}]) {
     assert.match(model.currentRunSummary({...snapshot, counters:{files:0}}), /0 converted/);
   }
+});
+
+test('only converted and failed are shown when all other files are meant to stay as they are', () => {
+  const items = ['event.json', 'thumb.png', 'event.mp4'].map(relativePath => ({
+    kind:'asset', state:'skipped', resultCode:'asset-retained', relativePath,
+  }));
+  items.push({kind:'asset', state:'completed', resultCode:'copied'},
+    {kind:'video', state:'skipped', resultCode:'already-converted'},
+    {kind:'video', state:'skipped', resultCode:'auto-deferred'});
+  for (const snapshot of [{items}, {items:[]}, {itemStateCounts:{completed:0, skipped:541, failed:0}}]) {
+    assert.equal(model.currentRunSummary(snapshot), 'Current run: 0 converted, 0 failed');
+    assert.equal(model.clipFailures(snapshot).keptText, '');
+  }
+  assert.equal(model.currentRunSummary(null), '');
+});
+
+test('the current run, short kept heading and reason counts cover the job even with one visible clip', () => {
+  const snapshot = {
+    itemsTruncated:true, itemCount:40_000, items:[{state:'skipped', resultCode:'no-savings', relativePath:'one.mp4'}],
+    counters:{files:9382}, itemStateCounts:{completed:9382, skipped:576, failed:0},
+    itemKeptCounts:{'source-duplicate-timestamp':16, 'source-missing-reference-frames':6,
+      'no-savings':5, 'source-nal-boundary':4, 'too-short':4}, itemFolderWaitCount:0,
+  };
+  assert.equal(model.currentRunSummary(snapshot), `Current run: ${(9382).toLocaleString()} converted, 35 kept as recorded, 0 failed`);
+  const kept = model.clipFailures(snapshot);
+  assert.equal(kept.keptText, '35 clips kept as recorded');
+  assert.deepEqual(kept.keptGroups.map(g => g.count), [16,6,5,4,4]);
+  assert.deepEqual(kept.keptGroups[2].paths, ['one.mp4']);
+});
+
+test('the collapsed heading gives only the count for one reason, including for just one clip', () => {
+  assert.equal(model.clipFailures({itemKeptCounts:{'no-savings':5}}).keptText,
+    '5 clips kept as recorded');
+  assert.equal(model.clipFailures({items:[{state:'completed', resultCode:'too-short'}]}).keptText,
+    '1 clip kept as recorded');
+});
+
+test('the expanded list groups paths by plain reason, including both unfinished-file codes', () => {
+  const items = [
+    ['skipped', 'source-nal-boundary', 'RecentClips/a.mp4'],
+    ['completed', 'no-savings', 'SavedClips/b.mp4'],
+    ['failed', 'source-nal-boundary', 'SentryClips/failed.mp4'],
+    ['skipped', 'folder-not-writable', 'SavedClips/wait.mp4'],
+    ['skipped', 'source-unfinished-sample-table', 'SentryClips/c.mp4'],
+  ].map(([state,resultCode,relativePath]) => ({kind:'video',state,resultCode,relativePath}));
+  const {keptGroups, kept} = model.clipFailures({items});
+  assert.equal(kept, 3);
+  assert.deepEqual(keptGroups.map(g => [g.count, g.paths]), [
+    [2, ['RecentClips/a.mp4','SentryClips/c.mp4']],
+    [1, ['SavedClips/b.mp4']],
+  ]);
+  assert.match(keptGroups[0].reason, /car didn't finish writing/i);
+  assert.match(keptGroups[1].reason, /wouldn't get smaller/i);
+});
+
+test('folder access waits count camera clips, and a whole-job wait count takes precedence over visible rows', () => {
+  const video = {state:'skipped', kind:'video', resultCode:'folder-not-writable'};
+  const items = [video, {...video,kind:'asset'}, {...video,state:'queued'}, {...video,state:'failed'}];
+  assert.equal(model.currentRunSummary({items}), 'Current run: 0 converted, 1 waiting for folder access, 1 failed');
+  assert.equal(model.currentRunSummary({items, itemFolderWaitCount:19}), 'Current run: 0 converted, 19 waiting for folder access, 1 failed');
+  assert.equal(model.currentRunSummary({items, itemFolderWaitCount:0}), 'Current run: 0 converted, 1 failed');
+  // Older truncated snapshots have no wait total. A visible wait proves the reason, not the count.
+  assert.equal(model.currentRunSummary({items, itemsTruncated:true, itemStateCounts:{failed:8}}),
+    'Current run: 0 converted, waiting for folder access, 8 failed');
 });
 
 test('GPU memory retries and older GPU shortfalls are not described as damaged video', () => {
@@ -131,7 +193,9 @@ test('only proven original defects are kept; old unproven failures remain action
   const originals=codes.map((resultCode,i)=>({state:'skipped',resultCode,relativePath:`RecentClips/generated-${i}.mp4`}));
   const result=model.clipFailures({items:originals});
   assert.equal(result.kept,3);assert.equal(result.attention,0);assert.equal(result.items.length,3);
-  assert.match(result.items[0].reason,/timestamp/);assert.match(result.items[1].reason,/boundary/);assert.match(result.items[2].reason,/sample table.*missing bytes/);
+  assert.match(result.items[0].reason,/two frames at the same moment/i);
+  assert.match(result.items[1].reason,/car didn't finish writing/i);
+  assert.equal(result.items[2].reason,result.items[1].reason);
   const unknown=model.clipFailures({items:['invalid-h264','frame-count-mismatch','source-invalid','cleanup-pending'].map(resultCode=>({state:'failed',resultCode,failure:{retryable:false}}))});
   assert.equal(unknown.kept,0);assert.equal(unknown.attention,4);
 });
@@ -145,7 +209,7 @@ test('no playable frames are kept with a precise reason; empty encoder output st
   items.push({state:'failed',resultCode:'encoded-no-video-samples'});
   const result=model.clipFailures({items});
   assert.equal(result.kept,2); assert.equal(result.attention,1); assert.equal(result.items.length,2);
-  for (const item of result.items) assert.equal(item.reason,'The recording has no complete frame to play. Kept as recorded.');
+  for (const item of result.items) assert.match(item.reason,/car stopped recording before any picture could play/i);
   const trimmed=model.clipFailures({items:[],itemStateCounts:{failed:1},itemKeptCounts:{'source-no-playable-frames':25}});
   assert.equal(trimmed.kept,25); assert.equal(trimmed.attention,1);
 });
@@ -156,7 +220,7 @@ test('missing reference frames have a kept reason and genuine GPU frame loss sta
   const result = model.clipFailures({items:[{state:'skipped',resultCode:code,relativePath:'RecentClips/generated.mp4'},failed]});
   assert.equal(result.kept, 1);
   assert.equal(result.attention, 1);
-  assert.equal(result.items[0].reason, "Some frames in the recording point to a picture that is missing, so they can't be played. Kept as recorded.");
+  assert.match(result.items[0].reason, /missing a picture.*some frames can't play/i);
   const trimmed = model.clipFailures({itemKeptCounts:{[code]:25},itemStateCounts:{failed:1}});
   assert.equal(trimmed.kept, 25);
   assert.equal(trimmed.attention, 1);

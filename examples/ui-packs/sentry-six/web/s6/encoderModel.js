@@ -8,17 +8,45 @@ export const KEEP_CHIPS = [3, 7, 14, 30, 60];
 
 export const statusNoun = (count, one, many = one + 's') => count === 1 ? one : many;
 
+const unfinished = "The car didn't finish writing this file.";
 export const KEPT_REASONS = {
-  'no-savings': 'Shrinking did not save space. Kept as recorded.',
-  'too-short': 'Kept as recorded (too short to shrink).',
-  'source-no-playable-frames': 'The recording has no complete frame to play. Kept as recorded.',
-  'source-missing-reference-frames': "Some frames in the recording point to a picture that is missing, so they can't be played. Kept as recorded.",
-  'source-duplicate-timestamp': 'Two recorded frames share one timestamp. Kept as recorded.',
-  'source-nal-boundary': 'Recorded video data extends beyond its frame boundary. Kept as recorded.',
-  'source-unfinished-sample-table': 'The recorded sample table is missing bytes. Kept as recorded.',
+  'no-savings': "Wouldn't get smaller, so it was left as is.",
+  'too-short': 'Too short to shrink.',
+  'source-no-playable-frames': 'The car stopped recording before any picture could play.',
+  'source-missing-reference-frames': "The car's recording is missing a picture, so some frames can't play.",
+  'source-duplicate-timestamp': 'The car recorded two frames at the same moment.',
+  'source-nal-boundary': unfinished,
+  'source-unfinished-sample-table': unfinished,
 };
+const codeOf = (item) => item.resultCode || item.failure?.code || item.code;
+
+function keptClips(snapshot) {
+  const items = (snapshot?.items || [])
+    .filter((i) => i.kind !== 'asset' && ['skipped', 'completed'].includes(i.state) && Object.hasOwn(KEPT_REASONS, codeOf(i)))
+    .map((i) => ({relativePath:i.relativePath || 'Unknown clip', code:codeOf(i), reason:KEPT_REASONS[codeOf(i)]}));
+  const counts = snapshot?.itemKeptCounts || {};
+  if (!snapshot?.itemKeptCounts) {
+    for (const {code} of items) counts[code] = (counts[code] || 0) + 1;
+    if (snapshot?.itemTooShortCount != null) counts['too-short'] = snapshot.itemTooShortCount;
+  }
+  const groups = new Map();
+  for (const [code, reason] of Object.entries(KEPT_REASONS)) {
+    const count = counts[code] || 0;
+    if (!count) continue;
+    if (!groups.has(reason)) groups.set(reason, {reason, count:0, paths:[]});
+    groups.get(reason).count += count;
+  }
+  for (const item of items) groups.get(item.reason)?.paths.push(item.relativePath);
+  const keptGroups = [...groups.values()].sort((a, b) => b.count - a.count);
+  const kept = keptGroups.reduce((sum, g) => sum + g.count, 0);
+  const tooShort = counts['too-short'] || 0;
+  return {
+    kept, tooShort, damaged:kept - tooShort - (counts['no-savings'] || 0), keptGroups, items,
+    keptText:kept ? `${kept.toLocaleString()} ${statusNoun(kept, 'clip')} kept as recorded` : '',
+  };
+}
+
 export function clipFailures(snapshot) {
-  const codeOf = (i) => i.resultCode || i.failure?.code || i.code;
   const rows = (snapshot?.items || []).filter((i) => i.state === 'failed');
   const legacyGpu = (i) => codeOf(i) === 'frame-count-mismatch' && /_(nvenc|vaapi|qsv|amf)$/.test(i.encoder || '');
   const retryable = (i) => (i.failure?.retryable ?? i.retryable) === true;
@@ -26,28 +54,32 @@ export function clipFailures(snapshot) {
   const sum = (accept) => groups.filter(accept).reduce((n, g) => n + (Number(g.count) || 0), 0);
   const gpu = sum((i) => codeOf(i) === 'gpu-memory-exhausted' && retryable(i)), legacy = sum(legacyGpu);
   const crashes = sum((i) => codeOf(i) === 'encoder-crashed' && retryable(i));
-  const keptRows = (snapshot?.items || []).filter((i) => ['skipped','completed'].includes(i.state) && KEPT_REASONS[codeOf(i)]);
-  const keptCounts = snapshot?.itemKeptCounts;
-  const tooShort = keptCounts?.['too-short'] ?? snapshot?.itemTooShortCount ?? keptRows.filter((i) => codeOf(i) === 'too-short').length;
-  const noSavings = keptCounts ? (keptCounts['no-savings'] || 0) : keptRows.filter((i) => codeOf(i) === 'no-savings').length;
-  const kept = keptCounts ? Object.values(keptCounts).reduce((n,c) => n + Number(c || 0),0) : tooShort + keptRows.filter((i) => codeOf(i) !== 'too-short').length;
   const retrying = snapshot?.itemGpuRetryCount ?? (snapshot?.items || []).filter((i) => ['queued','processing'].includes(i.state) && i.resultCode === 'gpu-memory-retry').length;
   const attention = snapshot?.itemStateCounts?.failed ?? snapshot?.itemCounts?.failed ?? rows.length;
   return {
-    damaged:kept - tooShort - noSavings, tooShort, kept, attention, temporary:gpu + crashes, legacyGpu:legacy, retrying,
+    ...keptClips(snapshot), attention, temporary:gpu + crashes, legacyGpu:legacy, retrying,
     retryingText:`${retrying.toLocaleString()} ${statusNoun(retrying, 'clip')} will be retried one at a time on the GPU${['paused','paused_network'].includes(snapshot?.state) ? ' when you resume shrinking' : ''}.`,
-    keptText:`${kept.toLocaleString()} ${statusNoun(kept, 'clip')} kept as recorded`,
-    explanation:'A clip stays as recorded when shrinking saves no space, it is too short to shrink, or it has a proven recording defect.',
     attentionText:[gpu ? `${gpu.toLocaleString()} ${statusNoun(gpu, 'clip')} could not finish because the GPU ran out of memory. The originals were kept. Retry with less pressure on the GPU.` : '', legacy ? `${legacy.toLocaleString()} ${statusNoun(legacy, 'clip')} lost frames during GPU encoding. The originals were kept. Retry with less pressure to check.` : '',
       crashes ? `The GPU encoder crashed while shrinking ${crashes.toLocaleString()} ${statusNoun(crashes, 'clip')}. You can retry the originals.` : '',
       attention > gpu + legacy + crashes ? `${(attention-gpu-legacy-crashes).toLocaleString()} ${statusNoun(attention-gpu-legacy-crashes, 'clip')} could not be shrunk. The originals were kept. Open Expert to review or retry them.` : ''].filter(Boolean).join(' '),
-    items:keptRows.map((i) => ({relativePath:i.relativePath || 'Unknown clip', code:codeOf(i), reason:KEPT_REASONS[codeOf(i)]})),
   };
 }
-export function currentRunSummary(snapshot) {
+export function keptAndWaitingParts(snapshot, kept = keptClips(snapshot).kept) {
+  const waiting = snapshot.itemFolderWaitCount ??
+    (snapshot.items || []).filter((i) => i.kind !== 'asset' && i.state === 'skipped' && codeOf(i) === 'folder-not-writable').length;
+  const parts = [];
+  if (kept) parts.push(`${kept.toLocaleString()} kept as recorded`);
+  if (waiting) parts.push(snapshot.itemsTruncated && snapshot.itemFolderWaitCount == null
+    ? 'waiting for folder access' : `${waiting.toLocaleString()} waiting for folder access`);
+  return parts;
+}
+
+export function currentRunSummary(snapshot, issues = clipFailures(snapshot)) {
   if (!snapshot) return '';
-  const counts = snapshot.itemStateCounts || snapshot.itemCounts || (snapshot.items || []).reduce((m,i) => {m[i.state]=(m[i.state]||0)+1;return m;},{});
-  return `Current run: ${(snapshot.counters?.files ?? counts.converted ?? counts.completed ?? 0).toLocaleString()} converted, ${(counts.skipped || 0).toLocaleString()} skipped, ${clipFailures(snapshot).attention.toLocaleString()} failed`;
+  const converted = snapshot.counters?.files ?? snapshot.itemCounts?.converted ?? snapshot.itemStateCounts?.completed ??
+    (snapshot.items || []).filter((i) => i.state === 'completed' && i.kind !== 'asset' && i.eligibleVideo !== false && !Object.hasOwn(KEPT_REASONS, codeOf(i))).length;
+  const parts = [`${converted.toLocaleString()} converted`, ...keptAndWaitingParts(snapshot, issues.kept), `${issues.attention.toLocaleString()} failed`];
+  return `Current run: ${parts.join(', ')}`;
 }
 export function discoveryIssueText(issues) {
   if (!issues?.count) return '';

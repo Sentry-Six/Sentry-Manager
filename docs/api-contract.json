@@ -2820,6 +2820,7 @@
       "method": "GET",
       "path": "/api/jobs",
       "area": "Activity (jobs)",
+      "note": "Conversion rows keep the original detail string. Their result may include nonzero itemKeptCounts by reason and itemFolderWaitCount for camera clips waiting for folder access.",
       "auth": "session",
       "access": "signed-in",
       "confirmPassword": false,
@@ -3692,7 +3693,7 @@
     {
       "name": "getCurrent",
       "call": "POST /api/converter/invoke/getCurrent",
-      "note": "Job snapshots may include folderWarning while shrinking continues. permissionBlock identifies a permission pause."
+      "note": "Job snapshots may include folderWarning while shrinking continues. permissionBlock identifies a permission pause. Truncated snapshots include whole-job itemKeptCounts by reason and itemFolderWaitCount for camera clips waiting for folder access."
     },
     {
       "name": "pause",
@@ -3758,6 +3759,11 @@
     {
       "name": "failedClips",
       "call": "POST /api/converter/invoke/failedClips"
+    },
+    {
+      "name": "keptClips",
+      "call": "POST /api/converter/invoke/keptClips",
+      "note": "Pages clips kept as recorded by jobId and offset. Returns total, nextOffset, and up to 100 items with their relative paths, states, and result codes."
     },
     {
       "name": "retryTemporary",

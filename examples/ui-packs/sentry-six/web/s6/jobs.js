@@ -1,5 +1,6 @@
 import { countText, plural, size } from './format.js';
-export function describeJob(job) {
+import { keptAndWaitingParts } from './encoderModel.js';
+export function describeJob(job, snapshot) {
   const status = job.status || 'running',
     r = job.result || {},
     n = Array.isArray(r.moved) ? r.moved.length : 0;
@@ -21,6 +22,13 @@ export function describeJob(job) {
       (outcome ? outcome + ' · ' : '') +
       'Any finished clips stay converted. Review what remains in the Encoder.';
   if (status === 'failed') outcome = job.error || job.detail || 'Could not finish.';
+  // Older rows have only a skip total. The same job's snapshot can still explain it.
+  if (['convert', 'conversion'].includes(job.type)) {
+    const reasons = r.itemKeptCounts == null && r.itemFolderWaitCount == null &&
+      snapshot?.id && job.externalId === `converter:${snapshot.id}` ? snapshot : r;
+    outcome = outcome.replace(/(\b[\d,]+ converted), [\d,]+ skipped(?=, [\d,]+ failed\b)/,
+      (_, converted) => [converted, ...keptAndWaitingParts(reasons)].join(', '));
+  }
   return {
     icon:
       {

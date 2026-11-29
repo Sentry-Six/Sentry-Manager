@@ -4,18 +4,63 @@ test('read-only skips and proven source defects are not problems; unknown source
  const {clipFailures}=await load();
  const items=['source-duplicate-timestamp','source-nal-boundary','source-unfinished-sample-table','folder-not-writable'].map((resultCode,i)=>({state:'skipped',resultCode,relativePath:`generated-${i}.mp4`,...(i===3?{failure:{code:resultCode,retryable:true}}:{})}));
  const r=clipFailures({items}); assert.equal(r.kept,3); assert.equal(r.attention,0); assert.equal(r.items.length,3);
- assert.match(r.items[0].reason,/timestamp/i); assert.match(r.items[1].reason,/boundary/i); assert.match(r.items[2].reason,/sample table.*missing bytes/i);
+ assert.match(r.items[0].reason,/two frames at the same moment/i);
+ assert.match(r.items[1].reason,/didn't finish writing/i); assert.equal(r.items[2].reason,r.items[1].reason);
  assert.equal(clipFailures({items:[{state:'failed',resultCode:'source-invalid',failure:{retryable:false}}]}).attention,1);
  assert.equal(clipFailures({items:[{state:'failed',resultCode:'invalid-h264',failure:{retryable:false}}]}).attention,1);
 });
 test('current run totals use the same classification as the attention sentence',async()=>{
  const {currentRunSummary}=await load();
  const snapshot={id:'new',state:'paused',items:[{state:'completed',resultCode:'converted'},{state:'skipped',resultCode:'source-nal-boundary'},{state:'skipped',resultCode:'folder-not-writable'},{state:'failed',resultCode:'encode-failed'}]};
- assert.equal(currentRunSummary(snapshot),'Current run: 1 converted, 2 skipped, 1 failed');
+ assert.equal(currentRunSummary(snapshot),'Current run: 1 converted, 1 kept as recorded, 1 waiting for folder access, 1 failed');
 });
 test('discovery skips show a bounded count and paths without becoming failed clips',async()=>{
  const {discoveryIssueText,currentRunSummary}=await load();
  assert.match(discoveryIssueText({count:2,examples:['SavedClips/generated: EIO']}),/2 paths.*SavedClips\/generated.*next run/i);
  assert.equal(discoveryIssueText({count:0,examples:[]}), '');
- assert.equal(currentRunSummary({itemCounts:{converted:4,skipped:2,failed:1}}),'Current run: 4 converted, 2 skipped, 1 failed');
+ assert.equal(currentRunSummary({itemCounts:{converted:4,skipped:2,failed:1}}),'Current run: 4 converted, 1 failed');
+});
+
+test('old Activity conversion details hide unclassified skips and preserve the recorded outcome', async () => {
+ const {describeJob} = await import('../examples/ui-packs/sentry-six/web/s6/jobs.js');
+ const detail = '2 converted, 15 skipped, 1 failed · 3 MB saved';
+ for (const status of ['running', 'done', 'failed', 'interrupted', 'cancelled']) {
+   const outcome = describeJob({type:'conversion', status, detail}).outcome;
+   assert.match(outcome, /^2 converted, 1 failed · 3 MB saved/);
+   if (status === 'interrupted' || status === 'cancelled') assert.match(outcome, /finished clips stay converted/);
+ }
+ assert.equal(describeJob({type:'conversion', status:'failed', detail, error:'Share is offline'}).outcome, 'Share is offline');
+ assert.equal(describeJob({type:'scan', detail:'4 scanned, 2 skipped'}).outcome, '4 scanned, 2 skipped');
+});
+
+test('Activity shows only the kept and waiting counts supplied alongside the original conversion detail', async () => {
+ const {describeJob} = await import('../examples/ui-packs/sentry-six/web/s6/jobs.js');
+ const detail = 'paused: 2 converted, 15 skipped, 1 failed · 3 MB saved';
+ const result = {itemKeptCounts:{'too-short':1, 'no-savings':2}, itemFolderWaitCount:4};
+ assert.equal(describeJob({type:'conversion', status:'running', detail, result}).outcome,
+   'paused: 2 converted, 3 kept as recorded, 4 waiting for folder access, 1 failed · 3 MB saved');
+ assert.equal(describeJob({type:'conversion', status:'done', detail:'0 converted, 0 skipped, 0 failed', result:{energy:{wh:2}}}).outcome,
+   '0 converted, 0 failed');
+});
+
+test('an older Activity row can show known reasons from its own current snapshot', async () => {
+ const {describeJob} = await import('../examples/ui-packs/sentry-six/web/s6/jobs.js');
+ const job = {type:'conversion', status:'done', externalId:'converter:previous', detail:'12 converted, 576 skipped, 0 failed'};
+ const snapshot = {id:'previous', itemsTruncated:true, itemKeptCounts:{'no-savings':35}, itemFolderWaitCount:2};
+ assert.equal(describeJob(job, snapshot).outcome, '12 converted, 35 kept as recorded, 2 waiting for folder access, 0 failed');
+ assert.equal(describeJob(job, {...snapshot, id:'other'}).outcome, '12 converted, 0 failed');
+});
+
+test('conversion progress still counts handled assets, kept clips and folder waits as processed items', async () => {
+ const {counts} = await import('../examples/ui-packs/sentry-six/web/s6/convert.js');
+ const items = [
+   {state:'completed',resultCode:'converted'}, {state:'skipped',resultCode:'asset-retained'},
+   {state:'skipped',resultCode:'no-savings'}, {state:'skipped',resultCode:'folder-not-writable'},
+   {state:'failed',resultCode:'encode-failed'}, {state:'queued'},
+ ];
+ for (const snapshot of [{items}, {items:[], itemCount:6, itemStateCounts:{completed:1,skipped:3,failed:1,queued:1}}]) {
+   const progress = counts(snapshot);
+   assert.equal(progress.done, 5);
+   assert.equal(progress.total, 6);
+ }
 });

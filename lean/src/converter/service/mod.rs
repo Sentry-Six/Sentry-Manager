@@ -42,7 +42,7 @@ use super::jobstore::states::{ItemState, JobState, ReplacementPhase};
 use super::jobstore::{ItemIn, JobStore, Manifest, Patch};
 use super::staging::{self, Tx};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -428,6 +428,26 @@ pub fn recorded_from(m: &Manifest) -> Option<JobState> {
 /// A clip's state, from a copy of the clip (`RtState::item`) or one being built.
 pub fn item_state(item: &Value) -> ItemState {
     ItemState::parse(item["state"].as_str().unwrap_or(""))
+}
+
+pub(crate) fn kept_reason(item: &Value) -> Option<&str> {
+    if item["kind"] == "asset" || !matches!(item["state"].as_str(), Some("skipped" | "completed")) {
+        return None;
+    }
+    item["resultCode"].as_str().filter(|code| tools::is_kept(code))
+}
+
+pub(crate) fn kept_and_waiting(items: &[Value]) -> (BTreeMap<&str, usize>, usize) {
+    let mut kept = BTreeMap::new();
+    let mut waiting = 0;
+    for item in items {
+        if let Some(reason) = kept_reason(item) {
+            *kept.entry(reason).or_default() += 1;
+        } else if item["kind"] != "asset" && item["state"] == "skipped" && item["resultCode"] == "folder-not-writable" {
+            waiting += 1;
+        }
+    }
+    (kept, waiting)
 }
 
 fn carries_private(item: &Value, key: &str) -> bool {

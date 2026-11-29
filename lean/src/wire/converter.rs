@@ -31,8 +31,6 @@ pub struct Conv {
     /// convertStats.js: the heartbeat's conversion speed per device
     pub convert_stats: crate::converter::stats::ConvertStats,
     streams: Mutex<usize>,
-    /// jobId -> the Activity line last written (mirrorConverterJob's mirroredLines)
-    lines: Mutex<HashMap<i64, String>>,
     /// the jobs the converter knows: id -> state
     pub jobs: Mutex<HashMap<String, String>>,
     /// index.js converterJobs: each job's latest snapshot, slim (slimJob: its counts without its clips)
@@ -214,7 +212,7 @@ fn on_snapshot(srv: &Server, conv: &Conv, s: &Value, live: bool) {
         ops.job_snapshot(&crate::ops::JobSnapshot { id: id.to_string(), running: RUNNING.contains(&st), vehicle_id: v.as_ref().map(|v| v.id.clone()), saved_bytes: saved, clips });
     }
     if live {
-        mirror(srv, conv, s, id, st, src, v.as_ref());
+        mirror(srv, s, id, st, src, v.as_ref());
         conv.snaps.lock().unwrap().insert(id.to_string(), slim(s));
     } else {
         conv.snaps.lock().unwrap().entry(id.to_string()).or_insert_with(|| slim(s));
@@ -248,10 +246,14 @@ pub fn settle(srv: &Server, conv: &Conv) -> usize {
         match snap {
             Some(s) if ACTIVE.contains(&s["state"].as_str().unwrap_or("")) => continue,
             Some(s) => {
+                // Only a still-running Activity row needs its final detail after a restart.
+                // The cached summary has no clip reasons. Use the manifest if it is available.
+                let s = conv.runtime.service.get(id).unwrap_or(s);
                 let st = s["state"].as_str().unwrap_or("").to_string();
+                if ACTIVE.contains(&st.as_str()) { continue; }
                 let src = s["config"]["sourceRoot"].as_str().unwrap_or("").to_string();
                 let v = vehicle_of(srv, &src);
-                mirror(srv, conv, &s, id, &st, &src, v.as_ref());
+                mirror(srv, &s, id, &st, &src, v.as_ref());
             }
             None => {
                 let detail = format!("{}the converter no longer has this job", row.detail.as_deref().filter(|d| !d.is_empty()).map(|d| format!("{d} · ")).unwrap_or_default());
@@ -269,8 +271,47 @@ pub fn settle(srv: &Server, conv: &Conv) -> usize {
     n
 }
 
+/// Keep reason counts alongside the original Activity detail so each UI can format it.
+fn activity_result(s: &Value, previous: &Value, energy: Option<Value>) -> Value {
+    let items = s["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let (kept, waiting) = crate::converter::service::kept_and_waiting(items);
+    let mut result = previous.as_object().cloned().unwrap_or_default();
+    result.remove("itemKeptCounts");
+    result.remove("itemFolderWaitCount");
+    if !kept.is_empty() { result.insert("itemKeptCounts".into(), json!(kept)); }
+    if waiting > 0 { result.insert("itemFolderWaitCount".into(), json!(waiting)); }
+    if let Some(e) = energy { result.insert("energy".into(), e); }
+    if result.is_empty() { Value::Null } else { Value::Object(result) }
+}
+
+#[cfg(test)]
+#[test]
+fn run_summary_activity_keeps_folder_waits_and_originals_distinct() {
+    let snapshot = json!({"items":[
+        {"kind":"asset","state":"skipped","resultCode":"asset-retained"},
+        {"kind":"video","state":"skipped","resultCode":"already-converted"},
+        {"kind":"video","state":"skipped","resultCode":"auto-deferred"},
+        {"kind":"video","state":"completed","resultCode":"converted"},
+        {"kind":"video","state":"completed","resultCode":"no-savings","eligibleVideo":false},
+        {"kind":"video","state":"skipped","resultCode":"too-short"},
+        {"kind":"video","state":"skipped","resultCode":"folder-not-writable"},
+        {"kind":"video","state":"failed","resultCode":"encode-failed"}
+    ],"counters":{"savedBytes":123}});
+    assert_eq!(counts(&snapshot), (1, 4, 1));
+    let energy = json!({"wh": 14});
+    let result = activity_result(&snapshot, &Value::Null, Some(energy.clone()));
+    assert_eq!(result, json!({"itemKeptCounts":{"too-short":1,"no-savings":1}, "itemFolderWaitCount":1, "energy":energy}));
+    let mut resumed = snapshot;
+    resumed["items"][6]["resultCode"] = json!("already-converted");
+    assert_eq!(counts(&resumed), (1, 4, 1));
+    assert_eq!(activity_result(&resumed, &result, None), json!({"itemKeptCounts":{"too-short":1,"no-savings":1}, "energy":energy}));
+    let older = json!({"items":[], "itemCounts":{"converted":1,"skipped":8,"failed":0}});
+    assert_eq!(activity_result(&older, &Value::Null, None), Value::Null);
+    assert_eq!(activity_result(&older, &result, None), json!({"energy":energy}));
+}
+
 /// index.js mirrorConverterJob: the job's line in Activity (jobs), its end, a notification for failed clips.
-fn mirror(srv: &Server, conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v: Option<&crate::footage::vehicles::Vehicle>) {
+fn mirror(srv: &Server, s: &Value, id: &str, st: &str, src: &str, v: Option<&crate::footage::vehicles::Vehicle>) {
     let state = &srv.state;
     let external = format!("converter:{id}");
     let (ok, skipped, failed) = counts(s);
@@ -311,7 +352,8 @@ fn mirror(srv: &Server, conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v
     if terminal && job.status == "running" {
         let status = if failed > 0 || st == "failed" { "failed" } else if st == "cancelled" { "cancelled" } else { "done" };
         let energy = srv.ops().map(|o| o.job_energy(id)).filter(|e| !e.is_null());
-        if let Err(e) = state.jobs.finish(job.id, Some(status), Some(detail), energy.map(|e| json!({ "energy": e }))) {
+        let result = activity_result(s, &job.result, energy);
+        if let Err(e) = state.jobs.finish(job.id, Some(status), Some(detail), (result != job.result).then_some(result)) {
             return failed_row("finished", e);
         }
         if failed > 0 {
@@ -329,19 +371,13 @@ fn mirror(srv: &Server, conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v
         }
     } else if !terminal {
         let line = format!("{st}: {detail}");
-        let mut lines = conv.lines.lock().unwrap();
-        if lines.get(&job.id) != Some(&line) {
-            lines.insert(job.id, line.clone());
-            drop(lines);
-            if let Err(e) = state.jobs.update(job.id, JobUpdate { detail: Some(line), ..Default::default() }) {
-                // (written again with the next snapshot)
-                conv.lines.lock().unwrap().remove(&job.id);
+        let result = activity_result(s, &job.result, None);
+        let changed_result = (result != job.result).then_some(result);
+        if job.detail.as_ref() != Some(&line) || changed_result.is_some() {
+            if let Err(e) = state.jobs.update(job.id, JobUpdate { detail: Some(line), result: changed_result, ..Default::default() }) {
                 failed_row("updated", e);
             }
         }
-    }
-    if terminal {
-        conv.lines.lock().unwrap().remove(&job.id);
     }
 }
 
@@ -444,7 +480,6 @@ pub fn spawn(srv: &Arc<Server>) {
                 bridge,
                 convert_stats: stats,
                 streams: Mutex::new(0),
-                lines: Mutex::new(HashMap::new()),
                 jobs: Mutex::new(HashMap::new()),
                 snaps: Mutex::new(HashMap::new()),
                 listed: std::sync::atomic::AtomicBool::new(false),

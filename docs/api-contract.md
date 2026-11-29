@@ -138,8 +138,16 @@ Automatic source status keeps the latest folder report in `folderAccess`.
 It sets `blocked:true` for an actual permission refusal or wait.
 A warning or permission wait leaves the source error field clear.
 Health keeps the `warn` check for folder findings independently of job state.
-Truncated snapshots may add `itemKeptCounts` keyed by the precise source-defect
-reason. Existing fields remain; `keptClips` also pages the new kept reasons.
+Truncated snapshots include `itemKeptCounts` keyed by kept result code (including
+`no-savings` and `too-short`) and `itemFolderWaitCount`, the number of camera
+clips in state `skipped` with result code `folder-not-writable`. Both cover the
+complete job. The folder wait count is zero when no camera clips are waiting.
+`itemStateCounts.skipped` still counts all skipped items for progress.
+
+`keptClips` takes the same job ID and offset as `failedClips` and returns up to
+100 kept clips in manifest order, including their state and relative path.
+Its `total` matches the sum of `itemKeptCounts`. A preserved original can have
+state `skipped` in replace mode or `completed` in separate-folder mode.
 
 ## Routes by area
 
@@ -328,6 +336,11 @@ reason. Existing fields remain; `keptClips` also pages the new kept reasons.
 | --- | --- | --- | --- | --- | --- | --- |
 | GET | `/api/jobs` | signed-in | json | limit, vehicle | server/index.js:3724 | aurora, built-in, daylight, flux, horizon, sentry-six |
 | POST | `/api/jobs/clear` | admin | json |  | server/index.js:3739 | aurora, built-in, daylight, flux, horizon, sentry-six |
+
+Conversion rows retain the original `detail` string. When the job has kept clips
+or folder access waits, `result.itemKeptCounts` and `result.itemFolderWaitCount`
+carry the corresponding nonzero totals. The kept map uses the same result codes
+as the converter snapshot. Older rows may contain only the combined skip count.
 
 ### Health, stats and logs (19)
 

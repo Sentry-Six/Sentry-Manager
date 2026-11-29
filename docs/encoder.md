@@ -196,7 +196,10 @@ shrinking. Each smaller copy is checked before it replaces the original.
 The status screen shows progress, space saved and the next check.
 
 A verified copy that saves no space appears under **kept as recorded** with
-the reason **Shrinking did not save space.** There is no action to take.
+the reason **Wouldn't get smaller, so it was left as is.** Expand the count to
+see how many clips were kept for each reason. Choose **See clips** for file
+names grouped by reason. The run summary lists clips waiting for folder access
+separately. Event files and clips already converted stay out of the summary.
 
 Clips with a proven source defect appear in **kept as recorded**: two frames
 sharing a timestamp, a NAL extending beyond its recorded sample boundary, or
@@ -213,8 +216,8 @@ Normal recordings incur no extra decode at admission.
 The same decode checks both shutdown cases. For clips declaring two frames or
 lasting at most 100 ms, one playable frame qualifies as **Too short to shrink**
 (`too-short`). A clean, complete decode with packets and an explicitly empty
-list of frames qualifies as `source-no-playable-frames`. **The recording has no
-complete frame to play. Kept as recorded.** Genuine short clips with multiple
+list of frames qualifies as `source-no-playable-frames`. Sentry Six shows
+**The car stopped recording before any picture could play.** Genuine short clips with multiple
 playable frames continue through normal shrinking and verification.
 
 If a recording loses a keyframe, later frames can refer to a picture the

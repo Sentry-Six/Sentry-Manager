@@ -33,7 +33,7 @@ async function renderPage(el, ctx) {
       p = mine ? pace.read(mine) : null;
     const hardware = mine ? hardwareLabel(mine, encoder) : '';
     const row = (j) => {
-      const d = describeJob(j),
+      const d = describeJob(j, snapshot),
         progress = jobProgress(j);
       return `<article class="card row">${d.status === 'running' && !progress ? '<span class="spinner" aria-label="Running"></span>' : icon(d.icon)}<div class="grow"><h3>${esc(d.title)}</h3><p class="${d.status === 'failed' ? 'bad' : ''}">${esc(d.outcome)}</p>${Number.isFinite(j.energy?.wh) ? `<p>${j.energy.wh < 1000 ? j.energy.wh.toFixed(1) + ' Wh' : (j.energy.wh / 1000).toFixed(1) + ' kWh'}${Number.isFinite(j.energy.avgW) ? ' · average ' + Math.round(j.energy.avgW) + ' W' : ''}${Number.isFinite(j.energy.cost) ? ' · about ' + esc(state.power?.currency || '$') + j.energy.cost.toFixed(2) : ''}</p>` : ''}${progress ? `<progress max="100" value="${progress.pct}" aria-label="Export progress"></progress><p>${esc(progress.text)} rendered · ${progress.pct}%</p>` : ''}</div><div><span class="${d.status === 'failed' ? 'bad' : ''}">${esc(d.statusText)}</span><p><time>${timeLabel(j.startedAt, state.h24)}</time>${j.finishedAt ? ' · ' + duration((j.finishedAt - j.startedAt) / 60000) : ''}</p></div></article>`;
     };

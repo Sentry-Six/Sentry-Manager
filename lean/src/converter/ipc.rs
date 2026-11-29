@@ -10,7 +10,7 @@
 
 use super::contracts;
 use super::ctx::ConverterCtx;
-use super::service::{Fail, Listener, SResult, Service};
+use super::service::{kept_and_waiting, kept_reason, Fail, Listener, SResult, Service};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -256,8 +256,8 @@ pub fn sanitize_snapshot(snapshot: &Value) -> R<Value> {
     let failure_counts = json!(failures.into_iter().map(|((code,result,retryable,encoder),count)|
         json!({"code":code,"resultCode":result,"retryable":retryable,"encoder":encoder,"count":count})).collect::<Vec<_>>());
     let gpu_retries=items.iter().filter(|i| (i["state"]=="queued" || i["state"]=="processing") && i["resultCode"]=="gpu-memory-retry").count();
-    let too_short=items.iter().filter(|i| (i["state"]=="skipped" || i["state"]=="completed") && i["resultCode"]=="too-short").count();
-    let kept_counts=items.iter().filter(|i| (i["state"]=="skipped" || i["state"]=="completed") && super::service::tools::is_kept(i["resultCode"].as_str().unwrap_or(""))).fold(BTreeMap::<String,usize>::new(),|mut m,i|{*m.entry(i["resultCode"].as_str().unwrap().into()).or_default()+=1;m});
+    let (kept_counts, folder_waits) = kept_and_waiting(items);
+    let too_short = kept_counts.get("too-short").copied().unwrap_or(0);
     let mut limit = 256usize;
     loop {
         let mut selected: Vec<usize> = Vec::new();
@@ -290,6 +290,7 @@ pub fn sanitize_snapshot(snapshot: &Value) -> R<Value> {
         prepared.insert("itemGpuRetryCount".into(),json!(gpu_retries));
         prepared.insert("itemTooShortCount".into(),json!(too_short));
         prepared.insert("itemKeptCounts".into(),json!(kept_counts));
+        prepared.insert("itemFolderWaitCount".into(), json!(folder_waits));
         prepared.insert("cleanupPendingCount".into(), json!(cleanup_pending));
         prepared.insert("itemsTruncated".into(), json!(true));
         match bounded(&Value::Object(prepared), MAX_SNAPSHOT_BYTES, true, true) {
@@ -853,9 +854,10 @@ impl Bridge {
                 let Some(m) = p.and_then(Value::as_object).filter(|m| m.len() == 2 && m.contains_key("jobId")) else { return fail("INVALID_REQUEST") };
                 let Some(offset) = m.get("offset").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()) else { return fail("INVALID_REQUEST") };
                 let job = self.service.get(&safe_job_id(m.get("jobId"))?)?;
-                let failed: Vec<&Value> = job["items"].as_array().into_iter().flatten().filter(|i| i["state"] == "failed" ||
-                    (name == "keptClips" && (i["state"] == "skipped" || i["state"] == "completed") && super::service::tools::is_kept(i["resultCode"].as_str().unwrap_or("")))).collect();
-                let items: Vec<Value> = failed.iter().skip(offset).take(100).map(|i| {
+                let matches: Vec<&Value> = job["items"].as_array().into_iter().flatten().filter(|i| {
+                    if name == "keptClips" { kept_reason(i).is_some() } else { i["state"] == "failed" }
+                }).collect();
+                let items: Vec<Value> = matches.iter().skip(offset).take(100).map(|i| {
                     let mut row=json!({
                     "relativePath":i["relativePath"],"resultCode":i["resultCode"],"encoder":i["encoder"],
                     "failure":{"code":i["failure"]["code"],"retryable":i["failure"]["retryable"]}
@@ -864,7 +866,7 @@ impl Bridge {
                     row
                 }).collect();
                 let next = offset.saturating_add(items.len());
-                bounded(&json!({"total":failed.len(),"nextOffset":if next < failed.len() {Some(next)} else {None},"items":items}), MAX_SNAPSHOT_BYTES, true, true)
+                bounded(&json!({"total":matches.len(),"nextOffset":if next < matches.len() {Some(next)} else {None},"items":items}), MAX_SNAPSHOT_BYTES, true, true)
             }
             "pause" => sanitize_snapshot(&self.service.pause(&job_id(p)?)?),
             "setConcurrency" => {
@@ -1480,6 +1482,43 @@ mod tests {
         let balanced = validate_start_config(Some(&config("balanced")), "available").unwrap();
         assert_eq!((&balanced["lanes"], &balanced["concurrency"]), (&lanes, &json!(3)));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn run_summary_counts_folder_waits_outside_the_item_window() {
+        let mut items = vec![json!({"kind":"video","state":"skipped","resultCode":"folder-not-writable"}); 19];
+        items.extend([
+            json!({"kind":"asset","state":"skipped","resultCode":"folder-not-writable"}),
+            json!({"kind":"video","state":"queued","resultCode":"folder-not-writable"}),
+            json!({"kind":"video","state":"failed","resultCode":"folder-not-writable"}),
+            json!({"kind":"video","state":"skipped","resultCode":"too-short"}),
+        ]);
+        items.resize(40_000, json!({"kind":"asset","state":"skipped","resultCode":"asset-retained"}));
+        let snapshot = sanitize_snapshot(&json!({"items":items})).unwrap();
+        assert_eq!(snapshot["itemCount"], 40_000);
+        assert_eq!(snapshot["itemKeptCounts"]["too-short"], 1);
+        assert_eq!(snapshot["itemStateCounts"]["failed"], 1);
+        assert!(!snapshot["items"].as_array().unwrap().iter().any(|i| i["state"] == "skipped" && i["resultCode"] == "folder-not-writable"));
+        assert_eq!(snapshot["itemFolderWaitCount"], 19);
+    }
+
+    #[test]
+    fn run_summary_kept_list_pages_only_clips_counted_as_kept() {
+        let (bridge, base, fake) = keep_recent_bridge("mixed-kept-clips");
+        let mut items = vec![json!({"kind":"video","state":"failed","resultCode":"encode-failed"}); 101];
+        items.push(json!({"kind":"asset","state":"skipped","resultCode":"asset-retained"}));
+        items.push(json!({"kind":"video","state":"skipped","resultCode":"folder-not-writable"}));
+        items.push(json!({"kind":"video","state":"skipped","resultCode":"too-short","relativePath":"short.mp4"}));
+        items.push(json!({"kind":"video","state":"completed","resultCode":"no-savings","relativePath":"unchanged.mp4"}));
+        fake.0.lock().unwrap().1.push(("job-1".into(), json!({"id":"job-1","items":items})));
+        let page = bridge.invoke("keptClips", Some(json!({"jobId":"job-1","offset":0})), None);
+        assert_eq!(page["ok"], true, "{page}");
+        assert_eq!(page["value"]["total"], 2);
+        assert_eq!(page["value"]["nextOffset"], Value::Null);
+        assert_eq!(page["value"]["items"][0]["relativePath"], "short.mp4");
+        assert_eq!(page["value"]["items"][1]["relativePath"], "unchanged.mp4");
+        assert_eq!(bridge.invoke("failedClips", Some(json!({"jobId":"job-1","offset":0})), None)["value"]["total"], 101);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

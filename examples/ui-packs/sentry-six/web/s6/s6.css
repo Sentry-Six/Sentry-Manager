@@ -3656,8 +3656,13 @@ dialog {
 .encoder-kept summary { min-height:44px; display:flex; align-items:center; cursor:pointer; }
 .encoder-kept summary::before { content:'›'; margin-right:8px; }
 .encoder-kept[open] summary::before { content:'⌄'; }
-.encoder-kept li { margin:10px 0; overflow-wrap:anywhere; }
-.encoder-kept li small { display:block; font-size:12px; }
+.encoder-kept ul { list-style:none; padding:0; margin:0 0 12px; }
+.encoder-kept li { display:flex; gap:10px; align-items:baseline; margin:6px 0; }
+.encoder-kept li b { min-width:2ch; text-align:right; font-variant-numeric:tabular-nums; }
+.encoder-kept-files [data-kept-paths] { clear:both; max-height:40vh; overflow:auto; overscroll-behavior:contain; }
+.encoder-kept-files section + section { margin-top:16px; }
+.encoder-kept-files ul { padding-left:20px; margin:0; }
+.encoder-kept-files li { overflow-wrap:anywhere; margin:4px 0; }
 .encoder-status.is-blocked .encoder-status-icon { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
 .encoder-status.is-blocked .encoder-on-pill { color: var(--warn); background: color-mix(in srgb, var(--warn) 15%, transparent); }
 .encoder-status.is-blocked .encoder-on-pill::before { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
