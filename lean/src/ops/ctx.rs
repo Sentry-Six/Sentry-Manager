@@ -125,6 +125,11 @@ pub trait OpsCtx: Send + Sync + 'static {
     fn quick_check(&self) -> Result<String, String> {
         self.read_db().query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())
     }
+    /// VACUUM INTO `target` (a database snapshot; the server makes it on a connection of its
+    /// own, so writes are not held up while it copies)
+    fn vacuum_into(&self, target: &str) -> Result<(), String> {
+        self.db().execute_batch(&format!("VACUUM INTO '{}'", target.replace('\'', "''"))).map_err(|e| e.to_string())
+    }
     /// DATA_PATH
     fn data_dir(&self) -> PathBuf;
     /// APP_ROOT (BUILD_INFO.json, CRITICAL_UPDATE.txt)

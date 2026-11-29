@@ -1,38 +1,26 @@
 // Flux shell: router, sidebar, command palette, keyboard shortcuts, live updates.
 import { $, $$, esc, icon, api, state, store, bus, current, setVehicle, loadVehicles, loadNotes, toast, infoDialog, invoke, clockPref, signedOut } from './core.js';
-import overview from './pages/overview.js';
-import footage from './pages/footage.js';
-import viewer from './pages/viewer.js';
-import encoder from './pages/encoder.js';
-import policies from './pages/policies.js';
-import jobs from './pages/jobs.js';
-import bin from './pages/bin.js';
-import notifications from './pages/notifications.js';
-import settings from './pages/settings.js';
-import drives from './pages/drives.js';
-import health from './pages/health.js';
-import account from './pages/account.js';
-import sentryusb from './pages/sentryusb.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
 
 import('/web/changelog.js').then(m => m.startChangelog()).catch(() => {});
 
+// each page's code is fetched the first time it is opened (the first page needs only its own)
 const PAGES = [
-  { id: 'overview', label: 'Overview', icon: 'overview', key: 'o', mod: overview, group: 'Monitor' },
-  { id: 'footage', label: 'Footage', icon: 'footage', key: 'f', mod: footage, group: 'Monitor' },
-  { id: 'viewer', label: 'Viewer', icon: 'viewer', key: 'v', mod: viewer, group: 'Monitor' },
-  { id: 'encoder', label: 'Encoder', icon: 'encoder', key: 'e', mod: encoder, group: 'Process' },
-  { id: 'sentryusb', label: 'Sentry USB', icon: 'usb', key: 'y', mod: sentryusb, group: 'Process' },
-  { id: 'jobs', label: 'Jobs', icon: 'jobs', key: 'j', mod: jobs, group: 'Process' },
-  { id: 'bin', label: 'Recycle Bin', icon: 'bin', key: 'b', mod: bin, group: 'Process' },
-  { id: 'notifications', label: 'Notifications', icon: 'bell', key: 'a', mod: notifications, group: 'System' },
-  { id: 'policies', label: 'Policies', icon: 'policies', key: 'p', mod: policies, group: 'System' },
-  { id: 'health', label: 'Health', icon: 'check', key: 'h', mod: health, group: 'System' },
-  { id: 'account', label: 'Account', icon: 'lock', key: 'u', mod: account, group: 'System' },
-  { id: 'settings', label: 'Settings', icon: 'settings', key: 's', mod: settings, group: 'System' }
+  { id: 'overview', label: 'Overview', icon: 'overview', key: 'o', load: () => import('./pages/overview.js'), group: 'Monitor' },
+  { id: 'footage', label: 'Footage', icon: 'footage', key: 'f', load: () => import('./pages/footage.js'), group: 'Monitor' },
+  { id: 'viewer', label: 'Viewer', icon: 'viewer', key: 'v', load: () => import('./pages/viewer.js'), group: 'Monitor' },
+  { id: 'encoder', label: 'Encoder', icon: 'encoder', key: 'e', load: () => import('./pages/encoder.js'), group: 'Process' },
+  { id: 'sentryusb', label: 'Sentry USB', icon: 'usb', key: 'y', load: () => import('./pages/sentryusb.js'), group: 'Process' },
+  { id: 'jobs', label: 'Jobs', icon: 'jobs', key: 'j', load: () => import('./pages/jobs.js'), group: 'Process' },
+  { id: 'bin', label: 'Recycle Bin', icon: 'bin', key: 'b', load: () => import('./pages/bin.js'), group: 'Process' },
+  { id: 'notifications', label: 'Notifications', icon: 'bell', key: 'a', load: () => import('./pages/notifications.js'), group: 'System' },
+  { id: 'policies', label: 'Policies', icon: 'policies', key: 'p', load: () => import('./pages/policies.js'), group: 'System' },
+  { id: 'health', label: 'Health', icon: 'check', key: 'h', load: () => import('./pages/health.js'), group: 'System' },
+  { id: 'account', label: 'Account', icon: 'lock', key: 'u', load: () => import('./pages/account.js'), group: 'System' },
+  { id: 'settings', label: 'Settings', icon: 'settings', key: 's', load: () => import('./pages/settings.js'), group: 'System' }
 ];
 // Drives is hidden for now (web/hiddenTabs.js): no navigation; its addresses open the Overview
-const byId = Object.fromEntries([...PAGES, { id: 'drives', label: 'Drives', icon: 'route', mod: drives }].map((p) => [p.id, p]));
+const byId = Object.fromEntries([...PAGES, { id: 'drives', label: 'Drives', icon: 'route', load: () => import('./pages/drives.js') }].map((p) => [p.id, p]));
 // sub-tabs with their own shortcut: [address, label, icon, key (g + key)]
 const SUB_KEYS = [['policies/per-car', 'Encoding per vehicle (Policies → Per car)', 'encoder', 'c'], ['settings/nodes', 'Nodes (Settings → Nodes)', 'nodes', 'n']];
 
@@ -176,8 +164,21 @@ async function render() {
   document.body.dataset.route = route;
   page.className = `page page-${route}`;
   page.innerHTML = '<div class="loading"><i></i><i></i><i></i></div>';
+  let mod;
   try {
-    const m = await p.mod.mount(page, { sub, params, go, seq: () => seq === renderSeq });
+    mod = (await p.load()).default;
+  } catch (err) {
+    // a page left before its code arrived leaves the next page alone
+    if (seq !== renderSeq) return;
+    console.warn(err);
+    // (the browser keeps a module that failed to load as failed: only a reload fetches it again)
+    page.innerHTML = `<div class="empty"><div class="empty-glyph">!</div><p>This page couldn’t load: ${esc(err.message)}</p><button class="btn" type="button" id="retry">Reload the page</button></div>`;
+    $('#retry')?.addEventListener('click', () => location.reload());
+    return;
+  }
+  if (seq !== renderSeq) return;
+  try {
+    const m = await mod.mount(page, { sub, params, go, seq: () => seq === renderSeq });
     if (seq !== renderSeq) { m?.unmount?.(); return; }
     mounted = m || {};
   } catch (err) {

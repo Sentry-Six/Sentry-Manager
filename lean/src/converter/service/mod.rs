@@ -190,8 +190,19 @@ pub fn failure_detail(job: &str, item: &str) -> Option<String> {
 /// saw (the clip failed before a restart) says so.
 #[cfg(test)]
 fn with_failure_detail(job: &str, v: &Value) -> Option<Value> {
+    with_detail_from(v, |item| failure_detail(job, item))
+}
+
+/// The refusal details noted for one job's clips, by clip id, as they are now.
+fn failure_details_of(job: &str) -> HashMap<String, String> {
+    let g = FAILURE_DETAILS.lock().unwrap_or_else(|p| p.into_inner());
+    g.as_ref().map(|m| m.iter().filter(|((j, _), _)| j == job).map(|((_, i), d)| (i.clone(), d.clone())).collect()).unwrap_or_default()
+}
+
+/// with_failure_detail, the clip's detail looked up by `detail`
+fn with_detail_from(v: &Value, detail: impl FnOnce(&str) -> Option<String>) -> Option<Value> {
     detailed_failure(v.get("failure").and_then(|f| f.get("code")).and_then(Value::as_str)?)?;
-    let d = failure_detail(job, v.get("id")?.as_str()?).unwrap_or_else(|| DETAIL_NOT_KNOWN.to_string());
+    let d = detail(v.get("id")?.as_str()?).unwrap_or_else(|| DETAIL_NOT_KNOWN.to_string());
     let mut c = v.clone();
     c["failure"]["detail"] = Value::String(d);
     Some(c)
@@ -431,22 +442,46 @@ pub fn item_state(item: &Value) -> ItemState {
     ItemState::parse(item["state"].as_str().unwrap_or(""))
 }
 
-pub(crate) fn kept_reason(item: &Value) -> Option<&str> {
+pub(crate) fn kept_reason(item: &Value) -> Option<&'static str> {
     if item["kind"] == "asset" || !matches!(item["state"].as_str(), Some("skipped" | "completed")) {
         return None;
     }
-    item["resultCode"].as_str().filter(|code| tools::is_kept(code))
+    item["resultCode"].as_str().and_then(tools::kept_result)
 }
 
-pub(crate) fn kept_and_waiting<'a>(items: impl IntoIterator<Item = &'a Value>) -> (BTreeMap<&'a str, usize>, usize) {
+/// The extra Activity count for a clip, independent of whether its video was converted or skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipDisposition {
+    Kept(&'static str),
+    FolderWait,
+    Other,
+}
+
+impl ClipDisposition {
+    pub(crate) fn of(item: &Value) -> Self {
+        if let Some(reason) = kept_reason(item) {
+            Self::Kept(reason)
+        } else if item["kind"] != "asset" && item["state"] == "skipped" && item["resultCode"] == "folder-not-writable" {
+            Self::FolderWait
+        } else {
+            Self::Other
+        }
+    }
+
+    fn count(self, kept: &mut BTreeMap<&'static str, usize>, waiting: &mut usize) {
+        match self {
+            Self::Kept(reason) => *kept.entry(reason).or_default() += 1,
+            Self::FolderWait => *waiting += 1,
+            Self::Other => {}
+        }
+    }
+}
+
+pub(crate) fn kept_and_waiting<'a>(items: impl IntoIterator<Item = &'a Value>) -> (BTreeMap<&'static str, usize>, usize) {
     let mut kept = BTreeMap::new();
     let mut waiting = 0;
     for item in items {
-        if let Some(reason) = kept_reason(item) {
-            *kept.entry(reason).or_default() += 1;
-        } else if item["kind"] != "asset" && item["state"] == "skipped" && item["resultCode"] == "folder-not-writable" {
-            waiting += 1;
-        }
+        ClipDisposition::of(item).count(&mut kept, &mut waiting);
     }
     (kept, waiting)
 }
@@ -467,7 +502,7 @@ pub fn public_snapshot(m: &Manifest) -> Value {
 
 /// summaryOf(manifest): the snapshot without clips, the clip results counted
 pub fn summary_of(m: &Manifest) -> Value {
-    let mut snap = public_snapshot(&Manifest { top: m.top.clone(), items: vec![] });
+    let mut snap = public_snapshot(&Manifest { top: m.top.clone(), items: Default::default() });
     let s = super::jobstore::summarize(m);
     for k in ["itemCounts", "progressClips", "itemTotal"] {
         snap[k] = s[k].clone();
@@ -596,12 +631,19 @@ impl std::ops::Deref for Event {
     }
 }
 
+pub(crate) struct ClipCounts {
+    /// Converted, skipped and failed videos, as reported in itemCounts.
+    pub videos: (u64, u64, u64),
+    pub kept: BTreeMap<&'static str, usize>,
+    pub waiting: usize,
+}
+
 /// A job's public snapshot (publicSnapshot) without copies of its clips: `public_snapshot`
 /// is `snap.to_value()`, and its clip `n` is `snap.item(n)`.
 pub struct Snap {
     /// every field but "items", in public_snapshot's order
     head: Map<String, Value>,
-    items: Vec<Arc<super::jobstore::Item>>,
+    items: Arc<Vec<Arc<super::jobstore::Item>>>,
     /// Only recorded detail text is captured. A job waiting on thousands of folders can
     /// share every clip, including those that will show the default detail after a restart.
     detailed: HashMap<String, String>,
@@ -616,20 +658,11 @@ impl Snap {
             }
             head.insert(k.clone(), v.clone());
         }
-        let mut detailed = HashMap::new();
-        if !m.items.is_empty() {
-            let records = FAILURE_DETAILS.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(records) = records.as_ref() {
-                let id = m.id();
-                for ((job, item), detail) in records {
-                    if job == id { detailed.insert(item.clone(), detail.clone()); }
-                }
-            }
-        }
         // (only when this process tidied something for the job: every other snapshot is as before)
         if let Some(c) = backup_cleanup_json(m.id()) {
             head.insert("backupCleanup".into(), c);
         }
+        let detailed = if m.items.is_empty() { HashMap::new() } else { failure_details_of(m.id()) };
         Snap { head, items: m.items.clone(), detailed }
     }
 
@@ -652,14 +685,33 @@ impl Snap {
         self.items[n].value()
     }
 
+    /// Count the full job from the classifications cached on its immutable clips.
+    pub(crate) fn clip_counts(&self) -> ClipCounts {
+        let (mut converted, mut skipped, mut failed) = (0, 0, 0);
+        let mut kept = BTreeMap::new();
+        let mut waiting = 0;
+        for item in self.items.iter() {
+            match item.tally() {
+                super::jobstore::Tally::Converted => converted += 1,
+                super::jobstore::Tally::Skipped => skipped += 1,
+                super::jobstore::Tally::Failed => failed += 1,
+                super::jobstore::Tally::Other => {}
+            }
+            item.disposition.count(&mut kept, &mut waiting);
+        }
+        ClipCounts { videos: (converted, skipped, failed), kept, waiting }
+    }
+
+    /// Converted, skipped and failed video counts in the same order as the full snapshot.
+    pub fn clip_tally(&self) -> (u64, u64, u64) {
+        self.clip_counts().videos
+    }
+
     /// clip `n` as public_snapshot shows it
     pub fn item(&self, n: usize) -> Value {
         let item = &self.items[n];
-        let mut row = item.value().clone();
-        if row["failure"]["code"].as_str().and_then(detailed_failure).is_some() {
-            let detail = self.detailed.get(item.id()).map(String::as_str).unwrap_or(DETAIL_NOT_KNOWN);
-            row["failure"]["detail"] = json!(detail);
-        }
+        let mut row = with_detail_from(item.value(), |id| self.detailed.get(id).cloned())
+            .unwrap_or_else(|| item.value().clone());
         if PRIVATE_SNAPSHOT_KEYS.iter().any(|k| carries_private(&row, k)) {
             if let Some(fields) = row.as_object_mut() {
                 for k in PRIVATE_SNAPSHOT_KEYS { fields.shift_remove(k); }
@@ -2365,6 +2417,41 @@ mod transition_cost {
         for _ in 0..10 { let _ = public_snapshot(&cur); }
         let snap = t.elapsed().as_secs_f64() * 100.0;
         eprintln!("N={n}: clip change {per_items:.1} ms, top change {per_top:.1} ms, full public_snapshot {snap:.1} ms");
+        // what a live snapshot costs with no window open: the runtime's copy, Snap::of, and the
+        // Activity line's clip counts (wire/converter.rs slim_snap)
+        let reps = 50;
+        let t = std::time::Instant::now();
+        for _ in 0..reps { std::hint::black_box(cur.clone()); }
+        let clone = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..reps { std::hint::black_box(Snap::of(&cur)); }
+        let of = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        // (what Snap::of did before: every clip's refusal detail looked up at once)
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            let s = Snap::of(&cur);
+            let detailed: HashMap<_, _> = s.items.iter().enumerate().filter_map(|(n, it)| {
+                with_detail_from(it.value(), |id| s.detailed.get(id).cloned()).map(|row| (n, row))
+            }).collect();
+            std::hint::black_box(detailed);
+        }
+        let eager = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        eprintln!("N={n}: Snap::of with every refusal detail looked up (as before) {eager:.2} ms");
+        let s = Snap::of(&cur);
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            let mut c = 0u64;
+            for k in 0..s.len() {
+                let it = s.stored(k);
+                if it["kind"] == "video" && matches!(it["state"].as_str(), Some("completed" | "skipped" | "failed")) { c += 1; }
+            }
+            std::hint::black_box(c);
+        }
+        let count = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..reps { std::hint::black_box(s.clip_counts()); }
+        let tally = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        eprintln!("N={n}: manifest clone {clone:.2} ms, Snap::of {of:.2} ms, clip count reading every clip's fields (as before) {count:.2} ms, clip tally {tally:.2} ms");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

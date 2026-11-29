@@ -264,7 +264,7 @@ impl Ops {
             let mut first = true;
             loop {
                 let day = snapshots::utc_day(store::now_ms());
-                let r = me.snapshots.take(&me.ctx.db(), &day, false);
+                let r = me.snapshots.take(&|t: &str| me.ctx.vacuum_into(t), &day, false);
                 match r {
                     Ok(Some(name)) => me.ctx.log("snapshots", Level::Info, &format!("Database snapshot {name} saved")),
                     Ok(None) => {}

@@ -175,6 +175,8 @@ pub struct Db {
     read: Option<Mutex<Connection>>,
     /// the file (None: an in-memory database)
     file: Option<std::path::PathBuf>,
+    /// the file's device and inode when it was opened: a copy made from the path is of this file
+    identity: Option<(u64, u64)>,
     /// notify(): whether the last call changed anything (db.js lastNotifyChanged)
     last_notify_changed: Mutex<bool>,
 }
@@ -298,6 +300,12 @@ fn session_row(r: &Row) -> rusqlite::Result<Session> {
     })
 }
 
+/// A file's device and inode (None when it cannot be looked at).
+fn file_identity(file: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(file).ok().map(|m| (m.dev(), m.ino()))
+}
+
 impl Db {
     pub fn open(file: &Path) -> rusqlite::Result<Db> {
         if let Some(dir) = file.parent() {
@@ -309,6 +317,7 @@ impl Db {
         read.execute_batch("PRAGMA query_only = ON;")?;
         db.read = Some(Mutex::new(read));
         db.file = Some(file.to_path_buf());
+        db.identity = file_identity(file);
         Ok(db)
     }
 
@@ -325,7 +334,7 @@ impl Db {
             let _ = conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {col}"));
         }
         conn.execute_batch(CATALOG_SCHEMA)?;
-        Ok(Db { conn: Mutex::new(conn), read: None, file: None, last_notify_changed: Mutex::new(true) })
+        Ok(Db { conn: Mutex::new(conn), read: None, file: None, identity: None, last_notify_changed: Mutex::new(true) })
     }
 
     /// The connection, for an area's own queries (keep the lock short).
@@ -370,6 +379,30 @@ impl Db {
         c.busy_timeout(std::time::Duration::from_secs(5))?;
         c.execute_batch("PRAGMA query_only = ON;")?;
         c.query_row("PRAGMA quick_check", [], |r| r.get(0))
+    }
+
+    /// VACUUM INTO `target` on a connection of its own: under WAL it is a read of the last
+    /// committed state, so the app's writes go on while the copy is made (on the shared
+    /// connection every write waited for the whole copy). The same file as on the shared one.
+    pub fn vacuum_into(&self, target: &str) -> rusqlite::Result<()> {
+        let quoted = target.replace('\'', "''");
+        let sql = format!("VACUUM INTO '{quoted}'");
+        let Some(file) = &self.file else { return self.conn().execute_batch(&sql) };
+        // (never made: a file gone is an error, not a new empty database copied)
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_URI | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        // (only the file the app has open: one put in its place, or none there, is copied on the
+        // shared connection as before; so is a copy this connection could not make)
+        let own = || -> rusqlite::Result<()> {
+            let c = Connection::open_with_flags(file, flags)?;
+            c.busy_timeout(std::time::Duration::from_secs(5))?;
+            c.execute_batch(&sql)
+        };
+        if self.identity.is_some() && file_identity(file) == self.identity && own().is_ok() {
+            return Ok(());
+        }
+        // (a partial copy left by the attempt is replaced: VACUUM INTO wants no file there)
+        let _ = std::fs::remove_file(target);
+        self.conn().execute_batch(&sql)
     }
 
     /// db.js tx: BEGIN, COMMIT, or ROLLBACK when `f` (or the commit) fails. IMMEDIATE: the write
@@ -905,6 +938,52 @@ mod tests {
         }
         assert!(db.quick_check().is_err());
         assert!(!dir.join("manager.db").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_snapshot_copy_holds_up_no_write_and_has_every_committed_change() {
+        let dir = std::env::temp_dir().join(format!("lean-db-vacuum-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = std::sync::Arc::new(Db::open(&dir.join("manager.db")).unwrap());
+        db.set("x", &json!("committed")).unwrap();
+        // a write in progress on the shared connection (its lock held, a transaction open)
+        let held = db.conn.lock().unwrap();
+        held.execute_batch("BEGIN IMMEDIATE; INSERT OR REPLACE INTO settings (key, value) VALUES ('y', '\"not yet\"');").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target = dir.join("copy.db");
+        {
+            let (db, target) = (db.clone(), target.to_string_lossy().into_owned());
+            std::thread::spawn(move || {
+                let _ = tx.send(db.vacuum_into(&target));
+            });
+        }
+        let got = rx.recv_timeout(std::time::Duration::from_secs(3));
+        held.execute_batch("COMMIT").unwrap();
+        drop(held);
+        got.expect("the copy waited for the shared connection").unwrap();
+        let copy = Connection::open(&target).unwrap();
+        let get = |k: &str| copy.query_row("SELECT value FROM settings WHERE key = ?", [k], |r| r.get::<_, String>(0)).ok();
+        assert_eq!(get("x").as_deref(), Some("\"committed\""));
+        assert_eq!(get("y"), None, "only what was committed when the copy began");
+        drop(copy);
+        // the file gone or replaced: copied from the database the app has open, as before, and
+        // nothing made or read at the path
+        let other = dir.join("other.db");
+        Connection::open(&other).unwrap().execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO settings VALUES ('x', '\"other\"');").unwrap();
+        for f in ["manager.db", "manager.db-wal", "manager.db-shm"] {
+            let _ = std::fs::remove_file(dir.join(f));
+        }
+        let copy2 = dir.join("copy2.db");
+        db.vacuum_into(&copy2.to_string_lossy()).unwrap();
+        assert!(!dir.join("manager.db").exists());
+        std::fs::rename(&other, dir.join("manager.db")).unwrap();
+        let copy3 = dir.join("copy3.db");
+        db.vacuum_into(&copy3.to_string_lossy()).unwrap();
+        for c in [copy2, copy3] {
+            let c = Connection::open(&c).unwrap();
+            assert_eq!(c.query_row("SELECT value FROM settings WHERE key = 'y'", [], |r| r.get::<_, String>(0)).unwrap(), "\"not yet\"", "the app's own database");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

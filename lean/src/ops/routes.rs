@@ -196,7 +196,7 @@ impl Ops {
             return Some(Reply::ok(json!({ "snapshots": self.snapshots.list(), "keep": 7 })));
         }
         if route("POST", "/api/snapshots").is_some() {
-            let taken = self.snapshots.take(&ctx.db(), &super::snapshots::utc_day(now_ms()), true);
+            let taken = self.snapshots.take(&|t: &str| ctx.vacuum_into(t), &super::snapshots::utc_day(now_ms()), true);
             return Some(match taken {
                 Ok(name) => {
                     let name = name.unwrap_or_default();

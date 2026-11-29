@@ -505,5 +505,13 @@ pub fn kept_code(code: &str) -> Option<&'static str> {
 }
 
 pub fn is_kept(code: &str) -> bool {
-    matches!(code, "no-savings" | "too-short") || KEPT_SOURCE_CODES.iter().any(|&(_, reason)| reason == code)
+    kept_result(code).is_some()
+}
+
+pub(super) fn kept_result(code: &str) -> Option<&'static str> {
+    match code {
+        "no-savings" => Some("no-savings"),
+        "too-short" => Some("too-short"),
+        _ => KEPT_SOURCE_CODES.iter().find_map(|&(_, reason)| (reason == code).then_some(reason)),
+    }
 }

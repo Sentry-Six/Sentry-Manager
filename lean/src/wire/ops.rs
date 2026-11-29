@@ -85,6 +85,9 @@ impl OpsCtx for CoreOps {
     fn quick_check(&self) -> Result<String, String> {
         self.state.db.quick_check().map_err(|e| e.to_string())
     }
+    fn vacuum_into(&self, target: &str) -> Result<(), String> {
+        self.state.db.vacuum_into(target).map_err(|e| e.to_string())
+    }
     fn data_dir(&self) -> PathBuf {
         self.state.config.data.clone()
     }

@@ -975,7 +975,9 @@ fn normalize_timings(v: &Value) -> R<Value> {
 
 /// normalizeManifest: `top` is the manifest (its `items` key, if any, is
 /// ignored here), `items` normalizes the clip list at the point Node does.
-pub fn normalize_top(top: &Map<String, Value>, items: impl FnOnce() -> R<Vec<std::sync::Arc<super::Item>>>) -> R<(Map<String, Value>, Vec<std::sync::Arc<super::Item>>)> {
+/// `items` answers the clips, and whether they are known to have ids all different already
+/// (the clips of a job that was checked, each id where it was).
+pub fn normalize_top(top: &Map<String, Value>, items: impl FnOnce() -> R<(std::sync::Arc<Vec<std::sync::Arc<super::Item>>>, bool)>) -> R<(Map<String, Value>, std::sync::Arc<Vec<std::sync::Arc<super::Item>>>)> {
     // rejectUnknownFields(value, TOP_FIELDS)
     for k in top.keys() {
         if !TOP_FIELDS.contains(&k.as_str()) {
@@ -1007,10 +1009,12 @@ pub fn normalize_top(top: &Map<String, Value>, items: impl FnOnce() -> R<Vec<std
     out.insert("revision".into(), (safe_integer(get(top, "revision"), false)).map_err(|e| at("revision", e))?);
     out.insert("config".into(), (normalize_config(get(top, "config"))).map_err(|e| at("config", e))?);
     // (items: placed after config when written)
-    let items = items()?;
-    let mut seen = super::IdKeySet::with_capacity_and_hasher(items.len(), Default::default());
-    if !items.iter().all(|i| seen.insert(i.id_key())) {
-        return invalid("items.id: duplicate item identifier");
+    let (items, unique) = items()?;
+    if !unique {
+        let mut seen = super::IdKeySet::with_capacity_and_hasher(items.len(), Default::default());
+        if !items.iter().all(|i| seen.insert(i.id_key())) {
+            return invalid("items.id: duplicate item identifier");
+        }
     }
     out.insert("counters".into(), Value::Object(normalize_counters(get(top, "counters"), &COUNTER_FIELDS).map_err(|e| at("counters", e))?));
     let summary = match top.get("summary") {

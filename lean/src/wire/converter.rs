@@ -9,6 +9,7 @@ use super::Server;
 use crate::converter::ctx::ConverterCtx;
 use crate::converter::ipc::Bridge;
 use crate::converter::runtime::{Converter, RuntimeOptions};
+use crate::converter::service::ClipCounts;
 use crate::core::db::{JobUpdate, NewJob, NewNotification};
 use crate::core::http::{error_json, ApiRaw, Res};
 use crate::core::{Ctx as CoreCtx, HttpError, Reply};
@@ -231,7 +232,8 @@ fn slim(s: &Value) -> Value {
     // (the fields but the clip list, in their order)
     let mut out: Map<String, Value> = m.iter().map(|(k, v)| (k.clone(), if k == "items" && items.is_some() { json!([]) } else { v.clone() })).collect();
     if let Some(items) = items {
-        slim_counts(&mut out, items.iter());
+        let (kept, waiting) = crate::converter::service::kept_and_waiting(items);
+        slim_counts(&mut out, ClipCounts { videos: clip_counts(items.iter()), kept, waiting });
     }
     Value::Object(out)
 }
@@ -241,17 +243,17 @@ fn slim_snap(snap: &crate::converter::service::Snap) -> Value {
     let mut out = snap.head().clone();
     out.insert("items".into(), json!([]));
     if !snap.is_empty() {
-        slim_counts(&mut out, (0..snap.len()).map(|n| snap.stored(n)));
+        // (each clip's tally was found when the clip was made: no field of every clip read again)
+        slim_counts(&mut out, snap.clip_counts());
     }
     Value::Object(out)
 }
 
 /// the counts slim keeps of a job's clips (counts and job_progress of the full job)
-fn slim_counts<'a>(out: &mut Map<String, Value>, items: impl Iterator<Item = &'a Value> + Clone) {
-    let (converted, skipped, failed) = clip_counts(items.clone());
+fn slim_counts(out: &mut Map<String, Value>, counts: ClipCounts) {
+    let ClipCounts { videos: (converted, skipped, failed), kept, waiting } = counts;
     out.insert("itemCounts".into(), json!({ "converted": converted, "skipped": skipped, "failed": failed }));
     out.insert("progressClips".into(), json!(converted as f64));
-    let (kept, waiting) = crate::converter::service::kept_and_waiting(items);
     if !kept.is_empty() { out.insert("itemKeptCounts".into(), json!(kept)); }
     if waiting > 0 { out.insert("itemFolderWaitCount".into(), json!(waiting)); }
 }
@@ -887,9 +889,17 @@ mod slim_tests {
 
     #[test]
     fn run_summary_live_snap_carries_kept_and_waiting_reasons_into_activity() {
-        let m = jobs::job("kept-and-waiting", 600);
+        let mut job = jobs::job("kept-and-waiting", 600).to_value();
+        // Include a copied original and both source defects late in the job.
+        job["items"][280]["resultCode"] = json!("no-savings");
+        job["items"][289]["resultCode"] = json!("source-missing-reference-frames");
+        job["items"][303]["resultCode"] = json!("source-mixed-video-settings");
+        let m = crate::converter::jobstore::normalize_manifest(&job).unwrap();
         let full = jobs::reference_public_snapshot(&m);
         let want = activity_result(&full, &Value::Null, None);
+        for code in ["no-savings", "source-missing-reference-frames", "source-mixed-video-settings"] {
+            assert_eq!(want["itemKeptCounts"][code], 1, "{code}");
+        }
         assert!(want["itemKeptCounts"]["too-short"].as_u64().unwrap() > 0);
         assert!(want["itemFolderWaitCount"].as_u64().unwrap() > 0);
         let snap = slim_snap(&Snap::of(&m));
@@ -907,7 +917,10 @@ mod slim_tests {
             let want = reference_slim(&full);
             let text = serde_json::to_string(&want).unwrap();
             assert_eq!(serde_json::to_string(&slim(&full)).unwrap(), text, "{n} clips");
-            let from_snap = slim_snap(&Snap::of(&m));
+            let snap = Snap::of(&m);
+            // (each clip's tally, found when it was made, counts as its fields do)
+            assert_eq!(snap.clip_tally(), clip_counts((0..snap.len()).map(|k| snap.stored(k))), "{n} clips");
+            let from_snap = slim_snap(&snap);
             assert_eq!(serde_json::to_string(&from_snap).unwrap(), text, "{n} clips");
             // what on_snapshot reads of a live snapshot is the same slimmed
             assert_eq!(job_progress(&from_snap), job_progress(&full));
