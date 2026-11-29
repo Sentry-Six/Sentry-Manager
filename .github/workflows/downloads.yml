@@ -1,7 +1,7 @@
 name: Downloads
 
-# Once a day, reads the image's "Total downloads" from its GitHub package
-# page and commits docs/badges/downloads.svg (the README badge) when the
+# Once a day, sums "Total downloads" from the current and previous GitHub
+# packages and commits docs/badges/downloads.svg (the README badge) when the
 # number changed. docs/ is ignored by the Image workflow, so this never
 # rebuilds the image. Run it by hand under Actions > Downloads.
 
@@ -29,7 +29,13 @@ jobs:
         with:
           node-version: 26
       - name: Count downloads
-        run: mkdir -p docs/badges && node tools/downloadsBadge.js "${{ github.repository_owner }}" "${{ github.event.repository.name }}" sentry-manager docs/badges/downloads.svg
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          PREVIOUS_PACKAGE_PAGE: https://github.com/users/ChadR23/packages/container/package/sentry-manager
+        run: |
+          mkdir -p docs/badges
+          node tools/downloadsBadge.js "$OWNER" "$REPO" sentry-manager docs/badges/downloads.svg "$PREVIOUS_PACKAGE_PAGE"
       - name: Commit the badge if it changed
         run: |
           if [ -z "$(git status --porcelain -- docs/badges)" ]; then exit 0; fi

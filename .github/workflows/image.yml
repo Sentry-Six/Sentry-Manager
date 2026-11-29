@@ -50,6 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       packages: read
     outputs:
@@ -91,6 +92,9 @@ jobs:
           TAG: ${{ steps.names.outputs.tag }}
           CREATED: ${{ steps.names.outputs.created }}
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER_TYPE: ${{ github.event.repository.owner.type }}
+          # Run numbers survived the transfer. Build 32 was the last ChadR23 image.
+          LAST_LEGACY_RUN: ${{ github.repository == 'Sentry-Six/Sentry-Manager' && '32' || '0' }}
         run: |
           if ! command -v skopeo >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y skopeo; fi
           auth="$RUNNER_TEMP/changelog-auth.json"
@@ -100,7 +104,7 @@ jobs:
           if ! skopeo --override-os linux --override-arch amd64 inspect --config --authfile "$auth" \
               "docker://$IMAGE:$TAG" > "$previous" 2> "$RUNNER_TEMP/inspect-error"; then
             cat "$RUNNER_TEMP/inspect-error" >&2
-            grep -Eiq 'manifest unknown|name unknown' "$RUNNER_TEMP/inspect-error" || exit 1
+            node tools/confirmMissingImage.js "$RUNNER_TEMP/inspect-error"
             echo '{}' > "$previous"
           fi
           node tools/stampChangelog.js changelog.json "$previous" "$GITHUB_RUN_NUMBER" "${CREATED:0:10}"

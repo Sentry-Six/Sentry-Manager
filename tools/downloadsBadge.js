@@ -2,11 +2,11 @@
 
 // The README's "downloads" badge: how many times the Docker image was pulled
 // from GitHub's registry. GitHub shows that total on the package page but
-// has no API for it, so the Downloads workflow reads the page once a day and
+// has no API for it, so the Downloads workflow reads each package page daily and
 // commits docs/badges/downloads.svg when the number changed. Everything stays
 // on GitHub; no badge service is involved.
 //
-// usage: node tools/downloadsBadge.js <owner> <repo> <package> <out.svg>
+// usage: node tools/downloadsBadge.js <owner> <repo> <package> <out.svg> [previous-package-page]
 
 const fs = require('fs');
 
@@ -54,15 +54,19 @@ function badgeSvg(label, value) {
  * server error (5xx), 429 or not at all: those pass on their own. Any other
  * answer (404 for a private package, say) is final at once.
  */
-async function fetchPage(url, { get = fetch, waits = [10_000, 30_000, 60_000], sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+async function fetchPage(url, {
+  get = fetch, waits = [10_000, 30_000, 60_000], timeoutMs = 15_000,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+} = {}) {
   for (let attempt = 0; ; attempt++) {
     let res = null;
     let failure;
     try {
-      res = await get(url, { headers: { 'User-Agent': 'sentry-six-manager-badge' } });
-      if (res.ok) return res.text();
+      res = await get(url, { headers: { 'User-Agent': 'sentry-six-manager-badge' }, signal: AbortSignal.timeout(timeoutMs) });
+      if (res.ok) return await res.text();
       failure = `HTTP ${res.status}`;
     } catch (err) {
+      res = null;
       failure = err.message;
     }
     const passing = !res || res.status >= 500 || res.status === 429;
@@ -74,10 +78,23 @@ async function fetchPage(url, { get = fetch, waits = [10_000, 30_000, 60_000], s
   }
 }
 
-async function main([owner, repo, pkg, out]) {
-  const url = `https://github.com/${owner}/${repo}/pkgs/container/${pkg}`;
-  const total = parseTotal(await fetchPage(url));
-  if (!Number.isSafeInteger(total) || total < 0) throw new Error(`${url}: no "Total downloads" number on the page`);
+async function main([owner, repo, pkg, out, ...previousPages]) {
+  const current = `https://github.com/${owner}/${repo}/pkgs/container/${pkg}`;
+  const pages = new Set([current, ...previousPages]);
+  const counts = await Promise.all([...pages].map(async url => {
+    try {
+      const count = parseTotal(await fetchPage(url));
+      if (!Number.isSafeInteger(count) || count < 0) throw new Error(`${url}: no "Total downloads" number on the page`);
+      return count;
+    } catch (err) {
+      console.error(err.message);
+      return null;
+    }
+  }));
+  const readable = counts.filter(count => count !== null);
+  if (!readable.length) throw new Error('Could not read a download count from any package page');
+  const total = readable.reduce((sum, count) => sum + count, 0);
+  if (!Number.isSafeInteger(total)) throw new Error('Total downloads exceeds the safe integer range');
   const svg = badgeSvg('downloads', shortCount(total));
   const before = fs.existsSync(out) ? fs.readFileSync(out, 'utf8') : '';
   if (before !== svg) fs.writeFileSync(out, svg);
