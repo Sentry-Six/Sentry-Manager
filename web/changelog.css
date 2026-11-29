@@ -1,0 +1,55 @@
+/* The host supplies its regular text and button styles. A pack can override
+   --release-panel, --release-accent, --release-ink, --release-muted and --release-radius. */
+sentry-changelog:not(:empty) { display: block; margin-block-start: 1rem; }
+sentry-changelog:empty { display: none; }
+.release-sheet, .release-summary {
+  --release-line: var(--border, var(--line, #343b48));
+  --release-highlight: var(--release-accent, var(--accent, #8ac9ff));
+}
+dialog.release-sheet {
+  box-sizing: border-box; position: fixed; inset: 0; margin: auto; padding: 0;
+  width: min(620px, calc(100% - 2rem)); max-width: 100%; height: fit-content;
+  max-height: min(80dvh, 54rem); overflow: hidden; font: inherit;
+  color: var(--release-ink, var(--text, inherit));
+  background: var(--release-panel, var(--panel, #10141b));
+  border: 1px solid var(--release-line); border-radius: var(--release-radius, var(--radius, 18px));
+  box-shadow: 0 24px 80px #0005;
+}
+dialog.release-sheet[open] { display: flex; flex-direction: column; }
+dialog.release-sheet::backdrop { background: rgb(0 0 0 / .62); }
+html:has(dialog.release-sheet[open]) { overflow: hidden; }
+.release-sheet > header {
+  display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+  flex: none; padding: .8rem 1.15rem; border-bottom: 1px solid var(--release-line);
+}
+.release-sheet > header h2, .release-summary > h2 { margin: 0; font-size: 1.22rem; line-height: 1.3; }
+.release-sheet > header button { min-height: 40px; cursor: pointer; }
+.release-scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 1.15rem; }
+.release-entry { min-width: 0; padding-block: 1rem; overflow-wrap: anywhere; text-align: start; }
+.release-entry + .release-entry { border-top: 1px solid var(--release-line); }
+.release-meta { display: flex; align-items: center; gap: .7rem; flex-wrap: wrap; }
+.release-version {
+  padding: .22rem .58rem; border-radius: 20px; font-size: .77rem; font-weight: 700;
+  color: var(--release-highlight); background: color-mix(in srgb, var(--release-highlight) 13%, transparent);
+}
+.release-meta time, .release-group { color: var(--release-muted, var(--muted, inherit)); font-size: .8rem; }
+.release-entry h3 { margin: .6rem 0 .4rem; font-size: 1.04rem; line-height: 1.35; }
+.release-entry ul { margin: 0; padding: 0; list-style: none; }
+.release-entry li { display: grid; grid-template-columns: 18px minmax(0,1fr); gap: .58rem; align-items: start; margin-top: .45rem; line-height: 1.48; }
+.release-badge {
+  display: inline-grid; place-items: center; margin-top: .12em; width: 18px; height: 18px;
+  border-radius: 5px; font: 700 13px/1 system-ui; color: var(--badge, currentColor);
+  background: color-mix(in srgb, var(--badge, currentColor) 20%, transparent);
+}
+.release-feature { --badge: #38bdf8; --badge: light-dark(#09618b, #65d2ff); }
+.release-improvement { --badge: #c4b5fd; --badge: light-dark(#644392, #c4b5fd); }
+.release-fix { --badge: #34d399; --badge: light-dark(#116649, #5ee0ae); }
+.release-summary .release-group { margin: 1rem 0 -.45rem; font-weight: 600; }
+.release-summary > button { margin-block: .4rem; }
+@media (max-width: 760px) {
+  dialog.release-sheet {
+    inset: auto 0 0; width: 100%; max-height: 85dvh; margin: 0;
+    padding-bottom: env(safe-area-inset-bottom); border-radius: 20px 20px 0 0;
+  }
+  .release-sheet > header button { min-height: 44px; }
+}

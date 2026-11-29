@@ -300,7 +300,7 @@ async function updates(box) {
     ${behind ? `<p class="small">${h(behind)}.</p>` : ''}
     <dl class="kv" style="margin-top:12px"><dt>Running</dt><dd class="mono" title="${h(buildTip(cur, u.tag))}">${h(running)}</dd>${u.image ? `<dt>Image</dt><dd class="mono">${h(u.image)}</dd>` : ''}
       ${u.enabled ? `<dt>Newest</dt><dd class="mono"${l && latestTip(l) ? ` title="${h(latestTip(l))}"` : ''}>${l ? h(latestText(l)) : h(u.error || 'not checked yet')}</dd><dt>Checked</dt><dd>${h(stampFull(u.checkedAt))}</dd>` : ''}</dl>
-    ${u.enabled ? `<div class="row" style="margin-top:12px"><button class="btn" type="button" id="upd">${ico('refresh')}Check now</button></div>` : ''}</section>`;
+    ${u.enabled ? `<div class="row" style="margin-top:12px"><button class="btn" type="button" id="upd">${ico('refresh')}Check now</button></div>` : ''}<sentry-changelog></sentry-changelog></section>`;
   box.querySelector('#upd')?.addEventListener('click', (e) => act(e.currentTarget, async () => {
     const out = await api('/api/updates/check', { body: {} });
     toast(out.error || (out.updateAvailable ? 'An update is available.' : 'This is the newest version.'), out.error ? 'bad' : 'ok');

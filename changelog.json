@@ -1,0 +1,424 @@
+{
+  "versions": [
+    {
+      "version": "2026.11-viewer",
+      "build": "next",
+      "date": "2026-11-29",
+      "title": "Mixed video settings, Viewer playback, What's new",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Encoder: recordings where the car changed its video settings partway through are now kept as recorded instead of failing."
+        },
+        {
+          "type": "feature",
+          "description": "Viewer: the Recent day plays straight through the minutes the car moved into a saved or Sentry event, as SentryUSB does. Thanks to chufleco."
+        },
+        {
+          "type": "improvement",
+          "description": "Viewer: dragging a day's timeline holds every camera still and plays on from where you let go. Thanks to chufleco."
+        },
+        {
+          "type": "feature",
+          "description": "What's new: see what changed in each build, in Settings and once after each update."
+        }
+      ]
+    },
+    {
+      "version": "32",
+      "build": 32,
+      "date": "2026-11-29",
+      "title": "Clearer kept clips and the November 28 update",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "Encoder: event files no longer count as skipped. Clips left as they are now say why in plain words, and the list of clips opens in its own scrolling sheet."
+        },
+        {
+          "type": "improvement",
+          "description": "Encoder: each shrunk clip is read in full before its original is replaced."
+        },
+        {
+          "type": "improvement",
+          "description": "From the main Sentry Manager project: the app keeps running if a single request fails, pages load faster, it uses less memory, and failed saves now say so."
+        }
+      ]
+    },
+    {
+      "version": "31",
+      "build": 31,
+      "date": "2026-11-28",
+      "title": "Read-only folders no longer stop shrinking",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "Encoder: a folder the app can't write to no longer pauses everything. Clips in other folders keep shrinking, a warning names the read-only folders, and their clips are shrunk once the folder is fixed."
+        }
+      ]
+    },
+    {
+      "version": "30",
+      "build": 30,
+      "date": "2026-11-28",
+      "title": "Unraid mover and missing-frame fixes",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Encoder: a clip whose temporary copy was moved by the Unraid mover no longer stays stuck. The leftover copy is checked byte for byte and cleaned up."
+        },
+        {
+          "type": "fix",
+          "description": "Encoder: recordings with frames that point to a missing picture are kept as recorded instead of failing."
+        },
+        {
+          "type": "fix",
+          "description": "Encoder: Retry no longer looks finished while the retried clip is still being shrunk."
+        }
+      ]
+    },
+    {
+      "version": "28",
+      "build": 28,
+      "date": "2026-11-27",
+      "title": "Clips that can't get smaller",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Encoder: with a size target, a clip that can't get any smaller is kept as recorded instead of failing."
+        }
+      ]
+    },
+    {
+      "version": "27",
+      "build": 27,
+      "date": "2026-11-27",
+      "title": "Encoder crashes",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Encoder: when the encoder crashes on a clip, it is reported as a crash and can be retried, instead of looking cancelled."
+        }
+      ]
+    },
+    {
+      "version": "26",
+      "build": 26,
+      "date": "2026-11-26",
+      "title": "Recordings with nothing to play",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Encoder: recordings where the car stopped before any frame could play are kept as recorded instead of failing."
+        }
+      ]
+    },
+    {
+      "version": "25",
+      "build": 25,
+      "date": "2026-11-26",
+      "title": "Very short recordings",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Encoder: one-frame recordings left when the car shuts down are kept as recorded instead of failing."
+        }
+      ]
+    },
+    {
+      "version": "24",
+      "build": 24,
+      "date": "2026-11-26",
+      "title": "A warning when footage is read-only",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "Encoder: an amber warning shows when the app can't write to your footage. It checks the folders again every five minutes."
+        },
+        {
+          "type": "fix",
+          "description": "Encoder: when a problem is traced to the original recording, the clip stays as recorded."
+        }
+      ]
+    },
+    {
+      "version": "23",
+      "build": 23,
+      "date": "2026-11-25",
+      "title": "Catching up after a retry",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Encoder: catching up on older clips can carry on after cleanup or a retry."
+        },
+        {
+          "type": "fix",
+          "description": "Encoder: gaps the car left just before a fresh picture starts no longer make an otherwise playable recording fail its check."
+        }
+      ]
+    },
+    {
+      "version": "22",
+      "build": 22,
+      "date": "2026-11-25",
+      "title": "Safer retries and leftover copies",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Encoder: clips waiting for graphics memory are retried. Tiny recordings keep their original timing, and incomplete recordings stay as recorded."
+        },
+        {
+          "type": "improvement",
+          "description": "From the main Sentry Manager project: the next replacement job can tidy temporary and backup files left by an earlier job. An original only goes to the Recycle Bin when a checked copy is beside it."
+        },
+        {
+          "type": "fix",
+          "description": "From the main Sentry Manager project: a car-data log that had no matching video can be requested again if the footage arrives later."
+        }
+      ]
+    },
+    {
+      "version": "21",
+      "build": 21,
+      "date": "2026-11-25",
+      "title": "Speed tests after a restart",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Encoder: you can run a speed test if you paused shrinking before restarting the server."
+        }
+      ]
+    },
+    {
+      "version": "20",
+      "build": 20,
+      "date": "2026-11-25",
+      "title": "Encoder speed tests",
+      "changes": [
+        {
+          "type": "feature",
+          "description": "Encoder: test how fast your devices can shrink footage and see the results in setup."
+        },
+        {
+          "type": "improvement",
+          "description": "Encoder: shrinking adjusts when graphics memory runs low. Clips kept as recorded have an explanation."
+        }
+      ]
+    },
+    {
+      "version": "19",
+      "build": 19,
+      "date": "2026-11-24",
+      "title": "Less memory on long jobs",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "Encoder: memory use stays bounded while a long job works through your clips."
+        },
+        {
+          "type": "improvement",
+          "description": "From the main Sentry Manager project: if a clip changed, or the same file has a second name, the Encoder explains why it left the file alone."
+        }
+      ]
+    },
+    {
+      "version": "18",
+      "build": 18,
+      "date": "2026-11-24",
+      "title": "Accurate timing and preview progress",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Encoder: previews and shrunk recordings preserve the timing the car recorded, including when its frame rate varied."
+        },
+        {
+          "type": "improvement",
+          "description": "Encoder setup shows progress while your previews are made and tells you when a video tool failed. Primary buttons are easier to read."
+        },
+        {
+          "type": "improvement",
+          "description": "From the main Sentry Manager project: the Encoder names the safety check that stopped a clip and wraps long file paths so you can read them."
+        }
+      ]
+    },
+    {
+      "version": "16",
+      "build": 16,
+      "date": "2026-11-24",
+      "title": "Guided setup for shrinking footage",
+      "changes": [
+        {
+          "type": "feature",
+          "description": "Choose how many days to keep as recorded, then compare shrinking levels on short samples from your own Saved and Sentry clips. Expert settings are still available."
+        },
+        {
+          "type": "feature",
+          "description": "Choose daily, weekly or monthly checks and catch up on older footage after time away. Review the plan before saving it for your car."
+        },
+        {
+          "type": "improvement",
+          "description": "From the main Sentry Manager project: car-data uploads can recover after a failed transfer, and logs you deleted for good stay deleted."
+        }
+      ]
+    },
+    {
+      "version": "14",
+      "build": 14,
+      "date": "2026-11-21",
+      "title": "Smoother playback while the server works",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "From the main Sentry Manager project: the footage you're watching takes priority over background checks and thumbnail creation. A scan keeps the last known footage when a folder can't be read."
+        },
+        {
+          "type": "fix",
+          "description": "The Viewer's street map loads again. Collapsing the clip list leaves just its arrow, giving the cameras more room."
+        },
+        {
+          "type": "fix",
+          "description": "If the server can't save a change, it tells you. A stalled video job also releases the work it started."
+        }
+      ]
+    },
+    {
+      "version": "12",
+      "build": 12,
+      "date": "2026-11-18",
+      "title": "A lighter server for large archives",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "From the main Sentry Manager project: the new Rust server scans large archives with less memory. After a restart, it can show the last completed scan while it checks for changes."
+        },
+        {
+          "type": "feature",
+          "description": "Encoder: the Smallest setting can use the CPU to shrink H.265 clips further. Car data stays with the picture it belongs to."
+        },
+        {
+          "type": "improvement",
+          "description": "You can edit notes on starred moments. Background work limits follow the memory and CPUs available to the app."
+        }
+      ]
+    },
+    {
+      "version": "11",
+      "build": 11,
+      "date": "2026-11-14",
+      "title": "Project credits",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "The credits now name Sentry Studio as the foundation of the Viewer and Encoder, and skittles as the creator of the server app."
+        }
+      ]
+    },
+    {
+      "version": "9",
+      "build": 9,
+      "date": "2026-11-14",
+      "title": "Project license",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "The main Sentry Manager project adopted the PolyForm Noncommercial license used by Sentry USB. You can read it in the repository."
+        }
+      ]
+    },
+    {
+      "version": "8",
+      "build": 8,
+      "date": "2026-11-13",
+      "title": "Easier to use on phones and tablets",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "From the main Sentry Manager project: phone controls are easier to tap, the sidebar fits in landscape, and date pickers work better at high zoom. Long names and messages wrap."
+        },
+        {
+          "type": "fix",
+          "description": "The day strip, Trips and the back link fit better on iPad. Switches and menus look consistent in Safari."
+        },
+        {
+          "type": "improvement",
+          "description": "Helper reports identify older devices, and Sentry USB shows used space only once."
+        }
+      ]
+    },
+    {
+      "version": "7",
+      "build": 7,
+      "date": "2026-11-13",
+      "title": "Interface previews and controls",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "Sentry Six has clearer pictures when choosing an interface, along with tidier sliders, menus and heading spacing."
+        }
+      ]
+    },
+    {
+      "version": "6",
+      "build": 6,
+      "date": "2026-11-13",
+      "title": "Helper servers at a glance",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "From the main Sentry Manager project: Sentry Six shows helper servers on individual cards and centers the action buttons in Footage."
+        }
+      ]
+    },
+    {
+      "version": "4",
+      "build": 4,
+      "date": "2026-11-13",
+      "title": "Faster speed readings and a steadier Overview",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "The speed index reads as many clips at once as the server can handle. Moving the footage folder setting up or down one level keeps the speeds already read."
+        },
+        {
+          "type": "fix",
+          "description": "A dropped connection no longer takes down the Sentry Six page. The notification bell collects what needs attention."
+        },
+        {
+          "type": "improvement",
+          "description": "From the main Sentry Manager project: Sentry Six is the default interface, and the Sentry USB tab shows information the Pi writes to your share."
+        }
+      ]
+    },
+    {
+      "version": "2",
+      "build": 2,
+      "date": "2026-11-12",
+      "title": "Cleaner phone layouts",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "Sentry Six fits better on phones, with clearer Overview wording and a simpler count of selected recordings."
+        }
+      ]
+    },
+    {
+      "version": "1",
+      "build": 1,
+      "date": "2026-11-12",
+      "title": "The Sentry Six interface",
+      "changes": [
+        {
+          "type": "feature",
+          "description": "Browse your footage, watch the cameras and manage shrinking from the new Sentry Six interface. Overview, Activity, Health, Settings and Sentry USB share the same layout."
+        },
+        {
+          "type": "feature",
+          "description": "Find recordings between two dates. Items in the Recycle Bin keep a thumbnail so you can recognize them before restoring or deleting them."
+        },
+        {
+          "type": "fix",
+          "description": "Running a cleanup rule asks for confirmation again if the rule changed after you approved it."
+        }
+      ]
+    }
+  ]
+}

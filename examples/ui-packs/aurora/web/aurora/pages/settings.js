@@ -329,7 +329,7 @@ async function updates(box) {
     ${behind ? `<p><b>${esc(behind)}.</b></p>` : ''}
     <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
       ${u.enabled ? `<dt>Newest</dt><dd>${l ? `<span class="mono"${latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${esc(latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet'}${u.checkedAt ? ` <span class="muted">(checked ${esc(whenFull(u.checkedAt))})</span>` : ''}</dd>` : ''}</dl>
-    ${u.enabled ? `<div class="actions start"><button class="btn" type="button" id="upd">${icon('refresh')} Check now</button></div>` : ''}</section>`;
+    ${u.enabled ? `<div class="actions start"><button class="btn" type="button" id="upd">${icon('refresh')} Check now</button></div>` : ''}<sentry-changelog></sentry-changelog></section>`;
   $('#upd', box)?.addEventListener('click', async (e) => {
     e.target.disabled = true;
     try {

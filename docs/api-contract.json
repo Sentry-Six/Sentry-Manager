@@ -1,11 +1,11 @@
 {
   "generatedFrom": "Originally tools/contract/routes.js (former Node source); new Rust routes maintained by hand with lean/src/wire/routes.rs. See tools/contract/README.md.",
   "totals": {
-    "serverRoutes": 197,
-    "serverRouterRoutes": 177,
+    "serverRoutes": 198,
+    "serverRouterRoutes": 178,
     "serverInlineRoutes": 20,
-    "serverApiRoutes": 188,
-    "serverDistinctApiPaths": 163,
+    "serverApiRoutes": 189,
+    "serverDistinctApiPaths": 164,
     "byAccess": {
       "admin": 99,
       "can-now-token": 2,
@@ -13,13 +13,13 @@
       "metrics-token": 1,
       "node-token": 6,
       "public": 7,
-      "signed-in": 79
+      "signed-in": 80
     },
-    "uiCallSites": 798,
-    "uiDistinctCalls": 208,
+    "uiCallSites": 799,
+    "uiDistinctCalls": 209,
     "uiCallSitesBySource": {
       "aurora": 104,
-      "built-in": 241,
+      "built-in": 242,
       "daylight": 110,
       "flux": 113,
       "horizon": 110,
@@ -3093,6 +3093,33 @@
     },
     {
       "method": "GET",
+      "path": "/api/changelog",
+      "area": "Other (settings, interface, updates, snapshots, dashboards)",
+      "auth": "session",
+      "access": "signed-in",
+      "confirmPassword": false,
+      "kind": "router",
+      "response": "json",
+      "query": [],
+      "source": "lean/src/ops/routes.rs:Ops::handle",
+      "callSites": 1,
+      "calledFrom": [
+        "aurora",
+        "built-in",
+        "daylight",
+        "flux",
+        "horizon",
+        "sentry-six",
+        "studio"
+      ],
+      "responseBody": {
+        "build": "Running image build number, or null for a source build",
+        "versions": "Installed releases, newest first, excluding unreleased entries",
+        "newer": "Published entries after build through the newest image reported by Updates, or [] if unavailable"
+      }
+    },
+    {
+      "method": "GET",
       "path": "/api/updates",
       "area": "Other (settings, interface, updates, snapshots, dashboards)",
       "auth": "session",
@@ -3166,7 +3193,9 @@
       "query": [],
       "source": "lean/src/wire/converter_preview.rs:image",
       "callSites": 1,
-      "calledFrom": ["sentry-six"]
+      "calledFrom": [
+        "sentry-six"
+      ]
     },
     {
       "method": "POST",
@@ -10470,6 +10499,14 @@
       "source": "web/workLimitsSettings.js:89",
       "how": "api",
       "route": "GET /api/settings/work-limits"
+    },
+    {
+      "method": "GET",
+      "path": "/api/changelog",
+      "raw": "/api/changelog",
+      "source": "web/changelog.js:readChangelog",
+      "how": "fetch",
+      "route": "GET /api/changelog"
     }
   ],
   "mismatches": {

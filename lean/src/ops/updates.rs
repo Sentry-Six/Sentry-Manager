@@ -217,7 +217,10 @@ impl ImageUpdates {
     /// An error while the kept state cannot be read (not "no update").
     pub fn status(&self) -> store::DbResult<Value> {
         self.kept()?;
-        let st = self.state.lock().unwrap().clone();
+        let available = self.update_available();
+        let behind = self.builds_behind();
+        let critical = self.critical();
+        let st = self.state.lock().unwrap();
         Ok(json!({
             "enabled": self.enabled,
             "image": self.repo.as_ref().map(|r| format!("{}/{}", self.registry.as_deref().unwrap_or(""), r)),
@@ -226,10 +229,25 @@ impl ImageUpdates {
             "latest": st.get("latest").cloned().unwrap_or(Value::Null),
             "checkedAt": if truthy(&st["checkedAt"]) { st["checkedAt"].clone() } else { Value::Null },
             "error": st.get("error").cloned().unwrap_or(Value::Null),
-            "updateAvailable": self.update_available(),
-            "buildsBehind": self.builds_behind(),
-            "critical": self.critical()
+            "updateAvailable": available,
+            "buildsBehind": behind,
+            "critical": critical
         }))
+    }
+
+    fn image_tag(&self) -> Option<String> {
+        Some(format!("{}/{}:{}", self.registry.as_ref()?, self.repo.as_ref()?, self.tag.as_ref()?))
+    }
+
+    /// Read only the image check's cached notes. An old image, an offline
+    /// check or an unavailable database must not prevent reading installed notes.
+    pub fn newer_changelog(&self) -> Vec<Value> {
+        if !self.enabled || self.kept().is_err() { return Vec::new(); }
+        let st = self.state.lock().unwrap();
+        let changelog = &st["changelog"];
+        if changelog["image"].as_str() != self.image_tag().as_deref() { return Vec::new(); }
+        let (Some(current), Some(latest), Some(notes)) = (self.current["build"].as_u64(), st["latest"]["build"].as_u64(), changelog["versions"].as_array()) else { return Vec::new() };
+        notes.iter().filter(|e| e["build"].as_u64().is_some_and(|n| current < n && n <= latest)).cloned().collect()
     }
 
     /// While an image with a critical fix this one lacks is out: { level, reason, created }.
@@ -301,7 +319,7 @@ impl ImageUpdates {
         {
             let mut st = self.state.lock().unwrap();
             match got {
-                Ok(latest) => {
+                Ok((latest, changelog)) => {
                     let seen = st["critical"].clone();
                     let level = latest["criticalLevel"].as_u64().unwrap_or(0);
                     let critical = if level > clean_level(&seen["level"]) {
@@ -311,7 +329,7 @@ impl ImageUpdates {
                     } else {
                         Value::Null
                     };
-                    *st = json!({ "latest": latest, "critical": critical, "checkedAt": now_ms(), "error": null });
+                    *st = json!({ "latest": latest, "changelog": { "image": self.image_tag(), "versions": changelog }, "critical": critical, "checkedAt": now_ms(), "error": null });
                 }
                 Err(e) => {
                     st["checkedAt"] = json!(now_ms());
@@ -379,7 +397,7 @@ impl ImageUpdates {
         })
     }
 
-    fn fetch_latest(&self) -> Result<Value, String> {
+    fn fetch_latest(&self) -> Result<(Value, Value), String> {
         let repo = self.repo.clone().unwrap_or_default();
         let base = format!("https://{}/v2/{repo}", self.registry.as_deref().unwrap_or(""));
         let tag = self.tag.clone().unwrap_or_default();
@@ -459,14 +477,16 @@ impl ImageUpdates {
         let created = [&labels["org.opencontainers.image.created"], &config["created"]].into_iter().find(|v| truthy(v)).cloned().unwrap_or(Value::Null);
         let reason = clean_critical(&labels[CRITICAL_LABEL]);
         let level = if reason.is_some() { clean_level(&labels[CRITICAL_LEVEL_LABEL]) } else { 0 };
-        Ok(json!({
+        let changelog = labels["io.sentry-six.changelog"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|mut doc| doc.as_object_mut()?.remove("versions")).filter(Value::is_array).unwrap_or(Value::Null);
+        Ok((json!({
             "digest": digest.filter(|d| digest_ok(d)).unwrap_or(config_digest),
             "revision": revision,
             "build": build,
             "created": created,
             "criticalLevel": level,
             "critical": if level > 0 { json!(reason) } else { Value::Null }
-        }))
+        }), changelog))
     }
 }
 
@@ -499,6 +519,7 @@ mod tests {
         version: Option<String>,
         critical: Option<String>,
         level: Option<String>,
+        changelog: Option<String>,
         token_status: Option<u16>,
         realm: Option<String>,
     }
@@ -543,6 +564,7 @@ mod tests {
                 if let Some(v) = &self.r.version { labels[VERSION_LABEL] = json!(v); }
                 if let Some(v) = &self.r.critical { labels[CRITICAL_LABEL] = json!(v); }
                 if let Some(v) = &self.r.level { labels[CRITICAL_LEVEL_LABEL] = json!(v); }
+                if let Some(v) = &self.r.changelog { labels["io.sentry-six.changelog"] = json!(v); }
                 return Ok(res(200, json!({ "created": created, "config": { "Labels": labels } }), vec![]));
             }
             Ok(res(404, json!({}), vec![]))
@@ -605,6 +627,27 @@ mod tests {
         }
         let u = ImageUpdates::new(FakeCtx::new(), None, reg(Release::default()), &build(json!({})), false, 0);
         assert_eq!(u.check().unwrap()["enabled"], false);
+    }
+
+    #[test]
+    fn changelog_only_exposes_newer_published_entries_without_changing_update_status() {
+        let data = json!({ "versions": [{"build": 8}, {"build": 6}, {"build": 4}, {"build": 3}, {"build": "next"}] });
+        for (label, expected) in [(Some(data.to_string()), json!([{"build": 6}])), (Some("invalid".into()), json!([])), (None, json!([]))] {
+            let ctx = FakeCtx::new();
+            let registry = reg(Release { version: Some("build-7".into()), changelog: label, ..Default::default() });
+            let info = build(json!({"build": 4}));
+            let u = ImageUpdates::new(ctx.clone(), None, registry.clone(), &info, true, 0);
+            let status = u.check().unwrap();
+            assert_eq!(status["error"], Value::Null);
+            assert!(status["latest"].get("changelog").is_none());
+            assert_eq!(json!(u.newer_changelog()), expected);
+            let restarted = ImageUpdates::new(ctx.clone(), None, registry.clone(), &info, true, 0);
+            assert_eq!(json!(restarted.newer_changelog()), expected);
+            let other_tag = ImageUpdates::new(ctx.clone(), None, registry.clone(), &build(json!({"build": 4, "tag": "preview"})), true, 0);
+            assert!(other_tag.newer_changelog().is_empty(), "a different tag has its own notes");
+            let off = ImageUpdates::new(ctx, None, registry, &info, false, 0);
+            assert!(off.newer_changelog().is_empty());
+        }
     }
 
     #[test]

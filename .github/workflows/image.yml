@@ -49,6 +49,9 @@ jobs:
   names:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
     outputs:
       image: ${{ steps.names.outputs.image }}
       tag: ${{ steps.names.outputs.tag }}
@@ -80,6 +83,34 @@ jobs:
             echo "build=$GITHUB_RUN_NUMBER"
             echo "week=$(date -u +%G-W%V)"
           } >> "$GITHUB_OUTPUT"
+      # Read only the published image's config. A missing tag (first build)
+      # starts a history; a network/auth failure must never silently reset it.
+      - name: Stamp the release notes once for both architectures
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          TAG: ${{ steps.names.outputs.tag }}
+          CREATED: ${{ steps.names.outputs.created }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! command -v skopeo >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y skopeo; fi
+          auth="$RUNNER_TEMP/changelog-auth.json"
+          trap 'rm -f "$auth"' EXIT
+          printf '%s' "$REGISTRY_TOKEN" | skopeo login --authfile "$auth" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          previous="$RUNNER_TEMP/previous-image.json"
+          if ! skopeo --override-os linux --override-arch amd64 inspect --config --authfile "$auth" \
+              "docker://$IMAGE:$TAG" > "$previous" 2> "$RUNNER_TEMP/inspect-error"; then
+            cat "$RUNNER_TEMP/inspect-error" >&2
+            grep -Eiq 'manifest unknown|name unknown' "$RUNNER_TEMP/inspect-error" || exit 1
+            echo '{}' > "$previous"
+          fi
+          node tools/stampChangelog.js changelog.json "$previous" "$GITHUB_RUN_NUMBER" "${CREATED:0:10}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          overwrite: true
+          path: changelog.json
+          if-no-files-found: error
+          retention-days: 1
       # CRITICAL_UPDATE.txt: `level: N` and `reason: text`. Every image
       # carries the last critical release's level and reason (sticky, so
       # servers that skip releases still see it). Only ever data: a whole
@@ -192,6 +223,13 @@ jobs:
           persist-credentials: false
       - uses: docker/setup-buildx-action@v4
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+      - name: Use the baked notes as the registry label
+        run: |
+          printf 'RELEASE_CHANGELOG=%s\n' "$(node -p "JSON.stringify(require('./changelog.json'))")" >> "$GITHUB_ENV"
+
       - name: Build for checking (${{ matrix.arch }})
         uses: docker/build-push-action@v7
         with:
@@ -206,6 +244,7 @@ jobs:
             IMAGE=${{ needs.names.outputs.image }}
             IMAGE_TAG=${{ needs.names.outputs.tag }}
             BUILD_NUMBER=${{ needs.names.outputs.build }}
+            RELEASE_CHANGELOG
             APT_REFRESH=${{ needs.names.outputs.week }}
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
@@ -234,6 +273,9 @@ jobs:
           docker exec check sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < $p/cmdline 2>/dev/null | grep -qE "^/usr/local/bin/sentry-lean( |$)" && grep -E "^(Uid|CapEff|NoNewPrivs):" $p/status; done; true' | tee app.txt
           test "$(grep -c '^Uid:' app.txt)" -eq 1
           grep -Eq '^Uid:\s+1000\s' app.txt && grep -Eq '^CapEff:\s+0+$' app.txt && grep -Eq '^NoNewPrivs:\s+1$' app.txt
+          docker exec check cat /app/changelog.json > "$RUNNER_TEMP/baked-notes.json"
+          cmp changelog.json "$RUNNER_TEMP/baked-notes.json"
+          test "$(docker inspect -f '{{ index .Config.Labels "io.sentry-six.changelog" }}' sentry-six-manager:check)" = "$RELEASE_CHANGELOG"
           docker rm -f check
 
       - uses: docker/login-action@v4
@@ -266,6 +308,7 @@ jobs:
             IMAGE=${{ needs.names.outputs.image }}
             IMAGE_TAG=${{ needs.names.outputs.tag }}
             BUILD_NUMBER=${{ needs.names.outputs.build }}
+            RELEASE_CHANGELOG
             APT_REFRESH=${{ needs.names.outputs.week }}
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch }}

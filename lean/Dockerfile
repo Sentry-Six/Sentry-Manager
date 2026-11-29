@@ -45,6 +45,7 @@ RUN --mount=type=secret,id=build_ca,required=false \
  && if [ "$FFMPEG" = "1" ]; then apk add --no-cache ffmpeg; fi \
  && mkdir -p /data && chown 1000:1000 /data
 COPY --from=build /src/lean/target/x86_64-unknown-linux-musl/release/sentry-lean /usr/local/bin/sentry-lean
+COPY changelog.json /app/changelog.json
 COPY web /app/web
 COPY src/renderer /app/src/renderer
 COPY src/shared /app/src/shared

@@ -81,7 +81,7 @@ ENV PORT=9000 \
     NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 
 WORKDIR /app
-COPY version.json CRITICAL_UPDATE.txt ./
+COPY version.json CRITICAL_UPDATE.txt changelog.json ./
 # the license and the notices of what keeps its own license (NOTICE), with the code
 COPY LICENSE NOTICE ./
 COPY assets ./assets
@@ -104,6 +104,8 @@ ARG BUILD_DATE=""
 ARG IMAGE=""
 ARG IMAGE_TAG=""
 ARG BUILD_NUMBER=""
+ARG RELEASE_CHANGELOG=""
+LABEL io.sentry-six.changelog=$RELEASE_CHANGELOG
 RUN build=""; case "$BUILD_NUMBER" in ''|0*|*[!0-9]*) ;; *) build=",\"build\":$BUILD_NUMBER" ;; esac; \
     printf '{"sha":"%s","branch":"%s","builtAt":"%s","image":"%s","tag":"%s"%s}\n' "$GIT_SHA" "$GIT_BRANCH" \
       "${BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" "$IMAGE" "$IMAGE_TAG" "$build" > /app/BUILD_INFO.json

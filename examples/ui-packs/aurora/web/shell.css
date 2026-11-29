@@ -3,6 +3,11 @@
    are drawn on top of it by web/aurora/sky.js. */
 
 :root {
+  --release-panel: var(--glass-solid);
+  --release-accent: var(--accent);
+  --release-ink: var(--ink);
+  --release-muted: var(--ink-3);
+  --release-radius: var(--r-lg);
   color-scheme: dark;
   --sky-0: #02040b;
   --sky-1: #040a1c;

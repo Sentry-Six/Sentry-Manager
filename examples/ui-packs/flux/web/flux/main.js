@@ -15,6 +15,8 @@ import account from './pages/account.js';
 import sentryusb from './pages/sentryusb.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
 
+import('/web/changelog.js').then(m => m.startChangelog()).catch(() => {});
+
 const PAGES = [
   { id: 'overview', label: 'Overview', icon: 'overview', key: 'o', mod: overview, group: 'Monitor' },
   { id: 'footage', label: 'Footage', icon: 'footage', key: 'f', mod: footage, group: 'Monitor' },

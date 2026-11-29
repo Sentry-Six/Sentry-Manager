@@ -1,6 +1,8 @@
 /* Flux: design tokens and base styles. Shared by the sign-in page and the app.
    Dark only. Colours are OKLCH: graphite neutrals with electric violet and cyan. */
 :root {
+  --release-accent: var(--violet);
+  --release-radius: var(--r);
   color-scheme: dark;
   --bg: oklch(0.155 0.012 275);
   --bg-2: oklch(0.18 0.014 275);

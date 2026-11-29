@@ -8,7 +8,24 @@
    here and in style.css: Safari before iOS 16.4 drops them.
    ========================================================================== */
 
+#viewChangelogBtn[hidden] { display: none; }
+
+/* Keep the Settings control reachable on narrow Viewers. Let About use the
+   width of the dialog while its existing section buttons scroll in one row. */
+@media (max-width: 540px) {
+    .controls:has(#settingsBtn) { overflow-x: auto; }
+    #settingsModal .settings-horizontal-body { flex-direction: column; }
+    #settingsModal .settings-sidebar { width: auto; min-width: 0; flex: none; padding: 8px 12px; border-right: 0; }
+    #settingsModal .settings-nav { flex-direction: row; overflow-x: auto; }
+    #settingsModal .settings-nav-item { flex: none; }
+    #settingsModal .settings-content { min-height: 0; }
+}
+
 :root {
+    --release-panel: var(--panel-bg-solid);
+    --release-ink: var(--text-color);
+    --release-muted: var(--text-muted);
+    --release-accent: var(--accent-color);
     --fd-bg: #0B0E13;
     --fd-card: #12161D;
     --fd-inner: #0F1318;

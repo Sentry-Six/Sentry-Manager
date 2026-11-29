@@ -3,6 +3,8 @@
 import { qs, qsa, h, ico, api, conv, app, car, pickCar, loadCars, loadNotes, bus, toast, sheet, act, clockPref } from './core.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
 
+import('/web/changelog.js').then(m => m.startChangelog()).catch(() => {});
+
 export const PAGES = [
   { id: 'dashboard', label: 'Dashboard', short: 'Dash', icon: 'dash' },
   { id: 'footage', label: 'Footage', icon: 'film' },

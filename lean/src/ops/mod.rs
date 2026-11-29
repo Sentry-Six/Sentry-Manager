@@ -101,6 +101,7 @@ pub struct Ops {
     pub reports: Arc<reports::Reports>,
     pub stats: Arc<stats::Stats>,
     pub build_info: Value,
+    changelog: Option<Vec<Value>>,
     pub started_at: i64,
     /// when a page last asked for /api/stats (the RAPL keep-alive)
     stats_asked_at: Mutex<i64>,
@@ -207,6 +208,7 @@ impl Ops {
             notes,
             updates,
             reports,
+            changelog: build::read_changelog(&ctx.app_root(), build_info["build"].as_u64()),
             build_info,
             started_at: store::now_ms(),
             stats_asked_at: Mutex::new(0),

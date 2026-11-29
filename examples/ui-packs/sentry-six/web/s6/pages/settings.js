@@ -146,6 +146,8 @@ async function renderPage(el, ctx) {
     } else if (key === 'account') {
       box.innerHTML =
         '<div class="card"><div class="row"><h2 class="grow">Account</h2><button data-signout>Sign out</button></div><form id="pw" class="form"><label class="field">Current password<input type="password" name="current" autocomplete="current-password" required></label><label class="field">New password<input type="password" name="next" autocomplete="new-password" minlength="8" required></label><div class="full"><button class="primary">Change password</button></div></form></div><div class="card" data-shared></div>';
+      // Watch-only accounts have no server settings. Keep the history reachable from Account.
+      if (!admin) box.insertAdjacentHTML('beforeend', '<sentry-changelog details></sentry-changelog>');
       shared = (await ctx.scope.wait(import('/web/account.js'))).createAccountPage(
         box.querySelector('[data-shared]'),
         {
@@ -166,7 +168,7 @@ async function renderPage(el, ctx) {
         destroy: await (await ctx.scope.wait(import('./settings/helpers.js'))).render(box, ctx),
       };
     else if (key === 'updates') {
-      box.innerHTML = f.updatesCard(upd, await ctx.scope.wait(import('/web/buildLabel.js')));
+      box.innerHTML = f.updatesCard(upd, await ctx.scope.wait(import('/web/buildLabel.js'))) + '<sentry-changelog details></sentry-changelog>';
       f.wireSettings(null);
     } else if (key === 'security') {
       box.innerHTML = f.securityCard(sec);

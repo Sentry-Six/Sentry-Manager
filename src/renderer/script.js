@@ -437,6 +437,7 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
     
     // Initialize i18n (language system)
     await initI18n();
+    initChangelogModal();
     
     // Set initial subtitle text if no folder is loaded
     if (!library.folderLabel) {
@@ -1739,7 +1740,6 @@ initSettingsModalDeps({
 initSettingsModal();
 initSettingsSearch();
 initDevSettingsModal();
-initChangelogModal();
 
 // Initialize diagnostics system (captures console logs for Support ID)
 initDiagnostics();

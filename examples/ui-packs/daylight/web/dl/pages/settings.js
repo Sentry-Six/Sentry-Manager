@@ -460,7 +460,7 @@ async function updates({ el }) {
         : u.enabled ? `<div class="note note-good">${icon('checkCircle')}<span>You’re up to date${u.checkedAt ? ` (checked ${esc(ago(u.checkedAt))})` : ''}.</span></div>`
           : `<div class="note">${icon('info')}<span>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how}.` : 'This copy was built from source. To update it, build the image again from the new code.'}</span></div>`}
       ${kv([['Running', running], u.enabled ? ['Newest', u.latest ? `<span class="mono"${latestTip(u.latest) ? ` title="${esc(latestTip(u.latest))}"` : ''}>${esc(latestText(u.latest))}</span>` : esc(u.error || 'not checked yet')] : null])}
-      ${u.enabled ? '<div><button class="btn" type="button" id="check">Check now</button></div>' : ''}</div>`;
+      ${u.enabled ? '<div><button class="btn" type="button" id="check">Check now</button></div>' : ''}<sentry-changelog></sentry-changelog></div>`;
     el.querySelector('#check')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
       try {
         const out = await api('/api/updates/check', { body: {} });

@@ -2,6 +2,7 @@
    Shared by the sign-in page (which may only load this file) and the app. */
 
 :root {
+  --release-panel: var(--surface);
   color-scheme: light;
   --bg: #f6f2ea;
   --bg-tint: #efe9de;

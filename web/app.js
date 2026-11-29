@@ -1,6 +1,7 @@
 'use strict';
 
 (() => {
+  import('/web/changelog.js').then(m => m.startChangelog()).catch(() => {});
   const $ = (id) => document.getElementById(id);
   // AbortSignal.timeout is missing on older phones (before Safari 16, Chromium 103)
   const timeoutSignal = (ms) => {
@@ -2461,7 +2462,7 @@
     if (!u.enabled) {
       return `<div class="card" data-section="updates"><h2>Updates</h2>
         <p>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Six Manager.` : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
-        <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd></dl></div>`;
+        <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd></dl><sentry-changelog></sentry-changelog></div>`;
     }
     const l = u.latest;
     const latest = l ? `<span${bl.latestTip(l) ? ` title="${esc(bl.latestTip(l))}"` : ''}>${esc(bl.latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet';
@@ -2471,7 +2472,7 @@
       <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
         <dt>Newest</dt><dd${l ? ' class="mono"' : ''}>${latest}${u.checkedAt ? ` <span class="muted">(checked ${when(u.checkedAt)})</span>` : ''}</dd></dl>
       ${u.updateAvailable ? `<div class="note green">${behind ? `${esc(behind)}.` : 'An update is available.'}</div>` : ''}
-      <div class="form-actions"><button class="btn" id="upd-check" type="button">Check now</button></div></div>`;
+      <div class="form-actions"><button class="btn" id="upd-check" type="button">Check now</button></div><sentry-changelog></sentry-changelog></div>`;
   }
 
   // Settings > Interface: the built-in interface or a pack of the owner's own

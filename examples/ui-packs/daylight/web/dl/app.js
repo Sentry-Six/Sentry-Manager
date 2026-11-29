@@ -5,6 +5,8 @@ import { $, $$, api, esc, icon, store, toast, reducedMotion, clockPref } from '.
 import { state, emit, on, loadVehicles, loadNotes, loadJobs, unreadCount, binCount } from './state.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
 
+import('/web/changelog.js').then(m => m.startChangelog()).catch(() => {});
+
 const ROUTES = {
   home: { label: 'Today', icon: 'home', group: 'main', load: () => import('./pages/home.js') },
   footage: { label: 'Footage', icon: 'film', group: 'main', load: () => import('./pages/footage.js') },

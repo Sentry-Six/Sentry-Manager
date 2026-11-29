@@ -1317,6 +1317,17 @@ export function initChangelogModal() {
         });
     }
 
+    if (window.__SENTRY_WEB__ && viewChangelogBtn) {
+        const labels = () => ({
+            title: t('ui.changelog.title'), whatsNew: t('ui.changelog.whatsNew'), close: t('ui.changelog.close'),
+            build: number => t('ui.changelog.build', {number}), feature: t('ui.changelog.feature'),
+            improvement: t('ui.changelog.improvement'), fix: t('ui.changelog.fix'), other: t('ui.changelog.other')
+        });
+        import('/web/changelog.js').then(m => m.startChangelog({button: viewChangelogBtn, labels})).catch(() => {});
+        return;
+    }
+    if (viewChangelogBtn) viewChangelogBtn.hidden = false;
+
     function closeChangelog() {
         if (changelogModal) changelogModal.classList.add('hidden');
     }

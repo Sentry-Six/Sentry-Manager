@@ -18,6 +18,8 @@ import health from './pages/health.js';
 import account from './pages/account.js';
 import sentryusb from './pages/sentryusb.js';
 
+import('/web/changelog.js').then(m => m.startChangelog()).catch(() => {});
+
 const PAGES = { sky, footage, viewer, drives, encoder, policies, jobs, bin, alerts, health, account, sentryusb, settings };
 // [route, label, icon, key (g + key), primary on phones]
 const DOCK = [

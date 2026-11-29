@@ -4,6 +4,7 @@
 !lean/Cargo.toml
 !lean/Cargo.lock
 !lean/src
+!changelog.json
 !web
 !src/renderer
 !src/shared

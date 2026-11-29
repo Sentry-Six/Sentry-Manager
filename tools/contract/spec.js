@@ -20,6 +20,7 @@
 // machine itself (CPU, memory, disks), which no two servers share.
 
 const SKIP = {
+  'GET /api/changelog': 'release-specific notes added after the Node server; covered by the signed-in route and registry tests',
   'GET /api/events': 'live stream (Server-Sent Events): see docs/api-contract.md "Live updates"',
   'GET /api/converter/events': 'live stream (Server-Sent Events): see docs/api-contract.md "Live updates"',
   'GET /api/converter/previews/:id/images/:asset': 'preview-owned JPEGs have no Node golden; covered by wire::converter_preview image/access tests and guided preview browser checks',

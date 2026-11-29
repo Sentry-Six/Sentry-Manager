@@ -2,6 +2,11 @@
    Shared by the sign-in page (which may only load this file) and the app. */
 
 :root {
+  --release-panel: var(--bg1);
+  --release-accent: var(--cyan);
+  --release-ink: var(--ink);
+  --release-muted: var(--dim);
+  --release-radius: var(--r);
   color-scheme: dark;
   --bg0: #07041a;
   --bg1: #120a33;

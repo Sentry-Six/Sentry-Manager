@@ -24,7 +24,7 @@ pub enum Access {
 }
 
 /// (method, pattern, access): the routes this area answers.
-pub const ROUTES: [(&str, &str, Access); 28] = [
+pub const ROUTES: [(&str, &str, Access); 29] = [
     ("GET", "/api/notification-rules", Access::Signed),
     ("PUT", "/api/notification-rules", Access::Admin),
     ("GET", "/api/notifications", Access::Signed),
@@ -51,6 +51,7 @@ pub const ROUTES: [(&str, &str, Access); 28] = [
     ("POST", "/api/reports/send", Access::AdminConfirmed),
     ("PUT", "/api/settings/power", Access::Admin),
     ("GET", "/api/vehicles/:id/savings-by-month", Access::Signed),
+    ("GET", "/api/changelog", Access::Signed),
     ("GET", "/api/updates", Access::Signed),
     ("POST", "/api/updates/check", Access::Admin),
 ];
@@ -348,6 +349,12 @@ impl Ops {
             }
             return checked(power::savings_by_month(&ctx.read_db(), id, r.query.get("months").map(String::as_str)));
         }
+        if route("GET", "/api/changelog").is_some() {
+            return Some(match &self.changelog {
+                Some(versions) => Reply::ok(json!({ "build": self.build_info["build"], "versions": versions, "newer": self.updates.newer_changelog() })),
+                None => Reply::error(404, "Release notes unavailable.", None),
+            });
+        }
         if route("GET", "/api/updates").is_some() {
             return checked(self.updates.status());
         }
@@ -607,6 +614,20 @@ mod tests {
         let r = call(&o, "PUT", "/api/notification-rules", &[], json!({ "rules": { "archive": false, "health": false } }), false).body_json();
         assert_eq!(r["rules"][3], json!({ "kind": "health", "on": false }));
         assert_eq!(ctx.audit_lines().last().unwrap(), "Notification rules: off for health, archive: admin from 127.0.0.1");
+    }
+
+    #[test]
+    fn changelog_route_serves_installed_notes_offline_to_signed_in_viewers() {
+        let (_, o) = ops();
+        assert_eq!(access("GET", "/api/changelog"), Some(Access::Signed));
+        let response = call(&o, "GET", "/api/changelog", &[], Value::Null, false);
+        assert_eq!(response.status, 200);
+        let body = response.body_json();
+        assert_eq!(body.get("build"), Some(&o.build_info["build"]));
+        let entries = body["versions"].as_array().unwrap();
+        assert!(entries.iter().any(|e| e["build"] == 1));
+        assert!(entries.iter().all(|e| e["build"].is_u64()));
+        assert_eq!(body["newer"], json!([]));
     }
 
     #[test]

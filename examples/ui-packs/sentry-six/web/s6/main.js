@@ -4,6 +4,7 @@ import { icon } from './icons.js';
 import { showStudio, hideStudio } from './studio.js';
 import { notifications } from './pages/notifications.js';
 import { bellTone } from './status.js';
+import('/web/changelog.js').then(m => m.startChangelog({sheet})).catch(() => {});
 let encoderExpert = false;
 try {
   encoderExpert = localStorage.getItem('s6-encoder-expert') === '1';

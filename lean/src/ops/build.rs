@@ -32,6 +32,16 @@ pub fn read_build_info(root: &Path) -> Value {
     Value::Object(info)
 }
 
+/// Installed notes are immutable for the lifetime of the image. A source
+/// checkout can show its published history without treating a draft as shipped.
+pub fn read_changelog(root: &Path, build: Option<u64>) -> Option<Vec<Value>> {
+    let text = std::fs::read(root.join("changelog.json")).ok()?;
+    let mut file: Value = serde_json::from_slice(&text).ok()?;
+    let versions = file.get_mut("versions")?.as_array_mut()?;
+    versions.retain(|e| e["build"].as_u64().is_some_and(|n| n > 0 && build.is_none_or(|b| n <= b)));
+    Some(std::mem::take(versions))
+}
+
 /// "Build 128 (cb593ca)", "cb593ca" for an image from before build numbers, None from source.
 pub fn build_name(info: &Value) -> Option<String> {
     let sha: String = if super::js::truthy(&info["sha"]) { super::js::to_string(&info["sha"]).chars().take(7).collect() } else { String::new() };

@@ -21,6 +21,23 @@ whether a newer image is out. It only tells you and never installs anything
 you, follow [Automatic updates](auto-updates.md) (Watchtower, for Compose
 and TrueNAS).
 
+## What's new
+
+Open **Settings → Updates → View changelog** to read the release history offline.
+Sentry Six also shows the installed build's notes and any newer notes found by
+the normal image check. After its first visit, this browser shows the changes
+it missed when it next opens an updated server.
+
+To write release notes, put an entry at the top of
+[`changelog.json`](../changelog.json) with a new, stable `version` ID and
+`"build": "next"`. Use a short title and plain English changes marked
+`feature`, `improvement` or `fix`. Keep the existing numbered entries.
+The image workflow stamps the first published build number and UTC date.
+It reads the previous image's changelog label for that tag, so later builds
+keep the original numbers and dates even if they ship no notes. A subsequent
+draft can replace the old draft at the top. Both architectures carry the same
+history in `/app/changelog.json` and in the `io.sentry-six.changelog` label.
+
 ## Build numbers
 
 Each published image has a build number that only ever goes up. The app
