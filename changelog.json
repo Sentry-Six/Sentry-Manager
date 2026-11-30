@@ -1,8 +1,20 @@
 {
   "versions": [
     {
-      "version": "2026.11-edit-lists",
+      "version": "2026.11-retime-proof",
       "build": "next",
+      "date": "2026-11-30",
+      "title": "More damaged recordings kept as they are",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Encoder: recordings that are missing pictures are now kept as recorded even when the shrunk copy came out with a different number of frames. Before, some of these failed instead."
+        }
+      ]
+    },
+    {
+      "version": "2026.11-edit-lists",
+      "build": 35,
       "date": "2026-11-29",
       "title": "Trimmed recordings and a faster big-job update",
       "changes": [
