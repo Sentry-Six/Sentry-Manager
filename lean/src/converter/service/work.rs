@@ -1359,43 +1359,46 @@ impl Service {
         Ok(())
     }
 
-    /// Only a short source/output comparison can be explained by unplayable
-    /// source samples. Probe/container and decode/container mismatches still
-    /// describe the candidate. Always decode the recording, including when
-    /// the encoder worked from a private staged copy.
-    fn missing_reference_frames(
-        &self, job: &str, item: &Item_, details: &Value, presentation: Option<PresentationCounts>,
-        expected: Option<&SourceAuthority>, signal: &Arc<AtomicBool>,
-    ) -> SResult<Option<u64>> {
-        let (Some(src), Some(out)) = (details["sourceFrames"].as_u64(), details["outputFrames"].as_u64()) else { return Ok(None) };
-        if details["kind"] != "source-output" || out == 0 || out >= src { return Ok(None); }
+    /// After a source/output frame-count mismatch, only the original's own
+    /// presentation and clean decode can establish a source defect. A proven
+    /// defect returns the keep reason; otherwise the caller handles its mismatch.
+    fn check_missing_reference_frames(
+        &self, job: &str, item: &Item_, presentation: Option<PresentationCounts>,
+        expected: Option<&SourceAuthority>, direct_version: Option<tools::SourceVersion>, signal: &Arc<AtomicBool>,
+    ) -> SResult<()> {
         let log = |reason: &str| log_line(format!("[CONVERTER] Job {job} clip {:?} missing-reference proof inconclusive: {reason}", item.s("relativePath")));
         let Some(counts) = presentation else {
             log("edit list or sample timing does not establish the packet count");
-            return Ok(None);
+            return Ok(());
         };
-        if out >= counts.samples {
-            log("the edited presentation has no missing frames to explain");
-            return Ok(None);
-        }
         let original = item.s("sourcePath");
         let decoded = self.0.o.tools.decode_source_frames(&original, Some(counts.packets), signal).map_err(|e| {
             log(if e.code == "CANCELLED" { "source decode aborted" } else { "source decode unavailable" });
             Fail::from(e)
         })?;
-        match decoded {
-            tools::SourceFrames::Count(n) if n == out => {}
-            tools::SourceFrames::Count(n) => { log(&format!("decoded {n} frames, output has {out}")); return Ok(None); }
-            tools::SourceFrames::Inconclusive(reason) => { log(&reason); return Ok(None); }
-        }
-        // Bind the proof to the version that was encoded when we captured it.
+        let frames = match decoded {
+            tools::SourceFrames::Count(n) if n < counts.samples => n,
+            tools::SourceFrames::Count(n) => {
+                log(&format!("decoded {n} frames for {} presented samples", counts.samples));
+                return Ok(());
+            }
+            tools::SourceFrames::Inconclusive(reason) => { log(&reason); return Ok(()); }
+        };
+        // Staging and replace mode captured a content fingerprint. A direct
+        // separate-folder read uses the file version from before its timeline.
         if let Some(e) = expected {
             let captured = self.0.o.staging.capture_source(&original, Some(signal));
             if signal.load(Ordering::SeqCst) { log("source fingerprint check aborted"); return Err(service_error("CANCELLED")); }
-            let Ok(actual) = captured else { log("source fingerprint unavailable"); return Ok(None) };
-            if actual.size != e.size || actual.sha256 != e.sha256 { log("source changed since encoding"); return Ok(None); }
+            let Ok(actual) = captured else { log("source fingerprint unavailable"); return Ok(()) };
+            if actual.size != e.size || actual.sha256 != e.sha256 { log("source changed since encoding"); return Ok(()); }
+        } else {
+            let Some(version) = direct_version else { log("source identity unavailable before timing read"); return Ok(()) };
+            if tools::source_version(&original) != Some(version) { log("source changed since timing was read"); return Ok(()); }
         }
-        Ok(Some(counts.packets))
+        Err(Fail {
+            detail: Some(format!("The original decoded {frames} frames from {} presented samples ({} packets read).", counts.samples, counts.packets)),
+            ..service_error("SOURCE_MISSING_REFERENCE_FRAMES")
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1404,7 +1407,9 @@ impl Service {
         let signal = rt.signal();
         let m = rt.manifest();
         let config = m.config().clone();
+        let direct_version = if expected.is_none() { tools::source_version(source) } else { None };
         let timeline = self.0.o.tools.read_timeline(source, &signal).map_err(Fail::from)?;
+        let check_missing_reference = || self.check_missing_reference_frames(m.id(), item, timeline.presentation, expected, direct_version, &signal);
         timing.mark("timeline");
         // Probing and service decode state stay outside the pure clip plan.
         let codec = config["codec"].as_str().unwrap_or("h265");
@@ -1543,7 +1548,6 @@ impl Service {
             op.owned_artifacts = reserved.owned_artifacts.clone();
             let adopted = self.0.o.staging.adopt_encode_output(&op).map_err(Fail::from)?;
             let mut adopted_own = Own::from_typed(&adopted.owned_paths, &adopted.owned_artifacts);
-            latest = Some(adopted_own.clone());
             Self::compose_into(rt, &id, &adopted_own);
             self.item_patch(rt, &id, vec![], vec![("state", JobState::WritingTelemetry.into()), ("activeItemId", json!(id))])?;
             if let Err(e) = self.0.o.tools.write_telemetry(&codec, &reserved.path, &timeline, &signal) {
@@ -1554,7 +1558,9 @@ impl Service {
                     adopted_own = Own::from_typed(&a.owned_paths, &a.owned_artifacts);
                     Self::compose_into(rt, &id, &adopted_own);
                 }
-                let _ = latest;
+                if e.code == "FRAME_COUNT_MISMATCH" {
+                    check_missing_reference()?;
+                }
                 return Err(Fail::from(e));
             }
             let mut op = self.op(rt, &id, &signal, &persist);
@@ -1639,11 +1645,8 @@ impl Service {
                     let detail = (verdict.reason == Some(super::super::verifier::reasons::SOURCE_CHANGED)).then(|| verify_source_detail(&details));
                     return Err(Fail { code: Some(verdict.reason.unwrap_or("VERIFICATION_FAILED").into()), retryable: verdict.retryable, detail, ..Default::default() });
                 }
-                if verdict.reason == Some(super::super::verifier::reasons::FRAME_COUNT_MISMATCH) {
-                    if let Some(packets) = self.missing_reference_frames(m.id(), item, &details, timeline.presentation, expected, &signal)? {
-                        return Err(Fail { detail: Some(format!("The original decoded {} frames from {packets} samples, matching the output.", details["outputFrames"])),
-                            ..service_error("SOURCE_MISSING_REFERENCE_FRAMES") });
-                    }
+                if verdict.reason == Some(super::super::verifier::reasons::FRAME_COUNT_MISMATCH) && details["kind"] == "source-output" {
+                    check_missing_reference()?;
                 }
                 if retry.0 {
                     size_retry += 1;

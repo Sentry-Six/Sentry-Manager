@@ -251,17 +251,20 @@ pub(super) fn no_playable_frames_error() -> CError {
     CError::new("SOURCE_NO_PLAYABLE_FRAMES", "The recording has no complete frame to play. Kept as recorded.")
 }
 
+pub(super) type SourceVersion = (u64, u64, u64, i64, i64, i64, i64);
+
+pub(super) fn source_version(source: &str) -> Option<SourceVersion> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(source).ok().filter(|m| m.is_file())?;
+    Some((m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+}
+
 impl Tools for RealTools {
     fn decode_source_frames(&self, source: &str, expected_packets: Option<u64>, cancel: &Arc<AtomicBool>) -> CResult<SourceFrames> {
         // show_frames forces a full decode and emits an explicit [] for zero
         // frames. A missing nb_read_frames field alone is not a zero count.
         // No interval, packet or frame limit: reaching a bound is inconclusive.
-        let version = || {
-            use std::os::unix::fs::MetadataExt;
-            let m = std::fs::symlink_metadata(source).ok().filter(|m| m.is_file())?;
-            Some((m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
-        };
-        let before = version();
+        let before = source_version(source);
         let args = ["-v", "error", "-select_streams", "v:0", "-count_packets", "-count_frames", "-show_frames", "-show_entries",
             "frame=media_type:stream=nb_read_packets,nb_read_frames", "-of", "json", source].map(str::to_string);
         let result = self.runner.run(&self.ffprobe, &args, &RunOptions { timeout_ms: Some(30_000), cancel: Some(cancel.clone()), cwd: None });
@@ -269,7 +272,7 @@ impl Tools for RealTools {
             return Err(CError::code("CANCELLED"));
         }
         if before.is_none() { return Ok(SourceFrames::Inconclusive("source identity unavailable before decode".into())); }
-        if before != version() { return Ok(SourceFrames::Inconclusive("source changed during decode".into())); }
+        if before != source_version(source) { return Ok(SourceFrames::Inconclusive("source changed during decode".into())); }
         let count = result.map_err(|_| "source probe could not run".to_owned()).and_then(|r| decoded_frame_count(&r, expected_packets));
         Ok(match count {
             Ok(n) => SourceFrames::Count(n),

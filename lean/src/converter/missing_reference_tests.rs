@@ -61,23 +61,7 @@ fn source(base: &Path, missing_idr: bool, edited: bool) -> PathBuf {
         let bytes = fs::read(&path).unwrap();
         assert_eq!(super::timeline::extract(&bytes).unwrap().samples.len(), ticks.len());
     }
-    let result = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-count_packets",
-            "-count_frames",
-            "-show_entries",
-            "stream=nb_read_packets,nb_read_frames:frame=pts_time",
-            "-show_frames",
-            "-of",
-            "json",
-        ])
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert!(result.status.success() && result.stderr.is_empty(), "{}", String::from_utf8_lossy(&result.stderr));
-    let proof: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let proof = probe_frames(&path);
     let counts = &proof["streams"][0];
     if missing_idr {
         assert_eq!(counts["nb_read_packets"], if edited { "64" } else { "63" });
@@ -91,6 +75,26 @@ fn source(base: &Path, missing_idr: bool, edited: bool) -> PathBuf {
     path
 }
 
+fn probe_frames(path: &Path) -> Value {
+    let result = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-count_packets",
+            "-count_frames",
+            "-show_entries",
+            "stream=nb_read_packets,nb_read_frames:frame=pts_time",
+            "-show_frames",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(result.status.success() && result.stderr.is_empty(), "{}", String::from_utf8_lossy(&result.stderr));
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
 fn script(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -98,9 +102,8 @@ fn script(path: &Path, body: &str) {
 
 fn open(base: &Path) -> Converter {
     let encoder = base.join("encoder");
-    // Only capability selection is simulated. A real software encoder
-    // produces the HEVC candidate, including its deliberately dropped frames
-    // when the control file is present. All verification is the real service.
+    // Simulate NVENC with software-generated HEVC. Some cases supply a
+    // fixed-count candidate or deliberately drop pictures from the encode.
     script(
         &encoder,
         r#"#!/bin/sh
@@ -116,6 +119,8 @@ case "$arg" in
   /dev/null) exit 0 ;;
   *.mp4)
     echo encode >> "$0.runs"
+    if [ -f "$0.replace-input" ]; then mv "$0.replace-input" "$src"; fi
+    if [ -f "$0.mp4" ]; then exec cp "$0.mp4" "$arg"; fi
     filter=null
     if [ -e "$0.drop" ]; then filter='select=not(between(n\,8\,10))'; fi
     exec ffmpeg -nostdin -v error -y -i "$src" -vf "$filter" -fps_mode passthrough -enc_time_base demux -c:v libx265 -x265-params pools=1:log-level=error -bf 0 -tag:v hvc1 -use_editlist 0 "$arg" ;;
@@ -140,6 +145,11 @@ for arg do
     if [ -e "$0.changed" ]; then touch "$last"; fi
   fi
 done
+if [ -e "$0.candidate-count" ]; then
+  result=$(ffprobe "$@") || exit $?
+  printf '%s\n' "$result" | sed -e 's/"nb_frames": "50"/"nb_frames": "49"/' -e 's/"nb_read_packets": "50"/"nb_read_packets": "49"/'
+  exit
+fi
 exec ffprobe "$@"
 "#,
     );
@@ -158,26 +168,64 @@ fn copies(base: &Path) -> usize {
     fs::read_to_string(base.join("encoder.runs")).unwrap_or_default().lines().count()
 }
 
-// retime_generated writes one track with moov after mdat. Changing its edit
-// resizes only these four ordinary boxes; every sample remains at its offset.
-fn with_edit(original: &[u8], words: &[u32]) -> Vec<u8> {
+// These generated clips have moov after mdat. Resizing a table and its
+// enclosing boxes leaves every media sample at its original offset.
+fn with_table(original: &[u8], name: &[u8; 4], words: &[u32]) -> Vec<u8> {
     let tree = mp4w::parse(original).unwrap();
-    let node = |name| tree.node(tree.find(mp4w::ROOT, name)[0]);
-    let edit = node(b"elst");
+    let index = tree.find(mp4w::ROOT, name)[0];
+    let table = tree.node(index);
     let payload: Vec<_> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
-    let previous = (edit.end - edit.content) as usize;
+    let previous = (table.end - table.content) as usize;
     let mut bytes = original.to_vec();
-    for name in [b"elst", b"edts", b"trak", b"moov"] {
-        let n = node(name);
+    let mut current = index;
+    while current != mp4w::ROOT {
+        let n = tree.node(current);
         let size = (n.size as usize - previous + payload.len()) as u32;
         bytes[n.start as usize..n.start as usize + 4].copy_from_slice(&size.to_be_bytes());
+        current = n.parent.unwrap();
     }
-    bytes.splice(edit.content as usize..edit.end as usize, payload);
+    bytes.splice(table.content as usize..table.end as usize, payload);
     bytes
 }
 
+fn with_edit(original: &[u8], words: &[u32]) -> Vec<u8> {
+    with_table(original, b"elst", words)
+}
+
+fn retiming_fixture(base: &Path, missing_idr: bool) -> PathBuf {
+    let src = source(base, missing_idr, false);
+    let presented = if missing_idr { 62 } else { 63 };
+    let decoded = if missing_idr { 48 } else { 63 };
+    let mut ticks: Vec<_> = (0..presented).map(|i| if i % 2 == 0 { 390 } else { 410 }).collect();
+    ticks.push(0);
+    super::verifier::source_checks_tests::retime_generated(&src, &ticks);
+    // Advertise the later IDRs as seek points. The initial IDR still decodes
+    // from the beginning, but the first indexed sync selects source retiming.
+    let sync: &[u32] = if missing_idr { &[0, 2, 32, 48] } else { &[0, 3, 17, 33, 49] };
+    let bytes = with_table(&fs::read(&src).unwrap(), b"stss", sync);
+    fs::write(&src, &bytes).unwrap();
+    let timeline = super::timeline::extract(&bytes).unwrap();
+    let (_, timing) = super::lead_in::source_timing_for(Some(&timeline.lead_in), Some(&timeline.undecodable)).unwrap();
+    assert_eq!(timing, ticks[..presented]);
+    let counts = timeline.presentation.unwrap();
+    assert_eq!((counts.samples, counts.packets), (presented as u64, presented as u64 + 1));
+    let proof = probe_frames(&src);
+    assert_eq!(proof["streams"][0]["nb_read_packets"], (presented + 1).to_string());
+    assert_eq!(proof["streams"][0]["nb_read_frames"], decoded.to_string());
+    assert_eq!(proof["frames"].as_array().unwrap().len(), decoded);
+
+    let candidate = base.join("encoder.mp4");
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25", "-frames:v", "55", "-c:v", "libx265",
+        "-x265-params", "pools=1:log-level=error", "-bf", "0", "-tag:v", "hvc1", "-use_editlist", "0"], &candidate);
+    let encoded = fs::read(candidate).unwrap();
+    assert_eq!(super::adapters::output_timing(&encoded).unwrap().len(), 55);
+    let err = super::adapters::telemetry_bytes(&encoded, &timeline, super::adapters::Codec::H265).unwrap_err();
+    assert_eq!(err.code, "FRAME_COUNT_MISMATCH");
+    src
+}
+
 #[test]
-fn missing_reference_proof_precedes_gpu_retry_and_only_runs_for_a_short_output() {
+fn missing_reference_proof_precedes_gpu_retry_and_skips_matching_output() {
     for (missing, drop_frame, noisy, expected) in [
         (true, false, false, KEPT),
         (true, false, true, "frame-count-mismatch"),
@@ -229,17 +277,39 @@ fn missing_reference_proof_precedes_gpu_retry_and_only_runs_for_a_short_output()
 }
 
 #[test]
-fn edited_missing_reference_matching_output_keeps_the_original() {
+fn edited_missing_reference_keeps_original_even_if_output_lost_additional_frames() {
+    for drop_frame in [false, true] {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let src = source(base, true, true);
+        let original = fs::read(&src).unwrap();
+        if drop_frame { fs::write(base.join("encoder.drop"), []).unwrap(); }
+        let service = open(base);
+        let id = service.service.start(&config(base, "separate")).unwrap();
+        let job = service.service.when_idle(&id).unwrap();
+        assert_eq!(job["items"][0]["resultCode"], KEPT, "{job}");
+        assert_eq!(job["counters"]["savedBytes"], 0);
+        assert_eq!(fs::read(base.join("out").join(REL)).unwrap(), original);
+        assert_eq!(fs::read_to_string(base.join("probe.proofs")).unwrap().lines().collect::<Vec<_>>(), [src.to_str().unwrap()]);
+        assert_eq!(copies(base), 1);
+        service.shutdown();
+    }
+}
+
+#[test]
+fn edited_missing_reference_candidate_container_mismatch_stays_an_output_failure() {
     let dir = tempdir().unwrap();
     let base = dir.path();
     let src = source(base, true, true);
     let original = fs::read(&src).unwrap();
+    fs::write(base.join("probe.candidate-count"), []).unwrap();
     let service = open(base);
     let id = service.service.start(&config(base, "separate")).unwrap();
     let job = service.service.when_idle(&id).unwrap();
-    assert_eq!(job["items"][0]["resultCode"], KEPT, "{job}");
-    assert_eq!(job["counters"]["savedBytes"], 0);
-    assert_eq!(fs::read(base.join("out").join(REL)).unwrap(), original);
+    assert_eq!(job["items"][0]["resultCode"], "frame-count-mismatch");
+    assert!(!base.join("probe.proofs").exists());
+    assert!(!base.join("out").join(REL).exists());
+    assert_eq!(fs::read(src).unwrap(), original);
     assert_eq!(copies(base), 1);
     service.shutdown();
 }
@@ -247,7 +317,6 @@ fn edited_missing_reference_matching_output_keeps_the_original() {
 #[test]
 fn edited_missing_reference_inconclusive_proof_names_the_failed_check() {
     for (marker, reason) in [
-        ("encoder.drop", "decoded 50 frames, output has 47"),
         ("probe.short", "read 63 packets, expected 64"),
         ("probe.error", "stderr"),
         ("probe.changed", "source changed"),
@@ -372,10 +441,100 @@ fn edited_missing_reference_read_ahead_packets_are_not_missing_pictures() {
 }
 
 #[test]
+fn retiming_missing_reference_proves_source_once_and_preserves_retry_on_failure() {
+    for (mode, missing_idr, noisy, reason) in [
+        ("staging", true, false, None),
+        ("direct", true, false, None),
+        ("staging", false, false, Some("63 presented samples")),
+        ("staging", true, true, Some("stderr")),
+    ] {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let src = retiming_fixture(base, missing_idr);
+        let original = fs::read(&src).unwrap();
+        if noisy { fs::write(base.join("probe.error"), []).unwrap(); }
+        let service = open(base);
+        let mut cfg = config(base, "separate");
+        cfg["networkMode"] = json!(mode);
+        let id = service.service.start(&cfg).unwrap();
+        let job = service.service.when_idle(&id).unwrap();
+        let item = &job["items"][0];
+        assert_eq!(item["attempts"], 1);
+        assert_eq!(item["encoder"], "hevc_nvenc");
+        assert_eq!(copies(base), 1);
+        let proof_paths = || fs::read_to_string(base.join("probe.proofs")).unwrap_or_default();
+        assert_eq!(proof_paths().lines().collect::<Vec<_>>(), [src.to_str().unwrap()], "{item}");
+        let diagnostics: Vec<_> = super::service::LOGGED.lock().unwrap().iter()
+            .filter(|line| line.contains(&id) && line.contains("proof inconclusive")).cloned().collect();
+        let destination = base.join("out").join(REL);
+        if let Some(reason) = reason {
+            assert_eq!(item["state"], "failed", "{item}");
+            assert_eq!(item["resultCode"], "frame-count-mismatch");
+            assert_eq!(diagnostics.len(), 1);
+            assert!(diagnostics[0].contains(REL) && diagnostics[0].contains(reason), "{}", diagnostics[0]);
+            assert!(!diagnostics[0].contains(base.to_str().unwrap()));
+            service.service.retry_temporary(&id).unwrap();
+            let retried = service.service.when_idle(&id).unwrap();
+            assert_eq!(retried["items"][0]["resultCode"], "frame-count-mismatch");
+            assert_eq!(copies(base), 2);
+            assert_eq!(proof_paths().lines().collect::<Vec<_>>(), [src.to_str().unwrap(); 2]);
+            assert!(!destination.exists());
+        } else {
+            assert_eq!(item["state"], "completed", "{item}");
+            assert_eq!(item["resultCode"], KEPT);
+            assert_eq!(job["counters"]["savedBytes"], 0);
+            assert!(diagnostics.is_empty());
+            assert_eq!(fs::read(destination).unwrap(), original);
+        }
+        assert_eq!(fs::read(src).unwrap(), original);
+        assert_eq!(fs::read_dir(base.join("temp/sentry-six-converter")).unwrap().count(), 0);
+        service.shutdown();
+    }
+}
+
+#[test]
+fn retiming_missing_reference_declines_a_changed_direct_input() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let src = retiming_fixture(base, false);
+    // The new, fully playable edit presents 61 pictures instead of 63.
+    // Both versions have 64 packets, so packet completeness alone cannot
+    // bind a decode of the new file to the old presentation.
+    let changed = with_edit(&fs::read(&src).unwrap(), &[0, 1, 2439, 0, 1 << 16]);
+    let replacement = base.join("encoder.replace-input");
+    fs::write(&replacement, &changed).unwrap();
+    let probe = probe_frames(&replacement);
+    assert_eq!(probe["streams"][0]["nb_read_packets"], "64");
+    assert_eq!(probe["streams"][0]["nb_read_frames"], "61");
+    let mut cfg = config(base, "separate");
+    cfg["networkMode"] = json!("direct");
+    let service = open(base);
+    let id = service.service.start(&cfg).unwrap();
+    let job = service.service.when_idle(&id).unwrap();
+    assert_eq!(job["items"][0]["resultCode"], "frame-count-mismatch", "{}", job["items"][0]);
+    assert!(super::service::LOGGED.lock().unwrap().iter()
+        .any(|line| line.contains(&id) && line.contains("proof inconclusive: source changed")));
+    assert!(!base.join("out").join(REL).exists());
+    assert_eq!(fs::read(&src).unwrap(), changed);
+    assert_eq!(copies(base), 1);
+    service.shutdown();
+}
+
+#[test]
 fn edited_missing_reference_automatic_failure_becomes_kept_and_survives_restart() {
     let dir = tempdir().unwrap();
     let base = dir.path();
-    let src = source(base, true, true);
+    assert_automatic_recovery(base, source(base, true, true), 9);
+}
+
+#[test]
+fn retiming_missing_reference_automatic_failure_becomes_kept_and_survives_restart() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    assert_automatic_recovery(base, retiming_fixture(base, true), 10);
+}
+
+fn assert_automatic_recovery(base: &Path, src: PathBuf, previous_revision: i64) {
     let original = fs::read(&src).unwrap();
     let mtime = jobstore::mtime_ms(&fs::metadata(&src).unwrap());
     let mut cfg = config(base, "replace");
@@ -394,13 +553,13 @@ fn edited_missing_reference_automatic_failure_becomes_kept_and_survives_restart(
     fs::create_dir_all(&auto).unwrap();
     fs::write(auto.join("settings.json"), json!({"enabled":true,"configs":[cfg],"catchUp":true,"intervalMinutes":60}).to_string()).unwrap();
     let index = auto.join(format!("index-{}.json", auto_convert::setup_key(&cfg)));
-    fs::write(&index, json!({"v":2,"files":{},"gaveUp":{REL:[original.len(),mtime,9]},"failures":{}}).to_string()).unwrap();
+    fs::write(&index, json!({"v":2,"files":{},"gaveUp":{REL:[original.len(),mtime,previous_revision]},"failures":{}}).to_string()).unwrap();
 
     let restarted = open(base);
     restarted.start().unwrap();
     restarted.auto.tick();
     let status = restarted.auto.get_state();
-    let id = status["status"]["lastJobId"].as_str().expect("rediscovered Build 34 failure");
+    let id = status["status"]["lastJobId"].as_str().expect("rediscovered previous automatic failure");
     assert_ne!(previous.id(), id);
     restarted.service.when_idle(id).unwrap();
     restarted.auto.tick();
@@ -417,6 +576,7 @@ fn edited_missing_reference_automatic_failure_becomes_kept_and_survives_restart(
     }
     assert_eq!(fs::read(&src).unwrap(), original);
     assert_eq!(copies(base), 1);
+    assert_eq!(fs::read_to_string(base.join("probe.proofs")).unwrap().lines().collect::<Vec<_>>(), [src.to_str().unwrap()]);
     let saved: Value = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
     assert_eq!(saved["files"][REL], json!([original.len(), item["mtimeMs"]]));
     assert!(saved["gaveUp"][REL].is_null() && saved["failures"][REL].is_null());
@@ -429,6 +589,7 @@ fn edited_missing_reference_automatic_failure_becomes_kept_and_survives_restart(
 
     let again = open(base);
     again.start().unwrap();
+    assert!(again.auto.is_known(&cfg, item));
     again.auto.tick();
     assert_eq!(again.service.list().unwrap().len(), 2);
     assert_eq!(copies(base), 1);
