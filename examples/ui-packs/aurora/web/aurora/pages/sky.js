@@ -30,13 +30,13 @@ function spark(values, cls = 'l', area = true, max = null) {
   return `<svg class="spark" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">${area ? `<path class="a" d="${d}L${pts[pts.length - 1][0].toFixed(1)},40L${pts[0][0].toFixed(1)},40Z"/>` : ''}<path class="${cls}" d="${d}" vector-effect="non-scaling-stroke"/></svg>`;
 }
 
-function hero(v) {
+function hero(v, admin) {
   if (!v) {
     return `<section class="sky-hero glass"><div>
       <p class="hero-hello">${esc(greeting())}</p>
       <h2 class="hero-name">Your sky is empty</h2>
-      <p class="hero-line">Add a vehicle (a network share or a folder with its TeslaCam footage) to start.</p>
-      <div class="hero-actions"><a class="btn primary" href="#/settings/vehicles/new">${icon('plus')} Add a vehicle</a></div></div>
+      <p class="hero-line">${admin ? 'Add a vehicle (a network share or a folder with its TeslaCam footage) to start.' : 'Recordings will appear after an administrator adds a vehicle.'}</p>
+      ${admin ? `<div class="hero-actions"><a class="btn primary" href="#/settings/vehicles/new">${icon('plus')} Add a vehicle</a></div>` : ''}</div>
       <div class="hero-gauge"><div class="halo"></div>${ring(0, { size: 240, stroke: 14, label: 'No storage yet' })}<div class="gauge-text"><span class="gauge-big">—</span><span class="gauge-small">no storage yet</span></div></div></section>`;
   }
   const inv = v.inventory || {};
@@ -67,7 +67,7 @@ function hero(v) {
       <div class="hero-actions">
         <a class="btn primary" href="#/footage">${icon('film')} Browse footage</a>
         <a class="btn" href="#/viewer">${icon('play')} Play latest</a>
-        <button class="btn" type="button" id="scan">${icon('refresh')} Refresh</button>
+        ${admin ? `<button class="btn" type="button" id="scan">${icon('refresh')} Refresh</button>` : ''}
       </div>
     </div>
     <div>
@@ -188,6 +188,8 @@ export default {
   topics: ['vehicles', 'inventory', 'notifications', 'bin', 'jobs'],
   async mount(ctx) {
     const { body } = ctx;
+    const admin = (await api('/api/auth/me')).role === 'admin';
+    if (!ctx.alive()) return;
     let stats = null;
     let hist = null;
     let snap = null;
@@ -204,15 +206,15 @@ export default {
     body.innerHTML = `<div id="hero"></div>
       <div class="widgets">
         <section class="widget glass" aria-labelledby="w-att"><div class="widget-head">${icon('bell')}<h2 id="w-att">Attention</h2><a class="btn sm ghost" href="#/alerts" style="margin-left:auto">All</a></div><div id="w-attention"></div></section>
-        <section class="widget glass" aria-labelledby="w-enc"><div class="widget-head">${icon('orbit')}<h2 id="w-enc">Encoder</h2></div><div id="w-encoder"></div></section>
+        ${admin ? `<section class="widget glass" aria-labelledby="w-enc"><div class="widget-head">${icon('orbit')}<h2 id="w-enc">Encoder</h2></div><div id="w-encoder"></div></section>` : ''}
         <section class="widget glass" aria-labelledby="w-days"><div class="widget-head">${icon('film')}<h2 id="w-days">Latest days</h2><a class="btn sm ghost" href="#/footage" style="margin-left:auto">Filmstrip</a></div><div id="w-days-body"><p class="loading">Loading…</p></div></section>
         <section class="widget w8 glass" aria-labelledby="w-srv"><div class="widget-head">${icon('cpu')}<h2 id="w-srv">Server</h2><span class="live on" style="margin-left:auto" title="Live"></span></div><div id="w-server"><p class="loading">Reading the server…</p></div></section>
         <section class="widget glass" aria-labelledby="w-keep"><div class="widget-head">${icon('shield')}<h2 id="w-keep">Keeping</h2></div><div id="w-keep-body"></div></section>
-        <section class="widget w12 glass" aria-labelledby="w-logs"><div class="widget-head">${icon('log')}<h2 id="w-logs">Logs</h2><span class="muted small" style="margin-left:auto">newest first</span></div><div id="w-logs-body">${logsHtml()}</div></section>
+        ${admin ? `<section class="widget w12 glass" aria-labelledby="w-logs"><div class="widget-head">${icon('log')}<h2 id="w-logs">Logs</h2><span class="muted small" style="margin-left:auto">newest first</span></div><div id="w-logs-body">${logsHtml()}</div></section>` : ''}
       </div>`;
 
     const drawHero = () => {
-      $('#hero', body).innerHTML = hero(current());
+      $('#hero', body).innerHTML = hero(current(), admin);
     };
     const drawAttention = () => { $('#w-attention', body).innerHTML = attention(stats); };
     const drawServer = () => {
@@ -317,7 +319,7 @@ export default {
             // (each part waits while text in it is highlighted)
             liveDraw($('#w-server', body), drawServer);
             liveDraw($('#w-attention', body), drawAttention);
-            liveDraw($('#w-encoder', body), drawEncoder);
+            if (admin) liveDraw($('#w-encoder', body), drawEncoder);
           }
         } catch (err) {
           // tried again on the next poll; until one answers, the widget says why
@@ -333,13 +335,13 @@ export default {
 
     drawHero();
     drawAttention();
-    drawEncoder();
+    if (admin) drawEncoder();
     drawKeep();
     loadDays();
     api('/api/stats/history?range=15m', { timeoutMs: 15000 }).then((h) => { hist = h.series || {}; if (!dead) liveDraw($('#w-server', body), drawServer); }).catch(() => { hist = {}; });
     poll();
-    setTimeout(loadLogs, 50);
-    const stopConv = follow((s) => { snap = s; if (!dead) liveDraw($('#w-encoder', body), drawEncoder); });
+    if (admin) setTimeout(loadLogs, 50);
+    const stopConv = admin && follow((s) => { snap = s; if (!dead) liveDraw($('#w-encoder', body), drawEncoder); });
 
     body.addEventListener('click', async (e) => {
       const car = e.target.closest('[data-car]');
@@ -392,7 +394,7 @@ export default {
       destroy() {
         dead = true;
         clearTimeout(pollTimer);
-        stopConv();
+        if (stopConv) stopConv();
       }
     };
   }
