@@ -144,6 +144,7 @@
 
   const state = {
     route: 'overview',
+    admin: false,
     vehicles: [],
     vehicleId: store.get('vehicle', null),
     notes: [],
@@ -820,7 +821,7 @@
     const tone = d < 7 ? 'red' : d < 30 ? 'amber' : '';
     return `${tone ? `<span class="chip ${tone}">${t}</span>` : t} <span class="muted small">at ${size(st.perDay)} a day</span>`;
   }
-  function vehicleTiles(v, at = Date.now(), all = [v], allDays = null) {
+  function vehicleTiles(v, at = Date.now(), all = [v], allDays = null, admin = false) {
     if (!v) {
       return `<div class="nd-grid nd-vgrid">${ndTile('Vehicles', 'none yet', '<p class="nd-note">Each vehicle has its own footage share (SMB) or folder. Add one in Settings to start.</p><div class="nd-actions"><a class="btn sm solid" href="#/settings">Open settings</a></div>')}</div>`;
     }
@@ -843,7 +844,7 @@
       ])
       // saved by converting, month by month (web/savingsChart.js fills it)
       + `<div data-savings-chart="${esc(v.id)}" style="margin-top:12px"></div>`
-      + '<div class="nd-actions"><button type="button" class="btn sm" id="refresh-inv">Refresh inventory</button></div>');
+      + (admin ? '<div class="nd-actions"><button type="button" class="btn sm" id="refresh-inv">Refresh inventory</button></div>' : ''));
     const free = ndTile('Free space', `last observed on ${v.name}`, `<div class="nd-big"><b>${fin(s.freeBytes) ? size(s.freeBytes) : '—'}</b><span class="muted small">free</span>${problem}</div>`
       // (no capacity known: an empty meter keeps the tile's height)
       + ndBar(used ?? 0, used > 85, used > 95)
@@ -937,9 +938,9 @@
           ${on ? `<div class="seg nd-range" role="group" aria-label="Graphs over"><button type="button" data-range="15m">15 min</button><button type="button" data-range="24h">24 h</button></div>
           <a class="btn sm" href="/api/stats/export.csv?range=24h" download title="The last 24 hours as a spreadsheet">CSV</a>` : ''}
           <label class="check small"><input type="checkbox" id="nd-toggle" data-kept${on ? ' checked' : ''}> Nerd stats</label></div></div>
-      ${vehicleTiles(current(), Date.now(), state.vehicles, state.footageDays)}
+      ${vehicleTiles(current(), Date.now(), state.vehicles, state.footageDays, state.admin)}
       ${on ? '<div class="nd-body"></div>' : ''}
-      ${logsPart()}</section>`;
+      ${state.admin ? logsPart() : ''}</section>`;
   }
 
   function drawMonitor() {
@@ -2965,7 +2966,7 @@
       document.documentElement.classList.toggle('reduce-effects', Boolean(s.appearance?.reduceEffects));
       clockPref.h24 = Boolean(s.appearance?.clock24);
       $('clock-24').checked = clockPref.h24;
-      await Promise.all([loadVehicles(), loadNotes()]);
+      await Promise.all([loadVehicles(), loadNotes(), api('/api/auth/me').then((me) => { state.admin = me.role === 'admin'; })]);
     } catch {
       // shown by render
     }

@@ -132,6 +132,8 @@ function tiles(s, hist, showAll) {
 
 export async function render(ctx) {
   const { view } = ctx;
+  const admin = (await api('/api/auth/me')).role === 'admin';
+  if (!ctx.alive()) return;
   let snap = null;
   let hist = null;
   let histAt = 0;
@@ -141,13 +143,13 @@ export async function render(ctx) {
   const logs = { all: false, lines: null, archives: null };
 
   view.innerHTML = `<div class="page">
-    <div class="page-head"><div><h1>Server &amp; logs</h1><p class="lede" id="host-line">Asking the server…</p></div>
+    <div class="page-head"><div><h1>${admin ? 'Server &amp; logs' : 'Server'}</h1><p class="lede" id="host-line">Asking the server…</p></div>
       <div class="head-actions"><div class="seg" role="group" aria-label="Graphs over"><button type="button" data-range="15m">15 min</button><button type="button" data-range="24h">24 hours</button></div>
         <a class="btn btn-sm" href="/api/stats/export.csv?range=24h" download>${icon('download')} Spreadsheet</a></div></div>
     <div id="alerts"></div>
     <div class="tiles" id="tiles"><div class="loading"><span class="spin"></span><span>Loading…</span></div></div>
     <p class="muted small" id="unlock" style="margin-top:14px"></p>
-    <section class="section card" id="logs"><div class="row-between"><div><h2>Logs</h2><p class="muted small" style="margin-top:4px">Newest first. Kept on the server in <code>logs/manager.log</code>.</p></div>
+    ${admin ? `<section class="section card" id="logs"><div class="row-between"><div><h2>Logs</h2><p class="muted small" style="margin-top:4px">Newest first. Kept on the server in <code>logs/manager.log</code>.</p></div>
       <div class="row"><div class="seg" role="group" aria-label="Which lines"><button type="button" data-logs="problems">Problems only</button><button type="button" data-logs="all">Everything</button></div>
         <button class="btn btn-sm" type="button" id="log-refresh">${icon('refresh')} Refresh</button>
         <a class="btn btn-sm" href="/api/logs/download" download>${icon('download')} Download</a>
@@ -155,7 +157,7 @@ export async function render(ctx) {
       <p class="sr-only" role="status" id="log-status"></p>
       <div class="logbox" id="log-list" style="margin-top:14px" tabindex="0" aria-label="Log lines"><div class="loading" style="padding:14px"><span class="spin"></span><span>Loading…</span></div></div>
       <details class="more" id="archives"><summary>Earlier, cleared logs</summary><div class="more-body" id="archive-list"><p class="muted small">Loading…</p></div></details>
-    </section></div>`;
+    </section>` : ''}</div>`;
 
   const $ = (sel) => view.querySelector(sel);
   const drawRange = () => view.querySelectorAll('[data-range]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.range === range)));
@@ -193,6 +195,8 @@ export async function render(ctx) {
   drawRange();
   poll();
   ctx.every(2000, poll);
+
+  if (!admin) return;
 
   // logs
   const drawLogs = () => {
