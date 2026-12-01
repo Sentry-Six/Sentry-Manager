@@ -81,7 +81,13 @@ with *Load these*, which fills the form only when you click it.
 - **Unraid user shares.** One event folder under `/mnt/user` can contain
   clips from several disks. Encoder moves the original to its backup name
   before placing the verified copy at the vacant clip name. It checks the
-  final copy before removing the backup. To keep future events together,
+  final copy before removing the backup. If another program is reading
+  the original, Unraid can keep its bytes under a temporary
+  `.fuse_hidden…` name in the event folder. Encoder checks that every extra
+  link belongs to that same original and leaves those names to Unraid.
+  The reader can finish, and Unraid frees the space when the last reader
+  closes the clip. An unexplained hard link still stops replacement.
+  To keep future events together,
   set the share's **Split level** to allow splitting through the clip group
   (`SentryClips` or `SavedClips`) and keep each dated event folder on one
   disk. For `share/SentryClips/<event>/<clip>`, choose **Automatically split

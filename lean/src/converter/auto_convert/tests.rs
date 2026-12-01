@@ -219,10 +219,12 @@ fn split_share_build_36_give_ups_convert_on_the_next_automatic_run() {
         "includedGroups":["SentryClips"], "concurrency":1, "autoConvert":true, "lanes":[{"device":"cpu","concurrency":1}]});
     let mut gave_up = Map::new();
     let mut items = Vec::new();
+    let mut readers = Vec::new();
     for minute in 0..11 {
         let name = format!("2020-01-01_00-{minute:02}-00-front.mp4");
         let source = dir.join(&name);
         fs::copy(&fixture, &source).unwrap();
+        readers.push(fs::File::open(&source).unwrap());
         let st = fs::metadata(&source).unwrap();
         let rel = format!("{event}/{name}");
         let mtime = jobstore::mtime_ms(&st);
@@ -230,8 +232,8 @@ fn split_share_build_36_give_ups_convert_on_the_next_automatic_run() {
             "eventId":"2020-01-01_00-15-00", "camera":"front", "relativePath":rel, "sourcePath":source,
             "sourceBytes":st.len(), "mtimeMs":mtime, "timestampKey":format!("2020-01-01_00-{minute:02}-00"),
             "attempts":1, "resultCode":"unsafe-owned-path", "failure":{"code":"unsafe-owned-path","retryable":false}}));
-        // Three failures in Build 36 produced this entry, without a failure code.
-        gave_up.insert(rel, json!([st.len(), mtime, 11]));
+        // Exhausted unsafe-path retries in either older revision have no reason field.
+        gave_up.insert(rel, json!([st.len(), mtime, if minute % 2 == 0 { 11 } else { 12 }]));
     }
     let data = base.path().join("data");
     let tmp = base.path().join("tmp");
@@ -270,6 +272,17 @@ fn split_share_build_36_give_ups_convert_on_the_next_automatic_run() {
     let saved: Value = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
     assert_eq!(saved["files"].as_object().unwrap().len(), 11);
     assert!(saved["gaveUp"].as_object().unwrap().is_empty());
+    if std::env::var_os("S6_TEST_FUSE_SHARE").is_some_and(|mount| dir.starts_with(mount)) {
+        let hidden = fs::read_dir(&dir).unwrap().map(Result::unwrap)
+            .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b".fuse_hidden")).count();
+        assert_eq!(hidden, 11, "all eleven old clips still belong to their readers");
+    }
+    let original = fs::read(&fixture).unwrap();
+    for mut reader in readers {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
+        assert_eq!(bytes, original, "a reader of the replaced clip retains the original bytes");
+    }
     assert_eq!(fs::read_dir(dir).unwrap().count(), 11);
     runtime.shutdown();
 }

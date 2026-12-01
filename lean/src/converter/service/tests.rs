@@ -410,6 +410,7 @@ fn crash_child_entry() {
             ("before-final", "promote-before" | "replace-before") if final_move => die(),
             ("after-final", "promote-after" | "replace-after") if final_move => die(),
             ("quarantined", "quarantined") if f.starts_with("BACKUP-") && t.starts_with(".sentry-owned-remove-") => die(),
+            ("backup-released", "removed-before-dir-sync") if f.starts_with("BACKUP-") => die(),
             ("rolled-back", "promote-before" | "replace-before") if f.starts_with("TEMP-") && t.ends_with("front.mp4") => Err(std::io::Error::from_raw_os_error(libc::EPERM)),
             _ => Ok(()),
         }
@@ -470,6 +471,10 @@ fn crash_and_recover_on(point: &str, mode: &str, network: &str, concurrency: usi
     eprintln!("kill point {point} ({mode}, {network}, {concurrency} at once)");
     let base = make_base(&format!("crash-{point}"), concurrency.max(1));
     let (names, before) = names_and_hashes(&base);
+    let mut readers = Vec::new();
+    if mode == "replace" && std::env::var_os("S6_TEST_FUSE_SHARE").is_some_and(|mount| base.starts_with(mount)) {
+        for name in &names { readers.push(fs::File::open(base.join("footage").join(EVENT).join(name)).unwrap()); }
+    }
     let died = crash(&base, point, mode, network, concurrency, no_links);
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(died.status.signal(), Some(libc::SIGKILL), "the converter died at {point}: {}", String::from_utf8_lossy(&died.stderr).chars().take(600).collect::<String>());
@@ -493,6 +498,11 @@ fn crash_and_recover_on(point: &str, mode: &str, network: &str, concurrency: usi
         c.shutdown();
         job
     };
+    for (mut reader, digest) in readers.into_iter().zip(&before) {
+        let mut original = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut original).unwrap();
+        assert_eq!(&super::super::tesla_sei::hex(&Sha256::digest(original)), digest);
+    }
     assert_recovered(&base, &job, mode, &names, &before);
     fs::remove_dir_all(&base).unwrap();
 }
@@ -558,6 +568,15 @@ fn crash_in_the_moves_of_a_replacement() {
     }
     crash_and_recover("after-final", "replace", "staging", 1);
     crash_and_recover("before-final", "replace", "direct", 1);
+}
+
+#[test]
+#[ignore = "requires LEAN_CONVERTER_JOB_FIXTURES on a scratch libfuse mount"]
+fn fuse_hidden_service_recovers_after_sigkill_with_an_external_reader() {
+    assert!(available() && fixtures().dir.starts_with(std::env::var_os("S6_TEST_FUSE_SHARE").unwrap()));
+    for point in ["backup-renamed", "before-final", "after-final", "quarantined", "backup-released"] {
+        crash_and_recover(point, "replace", "direct", 1);
+    }
 }
 
 #[test]

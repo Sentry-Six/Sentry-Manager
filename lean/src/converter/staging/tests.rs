@@ -18,6 +18,8 @@ const ITEM: &str = "item-000001";
 mod mover_tests;
 #[path = "split_share_tests.rs"]
 mod split_share_tests;
+#[path = "fuse_hidden_tests.rs"]
+mod fuse_hidden_tests;
 
 #[test]
 fn memory_bound_cleaned_publication_releases_its_capability() {
@@ -65,7 +67,11 @@ impl Drop for Env {
 }
 
 pub fn setup(tag: &str) -> Env {
-    let base = std::env::temp_dir().join(format!("lean-staging-{tag}-{}-{}", std::process::id(), new_nonce()));
+    setup_in(&std::env::temp_dir(), tag)
+}
+
+fn setup_in(parent: &Path, tag: &str) -> Env {
+    let base = parent.join(format!("lean-staging-{tag}-{}-{}", std::process::id(), new_nonce()));
     fs::create_dir_all(&base).unwrap();
     let root = fs::canonicalize(&base).unwrap();
     let temp_root = root.join("tmp/sentry-six-converter");
@@ -425,6 +431,17 @@ fn check_replacement_crashes(make_env: fn(&str) -> Env) {
 
 
 fn check_replacement_restart(env: &Env, original: &File, at: &str) -> String {
+    let result = restart_replacement(env, at);
+    let outcome = result.rsplit(':').next().unwrap();
+    if outcome == "complete" || outcome == "requeue" {
+        assert_eq!(original.metadata().unwrap().nlink(), u64::from(outcome == "requeue"), "crash {at}: original inode's remaining names");
+        let left: Vec<String> = env.names().into_iter().filter(|x| !x.starts_with("2026")).collect();
+        assert!(left.is_empty(), "crash {at} ({result}): left {left:?}");
+    }
+    result
+}
+
+fn restart_replacement(env: &Env, at: &str) -> String {
     use crate::converter::recovery::{inspect, replacement_action, ReplaceState};
     let writes = env.writes.lock().unwrap().clone();
     let (mut paths, mut arts, phase, artifact) = fold(&writes, writes.len());
@@ -490,11 +507,6 @@ fn check_replacement_restart(env: &Env, original: &File, at: &str) -> String {
         "complete" => assert_eq!(bytes, env.conversion, "crash {at}: completed with the conversion"),
         "requeue" => assert_eq!(bytes, env.original, "crash {at}: the original is back"),
         _ => assert!(bytes == env.original || bytes == env.conversion, "crash {at}: the original's name holds something else"),
-    }
-    if outcome == "complete" || outcome == "requeue" {
-        assert_eq!(original.metadata().unwrap().nlink(), u64::from(outcome == "requeue"), "crash {at}: original inode's remaining names");
-        let left: Vec<String> = env.names().into_iter().filter(|x| !x.starts_with("2026")).collect();
-        assert!(left.is_empty(), "crash {at} ({phase:?}, {outcome}): left {left:?}");
     }
     format!("{at}:{}:{outcome}", phase.unwrap_or_default())
 }
@@ -712,7 +724,7 @@ fn the_guard_of_a_backup_removal_names_the_final_files_mismatch() {
     let m = owned_meta(&b, "n-b", "owned");
     let st = fs::metadata(&fin).unwrap();
     let wrong = Expected { device: st.dev().to_string(), inode: st.ino().to_string(), size: 3, sha256: "0".repeat(64), mtime_ns: Some("7".into()) };
-    let d = refusal(env.tx.remove_exact_owned(&b, Some(&m), false, false, Some((&fin, &wrong, true)), None).err().expect("refused"));
+    let d = refusal(env.tx.remove_exact_owned(&b, Some(&m), false, false, Some(RemovalGuard::kept(&fin, &wrong, true)), None).err().expect("refused"));
     let real = st.mtime() as i128 * 1_000_000_000 + st.mtime_nsec() as i128;
     assert_eq!(d, format!("remove-exact-owned: remove guard (kept file): identity-only: mtime_ns {real} != 7 (full hash)"));
     assert!(Path::new(&b).exists(), "the backup is kept");
@@ -728,13 +740,13 @@ fn replace_over_original_names_the_name_that_is_no_longer_the_original() {
     // the backup name is a different file, not a second link of the original
     fs::write(&backup, &env.original).unwrap();
     let b = fs::metadata(&backup).unwrap();
-    let d = refusal(env.tx.replace_over_original(&cand, &env.source, &backup, &ec, false, &env.expected).err().expect("refused"));
+    let d = refusal(env.tx.replace_over_original(&cand, &env.source, &backup, &ec, false, &env.expected, None).err().expect("refused"));
     assert_eq!(d, format!("replace-over-original: replace-over before rename: backup name lstat: dev:ino {}:{} != {}:{}", b.dev(), b.ino(), env.expected.device, env.expected.inode));
     // a candidate whose recorded time is not its time now (identity-only)
     fs::remove_file(&backup).unwrap();
     fs::hard_link(&env.source, &backup).unwrap();
     let stale = Expected { mtime_ns: Some("11".into()), ..ec.clone() };
-    let d = refusal(env.tx.replace_over_original(&cand, &env.source, &backup, &stale, true, &env.expected).err().expect("refused"));
+    let d = refusal(env.tx.replace_over_original(&cand, &env.source, &backup, &stale, true, &env.expected, None).err().expect("refused"));
     assert!(d.starts_with("replace-over-original: replace-over candidate: identity-only: mtime_ns ") && d.ends_with(" != 11"), "{d}");
     assert_eq!(fs::read(&env.source).unwrap(), env.original, "nothing was replaced");
 }
