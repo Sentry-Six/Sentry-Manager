@@ -1,8 +1,24 @@
 {
   "versions": [
     {
-      "version": "2026.11-retime-proof",
+      "version": "2026.12-open-files",
       "build": "next",
+      "date": "2026-12-01",
+      "title": "Clips that another program has open",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Encoder: a clip that another program is reading during the swap, such as a media server or a viewer, no longer fails. Unraid keeps the old file hidden until that program is done with it, and the shrunk copy takes its place."
+        },
+        {
+          "type": "improvement",
+          "description": "Encoder: replacing a clip on an Unraid share now moves the original aside first, which also works when an event folder is spread across disks."
+        }
+      ]
+    },
+    {
+      "version": "2026.11-retime-proof",
+      "build": 36,
       "date": "2026-11-30",
       "title": "More damaged recordings kept as they are",
       "changes": [
