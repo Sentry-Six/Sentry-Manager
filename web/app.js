@@ -823,7 +823,7 @@
   }
   function vehicleTiles(v, at = Date.now(), all = [v], allDays = null, admin = false) {
     if (!v) {
-      return `<div class="nd-grid nd-vgrid">${ndTile('Vehicles', 'none yet', '<p class="nd-note">Each vehicle has its own footage share (SMB) or folder. Add one in Settings to start.</p><div class="nd-actions"><a class="btn sm solid" href="#/settings">Open settings</a></div>')}</div>`;
+      return `<div class="nd-grid nd-vgrid">${ndTile('Vehicles', 'none yet', admin ? '<p class="nd-note">Each vehicle has its own footage share (SMB) or folder. Add one in Settings to start.</p><div class="nd-actions"><a class="btn sm solid" href="#/settings">Open settings</a></div>' : '<p class="nd-note">Recordings will appear after an administrator adds a vehicle.</p>')}</div>`;
     }
     const s = v.share || {};
     const inv = v.inventory;
@@ -2275,12 +2275,16 @@
   };
 
   // Settings | Nodes: Nodes is Settings' own page (#/settings/nodes; #/nodes opens it there)
-  const settingsBar = (on) => `<nav class="sentry-subtabs pills" aria-label="Settings pages"><a class="pill${on === 'settings' ? ' active' : ''}" href="#/settings"${on === 'settings' ? ' aria-current="page"' : ''}>Settings</a><a class="pill${on === 'nodes' ? ' active' : ''}" href="#/settings/nodes"${on === 'nodes' ? ' aria-current="page"' : ''}>Nodes</a></nav>`;
+  const settingsBar = (on) => !state.admin ? '' : `<nav class="sentry-subtabs pills" aria-label="Settings pages"><a class="pill${on === 'settings' ? ' active' : ''}" href="#/settings"${on === 'settings' ? ' aria-current="page"' : ''}>Settings</a><a class="pill${on === 'nodes' ? ' active' : ''}" href="#/settings/nodes"${on === 'nodes' ? ' aria-current="page"' : ''}>Nodes</a></nav>`;
   pages.settings = async (sub) => {
-    if (sub === 'nodes' || sub?.startsWith('nodes/')) return pages.nodes();
+    if (sub === 'nodes' || sub?.startsWith('nodes/')) {
+      if (state.admin) return pages.nodes();
+      page.innerHTML = head('Your archive workspace', 'Settings') + '<section class="card"><h2>Helper servers are for administrators.</h2><a class="btn" href="#/settings">Back to Settings</a></section>';
+      return;
+    }
     const seq = renderSeq;
-    const editing = sub?.startsWith('vehicle/') ? sub.slice(8) : sub === 'vehicle-new' ? 'new' : null;
-    const [settings, upd, sys, sec, ui, bl, rep, work] = await Promise.all([api('/api/settings'), api('/api/updates'), api('/api/system').catch(() => null), api('/api/security').catch(() => null), api('/api/ui-packs').catch(() => null), import('/web/buildLabel.js'), api('/api/reports').catch(() => null), api('/api/settings/work-limits').catch(() => null)]);
+    const editing = state.admin && (sub?.startsWith('vehicle/') ? sub.slice(8) : sub === 'vehicle-new' ? 'new' : null);
+    const [settings, upd, sys, sec, ui, bl, rep, work] = await Promise.all([api('/api/settings'), api('/api/updates'), api('/api/system').catch(() => null), state.admin && api('/api/security').catch(() => null), api('/api/ui-packs').catch(() => null), import('/web/buildLabel.js'), state.admin && api('/api/reports').catch(() => null), state.admin && api('/api/settings/work-limits').catch(() => null)]);
     if (seq !== renderSeq) return; // the user moved on while this loaded
     state.system = sys || state.system;
     state.power = settings.power || state.power || null;
@@ -2289,12 +2293,12 @@
     const show = editing || !sections.some(([k]) => k === sub) ? 'vehicles' : sub;
     let html = head('Your archive workspace', 'Settings') + settingsBar('settings');
     html += `<nav class="set-tabs" aria-label="Settings sections">${sections.map(([k, label]) => `<button type="button" data-tab="${k}">${label}</button>`).join('')}</nav>`;
-    html += `<div class="card" data-section="vehicles"><div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><h2>Vehicles</h2><a class="btn" href="#/settings/vehicle-new">${icon('plus')} Add vehicle</a></div>
-      ${state.vehicles.length ? `<table class="table" style="margin-top:14px"><thead><tr><th>Name</th><th>Footage</th><th>Status</th><th></th></tr></thead><tbody>
+    html += `<div class="card" data-section="vehicles"><div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><h2>Vehicles</h2>${state.admin ? `<a class="btn" href="#/settings/vehicle-new">${icon('plus')} Add vehicle</a>` : ''}</div>
+      ${state.vehicles.length ? `<table class="table" style="margin-top:14px"><thead><tr><th>Name</th><th>Footage</th><th>Status</th>${state.admin ? '<th></th>' : ''}</tr></thead><tbody>
       ${state.vehicles.map((v) => `<tr><td class="words"><b>${esc(v.name)}</b><br><span class="muted small">${esc(v.timezone)}</span></td>
         <td class="small"><span class="mono">${esc(v.source.type === 'smb' ? v.source.share : v.source.path)}</span>${v.security ? `<br><span class="muted">${esc(v.security)}</span>` : ''}</td>
         <td class="small words">${v.share?.healthy ? (v.share.writable === false ? 'Read-only' : 'Connected') : esc(v.share?.lastError || 'Unavailable')}</td>
-        <td class="actions"><a class="btn sm" href="#/settings/vehicle/${esc(v.id)}">Edit</a></td></tr>`).join('')}</tbody></table>` : '<p style="margin-top:12px">No vehicles yet.</p>'}
+        ${state.admin ? `<td class="actions"><a class="btn sm" href="#/settings/vehicle/${esc(v.id)}">Edit</a></td>` : ''}</tr>`).join('')}</tbody></table>` : '<p style="margin-top:12px">No vehicles yet.</p>'}
       ${editing ? vehicleForm(editing === 'new' ? null : state.vehicles.find((v) => v.id === editing)) : ''}</div>`;
 
     // Places: Home, Work (web/placesSettings.js, the same in every interface)
@@ -2320,7 +2324,7 @@
         <dt>Data volume free</dt><dd>${bytes(sys.dataFree)}</dd>
         <dt>Server time zone</dt><dd>${esc(sys.timezone)}</dd></dl></div>`;
     }
-    if (settings.power) html += powerCard(settings.power, sys?.timezone);
+    if (settings.power && state.admin) html += powerCard(settings.power, sys?.timezone);
     // Background work (web/workLimitsSettings.js; admins only)
     if (work) html += '<div class="card" data-section="system"><h2>Background work</h2><div id="work-box" style="margin-top:12px"></div></div>';
     // Help & feedback (web/reportsSettings.js, the same in every interface; admins only)
@@ -2328,9 +2332,9 @@
     page.innerHTML = html;
     wireSettingsTabs(show, editing ? `#/settings/${sub}` : '#/settings', seq);
     wireSettings(editing);
-    if (ui) wireInterface(ui);
+    if (ui && state.admin) wireInterface(ui);
     if (sec) wireSecurity(sec);
-    if (settings.power) wirePower(settings.power);
+    if (settings.power && state.admin) wirePower(settings.power);
     if (rep && $('rep-box')) {
       const box = $('rep-box');
       import('/web/reportsSettings.js').then((m) => {
@@ -2489,13 +2493,14 @@
       <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
         <dt>Newest</dt><dd${l ? ' class="mono"' : ''}>${latest}${u.checkedAt ? ` <span class="muted">(checked ${when(u.checkedAt)})</span>` : ''}</dd></dl>
       ${u.updateAvailable ? `<div class="note green">${behind ? `${esc(behind)}.` : 'An update is available.'}</div>` : ''}
-      <div class="form-actions"><button class="btn" id="upd-check" type="button">Check now</button></div><sentry-changelog></sentry-changelog></div>`;
+      ${state.admin ? '<div class="form-actions"><button class="btn" id="upd-check" type="button">Check now</button></div>' : ''}<sentry-changelog></sentry-changelog></div>`;
   }
 
   // Settings > Interface: the built-in interface or a pack of the owner's own
   // (server/uiPacks.js), for everyone, switched without a restart.
   function interfaceCard(ui) {
     const day = (iso) => (iso ? new Date(iso).toLocaleDateString() : '');
+    if (!state.admin) return `<div class="card" data-section="interface"><h2>Interface</h2><p>${ui.original ? 'This browser is using the original interface.' : 'An administrator chooses the interface for everyone.'}</p>${ui.original ? '<a class="btn sm" href="/original?off=1">Show the chosen interface</a>' : ''}</div>`;
     return `<div class="card" data-section="interface"><h2>Interface</h2>
       <p class="muted small" style="margin-top:6px">How Sentry Six Manager looks and works for everyone who signs in. <b>Sentry Six</b> is the main interface; Daylight, Flux, Horizon and Aurora come with the app, and you can upload packs of your own. (This page is the classic interface, kept as the fallback at /original.)</p>
       ${ui.original ? `<div class="ui-original-note"><p>This browser shows the <b>original</b> interface, as you opened <span class="mono">/original</span>${ui.active ? `; everyone else sees <b>${esc(ui.packs.find((x) => x.id === ui.active)?.name || '')}</b>` : ''}.</p><a class="btn sm" href="/original?off=1">Show the chosen interface</a></div>` : ''}
@@ -2966,7 +2971,10 @@
       document.documentElement.classList.toggle('reduce-effects', Boolean(s.appearance?.reduceEffects));
       clockPref.h24 = Boolean(s.appearance?.clock24);
       $('clock-24').checked = clockPref.h24;
-      await Promise.all([loadVehicles(), loadNotes(), api('/api/auth/me').then((me) => { state.admin = me.role === 'admin'; })]);
+      await Promise.all([loadVehicles(), loadNotes(), api('/api/auth/me').then((me) => {
+        state.admin = me.role === 'admin';
+        document.querySelector('.top-checks').hidden = !state.admin;
+      })]);
     } catch {
       // shown by render
     }
