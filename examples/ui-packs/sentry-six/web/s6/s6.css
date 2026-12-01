@@ -459,7 +459,14 @@ pre {
     padding: 22px 12px;
   }
   .brand > span:last-child,
-  #nav span,
+  #nav a > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
   #nav small {
     display: none;
   }
