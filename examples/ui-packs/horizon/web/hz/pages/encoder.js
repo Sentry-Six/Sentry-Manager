@@ -47,7 +47,13 @@ const TONE = { encoding: 'cyan', discovering: 'mag', waiting: 'mag', staging: 'm
 const TACH = [60, 120, 240, 480, 960, 1920, 3840];
 
 export default {
-  async mount(el, { params, status }) {
+  async mount(el, { params, status, alive: isCurrent }) {
+    const account = await api('/api/auth/me');
+    if (!isCurrent()) return;
+    if (account.role !== 'admin') {
+      el.innerHTML = '<section class="card"><h2>Encoder setup is for administrators.</h2><a href="#/viewer">Open Viewer</a></section>';
+      return;
+    }
     let snap = null;
     let live = null;
     let enc = null;

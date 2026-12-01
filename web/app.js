@@ -1741,6 +1741,15 @@
   };
   let vehicleEncoding = null; // the Encoding per vehicle view (vehicleEncoding.js)
   pages.encoder = async () => {
+    const visit = renderSeq;
+    for (const frame of Object.values(frames)) hideFrame(frame);
+    page.innerHTML = '<p role="status">Loading Encoder…</p>';
+    const me = await api('/api/auth/me');
+    if (visit !== renderSeq) return;
+    if (me.role !== 'admin') {
+      page.innerHTML = '<section class="card"><h2>Encoder setup is for administrators.</h2><a href="#/viewer">Open Viewer</a></section>';
+      return;
+    }
     page.innerHTML = '';
     showFrame('encoder');
   };

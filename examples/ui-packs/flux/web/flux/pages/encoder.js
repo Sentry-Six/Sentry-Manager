@@ -46,7 +46,13 @@ const unwrap = (r) => {
 const STATE_TONE = { encoding: 'cyan', discovering: 'violet', waiting: 'violet', staging: 'violet', verifying: 'cyan', copying: 'cyan', replacing: 'cyan', 'writing-telemetry': 'cyan', paused: 'amber', paused_network: 'amber', completed: 'green', failed: 'red', cancelled: '' };
 
 export default {
-  async mount(el, { params }) {
+  async mount(el, { params, seq }) {
+    const me = await api('/api/auth/me');
+    if (!seq()) return;
+    if (me.role !== 'admin') {
+      el.innerHTML = '<section class="card"><h2>Encoder setup is for administrators.</h2><a href="#/viewer">Open Viewer</a></section>';
+      return;
+    }
     let snap = null;
     let live = null;
     let enc = null; // /api/stats encoder block

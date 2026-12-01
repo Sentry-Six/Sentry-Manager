@@ -36,6 +36,12 @@ export default {
   topics: ['vehicles'],
   async mount(ctx) {
     const { body } = ctx;
+    const me = await api('/api/auth/me');
+    if (!ctx.alive()) return;
+    if (me.role !== 'admin') {
+      body.innerHTML = '<section class="card"><h2>Encoder setup is for administrators.</h2><a href="#/viewer">Open Viewer</a></section>';
+      return;
+    }
     // (the Nodes page may have set a lane since this page was last open)
     form.lanes = store.get('enc-form', null)?.lanes || form.lanes;
     let snap = null;

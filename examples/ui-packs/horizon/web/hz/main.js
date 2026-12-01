@@ -118,6 +118,7 @@ bus.on('converter-state', converterState);
 let convTimer = 0;
 async function pollConverter() {
   clearTimeout(convTimer);
+  if (!app.admin) return;
   if (document.visibilityState === 'visible' && mountedId !== 'encoder') {
     const r = await conv('getCurrent');
     if (r.ok) converterState(r.value?.state || null);
@@ -272,9 +273,9 @@ async function quick() {
   const mode = window.HorizonSky?.choice || 'auto';
   const items = [
     ['play', 'Play the newest footage', '#/viewer'],
-    ['engine', 'Start a conversion', '#/encoder?new=1'],
+    ...(app.admin ? [['engine', 'Start a conversion', '#/encoder?new=1']] : []),
     ...(RUNNING.has(st) ? [['pause', 'Pause the conversion', 'pause']] : st === 'paused' || st === 'paused_network' ? [['play', 'Resume the conversion', 'resume']] : []),
-    ['refresh', v ? `Refresh ${v.name}'s inventory` : 'Refresh the inventory', 'scan'],
+    ...(app.admin && v ? [['refresh', `Refresh ${v.name}'s inventory`, 'scan']] : []),
     ['check', 'Mark every notification read', 'read'],
     ['film', 'Footage track list', '#/footage'],
     ['gear', 'Interface and background', '#/settings/interface']
@@ -358,7 +359,8 @@ qs('#hz-dlg').addEventListener('click', (e) => { if (e.target.id === 'hz-dlg') e
     document.documentElement.classList.toggle('calm-ui', Boolean(s.appearance?.reduceEffects));
     clockPref.h24 = Boolean(s.appearance?.clock24);
   }, () => { /* pages show errors */ });
-  await Promise.all([settings, loadCars().catch(() => {}), loadNotes().catch(() => {})]);
+  const account = api('/api/auth/me').then((me) => { app.admin = me.role === 'admin'; }, () => {});
+  await Promise.all([account, settings, loadCars().catch(() => {}), loadNotes().catch(() => {})]);
   drawCarPick();
   drawNoteBadge();
   render();
