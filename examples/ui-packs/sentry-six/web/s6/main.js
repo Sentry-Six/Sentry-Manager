@@ -92,7 +92,7 @@ export function selectVehicle(id) {
 export const pages = {};
 // quiet: a redraw after a live update; the page on screen stays until the new
 // one is ready, and stays as it is when the server can't be reached
-export async function render(vehicleChanged = false, { quiet = false } = {}) {
+export async function render(vehicleChanged = false, { quiet = false, focusExpert = false } = {}) {
   const ticket = ++seq;
   // nothing finished to keep (a first load, or one still on its way): draw as usual
   if (!shown) quiet = false;
@@ -137,17 +137,6 @@ export async function render(vehicleChanged = false, { quiet = false } = {}) {
   const header = document.getElementById('page-actions');
   header.replaceChildren();
   header.onclick = null;
-  if (key === 'encoder') {
-    header.innerHTML = `<label class="encoder-expert"><span>Expert</span><input id="encoder-expert" class="toggle-switch" type="checkbox" role="switch" aria-label="Expert" ${encoderExpert ? 'checked' : ''}></label>`;
-    header.querySelector('input').onchange = (e) => {
-      encoderExpert = e.target.checked;
-      try {
-        localStorage.setItem('s6-encoder-expert', encoderExpert ? '1' : '0');
-      } catch {}
-      render();
-      document.getElementById('encoder-expert')?.focus();
-    };
-  }
   const mount = document.createElement('div');
   mount.hidden = quiet;
   page.append(mount);
@@ -157,6 +146,22 @@ export async function render(vehicleChanged = false, { quiet = false } = {}) {
       selectVehicle(q.get('vehicle'));
     const owner = scope(() => [current()?.id], { alive: () => ticket === seq });
     renderScope = owner;
+    if (key === 'encoder') {
+      const me = await owner.api('/api/auth/me');
+      if (me.role !== 'admin') {
+        mount.innerHTML = '<section class="card"><h2>Encoder setup is for administrators.</h2><p>You can watch recordings in the Viewer.</p><a class="btn" href="#/viewer">Open Viewer</a></section>';
+        return;
+      }
+      header.innerHTML = `<label class="encoder-expert"><span>Expert</span><input id="encoder-expert" class="toggle-switch" type="checkbox" role="switch" aria-label="Expert" ${encoderExpert ? 'checked' : ''}></label>`;
+      if (focusExpert) header.querySelector('input').focus();
+      header.querySelector('input').onchange = (e) => {
+        encoderExpert = e.target.checked;
+        try {
+          localStorage.setItem('s6-encoder-expert', encoderExpert ? '1' : '0');
+        } catch {}
+        render(false, { focusExpert: true });
+      };
+    }
     if (key === 'viewer' || (key === 'encoder' && encoderExpert)) {
       showStudio(
         key,
