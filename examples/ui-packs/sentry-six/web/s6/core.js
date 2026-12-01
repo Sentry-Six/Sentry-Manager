@@ -132,6 +132,7 @@ export function confirmDialog({ title, body, ok = 'Confirm', danger = false, onC
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve(false);
     const dlg = document.createElement('dialog');
+    dlg.setAttribute('aria-label', title);
     dlg.innerHTML = `<form method="dialog"><h2>${esc(title)}</h2><div>${body}</div><footer><button value="cancel" type="button">Cancel</button><button value="ok" class="${danger ? 'danger' : 'primary'}">${esc(ok)}</button></footer></form>`;
     document.body.append(dlg);
     dlg.querySelector('[value=cancel]').onclick = () => dlg.close('cancel');
@@ -166,7 +167,8 @@ export async function confirmPassword({ signal, check = () => {} } = {}) {
 export function sheet(el, { anchor, popover = false, label } = {}) {
   const dlg = document.createElement('dialog');
   dlg.className = 'sheet';
-  if (label) dlg.setAttribute('aria-label', label);
+  const name = label || el.querySelector('h2, h3')?.textContent.trim() || anchor?.getAttribute('aria-label') || anchor?.textContent.trim();
+  if (name) dlg.setAttribute('aria-label', name);
   const close = document.createElement('button');
   close.textContent = 'Close';
   close.onclick = () => dlg.close();
