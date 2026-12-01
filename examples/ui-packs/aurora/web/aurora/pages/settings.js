@@ -14,7 +14,7 @@ const SECTIONS = [
   ['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'pin'], ['account', 'Account', 'key'], ['interface', 'Interface', 'sparkle'], ['updates', 'Updates', 'download'],
   ['security', 'Security', 'lock'], ['system', 'System', 'cpu'], ['power', 'Electricity', 'bolt'], ['nodes', 'Nodes', 'nodes'], ['help', 'Help & feedback', 'chat']
 ];
-// Help & feedback is for admins only (a watch-only account does not see it, and /api/reports refuses it)
+// Server administration sections ask for resources only an administrator can read.
 const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
 const WEEK = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [0, 'Sun']];
 const MAX_RATES = 12;
@@ -29,9 +29,11 @@ export default {
   topics: ['vehicles'],
   async mount(ctx) {
     const { body, params } = ctx;
-    const shown = (await isAdmin()) ? SECTIONS : SECTIONS.filter(([k]) => k !== 'help');
+    const admin = await isAdmin();
+    const shown = admin ? SECTIONS : SECTIONS.filter(([k]) => !['nodes', 'security', 'help'].includes(k));
     const section = shown.some(([k]) => k === params[0]) ? params[0] : 'vehicles';
-    const sub = params[1] || null;
+    if (!ctx.alive()) return;
+    const sub = section === 'vehicles' && !admin ? null : params[1] || null;
     let dead = false;
     let inner = null; // the Nodes page, when that section shows
     if (section === 'nodes') document.title = 'Nodes · Settings · Sentry Six Manager';
@@ -40,7 +42,7 @@ export default {
     const draw = async () => {
       try {
         if (section === 'nodes') inner = await nodesPage.mount({ ...ctx, body: box, params: [] });
-        else await SECTION[section](box, sub, ctx);
+        else await SECTION[section](box, sub, { ...ctx, admin });
       } catch (err) {
         if (dead) return;
         box.innerHTML = `<div class="note bad"><p>${esc(err.message)}</p><button class="btn" type="button" data-retry>Try again</button></div>`;
@@ -92,7 +94,7 @@ function vehicleForm(v, sys) {
   </form>`;
 }
 
-async function vehicles(box, sub) {
+async function vehicles(box, sub, { admin }) {
   const sys = state.system || await api('/api/system').catch(() => null);
   state.system = sys;
   const editing = sub === 'new' ? 'new' : sub ? state.vehicles.find((v) => v.id === sub) || null : null;
@@ -102,11 +104,11 @@ async function vehicles(box, sub) {
     return `<div class="veh-row"><span class="orb">${icon('car')}</span><div style="min-width:0"><b>${esc(v.name)}</b> <span class="muted small">${esc(v.timezone)}</span><br>
       <span class="small mono" style="overflow-wrap:anywhere">${esc(v.source.type === 'smb' ? v.source.share : v.source.path)}</span><br>
       <span class="small"><span class="dot ${ok ? (s.writable === false ? 'warn' : 'ok') : 'bad'}"></span> ${ok ? (s.writable === false ? 'Read-only' : 'Connected') : esc(s?.lastError || 'Unavailable')}${v.security ? ` · ${esc(v.security)}` : ''}${fin(s?.freeBytes) ? ` · ${bytes(s.freeBytes)} free` : ''}</span>${s?.warning ? `<br><span class="muted tiny">${esc(s.warning)}</span>` : ''}</div>
-      <div class="row">${v.source.type === 'smb' ? `<button class="btn sm" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Reconnect</button>` : ''}<a class="btn sm" href="#/settings/vehicles/${encodeURIComponent(v.id)}">Edit</a></div></div>`;
+      ${admin ? `<div class="row">${v.source.type === 'smb' ? `<button class="btn sm" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Reconnect</button>` : ''}<a class="btn sm" href="#/settings/vehicles/${encodeURIComponent(v.id)}">Edit</a></div>` : ''}</div>`;
   }).join('');
   box.innerHTML = `${editing !== null || sub === 'new' ? vehicleForm(editing === 'new' ? null : editing, sys) : ''}
-    <section class="panel"><div class="panel-head"><h2>Vehicles</h2><a class="btn primary" href="#/settings/vehicles/new">${icon('plus')} Add vehicle</a></div>
-      ${state.vehicles.length ? `<div class="veh-list">${list}</div>` : empty('No vehicles yet', 'Add the share or folder where a car’s TeslaCam footage is.')}</section>`;
+    <section class="panel"><div class="panel-head"><h2>Vehicles</h2>${admin ? `<a class="btn primary" href="#/settings/vehicles/new">${icon('plus')} Add vehicle</a>` : ''}</div>
+      ${state.vehicles.length ? `<div class="veh-list">${list}</div>` : empty('No vehicles yet', admin ? 'Add the share or folder where a car’s TeslaCam footage is.' : 'Recordings will appear after an administrator adds a vehicle.')}</section>`;
   if (sub && editing === null && sub !== 'new') toast('That vehicle no longer exists.', 'bad');
 
   box.querySelectorAll('[data-reconnect]').forEach((b) => b.addEventListener('click', async () => {
@@ -116,7 +118,7 @@ async function vehicles(box, sub) {
       toast(out.share?.healthy ? 'Connected.' : (out.share?.lastError || 'Still not reachable.'), out.share?.healthy ? 'ok' : 'bad');
       await loadVehicles();
     } catch (err) { toast(err.message, 'bad'); }
-    vehicles(box, sub);
+    vehicles(box, sub, { admin });
   }));
   const form = $('#veh', box);
   if (!form) return;

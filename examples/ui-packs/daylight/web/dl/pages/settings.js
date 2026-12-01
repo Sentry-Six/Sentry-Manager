@@ -14,16 +14,18 @@ const SECTIONS = [
   ['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'map'], ['account', 'Account', 'key'], ['look', 'Look', 'palette'], ['interface', 'Interface', 'grid'],
   ['security', 'Security', 'lock'], ['updates', 'Updates', 'download'], ['system', 'System & power', 'server'], ['nodes', 'Helper servers', 'nodes'], ['help', 'Help & feedback', 'chat']
 ];
-// Help & feedback is for admins only (a watch-only account does not see it, and /api/reports refuses it)
+// Server administration sections ask for resources only an administrator can read.
 const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
 
 export async function render(ctx) {
   const { view, params } = ctx;
-  const shown = (await isAdmin()) ? SECTIONS : SECTIONS.filter(([k]) => k !== 'help');
+  const admin = await isAdmin();
+  const shown = admin ? SECTIONS : SECTIONS.filter(([k]) => !['nodes', 'security', 'help'].includes(k));
   // left while asking: the shared view is the next page's now
   if (!ctx.alive()) return undefined;
   let section = params[0] || 'vehicles';
-  if (section === 'add-vehicle' || section === 'vehicle') { /* vehicle pages */ } else if (!shown.some(([k]) => k === section)) section = 'vehicles';
+  const editing = section === 'add-vehicle' || section === 'vehicle';
+  if (!(admin && editing) && !shown.some(([k]) => k === section)) section = 'vehicles';
   const navKey = section === 'add-vehicle' || section === 'vehicle' ? 'vehicles' : section;
   view.innerHTML = `<div class="page">
     <div class="page-head"><div><h1>Settings</h1></div><div class="head-actions"><button class="btn btn-ghost" type="button" id="signout">${icon('logout')} Sign out</button></div></div>
@@ -33,7 +35,7 @@ export async function render(ctx) {
   // keep the chosen tab in view on phones
   view.querySelector('.settings-nav a.active')?.scrollIntoView({ block: 'nearest', inline: 'center' });
   const el = view.querySelector('#section');
-  const sub = { el, ctx };
+  const sub = { el, ctx, admin };
   const show = () => {
     if (section === 'vehicles') return vehicles(sub);
     if (section === 'add-vehicle') return addVehicle(sub);
@@ -69,10 +71,10 @@ export async function render(ctx) {
 
 // ---------- vehicles ----------
 const sourceText = (v) => (v.source.type === 'smb' ? v.source.share : v.source.path);
-async function vehicles({ el, ctx }) {
+async function vehicles({ el, ctx, admin }) {
   const draw = () => {
     el.innerHTML = `<div class="row-between" style="margin-bottom:16px"><div><h2>Vehicles</h2><p class="muted" style="margin-top:4px">Each vehicle has its own footage: a network share (like a NAS or TeslaUSB) or a folder on this server.</p></div>
-      <a class="btn btn-primary" href="#/settings/add-vehicle">${icon('plus')} Add a vehicle</a></div>
+      ${admin ? `<a class="btn btn-primary" href="#/settings/add-vehicle">${icon('plus')} Add a vehicle</a>` : ''}</div>
       ${state.vehicles.length ? `<div class="stack">${state.vehicles.map((v) => {
         const h = shareHealth(v);
         return `<div class="card"><div class="row-between"><div class="row"><span class="status-icon" style="width:46px;height:46px;border-radius:14px;display:grid;place-items:center;background:var(--surface-2)">${icon('car')}</span>
@@ -80,8 +82,8 @@ async function vehicles({ el, ctx }) {
           ${h.detail ? `<p class="small" style="margin-top:10px;color:var(--${h.tone === 'bad' ? 'bad' : 'warn'})">${esc(h.detail)}</p>` : ''}
           ${v.share?.warning ? details('Something to know', `<p class="small">${esc(v.share.warning)}</p>`) : ''}
           ${details('More details', kv([['Footage', `<span class="mono">${esc(sourceText(v))}</span>`], ['Connection', v.security ? esc(v.security) : v.source.type === 'path' ? 'A folder on this server' : ''], ['Free space', fin(v.share?.freeBytes) ? `${bytes(v.share.freeBytes)} of ${bytes(v.share.totalBytes)}` : ''], ['Inside the server', `<span class="mono">${esc(v.root)}</span>`]]))}
-          <div class="actions"><a class="btn btn-sm" href="#/settings/vehicle/${enc(v.id)}">Edit</a>${v.source.type === 'smb' || !h.ok ? `<button class="btn btn-ghost btn-sm" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Reconnect</button>` : ''}</div></div>`;
-      }).join('')}</div>` : emptyState({ art: 'car', title: 'No vehicles yet', text: 'Add your Tesla to start looking after its footage.', action: '<a class="btn btn-primary" href="#/settings/add-vehicle">Add my vehicle</a>' })}`;
+          ${admin ? `<div class="actions"><a class="btn btn-sm" href="#/settings/vehicle/${enc(v.id)}">Edit</a>${v.source.type === 'smb' || !h.ok ? `<button class="btn btn-ghost btn-sm" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Reconnect</button>` : ''}</div>` : ''}</div>`;
+      }).join('')}</div>` : emptyState({ art: 'car', title: 'No vehicles yet', text: admin ? 'Add your Tesla to start looking after its footage.' : 'Recordings will appear after an administrator adds a vehicle.', action: admin ? '<a class="btn btn-primary" href="#/settings/add-vehicle">Add my vehicle</a>' : '' })}`;
     el.querySelectorAll('[data-reconnect]').forEach((b) => {
       b.onclick = () => busy(b, async () => {
         try {
