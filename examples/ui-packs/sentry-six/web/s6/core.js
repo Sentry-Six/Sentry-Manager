@@ -102,7 +102,8 @@ export async function api(path, { method, body, check = () => {}, timeout, ...re
   }
   check();
   rest.signal?.throwIfAborted();
-  if (res.status === 401 && !path.startsWith('/api/auth/')) location.href = '/login';
+  if (res.status === 401 && !path.startsWith('/api/auth/'))
+    location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash);
   if (res.status === 403 && data.code === 'CONFIRM_PASSWORD' && !retried) {
     if (!(await confirmPassword({ signal: rest.signal, check })))
       throw new DOMException('Cancelled', 'AbortError');
