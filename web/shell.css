@@ -87,7 +87,8 @@ p { margin: 0; }
 .app.collapsed .nav a, .app.collapsed .collapse, .app.collapsed .brand { justify-content: center; padding-left: 0; padding-right: 0; }
 .app.collapsed .collapse .i { transform: rotate(180deg); }
 
-.main { padding: 22px 32px 64px 48px; min-width: 0; }
+.main { padding: 22px 32px 64px 48px; min-width: 0; overflow-wrap: anywhere; }
+.pill, .main select { max-width: 100%; }
 .topbar { display: flex; justify-content: space-between; align-items: center; color: var(--text-2); margin-bottom: 40px; font-size: 14px; }
 .top-checks { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px 18px; }
 .crumb { color: var(--text-2); }
@@ -249,8 +250,6 @@ details.more p { margin-top: 10px; color: var(--text-2); max-width: 760px; }
 .table td { padding: 12px; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
 .table tr:last-child td { border-bottom: 0; }
 .table .actions { text-align: right; white-space: nowrap; }
-/* short words (a name, a status) stay whole even beside a long path */
-.table td.words { overflow-wrap: break-word; }
 .table .actions .btn + .btn { margin-left: 8px; }
 
 /* forms */

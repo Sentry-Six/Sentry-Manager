@@ -372,6 +372,8 @@ text.tk-hot { fill: #ffb3c2; }
 .m-v { font: 800 19px var(--mono); }
 .m-s { overflow-wrap: anywhere; }
 #d-alerts { display: grid; gap: 8px; margin-top: 12px; }
+.view { overflow-wrap: anywhere; }
+.view select { max-width: 100%; }
 .carcard, .fs, .gpu { display: grid; gap: 7px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); }
 .carcard:last-child, .fs:last-child, .gpu:last-child { border-bottom: 0; }
 .carcard .row, .fs .row { justify-content: space-between; }

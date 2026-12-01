@@ -77,6 +77,8 @@ body { overflow-x: hidden; }
 
 /* ---------- page ---------- */
 .page { padding: 20px max(22px, env(safe-area-inset-right)) max(40px, env(safe-area-inset-bottom)) 22px; min-width: 0; outline: none; }
+.page { overflow-wrap: anywhere; }
+.page select { max-width: 100%; }
 .phead { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
 .phead > div:first-child { min-width: 0; }
 .phead h1 { font-size: 22px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

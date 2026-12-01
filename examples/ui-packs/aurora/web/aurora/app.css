@@ -292,6 +292,9 @@ kbd { font-family: var(--mono); font-size: 13px; padding: 2px 7px; border-radius
 .gauge-legend { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; font-size: 13px; color: var(--ink-2); margin-top: 6px; }
 .gauge-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
 .ring-inner .ring-fill { stroke: var(--au-violet); filter: drop-shadow(0 0 6px rgba(155, 125, 255, .6)); }
+.win { overflow-wrap: anywhere; }
+.car-pill, .veh-pick { max-width: 100%; }
+.win select { max-width: 100%; }
 .hero-cars { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
 .car-pill { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 16px; border-radius: 999px; border: 1px solid var(--line-2); background: rgba(255, 255, 255, .05); color: var(--ink); cursor: pointer; font: 500 14px var(--font); }
 .car-pill.on { border-color: rgba(94, 242, 184, .55); background: rgba(94, 242, 184, .12); }
