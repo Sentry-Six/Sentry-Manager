@@ -24,7 +24,7 @@ const CSS = `
 .sentry-health .sh-group{margin-top:6px;font-weight:700;font-size:12px;letter-spacing:.05em;text-transform:uppercase;opacity:.75}
 .sentry-health .sh-check{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;padding:7px 0;border-top:1px solid rgba(127,127,127,.2)}
 .sentry-health .sh-chip{grid-row:span 3;align-self:start;min-width:44px;text-align:center;font-size:11px;font-weight:800;letter-spacing:.04em;padding:2px 6px;border-radius:5px;color:#fff}
-.sentry-health .sh-ok{background:#1f8a4c}.sentry-health .sh-warn{background:#b7791f}.sentry-health .sh-bad{background:#c0392b}.sentry-health .sh-skip{background:#6b7280}
+.sentry-health .sh-ok{background:#1b7942}.sentry-health .sh-warn{background:#976019}.sentry-health .sh-bad{background:#c0392b}.sentry-health .sh-skip{background:#6b7280}
 .sentry-health .sh-detail{opacity:.8;overflow-wrap:anywhere}
 .sentry-health .sh-hint{font-size:13px;opacity:.85}
 .sentry-health table{border-collapse:collapse;width:100%}
