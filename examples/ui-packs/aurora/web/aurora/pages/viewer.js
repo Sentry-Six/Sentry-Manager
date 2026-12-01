@@ -469,7 +469,7 @@ export default {
     }
     let clipSeq = 0;
     let pauses = 0; // a pause while a clip change waits for its cameras keeps it paused
-    function loadClip(i, at = 0, autoplay = playing) {
+    function loadClip(i, at = 0, autoplay = playing, eventOffset = null) {
       const mine = ++clipSeq;
       const pausedBefore = pauses; // (a pause from here on keeps it paused)
       index = Math.max(0, Math.min(clips.length - 1, i));
@@ -499,8 +499,10 @@ export default {
       const start = () => {
         // (a camera already there is not sent a seek: even one to where it is
         // throws its decoded frames away, about half a second for six)
+        // A shortened recording can end before the event in its metadata.
+        const startAt = eventOffset !== null && eventOffset > vids[master].duration ? 0 : Math.max(0, at);
         for (const k of camsHere()) {
-          try { if (Math.abs(vids[k].currentTime - Math.max(0, at)) > 0.01) vids[k].currentTime = Math.max(0, at); } catch { /* not ready */ }
+          try { if (Math.abs(vids[k].currentTime - startAt) > 0.01) vids[k].currentTime = startAt; } catch { /* not ready */ }
         }
         scrubber.release(CAMS.map((k) => vids[k]));
         // the next clip loads in this one's last seconds (camSync.clipAhead)
@@ -612,7 +614,8 @@ export default {
       s.setAttribute('aria-valuetext', `${clock(pos)} of ${clock(tot)}`);
       // hundreds of clips (a whole day): no dividers, which would fill the track
       const dividers = clips.length > 1 && clips.length <= (q('#track').clientWidth || 800) / 6;
-      const marks = clips.length > 1 || events.length ? `${(dividers ? clips.slice(1) : []).map((c, i) => `<span class="scrub-clip" style="left:${((offsetOf(i + 1) / tot) * 100).toFixed(2)}%"></span>`).join('')}${events.map((e) => `<span class="scrub-event" title="Event" style="left:${(((offsetOf(e.clip) + e.offset) / tot) * 100).toFixed(2)}%"></span>`).join('')}` : '';
+      const recordedEvents = events.filter((e) => e.offset <= durations[e.clip]);
+      const marks = clips.length > 1 || recordedEvents.length ? `${(dividers ? clips.slice(1) : []).map((c, i) => `<span class="scrub-clip" style="left:${((offsetOf(i + 1) / tot) * 100).toFixed(2)}%"></span>`).join('')}${recordedEvents.map((e) => `<span class="scrub-event" title="Event" style="left:${(((offsetOf(e.clip) + e.offset) / tot) * 100).toFixed(2)}%"></span>`).join('')}` : '';
       if (marks !== drawnMarks) {
         $$('.scrub-clip, .scrub-event', ctrlEl).forEach((x) => x.remove());
         q('#track').insertAdjacentHTML('beforeend', marks);
@@ -927,7 +930,7 @@ export default {
       const [atClip, atSec] = String(query?.get('at') || '').split('~');
       const atIdx = atClip ? clips.findIndex((c) => c.key === atClip) : -1;
       if (atIdx >= 0) loadClip(atIdx, Math.max(0, (Number(atSec) || 0) - 3), query?.get('autoplay') === '1');
-      else if (ev && recId) loadClip(ev.clip, Math.max(0, ev.offset - 8), false);
+      else if (ev && recId) loadClip(ev.clip, Math.max(0, ev.offset - 8), false, ev.offset);
       else loadClip(0, 0, false);
       moments.load(v.id, day || clips[0]?.key.slice(0, 10));
       paintPlay();
