@@ -163,9 +163,10 @@ export async function confirmPassword({ signal, check = () => {} } = {}) {
   signal?.throwIfAborted();
   return true;
 }
-export function sheet(el, { anchor, popover = false } = {}) {
+export function sheet(el, { anchor, popover = false, label } = {}) {
   const dlg = document.createElement('dialog');
   dlg.className = 'sheet';
+  if (label) dlg.setAttribute('aria-label', label);
   const close = document.createElement('button');
   close.textContent = 'Close';
   close.onclick = () => dlg.close();
