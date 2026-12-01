@@ -632,7 +632,7 @@ impl Auto {
             let rel = item["relativePath"].as_str().unwrap_or("").to_string();
             let (state, code) = (item["state"].as_str().unwrap_or(""), item["resultCode"].as_str().unwrap_or(""));
             // Deferred eligibility is temporary, not a handled or failed clip.
-            if (state == "skipped" && ["auto-deferred", "folder-not-writable"].contains(&code)) || code == "publication-artifact-changed" {
+            if (state == "skipped" && ["auto-deferred", "folder-not-writable", "clip-in-use"].contains(&code)) || code == "publication-artifact-changed" {
                 continue;
             }
             // (the stat outside the lock)
@@ -829,7 +829,7 @@ impl Auto {
                     Ok(resumed) => Self::note_source(&mut self.lock(), &root, json!({
                         "blocked":false, "folderAccess":resumed["folderWarning"], "error":null
                     })),
-                    Err(e) if e.is("FOLDERS_NOT_WRITABLE") => {
+                    Err(e) if e.is("FOLDERS_NOT_WRITABLE") || e.is("REPLACEMENT_STORAGE_UNSAFE") => {
                         let report = super::folder_access::cached(&job["config"]);
                         Self::note_source(&mut self.lock(), &root, json!({"blocked":true, "folderAccess":report, "error":null}));
                     }
@@ -1035,8 +1035,9 @@ impl Auto {
             };
             if let Some(check)=&self.o.folder_check {
                 let report=check(&config);
-                Self::note_source(&mut self.lock(), &root, json!({"folderAccess":report, "blocked":report.root_blocked, "error":null}));
-                if report.root_blocked {
+                let blocked = report.root_blocked || report.storage_refusal().is_some();
+                Self::note_source(&mut self.lock(), &root, json!({"folderAccess":report, "blocked":blocked, "error":null}));
+                if blocked {
                     let mut s=self.lock();s.status["pending"].as_object_mut().unwrap().shift_remove(&root);
                     self.defer_catch_up(&mut s,&root);continue;
                 }
@@ -1090,7 +1091,7 @@ impl Auto {
                 self.changed();
                 true
             }
-            Err(e) if e.is("FOLDERS_NOT_WRITABLE") => {
+            Err(e) if e.is("FOLDERS_NOT_WRITABLE") || e.is("REPLACEMENT_STORAGE_UNSAFE") => {
                 let report=super::folder_access::cached(config);
                 let mut s=self.lock();Self::note_source(&mut s,root,json!({"blocked":true,"folderAccess":report,"error":null}));
                 s.status["pending"].as_object_mut().unwrap().shift_remove(root);self.defer_catch_up(&mut s,root);false

@@ -138,7 +138,7 @@ fn fuse_hidden_spelling_does_not_authorize_a_foreign_hard_link() {
     }
 }
 
-fn with_hook<T>(hook: owned::TestHook, run: impl FnOnce() -> T) -> T {
+pub(super) fn with_hook<T>(hook: owned::TestHook, run: impl FnOnce() -> T) -> T {
     let _lock = OWNED_HOOK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let _serial = owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     struct Reset;
@@ -146,7 +146,10 @@ fn with_hook<T>(hook: owned::TestHook, run: impl FnOnce() -> T) -> T {
         fn drop(&mut self) { *owned::TEST_HOOK.write().unwrap() = None; }
     }
     let _reset = Reset;
-    *owned::TEST_HOOK.write().unwrap() = Some(hook);
+    let owner = std::thread::current().id();
+    *owned::TEST_HOOK.write().unwrap() = Some(Arc::new(move |step, from, to| {
+        if std::thread::current().id() == owner { hook(step, from, to) } else { Ok(()) }
+    }));
     run()
 }
 

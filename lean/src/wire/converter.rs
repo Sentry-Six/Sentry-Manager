@@ -232,8 +232,8 @@ fn slim(s: &Value) -> Value {
     // (the fields but the clip list, in their order)
     let mut out: Map<String, Value> = m.iter().map(|(k, v)| (k.clone(), if k == "items" && items.is_some() { json!([]) } else { v.clone() })).collect();
     if let Some(items) = items {
-        let (kept, waiting) = crate::converter::service::kept_and_waiting(items);
-        slim_counts(&mut out, ClipCounts { videos: clip_counts(items.iter()), kept, waiting });
+        let (kept, waiting, in_use) = crate::converter::service::kept_and_waiting(items);
+        slim_counts(&mut out, ClipCounts { videos: clip_counts(items.iter()), kept, waiting, in_use });
     }
     Value::Object(out)
 }
@@ -251,10 +251,11 @@ fn slim_snap(snap: &crate::converter::service::Snap) -> Value {
 
 /// the counts slim keeps of a job's clips (counts and job_progress of the full job)
 fn slim_counts(out: &mut Map<String, Value>, counts: ClipCounts) {
-    let ClipCounts { videos: (converted, skipped, failed), kept, waiting } = counts;
+    let ClipCounts { videos: (converted, skipped, failed), kept, waiting, in_use } = counts;
     out.insert("itemCounts".into(), json!({ "converted": converted, "skipped": skipped, "failed": failed }));
     out.insert("progressClips".into(), json!(converted as f64));
     if !kept.is_empty() { out.insert("itemKeptCounts".into(), json!(kept)); }
+    if in_use > 0 { out.insert("itemInUseCount".into(), json!(in_use)); }
     if waiting > 0 { out.insert("itemFolderWaitCount".into(), json!(waiting)); }
 }
 
@@ -381,12 +382,14 @@ fn activity_result(s: &Value, previous: &Value, energy: Option<Value>) -> Value 
     let mut result = previous.as_object().cloned().unwrap_or_default();
     result.remove("itemKeptCounts");
     result.remove("itemFolderWaitCount");
+    result.remove("itemInUseCount");
     if let Some(items) = s["items"].as_array().filter(|a| !a.is_empty()) {
-        let (kept, waiting) = crate::converter::service::kept_and_waiting(items);
+        let (kept, waiting, in_use) = crate::converter::service::kept_and_waiting(items);
+        if in_use > 0 { result.insert("itemInUseCount".into(), json!(in_use)); }
         if !kept.is_empty() { result.insert("itemKeptCounts".into(), json!(kept)); }
         if waiting > 0 { result.insert("itemFolderWaitCount".into(), json!(waiting)); }
     } else {
-        for k in ["itemKeptCounts", "itemFolderWaitCount"] {
+        for k in ["itemKeptCounts", "itemFolderWaitCount", "itemInUseCount"] {
             if let Some(v) = s.get(k) { result.insert(k.into(), v.clone()); }
         }
     }

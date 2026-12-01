@@ -168,6 +168,10 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
     // queries neither create probe files nor change directory mtimes.
     for (n,config) in ctx.converter_folders().iter().enumerate() {
         let report=crate::converter::folder_access::scan(config);
+        if let Some(storage) = &report.storage {
+            out.push(check(&format!("converter-storage-{n}"), "Video", "Saving shrunk clips",
+                if storage.blocked { "warn" } else { "ok" }, &storage.message, ""));
+        }
         let unreadable=report.roots.iter().any(|r|r.unreadable.count>0);
         if !report.has_warning() && !unreadable {continue;}
         out.push(check(&format!("converter-folders-{n}"),"Video","Shrinking folder permissions",

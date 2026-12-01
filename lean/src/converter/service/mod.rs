@@ -454,6 +454,7 @@ pub(crate) fn kept_reason(item: &Value) -> Option<&'static str> {
 pub(crate) enum ClipDisposition {
     Kept(&'static str),
     FolderWait,
+    InUse,
     Other,
 }
 
@@ -461,29 +462,34 @@ impl ClipDisposition {
     pub(crate) fn of(item: &Value) -> Self {
         if let Some(reason) = kept_reason(item) {
             Self::Kept(reason)
-        } else if item["kind"] != "asset" && item["state"] == "skipped" && item["resultCode"] == "folder-not-writable" {
-            Self::FolderWait
+        } else if item["kind"] != "asset" && item["state"] == "skipped" {
+            match item["resultCode"].as_str() {
+                Some("folder-not-writable") => Self::FolderWait,
+                Some("clip-in-use") => Self::InUse,
+                _ => Self::Other,
+            }
         } else {
             Self::Other
         }
     }
 
-    fn count(self, kept: &mut BTreeMap<&'static str, usize>, waiting: &mut usize) {
+    fn count(self, kept: &mut BTreeMap<&'static str, usize>, waiting: &mut usize, in_use: &mut usize) {
         match self {
             Self::Kept(reason) => *kept.entry(reason).or_default() += 1,
             Self::FolderWait => *waiting += 1,
+            Self::InUse => *in_use += 1,
             Self::Other => {}
         }
     }
 }
 
-pub(crate) fn kept_and_waiting<'a>(items: impl IntoIterator<Item = &'a Value>) -> (BTreeMap<&'static str, usize>, usize) {
+pub(crate) fn kept_and_waiting<'a>(items: impl IntoIterator<Item = &'a Value>) -> (BTreeMap<&'static str, usize>, usize, usize) {
     let mut kept = BTreeMap::new();
-    let mut waiting = 0;
+    let (mut waiting, mut in_use) = (0, 0);
     for item in items {
-        ClipDisposition::of(item).count(&mut kept, &mut waiting);
+        ClipDisposition::of(item).count(&mut kept, &mut waiting, &mut in_use);
     }
-    (kept, waiting)
+    (kept, waiting, in_use)
 }
 
 fn carries_private(item: &Value, key: &str) -> bool {
@@ -636,6 +642,7 @@ pub(crate) struct ClipCounts {
     pub videos: (u64, u64, u64),
     pub kept: BTreeMap<&'static str, usize>,
     pub waiting: usize,
+    pub in_use: usize,
 }
 
 /// A job's public snapshot (publicSnapshot) without copies of its clips: `public_snapshot`
@@ -689,7 +696,7 @@ impl Snap {
     pub(crate) fn clip_counts(&self) -> ClipCounts {
         let (mut converted, mut skipped, mut failed) = (0, 0, 0);
         let mut kept = BTreeMap::new();
-        let mut waiting = 0;
+        let (mut waiting, mut in_use) = (0, 0);
         for item in self.items.iter() {
             match item.tally() {
                 super::jobstore::Tally::Converted => converted += 1,
@@ -697,9 +704,9 @@ impl Snap {
                 super::jobstore::Tally::Failed => failed += 1,
                 super::jobstore::Tally::Other => {}
             }
-            item.disposition.count(&mut kept, &mut waiting);
+            item.disposition.count(&mut kept, &mut waiting, &mut in_use);
         }
-        ClipCounts { videos: (converted, skipped, failed), kept, waiting }
+        ClipCounts { videos: (converted, skipped, failed), kept, waiting, in_use }
     }
 
     /// Converted, skipped and failed video counts in the same order as the full snapshot.
@@ -1378,7 +1385,7 @@ impl Service {
             let now = (self.0.o.now)();
             let mut initial = Map::new();
             initial.insert("config".into(), config.clone());
-            if folders.has_warning() { initial.insert("folderWarning".into(), json!(folders)); }
+            if folders.has_warning() || folders.storage.is_some() { initial.insert("folderWarning".into(), json!(folders)); }
             initial.insert("state".into(), JobState::Discovering.into());
             initial.insert("createdAt".into(), json!(now));
             initial.insert("updatedAt".into(), json!(now));
@@ -1703,6 +1710,7 @@ impl Service {
             let selected:Vec<String>=m.items.iter().filter(|i|temporary_retry(i.value())).map(|i|i.id().to_string()).collect();
             if selected.is_empty() {return Err(service_error("NO_FAILED_ITEMS"));}
             let rt=self.live_runtime(id)?;
+            self.recheck_run_storage(&rt, m.config())?;
             let selected_ids:std::collections::HashSet<String>=selected.iter().cloned().collect();
             for id in &selected {
                 let item=m.item(id).unwrap();
@@ -1748,6 +1756,7 @@ impl Service {
                 return Err(service_error("NO_FAILED_ITEMS"));
             }
             let rt = self.live_runtime(id)?;
+            self.recheck_run_storage(&rt, m.config())?;
             for item in m.items.iter().filter(|i| i.state() == ItemState::Failed) {
                 if !self.reconcile_item_ownership(&rt, item.id(), Some(ownership_of(item.value())), false)? {
                     log_line(format!("[CONVERTER] Retry failed refused: the files clip {:?} ({id} {}) kept from its failed run could not be cleaned up, so no clip ran again", item.str("relativePath").unwrap_or(""), item.id()));

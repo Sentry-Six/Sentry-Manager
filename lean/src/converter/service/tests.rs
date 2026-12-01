@@ -304,6 +304,182 @@ fn conversions_as_node_runs_them() {
     }
 }
 
+#[test]
+fn network_share_admission_uses_scratch_files_before_creating_a_job() {
+    use crate::converter::{mount_place::TestShare, owned};
+    let _serial = owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *owned::TEST_HOOK.write().unwrap() = None;
+        }
+    }
+    let _reset = Reset;
+    let base = make_base("network-share-admission", 1);
+    let config = config(&base, "replace", "direct", 1);
+    let root = Path::new(config["sourceRoot"].as_str().unwrap());
+    let _share = TestShare::new(root);
+    let converter = open(&base, fixtures().ffmpeg.to_str().unwrap(), "ffprobe", None);
+    let clip = output_of(&base, "replace", &clip_name(0));
+    let before = sha(&clip);
+    for fault in ["unstable-id", "overwrite", "open-unlink", "false-links", "no-safe-move"] {
+        let fixture = root.canonicalize().unwrap();
+        *owned::TEST_HOOK.write().unwrap() = Some(Arc::new(move |event, from, to| {
+            if !from.parent().and_then(|p| fs::canonicalize(p).ok()).is_some_and(|p| p.starts_with(&fixture)
+                && p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b".sentry-replace-check-"))) { return Ok(()); }
+            match (fault, event) {
+                ("no-safe-move", "probe-link" | "rename-noreplace" | "noreplace-link") =>
+                    return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+                ("unstable-id", "probe-reopen") => {
+                    let other = from.with_file_name("substitute");
+                    fs::write(&other, fs::read(from)?)?;
+                    fs::rename(other, from)?;
+                }
+                ("overwrite", "rename-noreplace") if to.exists() => { fs::remove_file(to)?; }
+                ("open-unlink", "unlinking") => return Err(std::io::Error::from_raw_os_error(libc::EBUSY)),
+                ("false-links", "probe-linked") => {
+                    // The client claims to have made a hard link but exposes a copy instead.
+                    fs::remove_file(to)?;
+                    fs::copy(from, to)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }));
+        let result = converter.service.start(&config);
+        if let Ok(id) = &result { converter.service.when_idle(id).unwrap(); }
+        let refusal = result.expect_err(fault);
+        assert!(refusal.is("REPLACEMENT_STORAGE_UNSAFE"), "{fault}: {refusal:?}");
+        assert!(refusal.detail.unwrap().contains("separate folder"));
+        assert!(converter.service.list().unwrap().is_empty());
+        assert!(super::super::folder_access::scan(&config).storage_refusal().is_some());
+        assert_eq!(sha(&clip), before);
+        assert!(fs::read_dir(root).unwrap().all(|e| !e.unwrap().file_name().as_encoded_bytes().starts_with(b".sentry-replace-check-")));
+    }
+    converter.service.shutdown();
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn network_share_without_hard_links_uses_proved_no_replace() {
+    use crate::converter::{mount_place::TestShare, owned};
+    let _serial = owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { *owned::TEST_HOOK.write().unwrap() = None; }
+    }
+    let _reset = Reset;
+    let base = make_base("network-share-no-links", 1);
+    let config = config(&base, "replace", "direct", 1);
+    let _share = TestShare::new(&base);
+    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = seen.clone();
+    let clip = output_of(&base, "replace", &clip_name(0));
+    let source = clip.clone();
+    let fixture = base.canonicalize().unwrap();
+    *owned::TEST_HOOK.write().unwrap() = Some(Arc::new(move |step, from, _| {
+        if matches!(step, "probe-link" | "noreplace-link") && from.parent().and_then(|p| fs::canonicalize(p).ok())
+            .is_some_and(|dir| dir.starts_with(&fixture)) {
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        }
+        if step == "link-before" && from == source { panic!("a share must move the original aside"); }
+        Ok(())
+    }));
+    let converter = open(&base, fixtures().ffmpeg.to_str().unwrap(), "ffprobe", None);
+    let id = converter.service.start(&config).unwrap();
+    let job = converter.service.when_idle(&id).unwrap();
+    assert!(seen.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(job["items"][0]["state"], "completed", "{job}");
+    assert_eq!(job["folderWarning"]["storage"]["blocked"], false);
+    assert_eq!(codec_of(&clip), "hevc");
+    assert!(leftovers(&base).is_empty());
+    converter.service.shutdown();
+    fs::remove_dir_all(base).unwrap();
+}
+
+/// Run on an explicitly supplied, disposable Desktop share. The data, journal
+/// and encoder temp paths stay on Linux, as in a container with a footage bind.
+#[test]
+#[ignore = "requires a disposable WSL drvfs footage folder"]
+fn network_share_real_drvfs_replaces_generated_clip_with_a_reader() {
+    use std::io::Read;
+    let base = make_base("drvfs-worker", 0);
+    let parent = PathBuf::from(std::env::var_os("S6_TEST_DESKTOP_ROOT").expect("scratch drive folder"));
+    let root = parent.join(super::super::jobstore::random_uuid().unwrap());
+    let event = root.join("SentryClips/2026-10-20_07-44-14");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(&event).unwrap();
+    let source = event.join(clip_name(0));
+    fs::copy(&fixtures().clip, &source).unwrap();
+    let original = fs::read(&source).unwrap();
+    let mut reader = fs::File::open(&source).unwrap();
+    let converter = open(&base, fixtures().ffmpeg.to_str().unwrap(), "ffprobe", None);
+    let mut config = config(&base, "replace", "direct", 1);
+    config["sourceRoot"] = json!(root);
+    let id = converter.service.start(&config).unwrap();
+    let job = converter.service.when_idle(&id).unwrap();
+    assert_eq!(job["items"][0]["state"], "completed", "{job}");
+    assert_eq!(codec_of(&source), "hevc");
+    let mut held = Vec::new();
+    reader.read_to_end(&mut held).unwrap();
+    assert_eq!(held, original);
+    drop(reader);
+    assert_eq!(fs::read_dir(&event).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    converter.service.shutdown();
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn network_share_worker_retries_a_busy_clip_once_then_leaves_it_for_the_next_run() {
+    use crate::converter::owned;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    assert!(available());
+    let _serial = owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset { fn drop(&mut self) { *owned::TEST_HOOK.write().unwrap() = None; } }
+    let _reset = Reset;
+    for locked_attempts in [1, 2] {
+        let base = make_base("network-share-busy", 1);
+        let _share = super::super::mount_place::TestShare::new(&base);
+        let source = output_of(&base, "replace", &clip_name(0));
+        let before = sha(&source);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let attempts = calls.clone();
+        let clip = source.clone();
+        *owned::TEST_HOOK.write().unwrap() = Some(Arc::new(move |event, from, to| {
+            if from == clip && (event == "link-before" || event == "rename-noreplace")
+                && to.file_name().unwrap().as_encoded_bytes().starts_with(b"BACKUP-")
+                && attempts.fetch_add(1, Ordering::SeqCst) < locked_attempts {
+                return Err(std::io::Error::from_raw_os_error(libc::ETXTBSY));
+            }
+            Ok(())
+        }));
+        let converter = open(&base, fixtures().ffmpeg.to_str().unwrap(), "ffprobe", None);
+        let config = config(&base, "replace", "direct", 1);
+        let id = converter.service.start(&config).unwrap();
+        let job = converter.service.when_idle(&id).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "{job}");
+        if locked_attempts == 2 {
+            assert_eq!(job["items"][0]["resultCode"], "clip-in-use");
+            assert_eq!(job["items"][0]["state"], "skipped");
+            assert_eq!(job["items"][0]["failure"]["retryable"], true);
+            assert_eq!(sha(&source), before);
+            assert!(leftovers(&base).is_empty());
+            let next = converter.service.start(&config).unwrap();
+            assert_eq!(converter.service.when_idle(&next).unwrap()["items"][0]["state"], "completed");
+        } else {
+            assert_eq!(job["items"][0]["state"], "completed");
+        }
+        assert_eq!(codec_of(&source), "hevc");
+        assert!(leftovers(&base).is_empty());
+        converter.service.shutdown();
+        fs::remove_dir_all(base).unwrap();
+    }
+}
+
 // ---- the crash suites ----------------------------------------------------------
 
 fn copy_field(item: &Value) -> &'static str {

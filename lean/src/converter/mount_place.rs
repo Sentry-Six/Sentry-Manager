@@ -67,7 +67,40 @@ pub struct Place {
 /// mount of it with its own device: overlay and other unions, FUSE (mergerfs, shfs, ...)
 /// and network or host shares.
 pub fn opaque_type(t: &str) -> bool {
-    matches!(t, "overlay" | "aufs" | "fuse" | "fuseblk" | "cifs" | "smb3" | "smbfs" | "nfs" | "nfs4" | "9p" | "virtiofs" | "ceph") || t.starts_with("fuse.")
+    matches!(t, "overlay" | "aufs" | "fuse" | "fuseblk" | "cifs" | "smb3" | "smbfs" | "nfs" | "nfs4" | "9p" | "drvfs" | "virtiofs" | "grpcfuse" | "osxfs" | "ceph") || t.starts_with("fuse.")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReplacementFs { Local, Merged, NeedsCheck }
+
+impl ReplacementFs {
+    fn at(_dir: &Path, fs: &str) -> Self {
+        #[cfg(test)]
+        if TEST_SHARES.lock().unwrap().iter().any(|p| _dir.starts_with(p)) { return Self::NeedsCheck; }
+        match fs {
+            "ext2" | "ext3" | "ext4" | "btrfs" | "zfs" | "xfs" | "tmpfs" => Self::Local,
+            "fuse.shfs" | "fuse.mergerfs" => Self::Merged,
+            _ => Self::NeedsCheck,
+        }
+    }
+}
+
+// Limit emulation to one fixture directory across its admission and worker threads.
+#[cfg(test)]
+static TEST_SHARES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) struct TestShare(PathBuf);
+#[cfg(test)]
+impl TestShare {
+    pub(crate) fn new(root: &Path) -> Self {
+        let root = root.canonicalize().unwrap();
+        TEST_SHARES.lock().unwrap().push(root.clone());
+        Self(root)
+    }
+}
+#[cfg(test)]
+impl Drop for TestShare {
+    fn drop(&mut self) { TEST_SHARES.lock().unwrap().retain(|root| root != &self.0); }
 }
 
 /// mountinfo's escapes: a backslash and three octal digits (\040 space, \011 tab, \012
@@ -347,6 +380,28 @@ impl Table {
             }
         }
         Some(out)
+    }
+
+    fn mount_for(&self, place: &Place) -> Option<&Mount> {
+        self.0.iter().find(|m| m.id == place.mount)
+    }
+
+    pub(super) fn replacement_mount(&self, real: &Path) -> Option<ReplacementFs> {
+        Some(ReplacementFs::at(real, &self.mount_for(&self.place_of_real(real)?)?.fstype))
+    }
+
+    /// Preserve the existing local and merged-share sequences. Other mounts,
+    /// including unknown desktop sharing drivers, must prove move-aside.
+    pub(super) fn replacement_probe_dirs(&self, real: &Path) -> Option<Vec<PathBuf>> {
+        let mut dirs = Vec::new();
+        for (i, place) in self.places_of_real(real)?.iter().enumerate() {
+            let m = self.mount_for(place)?;
+            let dir = if i == 0 { real } else { &m.at };
+            if ReplacementFs::at(dir, &m.fstype) == ReplacementFs::NeedsCheck {
+                dirs.push(dir.to_owned());
+            }
+        }
+        Some(dirs)
     }
 
     /// A folder's own place.

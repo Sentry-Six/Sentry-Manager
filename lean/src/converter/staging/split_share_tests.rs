@@ -24,7 +24,9 @@ fn with_split_share<T>(extra: Option<owned::TestHook>, test: impl FnOnce() -> T)
         fn drop(&mut self) { *owned::TEST_HOOK.write().unwrap() = None; }
     }
     let _clear = Clear;
+    let owner = std::thread::current().id();
     *owned::TEST_HOOK.write().unwrap() = Some(Arc::new(move |event, from, to| {
+        if std::thread::current().id() != owner { return Ok(()); }
         let Some(dir) = from.parent() else { return Ok(()) };
         let Some(root) = dir.parent() else { return Ok(()) };
         if !root.file_name().is_some_and(|n| n.to_string_lossy().starts_with("lean-staging-split-share-")) {

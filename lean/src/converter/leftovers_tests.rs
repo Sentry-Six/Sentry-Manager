@@ -132,6 +132,18 @@ const B: &str = "2026-08-30_20-53-04-back.mp4";
 const C: &str = "2026-08-30_20-53-04-left_repeater.mp4";
 
 #[test]
+fn network_share_unrecorded_copy_is_kept_without_a_content_proof() {
+    let e = env();
+    let _share = crate::converter::mount_place::TestShare::new(&e.root);
+    let copy = format!("TEMP-H265-{A}");
+    fs::write(e.dir.join(A), h264()).unwrap();
+    fs::write(e.dir.join(&copy), h265()).unwrap();
+    let result = run(&e, None);
+    assert!(matches!(outcome(&result, &copy), Outcome::Kept(_)));
+    assert_eq!(fs::read(e.dir.join(copy)).unwrap(), h265());
+}
+
+#[test]
 fn a_second_name_goes_and_the_clip_stays() {
     let e = env();
     let x = e.dir.join(A);

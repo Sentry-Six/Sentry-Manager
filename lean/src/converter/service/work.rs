@@ -1125,6 +1125,7 @@ impl Service {
                 let _ = me.finalize(&rt2);
             }
             me.flush_converted_index();
+            me.0.o.staging.finish_storage_checks(rt2.manifest().id());
         };
         if from_recovery {
             // (inside the recovery run: it waits for this one)
@@ -1870,7 +1871,7 @@ impl Service {
 
     /// failItem(runtime, itemId, error)
     pub fn fail_item(&self, rt: &Arc<Runtime>, item_id: &str, e: &Fail) -> SResult<()> {
-        let retryable = e.retryable || e.is("FOLDER_NOT_WRITABLE") || Self::is_retryable_network(e);
+        let retryable = e.retryable || e.is("CLIP_IN_USE") || e.is("FOLDER_NOT_WRITABLE") || Self::is_retryable_network(e);
         let code = stable_failure(e, "operation-failed");
         // Log the initiating error before cleanup or its manifest write can
         // fail too. Encode/save/cancellation errors may have no other log.
@@ -1938,7 +1939,8 @@ impl Service {
         let own = cleanup.own.clone();
         let folder_blocked = e.is("FOLDER_NOT_WRITABLE") && !cleanup.recovery_required && !stopped && !terminally;
         if folder_blocked { self.refresh_folder_warning(rt, true)?; }
-        let next = if stopped { ItemState::Queued } else if terminally { ItemState::Cancelled } else if folder_blocked {ItemState::Skipped} else { ItemState::Failed };
+        let in_use = e.is("CLIP_IN_USE") && cleanup.cleaned;
+        let next = if stopped { ItemState::Queued } else if terminally { ItemState::Cancelled } else if folder_blocked || in_use {ItemState::Skipped} else { ItemState::Failed };
         let changes: Changes = vec![
             ("state", Some(next.into())),
             ("failure", if stopped || terminally { None } else { Some(json!({ "code": code, "retryable": retryable })) }),

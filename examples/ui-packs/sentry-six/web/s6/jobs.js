@@ -24,7 +24,7 @@ export function describeJob(job, snapshot) {
   if (status === 'failed') outcome = job.error || job.detail || 'Could not finish.';
   // Older rows have only a skip total. The same job's snapshot can still explain it.
   if (['convert', 'conversion'].includes(job.type)) {
-    const reasons = r.itemKeptCounts == null && r.itemFolderWaitCount == null &&
+    const reasons = r.itemKeptCounts == null && r.itemFolderWaitCount == null && r.itemInUseCount == null &&
       snapshot?.id && job.externalId === `converter:${snapshot.id}` ? snapshot : r;
     outcome = outcome.replace(/(\b[\d,]+ converted), [\d,]+ skipped(?=, [\d,]+ failed\b)/,
       (_, converted) => [converted, ...keptAndWaitingParts(reasons)].join(', '));

@@ -19,6 +19,16 @@ const groups = ['SavedClips', 'SentryClips', 'RecentClips'];
 const simple = { codec: 'h265', outputMode: 'replace', profileId: 'aggressive' };
 const choice = (patch = {}) => ({ ...structuredClone(model.DEFAULTS), ...patch });
 
+test('network share setup and held clips explain what happens to originals', () => {
+  const storage = {blocked:true, message:'Choose a separate folder for shrunk clips.'};
+  const report = {storage, readOnlyCount:0};
+  assert.equal(model.folderAccessText(report, true), storage.message);
+  assert.equal(model.folderNotice(null, {blocked:true, folderAccess:report}).text, storage.message);
+  const advisory = {storage:{blocked:false, message:'Clips in use are tried again later.'}};
+  assert.equal(model.folderAccessText(advisory, false), advisory.storage.message);
+  assert.match(model.currentRunSummary({items:[], itemsTruncated:true, itemInUseCount:19}), /19 in use.*retried/i);
+});
+
 test('single-frame clips are listed as kept, without damage or a problem', () => {
   const items = ['skipped', 'completed'].map((state, n) => ({state, resultCode:'too-short', relativePath:`RecentClips/stub-${n}.mp4`}));
   for (const snapshot of [{items}, {items:items.slice(0,1), itemTooShortCount:301, itemStateCounts:{failed:0}}]) {

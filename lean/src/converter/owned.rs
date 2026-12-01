@@ -27,7 +27,7 @@ pub(super) mod fuse_links;
 #[derive(Clone, Copy)]
 pub(super) enum MoveLinks<'a> {
     Strict,
-    Original { linked: Option<&'a dyn Fn()>, withdrawn: Option<&'a dyn Fn()> },
+    Original { linked: Option<&'a dyn Fn()>, withdrawn: Option<&'a dyn Fn(&File)> },
 }
 
 /// What the converter recorded of a file it owns.
@@ -66,6 +66,7 @@ pub fn errno_name(n: i32) -> &'static str {
         libc::EACCES => "EACCES",
         libc::EPERM => "EPERM",
         libc::EBUSY => "EBUSY",
+        libc::ETXTBSY => "ETXTBSY",
         libc::EIO => "EIO",
         libc::ENOTDIR => "ENOTDIR",
         libc::EISDIR => "EISDIR",
@@ -153,18 +154,19 @@ fn move_checked(from: &Path, to: &Path, verified: Option<&fs::Metadata>, links: 
     if !before.is_file() || verified.is_some_and(|st| !same_file_version(&before, st) || before.nlink() != st.nlink()) {
         return Err(io::Error::from_raw_os_error(libc::ESTALE));
     }
+    test_hook("noreplace-link", from, to)?;
     fs::hard_link(from, to)?; // EEXIST if taken: never replaces
     if let MoveLinks::Original { linked: Some(record), .. } = links { record(); }
     test_hook("noreplace-linked", from, to)?;
     held.sync_all()?;
-    let _pin = fuse_links::pin_for_move(from, held, &before)?;
+    let pin = fuse_links::pin_for_move(from, held, &before)?;
     let original = matches!(links, MoveLinks::Original { .. });
     force_sync_attributes(from);
     if matches!(links, MoveLinks::Original { withdrawn: Some(_), .. }) && fs::symlink_metadata(from)?.nlink() != 2 {
         return Err(io::Error::from_raw_os_error(libc::ESTALE));
     }
     unlink_move_source(from, to, &before, if original { 2 } else { before.nlink() + 1 }, original)?;
-    if let MoveLinks::Original { withdrawn: Some(record), .. } = links { record(); }
+    if let MoveLinks::Original { withdrawn: Some(record), .. } = links { record(&pin); }
     Ok(())
 }
 
@@ -198,6 +200,7 @@ pub(super) fn unlink_move_source(from: &Path, to: &Path, held: &fs::Metadata, li
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
     }
+    test_hook("withdrawing-name", from, to)?;
     fs::remove_file(from)?;
     // Some FUSE clients keep this name's old link count for one attribute
     // cache interval after our unlink. Before handing the name to another
@@ -393,6 +396,8 @@ pub struct Guard<'a> {
     pub expected: &'a Expected,
     pub identity_only: bool,
     pub single_link: bool,
+    /// The mount may assign the same timestamps to distinct writes.
+    pub rehash_at_unlink: bool,
 }
 
 /// A journaled artifact has a nonce before its name is changed. This gives
@@ -438,17 +443,17 @@ pub(super) fn remove_to(target: &Path, expected: &Expected, guard: Option<Guard>
         Opened::Verified(f, st) => (f, st),
     };
     let guarded_original = single_link && guard.as_ref().is_some_and(|g| g.single_link);
-    let fuse_original = guarded_original && fuse_links::on_fuse(&file);
+    let reader_fs = guarded_original.then(|| fuse_links::ReaderFs::of(&file)).flatten();
     let file = if guarded_original { file } else { fuse_links::pin_for_move(target, file, &proof)? };
-    let victim = (file, proof);
+    let mut victim = (file, proof);
     let links_ok = |path: &Path, st: &fs::Metadata| -> io::Result<bool> {
-        Ok(!single_link || st.nlink() == 1 || (fuse_original && fuse_links::original_links(path, &victim.1, 1)?))
+        Ok(!single_link || st.nlink() == 1 || (reader_fs.is_some() && fuse_links::original_links(path, &victim.1, 1)?))
     };
     if !links_ok(target, &victim.1)? {
         return Ok(RemoveResult::mismatch(format!("remove victim: nlink {} != 1", victim.1.nlink())));
     }
-    let witness = if fuse_original {
-        match fuse_links::Release::quarantine(target, quarantine, &victim.0, &victim.1, history) {
+    let witness = if let Some(kind) = reader_fs {
+        match fuse_links::Release::quarantine(kind, target, quarantine, &victim.0, &victim.1, history) {
             Err(e) if code_of(&e) == "ESTALE" => return Ok(RemoveResult::mismatch("remove quarantine: could not account for the original's names".into())),
             result => result?,
         }
@@ -473,8 +478,29 @@ pub(super) fn remove_to(target: &Path, expected: &Expected, guard: Option<Guard>
         }
     }
     test_hook("unlinking", target, quarantine)?;
-    if !lstat(quarantine).is_some_and(|st| same_file_version(&st, &victim.1)) {
+    if let (Some(g), Some((kept, _))) = (guard.as_ref().filter(|g| g.rehash_at_unlink), guarded.as_mut()) {
+        let matches = |f: &mut File, expected: &Expected| -> io::Result<bool> {
+            let (digest, bytes) = hash_handle(f, expected.size)?;
+            Ok(bytes == expected.size && digest == expected.sha256)
+        };
+        if !matches(&mut victim.0, expected)? || !matches(kept, g.expected)? {
+            // Keep both files. Rollback/recovery will require their recorded bytes.
+            return Ok(RemoveResult::mismatch("remove quarantine: contents changed before unlink".into()));
+        }
+    }
+    let recheck = guard.as_ref().is_some_and(|g| g.rehash_at_unlink);
+    if recheck { force_sync_attributes(quarantine); }
+    let Some(named) = lstat(quarantine).filter(|st| same_file_version(st, &victim.1)) else {
         return Ok(RemoveResult::mismatch("remove quarantine: name changed before unlink".into()));
+    };
+    if recheck {
+        let accounted = match &witness {
+            Some(w) => w.accounts_before_unlink(quarantine, &victim.0, &victim.1)?,
+            None => named.nlink() == 1,
+        };
+        if !accounted {
+            return Ok(RemoveResult::mismatch("remove quarantine: original has an unaccounted link before unlink".into()));
+        }
     }
     if let (Some(g), Some((_, gst))) = (&guard, &guarded) {
         let now = lstat(g.target);
@@ -496,13 +522,14 @@ pub(super) fn remove_to(target: &Path, expected: &Expected, guard: Option<Guard>
         }
     }
     fs::remove_file(quarantine)?;
+    test_hook("unlinked-before-observation", target, quarantine)?;
     if guarded_original {
         let gone = |p: &Path| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound);
         if !gone(target) || !gone(quarantine) {
             return Ok(RemoveResult::mismatch("remove victim after unlink: backup or quarantine still present".into()));
         }
         if let Some(witness) = witness {
-            if !witness.released(quarantine.parent().unwrap(), &victim.0, &victim.1)? {
+            if !witness.released(quarantine.parent().unwrap(), &victim.0, &victim.1, history)? {
                 return Ok(RemoveResult::mismatch("remove victim after unlink: original has an unaccounted link".into()));
             }
         } else {
@@ -832,12 +859,12 @@ mod tests {
         let b = id(&backup);
         let good = id(&fin);
         fs::write(&fin, "tampered").unwrap();
-        let r = remove(&backup, &b, Some(Guard { target: &fin, expected: &good, identity_only: false, single_link: true }), false).unwrap();
+        let r = remove(&backup, &b, Some(Guard { target: &fin, expected: &good, identity_only: false, single_link: true, rehash_at_unlink: false }), false).unwrap();
         assert!(r.ownership_mismatch && r.guard_mismatch && !r.removed, "backup kept when the final is not the verified one");
         assert!(r.reason.starts_with("remove guard (kept file): fstat: ") && r.reason.contains("size 8 != 3"), "{}", r.reason);
         assert!(backup.exists());
         let fixed = id(&fin);
-        assert!(remove(&backup, &b, Some(Guard { target: &fin, expected: &fixed, identity_only: false, single_link: true }), false).unwrap().removed);
+        assert!(remove(&backup, &b, Some(Guard { target: &fin, expected: &fixed, identity_only: false, single_link: true, rehash_at_unlink: false }), false).unwrap().removed);
         assert!(!backup.exists());
         assert_eq!(fs::read_to_string(&fin).unwrap(), "tampered");
         fs::remove_dir_all(&dir).unwrap();

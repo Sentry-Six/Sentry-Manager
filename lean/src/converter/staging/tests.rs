@@ -20,6 +20,8 @@ mod mover_tests;
 mod split_share_tests;
 #[path = "fuse_hidden_tests.rs"]
 mod fuse_hidden_tests;
+#[path = "network_share_tests.rs"]
+mod network_share_tests;
 
 #[test]
 fn memory_bound_cleaned_publication_releases_its_capability() {

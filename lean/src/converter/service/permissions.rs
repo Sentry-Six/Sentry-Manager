@@ -10,8 +10,12 @@ fn folder_wait(item: &Item) -> bool {
     item.state() == ItemState::Skipped && item.str("resultCode") == Some("folder-not-writable")
 }
 
+fn retry_wait(item: &Item) -> bool {
+    folder_wait(item) || (item.state() == ItemState::Skipped && item.str("resultCode") == Some("clip-in-use"))
+}
+
 fn warning(report: &Report) -> Value {
-    if report.has_warning() { json!(report) } else { Value::Null }
+    if report.has_warning() || report.storage.is_some() { json!(report) } else { Value::Null }
 }
 
 impl Service {
@@ -28,11 +32,20 @@ impl Service {
     }
 
     pub(super) fn start_folder_report(&self, config: &Value) -> SResult<Report> {
-        let report = folder_access::scan(config);
+        let report = folder_access::assess(config);
+        if let Some(error) = report.storage_refusal() { return Err(error); }
         if report.root_blocked || (report.has_warning() && self.undiscovered_folder_work(config, &HashSet::new())? == Some(false)) {
             return Err(report.refusal());
         }
         Ok(report)
+    }
+
+    pub(super) fn recheck_run_storage(&self, rt: &Arc<Runtime>, config: &Value) -> SResult<()> {
+        if let Some(report) = folder_access::recheck_storage(config) {
+            self.record_folder_warning(rt, &report)?;
+            if let Some(error) = report.storage_refusal() { return Err(error); }
+        }
+        Ok(())
     }
 
     fn record_folder_warning(&self, rt: &Arc<Runtime>, report: &Report) -> SResult<()> {
@@ -64,7 +77,7 @@ impl Service {
     /// skipped items keep their original records, counters and index entries.
     fn ready_folder_items(&self, rt: &Arc<Runtime>, m: &Manifest, checks: &mut FolderChecks, tried: &HashSet<String>) -> SResult<HashSet<String>> {
         let mut ready = HashSet::new();
-        for item in m.items.iter().filter(|i| folder_wait(i) && !tried.contains(i.id())) {
+        for item in m.items.iter().filter(|i| retry_wait(i) && !tried.contains(i.id())) {
             if self.can_release(m.config(), item.value(), checks) && self.clean_folder_wait(rt, item)? {
                 ready.insert(item.id().to_owned());
             }
@@ -108,7 +121,7 @@ impl Service {
             let mut patch = Patch::new().set("permissionBlock", Value::Null).set("folderWarning", value);
             if !ready.is_empty() {
                 patch = patch.items(s.manifest.items.iter().map(|item| {
-                    if folder_wait(item) && ready.contains(item.id()) {
+                    if retry_wait(item) && ready.contains(item.id()) {
                         queued.push(item.id().to_owned());
                         ItemIn::Raw(merge(item.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None), ("resultCode", None)]))
                     } else { ItemIn::Trusted(item.clone()) }
@@ -123,7 +136,11 @@ impl Service {
 
     pub(super) fn prepare_folder_resume(&self, rt: &Arc<Runtime>) -> SResult<()> {
         let m = rt.manifest();
-        let report = folder_access::scan(m.config());
+        let report = folder_access::assess(m.config());
+        if let Some(error) = report.storage_refusal() {
+            self.record_folder_warning(rt, &report)?;
+            return Err(error);
+        }
         let mut checks = FolderChecks::default();
         let ready = self.ready_folder_items(rt, &m, &mut checks, &HashSet::new())?;
         let mut blocked = report.root_blocked;
@@ -172,7 +189,7 @@ impl Service {
             let ready = self.ready_folder_items(rt, &m, &mut FolderChecks::default(), &tried)?;
             if ready.is_empty() { return Ok(()); }
             let report = folder_access::scan(m.config());
-            if report.root_blocked { return Ok(()); }
+            if report.root_blocked || report.storage_refusal().is_some() { return Ok(()); }
             self.release_folder_items(rt, &ready, &report)?;
             tried.extend(ready);
             self.consume(rt)?;

@@ -150,7 +150,7 @@ async function renderStatus(mount, ctx, initial, show) {
     const sourceError = status.sources?.[root]?.error;
     if (share?.healthy === false || share?.readable === false || active?.state === 'paused_network' || ['PATH_UNAVAILABLE', 'SOURCE_UNAVAILABLE'].includes(sourceError))
       problems.push(`The footage share is offline or cannot be reached. ${share?.lastError || 'Check its connection; your originals stay where they are.'}`);
-    if (sourceError && !['PATH_UNAVAILABLE', 'SOURCE_UNAVAILABLE', 'FOLDERS_NOT_WRITABLE'].includes(sourceError)) problems.push(describe({ code: sourceError }));
+    if (sourceError && !['PATH_UNAVAILABLE', 'SOURCE_UNAVAILABLE', 'FOLDERS_NOT_WRITABLE', 'REPLACEMENT_STORAGE_UNSAFE'].includes(sourceError)) problems.push(describe({ code: sourceError }));
     const issues = clipFailures(current);
     const folders = folderNotice(current && ACTIVE.has(current.state) ? current : null, status.sources?.[root]);
     const runSummary = currentRunSummary(current, issues);
@@ -164,10 +164,10 @@ async function renderStatus(mount, ctx, initial, show) {
       hero.classList.toggle('is-blocked', folders.blocked);
       hero.querySelector('.encoder-status-icon').innerHTML = icon(folders.blocked ? 'warning' : 'check_circle');
     }
-    update('.encoder-status-copy h2', esc(folders.blocked ? `${vehicle.name} is waiting for folder access.` : `${vehicle.name} is set. You can forget about it.`));
-    update('[data-pause-hint]', folders.blocked ? 'After fixing permissions, press Check again. Shrinking can resume as soon as a remaining clip has writable folders.' : 'Pause holds until you press Resume.');
+    update('.encoder-status-copy h2', esc(folders.storage?.blocked ? `${vehicle.name} needs a separate output folder.` : folders.blocked ? `${vehicle.name} is waiting for folder access.` : `${vehicle.name} is set. You can forget about it.`));
+    update('[data-pause-hint]', folders.blocked && !folders.storage?.blocked ? 'After fixing permissions, press Check again. Shrinking can resume as soon as a remaining clip has writable folders.' : 'Pause holds until you press Resume.');
     mount.querySelector('[data-folder-block]').hidden = !folders.text;
-    update('[data-folder-heading]', folders.blocked ? 'Shrinking is blocked' : 'Some folders are read-only');
+    update('[data-folder-heading]', folders.blocked ? 'Shrinking is blocked' : folders.storage ? 'How clips are saved' : 'Some folders are read-only');
     update('[data-folder-reason]', esc(folders.text));
     mount.querySelector('[data-folder-check]').disabled = busy;
     mount.querySelector('[data-gpu-retrying]').hidden = !issues.retrying;
@@ -526,10 +526,10 @@ async function renderWizard(mount, ctx, auto, editing, show) {
     button.disabled = !acknowledged || !capabilitiesReady || saving || !foldersChecked || checkingFolders || !!folderReport?.startBlocked;
     const folderText = folderAccessText(folderReport, folderReport?.startBlocked);
     mount.querySelector('[data-setup-folders]').hidden = !folderText && foldersChecked;
-    mount.querySelector('[data-setup-folder-reason]').textContent = checkingFolders ? 'Checking folder permissions…' : folderText || 'Check folder permissions before starting.';
+    mount.querySelector('[data-setup-folder-reason]').textContent = checkingFolders ? 'Checking the footage folders…' : folderText || 'Check folder permissions before starting.';
     mount.querySelector('[data-setup-folder-check]').disabled = checkingFolders;
     button.textContent = saving ? 'Saving…' : 'Turn on automatic shrinking';
-    mount.querySelector('[data-review-expert]').hidden = step !== 4 || (!replacementUnavailable && !expertOnly);
+    mount.querySelector('[data-review-expert]').hidden = step !== 4 || (!replacementUnavailable && !expertOnly && !folderReport?.storage?.blocked);
     const error = mount.querySelector('[data-save-error]'); error.hidden = !saveError; error.textContent = saveError;
   }
   let devices = null;

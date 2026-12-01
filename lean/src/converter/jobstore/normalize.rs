@@ -814,9 +814,9 @@ pub fn normalize_item(v: &Value) -> R<Value> {
     if state == ItemState::Failed && !out.contains_key("failure") {
         return invalid("failure: required for failed item");
     }
-    let folder_wait=state==ItemState::Skipped && out.get("resultCode")==Some(&Value::from("folder-not-writable"))
-        && out.get("failure").is_some_and(|f|f["code"]=="folder-not-writable" && f["retryable"]==true);
-    if state != ItemState::Failed && out.contains_key("failure") && !folder_wait {
+    let retry_wait = state == ItemState::Skipped && out.get("resultCode").and_then(Value::as_str).is_some_and(|code|
+        matches!(code, "folder-not-writable" | "clip-in-use") && out.get("failure").is_some_and(|f| f["code"] == code && f["retryable"] == true));
+    if state != ItemState::Failed && out.contains_key("failure") && !retry_wait {
         return invalid("failure: only valid for failed item");
     }
     if state == ItemState::Completed && (!out.contains_key("outputBytes") || !has("outputPath")) {

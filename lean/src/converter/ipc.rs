@@ -59,7 +59,7 @@ fn code_err(code: String) -> IpcError {
 
 impl From<Fail> for IpcError {
     fn from(f: Fail) -> IpcError {
-        let blocked=f.is("FOLDERS_NOT_WRITABLE");
+        let blocked=f.is("FOLDERS_NOT_WRITABLE") || f.is("REPLACEMENT_STORAGE_UNSAFE");
         IpcError { code: f.code.unwrap_or_default(), retryable: f.retryable, details:if blocked {f.detail.map(|d|json!({"blocked":true,"message":d}))} else {None}, own: blocked }
     }
 }
@@ -302,7 +302,7 @@ fn truncated<'a>(head: &Map<String, Value>, count: usize, stored: impl Fn(usize)
             }
         }
     }
-    let (kept_counts, folder_waits) = kept_and_waiting((0..count).map(stored));
+    let (kept_counts, folder_waits, in_use) = kept_and_waiting((0..count).map(stored));
     let failure_counts = Value::Array(failures.into_iter().map(|((code, result, retryable, encoder), count)| {
         json!({"code":code, "resultCode":result, "retryable":retryable, "encoder":encoder, "count":count})
     }).collect());
@@ -342,6 +342,7 @@ fn truncated<'a>(head: &Map<String, Value>, count: usize, stored: impl Fn(usize)
         prepared.insert("itemTooShortCount".into(), json!(kept_counts.get("too-short").copied().unwrap_or(0)));
         prepared.insert("itemKeptCounts".into(), json!(kept_counts));
         prepared.insert("itemFolderWaitCount".into(), json!(folder_waits));
+        if in_use > 0 { prepared.insert("itemInUseCount".into(), json!(in_use)); }
         prepared.insert("cleanupPendingCount".into(), json!(cleanup_pending));
         prepared.insert("itemsTruncated".into(), json!(true));
         match bounded(&Value::Object(prepared), MAX_SNAPSHOT_BYTES, true, true) {
@@ -395,7 +396,12 @@ pub fn response_error(e: &IpcError) -> Value {
     let mut err = Map::new();
     err.insert("code".into(), json!(if ok { raw } else { "OPERATION_FAILED".into() }));
     err.insert("retryable".into(), json!(e.retryable));
-    if e.code == "FOLDERS_NOT_WRITABLE" {err.insert("message".into(),e.details.as_ref().map(|d|d["message"].clone()).unwrap_or(json!("Shrinking is blocked by read-only folders.")));err.insert("blocked".into(),json!(true));}
+    if matches!(e.code.as_str(), "FOLDERS_NOT_WRITABLE" | "REPLACEMENT_STORAGE_UNSAFE") {
+        let fallback = if e.code == "REPLACEMENT_STORAGE_UNSAFE" { super::staging::message_of(&e.code) } else { "Shrinking is blocked by read-only folders." };
+        let message = e.details.as_ref().and_then(|d| d["message"].as_str()).unwrap_or(fallback);
+        err.insert("message".into(), json!(message));
+        err.insert("blocked".into(), json!(true));
+    }
     if e.code == "SPEED_TEST_RUNNING" {
         err.insert("message".into(), json!("A speed test is running; resume when it finishes"));
     }
@@ -908,8 +914,8 @@ impl Bridge {
             "checkFolders" => {
                 let Some(m)=p.and_then(Value::as_object).filter(|m|m.len()==1 && m.contains_key("config")) else {return fail("INVALID_REQUEST")};
                 let config=validate_start_config(m.get("config"), &replacement)?;
-                let report = super::folder_access::scan(&config);
-                let blocked = report.root_blocked || (report.has_warning() && match self.extras().auto {
+                let report = super::folder_access::assess(&config);
+                let blocked = report.storage_refusal().is_some() || report.root_blocked || (report.has_warning() && match self.extras().auto {
                     Some(auto) => auto.guided_folder_work(&config)?,
                     None => {
                         let now = super::jobstore::now_ms() as i64;
@@ -1255,7 +1261,7 @@ mod snap_tests {
         let failure_counts = json!(failures.into_iter().map(|((code,result,retryable,encoder),count)|
             json!({"code":code,"resultCode":result,"retryable":retryable,"encoder":encoder,"count":count})).collect::<Vec<_>>());
         let gpu_retries=items.iter().filter(|i| (i["state"]=="queued" || i["state"]=="processing") && i["resultCode"]=="gpu-memory-retry").count();
-        let (kept_counts, folder_waits) = kept_and_waiting(items);
+        let (kept_counts, folder_waits, in_use) = kept_and_waiting(items);
         let too_short = kept_counts.get("too-short").copied().unwrap_or(0);
         let mut limit = 256usize;
         loop {
@@ -1289,6 +1295,7 @@ mod snap_tests {
             prepared.insert("itemTooShortCount".into(), json!(too_short));
             prepared.insert("itemKeptCounts".into(), json!(kept_counts));
             prepared.insert("itemFolderWaitCount".into(), json!(folder_waits));
+            if in_use > 0 { prepared.insert("itemInUseCount".into(), json!(in_use)); }
             prepared.insert("cleanupPendingCount".into(), json!(cleanup_pending));
             prepared.insert("itemsTruncated".into(), json!(true));
             match bounded(&Value::Object(prepared), MAX_SNAPSHOT_BYTES, true, true) {
@@ -1664,7 +1671,7 @@ mod tests {
     }
 
     #[test]
-    fn run_summary_counts_folder_waits_outside_the_item_window() {
+    fn run_summary_counts_folder_and_busy_waits_outside_the_item_window() {
         let mut items = vec![json!({"kind":"video","state":"skipped","resultCode":"folder-not-writable"}); 19];
         items.extend([
             json!({"kind":"asset","state":"skipped","resultCode":"folder-not-writable"}),
@@ -1673,12 +1680,15 @@ mod tests {
             json!({"kind":"video","state":"skipped","resultCode":"too-short"}),
         ]);
         items.resize(40_000, json!({"kind":"asset","state":"skipped","resultCode":"asset-retained"}));
+        items[3400] = json!({"kind":"video","state":"skipped","resultCode":"clip-in-use"});
+        items[3401] = json!({"kind":"asset","state":"skipped","resultCode":"clip-in-use"});
         let snapshot = sanitize_snapshot(&json!({"items":items})).unwrap();
         assert_eq!(snapshot["itemCount"], 40_000);
         assert_eq!(snapshot["itemKeptCounts"]["too-short"], 1);
         assert_eq!(snapshot["itemStateCounts"]["failed"], 1);
         assert!(!snapshot["items"].as_array().unwrap().iter().any(|i| i["state"] == "skipped" && i["resultCode"] == "folder-not-writable"));
         assert_eq!(snapshot["itemFolderWaitCount"], 19);
+        assert_eq!(snapshot["itemInUseCount"], 1);
     }
 
     #[test]

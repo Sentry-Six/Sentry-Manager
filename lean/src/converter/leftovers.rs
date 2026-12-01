@@ -663,6 +663,14 @@ pub struct Folder<'a> {
 /// first (one may put a clip back that a copy then needs to be beside).
 pub fn tidy_folder(t: &Tidy, f: &Folder) -> Vec<(String, Outcome)> {
     let mut out: Vec<(String, Outcome)> = Vec::new();
+    // These are leftovers without an active job's content records. On a share
+    // with potentially coarse versions, filename and header checks cannot
+    // authorize their removal. Journaled replacements use staging recovery.
+    if !f.found.is_empty() && t.tx.replacement_mount(f.real_dir) == super::mount_place::ReplacementFs::NeedsCheck {
+        return f.found.iter().map(|fd| (fd.name.clone(), Outcome::Kept(
+            "this storage needs the original job record to safely change an old backup or copy".into()
+        ))).collect();
+    }
     let mut work: Vec<(&Found, &str, Role, super::staging::Held)> = Vec::new();
     let s = |p: PathBuf| p.to_string_lossy().into_owned();
     let mut order: Vec<&Found> = f.found.iter().collect();

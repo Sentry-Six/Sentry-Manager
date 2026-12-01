@@ -119,6 +119,7 @@ impl Service {
                         me.emit(&rt2, "recovery_failed", vec![("code", json!(stable_failure(&e, "operation-failed")))]);
                     }
                 }
+                me.0.o.staging.finish_storage_checks(&id2);
                 {
                     let mut s = rt2.lock();
                     s.running = false;
@@ -369,6 +370,7 @@ impl Service {
 
     /// performRecovery(runtime, id, inspect, recovered)
     pub fn perform_recovery(&self, rt: &Arc<Runtime>, id: &str, recovered: Manifest) -> SResult<()> {
+        self.recheck_run_storage(rt, recovered.config())?;
         let mut recovered = recovered;
         let mut rec = recovered.get("recovery").cloned().unwrap_or(Value::Null);
         let action_of = |r: &Value| r.get("action").and_then(Value::as_str).map(str::to_string);

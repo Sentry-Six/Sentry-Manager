@@ -128,6 +128,7 @@ impl Tx {
         let persisted = paths.get("publicationSnapshot").filter(|p| same_path(p, &artifact.path)).map(|_| artifact.clone());
         self.assert_replacement_names(&source, &candidate, &backup, &job, &item, &arts, op.codec.as_deref())?;
         let _held = self.hold(&[&source, &backup]);
+        self.check_replacement_storage(&job, &source)?;
         if persisted.is_some() && !arts.contains_key("publicationSnapshot") {
             return Err(txe("INVALID_PUBLICATION_ARTIFACT"));
         }
@@ -180,7 +181,7 @@ impl Tx {
                 let backup_nonce = arts["replacementBackup"].nonce.clone();
                 let original = expected.expected();
                 let record_link = || BackupReceipt::record_link(&artifact, &backup, &backup_nonce, &original);
-                let withdrawn = || BackupReceipt::record_displaced(&artifact, &backup, &backup_nonce, &original);
+                let withdrawn = |file: Option<&File>| BackupReceipt::record_displaced(&artifact, &backup, &backup_nonce, &original, file);
                 if arts.contains_key("replacementCandidate") {
                     self.complete_recovered_copy(op, &artifact, &candidate, "replacementCandidate", "recovery-candidate", &paths, &mut arts, "PUBLICATION_ARTIFACT_CHANGED")?;
                     if self.link_backup_aside(&source, &backup, &expected, Some(&record_link))? {
@@ -188,7 +189,7 @@ impl Tx {
                         let n = arts["replacementBackup"].nonce.clone();
                         arts.insert("replacementBackup".into(), artifact_metadata(&backup, &n, ArtifactState::Owned, Some(&linked), Some(&expected.sha256), expected.size, None));
                         persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::OriginalBackedUp).artifact(pa))?;
-                        if let Err(e) = self.replace_over_original(&candidate, &source, &backup, &arts["replacementCandidate"].expected(), false, &expected, Some(&withdrawn)) {
+                        if let Err(e) = self.replace_over_original(&candidate, &source, &backup, &arts["replacementCandidate"].expected(), false, &expected, Some(&|| withdrawn(None))) {
                             if self.drop_backup_alias(&source, &backup, arts.get("replacementBackup"), None).unwrap_or(false) {
                                 let n = arts["replacementBackup"].nonce.clone();
                                 arts.insert("replacementBackup".into(), artifact_metadata(&backup, &n, ArtifactState::Intent, None, None, 0, None));
@@ -200,7 +201,7 @@ impl Tx {
                         return Ok(Recovered::phase(ReplacementPhase::CandidatePromoted, paths, arts, vec![]));
                     }
                 }
-                let links = owned::MoveLinks::Original { linked: Some(&record_link), withdrawn: Some(&withdrawn) };
+                let links = owned::MoveLinks::Original { linked: Some(&record_link), withdrawn: Some(&|file| withdrawn(Some(file))) };
                 let (_, removed) = self.promote_with_links(&source, &backup, "REPLACEMENT_COLLISION", Some(&original), true, false, links)?;
                 let o = self.inspect_exact_file(&backup, op.cancel, "REPLACEMENT_FAILED")?;
                 if o.size != expected.size || o.sha256 != expected.sha256 { return Err(txe("REPLACEMENT_FAILED")); }
@@ -661,6 +662,7 @@ impl Tx {
                 if !same_path(&expected, &target) {
                     return Err(unsafe_path("cleanup-owned", &target, format!("{field}: name differs from the recorded replacement name")));
                 }
+                self.check_replacement_storage(&job, src)?;
             }
             let res = if field == "destinationPartial" || field == "replacementCandidate" {
                 self.bind_relocated_copy(op, &target, field, &paths, &mut arts, artifact.as_ref(), "UNSAFE_OWNED_PATH")?;

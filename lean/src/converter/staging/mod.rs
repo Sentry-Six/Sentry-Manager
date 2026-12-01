@@ -15,6 +15,7 @@ mod recover;
 
 use super::jobstore::states::{ArtifactState, ReplacementPhase};
 use super::owned::{self, errno_code, Expected};
+use super::mount_place::ReplacementFs;
 use super::snapshot::{Artifact, Registry, Validate};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,8 @@ pub fn message_of(code: &str) -> &'static str {
         "SOURCE_OUTSIDE_ROOT" => "The replacement source is outside the selected source root.",
         "SOURCE_CHANGED" => "The original changed after input capture. Retain it and restart with a stable source.",
         "SOURCE_AUTHORITY_REQUIRED" => "The original input version is unknown. Preserve recovery files and restart safely.",
+        "REPLACEMENT_STORAGE_UNSAFE" => "This storage cannot safely replace originals. Choose a separate folder for shrunk clips.",
+        "CLIP_IN_USE" => "Another program may be using this clip. It will be tried again later.",
         "REPLACEMENT_COLLISION" => "An unrelated replacement artifact already exists.",
         "REPLACEMENT_FAILED" => "The original file could not be replaced safely.",
         "CHECKSUM_RECORD_FAILED" => "The original's checksum could not be recorded on the share before replacing it; the original was kept.",
@@ -391,6 +394,7 @@ pub struct Options {
 
 pub struct Tx {
     read_mounts: fn() -> Option<super::mount_place::Table>,
+    checked_mounts: super::replacement_storage::CheckedMounts,
     temp_root: PathBuf,
     chunk_size: usize,
     max_leases: usize,
@@ -434,10 +438,10 @@ impl BackupReceipt {
         if let Some(receipt) = Self::linked(a, backup, nonce, e) { receipt.record(); }
     }
 
-    fn record_displaced(a: &Artifact, backup: &str, nonce: &str, original: &Expected) {
+    fn record_displaced(a: &Artifact, backup: &str, nonce: &str, original: &Expected, withdrawn: Option<&File>) {
         use owned::fuse_links::{displaced_raw_name, HiddenHistory, Observation};
-        if let Some(name) = displaced_raw_name(Path::new(backup), original) {
-            if let Some(receipt) = Self::open(a, backup, nonce, original, None) { receipt.remember(&name, Observation::Displaced); }
+        if let Some((name, mtime)) = displaced_raw_name(Path::new(backup), original, withdrawn) {
+            if let Some(receipt) = Self::open(a, backup, nonce, original, None) { receipt.remember(&name, Observation::Displaced(mtime.as_deref())); }
         }
     }
 
@@ -959,6 +963,7 @@ impl Tx {
             max_leases: o.max_active_leases,
             registry,
             read_mounts: super::mount_place::Table::read,
+            checked_mounts: Default::default(),
             before_replace_original: o.before_replace_original,
             replacement_free_space: o.replacement_free_space,
             owned_identities: Mutex::new(IndexMap::new()),
@@ -1390,6 +1395,17 @@ impl Tx {
         Some(failure)
     }
 
+    // Folder permissions have their own wait. A refusal by the share to move
+    // or unlink an individual open file is transient. The worker may defer it
+    // only after the transaction has restored the original and cleared its journal.
+    fn replacement_denial(&self, target: &str, error: &io::Error) -> Option<TxError> {
+        Self::publication_denial(target, error).or_else(|| {
+            (matches!(error.raw_os_error(), Some(libc::EBUSY | libc::ETXTBSY | libc::EACCES | libc::ESTALE))
+                && self.replacement_mount(&dirname(target)) == ReplacementFs::NeedsCheck)
+                .then(|| txe("CLIP_IN_USE"))
+        })
+    }
+
     /// promoteNoReplace(from, to, collisionCode, { expectedSource, removeSource, identityOnly })
     fn promote_no_replace(&self, from: &str, to: &str, collision: &str, expected: Option<&Expected>, remove_source: bool, identity_only: bool) -> R<(bool, bool)> {
         self.promote_with_links(from, to, collision, expected, remove_source, identity_only, owned::MoveLinks::Strict)
@@ -1405,7 +1421,9 @@ impl Tx {
             }
             let res = owned::promote_with_links(Path::new(from), Path::new(to), e.as_ref(), remove_source, identity_only, links)
                 .map_err(|error| {
-                    if collision != "ROLLBACK_FAILED" {
+                    if collision == "REPLACEMENT_COLLISION" {
+                        if let Some(denied) = self.replacement_denial(to, &error) { return denied; }
+                    } else if collision != "ROLLBACK_FAILED" {
                         if let Some(denied) = Self::publication_denial(to, &error) { return denied; }
                     }
                     TxError::from(error)
@@ -1622,11 +1640,16 @@ impl Tx {
             Expected { device: st.dev().to_string(), inode: st.ino().to_string(), ..m.expected() }
         } else { quick.clone().unwrap_or_else(|| m.expected()) };
         let history = guard.as_ref().and_then(|g| g.receipt).map(|r| r as &dyn owned::fuse_links::HiddenHistory);
-        let g = guard.map(|g| owned::Guard { target: Path::new(g.path), expected: g.expected, identity_only: g.quick, single_link: guarded_backup });
+        let g = guard.map(|g| owned::Guard {
+            target: Path::new(g.path), expected: g.expected, identity_only: g.quick, single_link: guarded_backup,
+            rehash_at_unlink: guarded_backup && self.replacement_mount(&dirname(target)) == ReplacementFs::NeedsCheck,
+        });
         let target_path = Path::new(target);
         let quarantine = owned::recorded_quarantine(target_path, &m.nonce);
-        let r = owned::remove_to(target_path, &expected, g, quick.is_some(), &quarantine, guarded_backup || m.state != ArtifactState::CleanupPending, history)
-            .or_tx("OWNED_CLEANUP_FAILED")?;
+        let removal = owned::remove_to(target_path, &expected, g, quick.is_some(), &quarantine, guarded_backup || m.state != ArtifactState::CleanupPending, history);
+        let r = if guarded_backup {
+            removal.map_err(|err| self.replacement_denial(target, &err).unwrap_or_else(|| txe("OWNED_CLEANUP_FAILED")))
+        } else { removal.or_tx("OWNED_CLEANUP_FAILED") }?;
         if r.ownership_mismatch {
             return Err(unsafe_path("remove-exact-owned", target, format!("{} ({})", r.reason, if quick.is_some() { "identity-only" } else { "full hash" })));
         }
@@ -1640,16 +1663,30 @@ impl Tx {
         Ok(r.removed)
     }
 
+    pub(super) fn finish_storage_checks(&self, job: &str) { self.checked_mounts.finish(job); }
+
+    fn check_replacement_storage(&self, job: &str, source: &str) -> R<()> {
+        let dir = dirname(source);
+        if self.replacement_mount(&dir) != ReplacementFs::NeedsCheck { return Ok(()); }
+        self.checked_mounts.check(job, &dir).map_err(|notice| TxError {
+            detail: Some(notice.message), ..txe("REPLACEMENT_STORAGE_UNSAFE")
+        })
+    }
+
+    pub(super) fn replacement_mount(&self, dir: &Path) -> ReplacementFs {
+        (self.read_mounts)().and_then(|t| t.replacement_mount(dir)).unwrap_or(ReplacementFs::NeedsCheck)
+    }
+
     /// Rename-over keeps a clip continuously visible on a direct filesystem.
     /// On shfs moving aside avoids replacing an open clip name (which
     /// creates a FUSE hidden link), and vacates it before a copy on another
     /// branch is published. Keep that order for opaque and unknown mounts.
     fn link_backup_aside(&self, source: &str, backup: &str, e: &SourceAuthority, after_link: Option<&dyn Fn()>) -> R<bool> {
-        if !(self.read_mounts)().and_then(|t| t.place_of_real(&dirname(source))).is_some_and(|p| !p.opaque) {
+        if self.replacement_mount(&dirname(source)) != ReplacementFs::Local {
             return Ok(false);
         }
         let r = owned::link_backup_recording(Path::new(source), Path::new(backup), &e.expected(), false, after_link).map_err(|err| {
-            if let Some(denied) = Self::publication_denial(backup, &err) { return denied; }
+            if let Some(denied) = self.replacement_denial(backup, &err) { return denied; }
             let c = owned::code_of(&err);
             if c == "EEXIST" || c == "EACCES" {
                 txe("REPLACEMENT_COLLISION")
@@ -1673,7 +1710,7 @@ impl Tx {
     fn replace_over_original(&self, candidate: &str, source: &str, backup: &str, expected_candidate: &Expected, identity_only: bool, e: &SourceAuthority, withdrawn: Option<&dyn Fn()>) -> R<()> {
         let ec = self.expected_at(candidate, expected_candidate, "PUBLICATION_ARTIFACT_CHANGED")?;
         let r = owned::replace_over_recording(Path::new(candidate), Path::new(source), Path::new(backup), &ec, &e.device, &e.inode, identity_only, withdrawn)
-            .map_err(|err| Self::publication_denial(source, &err).unwrap_or_else(|| txe("REPLACEMENT_FAILED")))?;
+            .map_err(|err| self.replacement_denial(source, &err).unwrap_or_else(|| txe("REPLACEMENT_FAILED")))?;
         if !r.replaced {
             return Err(if r.ownership_mismatch { unsafe_path("replace-over-original", candidate, &r.reason) } else { txe("REPLACEMENT_FAILED") });
         }
@@ -1886,7 +1923,7 @@ impl Tx {
     }
 
     fn adapter_remove(&self, target: &str, e: &Expected, guard: Option<(&str, &Expected)>) -> R<bool> {
-        let g = guard.map(|(t, e)| owned::Guard { target: Path::new(t), expected: e, identity_only: false, single_link: true });
+        let g = guard.map(|(t, e)| owned::Guard { target: Path::new(t), expected: e, identity_only: false, single_link: true, rehash_at_unlink: false });
         let r = owned::remove(Path::new(target), e, g, false).map_err(|_| txe("OWNED_CLEANUP_FAILED"))?;
         if r.ownership_mismatch {
             return Err(unsafe_path("adapter-remove", target, &r.reason));

@@ -1782,7 +1782,7 @@ fn after_a_restart_a_user_paused_catch_up_job_stays_paused() {
 fn readonly_automatic_checks_retry_permissions_and_legacy_publication_failures() {
     let d=tempdir().unwrap(); let c=give_up_config(d.path());
     let (auto,_)=give_up_setup(d.path(),json!({"id":"old","state":"encoding","config":c,"items":[]}));
-    for (state,code) in [("skipped","folder-not-writable"),("failed","publication-artifact-changed"),("queued","")] {
+    for (state,code) in [("skipped","folder-not-writable"),("skipped","clip-in-use"),("failed","publication-artifact-changed"),("queued","")] {
         let rel=format!("RecentClips/{code}.mp4");
         for _ in 0..4 {
             auto.record_finished_job(&json!({"config":c,"items":[{"state":state,"resultCode":code,"failure":{"retryable":false},"relativePath":rel,"sourceBytes":100,"mtimeMs":5}]}));

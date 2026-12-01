@@ -70,13 +70,14 @@ with *Load these*, which fills the form only when you click it.
 - **Safe replacement.** In replace mode an original is only removed after its
   converted copy is verified, and only if it is still exactly the file that
   was converted (device, inode, size and SHA-256 are checked). The copy is
-  moved in with a no-replace rename, which also holds on SMB. Clips copy
+  moved in only if the destination name is empty. Clips copy
   their conversions to the share at the same time; only the renames that
   swap a clip in go one clip at a time. Each copy is read back in full right
   after it is written; in the swap the original gets a full check right
   before it is moved aside, and the copy and the moved original are then
-  checked by device, inode, size and modification time (fully again if any
-  of those changed). On the Encoder page, "Save / replace" includes the copy
+  checked by device, inode, size and modification time on local filesystems
+  and supported Unraid user shares. Network and desktop mounts use full
+  content checks through the final backup removal. On the Encoder page, "Save / replace" includes the copy
   and "Wait to save" is the wait for those renames.
 - **Unraid user shares.** One event folder under `/mnt/user` can contain
   clips from several disks. Encoder moves the original to its backup name
@@ -365,8 +366,8 @@ Give the affected folders to the user the app runs as, with write and search
 permission. On Unraid, use **Tools > Docker Safe New Perms**, or correct
 ownership and permissions with `chown`/`chmod`. Check ACL masks and read-only
 mounts too. Correct the uploader's permissions so tomorrow's folders arrive
-writable. The folder check uses the server's effective user and groups and
-creates no probe files.
+writable. The permission check uses the server's effective user and groups.
+The separate replacement check uses throwaway files on network and desktop mounts.
 
 Repairing even one waiting clip's folders lets the job continue. Automatic
 checks revisit permission pauses, including those saved by older builds.
@@ -386,6 +387,47 @@ A discovery error on a child folder or file is recorded with a count and a few
 paths, and discovery continues elsewhere. Health lists inaccessible paths too.
 The next run tries them again. An unreadable source root stops discovery with
 the root path and the actual error.
+
+## NAS shares and Docker Desktop
+
+When the container reaches footage over NFS, SMB/CIFS or a desktop bind mount,
+the file operations available inside the container depend on the mount and its
+options. Encoder tests replacement using small, generated files in a private
+folder on the footage mount before starting a replace job. The check also
+covers selected mounts nested below the footage root. **Encoder** shows the
+result during setup. **Health** shows the last replacement check.
+
+On a share that passes, Encoder moves the original aside, then saves the
+verified copy only if the clip name is still empty. It checks the file contents
+while holding the files open. Two writes can have the same modification time
+on a NAS. A timestamp alone cannot prove that the bytes are unchanged.
+
+- **NFS.** A reader can keep the original under a temporary `.nfs…` name in
+  the same folder. Encoder checks the original's identity and accounts for
+  every link. Leave these entries for the NFS client to remove when the last
+  reader closes. If the share keeps returning stale information, Encoder
+  retains the recovery records.
+- **SMB/CIFS.** A player, indexer or other program can hold a clip open and
+  prevent a rename or deletion. Once the original is safely back at its name,
+  Encoder works through the other clips and tries the busy clip once more.
+  If it is still in use, the next automatic run can pick it up.
+- **Docker Desktop.** Windows drive mounts (including WSL `9p`/drvfs) and
+  macOS file sharing (virtiofs, gRPC FUSE or osxfs) use the same check. If
+  the mount cannot identify the files consistently, protect an occupied name,
+  or account for an open file after removal, replacement is blocked before
+  encoding. Choose **Expert → Separate folder** and use a destination that
+  supports safe publication, such as a local Linux volume. Originals remain
+  on the source drive. Encoder never switches the output setting on its own.
+
+Old backup or temporary copy names without a matching job record stay in
+place on these mounts. Their names alone cannot establish which bytes are safe
+to remove.
+
+A stop during the check can leave a hidden `.sentry-replace-check-…` folder
+containing only test data created by the check. Encoder ignores abandoned
+check folders. A stop during an actual replacement uses the job's recorded
+backup, verified copy and recovery information. When the evidence is
+inconclusive, keep those files for recovery.
 
 ## GPU
 

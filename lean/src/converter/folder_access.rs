@@ -26,9 +26,17 @@ pub struct Report {
     pub newest_folder: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root_blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<super::replacement_storage::StorageNotice>,
 }
 impl Report {
     pub fn has_warning(&self) -> bool { self.read_only_count > 0 || self.root_blocked }
+
+    pub fn storage_refusal(&self) -> Option<Fail> {
+        self.storage.as_ref().filter(|s| s.blocked).map(|s| Fail {
+            code: Some("REPLACEMENT_STORAGE_UNSAFE".into()), detail: Some(s.message.clone()), ..Default::default()
+        })
+    }
 
     pub fn refusal(&self) -> Fail {
         Fail { code: Some("FOLDERS_NOT_WRITABLE".into()), retryable: true, detail: Some(self.detail()), ..Default::default() }
@@ -96,7 +104,17 @@ fn walk(dir:&Path, out:&mut RootReport, seen:&mut HashSet<PathBuf>) {
 }
 fn key(config:&Value)->String {format!("{}\0{}",config["sourceRoot"].as_str().unwrap_or(""),config["destinationRoot"].as_str().unwrap_or(""))}
 static REPORTS:OnceLock<Mutex<HashMap<String,Report>>>=OnceLock::new();
-pub fn scan(config:&Value)->Report {
+pub fn scan(config: &Value) -> Report { inventory(config, false) }
+
+pub fn automatic_check(config: &Value) -> Report {
+    if cached(config).is_some_and(|r| r.storage_refusal().is_some()) { assess(config) } else { scan(config) }
+}
+
+/// Setup, start and resume test replacement on this mount configuration.
+/// Periodic permission walks and Health only report the last observed result.
+pub fn assess(config: &Value) -> Report { inventory(config, true) }
+
+fn inventory(config:&Value, probe: bool)->Report {
     let mut r=Report{process_uid:unsafe{libc::geteuid()},process_gid:unsafe{libc::getegid()},hint:hint(),..Default::default()};
     for (field,role) in [("sourceRoot","Source"),("destinationRoot","Copy destination")] {
         let Some(root)=config[field].as_str().filter(|s|!s.is_empty()) else{continue};
@@ -115,11 +133,26 @@ pub fn scan(config:&Value)->Report {
     r.newest_folder = r.roots.iter().flat_map(|root| &root.examples)
         .filter_map(|e| e["folder"].as_str()).filter_map(|p| footage_date_name(p).map(|date| (date, p)))
         .max().map(|(_, path)| path.to_owned());
+    if probe && !r.root_blocked { r.storage = super::replacement_storage::assess(config); }
     let mut cache=REPORTS.get_or_init(Default::default).lock().unwrap();
+    if !probe && config["outputMode"] != "separate" {
+        r.storage = cache.get(&key(config)).and_then(|last| last.storage.clone());
+    }
     if cache.len()>=128 && !cache.contains_key(&key(config)){cache.clear();}
     cache.insert(key(config),r.clone());r
 }
 pub fn cached(config:&Value)->Option<Report>{REPORTS.get_or_init(Default::default).lock().unwrap().get(&key(config)).cloned()}
+/// Recovery and explicit retry must report the result for the current mounts.
+pub(super) fn recheck_storage(config: &Value) -> Option<Report> {
+    let storage = super::replacement_storage::assess(config);
+    let previous = cached(config);
+    if storage.is_none() && previous.as_ref().is_none_or(|r| r.storage.is_none()) { return None; }
+    let mut report = previous.unwrap_or_else(|| scan(config));
+    report.storage = storage;
+    REPORTS.get_or_init(Default::default).lock().unwrap().insert(key(config), report.clone());
+    Some(report)
+}
+
 /// Only permission errors become a folder wait. A vanished file or a network
 /// error still goes through the existing source and publication recovery paths.
 fn check_dir(dir: &Path) -> SResult<()> {
