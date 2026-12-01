@@ -1,8 +1,24 @@
 {
   "versions": [
     {
-      "version": "2026.12-open-files",
+      "version": "2026.12-network-shares",
       "build": "next",
+      "date": "2026-12-01",
+      "title": "NAS shares and Docker Desktop",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "Encoder: when your footage is on a network share (NFS or SMB) or a Docker Desktop folder, the app first checks with test files that it can replace clips safely there. If it can't, it tells you before starting and suggests saving shrunk clips to a separate folder."
+        },
+        {
+          "type": "fix",
+          "description": "Encoder: on those shares, a clip another program has open is tried again later instead of failing."
+        }
+      ]
+    },
+    {
+      "version": "2026.12-open-files",
+      "build": 37,
       "date": "2026-12-01",
       "title": "Clips that another program has open",
       "changes": [
