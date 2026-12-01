@@ -10,6 +10,7 @@
 
 const CSS = `
 .sentry-health{display:flex;flex-direction:column;gap:22px;font-size:14px;line-height:1.45}
+.sentry-health:not(.sh-admin) [data-admin-only]{display:none}
 .sentry-health section{display:flex;flex-direction:column;gap:8px}
 .sentry-health h2{margin:0;font-size:17px}
 .sentry-health .sh-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
@@ -60,22 +61,22 @@ export function createHealthPage(el, { h24 = null } = {}) {
   const today = iso(Date.now());
   const weekAgo = iso(Date.now() - 6 * 86400000);
   el.innerHTML = `<div class="sentry-health">
-    <section aria-labelledby="sh-c"><div class="sh-row"><h2 id="sh-c">Checks</h2><button type="button" class="sh-btn" data-run>Run the checks</button><span class="sh-muted" data-when></span></div>
+    <section aria-labelledby="sh-c"><div class="sh-row"><h2 id="sh-c">Checks</h2><button type="button" class="sh-btn" data-admin-only data-run>Run the checks</button><span class="sh-muted" data-when></span></div>
       <p class="sh-muted" style="margin:0">They also run by themselves a minute after every start; what fails there shows as a bar at the top of every page.</p>
       <div data-checks><p class="sh-muted">Loading…</p></div></section>
     <section aria-labelledby="sh-f"><div class="sh-row"><h2 id="sh-f">Footage check</h2></div>
       <p class="sh-muted" style="margin:0">Finds clips that will not play: cut off when the car lost power, empty, or not video at all. Only a few bytes of each file are read; a check that a restart interrupts goes on where it was, and unchanged files are not read again.</p>
       <div data-integrity><p class="sh-muted">Loading…</p></div></section>
-    <section aria-labelledby="sh-r"><h2 id="sh-r">Which alerts you get</h2>
+    <section aria-labelledby="sh-r" data-admin-only><h2 id="sh-r">Which alerts you get</h2>
       <p class="sh-muted" style="margin:0">Turn a kind off and it no longer makes a notification (it is still in the logs). The critical-update bar always shows.</p>
       <div data-rules class="sh-row"></div></section>
-    <section aria-labelledby="sh-m"><h2 id="sh-m">Metrics for your own monitoring</h2>
+    <section aria-labelledby="sh-m" data-admin-only><h2 id="sh-m">Metrics for your own monitoring</h2>
       <p class="sh-muted" style="margin:0">For Prometheus, Grafana or Home Assistant on your network: free space, footage size, shares up or down, conversions, open alerts. <b>Off unless you turn it on</b>; then <code>/metrics</code> on this same address answers only with the token made here (read-only numbers, no paths or names). No new port is opened.</p>
       <div data-metrics></div></section>
-    <section aria-labelledby="sh-s"><div class="sh-row"><h2 id="sh-s">Database snapshots</h2><button type="button" class="sh-btn" data-snap>Make one now</button></div>
+    <section aria-labelledby="sh-s" data-admin-only><div class="sh-row"><h2 id="sh-s">Database snapshots</h2><button type="button" class="sh-btn" data-snap>Make one now</button></div>
       <p class="sh-muted" style="margin:0">A copy of the accounts, vehicles, settings, policies and starred moments, made every day; the newest 7 are kept in data/snapshots. Restoring one restarts the app; footage is not touched.</p>
       <div data-snaps></div></section>
-    <section aria-labelledby="sh-l"><h2 id="sh-l">Logs</h2>
+    <section aria-labelledby="sh-l" data-admin-only><h2 id="sh-l">Logs</h2>
       <form class="sh-row" data-logform>
         <label class="sh-row">From <input type="date" name="from" value="${weekAgo}"></label>
         <label class="sh-row">to <input type="date" name="to" value="${today}"></label>
@@ -190,7 +191,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
         : r.checked ? `${r.checked} of ${r.files} files checked${r.checked < r.files ? ' (new files since: check again)' : ''}: ${r.problems.length + (r.more || 0) ? `<b>${r.problems.length + (r.more || 0)} will not play</b>` : 'all fine'}` : 'Not checked yet.';
       const list = r?.problems?.length ? `<table>${r.problems.slice(0, 100).map((p) => `<tr><td>${esc(p.day || '')}</td><td>${esc(p.rel.split('/').pop())}</td><td class="sh-muted">${esc(p.problem)}</td></tr>`).join('')}</table>${r.problems.length > 100 || r.more ? '<p class="sh-muted">… and more: download the logs or the support bundle for the full list.</p>' : ''}` : '';
       if (busy && !polls.has(v.id)) polls.set(v.id, setTimeout(() => { polls.delete(v.id); drawIntegrity(); }, 2000));
-      return `<div class="sh-group">${esc(v.name)}</div><div class="sh-row"><span>${state}</span><button type="button" class="sh-btn" data-check="${esc(v.id)}"${busy ? ' disabled' : ''}>${r?.checked ? 'Check again' : 'Check now'}</button></div>${list}`;
+      return `<div class="sh-group">${esc(v.name)}</div><div class="sh-row"><span>${state}</span><button type="button" class="sh-btn" data-admin-only data-check="${esc(v.id)}"${busy ? ' disabled' : ''}>${r?.checked ? 'Check again' : 'Check now'}</button></div>${list}`;
     }).join('') || '<p class="sh-muted">No vehicles yet.</p>';
   }
   el.addEventListener('click', async (e) => {
@@ -244,10 +245,15 @@ export function createHealthPage(el, { h24 = null } = {}) {
     if (e.target.closest('[data-metrics-on]')) { const d = await metricsAction('/api/metrics/enable'); if (d) drawMetrics(d.token); }
     if (e.target.closest('[data-metrics-off]')) { if (await metricsAction('/api/metrics/disable')) drawMetrics(); }
   });
-  drawRules();
-  drawMetrics();
-
+  // Show read-only checks immediately. Only request or expose management tools
+  // once this session is known to be an administrator.
+  api('/api/auth/me').then((me) => {
+    if (!alive || me.role !== 'admin') return;
+    $('.sentry-health').classList.add('sh-admin');
+    drawRules();
+    drawMetrics();
+    loadSnaps();
+  }).catch(() => {});
   runChecks(false);
-  loadSnaps();
   return { destroy() { alive = false; for (const t of polls.values()) clearTimeout(t); el.innerHTML = ''; } };
 }
