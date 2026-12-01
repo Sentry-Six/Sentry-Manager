@@ -79,7 +79,8 @@ p { margin: 0; }
 .nav .count.busy { background: var(--accent); color: var(--accent-ink); }
 .collapse { margin-top: auto; display: flex; align-items: center; gap: 12px; padding: 11px 14px; border: 0; background: none; color: var(--text-2); cursor: pointer; border-radius: 12px; font-weight: 500; }
 .collapse:hover { background: var(--panel-2); color: var(--text); }
-.app.collapsed .brand-name, .app.collapsed .nav a span, .app.collapsed .collapse span { display: none; }
+.app.collapsed .brand-name, .app.collapsed .collapse span { display: none; }
+.app.collapsed .nav a span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 /* icons only (collapsed, and the phone bar): a section's count sits on its
    icon's corner, so unread notifications and running jobs still show */
 .app.collapsed .nav .count { position: absolute; top: 2px; right: 2px; margin: 0; min-width: 16px; height: 16px; padding: 0 4px; font-size: 10px; }
@@ -290,6 +291,7 @@ details.more p { margin-top: 10px; color: var(--text-2); max-width: 760px; }
 .nd-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
 .nd-head > div:first-child { min-width: 0; }
 .nd-sub { overflow-wrap: anywhere; }
+.nd-sub > .nd-nb { display: inline-block; max-width: 100%; white-space: normal; }
 /* "Not updating right now" keeps its room while the numbers are fresh */
 .nd-stale.off { visibility: hidden; }
 .nd-head-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
@@ -458,7 +460,7 @@ html.reduce-effects *, html.reduce-effects *::before { transition: none !importa
   .side .brand-name, .collapse { display: none; }
   .nav { flex: 1; flex-direction: row; gap: 2px; }
   .nav a, .app.collapsed .nav a { flex: 1 1 0; justify-content: center; padding: 10px 0; }
-  .nav a span { display: none; }
+  .nav a span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .nav .count { position: absolute; top: 0; right: 0; margin: 0; min-width: 16px; height: 16px; padding: 0 4px; font-size: 10px; }
   .main { padding: 16px 16px 64px; }
   .topbar { margin-bottom: 20px; }

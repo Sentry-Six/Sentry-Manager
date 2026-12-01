@@ -161,10 +161,17 @@
   }, true);
   const app = $('app');
   if (store.get('collapsed', false)) app.classList.add('collapsed');
+  function labelSidebarButton() {
+    const collapsed = app.classList.contains('collapsed');
+    $('collapse').setAttribute('aria-expanded', String(!collapsed));
+    $('collapse').setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
+  }
+  labelSidebarButton();
   $('collapse').addEventListener('click', () => {
     app.classList.toggle('collapsed');
     app.classList.remove('auto-collapsed');
     store.set('collapsed', app.classList.contains('collapsed'));
+    labelSidebarButton();
     setTimeout(() => fitFrames(), 50);
   });
   $('reduce-effects').addEventListener('change', async (e) => {
@@ -2854,6 +2861,7 @@
     // give Studio the room it needs on smaller windows; the sidebar comes back after
     if (embedded && innerWidth < 1200 && !app.classList.contains('collapsed')) app.classList.add('collapsed', 'auto-collapsed');
     if (!embedded && app.classList.contains('auto-collapsed')) app.classList.remove('collapsed', 'auto-collapsed');
+    labelSidebarButton();
     if (!embedded) for (const el of Object.values(frames)) hideFrame(el);
     const focused = focusedControl();
     try {
