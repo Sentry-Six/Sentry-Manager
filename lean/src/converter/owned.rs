@@ -116,6 +116,7 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         return Err(code_err("EINVAL", "noreplace rename needs absolute paths"));
     }
     let (f, t) = (cpath(from)?, cpath(to)?);
+    test_hook("rename-noreplace", from, to)?;
     // SAFETY: two valid NUL-terminated paths; renameat2 reads them only.
     let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, f.as_ptr(), libc::AT_FDCWD, t.as_ptr(), libc::RENAME_NOREPLACE) };
     if r == 0 {
@@ -127,6 +128,10 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Move a file to `to` only if nothing exists there; falls back to link + unlink.
 pub fn move_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    move_checked(from, to, None, None)
+}
+
+fn move_checked(from: &Path, to: &Path, verified: Option<&fs::Metadata>, after_link: Option<&dyn Fn()>) -> io::Result<()> {
     match rename_noreplace(from, to) {
         Ok(()) => return Ok(()),
         Err(e) => {
@@ -135,8 +140,71 @@ pub fn move_noreplace(from: &Path, to: &Path) -> io::Result<()> {
             }
         }
     }
+    let held = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(from)?;
+    let before = held.metadata()?;
+    if !before.is_file() || verified.is_some_and(|st| !same_file_version(&before, st) || before.nlink() != st.nlink()) {
+        return Err(io::Error::from_raw_os_error(libc::ESTALE));
+    }
     fs::hard_link(from, to)?; // EEXIST if taken: never replaces
-    fs::remove_file(from)
+    if let Some(record) = after_link { record(); }
+    test_hook("noreplace-linked", from, to)?;
+    held.sync_all()?;
+    unlink_move_source(from, to, &before, before.nlink() + 1)
+}
+
+fn same_file_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.is_file() && a.dev() == b.dev() && a.ino() == b.ino() && a.size() == b.size()
+        && (a.mtime(), a.mtime_nsec()) == (b.mtime(), b.mtime_nsec())
+}
+
+/// Some share clients cache a link count. On a nonzero answer refresh the
+/// held inode itself: its former pathname has already been unlinked.
+fn remaining_links(file: &File) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    let count = file.metadata()?.nlink();
+    if count == 0 { return Ok(0); }
+    let mut sx: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: AT_EMPTY_PATH names the held descriptor, and sx is writable.
+    if unsafe { libc::statx(file.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH | libc::AT_STATX_FORCE_SYNC, libc::STATX_NLINK, &mut sx) } == 0
+        && sx.stx_mask & libc::STATX_NLINK != 0 {
+        return Ok(u64::from(sx.stx_nlink));
+    }
+    Ok(count)
+}
+
+/// The last syscall of a link-based move, including after restart. A path
+/// substituted since link(2) must never be unlinked as the moved file.
+pub(super) fn unlink_move_source(from: &Path, to: &Path, held: &fs::Metadata, links: u64) -> io::Result<()> {
+    for name in [to, from] {
+        force_sync_attributes(name);
+        let st = fs::symlink_metadata(name)?;
+        if !same_file_version(&st, held) || st.nlink() != links {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
+    }
+    fs::remove_file(from)?;
+    // Some FUSE clients keep this name's old link count for one attribute
+    // cache interval after our unlink. Before handing the name to another
+    // ownership check, require the same inode and the actual new count.
+    for delay_ms in [0, 25, 75, 200, 400, 500] {
+        if delay_ms > 0 { std::thread::sleep(std::time::Duration::from_millis(delay_ms)); }
+        force_sync_attributes(to);
+        let st = fs::symlink_metadata(to)?;
+        if !same_file_version(&st, held) { break; }
+        if st.nlink() == links - 1 { return Ok(()); }
+        if st.nlink() != links { break; }
+    }
+    Err(io::Error::from_raw_os_error(libc::ESTALE))
+}
+
+pub(super) fn force_sync_attributes(p: &Path) {
+    let Ok(c) = cpath(p) else { return };
+    let mut sx: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: statx fills a valid out-buffer and refreshes the kernel's
+    // cached attributes without following the final component.
+    unsafe {
+        libc::statx(libc::AT_FDCWD, c.as_ptr(), libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_FORCE_SYNC, libc::STATX_BASIC_STATS, &mut sx);
+    }
 }
 
 fn valid_path(p: &Path) -> bool {
@@ -307,10 +375,29 @@ pub struct Guard<'a> {
     pub target: &'a Path,
     pub expected: &'a Expected,
     pub identity_only: bool,
+    pub single_link: bool,
+}
+
+/// A journaled artifact has a nonce before its name is changed. This gives
+/// recovery the exact quarantine name even on a share where a no-replace
+/// move is two syscalls. Unrelated quarantine-looking names confer no right
+/// to unlink a second link of a file that is still at its recorded name.
+pub(super) fn recorded_quarantine(target: &Path, nonce: &str) -> PathBuf {
+    let mut hash = Sha256::new();
+    hash.update(nonce.as_bytes());
+    hash.update([0]);
+    hash.update(target.as_os_str().as_bytes());
+    let suffix = super::tesla_sei::hex(&hash.finalize()[..8]);
+    target.with_file_name(format!(".sentry-owned-remove-{suffix}"))
 }
 
 /// removeOwned.remove({ target, expected, guard, identityOnly })
 pub fn remove(target: &Path, expected: &Expected, guard: Option<Guard>, identity_only: bool) -> io::Result<RemoveResult> {
+    let quarantine = target.with_file_name(format!(".sentry-owned-remove-{}", random_hex(8)));
+    remove_to(target, expected, guard, identity_only, &quarantine, false)
+}
+
+pub(super) fn remove_to(target: &Path, expected: &Expected, guard: Option<Guard>, identity_only: bool, quarantine: &Path, single_link: bool) -> io::Result<RemoveResult> {
     if !valid_path(target) || !valid_expected(expected) || guard.as_ref().is_some_and(|g| !valid_path(g.target) || !valid_expected(g.expected)) {
         return Ok(RemoveResult::mismatch("remove: invalid target, record or guard record".into()));
     }
@@ -318,6 +405,9 @@ pub fn remove(target: &Path, expected: &Expected, guard: Option<Guard>, identity
     if let Some(g) = &guard {
         match open_verified(g.target, g.expected, identity_only_for(g.expected, g.identity_only))? {
             Opened::Verified(f, st) => {
+                if g.single_link && st.nlink() != 1 {
+                    return Ok(RemoveResult::guard(format!("remove guard: nlink {} != 1", st.nlink())));
+                }
                 f.sync_all()?;
                 guarded = Some((f, st));
             }
@@ -330,16 +420,27 @@ pub fn remove(target: &Path, expected: &Expected, guard: Option<Guard>, identity
         Opened::Mismatch(r) => return Ok(RemoveResult::mismatch(format!("remove victim: {r}"))),
         Opened::Verified(f, st) => (f, st),
     };
-    let dir = target.parent().unwrap_or(Path::new("/"));
-    let quarantine = dir.join(format!(".sentry-owned-remove-{}", random_hex(8)));
-    move_noreplace(target, &quarantine)?;
-    test_hook("quarantined", target, &quarantine)?;
-    let moved = lstat(&quarantine);
+    if single_link && victim.1.nlink() != 1 {
+        return Ok(RemoveResult::mismatch(format!("remove victim: nlink {} != 1", victim.1.nlink())));
+    }
+    move_checked(target, quarantine, Some(&victim.1), None)?;
+    test_hook("quarantined", target, quarantine)?;
+    let moved = lstat(quarantine);
     if !moved.as_ref().is_some_and(|m| m.is_file() && m.dev() == victim.1.dev() && m.ino() == victim.1.ino()) {
         // Something replaced the path between the check and the rename: put it back.
         let d = dev_ino_diff(moved.as_ref(), &victim.1).unwrap_or_default();
-        let _ = move_noreplace(&quarantine, target);
+        let _ = move_noreplace(quarantine, target);
         return Ok(RemoveResult::mismatch(format!("remove quarantine lstat: {d}")));
+    }
+    if let Some(m) = moved {
+        if single_link && m.nlink() != 1 {
+            let _ = move_noreplace(quarantine, target);
+            return Ok(RemoveResult::mismatch(format!("remove quarantine: nlink {} != 1", m.nlink())));
+        }
+        if m.len() != victim.1.len() || mtime_ns(&m) != mtime_ns(&victim.1) {
+            let _ = move_noreplace(quarantine, target);
+            return Ok(RemoveResult::mismatch("remove quarantine: file changed since verification".into()));
+        }
     }
     if let (Some(g), Some((_, gst))) = (&guard, &guarded) {
         let now = lstat(g.target);
@@ -348,11 +449,26 @@ pub fn remove(target: &Path, expected: &Expected, guard: Option<Guard>, identity
                 None => "missing".to_string(),
                 Some(m) => format!("dev:ino {}:{} != {}:{}", m.dev(), m.ino(), gst.dev(), gst.ino()),
             };
-            let _ = move_noreplace(&quarantine, target);
+            let _ = move_noreplace(quarantine, target);
             return Ok(RemoveResult::guard(format!("remove guard (kept file) lstat after quarantine: {d}")));
         }
+        // Moving the victim changes its ctime. A distinct kept file must
+        // retain the entire version we verified and synced before that move.
+        let separate = gst.dev() != victim.1.dev() || gst.ino() != victim.1.ino();
+        if now.is_some_and(|m| m.len() != gst.len() || mtime_ns(&m) != mtime_ns(gst) || (g.single_link && m.nlink() != 1)
+            || (separate && (m.ctime(), m.ctime_nsec()) != (gst.ctime(), gst.ctime_nsec()))) {
+            let _ = move_noreplace(quarantine, target);
+            return Ok(RemoveResult::guard("remove guard (kept file) changed during quarantine".into()));
+        }
     }
-    fs::remove_file(&quarantine)?;
+    test_hook("unlinking", target, quarantine)?;
+    fs::remove_file(quarantine)?;
+    if single_link && guard.as_ref().is_some_and(|g| g.single_link) {
+        let remaining = remaining_links(&victim.0)?;
+        if remaining != 0 {
+            return Ok(RemoveResult::mismatch(format!("remove victim after unlink: nlink {remaining} != 0")));
+        }
+    }
     drop(victim);
     drop(guarded);
     Ok(RemoveResult { removed: true, ..Default::default() })
@@ -399,7 +515,7 @@ pub static TEST_HOOK: std::sync::RwLock<Option<TestHook>> = std::sync::RwLock::n
 pub static TEST_HOOK_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
-fn test_hook(event: &str, from: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn test_hook(event: &str, from: &Path, to: &Path) -> io::Result<()> {
     let h = TEST_HOOK.read().unwrap().clone();
     match h {
         Some(h) => h(event, from, to),
@@ -409,18 +525,22 @@ fn test_hook(event: &str, from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(not(test))]
 #[inline(always)]
-fn test_hook(_event: &str, _from: &Path, _to: &Path) -> io::Result<()> {
+pub(super) fn test_hook(_event: &str, _from: &Path, _to: &Path) -> io::Result<()> {
     Ok(())
 }
 
 pub fn promote(from: &Path, to: &Path, expected: Option<&Expected>, remove_source: bool, identity_only: bool) -> io::Result<PromoteResult> {
+    promote_recording_link(from, to, expected, remove_source, identity_only, None)
+}
+
+pub(super) fn promote_recording_link(from: &Path, to: &Path, expected: Option<&Expected>, remove_source: bool, identity_only: bool, after_link: Option<&dyn Fn()>) -> io::Result<PromoteResult> {
     test_hook("promote-before", from, to)?;
-    let r = promote_inner(from, to, expected, remove_source, identity_only)?;
+    let r = promote_inner(from, to, expected, remove_source, identity_only, after_link)?;
     test_hook("promote-after", from, to)?;
     Ok(r)
 }
 
-fn promote_inner(from: &Path, to: &Path, expected: Option<&Expected>, remove_source: bool, identity_only: bool) -> io::Result<PromoteResult> {
+fn promote_inner(from: &Path, to: &Path, expected: Option<&Expected>, remove_source: bool, identity_only: bool, after_link: Option<&dyn Fn()>) -> io::Result<PromoteResult> {
     if !valid_path(from) || !valid_path(to) || resolve(from) == resolve(to) {
         return Err(code_err("ENOTSUP", "Promotion requires two distinct absolute paths."));
     }
@@ -443,7 +563,7 @@ fn promote_inner(from: &Path, to: &Path, expected: Option<&Expected>, remove_sou
         Opened::Mismatch(r) => return Ok(mismatch(format!("promote source: {r}"))),
         Opened::Verified(f, st) => (f, st),
     };
-    move_noreplace(from, to)?;
+    move_checked(from, to, Some(&st), after_link)?;
     let landed = fs::symlink_metadata(to)?;
     if landed.dev() != st.dev() || landed.ino() != st.ino() {
         let d = format!("promote landed lstat: dev:ino {}:{} != {}:{}", landed.dev(), landed.ino(), st.dev(), st.ino());
@@ -465,12 +585,19 @@ pub enum LinkResult {
 
 /// renameExclusive.linkBackup({ from, to, expectedSource, identityOnly })
 pub fn link_backup(from: &Path, to: &Path, expected: &Expected, identity_only: bool) -> io::Result<LinkResult> {
+    link_backup_recording(from, to, expected, identity_only, None)
+}
+
+pub(super) fn link_backup_recording(from: &Path, to: &Path, expected: &Expected, identity_only: bool, after_link: Option<&dyn Fn()>) -> io::Result<LinkResult> {
     match test_hook("link-before", from, to) {
         Err(e) if e.kind() == io::ErrorKind::Unsupported => return Ok(LinkResult::Unsupported),
         Err(e) => return Err(e),
         Ok(()) => {}
     }
     let r = link_backup_inner(from, to, expected, identity_only)?;
+    if r == LinkResult::Linked {
+        if let Some(record) = after_link { record(); }
+    }
     test_hook("link-after", from, to)?;
     Ok(r)
 }
@@ -644,12 +771,12 @@ mod tests {
         let b = id(&backup);
         let good = id(&fin);
         fs::write(&fin, "tampered").unwrap();
-        let r = remove(&backup, &b, Some(Guard { target: &fin, expected: &good, identity_only: false }), false).unwrap();
+        let r = remove(&backup, &b, Some(Guard { target: &fin, expected: &good, identity_only: false, single_link: true }), false).unwrap();
         assert!(r.ownership_mismatch && r.guard_mismatch && !r.removed, "backup kept when the final is not the verified one");
         assert!(r.reason.starts_with("remove guard (kept file): fstat: ") && r.reason.contains("size 8 != 3"), "{}", r.reason);
         assert!(backup.exists());
         let fixed = id(&fin);
-        assert!(remove(&backup, &b, Some(Guard { target: &fin, expected: &fixed, identity_only: false }), false).unwrap().removed);
+        assert!(remove(&backup, &b, Some(Guard { target: &fin, expected: &fixed, identity_only: false, single_link: true }), false).unwrap().removed);
         assert!(!backup.exists());
         assert_eq!(fs::read_to_string(&fin).unwrap(), "tampered");
         fs::remove_dir_all(&dir).unwrap();

@@ -518,7 +518,7 @@ impl Tx {
             }
             persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::RollbackStarted).artifact(persisted.as_ref()))?;
             // stopped between linking the backup and the rename over the original
-            self.drop_backup_alias(&source, &backup)?;
+            self.drop_backup_alias(&source, &backup, arts.get("replacementBackup"), None)?;
             // the copy at the original's name and the original gone from its backup name: a
             // removal of the backup stopped, or refused and not put back, after it renamed the
             // original to its quarantine name. The original goes back to its backup name first.
@@ -533,6 +533,12 @@ impl Tx {
             let ss = lstat_or_none(&source)?;
             let bs = lstat_or_none(&backup)?;
             if let (Some(ss), Some(_)) = (&ss, &bs) {
+                // A no-replace collision left the verified copy at TEMP. A
+                // different file exposed at the clip name is never ours to
+                // remove, even if it happens to have the same digest.
+                if lstat_or_none(&candidate)?.is_some() {
+                    return Err(txe("ROLLBACK_FAILED"));
+                }
                 let bm = arts.get("replacementBackup").filter(|m| m.path == backup && m.state != ArtifactState::Intent)
                     .ok_or_else(|| txe("ROLLBACK_FAILED"))?;
                 let be = self.expected_at(&backup, &bm.expected(), "ROLLBACK_FAILED")?;
@@ -735,8 +741,8 @@ impl Tx {
         })
     }
 
-    /// swapReplacement: in the save slot. The original becomes BACKUP-<name> (a second link),
-    /// the verified copy is renamed over its name, the backup is removed with the final held.
+    /// swapReplacement: in the save slot. The original is backed up by link or by move.
+    /// The verified copy takes its name, then the backup is removed with the final held.
     /// A failure before the backup is gone puts the original back.
     pub fn swap_replacement(&self, op: &Op) -> R<Saved> {
         let p = op.prepared.filter(|p| p.kind == "replacement").ok_or_else(|| txe("INVALID_TRANSACTION_INPUT"))?;
@@ -771,7 +777,9 @@ impl Tx {
             self.before_replace(source, source_root, &expected, &p.job_id, &p.item_id)?;
             let backup_mtime;
             let source_removed;
-            if self.link_backup_aside(source, backup, &expected)? {
+            let original = expected.expected();
+            let record_link = || BackupReceipt::record_link(artifact, backup, &p.backup_nonce, &original);
+            if self.link_backup_aside(source, backup, &expected, Some(&record_link))? {
                 let (rec, mt) = self.backup_record(backup, &p.backup_nonce, true, &expected, proven_backup.as_deref())?;
                 arts.insert("replacementBackup".into(), rec);
                 backup_mtime = mt;
@@ -779,15 +787,15 @@ impl Tx {
                 let ec = quick.clone().unwrap_or_else(|| arts["replacementCandidate"].expected());
                 if let Err(e) = self.replace_over_original(&candidate, source, backup, &ec, quick.is_some(), &expected) {
                     // still the original at its name: only the backup name goes
-                    if self.drop_backup_alias(source, backup).unwrap_or(false) {
+                    if self.drop_backup_alias(source, backup, arts.get("replacementBackup"), None).unwrap_or(false) {
                         arts.insert("replacementBackup".into(), artifact_metadata(backup, &p.backup_nonce, ArtifactState::Intent, None, None, 0, None));
                     }
                     return Err(e);
                 }
                 source_removed = true;
             } else {
-                // no hard links on this file system: the original is moved aside instead
-                let (_, removed) = self.promote_no_replace(source, backup, "REPLACEMENT_COLLISION", Some(&expected.expected()), true, false).map_err(|e| if e.tx && e.code == "UNSAFE_OWNED_PATH" { source_changed("move-original-aside", e.detail.as_deref().unwrap_or("")) } else { e })?;
+                // Vacate the name before publishing on a merged share or a volume without hard links.
+                let (_, removed) = self.promote_recording_link(source, backup, "REPLACEMENT_COLLISION", Some(&original), true, false, Some(&record_link)).map_err(|e| if e.tx && e.code == "UNSAFE_OWNED_PATH" { source_changed("move-original-aside", e.detail.as_deref().unwrap_or("")) } else { e })?;
                 let (rec, mt) = self.backup_record(backup, &p.backup_nonce, removed, &expected, proven_backup.as_deref())?;
                 arts.insert("replacementBackup".into(), rec);
                 backup_mtime = mt;
@@ -797,8 +805,7 @@ impl Tx {
                     return Err(txe("REPLACEMENT_FAILED"));
                 }
                 let ec = quick.clone().unwrap_or_else(|| arts["replacementCandidate"].expected());
-                let (_, r2) = self.promote_no_replace(&candidate, source, "REPLACEMENT_COLLISION", Some(&ec), true, quick.is_some())?;
-                source_removed = r2;
+                source_removed = self.promote_replacement_candidate(&candidate, source, &ec, quick.is_some())?;
             }
             if !source_removed {
                 arts.get_mut("replacementCandidate").unwrap().state = ArtifactState::CleanupPending;
@@ -813,7 +820,7 @@ impl Tx {
             if let Err(e) = self.remove_replacement_backup(backup, arts.get("replacementBackup"), source, artifact, ef.as_ref(), quick.as_ref().and_then(|q| q.mtime_ns.as_deref()), backup_mtime.as_deref()) {
                 // the original already gone (removed, then its folder not synced): the validated
                 // copy is the clip now, never rolled back over a missing original
-                if matches!(lstat_or_none(backup), Ok(None)) && self.find_quarantined(backup, arts.get("replacementBackup")).is_ok_and(|q| q.is_empty()) {
+                if e.unlink_completed && matches!(lstat_or_none(backup), Ok(None)) && self.find_quarantined(backup, arts.get("replacementBackup")).is_ok_and(|q| q.is_empty()) {
                     paths.shift_remove("replacementBackup");
                     arts.shift_remove("replacementBackup");
                     // (the copy's own name went with its promotion, as on success)
@@ -886,15 +893,7 @@ impl Tx {
                 None => return Err(e),
             },
         };
-        if result.owned_paths.contains_key("publicationSnapshot") {
-            if self.cleanup_publication(Some(&prepared.artifact), result.owned_artifacts.get("publicationSnapshot"))? {
-                result.owned_paths.shift_remove("publicationSnapshot");
-                result.owned_artifacts.shift_remove("publicationSnapshot");
-            } else {
-                result.owned_artifacts.get_mut("publicationSnapshot").unwrap().state = ArtifactState::CleanupPending;
-                result.cleanup_pending.push("publicationSnapshot".into());
-            }
-        }
+        recover::cleanup_after_backup(self, op, Some(&prepared.artifact), &mut result.owned_paths, &mut result.owned_artifacts, &mut result.cleanup_pending)?;
         persist(op, Snap::new(&result.owned_paths, &result.owned_artifacts).phase(ReplacementPhase::BackupDeleted).artifact(Some(&prepared.artifact)).pending(&result.cleanup_pending))?;
         result.phase = Some(ReplacementPhase::BackupDeleted);
         Ok(result)

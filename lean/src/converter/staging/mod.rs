@@ -22,6 +22,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,6 +90,8 @@ pub struct TxError {
     pub cleanup_pending: Option<Vec<String>>,
     pub valid_final: Option<Box<Saved>>,
     pub rolled_back: Option<(Paths, Artifacts)>,
+    /// The guarded unlink completed; only its subsequent directory sync failed.
+    unlink_completed: bool,
     /// UNSAFE_OWNED_PATH and SOURCE_CHANGED only: which check refused and
     /// the values that did not match ("check: field observed != recorded;
     /// ..."). No file contents, no secrets; the code and message stay as
@@ -98,7 +101,7 @@ pub struct TxError {
 
 impl TxError {
     pub fn new(code: &str) -> TxError {
-        TxError { code: code.into(), tx: true, message: message_of(code).into(), cleanup_pending: None, valid_final: None, rolled_back: None, detail: None }
+        TxError { code: code.into(), tx: true, message: message_of(code).into(), cleanup_pending: None, valid_final: None, rolled_back: None, unlink_completed: false, detail: None }
     }
 }
 
@@ -233,7 +236,7 @@ fn regular_single_diffs(st: &fs::Metadata) -> Vec<String> {
 
 impl From<io::Error> for TxError {
     fn from(e: io::Error) -> TxError {
-        TxError { code: owned::code_of(&e).into(), tx: false, message: e.to_string(), cleanup_pending: None, valid_final: None, rolled_back: None, detail: None }
+        TxError { code: owned::code_of(&e).into(), tx: false, message: e.to_string(), cleanup_pending: None, valid_final: None, rolled_back: None, unlink_completed: false, detail: None }
     }
 }
 
@@ -387,6 +390,7 @@ pub struct Options {
 }
 
 pub struct Tx {
+    read_mounts: fn() -> Option<super::mount_place::Table>,
     temp_root: PathBuf,
     chunk_size: usize,
     max_leases: usize,
@@ -402,6 +406,60 @@ pub struct Tx {
     /// whose job was discarded meanwhile.
     in_hand: Mutex<std::collections::HashMap<PathBuf, (std::thread::ThreadId, usize)>>,
     in_hand_cv: std::sync::Condvar,
+}
+
+/// Between a filesystem mutation and its journal record, keep proof in
+/// the publication's private directory. A backup name alone cannot prove
+/// the converter created a link, or that it removed its last one.
+struct BackupReceipt {
+    folder: File,
+    binding: [u8; 32],
+}
+
+impl BackupReceipt {
+    fn record_link(a: &Artifact, backup: &str, nonce: &str, e: &Expected) {
+        if let Some(receipt) = Self::linked(a, backup, nonce, e) { receipt.record(); }
+    }
+
+    fn linked(a: &Artifact, backup: &str, nonce: &str, e: &Expected) -> Option<Self> {
+        owned::force_sync_attributes(Path::new(backup));
+        let st = fs::symlink_metadata(backup).ok()?;
+        if !is_regular(&st) || st.nlink() != 2 { return None; }
+        // Removing and re-creating this hard link changes ctime: an old
+        // receipt cannot authorize a new pair at the same two names.
+        Self::open(a, backup, nonce, e, Some(ctime_ns(&st)))
+    }
+
+    fn unlinked(a: &Artifact, b: &Meta) -> Option<Self> {
+        if b.state == ArtifactState::Intent { return None; }
+        Self::open(a, &b.path, &b.nonce, &b.expected(), None)
+    }
+
+    fn open(a: &Artifact, backup: &str, nonce: &str, e: &Expected, linked_ctime: Option<i128>) -> Option<Self> {
+        if nonce.is_empty() || !owned::valid_expected(e) { return None; }
+        let path = dirname(&a.path);
+        let folder = fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&path).ok()?;
+        let real = fs::read_link(format!("/proc/self/fd/{}", folder.as_raw_fd())).ok()?;
+        if !same_pathbuf(&real, &path) { return None; }
+        let identity = serde_json::to_vec(&(&a.token, &a.sha256, backup, nonce, &e.device, &e.inode, e.size, &e.sha256, linked_ctime)).ok()?;
+        Some(Self { folder, binding: Sha256::digest(identity).into() })
+    }
+
+    fn record(&self) {
+        // SAFETY: the directory descriptor and the fixed-size value are live.
+        if unsafe { libc::fsetxattr(self.folder.as_raw_fd(), c"user.sentry-six.backup-receipt".as_ptr(),
+            self.binding.as_ptr().cast(), self.binding.len(), 0) } == 0 {
+            let _ = self.folder.sync_all();
+        }
+    }
+
+    fn matches(&self) -> bool {
+        let mut found = [0u8; 32];
+        // SAFETY: found has room for exactly the requested number of bytes.
+        let n = unsafe { libc::fgetxattr(self.folder.as_raw_fd(), c"user.sentry-six.backup-receipt".as_ptr(),
+            found.as_mut_ptr().cast(), found.len()) };
+        n == found.len() as isize && found == self.binding
+    }
 }
 
 /// Paths held by `Tx::hold` / `Tx::try_hold`; let go when dropped.
@@ -546,17 +604,8 @@ fn fresh_lstat(p: &str) -> std::io::Result<fs::Metadata> {
     if st.nlink() <= 1 {
         return Ok(st);
     }
-    force_sync_attributes(p);
+    owned::force_sync_attributes(Path::new(p));
     fs::symlink_metadata(p)
-}
-
-fn force_sync_attributes(p: &str) {
-    let Ok(c) = std::ffi::CString::new(p) else { return };
-    let mut sx: libc::statx = unsafe { std::mem::zeroed() };
-    // (the answer is not used: the call refreshes the kernel's cached attributes)
-    unsafe {
-        libc::statx(libc::AT_FDCWD, c.as_ptr(), libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_FORCE_SYNC, libc::STATX_BASIC_STATS, &mut sx);
-    }
 }
 
 fn is_regular(m: &fs::Metadata) -> bool {
@@ -871,6 +920,7 @@ impl Tx {
             chunk_size: if o.chunk_size > 0 { o.chunk_size } else { 1024 * 1024 },
             max_leases: o.max_active_leases,
             registry,
+            read_mounts: super::mount_place::Table::read,
             before_replace_original: o.before_replace_original,
             replacement_free_space: o.replacement_free_space,
             owned_identities: Mutex::new(IndexMap::new()),
@@ -1304,6 +1354,10 @@ impl Tx {
 
     /// promoteNoReplace(from, to, collisionCode, { expectedSource, removeSource, identityOnly })
     fn promote_no_replace(&self, from: &str, to: &str, collision: &str, expected: Option<&Expected>, remove_source: bool, identity_only: bool) -> R<(bool, bool)> {
+        self.promote_recording_link(from, to, collision, expected, remove_source, identity_only, None)
+    }
+
+    fn promote_recording_link(&self, from: &str, to: &str, collision: &str, expected: Option<&Expected>, remove_source: bool, identity_only: bool, after_link: Option<&dyn Fn()>) -> R<(bool, bool)> {
         let r = (|| -> R<(bool, bool)> {
             let mut e = expected.map(|e| self.expected_at(from, e, "UNSAFE_OWNED_PATH")).transpose()?;
             if let Some(x) = e.as_mut() {
@@ -1311,7 +1365,7 @@ impl Tx {
                     x.mtime_ns = None;
                 }
             }
-            let res = owned::promote(Path::new(from), Path::new(to), e.as_ref(), remove_source, identity_only)
+            let res = owned::promote_recording_link(Path::new(from), Path::new(to), e.as_ref(), remove_source, identity_only, after_link)
                 .map_err(|error| {
                     if collision != "ROLLBACK_FAILED" {
                         if let Some(denied) = Self::publication_denial(to, &error) { return denied; }
@@ -1349,6 +1403,14 @@ impl Tx {
             return Err(txe("INVALID_PUBLICATION_ARTIFACT"));
         }
         Ok(())
+    }
+
+    fn promote_replacement_candidate(&self, candidate: &str, source: &str, e: &Expected, quick: bool) -> R<bool> {
+        if lstat_or_none(source)?.is_some() {
+            return Err(txe("REPLACEMENT_COLLISION"));
+        }
+        self.assert_regular_unaliased(candidate, "UNSAFE_OWNED_PATH")?;
+        self.promote_no_replace(candidate, source, "REPLACEMENT_COLLISION", Some(e), true, quick).map(|(_, removed)| removed)
     }
 
     /// validateReadable(target, metadata, verifyReadable, failureCode)
@@ -1518,22 +1580,35 @@ impl Tx {
         let expected = if relocated {
             Expected { device: st.dev().to_string(), inode: st.ino().to_string(), ..m.expected() }
         } else { quick.clone().unwrap_or_else(|| m.expected()) };
-        let g = guard.map(|(t, e, io)| owned::Guard { target: Path::new(t), expected: e, identity_only: io });
-        let r = owned::remove(Path::new(target), &expected, g, quick.is_some()).map_err(|_| txe("OWNED_CLEANUP_FAILED"))?;
+        let guarded_backup = guard.is_some() && !allow_identity_alias;
+        let g = guard.map(|(t, e, io)| owned::Guard { target: Path::new(t), expected: e, identity_only: io, single_link: guarded_backup });
+        let target_path = Path::new(target);
+        let quarantine = owned::recorded_quarantine(target_path, &m.nonce);
+        let r = owned::remove_to(target_path, &expected, g, quick.is_some(), &quarantine, guarded_backup || m.state != ArtifactState::CleanupPending)
+            .or_tx("OWNED_CLEANUP_FAILED")?;
         if r.ownership_mismatch {
             return Err(unsafe_path("remove-exact-owned", target, format!("{} ({})", r.reason, if quick.is_some() { "identity-only" } else { "full hash" })));
         }
         if (!r.removed && !r.missing) || (r.missing && !allow_missing) {
             return Err(txe("OWNED_CLEANUP_FAILED"));
         }
-        sync_directory(&dirname(target)).or_tx("OWNED_CLEANUP_FAILED")?;
+        owned::test_hook("removed-before-dir-sync", target_path, &quarantine).map_err(TxError::from)
+            .and_then(|_| sync_directory(&dirname(target)))
+            .map_err(|_| TxError { unlink_completed: r.removed, ..txe("OWNED_CLEANUP_FAILED") })?;
         self.forget_owned(target);
         Ok(r.removed)
     }
 
-    /// linkBackupAside: the verified original's backup name as a second link (false: no hard links here).
-    fn link_backup_aside(&self, source: &str, backup: &str, e: &SourceAuthority) -> R<bool> {
-        let r = owned::link_backup(Path::new(source), Path::new(backup), &e.expected(), false).map_err(|err| {
+    /// Rename-over keeps a clip continuously visible on a direct filesystem.
+    /// On a merged mount the two entries may live on different disks: the
+    /// rename can succeed while the lower disk still holds the original name.
+    /// Use the journaled move-aside sequence there, including through a network
+    /// mount whose backing disks we cannot see, or if the mount is unknown.
+    fn link_backup_aside(&self, source: &str, backup: &str, e: &SourceAuthority, after_link: Option<&dyn Fn()>) -> R<bool> {
+        if !(self.read_mounts)().and_then(|t| t.place_of_real(&dirname(source))).is_some_and(|p| !p.opaque) {
+            return Ok(false);
+        }
+        let r = owned::link_backup_recording(Path::new(source), Path::new(backup), &e.expected(), false, after_link).map_err(|err| {
             if let Some(denied) = Self::publication_denial(backup, &err) { return denied; }
             let c = owned::code_of(&err);
             if c == "EEXIST" || c == "EACCES" {
@@ -1570,20 +1645,49 @@ impl Tx {
     }
 
     /// dropBackupAlias: the backup name still a second link of the original at its own name goes.
-    fn drop_backup_alias(&self, source: &str, backup: &str) -> R<bool> {
+    fn drop_backup_alias(&self, source: &str, backup: &str, record: Option<&Meta>, interrupted: Option<(&SourceAuthority, &Artifact)>) -> R<bool> {
         let (a, b) = (lstat_or_none(source)?, lstat_or_none(backup)?);
         let (Some(a), Some(b)) = (a, b) else { return Ok(false) };
         if !is_regular(&a) || !is_regular(&b) || !same_identity(&a, &b) {
             return Ok(false);
         }
-        match fs::remove_file(backup) {
-            Ok(()) => {}
-            Err(e) if errno_code(&e) == "ENOENT" => return Ok(true),
-            Err(_) => return Err(txe("ROLLBACK_FAILED")),
-        }
-        sync_directory(&dirname(backup))?;
+        let m = record.filter(|m| m.path == backup && !m.nonce.is_empty()).ok_or_else(|| unsafe_path("drop-backup-alias", backup, "no backup record"))?;
+        let expected = if m.state == ArtifactState::Intent {
+            // Only restart can be between the move and its receipt. Live
+            // rollback must leave a colliding link we never created alone.
+            let Some((authority, artifact)) = interrupted else { return Ok(false) };
+            let e = authority.expected();
+            if !BackupReceipt::linked(artifact, backup, &m.nonce, &e).is_some_and(|r| r.matches()) {
+                return Ok(false);
+            }
+            e
+        } else {
+            m.expected()
+        };
+        self.finish_link_move(backup, source, &expected)?;
         self.forget_owned(backup);
         Ok(true)
+    }
+
+    /// A no-replace move stopped after link(2), before unlink(2). Only
+    /// these two recorded names may account for the inode's links. Keep its
+    /// verified handle open and synced through the outstanding unlink.
+    fn finish_link_move(&self, from: &str, to: &str, expected: &Expected) -> R<()> {
+        let fail = |why: &str| unsafe_path("finish-link-move", from, why);
+        if same_path(from, to) || !owned::valid_expected(expected)
+            || !same_path(&canonical_existing(from)?, from) || !same_path(&canonical_existing(to)?, to) {
+            return Err(fail("invalid link pair or ownership record"));
+        }
+        let owned::Opened::Verified(held, proof) = owned::open_verified(Path::new(to), expected, false)? else {
+            return Err(fail("kept name differs from the recorded file"));
+        };
+        held.sync_all()?;
+        if ctime_ns(&held.metadata()?) != ctime_ns(&proof) {
+            return Err(fail("the two names are not the only links to the verified file"));
+        }
+        owned::unlink_move_source(Path::new(from), Path::new(to), &proof, 2)
+            .map_err(|_| fail("the two names no longer match the verified file and link count"))?;
+        sync_directory(&dirname(from))
     }
 
     /// The mover can split an already journaled backup hard link before
@@ -1629,20 +1733,37 @@ impl Tx {
     /// removeReplacementBackup: only with the verified final held by the guard.
     fn remove_replacement_backup(&self, backup: &str, m: Option<&Meta>, final_path: &str, a: &Artifact, expected_final: Option<&Meta>, final_mtime: Option<&str>, backup_mtime: Option<&str>) -> R<bool> {
         let st = exact_lstat(final_path)?;
-        if !is_regular(&st) {
+        if !is_regular(&st) || !single_link(&st) {
             return Err(txe("FINAL_VALIDATION_FAILED"));
         }
         let relocated = expected_final.is_some_and(|ef| !matches_identity(Some(ef), &st));
-        if relocated && (!single_link(&st) || !same_path(&canonical_existing(final_path)?, final_path)) {
+        if !same_path(&canonical_existing(final_path)?, final_path) {
             return Err(txe("FINAL_VALIDATION_FAILED"));
         }
         let fe = Expected { device: st.dev().to_string(), inode: st.ino().to_string(), size: a.size, sha256: a.sha256.clone(), mtime_ns: None };
+        // The backup and its nonce-bound quarantine may both exist after a
+        // stop halfway through the link/unlink fallback. Undo only that
+        // private extra link, then repeat the normal guarded last unlink.
+        if let Some(bm) = m.filter(|b| b.path == backup && !b.nonce.is_empty() && b.state != ArtifactState::Intent && owned::valid_expected(&b.expected())) {
+            let quarantine = s(&owned::recorded_quarantine(Path::new(backup), &bm.nonce));
+            if lstat_or_none(&quarantine)?.is_some() {
+                let st = exact_lstat(backup)?;
+                let e = Expected { device: st.dev().to_string(), inode: st.ino().to_string(), ..bm.expected() };
+                self.finish_link_move(&quarantine, backup, &e)?;
+            }
+        }
         let fm = Meta { path: final_path.into(), nonce: String::new(), state: ArtifactState::Owned, size: Some(a.size), sha256: Some(a.sha256.clone()), device: Some(fe.device.clone()), inode: Some(fe.inode.clone()), journal: None };
         let quick = if expected_final.is_some() && !relocated { quick_expected(&fm, final_mtime, Some(&st)) } else { None };
-        match &quick {
+        let removed = match &quick {
             Some(q) => self.remove_exact_owned(backup, m, false, false, Some((final_path, q, true)), backup_mtime),
             None => self.remove_exact_owned(backup, m, false, false, Some((final_path, &fe, false)), backup_mtime),
+        };
+        if matches!(&removed, Ok(true)) || matches!(&removed, Err(e) if e.unlink_completed) {
+            if let Some(receipt) = m.and_then(|b| BackupReceipt::unlinked(a, b)) {
+                receipt.record();
+            }
         }
+        removed
     }
 
     /// removePrivateFile: a work file by its exact name, folder and identity.
@@ -1726,7 +1847,7 @@ impl Tx {
     }
 
     fn adapter_remove(&self, target: &str, e: &Expected, guard: Option<(&str, &Expected)>) -> R<bool> {
-        let g = guard.map(|(t, e)| owned::Guard { target: Path::new(t), expected: e, identity_only: false });
+        let g = guard.map(|(t, e)| owned::Guard { target: Path::new(t), expected: e, identity_only: false, single_link: true });
         let r = owned::remove(Path::new(target), e, g, false).map_err(|_| txe("OWNED_CLEANUP_FAILED"))?;
         if r.ownership_mismatch {
             return Err(unsafe_path("adapter-remove", target, &r.reason));
@@ -1744,6 +1865,7 @@ impl Tx {
     pub(super) fn find_quarantined(&self, target: &str, m: Option<&Meta>) -> R<Vec<String>> {
         let Some(m) = m.filter(|m| m.state != ArtifactState::Intent) else { return Ok(vec![]) };
         let folder = dirname(target);
+        let named = owned::recorded_quarantine(Path::new(target), &m.nonce);
         let mut out = vec![];
         for n in fs::read_dir(&folder)? {
             let name = n?.file_name().to_string_lossy().into_owned();
@@ -1753,7 +1875,7 @@ impl Tx {
             }
             let left = s(&folder.join(&name));
             let Some(st) = lstat_or_none(&left)? else { continue };
-            if is_regular(&st) && matches_stat(Some(m), &st) {
+            if Path::new(&left) == named || (is_regular(&st) && matches_stat(Some(m), &st)) {
                 out.push(left);
             }
         }
@@ -1773,13 +1895,13 @@ impl Tx {
         if lstat_or_none(target)?.is_some() {
             return Ok(false);
         }
-        let Some(left) = self.find_quarantined(target, m)?.into_iter().next() else { return Ok(false) };
-        owned::move_noreplace(Path::new(&left), Path::new(target))?;
-        let st = lstat_or_none(target)?;
-        if !st.is_some_and(|st| is_regular(&st) && matches_stat(m, &st)) {
-            return Err(unsafe_path("restore-quarantined", target, "the file put back is not the recorded one"));
-        }
-        sync_directory(&dirname(target))?;
+        let found = self.find_quarantined(target, m)?;
+        if found.is_empty() { return Ok(false); }
+        let [left] = found.as_slice() else { return Err(unsafe_path("restore-quarantined", target, "multiple quarantine names")) };
+        let expected = m.filter(|r| r.path == target && !r.nonce.is_empty()).map(Meta::expected)
+            .filter(owned::valid_expected).ok_or_else(|| unsafe_path("restore-quarantined", target, "invalid backup record"))?;
+        self.assert_regular_unaliased(left, "UNSAFE_OWNED_PATH")?;
+        self.promote_no_replace(left, target, "ROLLBACK_FAILED", Some(&expected), true, false)?;
         Ok(true)
     }
 

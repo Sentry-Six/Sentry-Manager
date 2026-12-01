@@ -45,6 +45,16 @@ fn snapshot_cleanup(tx: &Tx, a: Option<&Artifact>, paths: &mut Paths, arts: &mut
     Ok(())
 }
 
+/// The private directory (and its unlink receipt) can disappear only
+/// after the job has acknowledged the removal of the original.
+pub(super) fn cleanup_after_backup(tx: &Tx, op: &Op, a: Option<&Artifact>, paths: &mut Paths, arts: &mut Artifacts, pending: &mut Vec<String>) -> R<()> {
+    if paths.contains_key("publicationSnapshot") {
+        persist(op, Snap::new(paths, arts).phase(ReplacementPhase::BackupDeleted).artifact(a).pending(pending))?;
+        snapshot_cleanup(tx, a, paths, arts, pending)?;
+    }
+    Ok(())
+}
+
 impl Tx {
     /// completeRecoveredCopy: an interrupted copy of the snapshot finished from its journal, then proven.
     fn complete_recovered_copy(&self, op: &Op, artifact: &Artifact, target: &str, field: &str, prefix: &str, paths: &Paths, arts: &mut Artifacts, failure: &str) -> R<Meta> {
@@ -125,7 +135,8 @@ impl Tx {
         let pa = persisted.as_ref();
 
         // A stop between linking the backup name and renaming the copy over the original.
-        if self.drop_backup_alias(&source, &backup)? || (action == "backup-original" && arts.get("replacementBackup")
+        let interrupted_link = pa.filter(|_| action == "backup-original").map(|a| (&expected, a));
+        if self.drop_backup_alias(&source, &backup, arts.get("replacementBackup"), interrupted_link)? || (action == "backup-original" && arts.get("replacementBackup")
             .map(|bm| self.drop_split_backup(&source, &backup, bm, &expected)).transpose()?.unwrap_or(false)) {
             if let Some(b) = arts.get("replacementBackup").cloned() {
                 arts.insert("replacementBackup".into(), artifact_metadata(&backup, &b.nonce, ArtifactState::Intent, None, None, 0, None));
@@ -164,15 +175,18 @@ impl Tx {
                 }
                 persist(op, Snap::new(&paths, &arts).step("recovery-backup-intent").artifact(pa))?;
                 self.before_replace(&source, &source_root, &expected, &job, &item)?;
+                let backup_nonce = arts["replacementBackup"].nonce.clone();
+                let original = expected.expected();
+                let record_link = || BackupReceipt::record_link(&artifact, &backup, &backup_nonce, &original);
                 if arts.contains_key("replacementCandidate") {
                     self.complete_recovered_copy(op, &artifact, &candidate, "replacementCandidate", "recovery-candidate", &paths, &mut arts, "PUBLICATION_ARTIFACT_CHANGED")?;
-                    if self.link_backup_aside(&source, &backup, &expected)? {
+                    if self.link_backup_aside(&source, &backup, &expected, Some(&record_link))? {
                         let linked = exact_lstat(&backup)?;
                         let n = arts["replacementBackup"].nonce.clone();
                         arts.insert("replacementBackup".into(), artifact_metadata(&backup, &n, ArtifactState::Owned, Some(&linked), Some(&expected.sha256), expected.size, None));
                         persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::OriginalBackedUp).artifact(pa))?;
                         if let Err(e) = self.replace_over_original(&candidate, &source, &backup, &arts["replacementCandidate"].expected(), false, &expected) {
-                            if self.drop_backup_alias(&source, &backup).unwrap_or(false) {
+                            if self.drop_backup_alias(&source, &backup, arts.get("replacementBackup"), None).unwrap_or(false) {
                                 let n = arts["replacementBackup"].nonce.clone();
                                 arts.insert("replacementBackup".into(), artifact_metadata(&backup, &n, ArtifactState::Intent, None, None, 0, None));
                                 let _ = persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::CandidateWritten).artifact(pa));
@@ -183,7 +197,7 @@ impl Tx {
                         return Ok(Recovered::phase(ReplacementPhase::CandidatePromoted, paths, arts, vec![]));
                     }
                 }
-                let (_, removed) = self.promote_no_replace(&source, &backup, "REPLACEMENT_COLLISION", Some(&expected.expected()), true, false)?;
+                let (_, removed) = self.promote_recording_link(&source, &backup, "REPLACEMENT_COLLISION", Some(&original), true, false, Some(&record_link))?;
                 let o = self.inspect_exact_file(&backup, op.cancel, "REPLACEMENT_FAILED")?;
                 if o.size != expected.size || o.sha256 != expected.sha256 { return Err(txe("REPLACEMENT_FAILED")); }
                 let n = arts["replacementBackup"].nonce.clone();
@@ -192,16 +206,27 @@ impl Tx {
                 Ok(Recovered::phase(ReplacementPhase::OriginalBackedUp, paths, arts, vec![]))
             }
             "promote-candidate" => {
-                if !arts.contains_key("replacementCandidate") {
-                    return Err(unsafe_path("recover-promote-candidate", &candidate, "no replacementCandidate record"));
+                let cm = arts.get("replacementCandidate").ok_or_else(|| unsafe_path("recover-promote-candidate", &candidate, "no replacementCandidate record"))?;
+                if cm.path != candidate || cm.nonce.is_empty() || cm.state == ArtifactState::Intent {
+                    return Err(unsafe_path("recover-promote-candidate", &candidate, "invalid candidate record"));
                 }
-                if lstat_or_none(&source)?.is_some() {
-                    return Err(txe("MANUAL_INTERVENTION"));
+                let linked = lstat_or_none(&source)?.is_some();
+                if linked {
+                    if cm.state != ArtifactState::Owned || cm.size != Some(artifact.size) || cm.sha256.as_ref() != Some(&artifact.sha256) {
+                        return Err(txe("MANUAL_INTERVENTION"));
+                    }
+                } else {
+                    self.complete_recovered_copy(op, &artifact, &candidate, "replacementCandidate", "recovery-candidate", &paths, &mut arts, "PUBLICATION_ARTIFACT_CHANGED")?;
                 }
-                self.complete_recovered_copy(op, &artifact, &candidate, "replacementCandidate", "recovery-candidate", &paths, &mut arts, "PUBLICATION_ARTIFACT_CHANGED")?;
                 persist(op, Snap::new(&paths, &arts).step("recovery-promotion-intent").artifact(pa))?;
-                self.before_replace(&source, &source_root, &expected, &job, &item)?;
-                let (_, removed) = self.promote_no_replace(&candidate, &source, "REPLACEMENT_COLLISION", Some(&arts["replacementCandidate"].expected()), true, false)?;
+                let ec = arts["replacementCandidate"].expected();
+                let removed = if linked {
+                    self.finish_link_move(&candidate, &source, &ec)?;
+                    true
+                } else {
+                    self.before_replace(&source, &source_root, &expected, &job, &item)?;
+                    self.promote_replacement_candidate(&candidate, &source, &ec, false)?
+                };
                 if !removed {
                     arts.get_mut("replacementCandidate").unwrap().state = ArtifactState::CleanupPending;
                 }
@@ -232,9 +257,11 @@ impl Tx {
                     }
                     Err(e) => return Err(e),
                 }
-                snapshot_cleanup(self, pa, &mut paths, &mut arts, &mut pending)?;
                 paths.shift_remove("replacementCandidate");
                 arts.shift_remove("replacementCandidate");
+                if !arts.contains_key("replacementBackup") {
+                    cleanup_after_backup(self, op, pa, &mut paths, &mut arts, &mut pending)?;
+                }
                 let phase = if arts.contains_key("replacementBackup") { ReplacementPhase::FinalValidated } else { ReplacementPhase::BackupDeleted };
                 persist(op, Snap::new(&paths, &arts).phase(phase.clone()).artifact(pa).pending(&pending))?;
                 Ok(Recovered::phase(phase, paths, arts, pending))
@@ -304,6 +331,10 @@ impl Tx {
                 self.validate_readable(&source, &artifact, op.verify_readable, "FINAL_VALIDATION_FAILED")?;
                 persist(op, Snap::new(&paths, &arts).step("recovery-finish-cleanup-intent").artifact(pa))?;
                 let mut pending = vec![];
+                // An interrupted removal is retried from the same backup
+                // name, using the same final guard and single-link checks.
+                // A second interruption can only leave the same pair of names.
+                self.restore_quarantined(&backup, arts.get("replacementBackup"))?;
                 if lstat_or_none(&backup)?.is_some() {
                     let bm = arts.get("replacementBackup").cloned().ok_or_else(|| unsafe_path("recover-finish-replacement", &backup, "no replacementBackup record"))?;
                     self.read_exact_meta(&backup, &bm, "UNSAFE_OWNED_PATH")?;
@@ -319,19 +350,13 @@ impl Tx {
                         Err(e) => return Err(e),
                     }
                 } else {
-                    // removed but for its last step (still under a quarantine name)
-                    let fst = exact_lstat(&source)?;
-                    let ge = Expected { device: fst.dev().to_string(), inode: fst.ino().to_string(), size: artifact.size, sha256: artifact.sha256.clone(), mtime_ns: None };
-                    // (a quarantined backup that is not removed now keeps its record: it is the
-                    // only trace of that file)
-                    let left = self.find_quarantined(&backup, arts.get("replacementBackup"));
-                    if left.as_ref().is_ok_and(|l| l.is_empty()) || self.remove_quarantined(&backup, arts.get("replacementBackup"), Some((&source, &ge))) {
-                        paths.shift_remove("replacementBackup");
-                        arts.shift_remove("replacementBackup");
-                    } else if let Some(m) = arts.get_mut("replacementBackup") {
-                        m.state = ArtifactState::CleanupPending;
-                        pending.push("replacementBackup".into());
+                    if let Some(bm) = arts.get("replacementBackup") {
+                        if bm.path != backup || !pa.and_then(|a| BackupReceipt::unlinked(a, bm)).is_some_and(|r| r.matches()) {
+                            return Err(unsafe_path("recover-finish-replacement", &backup, "backup missing without a recorded last unlink"));
+                        }
                     }
+                    paths.shift_remove("replacementBackup");
+                    arts.shift_remove("replacementBackup");
                 }
                 if lstat_or_none(&candidate)?.is_some() {
                     let fst = exact_lstat(&source)?;
@@ -356,9 +381,14 @@ impl Tx {
                     paths.shift_remove("replacementCandidate");
                     arts.shift_remove("replacementCandidate");
                 }
-                snapshot_cleanup(self, pa, &mut paths, &mut arts, &mut pending)?;
-                persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::BackupDeleted).artifact(pa).pending(&pending))?;
-                Ok(Recovered::phase(ReplacementPhase::BackupDeleted, paths, arts, pending))
+                let phase = if arts.contains_key("replacementBackup") {
+                    ReplacementPhase::FinalValidated
+                } else {
+                    cleanup_after_backup(self, op, pa, &mut paths, &mut arts, &mut pending)?;
+                    ReplacementPhase::BackupDeleted
+                };
+                persist(op, Snap::new(&paths, &arts).phase(phase.clone()).artifact(pa).pending(&pending))?;
+                Ok(Recovered::phase(phase, paths, arts, pending))
             }
             _ => unreachable!(),
         }

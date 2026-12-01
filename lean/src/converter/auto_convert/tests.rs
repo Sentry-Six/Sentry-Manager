@@ -199,6 +199,81 @@ fn give_up_config(dir: &Path) -> Value {
       "includedGroups": ["RecentClips"], "groupOrder": ["SavedClips", "SentryClips", "RecentClips"], "replacementConfirmed": true, "concurrency": 2, "verifyMode": "quick", "autoConvert": true })
 }
 
+#[test]
+fn split_share_build_36_give_ups_convert_on_the_next_automatic_run() {
+    use crate::converter::{contracts, jobstore, runtime::{Converter, RuntimeOptions}};
+    use std::{fs, process::Command};
+
+    let base = tempdir().unwrap();
+    let root = base.path().join("footage");
+    let event = "SentryClips/2020-01-01_00-15-00";
+    let dir = root.join(event);
+    fs::create_dir_all(&dir).unwrap();
+    let fixture = base.path().join("generated.mp4");
+    let ff = Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25",
+        "-frames:v", "48", "-c:v", "libx264", "-qp", "0", "-bf", "0", "-bsf:v", "filter_units=remove_types=6", "-use_editlist", "0"])
+        .arg(&fixture).output().unwrap();
+    assert!(ff.status.success(), "{}", String::from_utf8_lossy(&ff.stderr));
+    let config = json!({"sourceRoot":root, "destinationRoot":null, "outputMode":"replace", "replacementConfirmed":true, "codec":"h265",
+        "profileId":"balanced", "keepOffTarget":true, "verifyMode":"quick", "networkMode":"direct",
+        "includedGroups":["SentryClips"], "concurrency":1, "autoConvert":true, "lanes":[{"device":"cpu","concurrency":1}]});
+    let mut gave_up = Map::new();
+    let mut items = Vec::new();
+    for minute in 0..11 {
+        let name = format!("2020-01-01_00-{minute:02}-00-front.mp4");
+        let source = dir.join(&name);
+        fs::copy(&fixture, &source).unwrap();
+        let st = fs::metadata(&source).unwrap();
+        let rel = format!("{event}/{name}");
+        let mtime = jobstore::mtime_ms(&st);
+        items.push(json!({"id":format!("item-{:06}", minute + 1), "state":"failed", "kind":"video", "group":"SentryClips",
+            "eventId":"2020-01-01_00-15-00", "camera":"front", "relativePath":rel, "sourcePath":source,
+            "sourceBytes":st.len(), "mtimeMs":mtime, "timestampKey":format!("2020-01-01_00-{minute:02}-00"),
+            "attempts":1, "resultCode":"unsafe-owned-path", "failure":{"code":"unsafe-owned-path","retryable":false}}));
+        // Three failures in Build 36 produced this entry, without a failure code.
+        gave_up.insert(rel, json!([st.len(), mtime, 11]));
+    }
+    let data = base.path().join("data");
+    let tmp = base.path().join("tmp");
+    fs::create_dir(&tmp).unwrap();
+    let open = || {
+        let mut opts = RuntimeOptions::new(data.clone(), tmp.clone(), "ffmpeg", "ffprobe");
+        opts.auto_timer = false;
+        Converter::open(opts).unwrap()
+    };
+    fs::create_dir_all(&data).unwrap();
+    let old = open();
+    let counters = contracts::create_empty_counters();
+    let previous = old.store.create(json!({"config":config,"state":"completed","discoveryComplete":true,
+        "counters":counters,"summary":contracts::serialize_summary(&counters),"items":items}).as_object().unwrap()).unwrap();
+    old.shutdown();
+    drop(old);
+    let auto = data.join("converter-auto");
+    fs::create_dir_all(&auto).unwrap();
+    let index = auto.join(format!("index-{}.json", setup_key(&config)));
+    fs::write(&index, json!({"v":2,"gaveUp":gave_up}).to_string()).unwrap();
+    fs::write(auto.join("settings.json"), json!({"enabled":true,"configs":[config],"catchUp":true,"intervalMinutes":60}).to_string()).unwrap();
+
+    let runtime = open();
+    runtime.start().unwrap();
+    runtime.auto.tick();
+    let status = runtime.auto.get_state();
+    let id = status["status"]["lastJobId"].as_str().expect("the next sweep must dispatch the Build 36 give-ups");
+    assert_ne!(id, previous.id());
+    let job = runtime.service.when_idle(id).unwrap();
+    assert_eq!(job["items"].as_array().unwrap().len(), 11);
+    for item in job["items"].as_array().unwrap() {
+        assert_eq!(item["resultCode"], "converted", "{item}");
+        assert!(fs::metadata(item["sourcePath"].as_str().unwrap()).unwrap().len() < fs::metadata(&fixture).unwrap().len());
+    }
+    runtime.auto.tick();
+    let saved: Value = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
+    assert_eq!(saved["files"].as_object().unwrap().len(), 11);
+    assert!(saved["gaveUp"].as_object().unwrap().is_empty());
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 11);
+    runtime.shutdown();
+}
+
 fn give_up_setup(dir: &Path, job: Value) -> (Arc<Auto>, Arc<FakeService>) {
     let s = Arc::new(FakeService { fixed_id: Some("new".into()), ..Default::default() });
     s.jobs.lock().unwrap().insert(job["id"].as_str().unwrap().to_string(), job);

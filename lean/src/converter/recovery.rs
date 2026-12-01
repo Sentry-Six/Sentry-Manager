@@ -28,6 +28,7 @@ fn table(phase: &ReplacementPhase) -> Option<&'static [(&'static str, &'static s
         CandidateWritten => &[
             ("1100", "backup-original"),
             ("1110", "backup-original"),
+            ("1111", "promote-candidate"),
             ("1010", "promote-candidate"),
             ("0110", "validate-final"),
             ("0100", "restart-replacement"),
@@ -35,7 +36,7 @@ fn table(phase: &ReplacementPhase) -> Option<&'static [(&'static str, &'static s
             ("0111", "delete-backup"),
             ("0101", "finish-replacement"),
         ],
-        OriginalBackedUp => &[("1110", "backup-original"), ("1010", "promote-candidate"), ("0110", "validate-final"), ("0010", "restore-backup"), ("0111", "delete-backup"), ("0101", "finish-replacement")],
+        OriginalBackedUp => &[("1110", "backup-original"), ("1010", "promote-candidate"), ("1111", "promote-candidate"), ("0110", "validate-final"), ("0010", "restore-backup"), ("0111", "delete-backup"), ("0101", "finish-replacement")],
         CandidatePromoted => &[("1010", "promote-candidate"), ("0110", "validate-final"), ("0010", "restore-backup"), ("0111", "delete-backup"), ("0101", "finish-replacement")],
         FinalValidated => &[("0111", "delete-backup"), ("0101", "finish-replacement"), ("0010", "restore-backup")],
         BackupDeleted => &[("0111", "delete-backup"), ("0101", "finish-replacement"), ("0100", "finish-replacement"), ("0010", "restore-backup")],

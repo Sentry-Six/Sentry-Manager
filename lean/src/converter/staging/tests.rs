@@ -16,6 +16,8 @@ const ITEM: &str = "item-000001";
 
 #[path = "mover_tests.rs"]
 mod mover_tests;
+#[path = "split_share_tests.rs"]
+mod split_share_tests;
 
 #[test]
 fn memory_bound_cleaned_publication_releases_its_capability() {
@@ -391,15 +393,19 @@ fn fold(writes: &[Value], n: usize) -> (Paths, Artifacts, Option<String>, Option
 /// still recorded.
 #[test]
 fn a_crash_before_any_record_of_a_replacement_recovers_safely() {
-    use crate::converter::recovery::{inspect, replacement_action, ReplaceState};
+    check_replacement_crashes(setup);
+}
+
+fn check_replacement_crashes(make_env: fn(&str) -> Env) {
     let probe = setup("crash-probe");
     let rec = probe.recorder();
     probe.tx.replace_original(&probe.op(&rec)).unwrap();
     let total = probe.writes.lock().unwrap().len();
-    assert_eq!(total, 8, "prepare, writing, owned, candidate-written, original-backed-up, candidate-promoted, final-validated, backup-deleted");
+    assert_eq!(total, 9, "prepare, writing, owned, candidate-written, original-backed-up, candidate-promoted, final-validated, backup-deleted, snapshot cleanup");
     let mut outcomes = Vec::new();
     for n in 0..total {
-        let env = setup(&format!("crash-{n}"));
+        let env = make_env(&format!("crash-{n}"));
+        let original = File::open(&env.source).unwrap();
         let count = std::sync::atomic::AtomicUsize::new(0);
         let crash = |v: &Value| -> Result<(), String> {
             if count.fetch_add(1, Ordering::SeqCst) >= n {
@@ -408,84 +414,89 @@ fn a_crash_before_any_record_of_a_replacement_recovers_safely() {
             env.writes.lock().unwrap().push(v.clone());
             Ok(())
         };
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
         let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.tx.replace_original(&env.op(&crash)))).is_err();
-        std::panic::set_hook(prev);
         assert!(crashed, "record {n}");
-        let writes = env.writes.lock().unwrap().clone();
-        let (mut paths, mut arts, phase, artifact) = fold(&writes, n);
-        // a new process: a new transaction manager (no leases, no memory)
-        let rec = env.recorder();
-        let fresh = Tx::new(Options { temp_root: env.temp_root.clone(), chunk_size: 16 * 1024, max_active_leases: 4, before_replace_original: None, replacement_free_space: Some(Box::new(|_| Ok(u64::MAX / 4))) }, env.registry.clone()).unwrap();
-        let outcome: &str = match (phase.clone(), artifact.clone()) {
-            (None, _) => {
-                // not yet replacing: the clip's leftovers go and it is converted again
-                let op = Op { owned_paths: paths.clone(), owned_artifacts: arts.clone(), publication_artifact: artifact.clone(), ..env.op(&rec) };
-                match fresh.cleanup_owned_artifacts(&op) {
-                    Ok(c) if c.cleaned => "requeue",
-                    _ => "park",
-                }
-            }
-            (Some(_), None) => "recorded",
-            (Some(mut phase), Some(a)) => {
-                let mut out = "park";
-                for _ in 0..6 {
-                    let facts = inspect(
-                        &ReplaceState {
-                            replacing: true,
-                            copying: false,
-                            source: &env.source,
-                            separate_final: None,
-                            replacement_candidate: paths.get("replacementCandidate").map(String::as_str),
-                            encoded_candidate: None,
-                            destination_partial: paths.get("destinationPartial").map(String::as_str),
-                            replacement_backup: paths.get("replacementBackup").map(String::as_str),
-                            artifact: Some(&a),
-                        },
-                        None,
-                    )
-                    .ok();
-                    let action = replacement_action(Some(&ReplacementPhase::parse(&phase)), facts.as_ref(), true);
-                    if action == "manual-intervention" {
-                        break;
-                    }
-                    let op = Op { action: Some(action.into()), owned_paths: paths.clone(), owned_artifacts: arts.clone(), publication_artifact: Some(a.clone()), ..env.op(&rec) };
-                    let Ok(r) = fresh.recover_replacement(&op) else { break };
-                    paths = r.owned_paths.clone();
-                    arts = r.owned_artifacts.clone();
-                    if r.action == Some("restart-replacement") || r.phase == Some(ReplacementPhase::BackupRestored) {
-                        let op = Op { owned_paths: paths.clone(), owned_artifacts: arts.clone(), publication_artifact: r.publication_artifact.clone().or(Some(a.clone())), ..env.op(&rec) };
-                        out = match fresh.cleanup_owned_artifacts(&op) {
-                            Ok(c) if c.cleaned => "requeue",
-                            _ => "requeue-pending",
-                        };
-                        break;
-                    }
-                    if r.phase == Some(ReplacementPhase::BackupDeleted) {
-                        out = "complete";
-                        break;
-                    }
-                    phase = r.phase.map(|p| p.to_string()).unwrap_or_default();
-                }
-                out
-            }
-        };
-        let bytes = fs::read(&env.source).unwrap_or_else(|_| panic!("crash {n} ({phase:?}): the original's name is empty"));
-        match outcome {
-            "complete" => assert_eq!(bytes, env.conversion, "crash {n}: completed with the conversion"),
-            "requeue" => assert_eq!(bytes, env.original, "crash {n}: the original is back"),
-            _ => assert!(bytes == env.original || bytes == env.conversion, "crash {n}: the original's name holds something else"),
-        }
-        if outcome == "complete" || outcome == "requeue" {
-            let left: Vec<String> = env.names().into_iter().filter(|x| !x.starts_with("2026")).collect();
-            assert!(left.is_empty(), "crash {n} ({phase:?}, {outcome}): left {left:?}");
-        }
-        outcomes.push(format!("{n}:{}:{outcome}", phase.unwrap_or_default()));
+        outcomes.push(check_replacement_restart(&env, &original, &n.to_string()));
     }
     eprintln!("crash outcomes: {outcomes:?}");
     // no crash point leaves the clip waiting for a decision
     assert!(outcomes.iter().all(|o| !o.ends_with(":park")), "{outcomes:?}");
+}
+
+
+fn check_replacement_restart(env: &Env, original: &File, at: &str) -> String {
+    use crate::converter::recovery::{inspect, replacement_action, ReplaceState};
+    let writes = env.writes.lock().unwrap().clone();
+    let (mut paths, mut arts, phase, artifact) = fold(&writes, writes.len());
+    // a new process: a new transaction manager (no leases, no memory)
+    let rec = env.recorder();
+    let mut fresh = Tx::new(Options { temp_root: env.temp_root.clone(), chunk_size: 16 * 1024, max_active_leases: 4, before_replace_original: None, replacement_free_space: Some(Box::new(|_| Ok(u64::MAX / 4))) }, env.registry.clone()).unwrap();
+    fresh.read_mounts = env.tx.read_mounts;
+    let outcome: &str = match (phase.clone(), artifact.clone()) {
+        (None, _) => {
+            // not yet replacing: the clip's leftovers go and it is converted again
+            let op = Op { owned_paths: paths.clone(), owned_artifacts: arts.clone(), publication_artifact: artifact.clone(), ..env.op(&rec) };
+            match fresh.cleanup_owned_artifacts(&op) {
+                Ok(c) if c.cleaned => "requeue",
+                _ => "park",
+            }
+        }
+        (Some(_), None) => "recorded",
+        (Some(mut phase), Some(a)) => {
+            let mut out = "park";
+            for _ in 0..6 {
+                let facts = inspect(
+                    &ReplaceState {
+                        replacing: true,
+                        copying: false,
+                        source: &env.source,
+                        separate_final: None,
+                        replacement_candidate: paths.get("replacementCandidate").map(String::as_str),
+                        encoded_candidate: None,
+                        destination_partial: paths.get("destinationPartial").map(String::as_str),
+                        replacement_backup: paths.get("replacementBackup").map(String::as_str),
+                        artifact: Some(&a),
+                    },
+                    None,
+                )
+                .ok();
+                let action = replacement_action(Some(&ReplacementPhase::parse(&phase)), facts.as_ref(), true);
+                if action == "manual-intervention" {
+                    break;
+                }
+                let op = Op { action: Some(action.into()), owned_paths: paths.clone(), owned_artifacts: arts.clone(), publication_artifact: Some(a.clone()), ..env.op(&rec) };
+                let Ok(r) = fresh.recover_replacement(&op) else { break };
+                paths = r.owned_paths.clone();
+                arts = r.owned_artifacts.clone();
+                if r.action == Some("restart-replacement") || r.phase == Some(ReplacementPhase::BackupRestored) {
+                    let op = Op { owned_paths: paths.clone(), owned_artifacts: arts.clone(), publication_artifact: r.publication_artifact.clone().or(Some(a.clone())), ..env.op(&rec) };
+                    out = match fresh.cleanup_owned_artifacts(&op) {
+                        Ok(c) if c.cleaned => "requeue",
+                        _ => "requeue-pending",
+                    };
+                    break;
+                }
+                if r.phase == Some(ReplacementPhase::BackupDeleted) {
+                    out = "complete";
+                    break;
+                }
+                phase = r.phase.map(|p| p.to_string()).unwrap_or_default();
+            }
+            out
+        }
+    };
+    let bytes = fs::read(&env.source).unwrap_or_else(|_| panic!("crash {at} ({phase:?}): the original's name is empty"));
+    match outcome {
+        "complete" => assert_eq!(bytes, env.conversion, "crash {at}: completed with the conversion"),
+        "requeue" => assert_eq!(bytes, env.original, "crash {at}: the original is back"),
+        _ => assert!(bytes == env.original || bytes == env.conversion, "crash {at}: the original's name holds something else"),
+    }
+    if outcome == "complete" || outcome == "requeue" {
+        assert_eq!(original.metadata().unwrap().nlink(), u64::from(outcome == "requeue"), "crash {at}: original inode's remaining names");
+        let left: Vec<String> = env.names().into_iter().filter(|x| !x.starts_with("2026")).collect();
+        assert!(left.is_empty(), "crash {at} ({phase:?}, {outcome}): left {left:?}");
+    }
+    format!("{at}:{}:{outcome}", phase.unwrap_or_default())
 }
 
 
@@ -601,9 +612,8 @@ fn a_backup_removed_but_reported_failed_keeps_the_validated_copy() {
     let backup = PathBuf::from(&prepared.backup);
     let b2 = backup.clone();
     let _serial = crate::converter::owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    *crate::converter::owned::TEST_HOOK.write().unwrap() = Some(Arc::new(move |event: &str, from: &Path, to: &Path| {
-        if event == "quarantined" && from == b2.as_path() {
-            fs::remove_file(to)?;
+    *crate::converter::owned::TEST_HOOK.write().unwrap() = Some(Arc::new(move |event: &str, from: &Path, _to: &Path| {
+        if event == "removed-before-dir-sync" && from == b2.as_path() {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
         Ok(())
@@ -923,7 +933,7 @@ fn folder_scope_publication_syscalls_report_a_denied_directory() {
     let backup = s(&env.footage.join("backup.mp4"));
     fs::set_permissions(&env.footage, fs::Permissions::from_mode(0o555)).unwrap();
     let copy = env.tx.promote_no_replace(&candidate, &destination, "DESTINATION_COLLISION", Some(&expected), true, false).unwrap_err();
-    let replace = env.tx.link_backup_aside(&env.source, &backup, &env.expected).unwrap_err();
+    let replace = env.tx.link_backup_aside(&env.source, &backup, &env.expected, None).unwrap_err();
     assert_eq!((copy.code.as_str(), replace.code.as_str()), ("FOLDER_NOT_WRITABLE", "FOLDER_NOT_WRITABLE"));
     assert!(!Path::new(&destination).exists() && !Path::new(&backup).exists());
     assert_eq!(fs::read(&env.source).unwrap(), env.original);
