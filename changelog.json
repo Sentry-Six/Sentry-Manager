@@ -1,8 +1,32 @@
 {
   "versions": [
     {
-      "version": "2026.12-ui-polish",
+      "version": "2026.12-ui-polish-2",
       "build": "next",
+      "date": "2026-12-02",
+      "title": "More interface fixes",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Watch-only accounts see cleanup rules as read-only in every look, without Save or Run now buttons."
+        },
+        {
+          "type": "fix",
+          "description": "Viewer: the settings sections open properly when the Viewer is shown inside the Manager, with no browser security warnings."
+        },
+        {
+          "type": "fix",
+          "description": "Aurora: the Viewer no longer scrolls sideways while the window is resized or a phone is rotated."
+        },
+        {
+          "type": "fix",
+          "description": "Settings: the vehicle Status column stays readable on tablets."
+        }
+      ]
+    },
+    {
+      "version": "2026.12-ui-polish",
+      "build": 39,
       "date": "2026-12-02",
       "title": "Interface polish across every look",
       "changes": [
