@@ -168,7 +168,7 @@ async function renderStatus(mount, ctx, initial, show) {
       hero.querySelector('.encoder-status-icon').innerHTML = icon(folders.blocked ? 'warning' : 'check_circle');
     }
     update('.encoder-status-copy h2', esc(folders.storage?.blocked ? `${vehicle.name} needs a separate output folder.` : folders.blocked ? `${vehicle.name} is waiting for folder access.` : `${vehicle.name} is set. You can forget about it.`));
-    update('[data-pause-hint]', folders.blocked && !folders.storage?.blocked ? 'After fixing permissions, press Check again. Shrinking can resume as soon as a remaining clip has writable folders.' : 'Pause holds until you press Resume.');
+    update('[data-pause-hint]', current?.pauseReason === 'journal-space-low' ? "The app's data folder is almost full. Free up space, then press Resume." : folders.blocked && !folders.storage?.blocked ? 'After fixing permissions, press Check again. Shrinking can resume as soon as a remaining clip has writable folders.' : 'Pause holds until you press Resume.');
     mount.querySelector('[data-folder-block]').hidden = !folders.text;
     update('[data-folder-heading]', esc(folders.title || (folders.blocked ? 'Shrinking is blocked' : 'How clips are saved')));
     folderUI.update(folders);

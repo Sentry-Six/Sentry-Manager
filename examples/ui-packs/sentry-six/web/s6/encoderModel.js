@@ -12,6 +12,9 @@ const unfinished = "The car didn't finish writing this file.";
 export const KEPT_REASONS = {
   'no-savings': "Wouldn't get smaller, so it was left as is.",
   'too-short': 'Too short to shrink.',
+  'source-extra-tracks': 'This clip has sound or other tracks shrinking would drop.',
+  'source-access-changed': 'Shrinking could not preserve who can access this clip.',
+  'replacement-ownership': "This storage can't replace originals it doesn't own. Choose a separate folder or fix ownership on the host.",
   'source-no-playable-frames': 'The car stopped recording before any picture could play.',
   'source-missing-reference-frames': "The car's recording is missing a picture, so some frames can't play.",
   'source-duplicate-timestamp': 'The car recorded two frames at the same moment.',
@@ -42,7 +45,7 @@ function keptClips(snapshot) {
   const kept = keptGroups.reduce((sum, g) => sum + g.count, 0);
   const tooShort = counts['too-short'] || 0;
   return {
-    kept, tooShort, damaged:kept - tooShort - (counts['no-savings'] || 0), keptGroups, items,
+    kept, tooShort, damaged:kept - tooShort - ['no-savings', 'source-extra-tracks', 'source-access-changed', 'replacement-ownership'].reduce((n, code) => n + (counts[code] || 0), 0), keptGroups, items,
     keptText:kept ? `${kept.toLocaleString()} ${statusNoun(kept, 'clip')} kept as recorded` : '',
   };
 }
