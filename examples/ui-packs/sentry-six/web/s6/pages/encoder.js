@@ -188,6 +188,7 @@ async function renderStatus(mount, ctx, initial, show) {
       `<li><b>${g.count.toLocaleString()}</b><span>${esc(g.reason)}</span></li>`).join(''));
     drawKeptFiles(current, issues);
     if (issues.attention) problems.push(issues.attentionText);
+    if (issues.inUse) problems.push('Another app was using some clips. Close those files to retry them now, or leave them for the next run.');
     for (const job of jobs.filter((j) => j.vehicleId === vehicle.id && ['conversion', 'convert'].includes(j.type) && j.status === 'failed' && j.externalId === `converter:${current?.id}`)) {
       // The current snapshot explains this row's clip failures, including a
       // finished run containing only damaged originals safely kept as recorded.

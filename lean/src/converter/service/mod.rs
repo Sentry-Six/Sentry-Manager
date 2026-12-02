@@ -55,6 +55,7 @@ pub const MAX_RECORDED_ATTEMPTS: i64 = 3;
 pub const UNDER_SOURCE_SHARES: [f64; 2] = [0.85, 0.6];
 
 fn temporary_retry(item:&Value)->bool {
+    if item["state"] == "skipped" && item["resultCode"] == "clip-in-use" { return true; }
     if item["state"]!="failed" || item["resultCode"].as_str().is_some_and(|c|c.contains("cleanup-pending")) {return false;}
     let code=item["resultCode"].as_str().or(item["failure"]["code"].as_str()).unwrap_or("");
     if code=="invalid-h264" {return false;}

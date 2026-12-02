@@ -50,6 +50,11 @@ function keptClips(snapshot) {
   };
 }
 
+function clipsInUse(snapshot) {
+  return snapshot?.itemInUseCount ?? (snapshot?.items || []).filter((i) =>
+    i.kind !== 'asset' && i.state === 'skipped' && codeOf(i) === 'clip-in-use').length;
+}
+
 export function clipFailures(snapshot) {
   const rows = (snapshot?.items || []).filter((i) => i.state === 'failed');
   const legacyGpu = (i) => codeOf(i) === 'frame-count-mismatch' && /_(nvenc|vaapi|qsv|amf)$/.test(i.encoder || '');
@@ -61,7 +66,7 @@ export function clipFailures(snapshot) {
   const retrying = snapshot?.itemGpuRetryCount ?? (snapshot?.items || []).filter((i) => ['queued','processing'].includes(i.state) && i.resultCode === 'gpu-memory-retry').length;
   const attention = snapshot?.itemStateCounts?.failed ?? snapshot?.itemCounts?.failed ?? rows.length;
   return {
-    ...keptClips(snapshot), attention, temporary:gpu + crashes, legacyGpu:legacy, retrying,
+    ...keptClips(snapshot), attention, inUse:clipsInUse(snapshot), temporary:gpu + crashes + clipsInUse(snapshot), legacyGpu:legacy, retrying,
     retryingText:`${retrying.toLocaleString()} ${statusNoun(retrying, 'clip')} will be retried one at a time on the GPU${['paused','paused_network'].includes(snapshot?.state) ? ' when you resume shrinking' : ''}.`,
     attentionText:[gpu ? `${gpu.toLocaleString()} ${statusNoun(gpu, 'clip')} could not finish because the GPU ran out of memory. The originals were kept. Retry with less pressure on the GPU.` : '', legacy ? `${legacy.toLocaleString()} ${statusNoun(legacy, 'clip')} lost frames during GPU encoding. The originals were kept. Retry with less pressure to check.` : '',
       crashes ? `The GPU encoder crashed while shrinking ${crashes.toLocaleString()} ${statusNoun(crashes, 'clip')}. You can retry the originals.` : '',
@@ -75,8 +80,7 @@ export function keptAndWaitingParts(snapshot, kept = keptClips(snapshot).kept) {
   if (kept) parts.push(`${kept.toLocaleString()} kept as recorded`);
   if (waiting) parts.push(snapshot.itemsTruncated && snapshot.itemFolderWaitCount == null
     ? 'waiting for folder access' : `${waiting.toLocaleString()} waiting for folder access`);
-  const inUse = snapshot.itemInUseCount ??
-    (snapshot.items || []).filter((i) => i.kind !== 'asset' && i.state === 'skipped' && codeOf(i) === 'clip-in-use').length;
+  const inUse = clipsInUse(snapshot);
   if (inUse) parts.push(`${inUse.toLocaleString()} in use, to be retried later`);
   return parts;
 }

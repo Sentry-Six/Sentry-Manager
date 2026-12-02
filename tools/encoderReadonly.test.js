@@ -64,3 +64,14 @@ test('conversion progress still counts handled assets, kept clips and folder wai
    assert.equal(progress.total, 6);
  }
 });
+
+test('a clip deferred by a reader can be retried from a full or paged job', async () => {
+  const {clipFailures} = await load();
+  const held = {kind:'video', state:'skipped', resultCode:'clip-in-use', failure:{retryable:true}};
+  for (const snapshot of [{items:[held]}, {items:[], itemsTruncated:true, itemInUseCount:1}]) {
+    const issues = clipFailures(snapshot);
+    assert.equal(issues.temporary, 1);
+    assert.equal(issues.inUse, 1);
+    assert.equal(issues.attention, 0);
+  }
+});

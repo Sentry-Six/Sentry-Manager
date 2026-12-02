@@ -441,7 +441,7 @@ fn network_share_worker_retries_a_busy_clip_once_then_leaves_it_for_the_next_run
     struct Reset;
     impl Drop for Reset { fn drop(&mut self) { *owned::TEST_HOOK.write().unwrap() = None; } }
     let _reset = Reset;
-    for locked_attempts in [1, 2] {
+    for (locked_attempts, retry_same_job) in [(1, false), (2, false), (2, true)] {
         let base = make_base("network-share-busy", 1);
         let _share = super::super::mount_place::TestShare::new(&base);
         let source = output_of(&base, "replace", &clip_name(0));
@@ -468,7 +468,10 @@ fn network_share_worker_retries_a_busy_clip_once_then_leaves_it_for_the_next_run
             assert_eq!(job["items"][0]["failure"]["retryable"], true);
             assert_eq!(sha(&source), before);
             assert!(leftovers(&base).is_empty());
-            let next = converter.service.start(&config).unwrap();
+            let next = if retry_same_job {
+                converter.service.retry_temporary(&id).unwrap();
+                id.clone()
+            } else { converter.service.start(&config).unwrap() };
             assert_eq!(converter.service.when_idle(&next).unwrap()["items"][0]["state"], "completed");
         } else {
             assert_eq!(job["items"][0]["state"], "completed");
