@@ -12,6 +12,7 @@ fn split_mounts() -> Option<Table> {
 fn split_env(tag: &str) -> Env {
     let mut env = setup(&format!("split-share-{tag}"));
     env.tx.read_mounts = split_mounts;
+    env.tx.checked_mounts.emulate_no_exchange(&env.footage);
     fs::create_dir(env.root.join("lower")).unwrap();
     env
 }
@@ -336,7 +337,7 @@ fn split_share_cannot_count_a_vanished_backup_as_its_own_last_unlink() {
 }
 
 #[test]
-fn split_share_requires_zero_remaining_links_after_its_guarded_unlink() {
+fn split_share_preserves_the_quarantined_original_when_an_unaccounted_link_appears() {
     let env = split_env("late-link");
     let extra = env.root.join("external");
     let outside = extra.clone();
@@ -349,7 +350,13 @@ fn split_share_requires_zero_remaining_links_after_its_guarded_unlink() {
     with_split_share(Some(hook), || {
         let original = File::open(&env.source).unwrap();
         assert!(env.tx.replace_original(&env.op(&env.recorder())).is_err(), "a surviving original was reported deleted");
-        assert_eq!(original.metadata().unwrap().nlink(), 1);
+        let st = original.metadata().unwrap();
+        assert_eq!(st.nlink(), 2, "the last recheck preserves the known name as well as the outside link");
+        let retained: Vec<_> = fs::read_dir(&env.footage).unwrap().flatten()
+            .filter(|e| e.file_name().as_encoded_bytes().starts_with(b".sentry-owned-remove-")).collect();
+        assert_eq!(retained.len(), 1);
+        assert!(same_identity(&retained[0].metadata().unwrap(), &st));
+        assert_eq!(fs::read(retained[0].path()).unwrap(), env.original);
         assert_eq!(fs::read(extra).unwrap(), env.original);
         assert_eq!(fs::read(&env.source).unwrap(), env.conversion);
     });

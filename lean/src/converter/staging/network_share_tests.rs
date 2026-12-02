@@ -12,6 +12,7 @@ fn network_mounts() -> Option<Table> {
 fn network_env(tag: &str) -> Env {
     let mut env = setup(tag);
     env.tx.read_mounts = network_mounts;
+    env.tx.checked_mounts.emulate_no_exchange(&env.footage);
     env
 }
 

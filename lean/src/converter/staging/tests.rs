@@ -451,6 +451,7 @@ fn restart_replacement(env: &Env, at: &str) -> String {
     let rec = env.recorder();
     let mut fresh = Tx::new(Options { temp_root: env.temp_root.clone(), chunk_size: 16 * 1024, max_active_leases: 4, before_replace_original: None, replacement_free_space: Some(Box::new(|_| Ok(u64::MAX / 4))) }, env.registry.clone()).unwrap();
     fresh.read_mounts = env.tx.read_mounts;
+    if !env.tx.checked_mounts.exchange(&env.footage) { fresh.checked_mounts.emulate_no_exchange(&env.footage); }
     let outcome: &str = match (phase.clone(), artifact.clone()) {
         (None, _) => {
             // not yet replacing: the clip's leftovers go and it is converted again
@@ -976,7 +977,13 @@ fn safety49_backup_deleted_needs_positive_output_proof() {
 
 #[test]
 fn safety49_swap_journals_the_mounts_verified_exchange_method() {
-    let env = setup("exchange");
+    use crate::converter::mount_place::{mnt_id, Table};
+    fn merged() -> Option<Table> {
+        let id = mnt_id(&std::env::temp_dir())?;
+        Table::parse(format!("{id} 1 0:71 / / rw - fuse.shfs simulated rw\n"))
+    }
+    let mut env = setup("exchange");
+    env.tx.read_mounts = merged;
     let rec = env.recorder();
     env.tx.replace_original(&env.op(&rec)).unwrap();
     let log = env.writes.lock().unwrap();

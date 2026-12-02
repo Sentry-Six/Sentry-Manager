@@ -717,11 +717,6 @@ fn link_backup_inner(from: &Path, to: &Path, expected: &Expected, identity_only:
     let named = lstat(from);
     let same = |m: &Option<fs::Metadata>| m.as_ref().is_some_and(|m| m.is_file() && m.dev() == st.dev() && m.ino() == st.ino());
     if !same(&linked) || !same(&named) {
-        // a share that reports a new inode per name: no usable link
-        if same(&named) && linked.as_ref().is_some_and(|l| l.is_file() && l.size() == st.size()) {
-            let _ = fs::remove_file(to);
-            return Ok(LinkResult::Unsupported);
-        }
         let at = |m: &Option<fs::Metadata>| m.as_ref().map_or_else(|| "missing".to_string(), |m| format!("{}:{}", m.dev(), m.ino()));
         return Ok(LinkResult::OwnershipMismatch(format!("after link: dev:ino original {} / backup {} != {}:{}", at(&named), at(&linked), st.dev(), st.ino())));
     }

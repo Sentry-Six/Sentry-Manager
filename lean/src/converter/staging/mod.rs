@@ -1693,12 +1693,12 @@ impl Tx {
         (self.read_mounts)().and_then(|t| t.replacement_mount(dir)).unwrap_or(ReplacementFs::NeedsCheck)
     }
 
-    /// Rename-over keeps a clip continuously visible on a direct filesystem.
-    /// On shfs moving aside avoids replacing an open clip name (which
-    /// creates a FUSE hidden link), and vacates it before a copy on another
-    /// branch is published. Keep that order for opaque and unknown mounts.
+    /// An occupied name on a merged share can hide an entry on another branch.
+    /// Use it only when this mount demonstrated two-way exchange. Otherwise
+    /// move the original aside and publish into its vacant name.
     fn link_backup_aside(&self, source: &str, backup: &str, e: &SourceAuthority, after_link: Option<&dyn Fn()>) -> R<bool> {
-        if self.replacement_mount(&dirname(source)) != ReplacementFs::Local {
+        let dir = dirname(source);
+        if self.replacement_mount(&dir) != ReplacementFs::Local && !self.checked_mounts.exchange(&dir) {
             return Ok(false);
         }
         let r = owned::link_backup_recording(Path::new(source), Path::new(backup), &e.expected(), false, after_link).map_err(|err| {
@@ -1732,9 +1732,15 @@ impl Tx {
         let mut use_exchange = self.checked_mounts.exchange(&dir);
         let (c, s, b) = (Path::new(candidate), Path::new(source), Path::new(backup));
         loop {
-            let method = if use_exchange { "exchange" } else { "rename-over" };
+            let method = if use_exchange { "exchange" } else if self.replacement_mount(&dir) == ReplacementFs::Local { "rename-over" } else { "move-aside" };
             record(method, None)?;
             self.check_journal_space(job)?;
+            if method == "move-aside" {
+                self.finish_link_move(source, backup, &original, true)?;
+                if let Some(record) = withdrawn { record(); }
+                if self.promote_replacement_candidate(candidate, source, &ec, false)? { return Ok(()); }
+                return Err(txe("REPLACEMENT_FAILED"));
+            }
             let result = owned::replace_over_recording(c, s, b, &ec, &original, identity_only, use_exchange, withdrawn);
             if use_exchange && result.as_ref().is_err_and(|e| matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP))) {
                 use_exchange = false;

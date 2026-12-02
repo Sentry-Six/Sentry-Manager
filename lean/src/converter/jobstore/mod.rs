@@ -1290,7 +1290,7 @@ impl JobStore {
                 let unsettled = |owner: &Value| ["ownedPaths", "ownedArtifacts"].into_iter().any(|field|
                     ["replacementBackup", "replacementCandidate"].into_iter().any(|key| !owner[field][key].is_null()));
                 if m.replacement_phase().is_some() || unsettled(&Value::Object(m.top.clone()))
-                    || m.items.iter().any(|i| unsettled(i.value())) {
+                    || m.items.iter().any(|i| unsettled(i.value()) || i.str("replacementPhase").is_some() || i.str("replacementDispute").is_some()) {
                     return Err(CError::new("RECOVERY_REQUIRED", "Recover this replacement before discarding the job."));
                 }
             } else if !matches!(fs::symlink_metadata(&paths.journal), Err(e) if e.kind() == io::ErrorKind::NotFound) {

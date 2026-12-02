@@ -121,6 +121,13 @@ impl CheckedMounts {
         supported
     }
 
+    #[cfg(test)]
+    pub(super) fn emulate_no_exchange(&self, dir: &Path) {
+        let pin = dir_file(dir).unwrap();
+        let id = super::mount_place::mnt_id(&fd_path(&pin)).unwrap();
+        self.1.lock().unwrap().insert(id, (pin, false));
+    }
+
     pub(super) fn finish(&self, job: &str) {
         self.0.lock().unwrap().retain(|(id, _), _| id != job);
     }
