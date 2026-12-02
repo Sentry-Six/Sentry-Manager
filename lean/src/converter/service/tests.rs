@@ -1079,9 +1079,8 @@ impl super::super::leftovers::OriginalsBin for SinkBin {
     }
 }
 
-/// Killed at `point` in a replace, the job then discarded (its record set aside, as the
-/// owner's Discard does), and a new replace job of the same folder run to the end.
-fn discard_then_replace_again(point: &str, no_links: bool, bin: bool) -> (PathBuf, Vec<String>, Vec<String>, Value, String) {
+/// Model a legacy job archived externally after an interruption.
+fn archive_then_replace_again(point: &str, no_links: bool, bin: bool) -> (PathBuf, Vec<String>, Vec<String>, Value, String) {
     let base = make_base(&format!("tidy-{point}"), 1);
     let (names, before) = names_and_hashes(&base);
     let died = crash(&base, point, "replace", "direct", 1, no_links);
@@ -1089,11 +1088,12 @@ fn discard_then_replace_again(point: &str, no_links: bool, bin: bool) -> (PathBu
     assert_eq!(died.status.signal(), Some(libc::SIGKILL), "died at {point}: {}", String::from_utf8_lossy(&died.stderr).chars().take(600).collect::<String>());
     let backup = format!("BACKUP-{}", names[0]);
     assert!(base.join("footage").join(EVENT).join(&backup).exists(), "{point}: the crash left {backup}");
-    // Discard, before anything recovers it: the record is set aside
+    // Normal discard refuses. An external archive removes the job from the live store.
     let jobs = fs::canonicalize(base.join("data")).unwrap().join("converter-jobs");
     let store = super::super::jobstore::JobStore::new(&jobs).unwrap();
     let old = store.list().unwrap()[0].id().to_string();
-    assert!(store.discard(&old).unwrap());
+    assert_eq!(store.discard(&old).unwrap_err().code, "RECOVERY_REQUIRED");
+    fs::rename(jobs.join(&old), base.join(&old)).unwrap(); // simulate a legacy out-of-band archive
     let c = Converter::open(RuntimeOptions {
         tune: Some(Box::new(|o| {
             o.backoff_initial_ms = 50;
@@ -1123,30 +1123,24 @@ fn tidy_logged(needle: &str) -> usize {
 }
 
 #[test]
-fn a_discarded_jobs_leftover_backup_is_tidied_by_the_next_replace() {
+fn legacy_unowned_backups_are_tidied_without_removing_temporary_copies() {
     if !available() {
         eprintln!("skipped: needs ffmpeg with libx265 and node");
         return;
     }
-    // killed after the backup link (P1): the second name goes, the clip converts
-    let (base, names, before, job, backup) = discard_then_replace_again("backup-renamed", false, false);
-    assert_recovered(&base, &job, "replace", &names, &before);
-    // (the second name, and the unfinished copy the replace had written beside the clip)
-    assert_eq!(job["backupCleanup"], json!({ "removed": 2, "restored": 0, "binned": 0, "kept": 0, "unverified": 0, "keptWhy": [] }));
-    assert_eq!(tidy_logged(&format!("removed the second name \"{backup}\" in \"SentryClips/2026-10-20_07-44-14/\"")), 1);
-    assert_eq!(tidy_logged(&format!("removed the unfinished copy \"TEMP-H265-{}\" in \"SentryClips/2026-10-20_07-44-14/\" (H.265;", names[0])), 1);
-    fs::remove_dir_all(&base).unwrap();
-
-    // no hard links, killed after the original was moved aside (P6): it is put back and converted
-    let (base, names, before, job, backup) = discard_then_replace_again("backup-renamed", true, false);
-    assert_recovered(&base, &job, "replace", &names, &before);
-    assert_eq!(job["backupCleanup"], json!({ "removed": 1, "restored": 1, "binned": 0, "kept": 0, "unverified": 0, "keptWhy": [] }));
-    assert_eq!(tidy_logged(&format!("put the original back: \"{backup}\" -> \"{}\"", names[0])), 1);
-    fs::remove_dir_all(&base).unwrap();
+    for no_links in [false, true] {
+        let (base, names, before, job, _) = archive_then_replace_again("backup-renamed", no_links, false);
+        assert_eq!(job["backupCleanup"]["kept"], 1, "{job}");
+        assert_eq!(job["backupCleanup"]["restored"], i32::from(no_links));
+        let folder = base.join("footage").join(EVENT);
+        assert_eq!(sha(&folder.join(&names[0])), before[0]);
+        assert!(folder.join(format!("TEMP-H265-{}", names[0])).is_file());
+        fs::remove_dir_all(base).unwrap();
+    }
 
     // killed after the copy was renamed over the original (P3): the clip is the converted
     // copy, its original goes to the Recycle Bin
-    let (base, names, before, job, backup) = discard_then_replace_again("after-final", false, true);
+    let (base, names, before, job, backup) = archive_then_replace_again("after-final", false, true);
     assert_eq!(job["state"], "completed");
     assert_eq!(job["items"][0]["resultCode"], "already-converted", "{}", job["items"][0]);
     assert_eq!(job["backupCleanup"]["binned"], 1, "{}", job["backupCleanup"]);
@@ -1157,7 +1151,7 @@ fn a_discarded_jobs_leftover_backup_is_tidied_by_the_next_replace() {
     fs::remove_dir_all(&base).unwrap();
 
     // the same without a Recycle Bin: kept, and the snapshot says why
-    let (base, names, before, job, backup) = discard_then_replace_again("after-final", false, false);
+    let (base, names, before, job, backup) = archive_then_replace_again("after-final", false, false);
     assert_eq!(job["backupCleanup"]["kept"], 1);
     let why = &job["backupCleanup"]["keptWhy"][0];
     assert_eq!(why["path"], format!("SentryClips/2026-10-20_07-44-14/{backup}"));
@@ -1193,4 +1187,58 @@ fn a_backup_a_stopped_job_can_still_recover_is_left_to_it() {
     c.shutdown();
     assert_recovered(&base, &job, "replace", &names, &before);
     fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn safety49_startup_preserves_snapshots_when_a_job_is_unreadable() {
+    let base = make_base("damaged-startup", 0);
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    let broken = c.store.root().join("job-unreadable");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(broken.join("job.json"), b"{").unwrap();
+    let folder = c.temp_path.join("sentry-six-verification-interrupted");
+    fs::create_dir_all(&folder).unwrap();
+    let saved = folder.join("snapshot.mp4");
+    fs::write(&saved, b"only recovery evidence").unwrap();
+    c.start().unwrap();
+    assert_eq!(fs::read(&saved).ok().as_deref(), Some(b"only recovery evidence".as_slice()));
+    c.shutdown();
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn safety49_keeps_generated_clip_with_audio_and_converts_silent_clip() {
+    let base = make_base("extra-stream", 2);
+    let folder = base.join("footage").join(EVENT);
+    let sound = folder.join(clip_name(1));
+    assert!(Command::new("ffmpeg").args(["-v", "error", "-y", "-i"]).arg(&fixtures().clip)
+        .args(["-f", "lavfi", "-i", "sine=frequency=440", "-map", "0:v:0", "-map", "1:a:0",
+               "-c:v", "copy", "-c:a", "aac", "-shortest"]).arg(&sound).status().unwrap().success());
+    let before = sha(&sound);
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    c.start().unwrap();
+    let id = c.service.start(&config(&base, "replace", "direct", 1)).unwrap();
+    let job = c.service.when_idle(&id).unwrap();
+    c.shutdown();
+    let items = job["items"].as_array().unwrap();
+    assert_eq!(items[1]["resultCode"], "source-extra-tracks", "{}", items[1]);
+    assert_eq!(sha(&sound), before);
+    assert_eq!(items[0]["resultCode"], "converted");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn safety49_discard_leaves_a_running_worker_and_its_records_alone() {
+    let base = make_base("busy-discard", 0);
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    let m = c.store.create(json!({"config": config(&base, "replace", "direct", 1)}).as_object().unwrap()).unwrap();
+    let rt = c.service.ensure_runtime(m.id()).unwrap();
+    rt.lock().running = true;
+    let result = c.service.discard(m.id());
+    let (cancelled, closed) = { let mut s = rt.lock(); s.running = false; (s.cancel_requested, s.queue_closed) };
+    assert_eq!(result.unwrap_err().code.as_deref(), Some("JOB_ACTIVE"));
+    assert!(!cancelled && !closed);
+    assert!(c.store.load(m.id()).unwrap().is_some());
+    c.shutdown();
+    fs::remove_dir_all(base).unwrap();
 }

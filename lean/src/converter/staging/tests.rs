@@ -953,3 +953,133 @@ fn folder_scope_publication_syscalls_report_a_denied_directory() {
     assert_eq!(fs::read(&env.source).unwrap(), env.original);
     assert_eq!(fs::read(&candidate).unwrap(), env.conversion);
 }
+
+#[test]
+fn safety49_rollback_requires_the_original_digest_before_cleanup() {
+    let env = setup("recover-proof");
+    let rec = env.recorder();
+    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    let op = Op { action: Some("rollback-complete".into()), owned_paths: p.owned_paths,
+        owned_artifacts: p.owned_artifacts, ..env.op(&rec) };
+    fs::write(&env.source, random(env.original.len(), 3)).unwrap();
+    let error = env.tx.recover_replacement(&op).err().expect("unproven rollback accepted");
+    assert_eq!(error.code, "MANUAL_INTERVENTION");
+    assert!(Path::new(&env.candidate()).exists() && Path::new(&env.artifact.path).exists());
+}
+
+#[test]
+fn safety49_backup_deleted_needs_positive_output_proof() {
+    use crate::converter::recovery::{replacement_action, Facts};
+    let facts = Facts { source_exists: true, final_valid: false, ..Default::default() };
+    assert_eq!(replacement_action(Some(&ReplacementPhase::BackupDeleted), Some(&facts), true), "manual-intervention");
+}
+
+#[test]
+fn safety49_swap_journals_the_mounts_verified_exchange_method() {
+    let env = setup("exchange");
+    let rec = env.recorder();
+    env.tx.replace_original(&env.op(&rec)).unwrap();
+    let log = env.writes.lock().unwrap();
+    assert!(log.iter().any(|s| s["phase"] == "original-backed-up" && s["itemFields"]["replacementMethod"] == "exchange"));
+    assert_eq!(fs::read(&env.source).unwrap(), env.conversion);
+}
+
+#[test]
+fn safety49_local_backup_last_name_requires_its_recorded_digest() {
+    let env = setup("final-backup-proof");
+    let backup = s(&env.footage.join("BACKUP-clip.mp4"));
+    fs::rename(&env.source, &backup).unwrap();
+    fs::write(&env.source, &env.conversion).unwrap();
+    let bm = env.stat_meta(&backup, &new_nonce(), "owned", &sha(&random(env.original.len(), 4)));
+    let fm = env.stat_meta(&env.source, &new_nonce(), "owned", &env.artifact.sha256);
+    let mt = |path| owned::mtime_ns(&fs::metadata(path).unwrap());
+    let r = env.tx.remove_replacement_backup(&backup, Some(&bm), &env.source, &env.artifact,
+        Some(&fm), Some(&mt(&env.source)), Some(&mt(&backup)));
+    assert!(r.is_err(), "released backup with conflicting digest: {r:?}");
+    assert!(env.names().len() >= 2);
+}
+
+#[test]
+fn safety49_checks_journal_space_at_swap_after_preparing() {
+    let mut env = setup("journal-space");
+    let footage = env.footage.clone();
+    env.tx.replacement_free_space = Some(Box::new(move |dir| Ok(if dir == footage { u64::MAX / 4 } else { 512*1024*1024 - 1 })));
+    let rec = env.recorder();
+    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    let error = env.tx.swap_replacement(&Op { prepared: Some(&p), persist: Some(&rec), ..Default::default() }).unwrap_err();
+    assert_eq!(error.code, "JOURNAL_SPACE_LOW");
+    assert_eq!(fs::read(&env.source).unwrap(), env.original);
+}
+
+#[test]
+fn safety49_rollback_restores_the_ordinary_name_despite_journal_failure() {
+    let env = setup("rollback-full");
+    let rec = env.recorder();
+    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    fs::rename(&env.source, &p.backup).unwrap();
+    let mut paths = p.owned_paths;
+    paths.insert("replacementBackup".into(), p.backup.clone());
+    let mut arts = p.owned_artifacts;
+    arts.insert("replacementBackup".into(), env.stat_meta(&p.backup, &p.backup_nonce, "owned", &env.expected.sha256));
+    let full = |_: &Value| Err("No space left on device (os error 28)".into());
+    let op = Op { owned_paths: paths, owned_artifacts: arts, ..env.op(&full) };
+    assert!(env.tx.rollback_replacement(&op).is_err());
+    assert_eq!(fs::read(&env.source).ok(), Some(env.original.clone()), "the durable backup intent can restore the ordinary name");
+    assert!(Path::new(&env.artifact.path).exists());
+}
+
+#[test]
+fn safety49_sync_permission_denied_is_a_failed_barrier() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup("dirsync-denied");
+    let parent = env.root.join("denied");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+    let result = sync_directory(&parent);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(result.is_err(), "permission to open the parent for sync was denied");
+}
+
+#[test]
+fn safety49_replacement_preserves_complete_access_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup("access");
+    fs::set_permissions(&env.source, fs::Permissions::from_mode(0o2640)).unwrap();
+    let before = fs::metadata(&env.source).unwrap();
+    env.tx.replace_original(&env.op(&env.recorder())).unwrap();
+    let after = fs::metadata(&env.source).unwrap();
+    assert_eq!((after.mode(), after.uid(), after.gid()), (before.mode(), before.uid(), before.gid()));
+}
+
+#[test]
+fn safety49_reader_interrupted_link_pair_can_be_requeued() {
+    let env = setup("reader-recovery");
+    let rec = env.recorder();
+    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    fs::hard_link(&env.source, &p.backup).unwrap();
+    let mut paths = p.owned_paths;
+    paths.insert("replacementBackup".into(), p.backup.clone());
+    let mut arts = p.owned_artifacts;
+    arts.insert("replacementBackup".into(), artifact_metadata(&p.backup, &p.backup_nonce, ArtifactState::Intent, None, None, 0, None));
+    BackupReceipt::record_link(&env.artifact, &p.backup, &p.backup_nonce, &env.expected.expected());
+    let op = Op { action: Some("restore-backup".into()), owned_paths: paths, owned_artifacts: arts, ..env.op(&rec) };
+    assert_eq!(env.tx.recover_replacement(&op).unwrap().phase, Some(ReplacementPhase::BackupRestored));
+    assert_eq!(fs::read(&env.source).unwrap(), env.original);
+    assert_eq!(env.names().len(), 1);
+}
+
+#[test]
+fn safety49_failed_hardlink_is_not_a_filename_collision() {
+    let env = setup("foreign-owner");
+    let source = PathBuf::from(&env.source);
+    let r = fuse_hidden_tests::with_hook(Arc::new(move |step, from, _to| {
+        if from == source {
+            let errno = match step { "link-before" => libc::EOPNOTSUPP, "rename-noreplace" => libc::EINVAL,
+                "noreplace-link" => libc::EPERM, _ => return Ok(()) };
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        Ok(())
+    }), || env.tx.replace_original(&env.op(&env.recorder())));
+    assert_eq!(r.unwrap_err().code, "REPLACEMENT_OWNERSHIP");
+    assert_eq!(fs::read(&env.source).unwrap(), env.original);
+}

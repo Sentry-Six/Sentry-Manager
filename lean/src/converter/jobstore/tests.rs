@@ -924,3 +924,31 @@ fn an_old_job_file_with_a_state_no_list_knows_is_set_aside_whole_and_the_others_
     assert!(!st.is_active() && !st.is_terminal());
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn safety49_discard_preserves_the_journal_of_an_unsettled_clip() {
+    let root = tmp("unresolved");
+    let store = quiet(&root);
+    let mut item = clip(0);
+    item["ownedPaths"] = json!({"replacementCandidate": "/footage/car/TeslaCam/TEMP-H265-clip.mp4"});
+    store.create(&initial("job-a", vec![item])).unwrap();
+    let paths = store.job_paths("job-a").unwrap();
+    fs::write(&paths.journal, b"\n").unwrap();
+    let before = fs::read(&paths.manifest).unwrap();
+    assert_eq!(store.discard("job-a").unwrap_err().code, "RECOVERY_REQUIRED");
+    assert_eq!(fs::read(paths.journal).unwrap(), b"\n");
+    assert_eq!(fs::read(paths.manifest).unwrap(), before);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn safety49_job_creation_requires_a_durable_jobs_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp("dirsync");
+    let store = quiet(&root);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
+    let result = store.create(&initial("new-job", vec![]));
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(result.is_err(), "reported durable creation despite denied directory sync");
+    fs::remove_dir_all(root).unwrap();
+}

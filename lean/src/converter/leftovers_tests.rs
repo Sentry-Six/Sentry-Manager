@@ -400,8 +400,9 @@ fn a_name_a_job_record_owns_or_could_recover_is_kept() {
     let o3 = owners_of(&store, Some(&stopped)).unwrap();
     assert!(o3.mine.contains(&super::super::owned::resolve(&x)) && o3.roots.is_empty());
     assert_eq!(fs::metadata(&x).unwrap().nlink(), 2);
-    // discarded (set aside): no owner any more, and the name is tidied
-    assert!(store.discard(&stopped).unwrap());
+    // Model a legacy job directory that an operator archived outside the store.
+    assert_eq!(store.discard(&stopped).unwrap_err().code, "RECOVERY_REQUIRED");
+    fs::rename(jobs.join(&stopped), jobs.parent().unwrap().join(&stopped)).unwrap();
     let o = owners_of(&store, None).unwrap();
     assert!(o.paths.is_empty() && o.sources.is_empty() && o.roots.is_empty());
     // a finished job elsewhere does not keep it either
@@ -431,7 +432,7 @@ fn records_that_cannot_all_be_read_keep_the_folder() {
 }
 
 #[test]
-fn an_unfinished_copy_beside_its_clip_goes() {
+fn unowned_copies_stay_beside_their_clips() {
     let e = env();
     // the state a replace killed after linking the backup leaves: X twice named, its copy beside it
     let x = e.dir.join(A);
@@ -445,16 +446,15 @@ fn an_unfinished_copy_beside_its_clip_goes() {
     fs::write(e.dir.join(format!("temp-h265-{C}")), h265()).unwrap();
     let r = run(&e, None);
     assert_eq!(outcome(&r, &format!("BACKUP-{A}")), &Outcome::Removed);
-    assert_eq!(outcome(&r, &format!("TEMP-H265-{A}")), &Outcome::RemovedCopy("h265".into()));
-    assert!(kept_why(&r, &format!("TEMP-H265-{B}")).contains("is missing: the copy is kept"), "{r:?}");
-    assert!(kept_why(&r, &format!("TEMP-AV1-{C}")).contains("not a whole AV1 copy (H.265)"), "{r:?}");
+    assert!(kept_why(&r, &format!("TEMP-H265-{A}")).contains("no job record"));
+    assert!(kept_why(&r, &format!("TEMP-H265-{B}")).contains("no job record"), "{r:?}");
+    assert!(kept_why(&r, &format!("TEMP-AV1-{C}")).contains("no job record"), "{r:?}");
     assert!(kept_why(&r, &format!("temp-h265-{C}")).contains("other letter case"), "{r:?}");
     assert_eq!(fs::metadata(&x).unwrap().nlink(), 1);
     assert_eq!(fs::read(&x).unwrap(), h264(), "the original, untouched");
-    let mut want = vec![A.to_string(), C.to_string(), format!("TEMP-AV1-{C}"), format!("TEMP-H265-{B}"), format!("temp-h265-{C}")];
+    let mut want = vec![A.to_string(), C.to_string(), format!("TEMP-H265-{A}"), format!("TEMP-AV1-{C}"), format!("TEMP-H265-{B}"), format!("temp-h265-{C}")];
     want.sort();
     assert_eq!(names(&e.dir), want);
-    assert_eq!(log_line("", &format!("TEMP-H265-{A}"), &Outcome::RemovedCopy("h265".into())), format!("[CONVERTER] BACKUP cleanup: removed the unfinished copy \"TEMP-H265-{A}\" (H.265; the clip \"{A}\" is kept)"));
 }
 
 #[test]
@@ -481,7 +481,8 @@ fn a_record_that_names_the_backup_through_a_link_to_its_folder_owns_it() {
     o.paths.clear();
     assert_eq!(o.why(&[super::super::owned::resolve(&x)], &[]), Some(format!("job {stopped} can still recover this clip from it")));
     assert_eq!(fs::metadata(&x).unwrap().nlink(), 2, "untouched");
-    assert!(store.discard(&stopped).unwrap());
+    assert_eq!(store.discard(&stopped).unwrap_err().code, "RECOVERY_REQUIRED");
+    fs::rename(jobs.join(&stopped), jobs.parent().unwrap().join(&stopped)).unwrap();
     let other = job(&store, &alias, "paused", vec![], vec![]);
     let r = run_with(&e, None, &|| owners_of(&store, None));
     assert_eq!(kept_why(&r, &format!("BACKUP-{A}")), format!("job {other} still has files to settle in this folder"));
@@ -540,15 +541,14 @@ fn a_tidy_stopped_after_its_quarantine_rename_is_settled_next_time() {
     *TEST_HOOK.write().unwrap() = None;
     assert!(matches!(outcome(&r, &format!("BACKUP-{clip}")), Outcome::Kept(_)), "{r:?}");
     let q = quarantine_names(&e.dir);
-    assert_eq!(q.len(), 2, "{:?}", names(&e.dir));
-    assert!(q.iter().any(|n| n.ends_with(&format!("-BACKUP-{clip}"))) && q.iter().any(|n| n.ends_with(&format!("-TEMP-H265-{copy_clip}"))), "{q:?}");
+    assert_eq!(q.len(), 1, "{:?}", names(&e.dir));
+    assert!(q.iter().any(|n| n.ends_with(&format!("-BACKUP-{clip}"))), "{q:?}");
     assert_eq!(fs::metadata(&x).unwrap().nlink(), 2, "a hidden second name");
     // the next tidy settles both as the names they stand for
     let r = run(&e, None);
     let qb = q.iter().find(|n| n.contains("-BACKUP-")).unwrap();
-    let qc = q.iter().find(|n| n.contains("-TEMP-H265-")).unwrap();
     assert_eq!(outcome(&r, qb), &Outcome::Removed);
-    assert_eq!(outcome(&r, qc), &Outcome::RemovedCopy("h265".into()));
+    assert!(kept_why(&r, &format!("TEMP-H265-{copy_clip}")).contains("no job record"));
     assert!(quarantine_names(&e.dir).is_empty());
     assert_eq!(fs::metadata(&x).unwrap().nlink(), 1);
     assert_eq!(fs::read(&x).unwrap(), b"original");
@@ -579,13 +579,13 @@ fn a_rename_stopped_between_its_link_and_unlink_is_settled() {
     let r = run(&e, None);
     assert_eq!(outcome(&r, &q), &Outcome::RemovedExtra(format!("BACKUP-{A}")));
     assert_eq!(outcome(&r, &format!("BACKUP-{A}")), &Outcome::Removed);
-    assert_eq!(outcome(&r, &qc), &Outcome::RemovedExtra(format!("TEMP-H265-{B}")));
-    assert_eq!(outcome(&r, &format!("TEMP-H265-{B}")), &Outcome::RemovedCopy("h265".into()));
+    assert!(kept_why(&r, &qc).contains("no job record"));
+    assert!(kept_why(&r, &format!("TEMP-H265-{B}")).contains("no job record"));
     assert!(kept_why(&r, &qs).contains("with 4 names (this folder has 3 of them)"), "{r:?}");
     assert_eq!(fs::metadata(&x).unwrap().nlink(), 1);
     assert_eq!(fs::read(&x).unwrap(), h264());
     assert_eq!(fs::metadata(e.dir.join(C)).unwrap().nlink(), 4, "untouched");
-    let mut want = vec![A.to_string(), B.to_string(), C.to_string(), format!("BACKUP-{C}"), qs.clone()];
+    let mut want = vec![A.to_string(), B.to_string(), C.to_string(), format!("BACKUP-{C}"), qs.clone(), qc, format!("TEMP-H265-{B}")];
     want.sort();
     assert_eq!(names(&e.dir), want);
     assert!(log_line("", &q, &Outcome::RemovedExtra(format!("BACKUP-{A}"))).contains("a name an earlier tidy left (one more name of \"BACKUP-"));
@@ -1112,4 +1112,19 @@ fn a_conversions_removal_quarantine_name_is_reported_and_kept() {
     assert_eq!(r.len(), 1, "{r:?}");
     assert_eq!(fs::read(e.dir.join(left)).unwrap(), h264(), "never touched");
     assert_eq!(fs::read(e.dir.join(A)).unwrap(), h265());
+}
+
+#[test]
+fn safety49_unowned_temporary_copy_and_its_tidy_quarantine_are_kept() {
+    let e = env();
+    let copy = format!("TEMP-H265-{A}");
+    let quarantine = format!("{QUARANTINE}fedcba9876543210-{copy}");
+    fs::write(e.dir.join(A), h264()).unwrap();
+    fs::write(e.dir.join(&copy), h265()).unwrap();
+    fs::write(e.dir.join(&quarantine), h265()).unwrap();
+    let result = run(&e, None);
+    for name in [copy, quarantine] {
+        assert!(kept_why(&result, &name).contains("no job record"), "{result:?}");
+        assert_eq!(fs::read(e.dir.join(name)).unwrap(), h265());
+    }
 }
