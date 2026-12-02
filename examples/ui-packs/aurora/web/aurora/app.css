@@ -443,7 +443,9 @@ body[data-route="viewer"] .win { padding: 16px 20px 24px; }
 body[data-route="viewer"] .win-body { display: flex; flex-direction: column; }
 .vw-top { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .vw-title { font-size: 18px; font-weight: 400; display: flex; gap: 8px 10px; align-items: center; flex-wrap: wrap; min-width: 0; }
-.vw-stage { position: relative; }
+/* The previous pixel fit can outlive its viewport by one animation frame.
+   Contain that camera projection inside the stage while fit() measures again. */
+.vw-stage { position: relative; overflow-x: clip; }
 .vw-title > span { white-space: nowrap; }
 .vw-title .vw-date { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .vw-title .d-short { display: none; }
