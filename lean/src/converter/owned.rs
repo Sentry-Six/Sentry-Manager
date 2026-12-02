@@ -135,12 +135,20 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Move a file to `to` only if nothing exists there; falls back to link + unlink.
-pub fn move_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    move_checked(from, to, None, MoveLinks::Strict)
+pub(super) fn exchange(from: &Path, to: &Path) -> io::Result<()> {
+    let (a, b) = (cpath(from)?, cpath(to)?);
+    // Both names must exist. The kernel preserves the displaced inode at the other name.
+    if unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE) } == 0 {
+        Ok(())
+    } else { Err(io::Error::last_os_error()) }
 }
 
-fn move_checked(from: &Path, to: &Path, verified: Option<&fs::Metadata>, links: MoveLinks) -> io::Result<()> {
+/// Move a file to `to` only if nothing exists there; falls back to link + unlink.
+pub fn move_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    move_checked(from, to, None, None, MoveLinks::Strict)
+}
+
+fn move_checked(from: &Path, to: &Path, verified: Option<&fs::Metadata>, digest: Option<&Expected>, links: MoveLinks) -> io::Result<()> {
     match rename_noreplace(from, to) {
         Ok(()) => return Ok(()),
         Err(e) => {
@@ -154,8 +162,11 @@ fn move_checked(from: &Path, to: &Path, verified: Option<&fs::Metadata>, links: 
     if !before.is_file() || verified.is_some_and(|st| !same_file_version(&before, st) || before.nlink() != st.nlink()) {
         return Err(io::Error::from_raw_os_error(libc::ESTALE));
     }
-    test_hook("noreplace-link", from, to)?;
-    fs::hard_link(from, to)?; // EEXIST if taken: never replaces
+    test_hook("noreplace-link", from, to).and_then(|_| fs::hard_link(from, to)).map_err(|error| {
+        if matches!(links, MoveLinks::Original { .. }) && error.raw_os_error() == Some(libc::EPERM) {
+            code_err("REPLACEMENT_OWNERSHIP", "This storage can't link the original for replacement.")
+        } else { error }
+    })?;
     if let MoveLinks::Original { linked: Some(record), .. } = links { record(); }
     test_hook("noreplace-linked", from, to)?;
     held.sync_all()?;
@@ -165,7 +176,7 @@ fn move_checked(from: &Path, to: &Path, verified: Option<&fs::Metadata>, links: 
     if matches!(links, MoveLinks::Original { withdrawn: Some(_), .. }) && fs::symlink_metadata(from)?.nlink() != 2 {
         return Err(io::Error::from_raw_os_error(libc::ESTALE));
     }
-    unlink_move_source(from, to, &before, if original { 2 } else { before.nlink() + 1 }, original)?;
+    unlink_move_source(from, to, &before, if original { 2 } else { before.nlink() + 1 }, original, digest)?;
     if let MoveLinks::Original { withdrawn: Some(record), .. } = links { record(&pin); }
     Ok(())
 }
@@ -192,7 +203,13 @@ fn remaining_links(file: &File) -> io::Result<u64> {
 
 /// The last syscall of a link-based move, including after restart. A path
 /// substituted since link(2) must never be unlinked as the moved file.
-pub(super) fn unlink_move_source(from: &Path, to: &Path, held: &fs::Metadata, links: u64, original: bool) -> io::Result<()> {
+pub(super) fn unlink_move_source(from: &Path, to: &Path, held: &fs::Metadata, links: u64, original: bool, digest: Option<&Expected>) -> io::Result<()> {
+    test_hook("withdrawing-name", from, to)?;
+    if let Some(record) = digest {
+        if !matches!(open_verified(to, record, false)?, Opened::Verified(_, _)) {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
+    }
     for name in [to, from] {
         force_sync_attributes(name);
         let st = fs::symlink_metadata(name)?;
@@ -200,7 +217,6 @@ pub(super) fn unlink_move_source(from: &Path, to: &Path, held: &fs::Metadata, li
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
     }
-    test_hook("withdrawing-name", from, to)?;
     fs::remove_file(from)?;
     // Some FUSE clients keep this name's old link count for one attribute
     // cache interval after our unlink. Before handing the name to another
@@ -309,7 +325,7 @@ pub fn hash_handle(f: &mut File, size: u64) -> io::Result<(String, u64)> {
 /// openVerified: open without following links and prove it is the expected
 /// file. The handle stays open for the caller's next step.
 pub fn open_verified(target: &Path, e: &Expected, identity_only: bool) -> io::Result<Opened> {
-    let mut f = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(target) {
+    let mut f = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(target) {
         Ok(f) => f,
         Err(err) => {
             return match code_of(&err) {
@@ -453,12 +469,12 @@ pub(super) fn remove_to(target: &Path, expected: &Expected, guard: Option<Guard>
         return Ok(RemoveResult::mismatch(format!("remove victim: nlink {} != 1", victim.1.nlink())));
     }
     let witness = if let Some(kind) = reader_fs {
-        match fuse_links::Release::quarantine(kind, target, quarantine, &victim.0, &victim.1, history) {
+        match fuse_links::Release::quarantine(kind, target, quarantine, &victim.0, &victim.1, expected, history) {
             Err(e) if code_of(&e) == "ESTALE" => return Ok(RemoveResult::mismatch("remove quarantine: could not account for the original's names".into())),
             result => result?,
         }
     } else { None };
-    if witness.is_none() { move_checked(target, quarantine, Some(&victim.1), MoveLinks::Strict)?; }
+    if witness.is_none() { move_checked(target, quarantine, Some(&victim.1), Some(expected), MoveLinks::Strict)?; }
     test_hook("quarantined", target, quarantine)?;
     let moved = lstat(quarantine);
     if !moved.as_ref().is_some_and(|m| m.is_file() && m.dev() == victim.1.dev() && m.ino() == victim.1.ino()) {
@@ -640,7 +656,7 @@ fn promote_inner(from: &Path, to: &Path, expected: Option<&Expected>, remove_sou
         Opened::Verified(f, st) => (f, st),
     };
     let _pin = fuse_links::pin_for_move(from, file, &st)?;
-    move_checked(from, to, Some(&st), links)?;
+    move_checked(from, to, Some(&st), Some(e), links)?;
     let landed = fs::symlink_metadata(to)?;
     if landed.dev() != st.dev() || landed.ino() != st.ino() {
         let d = format!("promote landed lstat: dev:ino {}:{} != {}:{}", landed.dev(), landed.ino(), st.dev(), st.ino());
@@ -723,13 +739,9 @@ pub struct ReplaceResult {
 /// renameExclusive.replaceOver({ from, to, keep, expectedSource, expectedTarget, identityOnly }):
 /// rename(2) the verified `from` over `to`, which must still be the file
 /// `expected_target` names (device, inode) with that same file at `keep`.
-pub fn replace_over(from: &Path, to: &Path, keep: &Path, expected: &Expected, target_dev: &str, target_ino: &str, identity_only: bool) -> io::Result<ReplaceResult> {
-    replace_over_recording(from, to, keep, expected, target_dev, target_ino, identity_only, None)
-}
-
-pub(super) fn replace_over_recording(from: &Path, to: &Path, keep: &Path, expected: &Expected, target_dev: &str, target_ino: &str, identity_only: bool, withdrawn: Option<&dyn Fn()>) -> io::Result<ReplaceResult> {
+pub(super) fn replace_over_recording(from: &Path, to: &Path, keep: &Path, expected: &Expected, original: &Expected, identity_only: bool, use_exchange: bool, withdrawn: Option<&dyn Fn()>) -> io::Result<ReplaceResult> {
     test_hook("replace-before", from, to)?;
-    let r = replace_over_inner(from, to, keep, expected, target_dev, target_ino, identity_only)?;
+    let r = replace_over_inner(from, to, keep, expected, original, identity_only, use_exchange)?;
     if r.replaced && !r.ownership_mismatch {
         if let Some(record) = withdrawn { record(); }
     }
@@ -737,8 +749,8 @@ pub(super) fn replace_over_recording(from: &Path, to: &Path, keep: &Path, expect
     Ok(r)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn replace_over_inner(from: &Path, to: &Path, keep: &Path, expected: &Expected, target_dev: &str, target_ino: &str, identity_only: bool) -> io::Result<ReplaceResult> {
+fn replace_over_inner(from: &Path, to: &Path, keep: &Path, expected: &Expected, original: &Expected, identity_only: bool, use_exchange: bool) -> io::Result<ReplaceResult> {
+    let (target_dev, target_ino) = (original.device.as_str(), original.inode.as_str());
     let distinct = {
         let (a, b, c) = (resolve(from), resolve(to), resolve(keep));
         a != b && b != c && a != c
@@ -776,8 +788,32 @@ fn replace_over_inner(from: &Path, to: &Path, keep: &Path, expected: &Expected, 
     if [named, backed].iter().any(|st| !st.as_ref().is_some_and(|m| m.nlink() == 2)) {
         return Ok(no("replace-over before rename: clip and backup are not the only links".into()));
     }
-    fs::rename(from, to)?;
-    let landed = fs::symlink_metadata(to)?;
+    if use_exchange {
+        exchange(from, to)?;
+        // The syscall preserved the displaced file even if another writer changed
+        // the ordinary name. Only release it after proving all three placements.
+        let verify = || -> io::Result<()> {
+            if !matches!(open_verified(to, expected, false)?, Opened::Verified(_, _)) {
+                return Err(io::Error::other("ordinary name differs from the verified output"));
+            }
+            let Opened::Verified(_, displaced) = open_verified(from, original, false)? else {
+                return Err(io::Error::other("candidate name differs from the recorded original"));
+            };
+            unlink_move_source(from, keep, &displaced, 2, true, Some(original))
+        };
+        if let Err(error) = verify() {
+            return Ok(ReplaceResult { replaced: true, ownership_mismatch: true, reason: format!("exchange verification: {error}") });
+        }
+    } else {
+        if !matches!(open_verified(to, original, false)?, Opened::Verified(_, _)) {
+            return Ok(no("original content changed before rename".into()));
+        }
+        fs::rename(from, to)?;
+    }
+    let landed = match fs::symlink_metadata(to) {
+        Ok(st) => st,
+        Err(error) => return Ok(ReplaceResult { replaced: true, ownership_mismatch: true, reason: format!("cannot identify ordinary name after swap: {error}") }),
+    };
     if landed.dev() != st.dev() || landed.ino() != st.ino() {
         return Ok(ReplaceResult { replaced: true, ownership_mismatch: true, reason: format!("replace-over landed lstat: dev:ino {}:{} != {}:{}", landed.dev(), landed.ino(), st.dev(), st.ino()) });
     }
@@ -787,8 +823,9 @@ fn replace_over_inner(from: &Path, to: &Path, keep: &Path, expected: &Expected, 
 /// The identity record of a file as it is now (tests, and files the
 /// converter has just written and read back).
 pub fn identity(p: &Path) -> io::Result<Expected> {
-    let mut f = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(p)?;
+    let mut f = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p)?;
     let st = f.metadata()?;
+    if !st.is_file() { return Err(io::Error::from_raw_os_error(libc::EINVAL)); }
     let (sha256, _) = hash_handle(&mut f, st.size())?;
     Ok(Expected { device: st.dev().to_string(), inode: st.ino().to_string(), size: st.size(), sha256, mtime_ns: Some(mtime_ns(&st)) })
 }
@@ -939,15 +976,15 @@ mod tests {
         assert_eq!(link_backup(&orig, &backup, &eo, false).unwrap(), LinkResult::Linked);
         assert!(link_backup(&orig, &backup, &eo, false).is_err(), "never replaces the backup name");
         // the target must still be the original (same inode at both names)
-        let wrong = replace_over(&cand, &orig, &backup, &ec, &eo.device, "1", false).unwrap();
+        let wrong = replace_over_recording(&cand, &orig, &backup, &ec, &Expected { inode: "1".into(), ..eo.clone() }, false, true, None).unwrap();
         assert!(!wrong.replaced && wrong.ownership_mismatch);
         let want = format!("dev:ino {}:{} != {}:1", eo.device, eo.inode, eo.device);
         assert_eq!(wrong.reason, format!("replace-over before rename: original name lstat: {want}; backup name lstat: {want}"));
         let mut stale = ec.clone();
         stale.mtime_ns = Some("5".into());
-        let r = replace_over(&cand, &orig, &backup, &stale, &eo.device, &eo.inode, true).unwrap();
+        let r = replace_over_recording(&cand, &orig, &backup, &stale, &eo, true, true, None).unwrap();
         assert!(!r.replaced && r.reason.starts_with("replace-over candidate: identity-only: mtime_ns ") && r.reason.ends_with(" != 5"), "{}", r.reason);
-        let r = replace_over(&cand, &orig, &backup, &ec, &eo.device, &eo.inode, false).unwrap();
+        let r = replace_over_recording(&cand, &orig, &backup, &ec, &eo, false, true, None).unwrap();
         assert!(r.replaced && !r.ownership_mismatch);
         assert_eq!(fs::read_to_string(&orig).unwrap(), "converted");
         assert_eq!(fs::read_to_string(&backup).unwrap(), "original");

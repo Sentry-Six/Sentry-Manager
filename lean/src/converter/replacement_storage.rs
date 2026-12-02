@@ -80,7 +80,7 @@ fn dir_file(p: &Path) -> io::Result<File> {
 /// A fresh job or recovery proves its first actual destination. A pinned mount
 /// cannot have its ID reused while another clip of that job is using the proof.
 #[derive(Default)]
-pub(super) struct CheckedMounts(Mutex<HashMap<(String, u64), File>>);
+pub(super) struct CheckedMounts(Mutex<HashMap<(String, u64), File>>, Mutex<HashMap<u64, (File, bool)>>);
 
 impl CheckedMounts {
     pub(super) fn check(&self, job: &str, dir: &Path) -> Result<(), StorageNotice> {
@@ -104,12 +104,59 @@ impl CheckedMounts {
         Ok(())
     }
 
+    pub(super) fn exchange(&self, dir: &Path) -> bool {
+        let Some(id) = super::mount_place::mnt_id(dir) else { return false };
+        if let Some((_, supported)) = self.1.lock().unwrap().get(&id) { return *supported; }
+        let Ok((pin, supported)) = scratch_trial(dir, |folder, tokens| {
+            let a = folder.join("original");
+            let b = folder.join("candidate");
+            let first = create(&a, &tokens[0]).map_err(|_| CHECK)?;
+            let second = create(&b, &tokens[1]).map_err(|_| CHECK)?;
+            Ok(owned::exchange(&a, &b).is_ok() && verified(&a, &second, 1) && verified(&b, &first, 1))
+        }) else { return false };
+        if super::mount_place::mnt_id(&fd_path(&pin)) != Some(id) || super::mount_place::mnt_id(dir) != Some(id) { return false; }
+        let mut entries = self.1.lock().unwrap();
+        if entries.len() >= 64 { entries.clear(); }
+        entries.insert(id, (pin, supported));
+        supported
+    }
+
     pub(super) fn finish(&self, job: &str) {
         self.0.lock().unwrap().retain(|(id, _), _| id != job);
     }
 }
 
+/// A successful scratch directory barrier is the only evidence that permits
+/// a later unsupported barrier on that same, still-pinned mount.
+static SYNCED: std::sync::LazyLock<Mutex<HashMap<u64, File>>> = std::sync::LazyLock::new(Default::default);
+
+pub(super) fn sync_parent(dir: &Path) -> io::Result<()> {
+    let f = File::open(dir)?;
+    match f.sync_all() {
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS | libc::EISDIR)) => {
+            if super::mount_place::mnt_id(&fd_path(&f)).is_some_and(|id| SYNCED.lock().unwrap().contains_key(&id)) { Ok(()) } else { Err(error) }
+        }
+        other => other,
+    }
+}
+
+fn remember_barrier(parent: &File) -> io::Result<()> {
+    parent.sync_all()?;
+    if let Some(id) = super::mount_place::mnt_id(&fd_path(parent)) {
+        let mut known = SYNCED.lock().unwrap();
+        if known.len() >= 64 { known.clear(); }
+        known.insert(id, parent.try_clone()?);
+    }
+    Ok(())
+}
+
 fn trial(dir: &Path) -> Result<File, &'static str> {
+    let (parent, ()) = scratch_trial(dir, exercise)?;
+    remember_barrier(&parent).map_err(|_| CHECK)?;
+    Ok(parent)
+}
+
+fn scratch_trial<T>(dir: &Path, test: impl FnOnce(&Path, &[String; 2]) -> Result<T, &'static str>) -> Result<(File, T), &'static str> {
     let parent = dir_file(dir).map_err(|_| CHECK)?;
     let uuid = || jobstore::random_uuid().map_err(|_| CHECK);
     let path = fd_path(&parent).join(format!(".sentry-replace-check-{}", uuid()?));
@@ -117,7 +164,7 @@ fn trial(dir: &Path) -> Result<File, &'static str> {
     fs::DirBuilder::new().mode(0o700).create(&path).map_err(|_| CHECK)?;
     let folder = dir_file(&path).map_err(|_| CHECK)?;
     let pinned = fd_path(&folder);
-    let result = exercise(&pinned, &tokens);
+    let result = test(&pinned, &tokens);
     // Cleanup has its own content proof even if the filesystem failed the
     // inode test. Only these known names and this trial's random bytes qualify.
     for name in ["original", "candidate", "alias", "backup", "quarantine"] {
@@ -129,7 +176,7 @@ fn trial(dir: &Path) -> Result<File, &'static str> {
         return Err(CHECK);
     }
     fs::remove_dir(&path).map_err(|_| CHECK)?;
-    result.map(|()| parent)
+    Ok((parent, result?))
 }
 
 fn clean_token(path: &Path, tokens: &[String; 2]) -> io::Result<()> {

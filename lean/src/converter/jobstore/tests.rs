@@ -931,12 +931,14 @@ fn safety49_discard_preserves_the_journal_of_an_unsettled_clip() {
     let store = quiet(&root);
     let mut item = clip(0);
     item["ownedPaths"] = json!({"replacementCandidate": "/footage/car/TeslaCam/TEMP-H265-clip.mp4"});
-    store.create(&initial("job-a", vec![item])).unwrap();
+    let base = store.create(&initial("job-a", vec![clip(0)])).unwrap();
+    let next = store.transition("job-a", Patch::new().items(vec![ItemIn::Raw(item)])).unwrap();
+    let record = JobStore::journal_record(&base, &next).unwrap();
     let paths = store.job_paths("job-a").unwrap();
-    fs::write(&paths.journal, b"\n").unwrap();
+    fs::write(&paths.journal, &record).unwrap();
     let before = fs::read(&paths.manifest).unwrap();
     assert_eq!(store.discard("job-a").unwrap_err().code, "RECOVERY_REQUIRED");
-    assert_eq!(fs::read(paths.journal).unwrap(), b"\n");
+    assert_eq!(fs::read_to_string(paths.journal).unwrap(), record);
     assert_eq!(fs::read(paths.manifest).unwrap(), before);
     fs::remove_dir_all(root).unwrap();
 }

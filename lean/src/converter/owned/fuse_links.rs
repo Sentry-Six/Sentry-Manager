@@ -201,7 +201,7 @@ pub(super) struct Release {
 }
 
 impl Release {
-    pub(super) fn quarantine(kind: ReaderFs, backup: &Path, quarantine: &Path, file: &File, proof: &fs::Metadata, history: Option<&dyn HiddenHistory>) -> io::Result<Option<Self>> {
+    pub(super) fn quarantine(kind: ReaderFs, backup: &Path, quarantine: &Path, file: &File, proof: &fs::Metadata, expected: &super::Expected, history: Option<&dyn HiddenHistory>) -> io::Result<Option<Self>> {
         let (before, previous) = sample(|| named_snapshot(kind, backup, proof, 1))?.ok_or_else(stale)?;
         // Some libfuse versions discount the hidden node in getattr. On a
         // raw-count mount an ordinary hard link can have exactly the same
@@ -232,7 +232,7 @@ impl Release {
         file.sync_all()?;
         let (_, linked) = sample(|| named_snapshot(kind, quarantine, proof, 2))?.ok_or_else(stale)?;
         if linked.keys().any(|name| !previous.contains_key(name)) { return Err(stale()); }
-        unlink_move_source(backup, quarantine, proof, 2, true)?;
+        unlink_move_source(backup, quarantine, proof, 2, true, Some(expected))?;
         let witness = sample(|| {
             let Some((anchor, hidden)) = named_snapshot(kind, quarantine, proof, 1)? else { return Ok(None) };
             let held = kind.held(file)?;

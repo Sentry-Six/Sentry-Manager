@@ -34,7 +34,6 @@ pub const JOURNAL_NAME: &str = "job.journal";
 pub const SUMMARY_NAME: &str = "summary.json";
 pub const JOURNAL_LIMIT_RECORDS: u64 = 1000;
 pub const JOURNAL_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
-const DIRECTORY_SYNC_UNSUPPORTED: [&str; 6] = ["EISDIR", "EINVAL", "EPERM", "EACCES", "ENOSYS", "ENOTSUP"];
 
 /// One clip of a job, normalized by this store.
 #[derive(Debug, PartialEq)]
@@ -588,6 +587,7 @@ pub type Unreadable = Box<dyn Fn(&str, &CError) + Send + Sync>;
 
 pub struct JobStore {
     root: PathBuf,
+    pub(super) cleanup_held: std::sync::atomic::AtomicBool,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     last_written: Mutex<HashMap<String, Cached>>,
     quarantine_seq: AtomicU64,
@@ -605,6 +605,7 @@ impl JobStore {
         }
         Ok(JobStore {
             root: super::owned::resolve(root),
+            cleanup_held: Default::default(),
             locks: Mutex::new(HashMap::new()),
             last_written: Mutex::new(HashMap::new()),
             quarantine_seq: AtomicU64::new(0),
@@ -671,6 +672,7 @@ impl JobStore {
                 return Err(e.into());
             }
         }
+        Self::sync_directory(&root)?;
         self.assert_contained(&paths.directory, &root)?;
         Ok(paths)
     }
@@ -686,11 +688,7 @@ impl JobStore {
     }
 
     fn sync_directory(dir: &Path) -> io::Result<()> {
-        let r = File::open(dir).and_then(|f| f.sync_all());
-        match r {
-            Err(e) if !DIRECTORY_SYNC_UNSUPPORTED.contains(&code_of(&e)) => Err(e),
-            _ => Ok(()),
-        }
+        super::replacement_storage::sync_parent(dir)
     }
 
     fn open_temporary(temporary: &Path) -> io::Result<File> {
@@ -1026,6 +1024,7 @@ impl JobStore {
                 return Err(e.into());
             }
             let root = fs::canonicalize(&self.root)?;
+            Self::sync_directory(&root)?;
             self.assert_contained(&paths.directory, &root)?;
             self.last_written.lock().unwrap().remove(&id);
             Self::atomic_write(&paths, &safe)?;
@@ -1068,7 +1067,7 @@ impl JobStore {
         let mut names = Vec::new();
         for e in entries {
             let e = e.map_err(|_| se("MANIFEST_READ_FAILED"))?;
-            let Ok(t) = e.file_type() else { continue };
+            let t = e.file_type().map_err(|_| se("MANIFEST_READ_FAILED"))?;
             let name = e.file_name().to_string_lossy().to_string();
             names.push((name, t.is_dir() && !t.is_symlink()));
         }
@@ -1189,6 +1188,29 @@ impl JobStore {
         }
     }
 
+    /// Startup cleanup requires a fresh replay of every job, including terminal jobs.
+    /// Cached summaries cannot establish readability or coverage of a damaged journal.
+    pub fn startup_summaries(&self) -> R<(Vec<Arc<Value>>, bool)> {
+        let mut jobs = Vec::new();
+        let mut complete = true;
+        for id in self.job_folders()? {
+            match self.exclusive(&id, || self.read_manifest(&id)) {
+                Ok(Some(m)) => jobs.push(Arc::new(summarize(&m))),
+                Ok(None) => {
+                    let paths = self.job_paths(&id)?;
+                    complete &= [&paths.manifest, &paths.journal, &paths.temporary].iter()
+                        .all(|p| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound));
+                }
+                Err(error) => {
+                    complete = false;
+                    if error.code != "CORRUPT_MANIFEST" { (self.on_unreadable)(&id, &error); }
+                }
+            }
+        }
+        self.cleanup_held.store(!complete, Ordering::Release);
+        Ok((jobs, complete))
+    }
+
     /// summaries(): every job without its clip list, the clip results counted.
     pub fn summaries(&self) -> R<Vec<Arc<Value>>> {
         Ok(self.summaries_but(&|_| false)?.into_iter().filter_map(|s| s.ok()).collect())
@@ -1264,6 +1286,16 @@ impl JobStore {
         assert_safe_job_id(id)?;
         self.exclusive(id, || {
             let Some(paths) = self.open_existing_job_directory(id)? else { return Ok(false) };
+            if let Some(m) = self.read_manifest(id)? {
+                let unsettled = |owner: &Value| ["ownedPaths", "ownedArtifacts"].into_iter().any(|field|
+                    ["replacementBackup", "replacementCandidate"].into_iter().any(|key| !owner[field][key].is_null()));
+                if m.replacement_phase().is_some() || unsettled(&Value::Object(m.top.clone()))
+                    || m.items.iter().any(|i| unsettled(i.value())) {
+                    return Err(CError::new("RECOVERY_REQUIRED", "Recover this replacement before discarding the job."));
+                }
+            } else if !matches!(fs::symlink_metadata(&paths.journal), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                return Err(se("RECOVERY_REQUIRED"));
+            }
             self.last_written.lock().unwrap().remove(id);
             let aside = paths.directory.join(format!("{}.set-aside-{}", MANIFEST_NAME, base36(now_ms())));
             if let Err(e) = fs::rename(&paths.manifest, &aside) {

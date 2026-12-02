@@ -103,7 +103,7 @@ impl Tx {
             let rc = resume_copy.clone();
             let rj = rc.as_ref().and_then(|m| m.journal.clone());
             let args = CopyArgs {
-                permissions: None,
+                access_from: None,
                 expected: expected_t,
                 cancel: op.cancel,
                 collision: "PARTIAL_COLLISION",
@@ -272,7 +272,7 @@ impl Tx {
                 self.copy_exclusive(
                     &source,
                     &partial,
-                    CopyArgs { permissions: None, expected: None, cancel: op.cancel, collision: "PARTIAL_COLLISION", failure: "DESTINATION_WRITE_FAILED", resume: None, hooks: Hooks { created: true, pending: true, committed: true, reconciled: false } },
+                    CopyArgs { access_from: None, expected: None, cancel: op.cancel, collision: "PARTIAL_COLLISION", failure: "DESTINATION_WRITE_FAILED", resume: None, hooks: Hooks { created: true, pending: true, committed: true, reconciled: false } },
                     &mut |ev, size, sha, st| {
                         match ev {
                             Event::Created => {
@@ -389,7 +389,7 @@ impl Tx {
                 self.copy_exclusive(
                     &artifact.path,
                     &partial,
-                    CopyArgs { permissions: None, expected: Some((artifact.size, artifact.sha256.clone(), None)), cancel: op.cancel, collision: "PARTIAL_COLLISION", failure: "PUBLICATION_ARTIFACT_CHANGED", resume: None, hooks: Hooks { created: true, pending: true, committed: true, reconciled: false } },
+                    CopyArgs { access_from: None, expected: Some((artifact.size, artifact.sha256.clone(), None)), cancel: op.cancel, collision: "PARTIAL_COLLISION", failure: "PUBLICATION_ARTIFACT_CHANGED", resume: None, hooks: Hooks { created: true, pending: true, committed: true, reconciled: false } },
                     &mut |ev, size, sha, st| match ev {
                         Event::Created => {
                             let n = ar["destinationPartial"].nonce.clone();
@@ -517,9 +517,24 @@ impl Tx {
             if let Some(a) = &persisted {
                 self.validate_publication(a, Validate::Reconcile(a))?;
             }
-            persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::RollbackStarted).artifact(persisted.as_ref()))?;
+            if let Err(error) = persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::RollbackStarted).artifact(persisted.as_ref())) {
+                // The durable backup intent already authorizes restoring a missing ordinary
+                // name. Never withdraw a live file or clean evidence when journaling fails.
+                if lstat_or_none(&source)?.is_none() {
+                    let expected = validate_source_authority(op.expected_source.as_ref())?;
+                    let original = expected.expected();
+                    let bm = arts.get("replacementBackup").filter(|m| m.path == backup && !m.nonce.is_empty())
+                        .ok_or_else(|| txe("ROLLBACK_FAILED"))?;
+                    let proof = if bm.state == ArtifactState::Intent { original } else {
+                        if bm.size != Some(expected.size) || bm.sha256.as_ref() != Some(&expected.sha256) { return Err(txe("ROLLBACK_FAILED")); }
+                        bm.expected()
+                    };
+                    self.promote_no_replace(&backup, &source, "ROLLBACK_FAILED", Some(&proof), true, false)?;
+                }
+                return Err(error);
+            }
             // stopped between linking the backup and the rename over the original
-            self.drop_backup_alias(&source, &backup, arts.get("replacementBackup"), None)?;
+            self.drop_backup_alias(&source, &backup, arts.get("replacementBackup"), op.expected_source.as_ref().zip(persisted.as_ref()))?;
             // A refused FUSE release can leave both private names for the original.
             // Account for that pair before withdrawing the verified final or its journal.
             if let Some(bm) = arts.get("replacementBackup").filter(|m| m.path == backup && !m.nonce.is_empty() && m.state != ArtifactState::Intent) {
@@ -576,6 +591,12 @@ impl Tx {
                     arts.shift_remove("replacementBackup");
                 }
             } else {
+                if backup_made(arts.get("replacementBackup")) {
+                    let expected = validate_source_authority(op.expected_source.as_ref())?;
+                    if !super::super::recovery::matches_content(&source, expected.size, &expected.sha256, None)? {
+                        return Err(txe("MANUAL_INTERVENTION"));
+                    }
+                }
                 // no backup name: the file at the original's name must be the original (the
                 // backup's file when one was made; never the copy), or the records stay
                 match lstat_or_none(&source)? {
@@ -678,14 +699,24 @@ impl Tx {
 
     /// prepareReplacement: outside the save slot, the snapshot copied beside the original as TEMP-<codec>-<name>.
     pub fn prepare_replacement(&self, op: &Op) -> R<Prepared> {
-        use std::os::unix::fs::PermissionsExt;
         let job = validate_id(&op.job_id)?;
         let item = validate_id(&op.item_id)?;
         let artifact = norm_artifact(op.publication_artifact.as_ref())?;
         let expected = validate_source_authority(op.expected_source.as_ref())?;
         let (source, source_root, real_root) = self.assert_source_contained(op.source.as_deref(), op.source_root.as_deref())?;
         self.check_replacement_storage(&job, &source)?;
-        let original = self.assert_source_identity(&source, &expected)?;
+        let recorded = self.assert_source_identity(&source, &expected)?;
+        let original = access::open(&source)?;
+        if !same_identity(&original.metadata()?, &recorded) { return Err(txe("SOURCE_CHANGED")); }
+        // A Windows read handle can deny write/delete sharing. Detect that before creating
+        // the backup alias that Windows would then also refuse to unlink.
+        if recorded.uid() == unsafe { libc::geteuid() } && recorded.mode() & 0o200 != 0
+            && (self.read_mounts)().is_some_and(|t| t.permission_mount(Path::new(&source))
+            .is_some_and(|(fs, _)| matches!(fs, "9p" | "drvfs"))) {
+            if let Err(error) = File::options().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&source) {
+                if let Some(denied) = self.replacement_denial(&source, &error) { return Err(denied); }
+            }
+        }
         let (cn, bn) = (new_nonce(), new_nonce());
         let (candidate, backup) = replacement_paths(&source, &job, &item, Some(&cn), Some(&bn), op.codec.as_deref())?;
         // (the copy is written beside the original: a leftover tidy never takes the name meanwhile)
@@ -710,7 +741,7 @@ impl Tx {
                 self.copy_exclusive(
                     &artifact.path,
                     &candidate,
-                    CopyArgs { permissions: Some(fs::Permissions::from_mode(original.mode() & 0o777)), expected: Some((artifact.size, artifact.sha256.clone(), None)), cancel: op.cancel, collision: "REPLACEMENT_COLLISION", failure: "PUBLICATION_ARTIFACT_CHANGED", resume: None, hooks: Hooks { created: true, ..Default::default() } },
+                    CopyArgs { access_from: Some(&original), expected: Some((artifact.size, artifact.sha256.clone(), None)), cancel: op.cancel, collision: "REPLACEMENT_COLLISION", failure: "PUBLICATION_ARTIFACT_CHANGED", resume: None, hooks: Hooks { created: true, ..Default::default() } },
                     &mut |_, _, sha, st| {
                         ar.insert("replacementCandidate".into(), artifact_metadata(cand, &cn, ArtifactState::Writing, Some(st), Some(sha), 0, Some(journal_mark(0, sha))));
                         persist(op, Snap::new(pr, ar).step("replacement-candidate-writing").artifact(Some(art)))
@@ -762,15 +793,17 @@ impl Tx {
         let _held = self.hold(&[source, backup, &candidate]);
         self.assert_source_contained(Some(source), Some(source_root))?;
         self.check_replacement_storage(&p.job_id, source)?;
+        self.check_journal_space(&p.job_id)?;
         let mut paths = p.owned_paths.clone();
         paths.insert("replacementBackup".into(), backup.clone());
         let mut arts = p.owned_artifacts.clone();
         arts.insert("replacementBackup".into(), artifact_metadata(backup, &p.backup_nonce, ArtifactState::Intent, None, None, 0, None));
-        persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::CandidateWritten).artifact(Some(artifact)))?;
+        persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::CandidateWritten).artifact(Some(artifact)).method("move-aside", None))?;
         let mut backup_deleted = false;
         let r = (|| -> R<Saved> {
             // still the same original, and the same complete copy beside it
             let src = self.assert_source_identity(source, &expected)?;
+            access::check(&access::open(source)?, &access::open(&candidate)?)?;
             let expected = SourceAuthority { device: src.dev().to_string(), inode: src.ino().to_string(), ..expected.clone() };
             let Some(cst) = lstat_or_none(&candidate)?.filter(|c| is_regular(c) && single_link(c) && c.size() == artifact.size) else {
                 return Err(txe("PUBLICATION_ARTIFACT_CHANGED"));
@@ -796,9 +829,11 @@ impl Tx {
                 let (rec, mt) = self.backup_record(backup, &p.backup_nonce, true, &expected, proven_backup.as_deref())?;
                 arts.insert("replacementBackup".into(), rec);
                 backup_mtime = mt;
-                persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::OriginalBackedUp).artifact(Some(artifact)))?;
+                let record = |method: &str, dispute: Option<&str>| persist(op, Snap::new(&paths, &arts)
+                    .phase(ReplacementPhase::OriginalBackedUp).artifact(Some(artifact)).method(method, dispute));
                 let ec = quick.clone().unwrap_or_else(|| arts["replacementCandidate"].expected());
-                if let Err(e) = self.replace_over_original(&candidate, source, backup, &ec, quick.is_some(), &expected, Some(&|| withdrawn(None))) {
+                if let Err(e) = self.replace_over_original(&p.job_id, &candidate, source, backup, &ec, quick.is_some(), &expected, Some(&|| withdrawn(None)), &record) {
+                    if e.code == "MANUAL_INTERVENTION" { return Err(e); }
                     // still the original at its name: only the backup name goes
                     if self.drop_backup_alias(source, backup, arts.get("replacementBackup"), None).unwrap_or(false) {
                         arts.insert("replacementBackup".into(), artifact_metadata(backup, &p.backup_nonce, ArtifactState::Intent, None, None, 0, None));
@@ -809,6 +844,7 @@ impl Tx {
             } else {
                 // Vacate the name before publishing on a merged share or a volume without hard links.
                 let links = owned::MoveLinks::Original { linked: Some(&record_link), withdrawn: Some(&|file| withdrawn(Some(file))) };
+                self.check_journal_space(&p.job_id)?;
                 let (_, removed) = self.promote_with_links(source, backup, "REPLACEMENT_COLLISION", Some(&original), true, false, links).map_err(|e| if e.tx && e.code == "UNSAFE_OWNED_PATH" { source_changed("move-original-aside", e.detail.as_deref().unwrap_or("")) } else { e })?;
                 let (rec, mt) = self.backup_record(backup, &p.backup_nonce, removed, &expected, proven_backup.as_deref())?;
                 arts.insert("replacementBackup".into(), rec);
@@ -819,6 +855,7 @@ impl Tx {
                     return Err(txe("REPLACEMENT_FAILED"));
                 }
                 let ec = quick.clone().unwrap_or_else(|| arts["replacementCandidate"].expected());
+                self.check_journal_space(&p.job_id)?;
                 source_removed = self.promote_replacement_candidate(&candidate, source, &ec, quick.is_some())?;
             }
             if !source_removed {
@@ -859,6 +896,7 @@ impl Tx {
             Ok(Saved { final_path: source.clone(), output_bytes: artifact.size, phase: Some(ReplacementPhase::BackupDeleted), owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: pending })
         })();
         let Err(error) = r else { return r };
+        if error.code == "MANUAL_INTERVENTION" { return Err(error); }
         if !backup_deleted {
             let rop = Op {
                 job_id: p.job_id.clone(),
@@ -940,7 +978,7 @@ impl Tx {
                 self.copy_exclusive(
                     &artifact.path,
                     &partial,
-                    CopyArgs { permissions: None, expected: Some((artifact.size, artifact.sha256.clone(), None)), cancel: op.cancel, collision: "PARTIAL_COLLISION", failure: "PUBLICATION_ARTIFACT_CHANGED", resume: None, hooks: Hooks { created: true, ..Default::default() } },
+                    CopyArgs { access_from: None, expected: Some((artifact.size, artifact.sha256.clone(), None)), cancel: op.cancel, collision: "PARTIAL_COLLISION", failure: "PUBLICATION_ARTIFACT_CHANGED", resume: None, hooks: Hooks { created: true, ..Default::default() } },
                     &mut |_, _, sha, st| {
                         ar.insert("destinationPartial".into(), artifact_metadata(part, &pn, ArtifactState::Writing, Some(st), Some(sha), 0, Some(journal_mark(0, sha))));
                         persist(op, Snap::new(pr, ar).step("separate-partial-writing").artifact(Some(art)))

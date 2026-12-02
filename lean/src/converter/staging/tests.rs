@@ -742,13 +742,13 @@ fn replace_over_original_names_the_name_that_is_no_longer_the_original() {
     // the backup name is a different file, not a second link of the original
     fs::write(&backup, &env.original).unwrap();
     let b = fs::metadata(&backup).unwrap();
-    let d = refusal(env.tx.replace_over_original(&cand, &env.source, &backup, &ec, false, &env.expected, None).err().expect("refused"));
+    let d = refusal(env.tx.replace_over_original("job", &cand, &env.source, &backup, &ec, false, &env.expected, None, &|_, _| Ok(())).err().expect("refused"));
     assert_eq!(d, format!("replace-over-original: replace-over before rename: backup name lstat: dev:ino {}:{} != {}:{}", b.dev(), b.ino(), env.expected.device, env.expected.inode));
     // a candidate whose recorded time is not its time now (identity-only)
     fs::remove_file(&backup).unwrap();
     fs::hard_link(&env.source, &backup).unwrap();
     let stale = Expected { mtime_ns: Some("11".into()), ..ec.clone() };
-    let d = refusal(env.tx.replace_over_original(&cand, &env.source, &backup, &stale, true, &env.expected, None).err().expect("refused"));
+    let d = refusal(env.tx.replace_over_original("job", &cand, &env.source, &backup, &stale, true, &env.expected, None, &|_, _| Ok(())).err().expect("refused"));
     assert!(d.starts_with("replace-over-original: replace-over candidate: identity-only: mtime_ns ") && d.ends_with(" != 11"), "{d}");
     assert_eq!(fs::read(&env.source).unwrap(), env.original, "nothing was replaced");
 }
@@ -930,7 +930,7 @@ fn readonly_publication_create_reports_permission_without_artifact_change() {
     let env = setup("readonly");
     fs::set_permissions(&env.footage,fs::Permissions::from_mode(0o555)).unwrap();
     let target=env.footage.join("candidate");
-    let error=env.tx.copy_exclusive(&env.artifact.path,&s(&target),CopyArgs {permissions:None,expected:Some((env.artifact.size,env.artifact.sha256.clone(),None)),cancel:None,collision:"REPLACEMENT_COLLISION",failure:"PUBLICATION_ARTIFACT_CHANGED",resume:None,hooks:Hooks::default()},&mut |_,_,_,_|Ok(())).err().unwrap();
+    let error=env.tx.copy_exclusive(&env.artifact.path,&s(&target),CopyArgs {access_from:None,expected:Some((env.artifact.size,env.artifact.sha256.clone(),None)),cancel:None,collision:"REPLACEMENT_COLLISION",failure:"PUBLICATION_ARTIFACT_CHANGED",resume:None,hooks:Hooks::default()},&mut |_,_,_,_|Ok(())).err().unwrap();
     assert_eq!(error.code,"FOLDER_NOT_WRITABLE","{error:?}");
     assert!(!target.exists());
     assert_eq!(fs::read(&env.source).unwrap(),env.original);
@@ -1052,6 +1052,28 @@ fn safety49_replacement_preserves_complete_access_mode() {
 }
 
 #[test]
+fn safety49_replacement_preserves_named_posix_acl() {
+    let env = setup("access-acl");
+    let mut acl = 2u32.to_le_bytes().to_vec(); // Linux POSIX ACL xattr format
+    for (tag, perm, id) in [(1u16, 6u16, u32::MAX), (2, 4, 12345), (4, 4, u32::MAX), (16, 4, u32::MAX), (32, 0, u32::MAX)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    let set = access::open(&env.source).unwrap();
+    let key = c"system.posix_acl_access".as_ptr();
+    let rc = unsafe { libc::fsetxattr(set.as_raw_fd(), key, acl.as_ptr().cast(), acl.len(), 0) };
+    if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EOPNOTSUPP) { return; }
+    assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+    drop(set);
+    env.tx.replace_original(&env.op(&env.recorder())).unwrap();
+    let after = access::open(&env.source).unwrap();
+    let mut saved = vec![0u8; acl.len()];
+    assert_eq!(unsafe { libc::fgetxattr(after.as_raw_fd(), key, saved.as_mut_ptr().cast(), saved.len()) }, acl.len() as isize);
+    assert_eq!(saved, acl);
+}
+
+#[test]
 fn safety49_reader_interrupted_link_pair_can_be_requeued() {
     let env = setup("reader-recovery");
     let rec = env.recorder();
@@ -1082,4 +1104,25 @@ fn safety49_failed_hardlink_is_not_a_filename_collision() {
     }), || env.tx.replace_original(&env.op(&env.recorder())));
     assert_eq!(r.unwrap_err().code, "REPLACEMENT_OWNERSHIP");
     assert_eq!(fs::read(&env.source).unwrap(), env.original);
+}
+
+#[test]
+fn safety49_disputed_exchange_recovery_retains_all_names() {
+    let env = setup("exchange-dispute");
+    let rec = env.recorder();
+    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    let mut paths = p.owned_paths;
+    paths.insert("replacementBackup".into(), p.backup.clone());
+    let mut arts = p.owned_artifacts;
+    fs::rename(&env.source, &p.backup).unwrap();
+    let bm = env.stat_meta(&p.backup, &p.backup_nonce, "owned", &env.expected.sha256);
+    arts.insert("replacementBackup".into(), bm);
+    fs::rename(env.candidate(), &env.source).unwrap();
+    fs::write(env.candidate(), b"unrecognized displaced file").unwrap();
+    let op = Op { action: Some("promote-candidate".into()), owned_paths: paths, owned_artifacts: arts, ..env.op(&rec) };
+    assert!(env.tx.recover_replacement(&op).is_err());
+    assert_eq!(fs::read(env.candidate()).unwrap(), b"unrecognized displaced file");
+    assert_eq!(fs::read(p.backup).unwrap(), env.original);
+    assert_eq!(fs::read(&env.source).unwrap(), env.conversion);
+    assert!(Path::new(&env.artifact.path).exists());
 }

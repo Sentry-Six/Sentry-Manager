@@ -70,7 +70,7 @@ impl Tx {
                 self.copy_exclusive(
                     &artifact.path,
                     target,
-                    CopyArgs { permissions: None, expected: Some((artifact.size, artifact.sha256.clone(), None)), cancel: op.cancel, collision: "PARTIAL_COLLISION", failure, resume: Some((&mc, &journal)), hooks: Hooks { created: false, pending: true, committed: true, reconciled: true } },
+                    CopyArgs { access_from: None, expected: Some((artifact.size, artifact.sha256.clone(), None)), cancel: op.cancel, collision: "PARTIAL_COLLISION", failure, resume: Some((&mc, &journal)), hooks: Hooks { created: false, pending: true, committed: true, reconciled: true } },
                     &mut |ev, size, sha, _| {
                         if ev == Event::ChunkPending {
                             let f = ar.get_mut(field).unwrap();
@@ -132,11 +132,37 @@ impl Tx {
         if persisted.is_some() && !arts.contains_key("publicationSnapshot") {
             return Err(txe("INVALID_PUBLICATION_ARTIFACT"));
         }
-        self.validate_publication(&artifact, Validate::Reconcile(&artifact))?;
         let pa = persisted.as_ref();
+        if matches!(action, "rollback-complete" | "restart-replacement") {
+            if !super::super::recovery::matches_content(&source, expected.size, &expected.sha256, op.cancel)?
+                || lstat_or_none(&backup)?.is_some()
+                || !self.find_quarantined(&backup, arts.get("replacementBackup"))?.is_empty() {
+                return Err(txe("MANUAL_INTERVENTION"));
+            }
+        }
+        self.validate_publication(&artifact, Validate::Reconcile(&artifact))?;
 
+        // A stopped exchange leaves the displaced original at both private names.
+        // All three records must agree before the extra name is released.
+        if action == "promote-candidate" && lstat_or_none(&source)?.is_some()
+            && lstat_or_none(&candidate)?.is_some() && lstat_or_none(&backup)?.is_some() {
+            let cm = arts.get("replacementCandidate").ok_or_else(|| txe("MANUAL_INTERVENTION"))?;
+            let bm = arts.get("replacementBackup").ok_or_else(|| txe("MANUAL_INTERVENTION"))?;
+            let displaced = exact_lstat(&candidate)?;
+            if matches_identity(Some(bm), &displaced) {
+                let original = bm.expected();
+                if original.size != expected.size || original.sha256 != expected.sha256
+                    || !matches!(owned::open_verified(Path::new(&source), &cm.expected(), false)?, owned::Opened::Verified(_, _)) {
+                    return Err(txe("MANUAL_INTERVENTION"));
+                }
+                self.finish_link_move(&candidate, &backup, &original, true)?;
+                BackupReceipt::record_displaced(&artifact, &backup, &bm.nonce, &original, None);
+                persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::CandidatePromoted).artifact(pa))?;
+                return Ok(Recovered::phase(ReplacementPhase::CandidatePromoted, paths, arts, vec![]));
+            }
+        }
         // A stop between linking the backup name and renaming the copy over the original.
-        let interrupted_link = pa.filter(|_| action == "backup-original").map(|a| (&expected, a));
+        let interrupted_link = pa.filter(|_| matches!(action, "backup-original" | "restore-backup")).map(|a| (&expected, a));
         if self.drop_backup_alias(&source, &backup, arts.get("replacementBackup"), interrupted_link)? || (action == "backup-original" && arts.get("replacementBackup")
             .map(|bm| self.drop_split_backup(&source, &backup, bm, &expected)).transpose()?.unwrap_or(false)) {
             if let Some(b) = arts.get("replacementBackup").cloned() {
@@ -161,6 +187,7 @@ impl Tx {
 
         match action {
             "backup-original" => {
+                self.check_journal_space(&job)?;
                 if lstat_or_none(&backup)?.is_some() {
                     return Err(txe("MANUAL_INTERVENTION"));
                 }
@@ -184,12 +211,15 @@ impl Tx {
                 let withdrawn = |file: Option<&File>| BackupReceipt::record_displaced(&artifact, &backup, &backup_nonce, &original, file);
                 if arts.contains_key("replacementCandidate") {
                     self.complete_recovered_copy(op, &artifact, &candidate, "replacementCandidate", "recovery-candidate", &paths, &mut arts, "PUBLICATION_ARTIFACT_CHANGED")?;
+                    access::copy(&access::open(&source)?, &access::open(&candidate)?)?;
                     if self.link_backup_aside(&source, &backup, &expected, Some(&record_link))? {
                         let linked = exact_lstat(&backup)?;
                         let n = arts["replacementBackup"].nonce.clone();
                         arts.insert("replacementBackup".into(), artifact_metadata(&backup, &n, ArtifactState::Owned, Some(&linked), Some(&expected.sha256), expected.size, None));
-                        persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::OriginalBackedUp).artifact(pa))?;
-                        if let Err(e) = self.replace_over_original(&candidate, &source, &backup, &arts["replacementCandidate"].expected(), false, &expected, Some(&|| withdrawn(None))) {
+                        let record = |method: &str, dispute: Option<&str>| persist(op, Snap::new(&paths, &arts)
+                            .phase(ReplacementPhase::OriginalBackedUp).artifact(pa).method(method, dispute));
+                        if let Err(e) = self.replace_over_original(&job, &candidate, &source, &backup, &arts["replacementCandidate"].expected(), false, &expected, Some(&|| withdrawn(None)), &record) {
+                            if e.code == "MANUAL_INTERVENTION" { return Err(e); }
                             if self.drop_backup_alias(&source, &backup, arts.get("replacementBackup"), None).unwrap_or(false) {
                                 let n = arts["replacementBackup"].nonce.clone();
                                 arts.insert("replacementBackup".into(), artifact_metadata(&backup, &n, ArtifactState::Intent, None, None, 0, None));
@@ -202,6 +232,7 @@ impl Tx {
                     }
                 }
                 let links = owned::MoveLinks::Original { linked: Some(&record_link), withdrawn: Some(&|file| withdrawn(Some(file))) };
+                self.check_journal_space(&job)?;
                 let (_, removed) = self.promote_with_links(&source, &backup, "REPLACEMENT_COLLISION", Some(&original), true, false, links)?;
                 let o = self.inspect_exact_file(&backup, op.cancel, "REPLACEMENT_FAILED")?;
                 if o.size != expected.size || o.sha256 != expected.sha256 { return Err(txe("REPLACEMENT_FAILED")); }
@@ -223,6 +254,7 @@ impl Tx {
                 } else {
                     self.complete_recovered_copy(op, &artifact, &candidate, "replacementCandidate", "recovery-candidate", &paths, &mut arts, "PUBLICATION_ARTIFACT_CHANGED")?;
                 }
+                access::check(&access::open(&backup)?, &access::open(&candidate)?)?;
                 persist(op, Snap::new(&paths, &arts).step("recovery-promotion-intent").artifact(pa))?;
                 let ec = arts["replacementCandidate"].expected();
                 let removed = if linked {
@@ -230,6 +262,12 @@ impl Tx {
                     true
                 } else {
                     self.before_replace(&source, &source_root, &expected, &job, &item)?;
+                    if let Err(error) = self.check_journal_space(&job) {
+                        // The previous intent moved the original aside. Put it back before pausing.
+                        let rollback = self.rollback_op(op, &source, &source_root, &paths, &arts, &artifact);
+                        self.rollback_replacement(&rollback)?;
+                        return Err(error);
+                    }
                     self.promote_replacement_candidate(&candidate, &source, &ec, false)?
                 };
                 if !removed {
@@ -333,6 +371,9 @@ impl Tx {
                 Ok(Recovered::phase(ReplacementPhase::BackupRestored, paths, arts, pending))
             }
             "finish-replacement" => {
+                if !super::super::recovery::matches_digest(&source, &artifact, op.cancel)? {
+                    return Err(txe("MANUAL_INTERVENTION"));
+                }
                 self.validate_readable(&source, &artifact, op.verify_readable, "FINAL_VALIDATION_FAILED")?;
                 persist(op, Snap::new(&paths, &arts).step("recovery-finish-cleanup-intent").artifact(pa))?;
                 let mut pending = vec![];
