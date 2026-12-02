@@ -112,7 +112,14 @@ impl CheckedMounts {
             let b = folder.join("candidate");
             let first = create(&a, &tokens[0]).map_err(|_| CHECK)?;
             let second = create(&b, &tokens[1]).map_err(|_| CHECK)?;
-            Ok(owned::exchange(&a, &b).is_ok() && verified(&a, &second, 1) && verified(&b, &first, 1))
+            // The actual operation must retain a second name for the original.
+            // A mount that only supports no-replace moves uses the move-aside path.
+            let backup = folder.join("backup");
+            if owned::test_hook("probe-link", &a, &backup).and_then(|_| fs::hard_link(&a, &backup)).is_err() {
+                return Ok(false);
+            }
+            Ok(verified(&backup, &first, 2) && owned::exchange(&a, &b).is_ok()
+                && verified(&a, &second, 1) && verified(&b, &first, 2) && verified(&backup, &first, 2))
         }) else { return false };
         if super::mount_place::mnt_id(&fd_path(&pin)) != Some(id) || super::mount_place::mnt_id(dir) != Some(id) { return false; }
         let mut entries = self.1.lock().unwrap();

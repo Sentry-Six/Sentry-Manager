@@ -391,6 +391,7 @@ fn network_share_without_hard_links_uses_proved_no_replace() {
     let job = converter.service.when_idle(&id).unwrap();
     assert!(seen.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(job["items"][0]["state"], "completed", "{job}");
+    assert_eq!(job["items"][0]["replacementMethod"], "move-aside");
     assert_eq!(job["folderWarning"]["storage"]["blocked"], false);
     assert_eq!(codec_of(&clip), "hevc");
     assert!(leftovers(&base).is_empty());
