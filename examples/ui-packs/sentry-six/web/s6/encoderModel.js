@@ -89,26 +89,6 @@ export function discoveryIssueText(issues) {
   if (!issues?.count) return '';
   return `${issues.count.toLocaleString()} paths could not be read during discovery: ${(issues.examples || []).join('; ')}. The next run tries them again.`;
 }
-export function folderAccessText(report, blocked) {
-  if (!report) return '';
-  if (report.storage?.blocked) return report.storage.message;
-  if (!blocked && !report.readOnlyCount) return report.storage?.message || '';
-  const examples = (report.roots || []).flatMap((r) => (r.examples || []).map((e) =>
-    `${e.folder} (owner uid/gid ${e.ownerUid}/${e.ownerGid}, mode ${e.mode})`));
-  const count = report.readOnlyCount || 0;
-  const newest = report.newestFolder ? ` (newest: ${report.newestFolder})` : '';
-  const folders = count ? `${count.toLocaleString()} ${count === 1 ? 'folder is' : 'folders are'} read-only${newest}.` : '';
-  const action = blocked ? 'Shrinking is blocked. Fix folder access to continue.'
-    : 'Fix folder permissions. Shrinking will pause when only clips in read-only folders remain.';
-  return [report.storage?.message, folders, action, ...examples, report.hint].filter(Boolean).join(' ');
-}
-
-export function folderNotice(job, source) {
-  const report = job ? job.folderWarning || job.permissionBlock : source?.folderAccess;
-  const blocked = report?.storage?.blocked === true || (job ? job.state === 'paused' && Boolean(job.permissionBlock) : source?.blocked === true);
-  return { blocked, storage: report?.storage, text: folderAccessText(report, blocked) };
-}
-
 export function currentFailureExplained(job, snapshot) {
   if (!snapshot || job.externalId !== `converter:${snapshot.id}` || snapshot.failure) return false;
   const issues = clipFailures(snapshot);

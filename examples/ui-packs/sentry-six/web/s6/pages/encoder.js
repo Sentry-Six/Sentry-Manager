@@ -1,7 +1,8 @@
+import { folderNotice, folderControls } from '/web/folderWarning.js';
 import { esc, invoke as previewInvoke, api as previewApi, clientId, scope, sheet } from '../core.js';
 import { icon } from '../icons.js';
 import { size } from '../format.js';
-import { KEEP_CHIPS, LEVELS, fromSaved, toVehicleConfig, toAutoSettings, planSentence, scheduleText, nextCheckLabel, expertSummary, dayStates, levelOf, levelDevice, previewPercent, previewMeasured, previewSource, previewMegabytes, previewProgress, previewFailure, dayHeat, footageEstimate, nextAgingDay, catchUpProgress, speedStatus, speedEstimate, statusNoun, clipFailures, currentFailureExplained, currentRunSummary, folderNotice, folderAccessText, discoveryIssueText } from '../encoderModel.js';
+import { KEEP_CHIPS, LEVELS, fromSaved, toVehicleConfig, toAutoSettings, planSentence, scheduleText, nextCheckLabel, expertSummary, dayStates, levelOf, levelDevice, previewPercent, previewMeasured, previewSource, previewMegabytes, previewProgress, previewFailure, dayHeat, footageEstimate, nextAgingDay, catchUpProgress, speedStatus, speedEstimate, statusNoun, clipFailures, currentFailureExplained, currentRunSummary, discoveryIssueText } from '../encoderModel.js';
 import { onPreview, streamReady, follow, counts, ACTIVE, PAUSED, describe, applySnapshot, hardwareLabel } from '../convert.js';
 import { describeJob } from '../jobs.js';
 
@@ -15,6 +16,7 @@ const STEPS = ['Newest footage', 'Space saving', 'Schedule', 'Review'];
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const SCHEDULES = { night: 'Every night', week: 'Once a week', month: 'Once a month', asap: 'As clips age' };
 const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+const footageToday = zone => new Intl.DateTimeFormat('en-CA', {timeZone:zone, year:'numeric', month:'2-digit', day:'2-digit'}).format(new Date());
 const rootOf = (vehicle) => vehicle.studioRoot || vehicle.root;
 function openExpert() {
   const expert = document.getElementById('encoder-expert');
@@ -69,12 +71,13 @@ async function renderStatus(mount, ctx, initial, show) {
       <details class="encoder-kept encoder-estimate-note" data-kept hidden><summary data-kept-summary></summary><ul data-kept-reasons></ul><button type="button" data-see-clips aria-haspopup="dialog">See clips</button></details>
       <p class="encoder-estimate-note" data-gpu-retrying hidden role="status"></p>
     </section>
-    <section class="card" data-folder-block hidden><h3 data-folder-heading></h3><p data-folder-reason></p><button type="button" data-folder-check>Check again</button></section>
+    <section class="card" data-folder-block hidden><h3 data-folder-heading></h3><p data-folder-reason></p><button type="button" data-folder-check>Check again</button><div data-folder-controls></div></section>
     <section class="card encoder-catchup" data-catchup hidden aria-labelledby="encoder-catchup-heading"><div class="encoder-catchup-header"><h3 id="encoder-catchup-heading">Catching up on older footage</h3><button type="button" data-job-command hidden>Pause</button></div><div data-catchup-progress></div><small data-pause-hint>Pause holds until you press Resume.</small></section>
     <section class="card encoder-speed" aria-labelledby="encoder-speed-heading"><div class="encoder-catchup-header"><h3 id="encoder-speed-heading">Speed test</h3><button type="button" data-speed-test>Test again</button></div><p data-speed-summary role="status"></p><p data-speed-current hidden></p><button type="button" data-speed-apply hidden>Use these settings</button><small>Runs now if shrinking is paused, otherwise when the current shrinking run is paused or finished.</small></section>
     <section class="card"><h3>Coming up</h3><div class="encoder-review" data-coming-up></div><p class="encoder-estimate-note" data-next-work></p><small>Check times shown in ${esc(zone)}. Footage dates use ${esc(vehicle.timezone)}.</small></section>
     <section class="card encoder-problems" data-problems hidden aria-labelledby="encoder-problems-heading"><h3 id="encoder-problems-heading">Needs attention</h3><div data-problem-list role="status"></div><div class="form-actions"><button type="button" data-retry-temporary hidden>Retry clips that failed for temporary reasons</button><button type="button" data-refresh>Check again</button><a class="btn" href="#/activity">Activity</a><button type="button" data-problem-expert>Open Expert</button></div></section>
   </div>`;
+  const folderUI = folderControls(mount.querySelector('[data-folder-controls]'), esc, sheet);
   const update = (selector, html, parent = mount) => {
     const el = parent.querySelector(selector);
     if (el.innerHTML !== html) el.innerHTML = html;
@@ -152,7 +155,7 @@ async function renderStatus(mount, ctx, initial, show) {
       problems.push(`The footage share is offline or cannot be reached. ${share?.lastError || 'Check its connection; your originals stay where they are.'}`);
     if (sourceError && !['PATH_UNAVAILABLE', 'SOURCE_UNAVAILABLE', 'FOLDERS_NOT_WRITABLE', 'REPLACEMENT_STORAGE_UNSAFE'].includes(sourceError)) problems.push(describe({ code: sourceError }));
     const issues = clipFailures(current);
-    const folders = folderNotice(current && ACTIVE.has(current.state) ? current : null, status.sources?.[root]);
+    const folders = folderNotice(current && ACTIVE.has(current.state) ? current : null, status.sources?.[root], footageToday(vehicle.timezone));
     const runSummary = currentRunSummary(current, issues);
     update('[data-current-run]', esc(runSummary));
     const discoveryText = discoveryIssueText(current?.discoveryIssues);
@@ -167,7 +170,8 @@ async function renderStatus(mount, ctx, initial, show) {
     update('.encoder-status-copy h2', esc(folders.storage?.blocked ? `${vehicle.name} needs a separate output folder.` : folders.blocked ? `${vehicle.name} is waiting for folder access.` : `${vehicle.name} is set. You can forget about it.`));
     update('[data-pause-hint]', folders.blocked && !folders.storage?.blocked ? 'After fixing permissions, press Check again. Shrinking can resume as soon as a remaining clip has writable folders.' : 'Pause holds until you press Resume.');
     mount.querySelector('[data-folder-block]').hidden = !folders.text;
-    update('[data-folder-heading]', folders.blocked ? 'Shrinking is blocked' : folders.storage ? 'How clips are saved' : 'Some folders are read-only');
+    update('[data-folder-heading]', esc(folders.title || (folders.blocked ? 'Shrinking is blocked' : 'How clips are saved')));
+    folderUI.update(folders);
     update('[data-folder-reason]', esc(folders.text));
     mount.querySelector('[data-folder-check]').disabled = busy;
     mount.querySelector('[data-gpu-retrying]').hidden = !issues.retrying;
@@ -300,7 +304,7 @@ async function renderStatus(mount, ctx, initial, show) {
     draw();
   }, ctx.scope);
   const timer = setInterval(load, 1500);
-  const cleanup = () => { stopped = true; clearInterval(timer); stop(); if (filesDialog?.open) filesDialog.close(); };
+  const cleanup = () => { stopped = true; folderUI.close(); clearInterval(timer); stop(); if (filesDialog?.open) filesDialog.close(); };
   ctx.scope.signal.addEventListener('abort', cleanup, { once: true });
   await load();
   return cleanup;
@@ -353,11 +357,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
   const choice = fromSaved(saved, auto.settings?.configs?.length ? auto.settings : undefined);
   const { days, total } = await api(`/api/vehicles/${encodeURIComponent(vehicle.id)}/days?limit=400`);
   if (!ctx.alive()) return;
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: vehicle.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts(new Date());
-  const part = (type) => parts.find((p) => p.type === type).value;
-  const today = `${part('year')}-${part('month')}-${part('day')}`;
+  const today = footageToday(vehicle.timezone);
   const currentMonth = today.slice(0, 7) + '-01';
   let month = new Date(currentMonth + 'T00:00:00Z');
   let step = editing ? 4 : 1;
@@ -437,7 +437,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
       <label class="encoder-switch encoder-ack"><input class="toggle-switch" type="checkbox" role="switch" data-ack required><span><b>Replace the originals with the smaller copies</b><small>Needed to free space. Each copy is checked against the original before the original is replaced.</small></span></label>
       <p class="encoder-callout encoder-info">${icon('info')}<span>Footage settings are saved for ${esc(vehicle.name)} only. Other vehicles keep their own; the schedule is shared. You can change anything later, or flip Expert for every detail.</span></p>
       <div class="encoder-callout" data-replacement hidden></div>
-      <div data-setup-folders hidden><p data-setup-folder-reason></p><button type="button" data-setup-folder-check>Check again</button></div>
+      <div data-setup-folders hidden><h3 data-setup-folder-title></h3><p data-setup-folder-reason></p><button type="button" data-setup-folder-check>Check again</button><div data-folder-controls></div></div>
       <p class="encoder-problem" data-save-error role="alert" hidden></p>
     </section>
     <footer class="encoder-foot"><button type="button" data-back disabled>Back</button><button type="button" class="primary" data-continue>Continue</button><button type="button" class="primary" data-save hidden>Turn on automatic shrinking</button><button type="button" data-review-expert hidden>Open Expert</button></footer>
@@ -472,6 +472,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
     return choice.keep == null ? 'No footage is waiting to be shrunk yet.'
       : `Nothing older than the last ${choice.keep} ${choice.keep === 1 ? 'day' : 'days'} is waiting to be shrunk yet.`;
   }
+  const folderUI = folderControls(mount.querySelector('[data-folder-controls]'), esc, sheet);
   let folderReport = null, checkingFolders = false, foldersChecked = false, folderCheckId = 0;
   async function checkFolders() {
     if (!ctx.alive()) return;
@@ -524,7 +525,10 @@ async function renderWizard(mount, ctx, auto, editing, show) {
     const button = mount.querySelector('[data-save]');
     button.hidden = step !== 4 || replacementUnavailable || expertOnly;
     button.disabled = !acknowledged || !capabilitiesReady || saving || !foldersChecked || checkingFolders || !!folderReport?.startBlocked;
-    const folderText = folderAccessText(folderReport, folderReport?.startBlocked);
+    const folders = folderNotice(null, {folderAccess:folderReport, blocked:folderReport?.startBlocked}, today);
+    const folderText = folders.text;
+    mount.querySelector('[data-setup-folder-title]').textContent = folders.title || '';
+    folderUI.update(folders);
     mount.querySelector('[data-setup-folders]').hidden = !folderText && foldersChecked;
     mount.querySelector('[data-setup-folder-reason]').textContent = checkingFolders ? 'Checking the footage folders…' : folderText || 'Check folder permissions before starting.';
     mount.querySelector('[data-setup-folder-check]').disabled = checkingFolders;
@@ -921,6 +925,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
   });
   if (editing) showStep();
   return () => {
+    folderUI.close();
     cancelPreview();
     phoneCalendar.removeEventListener('change', resizeCalendar);
     window.removeEventListener('pagehide', onPageHide);

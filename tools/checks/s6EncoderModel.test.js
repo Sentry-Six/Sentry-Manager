@@ -11,7 +11,9 @@ before(async () => {
   // unchanged, without Node's module-type warning or a new package scope.
   const source = readFileSync(path.resolve(__dirname,
     '../../examples/ui-packs/sentry-six/web/s6/encoderModel.js'));
-  model = await import('data:text/javascript;base64,' + source.toString('base64'));
+  const folders = readFileSync(path.resolve(__dirname, '../../web/folderWarning.js'));
+  model = {...await import('data:text/javascript;base64,' + source.toString('base64')),
+    ...await import('data:text/javascript;base64,' + folders.toString('base64'))};
 });
 
 const vehicle = { root: '/footage/car-a', timezone: 'America/New_York' };
@@ -742,15 +744,56 @@ test('folder warnings keep shrinking active until a job or a source permission c
   const source = { blocked: true, folderAccess: report };
   const warning = folderNotice({ state: 'encoding', folderWarning: report }, source);
   assert.equal(warning.blocked, false, 'the live job supersedes a stale blocked start');
-  for (const text of [/newest.*2026-11-27/i, /7 folders/i, /0\/0/, /0755/, /99\/100/, /permissions/i]) {
-    assert.match(warning.text, text);
-  }
-  assert.doesNotMatch(warning.text, /shrinking is blocked|waiting for folder access/i);
-  assert.equal(folderNotice(null, { blocked: false, folderAccess: report }).blocked, false);
-  assert.match(folderNotice(null, { blocked: false, folderAccess: report }).text, /read-only/i);
+  assert.match(warning.title, /7 folders can't be shrunk yet/);
+  assert.match(warning.text, /Everything else keeps going/);
+  assert.doesNotMatch(warning.text, /0755|RecentClips/);
+  assert.equal(warning.groups[0].items[0].label, 'Nov 27');
+  assert.equal(warning.shown, 1);
   for (const notice of [folderNotice({ state: 'paused', permissionBlock: report }, {}), folderNotice(null, source)]) {
     assert.equal(notice.blocked, true);
-    assert.match(notice.text, /shrinking is blocked/i);
+    assert.doesNotMatch(notice.text, /Everything else keeps going/);
   }
   assert.equal(folderNotice({ state: 'encoding' }, source).text, '');
+});
+
+test('folder card groups and dates use the footage clock and only call a complete recent set new', () => {
+  const root = '/cam', folders = ['RecentClips/2026-12-01','SavedClips/2026-12-01_18-20-12','odd'].map(p => ({folder:root+'/'+p}));
+  const notice = (items) => model.folderNotice(null, {folderAccess:{readOnlyCount:items.length, roots:[{root, folders:items}]}}, '2026-12-01');
+  assert.equal(notice([folders[1]]).title, "1 new folder can't be shrunk yet");
+  assert.equal(notice(folders).title, "3 folders can't be shrunk yet");
+  assert.deepEqual(notice(folders).groups.map(g => g.name), ['Saved','Recent','Other']);
+  assert.equal(notice(folders).groups[0].items[0].label, 'Dec 1 · 18:20:12');
+});
+
+test('fix guidance follows the observed host and share and quotes only named folders', () => {
+  const folder = "/cam/SavedClips/car's day";
+  const fix = (platform, filesystem='ext4', docker=true) => model.folderFix({
+    processUid:99, processGid:100, fixHost:{platform,docker,containerId:'0123456789ab'},
+    roots:[{root:'/cam',folders:[{folder,mode:'0555',filesystem,leaf:true}]}]});
+  for (const [platform, tip] of [['unraid',/Docker Safe New Perms/],['truenas',/dataset/i],
+    ['synology',/File Station/],['qnap',/File Station/],['docker-desktop',/sharing/i],['unknown',/permissions/i]]) {
+    assert.match(fix(platform).steps.join(' '), tip);
+  }
+  assert.match(fix('linux').command, /docker exec -u 0 0123456789ab chown -R 99:100/);
+  assert.ok(fix('linux').command.includes("'"+folder.replaceAll("'", "'\\''")+"'"));
+  assert.match(fix('linux').command, /chmod/);
+  assert.equal(fix('linux').copyLabel, 'Copy');
+  assert.doesNotMatch(fix('linux','ext4',false).command, /docker exec/);
+  for (const fs of ['nfs4','cifs']) {
+    assert.match(fix('linux',fs).steps.join(' '), /NAS/);
+    assert.equal(fix('linux',fs).command, '');
+  }
+});
+
+test('fix commands stay inside the reported root and respect mount limits', () => {
+  const root = '/cam';
+  const fix = (folder, extra={}, host={docker:true}) => model.folderFix({
+    processUid:1000, processGid:1000, fixHost:host,
+    roots:[{root,folders:[{folder,mode:'0755',filesystem:'ext4',...extra}]}]});
+  assert.match(fix(root).command, /^docker exec -u 0 YOUR_CONTAINER chown 1000:1000 -- '\/cam'$/);
+  assert.match(fix(root).steps.join(' '), /Replace YOUR_CONTAINER/);
+  for (const path of ['/cam-old/one','/cam/../else','/','/var']) assert.equal(fix(path).command, '');
+  assert.equal(fix('/cam/one',{mountReadOnly:true}).command, '');
+  assert.equal(fix('/cam/one',{}, {containerized:true,docker:false}).command, '');
+  assert.doesNotMatch(fix('/cam/one',{filesystem:'cifs'}).steps.join(' '), /rsync/);
 });

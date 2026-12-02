@@ -213,6 +213,11 @@
 .ve-order li span{flex:1;min-width:8em}
 .ve-error{color:#e5484d;margin:0}
 .ve-line{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;font-size:.92em;min-width:0}
+.ve-folder-warning{flex-basis:100%;min-width:0;overflow-wrap:anywhere}
+.ve-folder-warning .folder-pills{display:flex;gap:.75em;flex-wrap:wrap}
+.ve-folder-warning .folder-list{max-height:40vh;overflow:auto}
+.ve-folder-warning pre{white-space:pre-wrap;max-height:24vh;overflow:auto}
+.ve-folder-warning details{margin:.5em 0}
 .ve-line b{overflow-wrap:anywhere}
 @media (max-width:560px){.ve-rows{grid-template-columns:1fr;gap:2px}.ve-rows dd{margin-bottom:8px}}
 `;
@@ -499,12 +504,25 @@
     let state = opts.state;
     if (!state) { try { state = await invoke('getAuto'); } catch (_) { state = null; } }
     if (line.dataset.folder !== (opts.folder || '')) return line; // picked another meanwhile
+    const source = state?.status?.sources?.[opts.folder];
+    const warning = source?.folderAccess ? await import('/web/folderWarning.js') : null;
+    if (line.dataset.folder !== (opts.folder || '')) return line;
     const entry = state && opts.folder ? savedFor(state, opts.folder) : null;
     const name = esc(opts.name || 'This vehicle');
     const link = opts.href ? `<a href="${esc(opts.href)}"${opts.target ? ` target="${esc(opts.target)}"` : ''}>Encoding per vehicle</a>` : '';
     line.innerHTML = entry
       ? `<span>${name} saved settings: <b>${esc(summary(entry.config))}</b>${entry.automatic ? ' (automatic on)' : ''}</span><button type="button" class="${k.btn}" data-ve-load>Load these</button>${link}`
       : `<span>${name} has no saved encoding settings — this form is used.</span>${link}`;
+    if (warning) {
+      const notice = warning.folderNotice(null, source);
+      if (notice.text) {
+        const card = line.ownerDocument.createElement('section');
+        card.className = k.card + ' ve-folder-warning';
+        card.innerHTML = '<h3>' + esc(notice.title || 'Folder access') + '</h3><p>' + esc(notice.text) + '</p><div></div>';
+        warning.folderControls(card.lastElementChild, esc).update(notice);
+        line.append(card);
+      }
+    }
     line.querySelector('[data-ve-load]')?.addEventListener('click', () => opts.onLoad?.(JSON.parse(JSON.stringify(entry.config))));
     return line;
   }
