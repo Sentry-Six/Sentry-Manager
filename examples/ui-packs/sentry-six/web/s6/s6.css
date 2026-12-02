@@ -3681,7 +3681,10 @@ dialog {
 .folder-pills b { color:var(--warn); margin-left:3px; }
 .folder-actions details { min-width:0; }
 .folder-actions summary { cursor:pointer; }
-.folder-fix[open] { flex-basis:100%; }
+.folder-fix { flex-basis:100%; min-width:0; }
+.folder-fix[hidden] { display:none; }
+.folder-fix > p { margin:0 0 8px; }
+[data-fix-toggle][aria-expanded=true] { background:rgba(255,255,255,.12); }
 .folder-fix pre { white-space:pre; max-height:24vh; overflow:auto; overscroll-behavior:contain; }
 .folder-fix [role=status] { margin-inline-start:8px; }
 .folder-sheet { min-width:0; }
@@ -3693,5 +3696,5 @@ dialog {
 :is([data-folder-block],[data-setup-folders]) > :is(h3,p),
 [data-folder-controls] > :is(.folder-pills,p) { flex-basis:100%; margin:0; }
 [data-folder-controls]:has(.folder-pills), [data-folder-controls] .folder-actions { display:contents; }
-:is([data-folder-check],[data-setup-folder-check]), [data-see-folders], .folder-fix { order:1; }
-.folder-actions .folder-fix > summary { padding:.35em .7em; border:1px solid var(--border); border-radius:8px; }
+:is([data-folder-check],[data-setup-folder-check]), [data-see-folders], [data-fix-toggle] { order:1; }
+.folder-fix { order:2; }

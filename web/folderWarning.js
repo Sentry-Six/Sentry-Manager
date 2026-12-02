@@ -61,7 +61,7 @@ export function folderFix(report) {
   const uid = report.processUid, gid = report.processGid, owner = `${uid}:${gid}`;
   const identityKnown = [uid,gid].every(id => Number.isSafeInteger(id) && id >= 0);
   let network = false;
-  const container = /^[a-f0-9]{12,64}$/.test(host?.containerId) ? host.containerId : 'YOUR_CONTAINER';
+  const container = /^[a-f0-9]{12,64}$/.test(host?.containerId) ? host.containerId.slice(0, 12) : 'YOUR_CONTAINER';
   const prefix = host?.docker ? `docker exec -u 0 ${container} ` : 'sudo ';
   for (const root of report.roots || []) {
     for (const entry of root.folders || root.examples || []) {
@@ -95,6 +95,8 @@ export function folderFix(report) {
     return [prefix + action + ' --' + args];
   };
   const commands = [...run('chown -R ' + owner, recursive), ...run('chown ' + owner, single), ...run('chmod u+wx', chmod)];
+  // A warning saved by an older build has no machine details; the next folder check adds them.
+  if (!host) steps.add('The exact steps for this machine appear after the next folder check, within a few minutes.');
   if (commands.length) {
     steps.add(host.docker ? 'Run this in a shell on the computer that runs Docker.' : 'Run this on the computer that runs the app.');
     if (host.platform === 'docker-desktop') steps.add('On Windows, use a WSL shell with access to Docker.');
@@ -109,7 +111,8 @@ export function folderFix(report) {
 
 // The host supplies its sheet opener and escaping helper. Other shells use native disclosures.
 export function folderControls(host, esc, openSheet) {
-  let previous = '', dialog;
+  let previous = '', dialog, fixOpen = false;
+  const panelId = 'folder-fix-' + Math.random().toString(36).slice(2, 10);
   function close() { if (dialog?.open) dialog.close(); }
   function update(notice) {
     const key = JSON.stringify([notice.title, notice.report, !!notice.groups]);
@@ -125,11 +128,21 @@ export function folderControls(host, esc, openSheet) {
       `<li><details><summary>${esc(e.label)}</summary><small>${esc([e.role, e.relative].filter(Boolean).join(' · '))}<br>Owner ${esc(e.ownerUid ?? '?')}:${esc(e.ownerGid ?? '?')} · Mode ${esc(e.mode || '?')} · App ${esc(report.processUid ?? '?')}:${esc(report.processGid ?? '?')}</small></details></li>`).join('')}</ul></section>`).join('');
     const partial = shown < count ? `<p>Showing ${shown} of ${count} folders. Check again to refresh the list.</p>` : '';
     const inventory = `${partial}<div class="folder-list" tabindex="0" role="region" aria-label="Folders by footage group">${list}</div>`;
-    host.innerHTML = `<div class="folder-pills">${pills}${notice.newest ? '<span>Newest: ' + esc(notice.newest) + '</span>' : ''}</div>${partial}
+    const fixBody = fix.steps.map(s => '<p>' + esc(s) + '</p>').join('') +
+      (fix.command ? '<pre><code>' + esc(fix.command) + '</code></pre><button type="button" data-copy-folders>' + fix.copyLabel + '</button><small role="status"></small>' : '') +
+      fix.notes.map(s => '<p><small>' + esc(s) + '</small></p>').join('');
+    // With a sheet host, How to fix is a plain button in the button row and its steps open in a panel below it.
+    const fixToggle = openSheet
+      ? `<button type="button" data-fix-toggle aria-expanded="${fixOpen}" aria-controls="${panelId}">How to fix</button>`
+      : '<details class="folder-fix"><summary>How to fix</summary>' + fixBody + '</details>';
+    host.innerHTML = `<div class="folder-pills">${pills}${notice.newest ? '<span>Newest: ' + esc(notice.newest) + '</span>' : ''}</div>
       <div class="folder-actions">${openSheet ? '<button type="button" aria-haspopup="dialog" data-see-folders>See folders</button>' : '<details><summary>See folders</summary>' + inventory + '</details>'}
-      <details class="folder-fix"><summary>How to fix</summary>${fix.steps.map(s => '<p>' + esc(s) + '</p>').join('')}
-      ${fix.command ? '<pre><code>' + esc(fix.command) + '</code></pre><button type="button" data-copy-folders>' + fix.copyLabel + '</button><small role="status"></small>' : ''}
-      ${fix.notes.map(s => '<p><small>' + esc(s) + '</small></p>').join('')}</details></div>`;
+      ${fixToggle}</div>${openSheet ? `<div class="folder-fix" id="${panelId}" data-fix-panel${fixOpen ? '' : ' hidden'}>${fixBody}</div>` : ''}`;
+    host.querySelector('[data-fix-toggle]')?.addEventListener('click', event => {
+      fixOpen = !fixOpen;
+      event.currentTarget.setAttribute('aria-expanded', String(fixOpen));
+      host.querySelector('[data-fix-panel]').hidden = !fixOpen;
+    });
     host.querySelector('[data-see-folders]')?.addEventListener('click', event => {
       const content = host.ownerDocument.createElement('div');
       content.className = 'folder-sheet';

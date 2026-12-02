@@ -814,3 +814,14 @@ test('fix commands stay inside the reported root and respect mount limits', () =
   assert.equal(fix('/cam/one',{}, {containerized:true,docker:false}).command, '');
   assert.doesNotMatch(fix("/cam/one",{filesystem:"cifs"}).notes.join(" "), /rsync/);
 });
+
+test('a warning saved by an older build explains when the exact steps appear', () => {
+  const fix = model.folderFix({processUid:99, processGid:100, roots:[{root:'/cam',
+    examples:[{folder:'/cam/SentryClips/2026-12-01_18-20-12', ownerUid:0, ownerGid:0, mode:'0755'}]}]});
+  assert.equal(fix.command, '');
+  assert.match(fix.steps.join(' '), /next folder check/);
+  const full = model.folderFix({processUid:99, processGid:100, fixHost:{platform:'unraid', docker:true, containerId:'5be4f0582f28'+'a'.repeat(52)},
+    roots:[{root:'/cam', folders:[{folder:'/cam/RecentClips/2026-12-01', mode:'0755', filesystem:'fuse.shfs', leaf:true}]}]});
+  assert.equal(full.command, "docker exec -u 0 5be4f0582f28 chown -R 99:100 -- '/cam/RecentClips/2026-12-01'");
+  assert.doesNotMatch(full.steps.join(' '), /next folder check/);
+});
