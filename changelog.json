@@ -1,8 +1,32 @@
 {
   "versions": [
     {
-      "version": "2026.12-ui-polish-2",
+      "version": "2026.12-folder-card",
       "build": "next",
+      "date": "2026-12-02",
+      "title": "Clearer folder permission warnings",
+      "changes": [
+        {
+          "type": "improvement",
+          "description": "The read-only folders warning is short now: a count for Saved, Sentry and Recent, the newest folder, and buttons to see the folders or how to fix them."
+        },
+        {
+          "type": "improvement",
+          "description": "See folders opens a scrolling list grouped by footage type, with plain dates. Owner and permission details are one tap away."
+        },
+        {
+          "type": "improvement",
+          "description": "How to fix shows steps for the system the Manager runs on, such as Unraid, TrueNAS, Synology, QNAP, Docker Desktop or a network share, with a command you can copy."
+        },
+        {
+          "type": "fix",
+          "description": "Network shares (NFS and SMB) get NAS instructions instead of a command that would not work there."
+        }
+      ]
+    },
+    {
+      "version": "2026.12-ui-polish-2",
+      "build": 40,
       "date": "2026-12-02",
       "title": "More interface fixes",
       "changes": [
