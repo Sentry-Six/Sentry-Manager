@@ -105,7 +105,7 @@ impl From<staging::TxError> for Fail {
             valid_final: e.valid_final.map(|b| *b),
             rolled_back: e.rolled_back.is_some(),
             cleanup_pending: e.cleanup_pending,
-            detail: e.detail,
+            detail: e.detail.or_else(|| matches!(e.code.as_str(), "JOURNAL_SPACE_LOW" | "SOURCE_ACCESS_CHANGED" | "REPLACEMENT_OWNERSHIP").then(|| e.message.to_string())),
             ..Default::default()
         }
     }
@@ -240,7 +240,7 @@ pub fn note_backup_cleanup(job: &str, rel_dir: &str, name: &str, o: &super::left
     }
     let c = map.entry(job.to_string()).or_default();
     match o {
-        Outcome::Removed | Outcome::RemovedCopy(_) | Outcome::RemovedExtra(_) => c.removed += 1,
+        Outcome::Removed | Outcome::RemovedExtra(_) => c.removed += 1,
         Outcome::Restored => c.restored += 1,
         Outcome::Binned { .. } => c.binned += 1,
         Outcome::Kept(why) => {
@@ -1205,6 +1205,17 @@ impl Service {
                 if let Some(p) = &phase {
                     changes.push(("replacementPhase", Some(p.clone().into())));
                 }
+                if snapshot.get("phase").is_some() {
+                    if let Some(a) = snapshot.get("publicationArtifact") {
+                        changes.push(("expectedOutput", Some(json!({"size": a["size"], "sha256": a["sha256"]}))));
+                    }
+                }
+                if let Some(dispute) = snapshot["itemFields"].get("replacementDispute") {
+                    changes.push(("replacementDispute", Some(dispute.clone())));
+                }
+                if let Some(method) = snapshot["itemFields"].get("replacementMethod") {
+                    changes.push(("replacementMethod", Some(method.clone())));
+                }
                 if let Some(e) = snapshot.get("itemFields").and_then(|f| f.get("expectedSource")) {
                     if super::jobstore::normalize::truthy(e) {
                         changes.push(("expectedSource", Some(e.clone())));
@@ -1572,6 +1583,10 @@ impl Service {
         if state != JobState::Paused && !pause_requested {
             return Err(service_error("JOB_NOT_PAUSED"));
         }
+        if rt.manifest().str("pauseReason") == Some("journal-space-low") {
+            self.0.o.staging.check_journal_space(id).map_err(Fail::from)?;
+            self.update(&rt, |_| Some(Patch::new().set("pauseReason", Value::Null)))?;
+        }
         self.prepare_folder_resume(&rt)?;
         if from == Some(JobState::Replacing) && !running {
             self.resolve_replacement_before_cancel(&rt, id, true)?;
@@ -1664,23 +1679,15 @@ impl Service {
     pub fn discard(&self, id: &str) -> SResult<Value> {
         self.mutate(|| {
             if let Some(rt) = self.runtime_of(id) {
-                {
-                    let mut s = rt.lock();
-                    s.cancel_requested = true;
-                    s.queue_closed = true;
-                }
-                rt.do_abort();
-                Self::wake_paused(&rt);
-                self.terminate_children(&rt);
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 let mut s = rt.lock();
                 while s.running && std::time::Instant::now() < deadline {
                     s = rt.cv.wait_timeout(s, std::time::Duration::from_millis(100)).unwrap().0;
                 }
-                drop(s);
-                self.0.jobs.lock().unwrap().remove(id);
+                if s.running { return Err(service_error("JOB_ACTIVE")); }
             }
             self.0.o.store.discard(id).map_err(Fail::from)?;
+            self.0.jobs.lock().unwrap().remove(id);
             self.emit_raw("discarded", id, None, vec![]);
             Ok(json!({ "jobId": id, "discarded": true }))
         })

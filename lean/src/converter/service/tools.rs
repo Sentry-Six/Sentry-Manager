@@ -121,7 +121,11 @@ pub fn parse_video_probe(r: &ProcResult) -> CResult<Inspected> {
         return Err(fail());
     }
     let parsed: Value = serde_json::from_str(&r.stdout).map_err(|_| fail())?;
-    let stream = parsed.get("streams").and_then(Value::as_array).filter(|s| s.len() == 1).map(|s| &s[0]);
+    let streams = parsed.get("streams").and_then(Value::as_array).ok_or_else(fail)?;
+    if streams.len() > 1 || streams.first().is_some_and(|s| s["codec_type"].as_str().is_some_and(|kind| kind != "video")) {
+        return Err(CError::new("SOURCE_EXTRA_TRACKS", "This clip has sound or other tracks the converter would drop."));
+    }
+    let stream = streams.first();
     let codec = match stream.and_then(|s| s.get("codec_name")).and_then(Value::as_str) {
         Some("h264") => "h264",
         Some("hevc") => "h265",
@@ -148,7 +152,7 @@ pub fn parse_video_probe(r: &ProcResult) -> CResult<Inspected> {
 }
 
 pub fn probe_args(source: &str) -> Vec<String> {
-    ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,duration,nb_frames:format=duration", "-of", "json", source].iter().map(|s| s.to_string()).collect()
+    ["-v", "error", "-show_streams", "-show_entries", "stream=codec_type,codec_name,duration,nb_frames:format=duration", "-of", "json", source].iter().map(|s| s.to_string()).collect()
 }
 
 /// createRecoveryInspector(manifest): the facts of the job's active clip.
@@ -199,6 +203,11 @@ pub fn inspect_recovery(m: &Manifest, cancel: &AtomicBool) -> CResult<Facts> {
         artifact: artifact.as_ref(),
     };
     let mut facts = recovery::inspect(&s, Some(cancel)).map_err(CError::from)?;
+    if replacing && artifact.is_none() && facts.source_exists {
+        if let Some(mark) = item.and_then(|i| i.get("expectedOutput")).and_then(|v| serde_json::from_value::<super::super::staging::Mark>(v.clone()).ok()) {
+            facts.final_valid = recovery::matches_content(&src, mark.size, &mark.sha256, Some(cancel))?;
+        }
+    }
     if copying && facts.partial_exists && facts.final_valid && !facts.partial_final_proven {
         if let (Some(partial), Some(dest), Some(a), Some(meta)) = (dp.as_deref(), separate_final.as_deref(), artifact.as_ref(),
             item.and_then(|i| i.get("ownedArtifacts")).and_then(|v| v.get("destinationPartial")).and_then(|v| serde_json::from_value(v.clone()).ok())) {
@@ -300,7 +309,7 @@ impl Tools for RealTools {
         let inspected = parse_video_probe(&probe).or_else(|e| {
             // A failed probe alone proves nothing. Inspect the original bytes
             // before identifying an unfinished source sample table.
-            if e.code=="SOURCE_TOO_SHORT" {return Err(e);}
+            if e.code=="SOURCE_TOO_SHORT" || kept_code(&e.code).is_some() {return Err(e);}
             if let Ok(bytes)=std::fs::read(source) { if let Err(defect)=timeline::extract(&bytes) {
                 let classified=source_defect(defect,&bytes); if kept_code(&classified.code).is_some(){return Err(classified);}
             }}
@@ -501,6 +510,9 @@ const KEPT_SOURCE_CODES: &[(&str, &str)] = &[
     ("SOURCE_NAL_BOUNDARY", "source-nal-boundary"),
     ("SOURCE_UNFINISHED_SAMPLE_TABLE", "source-unfinished-sample-table"),
     ("SOURCE_MIXED_VIDEO_SETTINGS", "source-mixed-video-settings"),
+    ("SOURCE_EXTRA_TRACKS", "source-extra-tracks"),
+    ("SOURCE_ACCESS_CHANGED", "source-access-changed"),
+    ("REPLACEMENT_OWNERSHIP", "replacement-ownership"),
 ];
 
 pub fn kept_code(code: &str) -> Option<&'static str> {

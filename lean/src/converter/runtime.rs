@@ -135,13 +135,12 @@ impl Converter {
             Some(h) => store.with_hooks(h),
             None => store,
         });
-        let staging = Arc::new(
-            Tx::new(
-                staging::Options { temp_root: temp_root.clone(), chunk_size: STAGING_CHUNK_BYTES, max_active_leases: super::contracts::CONCURRENCY_MAX as usize, before_replace_original: o.before_replace_original, replacement_free_space: None },
-                registry.clone(),
-            )
-            .map_err(|e| CError::new(&e.code, e.message))?,
-        );
+        let mut staging = Tx::new(
+            staging::Options { temp_root: temp_root.clone(), chunk_size: STAGING_CHUNK_BYTES, max_active_leases: super::contracts::CONCURRENCY_MAX as usize, before_replace_original: o.before_replace_original, replacement_free_space: None },
+            registry.clone(),
+        ).map_err(|e| CError::new(&e.code, e.message))?;
+        staging.journal_root = Some(jobs_root.clone());
+        let staging = Arc::new(staging);
         let planner = Arc::new(super::planner::Planner::new(super::process::BoundedRunner::host(), "linux", &o.ffmpeg));
         let planner_for_pictures: Arc<dyn super::devices::Encoders> = match &o.encoders {
             Some(e) => e.clone(),
@@ -271,9 +270,13 @@ impl Converter {
         if let Some(r) = &*started {
             return Ok(r.clone());
         }
-        let summaries = self.store.summaries()?;
-        self.sweep_unreferenced_snapshot_folders(&summaries);
-        self.service.sweep_terminal_leftovers(&summaries).map_err(|e| CError::new("RECOVERY_FAILED", e.to_string()))?;
+        let (summaries, complete) = self.store.startup_summaries()?;
+        if complete {
+            self.sweep_unreferenced_snapshot_folders(&summaries);
+            self.service.sweep_terminal_leftovers(&summaries).map_err(|e| CError::new("RECOVERY_FAILED", e.to_string()))?;
+        } else {
+            eprintln!("[CONVERTER] A job record could not be read. All startup cleanup was skipped to keep its recovery files.");
+        }
         let mut recovered = Vec::new();
         // (one job that cannot be recovered now, say its share is still reconnecting, does not hold
         // up the others or the converter: it is tried again in the background until it can be)
@@ -306,9 +309,11 @@ impl Converter {
         });
         // automatic conversion's settings and index before any automatic job resumes discovering
         self.auto.start();
-        sweep_empty_snapshot_folders(&self.service, &self.bench, &self.temp_path);
-        self.sweep_leftover_snapshot_folders(&summaries);
-        self.sweep_leftover_encodes(&summaries);
+        if complete {
+            sweep_empty_snapshot_folders(&self.service, &self.bench, &self.temp_path);
+            self.sweep_leftover_snapshot_folders(&summaries);
+            self.sweep_leftover_encodes(&summaries);
+        }
         *started = Some(recovered.clone());
         Ok(recovered)
     }
@@ -488,7 +493,7 @@ impl Converter {
 /// still holds a file
 pub fn sweep_empty_snapshot_folders(service: &Service, bench: &Bench, temp_path: &Path) {
     static SWEEPING: AtomicBool = AtomicBool::new(false);
-    if SWEEPING.swap(true, Ordering::SeqCst) {
+    if service.0.o.store.cleanup_held.load(Ordering::Acquire) || SWEEPING.swap(true, Ordering::SeqCst) {
         return;
     }
     if !(has_active_job(service, false) || bench.active()) {

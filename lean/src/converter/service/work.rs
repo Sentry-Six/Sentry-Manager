@@ -1817,6 +1817,7 @@ impl Service {
         completed.push(("ownedArtifacts", Some(Value::Object(leftover.arts.clone()))));
         completed.push(("publicationArtifact", leftover.publication.clone()));
         completed.push(("replacementPhase", None));
+        completed.push(("expectedOutput", None));
         completed.push(("failure", None));
         self.update(rt, |s| {
             let finished = merge(&s.item(&id).unwrap_or(Value::Null), &completed);
@@ -1900,7 +1901,7 @@ impl Service {
             eprintln!("[CONVERTER] Unexpected clip failure: {e:?}");
         }
         let ownership = Self::ownership_for(rt, item_id);
-        if ownership.as_ref().is_some_and(|o| o.paths.contains_key("replacementBackup")) || e.is("ROLLBACK_FAILED") || e.replacement_record_stale {
+        if ownership.as_ref().is_some_and(|o| o.paths.contains_key("replacementBackup")) || e.is("ROLLBACK_FAILED") || e.is("MANUAL_INTERVENTION") || e.replacement_record_stale {
             {
                 let mut s = rt.lock();
                 if !s.recovery_required {
@@ -1933,7 +1934,13 @@ impl Service {
             (s.recovery_required && s.recovery_item_id.as_deref() != Some(item_id), s.stop_requested, s.cancel_requested)
         };
         let memory_paused=e.is("GPU_MEMORY_PAUSED") && !cancel_requested && cleanup.cleaned;
-        let withdrawn = (e.is("NODE_WITHDRAWN") || memory_paused) && !cancel_requested && cleanup.cleaned;
+        let journal_paused = e.is("JOURNAL_SPACE_LOW") && !cancel_requested && cleanup.cleaned;
+        if journal_paused {
+            rt.lock().pause_requested = true;
+            self.update(rt, |_| Some(Patch::new().set("pauseReason", json!("journal-space-low"))))?;
+            log_line(format!("[CONVERTER] {}", staging::message_of("JOURNAL_SPACE_LOW")));
+        }
+        let withdrawn = (e.is("NODE_WITHDRAWN") || memory_paused || journal_paused) && !cancel_requested && cleanup.cleaned;
         let stopped = (stop_requested || halted_by_recovery || withdrawn) && !cancel_requested;
         let terminally = cancel_requested;
         let own = cleanup.own.clone();
@@ -1944,7 +1951,7 @@ impl Service {
         let changes: Changes = vec![
             ("state", Some(next.into())),
             ("failure", if stopped || terminally { None } else { Some(json!({ "code": code, "retryable": retryable })) }),
-            ("resultCode", if memory_paused {Some(json!("gpu-memory-retry"))} else if stopped && cleanup.cleaned { None } else { Some(json!(if !cleanup.cleaned && !folder_blocked { "cleanup-pending".to_string() } else { code.clone() })) }),
+            ("resultCode", if journal_paused { Some(json!("journal-space-low")) } else if memory_paused {Some(json!("gpu-memory-retry"))} else if stopped && cleanup.cleaned { None } else { Some(json!(if !cleanup.cleaned && !folder_blocked { "cleanup-pending".to_string() } else { code.clone() })) }),
             ("ownedPaths", if !cleanup.cleaned { Some(Value::Object(own.paths.clone())) } else { None }),
             ("ownedArtifacts", if !cleanup.cleaned { Some(Value::Object(own.arts.clone())) } else { None }),
             ("publicationArtifact", if !cleanup.cleaned { own.publication.clone() } else { None }),

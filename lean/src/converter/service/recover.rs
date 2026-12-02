@@ -41,6 +41,9 @@ impl Service {
         let signal = rt.signal();
         let tools = self.0.o.tools.clone();
         move |m: &Manifest| {
+            if m.active_item().is_some_and(|i| i.str("replacementDispute").is_some()) {
+                return Ok(Facts::default());
+            }
             if signal.load(Ordering::SeqCst) {
                 return Err(CError::code("CANCELLED"));
             }
@@ -238,6 +241,7 @@ impl Service {
 
     /// sweepFinishedLeftovers
     fn sweep_finished_leftovers(&self, rt: &Arc<Runtime>, terminal: Option<&std::collections::HashSet<PathBuf>>) -> SResult<()> {
+        if self.0.o.store.cleanup_held.load(Ordering::Acquire) { return Ok(()); }
         let private = ["stagedSource", "encodedCandidate", "publicationSnapshot"];
         let finished: Vec<Value> = rt.manifest().items.iter().filter(|e| {
             let p = obj(e.get("ownedPaths"));
@@ -466,6 +470,7 @@ impl Service {
                 ("ownedArtifacts", Some(Value::Object(retained.0.arts.clone()))),
                 ("failure", None),
                 ("replacementPhase", None),
+                ("expectedOutput", None),
             ];
             let keep = retained.0.paths.contains_key("publicationSnapshot");
             changes.push(("publicationArtifact", if keep { publication.clone() } else { None }));
@@ -574,8 +579,25 @@ impl Service {
             let mut action = action;
             let Some(publication_v) = publication.clone() else {
                 let phase = rec_phase.clone();
+                let source = item["sourcePath"].as_str().unwrap_or("");
+                let original = expected.as_ref().unwrap();
+                let own = Own { paths: obj(Some(&item_or_job("ownedPaths"))), arts: obj(Some(&item_or_job("ownedArtifacts"))), publication: None };
+                let records = own.arts_typed();
+                for key in ["replacementBackup", "replacementCandidate"] {
+                    let path = own.paths.get(key).and_then(Value::as_str).or_else(|| records.get(key).map(|m| m.path.as_str()));
+                    if let Some(path) = path {
+                        let absent = std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                        if !absent || !self.0.o.staging.find_quarantined(path, records.get(key)).is_ok_and(|q| q.is_empty()) {
+                            park(phase)?;
+                            return Ok(());
+                        }
+                    }
+                }
                 if action == "rollback-complete" {
-                    let own = Own { paths: obj(Some(&item_or_job("ownedPaths"))), arts: obj(Some(&item_or_job("ownedArtifacts"))), publication: None };
+                    if !recovery::matches_content(source, original.size, &original.sha256, Some(&signal)).unwrap_or(false) {
+                        park(phase)?;
+                        return Ok(());
+                    }
                     if !self.requeue_recovered(rt, &item, &own)? {
                         park(phase)?;
                         return Ok(());
@@ -586,13 +608,17 @@ impl Service {
                 }
                 let mut size = None;
                 if phase == Some(ReplacementPhase::BackupDeleted) && action == "finish-replacement" {
-                    size = std::fs::metadata(item["sourcePath"].as_str().unwrap_or("")).ok().map(|m| m.len()).filter(|s| *s > 0);
+                    if let Ok(mark) = serde_json::from_value::<staging::Mark>(item["expectedOutput"].clone()) {
+                        if recovery::matches_content(source, mark.size, &mark.sha256, Some(&signal)).unwrap_or(false) {
+                            size = Some(mark.size);
+                        }
+                    }
                 }
                 let Some(size) = size else {
                     park(phase)?;
                     return Ok(());
                 };
-                complete_recovered(item["sourcePath"].as_str().unwrap_or(""), size, ownership_of(&item), vec![])?;
+                complete_recovered(source, size, own, vec![])?;
                 self.emit(rt, "recovered", vec![]);
                 return Ok(());
             };
@@ -622,6 +648,11 @@ impl Service {
                             action = "restart-replacement".into();
                             step += 1;
                             continue;
+                        }
+                        if e.code == "JOURNAL_SPACE_LOW" {
+                            park(None)?;
+                            self.update(rt, |_| Some(Patch::new().set("pauseReason", json!("journal-space-low"))))?;
+                            return Ok(());
                         }
                         let _ = park(None);
                         return Err(Fail::from(e));

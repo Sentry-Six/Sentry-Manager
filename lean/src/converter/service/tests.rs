@@ -1224,6 +1224,22 @@ fn safety49_keeps_generated_clip_with_audio_and_converts_silent_clip() {
     assert_eq!(items[1]["resultCode"], "source-extra-tracks", "{}", items[1]);
     assert_eq!(sha(&sound), before);
     assert_eq!(items[0]["resultCode"], "converted");
+    // Measure the two final content reads on the same generated source and delivered output.
+    let mut handles = [&fixtures().clip, &folder.join(clip_name(0))].map(|p| {
+        let file = fs::File::open(p).unwrap();
+        let size = file.metadata().unwrap().len();
+        (file, size)
+    });
+    let mut elapsed = Vec::new();
+    for _ in 0..32 {
+        let start = std::time::Instant::now();
+        for (file, size) in &mut handles {
+            assert_eq!(crate::converter::owned::hash_handle(file, *size).unwrap().1, *size);
+        }
+        elapsed.push(start.elapsed().as_micros());
+    }
+    elapsed.sort_unstable();
+    eprintln!("Final rehash of generated H.264 {} bytes and HEVC {} bytes, 32 warm-cache pairs: median {} us, p95 {} us", handles[0].1, handles[1].1, elapsed[16], elapsed[30]);
     fs::remove_dir_all(base).unwrap();
 }
 
@@ -1241,4 +1257,43 @@ fn safety49_discard_leaves_a_running_worker_and_its_records_alone() {
     assert!(c.store.load(m.id()).unwrap().is_some());
     c.shutdown();
     fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn safety49_restart_checks_a_clip_after_its_snapshot_record_was_cleared() {
+    use std::os::unix::fs::MetadataExt;
+    for (phase, record, succeeds) in [
+        ("backup-deleted", None, false),
+        ("backup-deleted", Some(false), false),
+        ("backup-deleted", Some(true), true),
+        ("backup-restored", None, false),
+    ] {
+        let base = make_base("no-snapshot-proof", 1);
+        let c = open(&base, "ffmpeg", "ffprobe", None);
+        let rel = format!("SentryClips/2026-10-20_07-44-14/{}", clip_name(0));
+        let source = fs::canonicalize(base.join("footage/TeslaCam").join(&rel)).unwrap();
+        let st = fs::metadata(&source).unwrap();
+        let different = "0".repeat(64);
+        let original = json!({"size":st.len(), "sha256":different,"device":st.dev().to_string(),"inode":st.ino().to_string()});
+        let mut item = json!({"id":"item-000001","state":"processing","kind":"video","group":"SentryClips",
+            "relativePath":rel,"sourcePath":source,"sourceBytes":st.len(),"eventId":null,"mtimeMs":st.mtime() * 1000,"timestampKey":"2026-10-20_07-40-00","camera":"front",
+            "attempts":1,"expectedSource":original,"replacementPhase":phase});
+        if let Some(matches) = record {
+            item["expectedOutput"] = json!({"size":st.len(),"sha256":if matches { sha(&source) } else { different.clone() }});
+        }
+        let m = c.store.create(json!({"config":config(&base,"replace","direct",1),"state":"replacing","items":[item],
+            "activeItemId":"item-000001","discoveryComplete":true,"replacementPhase":phase}).as_object().unwrap()).unwrap();
+        c.start().unwrap();
+        c.service.wait_for_recovery(m.id()).unwrap();
+        if succeeds {
+            let job = c.service.when_idle(m.id()).unwrap();
+            assert_eq!(job["items"][0]["resultCode"], "converted", "{job}");
+        } else {
+            let m = c.store.load(m.id()).unwrap().unwrap();
+            assert_eq!(m.get("recovery").unwrap()["action"], "manual-intervention");
+            assert_eq!(m.items[0].str("state"), Some("processing"));
+        }
+        c.shutdown();
+        fs::remove_dir_all(base).unwrap();
+    }
 }
