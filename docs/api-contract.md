@@ -131,6 +131,16 @@ are ordered newest first. The optional `newestFolder` names the latest
 date-stamped read-only folder across both roots. The optional `rootBlocked`
 is true when a required root fails its permission check.
 
+A root with denied directories includes `folders`, the complete observed list.
+Each entry carries the same path and ownership fields as an example, plus
+`leaf` (a fully enumerated directory below the root containing only regular
+files or no entries). When the visible mount is known it also carries
+`filesystem` and `mountReadOnly`. A `pathLossy` flag marks paths that cannot be represented exactly as text. The warning's optional `fixHost` provides
+`platform`, `containerized`, `docker`, and, when identified from Docker's
+hostname bind mount or its control group, `containerId`. Older saved reports can omit these fields.
+The same inventory travels in job warnings, permission pauses and automatic
+source status. Health continues to use the bounded examples.
+
 `checkFolders` also returns `startBlocked` (boolean). A positive
 `readOnlyCount` can accompany `startBlocked:false` while eligible folders
 are writable. A permission-denied root or exclusively permission-blocked

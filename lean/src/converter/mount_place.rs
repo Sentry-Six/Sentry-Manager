@@ -44,6 +44,8 @@ struct Mount {
     dev: String,
     /// the filesystem type (the field after " - ")
     fstype: String,
+    source: PathBuf,
+    read_only: bool,
     root: PathBuf,
     at: PathBuf,
 }
@@ -150,7 +152,9 @@ fn parse_line(line: &[u8]) -> Option<Mount> {
     let sep = 6 + f[6..].iter().position(|x| *x == b"-")?;
     let fstype = std::str::from_utf8(f.get(sep + 1).filter(|t| !t.is_empty())?).ok()?.to_string();
     let at = unescape(f[4]).filter(|p| p.is_absolute())?;
-    Some(Mount { id, parent, dev: dev.to_string(), fstype, root: unescape(f[3])?, at })
+    let read_only = [f[5], *f.get(sep + 3)?].iter()
+        .any(|flags| flags.split(|&c| c == b',').any(|flag| flag == b"ro"));
+    Some(Mount { id, parent, source: unescape(f.get(sep + 2)?)?, read_only, dev: dev.to_string(), fstype, root: unescape(f[3])?, at })
 }
 
 /// The id of the mount a path is on, as the kernel sees it (statx STATX_MNT_ID; the same
@@ -384,6 +388,27 @@ impl Table {
 
     fn mount_for(&self, place: &Place) -> Option<&Mount> {
         self.0.iter().find(|m| m.id == place.mount)
+    }
+
+    pub(super) fn permission_mount(&self, dir: &Path) -> Option<(&str, bool)> {
+        let mount = self.mount_for(&self.place(dir)?)?;
+        Some((&mount.fstype, mount.read_only))
+    }
+
+    pub(super) fn desktop_share(&self, path: &Path) -> bool {
+        self.place(path).and_then(|p| self.mount_for(&p)).is_some_and(|m|
+            matches!(m.fstype.as_str(), "grpcfuse" | "osxfs")
+            || matches!(m.source.to_str(), Some("com.docker.grpcfuse" | "com.docker.osxfs")))
+    }
+
+    /// Docker bind-mounts this container's hostname file from its own ID directory.
+    pub(super) fn docker_id(&self) -> Option<&str> {
+        let mount = self.mount_for(&self.place(Path::new("/etc/hostname"))?)?;
+        if mount.at != Path::new("/etc/hostname") || mount.root.file_name()? != "hostname" { return None; }
+        let parent = mount.root.parent()?;
+        if parent.parent()?.file_name()? != "containers" { return None; }
+        let id = parent.file_name()?.to_str()?;
+        (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
     }
 
     pub(super) fn replacement_mount(&self, real: &Path) -> Option<ReplacementFs> {

@@ -3709,7 +3709,7 @@
     {
       "name": "checkFolders",
       "call": "POST /api/converter/invoke/checkFolders",
-      "note": "Returns the folder inventory plus startBlocked. newestFolder names the newest dated read-only example when present. rootBlocked is true for a permission-denied root."
+      "note": "Returns the folder inventory plus startBlocked. newestFolder names the newest dated read-only example when present. rootBlocked is true for a permission-denied root. New warnings include roots[].folders (all observed denied paths with ownership, leaf and optional filesystem/mountReadOnly) and fixHost (platform, containerized, docker and optional containerId)."
     },
     {
       "name": "chooseFolder",

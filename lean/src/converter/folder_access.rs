@@ -17,11 +17,55 @@ impl Issues {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all="camelCase", deny_unknown_fields)]
-pub struct RootReport { pub root: String, pub role: String, pub read_only_count: u64, pub examples: Vec<Value>, pub unreadable: Issues }
+pub struct RootReport { pub root: String, pub role: String, pub read_only_count: u64, pub examples: Vec<Value>, pub unreadable: Issues,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<Value>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all="camelCase", deny_unknown_fields)]
+pub struct FixHost {
+    pub platform: String,
+    pub docker: bool,
+    pub containerized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
+}
+
+fn cgroup_docker_id(cgroups: &str) -> Option<&str> {
+    for line in cgroups.lines() {
+        let path = line.splitn(3, ':').nth(2).unwrap_or_default();
+        let mut previous = "";
+        for part in path.split('/') {
+            let id = part.strip_prefix("docker-").and_then(|s| s.strip_suffix(".scope"))
+                .or_else(|| (previous == "docker").then_some(part));
+            if let Some(id) = id.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+                return Some(id);
+            }
+            previous = part;
+        }
+    }
+    None
+}
+
+fn fix_host(table: Option<&super::mount_place::Table>, roots: &[RootReport]) -> FixHost {
+    let (os, containerized) = crate::ops::build::host_info();
+    let cgroups = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let id = table.and_then(|t| t.docker_id()).or_else(|| cgroup_docker_id(&cgroups));
+    let docker = Path::new("/.dockerenv").exists() || id.is_some();
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().to_lowercase();
+    let desktop = docker && (kernel.contains("linuxkit") || kernel.contains("docker-desktop")
+        || Path::new("/run/desktop/mnt/host").is_dir()
+        || table.is_some_and(|t| roots.iter().any(|r| t.desktop_share(Path::new(&r.root)))));
+    FixHost { platform: if desktop { "docker-desktop" } else { os.unwrap_or("unknown") }.into(),
+        docker, containerized, container_id: id.map(str::to_owned) }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all="camelCase", deny_unknown_fields)]
 pub struct Report {
     pub roots: Vec<RootReport>, pub read_only_count: u64, pub process_uid: u32, pub process_gid: u32, pub hint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_host: Option<FixHost>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest_folder: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -75,32 +119,54 @@ fn footage_date_name(path: &str) -> Option<&str> {
 }
 
 impl RootReport {
-    fn note_read_only(&mut self, dir: &Path) {
+    fn note_read_only(&mut self, dir: &Path, table: Option<&super::mount_place::Table>, leaf: bool) {
         self.read_only_count += 1;
         let name = dir.to_str().and_then(footage_date_name);
         let at = self.examples.iter().position(|e| name > e["folder"].as_str().and_then(footage_date_name))
             .unwrap_or(self.examples.len());
+        let mut detail = folder_detail(dir);
         if at < EXAMPLES {
-            self.examples.insert(at, folder_detail(dir));
+            self.examples.insert(at, detail.clone());
             self.examples.truncate(EXAMPLES);
         }
+        if let Some((fs, ro)) = table.and_then(|t| t.permission_mount(dir)) {
+            detail["filesystem"] = json!(fs);
+            detail["mountReadOnly"] = json!(ro);
+        }
+        detail["leaf"] = json!(leaf);
+        if dir.to_str().is_none() { detail["pathLossy"] = json!(true); }
+        self.folders.push(detail);
     }
 }
 
-fn walk(dir:&Path, out:&mut RootReport, seen:&mut HashSet<PathBuf>) {
-    // Do not follow symlinked folders, just like converter discovery.
-    if !seen.insert(dir.to_path_buf()){return;}
-    if let Err(e)=writable(dir) {
-        if denied(&e) { out.note_read_only(dir); }
-        else {out.unreadable.note(dir,&e);}
+fn walk(dir: &Path, out: &mut RootReport, seen: &mut HashSet<PathBuf>, table: Option<&super::mount_place::Table>) {
+    if !seen.insert(dir.to_path_buf()) { return; }
+    let blocked = match writable(dir) {
+        Err(error) if denied(&error) => true,
+        Err(error) => { out.unreadable.note(dir, &error); false }
+        Ok(()) => false,
+    };
+    // Recurse in a suggested ownership command only for a known leaf below the root.
+    let mut leaf = dir != Path::new(&out.root);
+    match fs::read_dir(dir) {
+        Err(error) => { out.unreadable.note(dir, &error); leaf = false; }
+        Ok(entries) => for entry in entries {
+            match entry {
+                Ok(entry) => match entry.file_type() {
+                    Ok(t) if t.is_dir() => {
+                        leaf = false;
+                        if !entry.file_name().to_string_lossy().starts_with('.') {
+                            walk(&entry.path(), out, seen, table);
+                        }
+                    }
+                    Ok(t) => leaf &= t.is_file(),
+                    Err(error) => { out.unreadable.note(&entry.path(), &error); leaf = false; }
+                },
+                Err(error) => { out.unreadable.note(dir, &error); leaf = false; }
+            }
+        },
     }
-    let entries=match fs::read_dir(dir) {Ok(v)=>v,Err(e)=>{out.unreadable.note(dir,&e);return;}};
-    for entry in entries {
-        match entry {
-            Ok(e)=>match e.file_type(){Ok(t) if t.is_dir() && !e.file_name().to_string_lossy().starts_with('.')=>walk(&e.path(),out,seen),Ok(_)=>{},Err(err)=>out.unreadable.note(&e.path(),&err)},
-            Err(e)=>out.unreadable.note(dir,&e),
-        }
-    }
+    if blocked { out.note_read_only(dir, table, leaf); }
 }
 fn key(config:&Value)->String {format!("{}\0{}",config["sourceRoot"].as_str().unwrap_or(""),config["destinationRoot"].as_str().unwrap_or(""))}
 static REPORTS:OnceLock<Mutex<HashMap<String,Report>>>=OnceLock::new();
@@ -115,6 +181,7 @@ pub fn automatic_check(config: &Value) -> Report {
 pub fn assess(config: &Value) -> Report { inventory(config, true) }
 
 fn inventory(config:&Value, probe: bool)->Report {
+    let mounts = super::mount_place::Table::read();
     let mut r=Report{process_uid:unsafe{libc::geteuid()},process_gid:unsafe{libc::getegid()},hint:hint(),..Default::default()};
     for (field,role) in [("sourceRoot","Source"),("destinationRoot","Copy destination")] {
         let Some(root)=config[field].as_str().filter(|s|!s.is_empty()) else{continue};
@@ -126,10 +193,12 @@ fn inventory(config:&Value, probe: bool)->Report {
         r.root_blocked |= writable(&dir).is_err_and(|e| denied(&e))
             || (field == "sourceRoot" && fs::read_dir(&dir).is_err_and(|e| denied(&e)));
         if field=="destinationRoot" && dir!=Path::new(root) {
-            if let Err(e)=writable(&dir) {if denied(&e){rr.note_read_only(&dir);}else{rr.unreadable.note(&dir,&e);}}
-        } else {walk(&dir,&mut rr,&mut HashSet::new());}
+            if let Err(e)=writable(&dir) {if denied(&e){rr.note_read_only(&dir, mounts.as_ref(), false);}else{rr.unreadable.note(&dir,&e);}}
+        } else {walk(&dir,&mut rr,&mut HashSet::new(),mounts.as_ref());}
+        rr.folders.sort_by(|a,b| a["folder"].as_str().cmp(&b["folder"].as_str()));
         r.read_only_count+=rr.read_only_count;r.roots.push(rr);
     }
+    if r.has_warning() { r.fix_host = Some(fix_host(mounts.as_ref(), &r.roots)); }
     r.newest_folder = r.roots.iter().flat_map(|root| &root.examples)
         .filter_map(|e| e["folder"].as_str()).filter_map(|p| footage_date_name(p).map(|date| (date, p)))
         .max().map(|(_, path)| path.to_owned());
@@ -225,6 +294,41 @@ pub fn discovery_access(config: &Value, skip: impl Fn(&super::scanner::Discovere
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn folder_inventory_retains_all_denied_paths_and_observed_fix_context() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let root = temp.path();
+        for day in 1..=7 {
+            let dir = root.join(format!("SavedClips/2026-12-{day:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let report = json!(scan(&json!({"sourceRoot":root, "outputMode":"replace"})));
+        assert_eq!(report["roots"][0]["examples"].as_array().unwrap().len(), EXAMPLES);
+        assert_eq!(report["roots"][0]["folders"].as_array().map(Vec::len), Some(7));
+        let legacy = json!({"roots":[{"root":root, "role":"Source", "readOnlyCount":1,
+            "examples":[], "unreadable":{"count":0,"examples":[]}}], "readOnlyCount":1,
+            "processUid":99, "processGid":100, "hint":"permissions"});
+        assert!(serde_json::from_value::<Report>(legacy).is_ok());
+        let folder = &report["roots"][0]["folders"][0];
+        assert!(folder["filesystem"].as_str().is_some_and(|fs| !fs.is_empty()));
+        assert_eq!(folder["mountReadOnly"], false);
+        assert_eq!(folder["leaf"], true);
+        assert!(folder["folder"].as_str().unwrap().contains("/SavedClips/"));
+        assert!(report["fixHost"]["docker"].is_boolean());
+        assert!(report["fixHost"]["platform"].is_string());
+    }
+
+    #[test]
+    fn folder_inventory_uses_only_docker_cgroup_ids() {
+        let id = "a".repeat(64);
+        for path in [format!("/docker/{id}"), format!("/system.slice/docker-{id}.scope")] {
+            assert_eq!(cgroup_docker_id(&format!("0::{path}")), Some(id.as_str()));
+        }
+        assert_eq!(cgroup_docker_id(&format!("0::/podman/{id}")), None);
+        assert_eq!(cgroup_docker_id("0::/docker/custom-hostname"), None);
+    }
+
     #[test]
     fn readonly_effective_access_matches_real_create_and_preserves_mtime() {
         let temp=crate::converter::testutil::tempdir().unwrap();
