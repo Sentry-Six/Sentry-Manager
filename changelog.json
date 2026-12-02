@@ -1,8 +1,40 @@
 {
   "versions": [
     {
-      "version": "2026.12-network-shares",
+      "version": "2026.12-ui-polish",
       "build": "next",
+      "date": "2026-12-02",
+      "title": "Interface polish across every look",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Watch-only accounts no longer see buttons and forms that only administrators can use, such as encoder setup, adding vehicles and logs."
+        },
+        {
+          "type": "fix",
+          "description": "After your session times out, signing in again brings you back to the page you were on."
+        },
+        {
+          "type": "improvement",
+          "description": "Notifications show that they are loading, and offer to try again if they can't load."
+        },
+        {
+          "type": "fix",
+          "description": "Long vehicle names and folder paths wrap neatly instead of pushing the page sideways."
+        },
+        {
+          "type": "improvement",
+          "description": "Status labels are easier to read, and menus and pop-ups work better with a keyboard and screen readers."
+        },
+        {
+          "type": "fix",
+          "description": "Aurora: event markers stay on the timeline."
+        }
+      ]
+    },
+    {
+      "version": "2026.12-network-shares",
+      "build": 38,
       "date": "2026-12-01",
       "title": "NAS shares and Docker Desktop",
       "changes": [
