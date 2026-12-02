@@ -1,8 +1,28 @@
 {
   "versions": [
     {
-      "version": "2026.12-folder-card",
+      "version": "2026.12-folder-card-2",
       "build": "next",
+      "date": "2026-12-02",
+      "title": "Folder warning fixes",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "How to fix stays a normal button next to Check again and See folders, and the steps open underneath instead of stretching across the card."
+        },
+        {
+          "type": "fix",
+          "description": "After an update during a run, the folder warning says the exact steps will appear after the next folder check, instead of showing a general tip with no command."
+        },
+        {
+          "type": "improvement",
+          "description": "The fix command uses the short container ID."
+        }
+      ]
+    },
+    {
+      "version": "2026.12-folder-card",
+      "build": 41,
       "date": "2026-12-02",
       "title": "Clearer folder permission warnings",
       "changes": [
