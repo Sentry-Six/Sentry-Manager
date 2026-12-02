@@ -45,8 +45,8 @@ export async function initI18n() {
         // First launch or no saved preference - detect system language
         currentLanguage = detectSystemLanguage();
         
-        // Save the detected language so it persists
-        if (window.electronAPI?.setSetting) {
+        // A watch-only browser can use its detected language without saving a server setting.
+        if (window.electronAPI?.setSetting && (await window.electronAPI.canSaveSettings?.()) !== false) {
             await window.electronAPI.setSetting('language', currentLanguage);
         }
     }

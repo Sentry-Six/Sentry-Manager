@@ -67,6 +67,12 @@ export function initSettingsModal() {
         const navItems = settingsModal.querySelectorAll('.settings-nav-item');
         const accordions = settingsModal.querySelectorAll('.settings-accordion');
 
+        accordions.forEach(accordion => {
+            accordion.querySelector('.settings-accordion-header')?.addEventListener('click', () => {
+                accordion.classList.toggle('open');
+            });
+        });
+
         navItems.forEach(navItem => {
             navItem.addEventListener('click', () => {
                 const target = navItem.dataset.target;

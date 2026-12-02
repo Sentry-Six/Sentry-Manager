@@ -527,7 +527,7 @@ async function dismissFeatureBadge(badgeId) {
     if (!badge || badge.classList.contains('hidden')) return;
     badge.classList.add('hidden');
     const settingKey = FEATURE_BADGE_KEYS[badgeId];
-    if (settingKey && window.electronAPI?.setSetting) {
+    if (settingKey && window.electronAPI?.setSetting && (await window.electronAPI.canSaveSettings?.()) !== false) {
         try {
             await window.electronAPI.setSetting(settingKey, true);
         } catch (err) {

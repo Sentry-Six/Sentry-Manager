@@ -31,10 +31,11 @@ html[data-embed="encoder"] #converterChooseSource {
    end markers (Export opens the server's export panel instead), shared links,
    the default TeslaCam folder and SentryUSB drive data. */
 #setStartMarkerBtn, #setEndMarkerBtn, #mySharedClipsBtn,
-.settings-accordion:has(#defaultFolderPath),
-.settings-accordion:has(#driveDataFilePath) {
+.settings-accordion-body:has(.web-storage-note) > :not(.web-storage-note) {
   display: none !important;
 }
+
+.web-storage-note[hidden] { display: block; }
 
 .sm-vehicle-select {
   max-width: 180px; min-height: 32px; padding: 4px 28px 4px 10px; border-radius: 8px;

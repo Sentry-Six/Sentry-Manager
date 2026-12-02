@@ -53,6 +53,7 @@
   let contextPromise = null;
   const context = () => (contextPromise ||= fetch('/api/studio/context', { credentials: 'same-origin' }).then((r) => r.json()).catch(() => ({})));
   let settingsPromise = null;
+  let canSavePromise;
   // saves per key: the newest save's number, how many are still running, whether the newest
   // failed, and the last value the server is known to have (put back once none is running)
   const saveState = new Map();
@@ -331,6 +332,11 @@
     devGetCurrentVersion: async () => ({ version: (await context()).version || 'web' }), devGetAppPaths: async () => ({}), devReloadApp: async () => location.reload(),
     devCheckPrerelease: async () => null, devInstallPrerelease: async () => ({ success: false }),
 
+    // Automatic Viewer preferences (detected language, dismissed badges) may be read locally
+    // by either role. Only administrators persist those changes to the shared settings.
+    canSaveSettings: () => (canSavePromise ||= fetch('/api/auth/me', { credentials: 'same-origin' })
+      .then(async (r) => r.ok && (await r.json()).role === 'admin')
+      .catch(() => { canSavePromise = null; return false; })),
     getSetting: async (key) => {
       // The Encoder tab never loads footage into the viewer behind it.
       if (key === 'defaultFolder') return embed === 'encoder' ? null : startFolder;
