@@ -1,6 +1,7 @@
 // Policies: per-vehicle retention (keep N days per category), preview and run now.
 // Per car (Encoding per vehicle) is its sub-tab (Policies | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
+import { makeFormReadOnly } from '/web/readOnlyForm.js';
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
 import perCar from './vehicles.js';
 import { esc, api, state, current, bytes, plural, when, icon, toast, confirmDialog, busy, liveDraw } from '../core.js';
@@ -35,6 +36,7 @@ const retention = {
           </form>`;
         }).join('')}</div>`;
       el.querySelectorAll('form.pol').forEach((form) => {
+        if (!state.admin) return makeFormReadOnly(form);
         const id = form.dataset.v;
         const read = () => {
           const fd = new FormData(form);

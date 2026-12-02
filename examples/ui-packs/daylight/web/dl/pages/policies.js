@@ -2,6 +2,7 @@
 
 // Per car (Encoding per vehicle) is its sub-tab (Cleanup rules | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
+import { makeFormReadOnly } from '/web/readOnlyForm.js';
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
 import * as perCar from './vehicles.js';
 import { api, esc, enc, icon, bytes, plural, when, emptyState, confirmDialog, toast, fail, busy, CATEGORY } from '../core.js';
@@ -12,6 +13,7 @@ const PRESETS = [['', 'Keep forever'], ['7', '1 week'], ['14', '2 weeks'], ['30'
 
 async function renderRetention(ctx) {
   const { view } = ctx;
+  const admin = (await api('/api/auth/me')).role === 'admin';
   const v = vehicle();
   if (!v) {
     view.innerHTML = `<div class="page"><div class="page-head"><div><h1>Cleanup rules</h1></div></div>${emptyState({ art: 'rules', title: 'Add a vehicle first', text: 'Cleanup rules work per vehicle.', action: '<a class="btn btn-primary" href="#/settings/add-vehicle">Add my vehicle</a>' })}</div>`;
@@ -59,6 +61,7 @@ async function renderRetention(ctx) {
   };
   const wire = () => {
     view.querySelector('#vehicle-pick')?.addEventListener('change', (e) => { setVehicle(e.target.value); ctx.rerender(); });
+    if (!admin) return makeFormReadOnly(view.querySelector('#pol'));
     view.querySelectorAll('select[name^="keep-"]').forEach((s) => {
       s.addEventListener('change', async () => {
         if (s.value !== 'custom') return;

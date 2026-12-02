@@ -1804,7 +1804,7 @@
   let policiesTab = 'retention';
   pages.policies = async (sub) => {
     const seq = renderSeq;
-    const { pickSubTab, subTabsHtml } = await import('/web/subTabs.js');
+    const [{ pickSubTab, subTabsHtml }, { makeFormReadOnly }] = await Promise.all([import('/web/subTabs.js'), import('/web/readOnlyForm.js')]);
     if (seq !== renderSeq) return;
     policiesTab = pickSubTab('sentry-policies-tab', POLICY_TABS.map(([k]) => k), sub);
     const bar = subTabsHtml(POLICY_TABS, policiesTab, { href: (k) => `#/policies/${k}`, label: 'Policies sections', cls: 'pills', item: 'pill', on: 'active' });
@@ -1833,6 +1833,10 @@
       </form></div>`;
     page.innerHTML = html;
     const form = $('pol');
+    if (!state.admin) {
+      makeFormReadOnly(form);
+      return;
+    }
     const read = () => {
       const fd = new FormData(form);
       return { enabled: fd.get('enabled') === 'on', runAt: fd.get('runAt'), keepDays: Object.fromEntries(['Recent', 'Sentry', 'Saved', 'Other'].map((c) => [c, fd.get(`keep-${c}`) || null])), binDays: fd.get('binDays') || null, maxGB: fd.get('maxGB') || null };
