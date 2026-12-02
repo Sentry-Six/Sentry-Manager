@@ -3682,11 +3682,11 @@ dialog {
 .folder-actions details { min-width:0; }
 .folder-actions summary { cursor:pointer; }
 .folder-fix[open] { flex-basis:100%; }
-.folder-fix pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:24vh; overflow:auto; }
+.folder-fix pre { white-space:pre; max-height:24vh; overflow:auto; overscroll-behavior:contain; }
 .folder-fix [role=status] { margin-inline-start:8px; }
 .folder-sheet { min-width:0; }
 .folder-list { clear:both; max-height:45vh; overflow:auto; overscroll-behavior:contain; overflow-wrap:anywhere; }
-.folder-list ul { padding-left:1.2rem; }
+.folder-list ul { list-style:none; padding-left:0; }
 .folder-list details { margin:.35rem 0; }
 
 :is([data-folder-block],[data-setup-folders]):has(.folder-pills):not([hidden]) { display:flex; flex-wrap:wrap; gap:8px; align-items:baseline; }

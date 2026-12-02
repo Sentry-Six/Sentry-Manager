@@ -57,7 +57,7 @@ const platformTips = {
 };
 const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 export function folderFix(report) {
-  const host = report.fixHost, steps = new Set(), commands = [], chmod = [];
+  const host = report.fixHost, steps = new Set(), notes = new Set(), recursive = [], single = [], chmod = [];
   const uid = report.processUid, gid = report.processGid, owner = `${uid}:${gid}`;
   const identityKnown = [uid,gid].every(id => Number.isSafeInteger(id) && id >= 0);
   let network = false;
@@ -83,21 +83,28 @@ export function folderFix(report) {
           !(path === base || path.startsWith(base + '/'))) continue;
       const target = shellQuote(path);
       // A root, group or ancestor can also hold healthy footage. Only recurse in a confirmed leaf.
-      commands.push(prefix + 'chown ' + (entry.leaf === true ? '-R ' : '') + owner + ' -- ' + target);
-      if (/^[0-7]{4}$/.test(entry.mode) && (parseInt(entry.mode,8) & 0o300) !== 0o300)
-        chmod.push(prefix + 'chmod u+wx -- ' + target);
+      (entry.leaf === true ? recursive : single).push(target);
+      if (/^[0-7]{4}$/.test(entry.mode) && (parseInt(entry.mode,8) & 0o300) !== 0o300) chmod.push(target);
     }
   }
+  // One command per action, one folder per continued line, so a long list stays readable.
+  const run = (action, targets) => {
+    const list = [...new Set(targets)];
+    if (!list.length) return [];
+    const args = list.length === 1 ? ' ' + list[0] : ' \\\n' + list.map(t => '  ' + t).join(' \\\n');
+    return [prefix + action + ' --' + args];
+  };
+  const commands = [...run('chown -R ' + owner, recursive), ...run('chown ' + owner, single), ...run('chmod u+wx', chmod)];
   if (commands.length) {
     steps.add(host.docker ? 'Run this in a shell on the computer that runs Docker.' : 'Run this on the computer that runs the app.');
     if (host.platform === 'docker-desktop') steps.add('On Windows, use a WSL shell with access to Docker.');
     if (host.docker && container === 'YOUR_CONTAINER') steps.add('Replace YOUR_CONTAINER with the app’s container name.');
   }
-  if (identityKnown) steps.add(network ? `Set the uploader (such as Sentry USB) to use the writable share account mapped to ${owner}.`
+  if (identityKnown) notes.add(network ? `Set the uploader (such as Sentry USB) to use the writable share account mapped to ${owner}.`
     : `To stop this happening again, have the uploader (such as Sentry USB) write as ${owner}.`);
   if (!network && commands.length && host.platform !== 'docker-desktop')
-    steps.add(`For rsync uploads that can set ownership, use --chown=${owner}. Only if everyone should be able to write to this share, add --chmod=D777,F666.`);
-  return {steps:[...steps], command:[...new Set([...commands,...chmod])].join('\n'), copyLabel:'Copy'};
+    notes.add(`For rsync uploads that can set ownership, use --chown=${owner}. Only if everyone should be able to write to this share, add --chmod=D777,F666.`);
+  return {steps:[...steps], notes:[...notes], command:commands.join('\n'), copyLabel:'Copy'};
 }
 
 // The host supplies its sheet opener and escaping helper. Other shells use native disclosures.
@@ -121,7 +128,8 @@ export function folderControls(host, esc, openSheet) {
     host.innerHTML = `<div class="folder-pills">${pills}${notice.newest ? '<span>Newest: ' + esc(notice.newest) + '</span>' : ''}</div>${partial}
       <div class="folder-actions">${openSheet ? '<button type="button" aria-haspopup="dialog" data-see-folders>See folders</button>' : '<details><summary>See folders</summary>' + inventory + '</details>'}
       <details class="folder-fix"><summary>How to fix</summary>${fix.steps.map(s => '<p>' + esc(s) + '</p>').join('')}
-      ${fix.command ? '<pre><code>' + esc(fix.command) + '</code></pre><button type="button" data-copy-folders>' + fix.copyLabel + '</button><small role="status"></small>' : ''}</details></div>`;
+      ${fix.command ? '<pre><code>' + esc(fix.command) + '</code></pre><button type="button" data-copy-folders>' + fix.copyLabel + '</button><small role="status"></small>' : ''}
+      ${fix.notes.map(s => '<p><small>' + esc(s) + '</small></p>').join('')}</details></div>`;
     host.querySelector('[data-see-folders]')?.addEventListener('click', event => {
       const content = host.ownerDocument.createElement('div');
       content.className = 'folder-sheet';

@@ -216,7 +216,8 @@
 .ve-folder-warning{flex-basis:100%;min-width:0;overflow-wrap:anywhere}
 .ve-folder-warning .folder-pills{display:flex;gap:.75em;flex-wrap:wrap}
 .ve-folder-warning .folder-list{max-height:40vh;overflow:auto}
-.ve-folder-warning pre{white-space:pre-wrap;max-height:24vh;overflow:auto}
+.ve-folder-warning pre{white-space:pre;max-height:24vh;overflow:auto;overflow-wrap:normal}
+.ve-folder-warning .folder-list ul{list-style:none;padding-left:0}
 .ve-folder-warning details{margin:.5em 0}
 .ve-line b{overflow-wrap:anywhere}
 @media (max-width:560px){.ve-rows{grid-template-columns:1fr;gap:2px}.ve-rows dd{margin-bottom:8px}}

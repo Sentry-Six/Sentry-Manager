@@ -785,6 +785,23 @@ test('fix guidance follows the observed host and share and quotes only named fol
   }
 });
 
+test('many folders share one command per action and prevention notes come after it', () => {
+  const folders = ['SavedClips/2026-12-01_18-20-12','SentryClips/2026-12-02_08-00-00','RecentClips/2026-12-03']
+    .map(p => ({folder:'/cam/'+p, mode:'0555', filesystem:'ext4', leaf:true}));
+  const fix = model.folderFix({processUid:99, processGid:100,
+    fixHost:{platform:'unraid', docker:true, containerId:'0123456789ab'}, roots:[{root:'/cam', folders}]});
+  const lines = fix.command.split('\n');
+  assert.equal(lines.filter(l => l.startsWith('docker exec')).length, 2);
+  assert.equal(lines[0], 'docker exec -u 0 0123456789ab chown -R 99:100 -- \\');
+  assert.equal(lines[1], "  '/cam/SavedClips/2026-12-01_18-20-12' \\");
+  assert.equal(lines[3], "  '/cam/RecentClips/2026-12-03'");
+  assert.match(lines[4], /^docker exec -u 0 0123456789ab chmod u\+wx -- \\$/);
+  assert.match(fix.steps.join(' '), /Docker Safe New Perms/);
+  assert.doesNotMatch(fix.steps.join(' '), /uploader|rsync/);
+  assert.match(fix.notes.join(' '), /uploader.*99:100/);
+  assert.match(fix.notes.join(' '), /rsync/);
+});
+
 test('fix commands stay inside the reported root and respect mount limits', () => {
   const root = '/cam';
   const fix = (folder, extra={}, host={docker:true}) => model.folderFix({
@@ -795,5 +812,5 @@ test('fix commands stay inside the reported root and respect mount limits', () =
   for (const path of ['/cam-old/one','/cam/../else','/','/var']) assert.equal(fix(path).command, '');
   assert.equal(fix('/cam/one',{mountReadOnly:true}).command, '');
   assert.equal(fix('/cam/one',{}, {containerized:true,docker:false}).command, '');
-  assert.doesNotMatch(fix('/cam/one',{filesystem:'cifs'}).steps.join(' '), /rsync/);
+  assert.doesNotMatch(fix("/cam/one",{filesystem:"cifs"}).notes.join(" "), /rsync/);
 });
