@@ -266,7 +266,7 @@ enum Task {
     /// a folder to list, and its number in the walk's tree
     Dir(String, u32),
     /// files to stat, each with its place in the tree (`place`)
-    Stat(Vec<(String, Class, u64)>),
+    Stat(Vec<(String, Class, u64)>, bool, Option<u64>),
 }
 
 struct Queue {
@@ -330,7 +330,10 @@ pub(super) fn scan_with_mounts(root: &Path, previous: Option<&Previous>, concurr
 
     let visit_dir = |rel: String, number: u32, more: &mut Vec<Task>| {
         let abs = root.join(&rel);
-        let mtime = std::fs::metadata(&abs).ok().map(|m| ms_of(m.mtime(), m.mtime_nsec()));
+        let dir_stat = std::fs::metadata(&abs).ok();
+        let mtime = dir_stat.as_ref().map(|m| ms_of(m.mtime(), m.mtime_nsec()));
+        let dev = dir_stat.as_ref().map(MetadataExt::dev);
+        let unstable_mount = std::cell::OnceCell::new();
         let list = match std::fs::read_dir(&abs) {
             Ok(l) => l,
             Err(e) => {
@@ -383,8 +386,9 @@ pub(super) fn scan_with_mounts(root: &Path, previous: Option<&Previous>, concurr
                 continue;
             }
             let Some(class) = footage::classify(&child) else { continue };
+            let unstable = *unstable_mount.get_or_init(|| super::bin_journal::unstable_inodes(mounts.as_ref(), &abs));
             if let Some(known) = unchanged.and_then(|p| p.files.get(&child)) {
-                if known.identity.is_some() && known.mtime_ms < recent_from {
+                if known.identity.as_ref().is_some_and(|p| p.reusable_on(unstable, dev)) && known.mtime_ms < recent_from {
                     kept.push((known.clone(), place(number, children.len())));
                     children.push(Child::Kept);
                     continue;
@@ -393,11 +397,11 @@ pub(super) fn scan_with_mounts(root: &Path, previous: Option<&Previous>, concurr
             batch.push((child, class, place(number, children.len())));
             children.push(Child::Stat);
             if batch.len() == STAT_BATCH {
-                more.push(Task::Stat(std::mem::take(&mut batch)));
+                more.push(Task::Stat(std::mem::take(&mut batch), unstable, dev));
             }
         }
         if !batch.is_empty() {
-            more.push(Task::Stat(batch));
+            more.push(Task::Stat(batch, *unstable_mount.get().unwrap(), dev));
         }
         let mut o = out.lock().unwrap();
         match broke {
@@ -421,19 +425,18 @@ pub(super) fn scan_with_mounts(root: &Path, previous: Option<&Previous>, concurr
             }
         }
     };
-    let stat_files = |batch: Vec<(String, Class, u64)>| {
+    let stat_files = |batch: Vec<(String, Class, u64)>, dir_unstable: bool, dir_dev: Option<u64>| {
         let mut done = Vec::with_capacity(batch.len());
         let mut errors = Vec::new();
         let mut gone = Vec::new();
-        // Stat batches come from one directory; nested mounts can differ from the root.
-        let unstable = batch.first().and_then(|(rel, _, _)| {
-            let dir = root.join(parent(rel));
-            mounts.as_ref()?.permission_mount(&dir).map(|(fs, _)| !matches!(fs, "ext2" | "ext3" | "ext4" | "btrfs" | "xfs" | "zfs" | "tmpfs" | "fuse.shfs"))
-        }).unwrap_or(true);
         for (rel, class, at) in batch {
             match std::fs::symlink_metadata(root.join(&rel)) {
                 Ok(md) => {
-                    let proof = super::bin_journal::Proof::capture(root, &rel, &md, unstable).ok();
+                    let unstable = if dir_dev == Some(md.dev()) { dir_unstable } else {
+                        // A single-file bind can be on a different filesystem from its parent.
+                        super::bin_journal::unstable_inodes(mounts.as_ref(), &root.join(&rel))
+                    };
+                    let proof = super::bin_journal::Proof::from_stat(&md, unstable).ok();
                     let mut f = entry(rel, &md, class);
                     f.identity = proof;
                     done.push((f, at));
@@ -475,7 +478,7 @@ pub(super) fn scan_with_mounts(root: &Path, previous: Option<&Previous>, concurr
                 let mut more = Vec::new();
                 match task {
                     Task::Dir(rel, number) => visit_dir(rel, number, &mut more),
-                    Task::Stat(b) => stat_files(b),
+                    Task::Stat(b, unstable, dev) => stat_files(b, unstable, dev),
                 }
                 let mut q = queue.lock().unwrap();
                 q.tasks.extend(more);

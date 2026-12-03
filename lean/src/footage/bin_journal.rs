@@ -5,13 +5,12 @@ use crate::converter::owned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{File, Metadata};
-use std::io;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Content {
-    samples: String,
     digest: String,
 }
 
@@ -22,6 +21,11 @@ pub struct Proof {
     pub size: u64,
     sec: i64,
     ns: i64,
+    // Older bin journals have no ctime. Their original inode or SHA remains authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ctime: Option<(i64, i64)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unstable: bool,
     content: Option<Box<Content>>,
 }
 
@@ -40,56 +44,155 @@ fn regular(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
-fn samples(file: &File, size: u64) -> io::Result<String> {
-    let mut hash = Sha256::new();
-    let mut buf = [0; 256];
-    for quarter in [1, 2, 3] {
-        let at = (size / 4 * quarter).min(size.saturating_sub(256));
-        let len = (size - at).min(256) as usize;
-        file.read_exact_at(&mut buf[..len], at)?;
-        hash.update(&buf[..len]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
+/// Unknown mounts have no durable inode guarantee. In particular mergerfs can use path-based inodes.
+pub(super) fn unstable_inodes(mounts: Option<&crate::converter::mount_place::Table>, dir: &Path) -> bool {
+    !mounts.and_then(|t| t.permission_mount(dir)).is_some_and(|(fs, _)| {
+        matches!(fs, "ext2" | "ext3" | "ext4" | "btrfs" | "xfs" | "zfs" | "tmpfs" | "fuse.shfs")
+    })
+}
+
+fn change_time(m: &Metadata) -> (i64, i64) {
+    (m.ctime(), m.ctime_nsec())
 }
 
 impl Proof {
-    fn metadata(m: &Metadata) -> Self {
-        Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.len(),
-            sec: m.mtime(),
-            ns: m.mtime_nsec(),
-            content: None,
-        }
-    }
-
-    /// The slower baseline is taken during the inventory walk, from one open of
-    /// the file. Files on a local filesystem need only the walk's existing stat.
-    pub fn capture(root: &Path, rel: &str, m: &Metadata, unstable: bool) -> io::Result<Self> {
+    /// The scan's existing lstat supplies the complete identity on every filesystem.
+    pub(super) fn from_stat(m: &Metadata, unstable: bool) -> io::Result<Self> {
         if !m.is_file() {
             return Err(changed());
         }
-        let mut proof = Self::metadata(m);
-        if unstable {
-            let pinned = safe_fs::pinned(root, &root.join(rel))?;
-            let mut f = regular(&pinned.path)?;
-            let before = f.metadata()?;
-            if Self::metadata(&before) != proof {
-                return Err(changed());
-            }
-            let samples = samples(&f, proof.size)?;
-            let (digest, read) = owned::hash_handle(&mut f, proof.size)?;
-            let after = f.metadata()?;
-            if read != proof.size
-                || Self::metadata(&after) != proof
-                || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
-            {
-                return Err(changed());
-            }
-            proof.content = Some(Box::new(Content { samples, digest }));
+        Ok(Self {
+            dev: if unstable { 0 } else { m.dev() },
+            ino: if unstable { 0 } else { m.ino() },
+            size: m.len(),
+            sec: m.mtime(),
+            ns: m.mtime_nsec(),
+            ctime: Some(change_time(m)),
+            unstable,
+            content: None,
+        })
+    }
+
+    pub(super) fn scan_identity(&self) -> bool {
+        self.ctime.is_some() && self.content.is_none()
+    }
+
+    pub(super) fn reusable_on(&self, unstable: bool, dir_dev: Option<u64>) -> bool {
+        self.scan_identity() && self.unstable == unstable && (unstable || dir_dev == Some(self.dev))
+    }
+
+    pub(super) fn has_digest(&self) -> bool {
+        self.content.is_some()
+    }
+
+    pub(super) fn ready_for_expiry(&self) -> bool {
+        !self.unstable_inode() || self.has_digest()
+    }
+
+    fn unstable_inode(&self) -> bool {
+        // Earlier journals used the presence of a content baseline to select this mode.
+        self.unstable || self.has_digest()
+    }
+
+    fn same_version(&self, m: &Metadata) -> bool {
+        m.is_file() && (m.len(), m.mtime(), m.mtime_nsec()) == (self.size, self.sec, self.ns)
+            && (self.unstable_inode() || (m.dev(), m.ino()) == (self.dev, self.ino))
+    }
+
+    fn matches_stat(&self, m: &Metadata) -> bool {
+        self.same_version(m) && self.ctime.is_none_or(|t| t == change_time(m))
+    }
+
+    /// A previously journaled rename or link may change ctime. Only an independent
+    /// inode identity or a saved full digest can bridge a lost post-move checkpoint.
+    pub(super) fn interrupted_move(&self) -> Self {
+        let mut proof = self.clone();
+        if !self.unstable_inode() || self.has_digest() {
+            proof.ctime = None;
         }
+        proof
+    }
+
+    /// Rebind an interrupted operation to its current name only with its surviving
+    /// evidence. An unstable, as-yet-unproven file still requires the saved ctime.
+    pub(super) fn at_moved_name(&self, root: &Path, rel: &str) -> io::Result<Self> {
+        let pinned = safe_fs::pinned(root, &safe_fs::safe_join(root, rel)?)?;
+        let m = std::fs::symlink_metadata(&pinned.path)?;
+        if !self.interrupted_move().matches_stat(&m) { return Err(changed()); }
+        let mut proof = self.clone();
+        proof.ctime = Some(change_time(&m));
+        if !proof.matches(&pinned.path, true)? { return Err(changed()); }
         Ok(proof)
+    }
+
+    /// Bound both memory and bytes (a growing file cannot extend this job). Check the
+    /// held descriptor and the name on both sides of the read, including change time.
+    fn digest(&self, path: &Path, mut file: File) -> io::Result<String> {
+        let before = file.metadata()?;
+        if !self.matches_stat(&before) {
+            return Err(changed());
+        }
+        let mut input = (&mut file).take(self.size.saturating_add(1));
+        let mut hash = Sha256::new();
+        let mut buf = vec![0; (1024 * 1024).min(self.size.saturating_add(1)) as usize];
+        let mut bytes = 0u64;
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 { break; }
+            hash.update(&buf[..n]);
+            bytes += n as u64;
+        }
+        let observed = Self::from_stat(&before, self.unstable_inode())?;
+        if bytes != self.size || !observed.matches_stat(&file.metadata()?) || !observed.matches_stat(&std::fs::symlink_metadata(path)?) {
+            return Err(changed());
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    pub(super) fn open_landed(&self, root: &Path, rel: &str) -> io::Result<(safe_fs::Pinned, File)> {
+        let pinned = safe_fs::pinned(root, &safe_fs::safe_join(root, rel)?)?;
+        let file = regular(&pinned.path)?;
+        if !self.matches_stat(&file.metadata()?) { return Err(changed()); }
+        Ok((pinned, file))
+    }
+
+    pub(super) fn prove_landed(&self, (pinned, file): (safe_fs::Pinned, File)) -> io::Result<Self> {
+        let before = file.metadata()?;
+        if !self.matches_stat(&before) { return Err(changed()); }
+        let mut proven = self.clone();
+        proven.ctime = Some(change_time(&before));
+        let digest = proven.digest(&pinned.path, file)?;
+        if self.content.as_ref().is_some_and(|prior| prior.digest != digest) {
+            return Err(changed());
+        }
+        proven.content = Some(Box::new(Content { digest }));
+        Ok(proven)
+    }
+
+    /// Keep the source open across the namespace operation. Rename (and the link/unlink
+    /// fallback) can legitimately advance ctime. Take the new ctime from that descriptor
+    /// and require the landed name to agree before persisting it.
+    pub(super) fn move_to(&mut self, root: &Path, from: &str, to: &str) -> io::Result<()> {
+        let from = safe_fs::pinned(root, &safe_fs::safe_join(root, from)?)?;
+        let to = safe_fs::pinned(root, &safe_fs::safe_join(root, to)?)?;
+        let held = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(&from.path)?;
+        if !self.matches_stat(&held.metadata()?) || !self.matches(&from.path, true)? {
+            return Err(changed());
+        }
+        let moved = owned::move_noreplace(&from.path, &to.path);
+        let after = held.metadata()?;
+        // A Windows reader may refuse the withdrawal after the new link succeeded.
+        // Keep its actual ctime for identifying the split, without adopting a conflicting name.
+        if moved.is_ok() || (after.nlink() == 2 && std::fs::symlink_metadata(&to.path).is_ok_and(|m|
+            (m.dev(), m.ino()) == (after.dev(), after.ino()))) {
+            let mut landed = self.clone();
+            landed.ctime = Some(change_time(&after));
+            if !self.same_version(&after) || !landed.matches(&to.path, false)? {
+                return Err(changed());
+            }
+            *self = landed;
+        }
+        moved
     }
 
     /// A filesystem can forbid both no-replace rename and linking a foreign-owned file.
@@ -102,7 +205,7 @@ impl Proof {
             return Err(changed());
         }
         let mut source = regular(&from.path)?;
-        let source_id = Self::metadata(&source.metadata()?);
+        let source_id = Self::from_stat(&source.metadata()?, false)?;
         let (digest, bytes) = owned::hash_handle(&mut source, self.size)?;
         if bytes != self.size {
             return Err(changed());
@@ -119,9 +222,9 @@ impl Proof {
         }
         dest.sync_all()?;
         if owned::hash_handle(&mut dest, self.size)? != (digest, self.size)
-            || Self::metadata(&source.metadata()?) != source_id
-            || Self::metadata(&std::fs::symlink_metadata(&from.path)?) != source_id
-            || Self::metadata(&std::fs::symlink_metadata(&to.path)?) != Self::metadata(&dest.metadata()?)
+            || !source_id.matches_stat(&source.metadata()?)
+            || !source_id.matches_stat(&std::fs::symlink_metadata(&from.path)?)
+            || !Self::from_stat(&dest.metadata()?, false)?.matches_stat(&std::fs::symlink_metadata(&to.path)?)
             || !self.matches(&from.path, true)?
         {
             return Err(changed());
@@ -129,32 +232,14 @@ impl Proof {
         Ok(())
     }
 
-    pub fn needs_hash(&self) -> bool {
-        self.content.is_some()
-    }
-
     fn matches(&self, path: &Path, full: bool) -> io::Result<bool> {
-        let m = std::fs::symlink_metadata(path)?;
-        if !m.is_file() || (m.len(), m.mtime(), m.mtime_nsec()) != (self.size, self.sec, self.ns) {
+        if !self.matches_stat(&std::fs::symlink_metadata(path)?) {
             return Ok(false);
         }
-        let Some(content) = &self.content else {
-            return Ok((m.dev(), m.ino()) == (self.dev, self.ino));
-        };
-        let mut f = regular(path)?;
-        let before = f.metadata()?;
-        if Self::metadata(&before) != Self::metadata(&m) || samples(&f, self.size)? != content.samples {
-            return Ok(false);
+        if let Some(content) = self.content.as_ref().filter(|_| full) {
+            return Ok(self.digest(path, regular(path)?)? == content.digest);
         }
-        if full {
-            let (digest, bytes) = owned::hash_handle(&mut f, self.size)?;
-            if digest != content.digest || bytes != self.size {
-                return Ok(false);
-            }
-        }
-        let named = std::fs::symlink_metadata(path)?;
-        Ok(Self::metadata(&named) == Self::metadata(&before)
-            && (named.ctime(), named.ctime_nsec()) == (before.ctime(), before.ctime_nsec()))
+        Ok(true)
     }
 
     pub fn inspect(&self, root: &Path, rel: &str, full: bool) -> io::Result<Seen> {
@@ -169,7 +254,7 @@ impl Proof {
 
     /// Finish an interrupted two-name restore only when both names are the same
     /// held inode and the bin member and destination are its only two links.
-    pub fn withdraw_bin_link(&self, root: &Path, from: &str, to: &str) -> io::Result<()> {
+    pub fn withdraw_bin_link(&mut self, root: &Path, from: &str, to: &str) -> io::Result<()> {
         let source = safe_fs::pinned(root, &root.join(from))?;
         let destination = safe_fs::pinned(root, &root.join(to))?;
         let held = regular(&source.path)?;
@@ -179,7 +264,9 @@ impl Proof {
         }
         self.require_pinned(&source.path)?;
         self.require_pinned(&destination.path)?;
-        owned::unlink_move_source(&source.path, &destination.path, &before, 2, false, None)
+        owned::unlink_move_source(&source.path, &destination.path, &before, 2, false, None)?;
+        self.ctime = Some(change_time(&held.metadata()?));
+        self.require_pinned(&destination.path)
     }
 
     pub fn require_pinned(&self, path: &Path) -> io::Result<()> {
@@ -279,7 +366,7 @@ impl Member {
             companion: None,
             claim_parent: None,
             copy_to: None,
-            verified: !proof.needs_hash(),
+            verified: !proof.unstable_inode(),
             proof,
             origin: origin.into(),
             location: Location::Footage,
@@ -318,7 +405,14 @@ mod tests {
         let bytes = vec![4u8; 8192];
         fs::write(&path, &bytes).unwrap();
         let before = fs::metadata(&path).unwrap();
-        let proof = Proof::capture(&root, "clip.mp4", &before, true).unwrap();
+        // Read the prior journal format. The replacement matches its size, mtime and
+        // three sampled regions, but differs from the independently saved full hash.
+        let proof: Proof = serde_json::from_value(serde_json::json!({
+            "dev":before.dev(), "ino":before.ino(), "size":8192,
+            "sec":before.mtime(), "ns":before.mtime_nsec(),
+            "content":{"samples":format!("{:x}", Sha256::digest([4u8; 768])),
+                       "digest":format!("{:x}", Sha256::digest(&bytes))}
+        })).unwrap();
         let other = root.join("different");
         let mut f = File::create(&other).unwrap();
         let mut changed = bytes;
@@ -338,7 +432,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("bin-copy-{}", crate::footage::random_hex(12)));
         fs::create_dir(&root).unwrap();
         fs::write(root.join("source"), b"generated clip").unwrap();
-        let proof = Proof::capture(&root, "source", &fs::metadata(root.join("source")).unwrap(), true).unwrap();
+        let proof = Proof::from_stat(&fs::metadata(root.join("source")).unwrap(), true).unwrap();
         fs::write(root.join("taken"), b"uploader").unwrap();
         assert_eq!(
             proof.copy_new(&root, "source", "taken").unwrap_err().kind(),

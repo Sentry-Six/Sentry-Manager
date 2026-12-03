@@ -63,6 +63,8 @@ pub struct State {
     scans: Mutex<HashMap<String, Arc<ScanLock>>>,
     /// recycleBin.js locks: protect and trash take the same per-vehicle lock
     bin_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Wakeups only. The bin journal is the durable list of unfinished proofs.
+    proof_items: Mutex<std::collections::BTreeSet<String>>,
     pub integrity: integrity::Runs,
     /// smbTest.js: whether one runs, and when the last minute's started
     pub smb_test: Mutex<(bool, Vec<f64>)>,

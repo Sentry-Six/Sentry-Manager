@@ -103,7 +103,10 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
                 continue;
             }
             let from = f.bin_rel.clone();
-            let proof = j.proof.clone();
+            let mut proof = j.proof.clone();
+            if j.location == Location::Both || matches!(j.intent, Intent::Restore { .. }) {
+                if let Ok(rebound) = proof.at_moved_name(root, &from) { proof = rebound; }
+            }
             let replay_to = if let Intent::Restore { to } = &j.intent {
                 Some(to.clone())
             } else {
@@ -111,10 +114,11 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
             };
             let observed = proof.inspect(&root, &from, true);
             if matches!(observed, Ok(Seen::Absent)) {
-                if let Some(prior) = replay_to.filter(|p| proof.inspect(&root, p, true).ok() == Some(Seen::Match)) {
+                if let Some(prior) = replay_to.filter(|p| proof.at_moved_name(root, p).is_ok()) {
                     let j = item.files[i].journal.as_mut().unwrap();
                     j.location = Location::Footage;
                     j.intent = Intent::Idle;
+                    j.proof = proof.at_moved_name(root, &prior)?;
                     j.origin = prior.clone();
                     paths.push(prior);
                 } else {
@@ -133,19 +137,19 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
             let retry_two_names = j.location == Location::Both || replay_to.as_ref() == Some(&to);
             item.files[i].journal.as_mut().unwrap().intent = Intent::Restore { to: to.clone() };
             checkpoint(app, &item)?;
-            let from_path = root.join(&from);
             let to_path = root.join(&to);
             let mut attempted_publish = false;
             let mut r = (|| -> io::Result<()> {
                 proof.require(&root, &from, true)?;
                 safe_fs::mkdirp_inside(&root, to_path.parent().unwrap())?;
                 attempted_publish = true;
-                safe_fs::rename_inside_noreplace(&root, &from_path, &to_path)?;
-                proof.require(&root, &to, true)
+                proof.move_to(root, &from, &to)
             })();
+            item.files[i].journal.as_mut().unwrap().proof = proof.clone();
             let mut location = locate(&root, &item.files[i], &to);
             if retry_two_names && location == Location::Both && r.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists) {
                 r = proof.withdraw_bin_link(root, &from, &to);
+                item.files[i].journal.as_mut().unwrap().proof = proof.clone();
                 location = locate(root, &item.files[i], &to);
             }
             if location == Location::Both {
@@ -259,19 +263,39 @@ pub(super) fn claim_parent_changed(root: &Path, claim: &str, saved: Option<(u64,
     saved.is_none() || safe_fs::directory_id(root, root.join(claim).parent().unwrap()).ok() != saved
 }
 
+#[derive(Default, serde::Serialize)]
+pub(super) struct Verification {
+    pub metadata: usize,
+    pub sha256: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Removed {
+    pub bytes: u64,
+    pub verification: Verification,
+}
+
 pub fn delete_forever(app: &App, id: &str) -> Res<u64> {
-    let (bytes, kept) = delete_files(app, id)?;
+    Ok(delete_report(app, id)?.bytes)
+}
+
+pub(super) fn delete_report(app: &App, id: &str) -> Res<Removed> {
+    let (out, kept) = delete_checked(app, id)?;
     kept?;
-    Ok(bytes)
+    Ok(out)
 }
 
 pub fn delete_files(app: &App, id: &str) -> Res<(u64, DbResult<()>)> {
+    delete_checked(app, id).map(|(r, kept)| (r.bytes, kept))
+}
+
+pub(super) fn delete_checked(app: &App, id: &str) -> Res<(Removed, DbResult<()>)> {
     let vid = app.core.db().bin_item(id)?.ok_or_else(not_in_bin)?.vehicle_id;
     with_lock(app, &vid, || delete_locked(app, &vid, id, false))
 }
 
 /// Call under the vehicle lock. Expiry rechecks eligibility on the exact row being changed.
-pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res<(u64, DbResult<()>)> {
+pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res<(Removed, DbResult<()>)> {
     let mut item = app.core.db().bin_item(id)?.ok_or_else(not_in_bin)?;
     if item.vehicle_id != vid || (expiry && item.held()) {
         return Err(Fail::new(409, "This item is held from expiry."));
@@ -285,7 +309,7 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
     if none_here(&root, &item)? {
         return Err(not_here(&v.name));
     }
-    let mut bytes = 0;
+    let mut out = Removed::default();
     let mut removed = Vec::new();
     for i in 0..item.files.len() {
         let f = &item.files[i];
@@ -315,7 +339,7 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
             ));
         }
         let from = f.bin_rel.clone();
-        let proof = j.proof.clone();
+        let mut proof = j.proof.clone();
         let claim = match &j.intent {
             Intent::Claim { name } | Intent::Unlink { name } => name.clone(),
             _ => format!("{}/.delete-{}", dirname(&from), super::super::random_hex(16)),
@@ -334,9 +358,12 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
         if continuing_claim && claim_parent_changed(root, &claim, j.claim_parent) {
             return Err(failure(io::Error::from_raw_os_error(libc::ESTALE)));
         }
+        if continuing_claim && !recorded_unlink {
+            if let Ok(rebound) = proof.at_moved_name(root, &claim) { proof = rebound; }
+        }
         let claimed = proof.inspect(&root, &claim, true).map_err(failure)?;
         if claimed == Seen::Other
-            || (claimed == Seen::Absent && proof.inspect(root,&from,true).map_err(failure)? != if recorded_unlink {Seen::Absent} else {Seen::Match})
+            || (claimed == Seen::Absent && proof.inspect(root,&from,false).map_err(failure)? != if recorded_unlink {Seen::Absent} else {Seen::Match})
         {
             let j = item.files[i].journal.as_mut().unwrap();
             j.location = Location::Unknown;
@@ -345,13 +372,12 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
             return Err(failure(io::Error::from_raw_os_error(libc::ESTALE)));
         }
         if claimed == Seen::Absent && !recorded_unlink {
-            proof.require(&root, &from, true).map_err(failure)?;
             let parent = safe_fs::directory_id(root, root.join(&claim).parent().unwrap()).map_err(failure)?;
             let j = item.files[i].journal.as_mut().unwrap();
             j.claim_parent = Some(parent);
             j.intent = Intent::Claim { name: claim.clone() };
             checkpoint(app, &item)?;
-            safe_fs::rename_inside_noreplace(&root, &root.join(&from), &root.join(&claim)).map_err(failure)?;
+            proof.move_to(root, &from, &claim).map_err(failure)?;
         }
         if claim_parent_changed(root, &claim, item.files[i].journal.as_ref().unwrap().claim_parent) {
             return Err(failure(io::Error::from_raw_os_error(libc::ESTALE)));
@@ -367,13 +393,16 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
                     "The original bin name is occupied after claiming the file",
                 )));
             }
-            proof.require(&root, &claim, true).map_err(failure)?;
-            item.files[i].journal.as_mut().unwrap().intent = Intent::Unlink { name: claim.clone() };
+            proof.require(root, &claim, false).map_err(failure)?;
+            let j = item.files[i].journal.as_mut().unwrap();
+            j.proof = proof.clone();
+            j.intent = Intent::Unlink { name: claim.clone() };
             checkpoint(app, &item)?;
             let pinned = safe_fs::pinned(root, &root.join(&claim)).map_err(failure)?;
             proof.require_pinned(&pinned.path).map_err(failure)?;
             std::fs::remove_file(&pinned.path).map_err(failure)?;
-            bytes += proof.size;
+            out.bytes += proof.size;
+            if proof.has_digest() { out.verification.sha256 += 1; } else { out.verification.metadata += 1; }
         }
         let f = &mut item.files[i];
         removed.push(f.rel.clone());
@@ -390,5 +419,5 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
     let mut deleted = item.clone();
     deleted.files.retain(|f| f.location() == Location::Deleted);
     app.core.on_deleted(vid, &deleted.json());
-    Ok((bytes, kept))
+    Ok((out, kept))
 }

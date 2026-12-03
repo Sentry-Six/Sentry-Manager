@@ -636,13 +636,14 @@ fn trash_restore_and_delete_forever() {
     let who = Caller { confirmed: false, ..admin() };
     let refused = routes::handle(&f.app, &who, "POST", &["bin", &id, "delete"], &HashMap::new(), Some(&json!({ "confirm": true }))).unwrap();
     assert_eq!(refused.err().unwrap().body(), (403, json!({ "error": "Enter your password to confirm this change.", "code": "CONFIRM_PASSWORD" })));
-    assert_eq!(call(&f, "POST", &format!("bin/{id}/delete"), json!({ "confirm": true })).unwrap(), json!({ "bytes": 5 }));
+    assert_eq!(call(&f, "POST", &format!("bin/{id}/delete"), json!({ "confirm": true })).unwrap(), json!({ "bytes": 5, "verification": {"metadata":1,"sha256":0} }));
     assert!(!f.root.join(format!("{BIN_DIR}/{id}")).exists());
     assert_eq!(call(&f, "POST", &format!("bin/{id}/delete"), json!({ "confirm": true })).unwrap_err(), (404, json!({ "error": "Not in the Recycle Bin." })));
     assert_eq!(call(&f, "POST", "bin/nope/restore", json!({})).unwrap_err(), (404, json!({ "error": "Not in the Recycle Bin." })));
     // a clip deleted for good is remembered for the archive check (an old one is not)
     assert_eq!(f.core.db().get("deleted-clips:car").unwrap(), None);
-    assert!(f.core.inner.audits.lock().unwrap().iter().any(|l| l == "Deleted forever from the Recycle Bin: Recent 2020-01-01 08:00:00 (5 B): admin from 127.0.0.1"));
+    assert!(f.core.inner.audits.lock().unwrap().iter().any(|l| l ==
+        "Deleted forever from the Recycle Bin: Recent 2020-01-01 08:00:00 (5 B), 1 file(s) verified by metadata, 0 by SHA-256: admin from 127.0.0.1"));
 
     // an event with its thumbnail: the bin shows the picture
     let ev = id_at(&f.app, "2020-01-02 12:29:00");
@@ -656,6 +657,7 @@ fn trash_restore_and_delete_forever() {
     assert_eq!(call(&f, "POST", "bin/empty", json!({ "confirm": true, "vehicle": "nope", "ids":[item.id] })).unwrap_err().0, 404);
     let emptied = call(&f, "POST", "bin/empty", json!({ "confirm": true, "ids":[item.id] })).unwrap();
     assert_eq!([&emptied["deleted"],&emptied["failed"],&emptied["bytes"],&emptied["remaining"]],[&json!(1),&json!(0),&json!(8),&json!(0)]);
+    assert_eq!(emptied["verification"], json!({"metadata":2,"sha256":0}));
     assert_eq!(f.core.db().bin_items(None).unwrap().len(), 0);
     assert_eq!(f.core.jobs.lock().unwrap().last().unwrap(), &("done".to_string(), "8 B removed".to_string()));
 }

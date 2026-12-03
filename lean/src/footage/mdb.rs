@@ -64,6 +64,9 @@ impl BinFile {
         if self.pending { v["pending"] = json!(true); }
         if self.conflict { v["conflict"] = json!(true); }
         if let Some(j) = &self.journal {
+            if !self.pending && !j.hold && j.location == Location::Bin && j.intent == Intent::Idle && !j.proof.ready_for_expiry() {
+                v["proofPending"] = json!(true);
+            }
             if let Some(to) = &j.copy_to { v["copyTo"] = json!(to); }
             if let Intent::Claim { name } | Intent::Unlink { name } = &j.intent { v["claimRel"] = json!(name); }
             if let Intent::Restore { to } = &j.intent {
@@ -104,7 +107,7 @@ pub struct BinItem {
 impl BinItem {
     pub fn held(&self) -> bool {
         self.files.is_empty() || self.reason == "recovered" || self.files.iter().any(|f| {
-            f.pending || f.conflict || f.journal.as_ref().is_none_or(|j| j.hold || !j.verified || j.location != Location::Bin || j.intent != Intent::Idle)
+            f.pending || f.conflict || f.journal.as_ref().is_none_or(|j| j.hold || !j.verified || !j.proof.ready_for_expiry() || j.location != Location::Bin || j.intent != Intent::Idle)
         })
     }
 

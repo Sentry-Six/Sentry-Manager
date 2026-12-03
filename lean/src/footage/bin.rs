@@ -11,13 +11,14 @@ use super::bin_journal::{self as journal, Intent, Location, Member, Proof, Seen}
 use std::io;
 use std::os::fd::AsRawFd;
 mod recovery;
+mod proof_worker;
 #[cfg(test)]
 mod proof_tests;
 pub use recovery::reconcile;
 mod actions;
 pub use actions::{restore, restore_as, delete_files, delete_forever};
 pub(super) fn delete_for_policy(app:&App, vid:&str,id:&str) -> Res<(u64,DbResult<()>)> {
-    actions::delete_locked(app,vid,id,true)
+    actions::delete_locked(app,vid,id,true).map(|(r, kept)| (r.bytes, kept))
 }
 use super::ctx::{Fail, Level, Res};
 use super::mdb::{BinFile, BinItem, DbError, DbResult};
@@ -245,7 +246,7 @@ fn plan_recording(
         let proof = inv
             .file_list
             .get(rel)
-            .and_then(|f| f.identity.as_ref())
+            .and_then(|f| f.identity.as_ref()).filter(|p| p.scan_identity())
             .ok_or_else(|| io::Error::other(format!("Refresh Footage to verify {rel} before moving it.")))?;
         proof.require(root, rel, false).map_err(|e| io::Error::new(e.kind(), issue(&e, "check recording", &root.join(rel))))?;
         files.push(BinFile {
@@ -297,22 +298,23 @@ fn locate(root: &Path, f: &BinFile, origin: &str) -> Location {
     }
 }
 
-fn move_member(root: &Path, f: &BinFile) -> Result<(), (String, bool)> {
-    let j = f.journal.as_ref().expect("planned member");
+fn move_member(root: &Path, f: &mut BinFile) -> Result<(), (String, bool)> {
+    let j = f.journal.as_mut().expect("planned member");
     let from = root.join(&j.origin);
     let to = root.join(&f.bin_rel);
     let bin_parent = to.parent().unwrap();
     safe_fs::mkdirp_inside(root, bin_parent).map_err(|e| (issue(&e, "create bin folder", bin_parent), true))?;
-    j.proof.require(root, &j.origin, false).map_err(|e| (issue(&e, "check source", &from), false))?;
-    safe_fs::rename_inside_noreplace(root, &from, &to).map_err(|e| {
+    j.proof.move_to(root, &j.origin, &f.bin_rel).map_err(|e| {
+        if e.raw_os_error() == Some(libc::ESTALE) {
+            return (issue(&e, "verify recording move", &from), false);
+        }
         let parent = from.parent().unwrap();
         let bin_denied = safe_fs::writable_dir(root, bin_parent).is_err();
         let ambiguous =
             matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS)) && safe_fs::writable_dir(root, parent).is_ok();
         let op = if bin_denied { "publish to bin folder" } else { "move from footage folder" };
         (issue(&e, op, if bin_denied { bin_parent } else { parent }), bin_denied || ambiguous)
-    })?;
-    j.proof.require(root, &f.bin_rel, false).map_err(|e| (issue(&e, "verify landed file", &to), true))
+    })
 }
 
 fn put_back(root: &Path, files: &mut [BinFile]) {
@@ -321,7 +323,7 @@ fn put_back(root: &Path, files: &mut [BinFile]) {
         if locate(root, f, &origin) == Location::Bin {
             let to = root.join(&origin);
             let _ = safe_fs::mkdirp_inside(root, to.parent().unwrap())
-                .and_then(|_| safe_fs::rename_inside_noreplace(root, &root.join(&f.bin_rel), &to));
+                .and_then(|_| f.journal.as_mut().unwrap().proof.move_to(root, &f.bin_rel, &origin));
         }
         let location = locate(root, f, &origin);
         let j = f.journal.as_mut().unwrap();
@@ -498,7 +500,7 @@ fn trash_run(
                 f.journal.as_ref().is_some_and(|j| {
                     j.storage == anchor.store && (f.pending || matches!(j.location, Location::Both | Location::Footage | Location::Unknown))
                         && planned.iter().any(|p| p.rel == f.rel)
-                        && !matches!(j.proof.inspect(&root, &f.rel, true), Ok(Seen::Other | Seen::Absent))
+                        && !matches!(j.proof.interrupted_move().inspect(&root, &f.rel, false), Ok(Seen::Other | Seen::Absent))
                 })
             })) {
                 result.partial.push(json!({
@@ -524,7 +526,7 @@ fn trash_run(
             }
             let mut refusal = None;
             for i in 0..record.files.len() {
-                if let Err(e) = move_member(&root, &record.files[i]) {
+                if let Err(e) = move_member(&root, &mut record.files[i]) {
                     refusal = Some(e);
                     break;
                 }
@@ -570,6 +572,8 @@ fn trash_run(
                 }
                 if let Err(e) = checkpoint(app, &record) {
                     db_failed = Some(e);
+                } else {
+                    proof_worker::enqueue(app, &record);
                 }
                 result.moved.push(rec.id.clone());
                 result.item_ids.push(id);
@@ -681,7 +685,7 @@ pub fn holds_original(app: &App, original: &Path) -> Result<bool, String> {
 /// replacing anything, then checked; a mismatch puts it back. Ok(item id), or why not
 /// (the file is then where it was).
 pub fn adopt_original(
-    app: &App,
+    app: &Arc<App>,
     backup: &Path,
     original: &Path,
     dev: u64,
@@ -723,11 +727,14 @@ pub fn adopt_original(
         let anchor = journal::Root::open(&vehicle).map_err(|e| e.to_string())?;
         let real_root = &anchor.path;
         let store = &anchor.store;
-        // Encoder adoption is rare; bind it to the full bytes even on a local disk.
-        let proof = Proof::capture(&real_root, &origin, &st, true).map_err(|e| e.to_string())?;
+        // The Encoder has validated this pair. Bind both current metadata versions
+        // before rechecking the pair, then prove only the landed unstable member.
+        let mounts = crate::converter::mount_place::Table::read();
+        let unstable = journal::unstable_inodes(mounts.as_ref(), backup.parent().unwrap());
+        let proof = Proof::from_stat(&st, unstable).map_err(|e| e.to_string())?;
         let copy_stat = std::fs::symlink_metadata(real_root.join(&rel)).map_err(|e| issue(&e, "check converted copy", original))?;
         let mut member = Member::planned(store, &origin, proof);
-        member.companion = Some(Proof::capture(real_root, &rel, &copy_stat, true).map_err(|e| e.to_string())?);
+        member.companion = Some(Proof::from_stat(&copy_stat, unstable).map_err(|e| e.to_string())?);
         if !verified_pair() {
             return Err("The previously verified original or converted copy changed. Both are kept.".into());
         }
@@ -745,7 +752,7 @@ pub fn adopt_original(
             reason: "encoder-backup".into(),
         };
         app.core.db().add_bin_item(&record).map_err(|e| e.to_string())?;
-        if let Err((why, _)) = move_member(&real_root, &record.files[0]) {
+        if let Err((why, _)) = move_member(&real_root, &mut record.files[0]) {
             put_back(&real_root, &mut record.files);
             if record.files[0].location() == Location::Footage {
                 app.core.db().remove_bin_item(&id).map_err(|e| e.to_string())?;
@@ -760,6 +767,7 @@ pub fn adopt_original(
         j.location = Location::Bin;
         j.intent = Intent::Idle;
         checkpoint(app, &record).map_err(|e| format!("The original landed in item {id}, but its checkpoint failed: {e}"))?;
+        proof_worker::enqueue(app, &record);
         log(
             app,
             Level::Info,
@@ -861,7 +869,12 @@ fn not_here(vehicle: &str) -> Fail {
     Fail::new(409, format!("This item's files are not in the Recycle Bin of {vehicle}'s current folder (was its folder or share changed?). It stays listed; set the folder back to reach them."))
 }
 
-/// Empty the bin (of one vehicle, or all): { deleted, failed, bytes }
+pub(super) fn delete_receipt(app: &App, id: &str) -> Res<Value> {
+    let out = actions::delete_report(app, id)?;
+    Ok(json!({"bytes":out.bytes,"verification":out.verification}))
+}
+
+/// Empty exactly the confirmed items and report the completed file checks.
 pub fn empty(app: &App, vid: Option<&str>, ids: &[String]) -> Res<Value> {
     let confirmed: HashSet<_> = ids.iter().collect();
     let items: Vec<_> = app.core.db().bin_items(vid)?.into_iter().filter(|i| confirmed.contains(&i.id)).collect();
@@ -870,15 +883,18 @@ pub fn empty(app: &App, vid: Option<&str>, ids: &[String]) -> Res<Value> {
     }
     let job = app.core.job_start("empty-bin", vid, &format!("Empty the Recycle Bin ({} item(s))", items.len())).map_err(Fail::internal)?;
     let mut bytes = 0;
+    let mut verification = actions::Verification::default();
     let mut failed = 0;
     let mut deleted = 0;
     let mut error = None;
     // (manager.db failed: what is left stays in the bin, files and list alike)
     let mut stopped = None;
     for item in &items {
-        match delete_files(app, &item.id) {
-            Ok((b, kept)) => {
-                bytes += b;
+        match actions::delete_checked(app, &item.id) {
+            Ok((out, kept)) => {
+                bytes += out.bytes;
+                verification.metadata += out.verification.metadata;
+                verification.sha256 += out.verification.sha256;
                 if let Err(e) = kept {
                     stopped = Some(e);
                     break;
@@ -906,7 +922,7 @@ pub fn empty(app: &App, vid: Option<&str>, ids: &[String]) -> Res<Value> {
     if let Some(e) = error.as_ref().filter(|e| e.status == 0) {
         return Err(e.clone());
     }
-    Ok(json!({ "deleted": deleted, "failed": failed, "bytes": bytes, "remaining":items.len()-deleted, "error":error.map(|e| e.message) }))
+    Ok(json!({ "deleted": deleted, "failed": failed, "bytes": bytes, "verification": verification, "remaining":items.len()-deleted, "error":error.map(|e| e.message) }))
 }
 
 #[cfg(test)]
@@ -939,7 +955,7 @@ mod tests {
         std::fs::write(root.join(rels[0]), b"newcomer").unwrap();
         for f in &mut files[..2] {
             let st = std::fs::metadata(root.join(&f.bin_rel)).unwrap();
-            f.journal = Some(Member::planned("store",&f.rel, Proof::capture(&root,&f.bin_rel,&st,false).unwrap()));
+            f.journal = Some(Member::planned("store",&f.rel, Proof::from_stat(&st,false).unwrap()));
         }
         put_back(&root, &mut files[..2]);
         assert_eq!(files[0].location(), Location::Bin);

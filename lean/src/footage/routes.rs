@@ -447,10 +447,10 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             }
             tri!(who.require_confirmed());
             let label = tri!(app.core.db().bin_item(item)).map(|i| i.label).filter(|l| !l.is_empty()).unwrap_or_else(|| item.to_string());
-            let bytes = tri!(bin::delete_forever(app, item));
-            app.core.audit(Level::Info, &format!("Deleted forever from the Recycle Bin: {label} ({}): {}", bin::format_bytes(bytes as f64), who.by()));
+            let out = tri!(bin::delete_receipt(app, item));
+            app.core.audit(Level::Info, &format!("Deleted forever from the Recycle Bin: {label} ({}), {} file(s) verified by metadata, {} by SHA-256: {}", bin::format_bytes(js::number(out.get("bytes"))), out["verification"]["metadata"], out["verification"]["sha256"], who.by()));
             app.core.announce("bin");
-            ok(json!({ "bytes": bytes }))
+            ok(out)
         }
         ("GET", ["vehicles", id, "policy"]) => {
             let v = tri!(vehicle_or_404(app, id));

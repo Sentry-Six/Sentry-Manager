@@ -23,10 +23,7 @@ fn walk_binned(root: &Path, id: &str, store: &str) -> Walk {
             continue;
         };
         let real_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-        let unstable = !mounts
-            .as_ref()
-            .and_then(|t| t.permission_mount(&real_dir))
-            .is_some_and(|(fs, _)| matches!(fs, "ext2" | "ext3" | "ext4" | "xfs" | "btrfs" | "tmpfs" | "zfs" | "fuse.shfs"));
+        let unstable = journal::unstable_inodes(mounts.as_ref(), &real_dir);
         walk.dirs.push(rel.clone());
         for ent in list {
             let Ok(ent) = ent else {
@@ -59,7 +56,7 @@ fn walk_binned(root: &Path, id: &str, store: &str) -> Walk {
                 walk.incomplete = true;
                 continue;
             };
-            let proof = Proof::capture(root, &bin_rel, &m, unstable);
+            let proof = Proof::from_stat(&m, unstable);
             if proof.is_err() {
                 walk.incomplete = true;
             }
@@ -96,7 +93,6 @@ fn recover_item(app: &App, root: &Path, store: &str, item: &mut BinItem) -> Res<
         let j = f.journal.as_ref().unwrap();
         f.pending
             || j.intent != Intent::Idle
-            || (!j.verified && !j.hold)
             || matches!(j.location, Location::Unknown | Location::Both | Location::Deleted)
     });
     if !working && !item.files.iter().all(|f| f.location() == Location::Footage) {
@@ -114,6 +110,15 @@ fn recover_item(app: &App, root: &Path, store: &str, item: &mut BinItem) -> Res<
             _ => j.origin.clone(),
         };
         let uncertain = j.intent == Intent::Idle && matches!(j.location, Location::Unknown | Location::Both);
+        let landing = match &j.intent {
+            Intent::Trash if j.location == Location::Footage => Some(f.bin_rel.as_str()),
+            Intent::Restore { to } => Some(to.as_str()),
+            Intent::Claim { name } => Some(name.as_str()),
+            _ => None,
+        };
+        let rebound = landing.and_then(|rel| j.proof.at_moved_name(root, rel).ok());
+        if let Some(proof) = rebound { f.journal.as_mut().unwrap().proof = proof; }
+        let j = f.journal.as_ref().unwrap();
         let located = if trash || uncertain || matches!(j.intent, Intent::Restore { .. }) {
             Some(locate(root, f, &origin))
         } else {
@@ -158,9 +163,7 @@ fn recover_item(app: &App, root: &Path, store: &str, item: &mut BinItem) -> Res<
                 }
                 (Ok(Seen::Match), Ok(Seen::Absent)) => {
                     // Return the verified claim to its listed name so Restore is available again.
-                    if safe_fs::rename_inside_noreplace(root, &root.join(name), &root.join(&f.bin_rel)).is_ok()
-                        && j.proof.require(root, &f.bin_rel, true).is_ok()
-                    {
+                    if j.proof.move_to(root, name, &f.bin_rel).is_ok() {
                         j.location = Location::Bin;
                         j.intent = Intent::Idle;
                     }
@@ -171,16 +174,6 @@ fn recover_item(app: &App, root: &Path, store: &str, item: &mut BinItem) -> Res<
         if j.location == Location::Footage && j.proof.inspect(root, &j.origin, true).ok() != Some(Seen::Match) {
             j.location = Location::Unknown;
             j.hold = true;
-        }
-        if !j.verified && j.location == Location::Bin && j.intent == Intent::Idle {
-            match j.proof.inspect(root, &f.bin_rel, true) {
-                Ok(Seen::Match) => j.verified = true,
-                Ok(_) => {
-                    j.location = Location::Unknown;
-                    j.hold = true;
-                }
-                Err(_) => {} // A later writable pass retries the read.
-            }
         }
     }
     if item
@@ -212,7 +205,7 @@ fn recover_item(app: &App, root: &Path, store: &str, item: &mut BinItem) -> Res<
 }
 
 /// Observational replay. A recovered intent never initiates a new permanent delete.
-pub fn reconcile(app: &App, vid: &str) -> Res<(usize, usize)> {
+pub fn reconcile(app: &Arc<App>, vid: &str) -> Res<(usize, usize)> {
     with_lock(app, vid, || {
         let (v, _) = root_of(app, vid)?;
         let anchor = journal::Root::open(&v)?;
@@ -224,6 +217,7 @@ pub fn reconcile(app: &App, vid: &str) -> Res<(usize, usize)> {
             if recover_item(app, &root, &store, &mut item)? {
                 fixed += 1;
             }
+            proof_worker::enqueue(app, &item);
         }
         let dir = root.join(BIN_DIR);
         let fd = match safe_fs::open_dir_inside(&root, &dir, false) {
