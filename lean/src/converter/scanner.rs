@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtOrd};
 
 pub const GROUPS: [&str; 3] = ["RecentClips", "SavedClips", "SentryClips"];
+/// Clips in no Tesla clip folder (an app's imports, a hand-made copy): converted only when
+/// `includedGroups` names them, or when it is not set at all.
+pub const OTHER: &str = "OtherClips";
 pub const DEFAULT_GROUP_ORDER: [&str; 3] = ["SavedClips", "SentryClips", "RecentClips"];
 
 pub fn canonical_group(name: &str) -> Option<&'static str> {
@@ -171,6 +174,7 @@ impl ScanFolder<'_> {
 
 struct Walk<'a> {
     included: Vec<&'static str>,
+    include_other: bool,
     order: Vec<&'static str>,
     source_root: PathBuf,
     source_real: PathBuf,
@@ -266,7 +270,7 @@ impl<'a> Walk<'a> {
             Some(n) => n,
             None => return Ok(true),
         };
-        if let Some(tidy) = self.tidy {
+        if let Some(tidy) = self.tidy.filter(|_| group.is_some() || self.include_other) {
             let found: Vec<super::leftovers::Found> = named
                 .iter()
                 .filter(|(n, _)| super::leftovers::is_leftover_name(n))
@@ -287,7 +291,8 @@ impl<'a> Walk<'a> {
                 }
             }
         }
-        if let Some(folders) = self.folders {
+        // (files outside the chosen groups are never converted, so their folder needs no access)
+        if let Some(folders) = self.folders.filter(|_| group.is_some() || self.include_other) {
             folders(ScanFolder { dir, group, group_rel, entries: &named });
         }
         for (name, t) in named {
@@ -342,6 +347,9 @@ impl<'a> Walk<'a> {
                 continue;
             }
             if !t.is_file() {
+                continue;
+            }
+            if group.is_none() && !self.include_other {
                 continue;
             }
             let parsed = parse_tesla_filename(&name);
@@ -445,7 +453,7 @@ pub(super) fn scan_folders(config: &Value, issue: &(dyn Fn(&Path, &std::io::Erro
     let no_issue = |_: &Path, _: &std::io::Error| {};
     let Some(w) = walk_for(config, None, None, None, &no_issue, None, None)? else { return Ok(()) };
     let first = Job { dir: w.source_root.clone(), rel: vec![], group: w.root_group, group_rel: vec![] };
-    let lister = Lister { included: w.included, order: w.order, source_root: w.source_root, source_real: w.source_real, destination: w.destination, dest_abs_inside: w.dest_abs_inside, dest_real_inside: w.dest_real_inside, issue, folders };
+    let lister = Lister { included: w.included, include_other: w.include_other, order: w.order, source_root: w.source_root, source_real: w.source_real, destination: w.destination, dest_abs_inside: w.dest_abs_inside, dest_real_inside: w.dest_real_inside, issue, folders };
     // (folders still to list, folders being listed)
     let work = Mutex::new((VecDeque::from([first]), 0usize));
     let changed = Condvar::new();
@@ -490,6 +498,7 @@ struct Job { dir: PathBuf, rel: Vec<String>, group: Option<&'static str>, group_
 
 struct Lister<'a> {
     included: Vec<&'static str>,
+    include_other: bool,
     order: Vec<&'static str>,
     source_root: PathBuf,
     source_real: PathBuf,
@@ -535,7 +544,9 @@ impl Lister<'_> {
             Some(n) => n,
             None => return Ok(vec![]),
         };
-        (self.folders)(ScanFolder { dir: &job.dir, group: job.group, group_rel: &job.group_rel, entries: &named });
+        if job.group.is_some() || self.include_other {
+            (self.folders)(ScanFolder { dir: &job.dir, group: job.group, group_rel: &job.group_rel, entries: &named });
+        }
         let mut next = vec![];
         for (name, t) in named {
             if !t.is_dir() || name.starts_with('.') { continue; }
@@ -572,12 +583,20 @@ fn scan_with(config:&Value,cancel:Option<&AtomicBool>,retry:Option<Retry>,tidy:O
 /// The walk scan_with makes for `config`; None: the source root is a group that is not included.
 fn walk_for<'a>(config:&Value,cancel:Option<&'a AtomicBool>,retry:Option<Retry<'a>>,tidy:Option<Tidy<'a>>,issue:&'a dyn Fn(&Path,&std::io::Error),visit:Option<&'a dyn Fn(&Path)>,folders:Option<&'a dyn Fn(ScanFolder<'_>)>)->CResult<Option<Walk<'a>>> {
     let Some(root) = config.get("sourceRoot").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return Err(CError::type_error("sourceRoot is required")) };
+    let mut include_other = false;
     let included: Vec<&'static str> = match config.get("includedGroups") {
-        None | Some(Value::Null) => GROUPS.to_vec(),
+        None | Some(Value::Null) => {
+            include_other = true;
+            GROUPS.to_vec()
+        }
         Some(Value::Array(a)) => {
             let mut v = Vec::new();
             for g in a {
                 let name = g.as_str().unwrap_or("");
+                if name == OTHER {
+                    include_other = true;
+                    continue;
+                }
                 let Some(c) = canonical_group(name) else { return Err(CError::type_error(format!("Unknown Tesla clip group: {name}"))) };
                 if !v.contains(&c) {
                     v.push(c);
@@ -605,7 +624,7 @@ fn walk_for<'a>(config:&Value,cancel:Option<&'a AtomicBool>,retry:Option<Retry<'
     }
     let dest_abs_inside = destination.as_ref().is_some_and(|(a, _)| same_or_descendant(&source_root, a));
     let dest_real_inside = destination.as_ref().is_some_and(|(_, r)| same_or_descendant(&source_real, r));
-    Ok(Some(Walk { included, order, source_root, source_real, root_group, destination, dest_abs_inside, dest_real_inside, cancel, retry, tidy, issue, visit, folders }))
+    Ok(Some(Walk { included, include_other, order, source_root, source_real, root_group, destination, dest_abs_inside, dest_real_inside, cancel, retry, tidy, issue, visit, folders }))
 }
 
 #[cfg(test)]
@@ -730,6 +749,68 @@ mod tests {
         theirs["compared"] = Value::Array(reordered);
     }
 
+    /// The Node scanner took clips in no Tesla clip folder whatever the selection; here a
+    /// selection that does not name Other leaves them out (and their row of `compared`).
+    fn other_opt_in(config: &Value, theirs: &mut Value) {
+        let Some(groups) = config.get("includedGroups").and_then(Value::as_array) else { return };
+        if groups.iter().any(|g| g == OTHER) {
+            return;
+        }
+        let items = theirs["items"].as_array().cloned().unwrap_or_default();
+        let keep: Vec<usize> = (0..items.len()).filter(|&i| !items[i]["group"].is_null() || items[i].get("error").is_some()).collect();
+        if keep.len() == items.len() {
+            return;
+        }
+        let n = items.len();
+        let compared = theirs["compared"].as_array().cloned().unwrap_or_default();
+        let paths = items.iter().filter(|i| i.get("relativePath").is_some()).count();
+        theirs["items"] = Value::Array(keep.iter().map(|&i| items[i].clone()).collect());
+        if compared.len() == paths * paths && paths == n {
+            theirs["compared"] = Value::Array(keep.iter().flat_map(|&a| keep.iter().map(move |&b| (a, b))).map(|(a, b)| compared[a * n + b].clone()).collect());
+        }
+    }
+
+    #[test]
+    fn clips_in_no_clip_folder_are_converted_only_when_other_is_chosen() {
+        let base = std::env::temp_dir().join(format!("lean-scan-other-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("TeslaCam");
+        for f in ["SavedClips/2026-10-19_10-00-00/2026-10-19_09-59-00-front.mp4", "Imported/2026-01-02_13-49-16/2026-01-02_13-38-41-back.mp4", "2026-10-16_01-00-00-front.mp4"] {
+            let p = root.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"clip").unwrap();
+        }
+        let found = |groups: Value| {
+            let mut out = Vec::new();
+            scan(&json!({ "sourceRoot": root, "includedGroups": groups }), None, None, &mut |d| {
+                out.push(d.value["relativePath"].as_str().unwrap().to_string());
+                true
+            }).unwrap();
+            out.sort();
+            out
+        };
+        assert_eq!(found(json!(["SavedClips"])), ["SavedClips/2026-10-19_10-00-00/2026-10-19_09-59-00-front.mp4"]);
+        assert_eq!(found(json!(["SavedClips", "SentryClips", "RecentClips"])).len(), 1);
+        assert_eq!(found(json!(["OtherClips"])), ["2026-10-16_01-00-00-front.mp4", "Imported/2026-01-02_13-49-16/2026-01-02_13-38-41-back.mp4"]);
+        assert_eq!(found(json!(["SavedClips", "OtherClips"])).len(), 3);
+        assert_eq!(found(Value::Null).len(), 3, "a setup that never chose groups keeps converting everything");
+        let needing = |groups: Value| {
+            let seen = std::sync::Mutex::new(Vec::new());
+            scan_folders(&json!({ "sourceRoot": root, "includedGroups": groups }), &|_, _| {}, &|f| {
+                if f.needs_access(false, None) {
+                    seen.lock().unwrap().push(f.dir.strip_prefix(&root).unwrap().to_string_lossy().into_owned());
+                }
+            }).unwrap();
+            let mut v = seen.into_inner().unwrap();
+            v.sort();
+            v
+        };
+        assert_eq!(needing(json!(["SavedClips"])), ["SavedClips/2026-10-19_10-00-00"], "folders holding only unchosen clips need no access");
+        assert_eq!(needing(json!(["OtherClips"])), ["", "Imported/2026-01-02_13-49-16"]);
+        assert_eq!(needing(Value::Null).len(), 3);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn parity_with_node_scanner() {
         let base = std::env::temp_dir().join(format!("lean-scan-{}", std::process::id()));
@@ -789,6 +870,7 @@ mod tests {
         for (n, config) in configs.iter().enumerate() {
             let places = [("{BASE}", base.to_string_lossy().into_owned())];
             let mut theirs = crate::reference::answer("converter-scan", &places, config);
+            other_opt_in(config, &mut theirs);
             ino_of(&mut theirs["items"]);
             listing_order(&root, &mut theirs);
             let mut mine = Vec::new();
@@ -813,6 +895,29 @@ mod tests {
             assert_eq!(Value::Array(compared), theirs["compared"], "config {n}");
         }
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cleanup_only_touches_selected_folders_even_under_an_unselected_ancestor() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let root = temp.path();
+        let other = root.join("Imported");
+        let saved = other.join("SavedClips/2024-01-01_12-00-00");
+        fs::create_dir_all(&saved).unwrap();
+        let clip = "2024-01-01_12-00-00-front.mp4";
+        let backup = format!("BACKUP-{clip}");
+        for dir in [&other, &saved] {
+            fs::write(dir.join(&backup), b"original").unwrap();
+        }
+        let tidy = |d: &TidyDir| fs::rename(d.dir.join(&backup), d.dir.join(clip)).is_ok();
+        let run = |group: &str| {
+            scan_tidy(&json!({"sourceRoot":root, "includedGroups":[group]}), None, None, Some(&tidy), &mut |_| true).unwrap();
+        };
+        run("SavedClips");
+        assert_eq!(fs::read(saved.join(clip)).unwrap(), b"original");
+        assert!(other.join(&backup).exists() && !other.join(clip).exists(), "an unselected backup stays put");
+        run("OtherClips");
+        assert_eq!(fs::read(other.join(clip)).unwrap(), b"original");
     }
 
     #[test]
