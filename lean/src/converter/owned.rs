@@ -203,7 +203,7 @@ fn remaining_links(file: &File) -> io::Result<u64> {
 
 /// The last syscall of a link-based move, including after restart. A path
 /// substituted since link(2) must never be unlinked as the moved file.
-pub(super) fn unlink_move_source(from: &Path, to: &Path, held: &fs::Metadata, links: u64, original: bool, digest: Option<&Expected>) -> io::Result<()> {
+pub(crate) fn unlink_move_source(from: &Path, to: &Path, held: &fs::Metadata, links: u64, original: bool, digest: Option<&Expected>) -> io::Result<()> {
     test_hook("withdrawing-name", from, to)?;
     if let Some(record) = digest {
         if !matches!(open_verified(to, record, false)?, Opened::Verified(_, _)) {

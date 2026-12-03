@@ -124,30 +124,33 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
                 checkpoint(app, &item)?;
                 continue;
             }
-            // An outstanding two-name restore must retain its previous destination.
-            if replay_to
-                .as_ref()
-                .is_some_and(|prior| prior != &to && proof.inspect(&root, prior, true).ok() == Some(Seen::Match))
-            {
+            if replay_to.as_ref().is_some_and(|prior| prior != &to && prior != &f.rel
+                && proof.inspect(root, prior, true).ok() == Some(Seen::Match)) {
                 failed += 1;
-                error.get_or_insert_with(|| {
-                    "The previous restore already published a name. Both files are held for inspection.".into()
-                });
+                error.get_or_insert_with(|| "The previous restore already published an alternate name. Both files remain held.".into());
                 continue;
             }
+            let retry_two_names = j.location == Location::Both || replay_to.as_ref() == Some(&to);
             item.files[i].journal.as_mut().unwrap().intent = Intent::Restore { to: to.clone() };
             checkpoint(app, &item)?;
             let from_path = root.join(&from);
             let to_path = root.join(&to);
             let mut attempted_publish = false;
-            let r = (|| -> io::Result<()> {
+            let mut r = (|| -> io::Result<()> {
                 proof.require(&root, &from, true)?;
                 safe_fs::mkdirp_inside(&root, to_path.parent().unwrap())?;
                 attempted_publish = true;
                 safe_fs::rename_inside_noreplace(&root, &from_path, &to_path)?;
                 proof.require(&root, &to, true)
             })();
-            let location = locate(&root, &item.files[i], &to);
+            let mut location = locate(&root, &item.files[i], &to);
+            if retry_two_names && location == Location::Both && r.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists) {
+                r = proof.withdraw_bin_link(root, &from, &to);
+                location = locate(root, &item.files[i], &to);
+            }
+            if location == Location::Both {
+                alternate_available = true;
+            }
             let fallback = r.as_ref().err().is_some_and(|e| {
                 matches!(
                     e.raw_os_error(),
@@ -191,7 +194,8 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
                     paths.push(to);
                     j.intent = Intent::Idle;
                 }
-                (Err(e), Location::Bin) if e.kind() == io::ErrorKind::AlreadyExists => {
+                (Err(e), place) if (matches!(place, Location::Bin | Location::Both) && e.kind() == io::ErrorKind::AlreadyExists)
+                    || (place == Location::Both && e.raw_os_error() == Some(libc::ESTALE)) => {
                     conflicts += 1;
                     f.conflict = true;
                     j.intent = Intent::Idle;
@@ -289,7 +293,9 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
         if matches!(j.location, Location::Footage | Location::Deleted) && j.intent == Intent::Idle {
             continue;
         }
-        if matches!(j.intent, Intent::Restore { .. } | Intent::Trash) || matches!(j.location, Location::Both | Location::Unknown)
+        let continuing_claim = matches!(j.intent, Intent::Claim { .. } | Intent::Unlink { .. });
+        if matches!(j.intent, Intent::Restore { .. } | Intent::Trash)
+            || (matches!(j.location, Location::Both | Location::Unknown) && !continuing_claim)
         {
             return Err(Fail::new(
                 409,
@@ -325,6 +331,9 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
                 ),
             )
         };
+        if continuing_claim && claim_parent_changed(root, &claim, j.claim_parent) {
+            return Err(failure(io::Error::from_raw_os_error(libc::ESTALE)));
+        }
         let claimed = proof.inspect(&root, &claim, true).map_err(failure)?;
         if claimed == Seen::Other
             || (claimed == Seen::Absent && proof.inspect(root,&from,true).map_err(failure)? != if recorded_unlink {Seen::Absent} else {Seen::Match})
@@ -344,12 +353,15 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
             checkpoint(app, &item)?;
             safe_fs::rename_inside_noreplace(&root, &root.join(&from), &root.join(&claim)).map_err(failure)?;
         }
-        if recorded_unlink && claim_parent_changed(root, &claim, item.files[i].journal.as_ref().unwrap().claim_parent) {
+        if claim_parent_changed(root, &claim, item.files[i].journal.as_ref().unwrap().claim_parent) {
             return Err(failure(io::Error::from_raw_os_error(libc::ESTALE)));
         }
         if !recorded_unlink || claimed == Seen::Match {
-            // A failed link-based claim can leave two names. Neither is expendable
-            // until the source name has definitely been withdrawn.
+            // A denied source unlink may leave both private names. A retry can
+            // withdraw the bin name only when the persisted claim is its exact link.
+            if continuing_claim && !recorded_unlink && claimed == Seen::Match && proof.inspect(root, &from, true).map_err(failure)? == Seen::Match {
+                proof.withdraw_bin_link(root, &from, &claim).map_err(failure)?;
+            }
             if proof.inspect(&root, &from, false).map_err(failure)? != Seen::Absent {
                 return Err(failure(io::Error::other(
                     "The original bin name is occupied after claiming the file",

@@ -8,7 +8,7 @@ A move returns recording IDs in `moved` and the newly created bin IDs in `itemId
 
 Bin items expose whether they are held from expiry, the observed file locations, the configured age limit and whether cleanup is scheduled. Restore reports restored and remaining file counts, conflicts, missing members and access errors. Its optional `alternate` flag restores into new subfolders. When the filesystem requires a copy, `copies` identifies verified copies and the original stays held. A recorded claim or alternate path is visible on the file entry.
 
-Vehicle summaries also expose the policy revision. The snapshot list reports the actual database backup size, including catalogued file identities.
+Vehicle summaries also expose the policy revision. The snapshot list reports the actual database backup size, including catalogued file identities and the Recycle Bin recording index.
 
 Empty requires `confirm: true` and the displayed `ids`. It stops on the first failure and reports logical bytes removed and the remaining selection count. Policy previews include the current eligible permanent-delete count. Run accepts the confirmed rule and revision in `expect`. Its saved result includes blocked recordings, the remaining size deficit and failed permanent deletes.
 

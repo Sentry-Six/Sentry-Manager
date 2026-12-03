@@ -386,6 +386,63 @@ fn rb51_restore_under_alternate_names_preserves_the_upload() {
 }
 
 #[test]
+fn rb51_two_private_delete_links_survive_until_retry_or_recovery() {
+    use sentry_lean::footage::{bin_journal::Intent, safe_fs};
+    for retry in [false, true] {
+        let f = fixture("two-name-delete", &[(A, b"original")]);
+        let mut item = bin_first(&f);
+        let from = f.root.join(&item.files[0].bin_rel);
+        let claim = format!("{}/.delete-0123456789abcdef", from.parent().unwrap().strip_prefix(&f.root).unwrap().display());
+        let to = f.root.join(&claim);
+        std::fs::hard_link(&from, &to).unwrap();
+        let j = item.files[0].journal.as_mut().unwrap();
+        j.intent = Intent::Claim { name: claim };
+        j.claim_parent = Some(safe_fs::directory_id(&f.root, from.parent().unwrap()).unwrap());
+        f.core.db().update_bin_files(&item.id, &item.files, item.bytes).unwrap();
+        let third = f.root.join("unrelated-link");
+        std::fs::hard_link(&from, &third).unwrap();
+        assert!(bin::delete_forever(&f.app, &item.id).is_err());
+        assert!(from.exists() && to.exists() && third.exists());
+        std::fs::remove_file(third).unwrap();
+        if retry {
+            assert_eq!(bin::delete_forever(&f.app, &item.id).unwrap(), 8);
+            assert!(!from.exists());
+        } else {
+            bin::reconcile(&f.app, "car").unwrap();
+            assert_eq!(std::fs::read(&from).unwrap(), b"original");
+            let row = f.core.db().bin_item(&item.id).unwrap().unwrap();
+            assert!(row.files[0].json().get("claimRel").is_none());
+        }
+        assert!(!to.exists());
+    }
+}
+
+#[test]
+fn rb51_retry_of_a_two_name_move_uses_the_existing_item() {
+    use sentry_lean::footage::bin_journal::Location;
+    let f = fixture("two-name-retry", &[(A, b"original")]);
+    let mut item = bin_first(&f);
+    let from = f.root.join(&item.files[0].bin_rel);
+    let to = f.root.join(A);
+    std::fs::hard_link(&from, &to).unwrap();
+    let journal = item.files[0].journal.as_mut().unwrap();
+    journal.location = Location::Both;
+    journal.hold = true;
+    f.core.db().update_bin_files(&item.id, &item.files, item.bytes).unwrap();
+    f.app.scan_now("car", true).unwrap();
+    let recording = ids(&f.app)[0].0.clone();
+    let retried = bin::trash(&f.app, "car", &[recording], "manual").unwrap();
+    assert!(retried.moved.is_empty());
+    assert_eq!(retried.partial[0]["itemId"], item.id);
+    assert_eq!(f.core.db().bin_items(Some("car")).unwrap().len(), 1);
+    let restored = bin::restore(&f.app, &item.id).unwrap();
+    assert_eq!((restored["restored"].as_u64(), restored["remaining"].as_u64()), (Some(1), Some(0)));
+    assert_eq!(std::fs::read(to).unwrap(), b"original");
+    assert!(!from.exists());
+    assert!(f.core.db().bin_item(&item.id).unwrap().is_none());
+}
+
+#[test]
 fn rb51_alternate_restore_keeps_the_destination_access_error() {
     use std::os::unix::fs::PermissionsExt;
     // Root bypasses the directory write permissions exercised by this test.

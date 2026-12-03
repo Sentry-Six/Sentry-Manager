@@ -167,6 +167,21 @@ impl Proof {
         }
     }
 
+    /// Finish an interrupted two-name restore only when both names are the same
+    /// held inode and the bin member and destination are its only two links.
+    pub fn withdraw_bin_link(&self, root: &Path, from: &str, to: &str) -> io::Result<()> {
+        let source = safe_fs::pinned(root, &root.join(from))?;
+        let destination = safe_fs::pinned(root, &root.join(to))?;
+        let held = regular(&source.path)?;
+        let before = held.metadata()?;
+        if before.nlink() != 2 {
+            return Err(changed());
+        }
+        self.require_pinned(&source.path)?;
+        self.require_pinned(&destination.path)?;
+        owned::unlink_move_source(&source.path, &destination.path, &before, 2, false, None)
+    }
+
     pub fn require_pinned(&self, path: &Path) -> io::Result<()> {
         if self.matches(path, true)? {
             Ok(())

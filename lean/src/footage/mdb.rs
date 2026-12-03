@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS bin_items (
   id TEXT PRIMARY KEY, vehicle_id TEXT NOT NULL, label TEXT NOT NULL, category TEXT NOT NULL,
   start_at TEXT, bytes INTEGER NOT NULL, files TEXT NOT NULL, trashed_at INTEGER NOT NULL, reason TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS bin_items_recording ON bin_items(vehicle_id, category, start_at);
 CREATE TABLE IF NOT EXISTS jobs (
   id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, vehicle_id TEXT, status TEXT NOT NULL,
   title TEXT NOT NULL, detail TEXT, started_at INTEGER NOT NULL, finished_at INTEGER, result TEXT, external_id TEXT
@@ -266,6 +267,14 @@ impl ManagerDb {
                 rows
             }
         };
+        Ok(rows)
+    }
+
+    /// Narrow an overlap check to an event or timestamp before decoding its manifests.
+    pub fn bin_items_for_recording(&self, vehicle: &str, category: &str, start: Option<&str>) -> DbResult<Vec<BinItem>> {
+        let conn = self.read_lock();
+        let mut q = conn.prepare_cached("SELECT * FROM bin_items WHERE vehicle_id = ? AND category = ? AND start_at IS ?")?;
+        let rows = q.query_map(params![vehicle, category, start], bin_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 

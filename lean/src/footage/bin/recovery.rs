@@ -148,6 +148,14 @@ fn recover_item(app: &App, root: &Path, store: &str, item: &mut BinItem) -> Res<
                     j.location = Location::Bin;
                     j.intent = Intent::Idle;
                 }
+                (Ok(Seen::Match), Ok(Seen::Match)) if !committed_unlink => {
+                    if j.proof.withdraw_bin_link(root, name, &f.bin_rel).is_ok() {
+                        j.location = Location::Bin;
+                        j.intent = Intent::Idle;
+                    } else {
+                        j.location = Location::Unknown;
+                    }
+                }
                 (Ok(Seen::Match), Ok(Seen::Absent)) => {
                     // Return the verified claim to its listed name so Restore is available again.
                     if safe_fs::rename_inside_noreplace(root, &root.join(name), &root.join(&f.bin_rel)).is_ok()

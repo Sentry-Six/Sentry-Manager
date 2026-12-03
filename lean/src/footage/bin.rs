@@ -483,6 +483,28 @@ fn trash_run(
                     return;
                 }
             };
+            // A reader can leave a private bin link and a public name after a
+            // failed withdrawal. Retrying must lead back to the original item.
+            let previous = match app.core.db().bin_items_for_recording(vid, rec.category, rec.start.as_deref()) {
+                Ok(items) => items,
+                Err(e) => {
+                    db_failed = Some(e);
+                    return;
+                }
+            };
+            if let Some(item) = previous.iter().find(|item| item.files.iter().any(|f| {
+                f.journal.as_ref().is_some_and(|j| {
+                    j.storage == anchor.store && (f.pending || matches!(j.location, Location::Both | Location::Footage | Location::Unknown))
+                        && planned.iter().any(|p| p.rel == f.rel)
+                        && !matches!(j.proof.inspect(&root, &f.rel, true), Ok(Seen::Other | Seen::Absent))
+                })
+            })) {
+                result.partial.push(json!({
+                    "id": rec.id, "itemId": item.id, "locations": item.locations(),
+                    "message": "A previous move still lists this recording. Open that Recycle Bin item to resolve it."
+                }));
+                return;
+            }
             let mut record = BinItem {
                 id: id.clone(),
                 vehicle_id: vid.to_string(),
