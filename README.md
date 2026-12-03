@@ -1,6 +1,7 @@
 # Sentry Six Manager
 
 [![Downloads](docs/badges/downloads.svg)](https://github.com/Sentry-Six/Sentry-Manager/pkgs/container/sentry-manager)
+[![Open Collective](https://img.shields.io/badge/Open%20Collective-donate-7FADF2?logo=opencollective&logoColor=white)](https://opencollective.com/sentry-six)
 
 Watch, convert and look after your Tesla's dashcam archive from any browser.
 Sentry Six Manager runs on your NAS or home server in Docker. It brings the
@@ -106,6 +107,10 @@ in *System → Shell*, then stop and start the app ([TrueNAS](docs/truenas.md#up
   app; the Viewer leaves them out.
 - Desktop-only converter options (keep running when closed, start with
   Windows).
+
+## Support
+
+Sentry Six is built by a small volunteer team. Donations through [Open Collective](https://opencollective.com/sentry-six) pay for our server, domains and Apple Developer account, and the rest goes to the hardware we test on. Every expense is public.
 
 ## Credits and license
 
