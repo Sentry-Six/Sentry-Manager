@@ -33,6 +33,22 @@ s=s.replace(getattr, getattr+'''
     if (res == 0 && name && !strncmp(name+1, ".fuse_hidden", 12) && getenv("S6_FUSE_RAW_LINKS"))
         stbuf->st_nlink++; /* undo the hidden-node adjustment in libfuse's getattr */
 ''')
+# A marked test directory can enumerate a withdrawn name even though a fresh
+# no-follow lookup returns ENOENT. Ordinary fixture runs have no marker.
+close_dir="\tclosedir(dp);"
+assert s.count(close_dir)==1
+s=s.replace(close_dir, '''
+    char name[256];
+    ssize_t len = readlinkat(dirfd(dp), "../.s6-test-stale-dirent", name, sizeof(name)-1);
+    if (len > 0) {
+        struct stat st;
+        name[len] = 0;
+        if (!strchr(name, '/') && fstatat(dirfd(dp), name, &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT) {
+            struct stat cached = { .st_mode = S_IFREG };
+            filler(buf, name, &cached, 0, fill_dir_plus);
+        }
+    }
+''' + close_dir)
 Path(sys.argv[2]).write_text("#include <stdlib.h>\n"+s.replace(a,b).replace('#define _GNU_SOURCE',''))
 PY
 gcc -D_GNU_SOURCE -DHAVE_SETXATTR -DHAVE_UTIMENSAT -I"$example" -I"$work/pkg/usr/include/fuse3" "$work/fs.c" -l:libfuse3.so.3 -o "$work/passthrough"

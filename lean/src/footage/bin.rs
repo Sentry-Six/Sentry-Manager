@@ -262,13 +262,23 @@ fn plan_recording(
             conflict: false,
         });
     }
-    check_event(root, rec, &files, false)?;
+    check_event(root, rec, &files)?;
     Ok(files)
 }
 
-fn check_event(root: &Path, rec: &super::inventory::Recording, files: &[BinFile], moved: bool) -> io::Result<()> {
+fn check_event(root: &Path, rec: &super::inventory::Recording, files: &[BinFile]) -> io::Result<()> {
     if rec.event_id.is_none() {
         return Ok(());
+    }
+    let changed = || io::Error::other(format!("The files in {} changed since the scan.", rec.folder));
+    let mut expected = HashSet::new();
+    let mut landed = HashSet::new();
+    for file in files {
+        match file.location() {
+            Location::Footage | Location::Both => { expected.insert(file.rel.as_str()); }
+            Location::Bin => { landed.insert(file.rel.as_str()); }
+            Location::Unknown | Location::Deleted => return Err(changed()),
+        }
     }
     let dir = safe_fs::open_dir_inside(root, &root.join(&rec.folder), false)?;
     let listed = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
@@ -277,13 +287,21 @@ fn check_event(root: &Path, rec: &super::inventory::Recording, files: &[BinFile]
         let ent = ent?;
         let name = ent.file_name().into_string().map_err(|_| io::Error::other("An event member has an unreadable name."))?;
         let rel = format!("{}/{name}", rec.folder);
-        if ent.file_type()?.is_file() && !super::is_converter_artifact(&name) && super::classify(&rel).is_some() {
+        if landed.contains(rel.as_str()) {
+            // A stale directory entry for our own move is harmless only if a
+            // fresh no-follow lookup in this pinned directory proves it absent.
+            match std::fs::symlink_metadata(ent.path()) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+                Ok(_) => return Err(changed()),
+            }
+        }
+        if !super::is_converter_artifact(&name) && super::classify(&rel).is_some() && ent.file_type()?.is_file() {
             names.insert(rel);
         }
     }
-    let expected = if moved { HashSet::new() } else { files.iter().map(|f| f.rel.clone()).collect() };
-    if names != expected {
-        return Err(io::Error::other(format!("The files in {} changed since the scan. Refresh Footage and try again.", rec.folder)));
+    if names.len() != expected.len() || expected.iter().any(|rel| !names.contains(*rel)) {
+        return Err(changed());
     }
     Ok(())
 }
@@ -514,8 +532,29 @@ fn trash_run(
                 }
             };
             let root = anchor.path.clone();
-            let planned = plan_recording(&root, &anchor.store, &id, rec, &inv);
-            let planned = match planned {
+            // A split may already have withdrawn some scanned names. Find the
+            // existing item before asking the whole recording to be in Footage.
+            let previous = match app.core.db().bin_items_for_recording(vid, rec.category, rec.start.as_deref()) {
+                Ok(items) => items,
+                Err(e) => {
+                    db_failed = Some(e);
+                    return;
+                }
+            };
+            if let Some(item) = previous.iter().find(|item| item.files.iter().any(|f| {
+                f.journal.as_ref().is_some_and(|j| {
+                    j.storage == anchor.store && (f.pending || matches!(j.location, Location::Both | Location::Footage | Location::Unknown))
+                        && rels.contains(&f.rel)
+                        && !matches!(j.proof.interrupted_move().inspect(&root, &f.rel, false), Ok(Seen::Other | Seen::Absent))
+                })
+            })) {
+                result.partial.push(json!({
+                    "id": rec.id, "itemId": item.id, "locations": item.locations(),
+                    "message": "A previous move still lists this recording in the Recycle Bin."
+                }));
+                return;
+            }
+            let planned = match plan_recording(&root, &anchor.store, &id, rec, &inv) {
                 Ok(p) if !p.is_empty() => p,
                 Ok(_) => return,
                 Err(e) => {
@@ -527,28 +566,6 @@ fn trash_run(
                     return;
                 }
             };
-            // A reader can leave a private bin link and a public name after a
-            // failed withdrawal. Retrying must lead back to the original item.
-            let previous = match app.core.db().bin_items_for_recording(vid, rec.category, rec.start.as_deref()) {
-                Ok(items) => items,
-                Err(e) => {
-                    db_failed = Some(e);
-                    return;
-                }
-            };
-            if let Some(item) = previous.iter().find(|item| item.files.iter().any(|f| {
-                f.journal.as_ref().is_some_and(|j| {
-                    j.storage == anchor.store && (f.pending || matches!(j.location, Location::Both | Location::Footage | Location::Unknown))
-                        && planned.iter().any(|p| p.rel == f.rel)
-                        && !matches!(j.proof.interrupted_move().inspect(&root, &f.rel, false), Ok(Seen::Other | Seen::Absent))
-                })
-            })) {
-                result.partial.push(json!({
-                    "id": rec.id, "itemId": item.id, "locations": item.locations(),
-                    "message": "A previous move still lists this recording. Open that Recycle Bin item to resolve it."
-                }));
-                return;
-            }
             let mut record = BinItem {
                 id: id.clone(),
                 vehicle_id: vid.to_string(),
@@ -586,10 +603,9 @@ fn trash_run(
                         break;
                     }
                 }
-            }
-            if refusal.is_none() && db_failed.is_none() {
-                if let Err(e) = check_event(&root, rec, &record.files, true) {
+                if let Err(e) = check_event(&root, rec, &record.files) {
                     refusal = Some((e.to_string(), false));
+                    break;
                 }
             }
             if let Some((why, stop)) = refusal {

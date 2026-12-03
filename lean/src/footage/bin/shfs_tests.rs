@@ -6,6 +6,8 @@ use std::os::unix::fs::MetadataExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 
+mod events;
+
 const CLIP: &str = "TeslaCam/RecentClips/2020-01-01_08-00-00-front.mp4";
 
 fn clip() -> &'static [u8] {
@@ -25,6 +27,14 @@ fn fixture(mounted: bool) -> (OnCore, PathBuf, String) {
 }
 
 fn fixture_on(subtype: Option<&str>) -> (OnCore, PathBuf, String) {
+    let (c, root) = footage_root(subtype);
+    fs::create_dir_all(root.join(CLIP).parent().unwrap()).unwrap();
+    fs::write(root.join(CLIP), clip()).unwrap();
+    let id = c.app.scan_now("car", false).unwrap().recordings[0].id.clone();
+    (c, root, id)
+}
+
+fn footage_root(subtype: Option<&str>) -> (OnCore, PathBuf) {
     let c = on_core("bin-reader");
     let root = c.dir.join("footage/car");
     if let Some(subtype) = subtype {
@@ -36,10 +46,7 @@ fn fixture_on(subtype: Option<&str>) -> (OnCore, PathBuf, String) {
         let mounts = crate::converter::mount_place::Table::read().unwrap();
         assert_eq!(mounts.permission_mount(&root).unwrap().0, subtype);
     }
-    fs::create_dir_all(root.join(CLIP).parent().unwrap()).unwrap();
-    fs::write(root.join(CLIP), clip()).unwrap();
-    let id = c.app.scan_now("car", false).unwrap().recordings[0].id.clone();
-    (c, root, id)
+    (c, root)
 }
 
 #[test]

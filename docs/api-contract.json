@@ -2637,7 +2637,7 @@
         "flux",
         "horizon"
       ],
-      "contract": "Returns moved recording IDs, itemIds, skipped with reasons, partial entries with itemId and locations, stopped and logical bytes."
+      "contract": "Returns moved recording IDs, itemIds, skipped with reasons, partial entries with itemId and locations, stopped and logical bytes. A retry that overlaps an unfinished move returns its existing itemId for restore."
     },
     {
       "method": "POST",
