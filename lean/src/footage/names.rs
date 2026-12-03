@@ -101,7 +101,9 @@ pub fn should_skip_dir(name: &str) -> bool {
 
 /// Files the converter owns while it works: never listed.
 pub fn is_converter_artifact(name: &str) -> bool {
-    if name.starts_with("TEMP-H265-") || name.starts_with("TEMP-AV1-") || name.starts_with("BACKUP-") || name.starts_with(".sentry-owned-remove-") || name.starts_with(".sentry-tidy-") {
+    let lower = name.to_ascii_lowercase();
+    let name = lower.as_str();
+    if name.starts_with("temp-h265-") || name.starts_with("temp-av1-") || name.starts_with("backup-") || name.starts_with(".sentry-owned-remove-") || name.starts_with(".sentry-tidy-") {
         return true;
     }
     if let Some(at) = name.find(".sentry-six-") {

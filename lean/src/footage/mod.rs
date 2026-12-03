@@ -12,6 +12,7 @@ pub mod scanner;
 pub mod short;
 
 pub mod bin;
+pub mod bin_journal;
 pub mod deleted_clips;
 pub mod integrity;
 pub mod policies;

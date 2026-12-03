@@ -47,14 +47,6 @@ pub fn parse_tesla_filename(name: &str) -> Option<(String, String)> {
     Some((format!("{}_{}", &name[0..10], &name[11..19]), camera))
 }
 
-fn starts_ci(name: &str, prefix: &str) -> bool {
-    name.len() >= prefix.len() && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-}
-
-fn is_replacement_artifact(name: &str) -> bool {
-    starts_ci(name, "TEMP-H265-") || starts_ci(name, "TEMP-AV1-") || starts_ci(name, "BACKUP-")
-}
-
 fn classify_event_asset(name: &str, group: Option<&str>, group_rel: &[String]) -> Option<&'static str> {
     if !matches!(group, Some("SavedClips") | Some("SentryClips")) || group_rel.is_empty() {
         return None;
@@ -248,7 +240,7 @@ impl<'a> Walk<'a> {
             if self.aborted() {
                 return Err(cancelled());
             }
-            if t.is_file() && is_replacement_artifact(&name) {
+            if t.is_file() && crate::footage::is_converter_artifact(&name) {
                 continue;
             }
             if name.starts_with('.') {

@@ -465,7 +465,7 @@ mod codec_tests {
     use std::sync::Arc;
 
     fn list(rels: &[&str]) -> Arc<FileList> {
-        Arc::new(rels.iter().map(|r| FileEntry { rel: (*r).into(), size: 1, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: Kind::Clip, typ: "RecentClips", day: "2026-11-16".into(), camera: None, event_id: None }).collect::<Vec<_>>().into())
+        Arc::new(rels.iter().map(|r| FileEntry { identity: None, rel: (*r).into(), size: 1, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: Kind::Clip, typ: "RecentClips", day: "2026-11-16".into(), camera: None, event_id: None }).collect::<Vec<_>>().into())
     }
 
     #[test]
@@ -492,7 +492,7 @@ mod codec_tests {
             .iter()
             .map(|rel| {
                 let c = crate::footage::classify(rel).unwrap();
-                FileEntry { rel: rel.into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-10".into(), camera: c.camera, event_id: c.event_id }
+                FileEntry { identity: None, rel: rel.into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-10".into(), camera: c.camera, event_id: c.event_id }
             })
             .collect();
         let l = Arc::new(FileList::from(files.clone()));

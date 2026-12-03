@@ -79,13 +79,12 @@ const DIR_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFO
 /// (A root reached through a symlink, a folder vehicle at a linked path say, is walked from
 /// where it really is: the components below the root as written, else below its real path.)
 pub fn open_dir_inside(root: &Path, dir_abs: &Path, create: bool) -> io::Result<OwnedFd> {
-    let real_root = std::fs::canonicalize(root)?;
     let lex_root = resolve(root);
     let parts = match parts_inside(&lex_root, dir_abs) {
         Ok(p) => p,
-        Err(_) => parts_inside(&real_root, dir_abs)?,
+        Err(_) => parts_inside(&std::fs::canonicalize(root)?, dir_abs)?,
     };
-    let mut dir = open_at(libc::AT_FDCWD, real_root.as_os_str().as_bytes(), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let mut dir = open_at(libc::AT_FDCWD, root.as_os_str().as_bytes(), libc::O_RDONLY | libc::O_DIRECTORY)?;
     for part in parts {
         let next = match open_at(dir.as_raw_fd(), &part, DIR_FLAGS) {
             Ok(fd) => fd,
@@ -131,27 +130,34 @@ pub fn rename_inside(root: &Path, from: &Path, to: &Path) -> io::Result<()> {
 /// Rename within one share, following no symlink, never replacing what is at `to`
 /// (renameat2 RENAME_NOREPLACE; link + unlink where the file system has no such rename).
 pub fn rename_inside_noreplace(root: &Path, from: &Path, to: &Path) -> io::Result<()> {
-    let (fp, fname) = parent_and_name(from)?;
-    let (tp, tname) = parent_and_name(to)?;
-    let fd = open_dir_inside(root, &fp, false)?;
-    let td = open_dir_inside(root, &tp, false)?;
-    let (a, b) = (cstr(&fname)?, cstr(&tname)?);
-    // SAFETY: two open folder fds and two NUL-terminated names
-    let r = unsafe { libc::syscall(libc::SYS_renameat2, fd.as_raw_fd(), a.as_ptr(), td.as_raw_fd(), b.as_ptr(), libc::RENAME_NOREPLACE) };
-    if r == 0 {
-        return Ok(());
-    }
-    let e = errno();
-    if !matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)) {
-        return Err(e);
-    }
-    if unsafe { libc::linkat(fd.as_raw_fd(), a.as_ptr(), td.as_raw_fd(), b.as_ptr(), 0) } != 0 {
-        return Err(errno());
-    }
-    if unsafe { libc::unlinkat(fd.as_raw_fd(), a.as_ptr(), 0) } != 0 {
-        return Err(errno());
-    }
-    Ok(())
+    let from = pinned(root, from)?;
+    let to = pinned(root, to)?;
+    crate::converter::owned::move_noreplace(&from.path, &to.path)
+}
+
+/// The descriptor keeps the parent fixed across stat, verification and mutation.
+pub struct Pinned {
+    _dir: OwnedFd,
+    pub path: PathBuf,
+}
+
+pub fn pinned(root: &Path, target: &Path) -> io::Result<Pinned> {
+    let (parent, name) = parent_and_name(target)?;
+    let dir = open_dir_inside(root, &parent, false)?;
+    let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(std::ffi::OsStr::from_bytes(&name));
+    Ok(Pinned { _dir: dir, path })
+}
+
+pub fn directory_id(root: &Path, dir: &Path) -> io::Result<(u64,u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::File::from(open_dir_inside(root,dir,false)?).metadata()?;
+    Ok((m.dev(),m.ino()))
+}
+
+pub fn writable_dir(root: &Path, dir: &Path) -> io::Result<()> {
+    let fd = open_dir_inside(root, dir, false)?;
+    // Test effective credentials on the pinned directory, including ACLs.
+    if unsafe { libc::faccessat(fd.as_raw_fd(), c".".as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) } == 0 { Ok(()) } else { Err(errno()) }
 }
 
 /// Unlink a file within a share, following no symlink.

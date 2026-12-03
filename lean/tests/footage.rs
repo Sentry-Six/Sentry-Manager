@@ -1396,7 +1396,7 @@ fn a_codec_row_forgotten_for_an_older_list_comes_back_when_the_newer_list_holds_
     // meanwhile a newer list with b (as the Recycle Bin's restore leaves it) is put in place
     let mut files: Vec<FileEntry> = f.app.state_of("car").unwrap().file_list.to_vec();
     let c = sentry_lean::footage::classify(b).unwrap();
-    files.push(FileEntry { rel: b.into(), size: 1, mtime_ms: 1_700_000_000_000.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-10".into(), camera: c.camera, event_id: c.event_id });
+    files.push(FileEntry { identity: None, rel: b.into(), size: 1, mtime_ms: 1_700_000_000_000.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-10".into(), camera: c.camera, event_id: c.event_id });
     let app = f.app.clone();
     let rebuild = std::thread::spawn(move || app.rebuild("car", Some(files)));
     wait(|| f.app.state_of("car").unwrap().file_list.contains_key(b));

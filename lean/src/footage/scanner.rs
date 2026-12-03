@@ -31,6 +31,7 @@ const STAT_BATCH: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct FileEntry {
+    pub identity: Option<super::bin_journal::Proof>,
     pub rel: Rel,
     pub size: u64,
     pub mtime_ms: f64,
@@ -304,7 +305,7 @@ struct Out {
 fn entry(rel: String, md: &std::fs::Metadata, c: Class) -> FileEntry {
     let mtime_ms = ms_of(md.mtime(), md.mtime_nsec());
     let day = c.day.unwrap_or_else(|| footage::local_day(mtime_ms).into());
-    FileEntry { rel: rel.into(), size: md.size(), mtime_ms, ctime_ms: ms_of(md.ctime(), md.ctime_nsec()), birthtime_ms: birth_ms(md), kind: c.kind, typ: c.typ, day, camera: c.camera, event_id: c.event_id }
+    FileEntry { identity: None, rel: rel.into(), size: md.size(), mtime_ms, ctime_ms: ms_of(md.ctime(), md.ctime_nsec()), birthtime_ms: birth_ms(md), kind: c.kind, typ: c.typ, day, camera: c.camera, event_id: c.event_id }
 }
 
 /// Node's birthtimeMs: the statx birth time, 0 without one.
@@ -379,7 +380,7 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
             }
             let Some(class) = footage::classify(&child) else { continue };
             if let Some(known) = unchanged.and_then(|p| p.files.get(&child)) {
-                if known.mtime_ms < recent_from {
+                if known.identity.is_some() && known.mtime_ms < recent_from {
                     kept.push((known.clone(), place(number, children.len())));
                     children.push(Child::Kept);
                     continue;
@@ -416,13 +417,24 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
             }
         }
     };
+    let mounts = crate::converter::mount_place::Table::read();
     let stat_files = |batch: Vec<(String, Class, u64)>| {
         let mut done = Vec::with_capacity(batch.len());
         let mut errors = Vec::new();
         let mut gone = Vec::new();
+        // Stat batches come from one directory; nested mounts can differ from the root.
+        let unstable = batch.first().and_then(|(rel, _, _)| {
+            let dir = root.join(parent(rel));
+            mounts.as_ref()?.permission_mount(&dir).map(|(fs, _)| !matches!(fs, "ext2" | "ext3" | "ext4" | "btrfs" | "xfs" | "zfs" | "tmpfs" | "fuse.shfs"))
+        }).unwrap_or(true);
         for (rel, class, at) in batch {
-            match std::fs::metadata(root.join(&rel)) {
-                Ok(md) => done.push((entry(rel, &md, class), at)),
+            match std::fs::symlink_metadata(root.join(&rel)) {
+                Ok(md) => {
+                    let proof = super::bin_journal::Proof::capture(root, &rel, &md, unstable).ok();
+                    let mut f = entry(rel, &md, class);
+                    f.identity = proof;
+                    done.push((f, at));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone.push(rel),
                 Err(e) => errors.push((rel, e.to_string())),
             }
@@ -545,7 +557,7 @@ mod tests {
     use super::*;
 
     fn file(rel: &str, size: u64) -> FileEntry {
-        FileEntry { rel: rel.into(), size, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: footage::Kind::Clip, typ: "RecentClips", day: "2026-11-16".into(), camera: None, event_id: None }
+        FileEntry { identity: None, rel: rel.into(), size, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: footage::Kind::Clip, typ: "RecentClips", day: "2026-11-16".into(), camera: None, event_id: None }
     }
 
     #[test]

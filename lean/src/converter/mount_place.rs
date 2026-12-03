@@ -396,7 +396,7 @@ impl Table {
         self.0.iter().find(|m| m.id == place.mount)
     }
 
-    pub(super) fn permission_mount(&self, dir: &Path) -> Option<(&str, bool)> {
+    pub(crate) fn permission_mount(&self, dir: &Path) -> Option<(&str, bool)> {
         let mount = self.mount_for(&self.place(dir)?)?;
         Some((&mount.fstype, mount.read_only))
     }

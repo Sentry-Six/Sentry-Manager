@@ -31,11 +31,11 @@ const UPSERT_CODEC: &str = "INSERT INTO clip_codecs (vehicle_id, rel, size, mtim
 const INSERT_MISSING_CODEC: &str = "INSERT INTO clip_codecs (vehicle_id, rel, size, mtime_ms, codec) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(vehicle_id, rel) DO NOTHING";
 
-const UPSERT_FILE: &str = "INSERT INTO catalog_files (vehicle_id, rel, size, mtime_ms, ctime_ms, birthtime_ms, kind, type, day, camera, event_id)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+const UPSERT_FILE: &str = "INSERT INTO catalog_files (vehicle_id, rel, size, mtime_ms, ctime_ms, birthtime_ms, kind, type, day, camera, event_id, bin_identity)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
       ON CONFLICT(vehicle_id, rel) DO UPDATE SET size = excluded.size, mtime_ms = excluded.mtime_ms, ctime_ms = excluded.ctime_ms,
         birthtime_ms = excluded.birthtime_ms, kind = excluded.kind, type = excluded.type, day = excluded.day, camera = excluded.camera,
-        event_id = excluded.event_id";
+        event_id = excluded.event_id, bin_identity = excluded.bin_identity";
 
 pub type CodecMap = HashMap<String, (u64, f64, Option<String>)>;
 
@@ -60,13 +60,19 @@ struct LastScan {
 impl Catalog {
     /// `path`: DATA_PATH/manager.db (the tables are made as catalog.js makes them when missing).
     pub fn open(path: &Path) -> rusqlite::Result<Catalog> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.busy_timeout(std::time::Duration::from_secs(10))?;
         // a small page cache: the catalog is read in a few big queries
         db.pragma_update(None, "cache_size", -2000)?;
         db.execute_batch(crate::core::db::CATALOG_SCHEMA)?;
+        // Node catalogs predate scan-time file identity. The nullable column lets
+        // their rows resume after one identity-producing scan.
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('catalog_files') WHERE name='bin_identity')",[],|r| r.get(0))?;
+        if !exists { tx.execute_batch("ALTER TABLE catalog_files ADD COLUMN bin_identity TEXT")?; }
+        tx.commit()?;
         Ok(Catalog { db: Mutex::new(db) })
     }
 
@@ -92,7 +98,7 @@ impl Catalog {
 
     fn put_files(&self, vehicle: &str, files: &[&FileEntry]) -> rusqlite::Result<()> {
         self.each(files, UPSERT_FILE, |st, f| {
-            st.execute(params![vehicle, f.rel.as_str(), f.size as i64, f.mtime_ms, f.ctime_ms, f.birthtime_ms, f.kind.as_str(), f.typ, f.day.as_str(), f.camera.as_deref(), f.event_id.as_deref()]).map(|_| ())
+            st.execute(params![vehicle, f.rel.as_str(), f.size as i64, f.mtime_ms, f.ctime_ms, f.birthtime_ms, f.kind.as_str(), f.typ, f.day.as_str(), f.camera.as_deref(), f.event_id.as_deref(), f.identity.as_ref().map(|p| serde_json::to_string(p).unwrap())]).map(|_| ())
         })
     }
 
@@ -151,10 +157,10 @@ impl Catalog {
     pub fn previous(&self, vehicle: &str) -> rusqlite::Result<Previous> {
         let c = self.conn();
         let mut prev = Previous::default();
-        let mut q = c.prepare("SELECT rel, size, mtime_ms, ctime_ms, kind, type, day, camera, event_id, birthtime_ms FROM catalog_files WHERE vehicle_id = ?1")?;
+        let mut q = c.prepare("SELECT rel, size, mtime_ms, ctime_ms, kind, type, day, camera, event_id, birthtime_ms, bin_identity FROM catalog_files WHERE vehicle_id = ?1")?;
         let rows = q.query_map([vehicle], |r| {
             Ok(FileEntry {
-                rel: r.get::<_, String>(0)?.into(),
+                identity: r.get::<_,Option<String>>(10)?.and_then(|value| serde_json::from_str(&value).ok()), rel: r.get::<_, String>(0)?.into(),
                 size: r.get::<_, i64>(1)? as u64,
                 mtime_ms: r.get(2)?,
                 ctime_ms: r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
@@ -225,7 +231,7 @@ impl Catalog {
         let mut same = vec![false; files.len()];
         let mut gone = Vec::new();
         let c = self.conn();
-        let mut q = c.prepare("SELECT rel, size, mtime_ms, ctime_ms, kind, type, day, camera, event_id, birthtime_ms FROM catalog_files WHERE vehicle_id = ?1")?;
+        let mut q = c.prepare("SELECT rel, size, mtime_ms, ctime_ms, kind, type, day, camera, event_id, birthtime_ms, bin_identity FROM catalog_files WHERE vehicle_id = ?1")?;
         let mut rows = q.query([vehicle])?;
         while let Some(r) = rows.next()? {
             // (in the order previous() reads them, so a row it cannot read fails the same way)
@@ -239,6 +245,7 @@ impl Catalog {
             let day = text_or_null(r, 6)?.unwrap_or_default();
             let camera = text_or_null(r, 7)?;
             let event_id = text_or_null(r, 8)?;
+            let identity = text_or_null(r,10)?.and_then(|value| serde_json::from_str(value).ok());
             let Some(&first) = at.get(rel) else {
                 gone.push(rel.to_string());
                 continue;
@@ -246,7 +253,7 @@ impl Catalog {
             let mut i = first;
             while i != NONE {
                 let f = &files[i];
-                same[i] = f.size == size
+                same[i] = f.identity == identity && f.size == size
                     && f.mtime_ms == mtime_ms
                     && f.ctime_ms == ctime_ms
                     && f.birthtime_ms == birthtime_ms
@@ -397,7 +404,7 @@ mod tests {
 
     fn entry(rel: &str, size: u64, mtime: f64) -> FileEntry {
         let c = crate::footage::classify(rel).unwrap();
-        FileEntry { rel: rel.into(), size, mtime_ms: mtime, ctime_ms: mtime + 1.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-10-01".into(), camera: c.camera, event_id: c.event_id }
+        FileEntry { identity: None, rel: rel.into(), size, mtime_ms: mtime, ctime_ms: mtime + 1.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-10-01".into(), camera: c.camera, event_id: c.event_id }
     }
 
     #[test]
