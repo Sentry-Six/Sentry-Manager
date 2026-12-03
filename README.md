@@ -9,9 +9,11 @@ Sentry Six Manager runs on your NAS or home server in Docker. It brings the
 the web, and adds what an always-on archive needs: vehicles on SMB shares, a
 Recycle Bin, retention policies, jobs and notifications.
 
-![The Viewer: six cameras with the telemetry dashboard](docs/images/viewer.png)
+![The Viewer: six cameras with the telemetry dashboard and map, on Self Driving at 71 mph](docs/images/viewer.png)
 
-*Screenshots use generated demo footage.*
+![The Viewer: all six cameras of a parked car at a Tesla service center](docs/images/viewer-service-center.png)
+
+*Screenshots come from a real Sentry Six Manager on Unraid. Pictures recorded at home are blurred.*
 
 - **Viewer.** All six cameras in sync, with the telemetry dashboard (speed,
   gear, Autopilot, blinkers, steering, G-force) and the drive on a map. It

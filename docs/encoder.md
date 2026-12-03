@@ -168,6 +168,8 @@ with *Load these*, which fills the form only when you click it.
 In the Sentry Six interface, the Encoder walks through what to keep as
 recorded, how much to shrink older footage, and when to run.
 
+![Step 1: how much of your newest footage stays as recorded](images/encoder-setup-1.png)
+
 **Keep recent footage as recorded.** The keep window leaves the newest
 footage alone and shrinks footage once it is older than the chosen number
 of days. It starts at 30 days. Choose 3, 7, 14, 30 or 60 days, or a custom
@@ -175,6 +177,8 @@ number from 1 to 365. Days follow the vehicle's time zone. The keep window
 never deletes anything; cleanup rules still decide what gets deleted.
 Choose which kinds of clips to shrink and their order. Saved, Sentry and
 Recent are all included by default, in that order.
+
+![Step 2: how much space older footage should save](images/encoder-setup-2.png)
 
 **Space levels** all use H.265:
 
@@ -190,6 +194,10 @@ It shrinks about six seconds around the save or trigger at each level,
 using the same settings as a real run. Compare the original and smaller
 copy, including the zoomed detail. Sizes and savings are measured on that
 sample. Your footage is only read. **Try another clip** picks another event.
+The preview waits while another preview or a shrinking run is using the
+encoder.
+
+![Step 3: when to shrink footage](images/encoder-setup-3.png)
 
 **When to check** offers every night at an hour you choose (02:00 by
 default), once a week on a chosen weekday, once a month on day 1–28, or
@@ -211,6 +219,8 @@ scheduled check arrives.
 Review the choices and confirm replacement before turning on automatic
 shrinking. Each smaller copy is checked before it replaces the original.
 The status screen shows progress, space saved and the next check.
+
+![Step 4: review before turning it on](images/encoder-setup-4.png)
 
 A verified copy that saves no space appears under **kept as recorded** with
 the reason **Wouldn't get smaller, so it was left as is.** Expand the count to
