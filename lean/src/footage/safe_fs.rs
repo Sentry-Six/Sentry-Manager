@@ -141,6 +141,32 @@ pub struct Pinned {
     pub path: PathBuf,
 }
 
+impl Pinned {
+    /// The caller owns the destination namespace and has verified the empty slot.
+    pub(super) fn rename_to(&self, to: &Self) -> io::Result<()> {
+        let a = cstr(self.path.file_name().unwrap().as_bytes())?;
+        let b = cstr(to.path.file_name().unwrap().as_bytes())?;
+        if unsafe { libc::renameat(self._dir.as_raw_fd(), a.as_ptr(), to._dir.as_raw_fd(), b.as_ptr()) } == 0 {
+            Ok(())
+        } else { Err(errno()) }
+    }
+
+    pub(super) fn mkdir_private(&self) -> io::Result<std::fs::File> {
+        let part = self.path.file_name().unwrap().as_bytes();
+        let name = cstr(part)?;
+        if unsafe { libc::mkdirat(self._dir.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+            return Err(errno());
+        }
+        let dir = std::fs::File::from(open_at(self._dir.as_raw_fd(), part, DIR_FLAGS)?);
+        use std::os::unix::fs::MetadataExt;
+        let stat = dir.metadata()?;
+        if stat.uid() != unsafe { libc::geteuid() } || stat.mode() & 0o077 != 0 {
+            return Err(io::Error::other("The new Recycle Bin folder is not private to the manager."));
+        }
+        Ok(dir)
+    }
+}
+
 pub fn pinned(root: &Path, target: &Path) -> io::Result<Pinned> {
     let (parent, name) = parent_and_name(target)?;
     let dir = open_dir_inside(root, &parent, false)?;

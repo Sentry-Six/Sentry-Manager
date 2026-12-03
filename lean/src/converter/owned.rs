@@ -23,6 +23,7 @@ use std::path::{Component, Path, PathBuf};
 const HASH_CHUNK: usize = 4 * 1024 * 1024;
 
 pub(super) mod fuse_links;
+pub(crate) use fuse_links::{shfs_withdraw, ShfsRemoval};
 
 #[derive(Clone, Copy)]
 pub(super) enum MoveLinks<'a> {
@@ -484,7 +485,7 @@ pub(super) fn remove_to(target: &Path, expected: &Expected, guard: Option<Guard>
         return Ok(RemoveResult::mismatch(format!("remove victim: nlink {} != 1", victim.1.nlink())));
     }
     let witness = if let Some(kind) = reader_fs {
-        match fuse_links::Release::quarantine(kind, target, quarantine, &victim.0, &victim.1, expected, history) {
+        match fuse_links::Release::quarantine(kind, target, quarantine, &victim.0, &victim.1, Some(expected), history) {
             Err(e) if code_of(&e) == "ESTALE" => return Ok(RemoveResult::mismatch("remove quarantine: could not account for the original's names".into())),
             result => result?,
         }
@@ -622,7 +623,7 @@ pub static TEST_HOOK: std::sync::RwLock<Option<TestHook>> = std::sync::RwLock::n
 pub static TEST_HOOK_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
-pub(super) fn test_hook(event: &str, from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn test_hook(event: &str, from: &Path, to: &Path) -> io::Result<()> {
     let h = TEST_HOOK.read().unwrap().clone();
     match h {
         Some(h) => h(event, from, to),
@@ -632,7 +633,7 @@ pub(super) fn test_hook(event: &str, from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(not(test))]
 #[inline(always)]
-pub(super) fn test_hook(_event: &str, _from: &Path, _to: &Path) -> io::Result<()> {
+pub(crate) fn test_hook(_event: &str, _from: &Path, _to: &Path) -> io::Result<()> {
     Ok(())
 }
 
