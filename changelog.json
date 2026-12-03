@@ -1,8 +1,56 @@
 {
   "versions": [
     {
-      "version": "2026.12-alpha-safety",
+      "version": "2026.12-recycle-bin-safety",
       "build": "next",
+      "date": "2026-12-03",
+      "title": "A safer Recycle Bin on every kind of storage",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Restore never replaces a newer file with the same name. It keeps the old copy in the Recycle Bin and says so."
+        },
+        {
+          "type": "fix",
+          "description": "Moving to the Recycle Bin, restoring and deleting forever keep a record of every file, so a crash or restart mid-way can always be finished or put back. Nothing is deleted that the app has not checked."
+        },
+        {
+          "type": "fix",
+          "description": "A recording that only partly moved stays together in the Recycle Bin, is never deleted automatically, and can be put back in Footage with one click."
+        },
+        {
+          "type": "fix",
+          "description": "On Unraid, a recording can be moved to the Recycle Bin and deleted forever while a clip is open, for example playing in the Viewer. Its space comes back once the clip is closed."
+        },
+        {
+          "type": "fix",
+          "description": "Emptying the Recycle Bin deletes only the items you confirmed, and a cleanup rule that was turned off never deletes anything."
+        },
+        {
+          "type": "fix",
+          "description": "Cleanup rules with a size limit skip recordings in read-only folders and keep going, instead of getting stuck on them."
+        },
+        {
+          "type": "improvement",
+          "description": "Read-only folders are reported in plain words with a link to How to fix."
+        },
+        {
+          "type": "improvement",
+          "description": "The Recycle Bin and the Encoder never work on the same clip at the same time."
+        },
+        {
+          "type": "improvement",
+          "description": "Scans read only file details, never whole files, so NAS shares and Windows folders are not slowed down."
+        },
+        {
+          "type": "improvement",
+          "description": "Every look shows what moved, what was kept and why, and when the Recycle Bin will delete things automatically."
+        }
+      ]
+    },
+    {
+      "version": "2026.12-alpha-safety",
+      "build": 43,
       "date": "2026-12-03",
       "title": "Safer converting, ready for testers",
       "changes": [
