@@ -168,7 +168,11 @@ impl Proof {
     }
 
     pub fn require_pinned(&self, path: &Path) -> io::Result<()> {
-        if self.matches(path,true)? { Ok(()) } else { Err(changed()) }
+        if self.matches(path, true)? {
+            Ok(())
+        } else {
+            Err(changed())
+        }
     }
 
     pub fn require(&self, root: &Path, rel: &str, full: bool) -> io::Result<()> {
@@ -283,4 +287,54 @@ pub fn footage_name(rel: &str) -> bool {
 
 pub fn managed(name: &str) -> bool {
     name.starts_with(".fuse_hidden") || name.starts_with(".nfs")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, FileTimes};
+    use std::io::Write;
+
+    #[test]
+    fn rb51_background_digest_distinguishes_equal_size_time_and_samples() {
+        let root = std::env::temp_dir().join(format!("bin-hash-{}", crate::footage::random_hex(12)));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("clip.mp4");
+        let bytes = vec![4u8; 8192];
+        fs::write(&path, &bytes).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        let proof = Proof::capture(&root, "clip.mp4", &before, true).unwrap();
+        let other = root.join("different");
+        let mut f = File::create(&other).unwrap();
+        let mut changed = bytes;
+        changed[32] ^= 1;
+        f.write_all(&changed).unwrap();
+        f.set_times(FileTimes::new().set_modified(before.modified().unwrap()))
+            .unwrap();
+        drop(f);
+        fs::rename(other, &path).unwrap();
+        assert_eq!(proof.inspect(&root, "clip.mp4", false).unwrap(), Seen::Match);
+        assert_eq!(proof.inspect(&root, "clip.mp4", true).unwrap(), Seen::Other);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rb51_alternate_copy_is_exclusive_and_keeps_the_verified_bin_source() {
+        let root = std::env::temp_dir().join(format!("bin-copy-{}", crate::footage::random_hex(12)));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("source"), b"generated clip").unwrap();
+        let proof = Proof::capture(&root, "source", &fs::metadata(root.join("source")).unwrap(), true).unwrap();
+        fs::write(root.join("taken"), b"uploader").unwrap();
+        assert_eq!(
+            proof.copy_new(&root, "source", "taken").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(root.join("taken")).unwrap(), b"uploader");
+        proof.copy_new(&root, "source", "alternate").unwrap();
+        assert_eq!(
+            fs::read(root.join("alternate")).unwrap(),
+            fs::read(root.join("source")).unwrap()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }

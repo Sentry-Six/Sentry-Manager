@@ -7,6 +7,7 @@ pub use crate::core::db::{DbError, DbResult};
 use crate::core::db::{all, one};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use super::bin_journal::{self, Intent, Location, Member};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
@@ -38,34 +39,50 @@ enum Conn {
 }
 
 /// One file of a bin item (db.js stores the list as JSON).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BinFile {
     pub rel: String,
     pub bin_rel: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conflict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<Member>,
 }
 
 impl BinFile {
+    pub fn location(&self) -> Location {
+        self.journal.as_ref().map_or(Location::Unknown, |j| j.location)
+    }
+
     pub fn json(&self) -> Value {
-        let mut v = json!({ "rel": self.rel, "binRel": self.bin_rel, "size": self.size });
-        if self.pending {
-            v["pending"] = json!(true);
-        }
-        if self.conflict {
-            v["conflict"] = json!(true);
+        let mut v = json!({ "rel": self.rel, "binRel": self.bin_rel, "size": self.size, "location": self.location() });
+        if self.pending { v["pending"] = json!(true); }
+        if self.conflict { v["conflict"] = json!(true); }
+        if let Some(j) = &self.journal {
+            if let Some(to) = &j.copy_to { v["copyTo"] = json!(to); }
+            if let Intent::Claim { name } | Intent::Unlink { name } = &j.intent { v["claimRel"] = json!(name); }
+            if let Intent::Restore { to } = &j.intent {
+                if to != &self.rel { v["restoreTo"] = json!(to); }
+            }
         }
         v
     }
-    fn of(v: &Value) -> Option<BinFile> {
-        Some(BinFile {
-            rel: v.get("rel")?.as_str()?.to_string(),
-            bin_rel: v.get("binRel")?.as_str()?.to_string(),
-            size: v.get("size").and_then(Value::as_f64).unwrap_or(0.0) as u64,
-            pending: v.get("pending").and_then(Value::as_bool).unwrap_or(false),
-            conflict: v.get("conflict").and_then(Value::as_bool).unwrap_or(false),
-        })
+
+    fn valid(&self, id: &str) -> bool {
+        let prefix = format!("{}/{id}/", super::bin::BIN_DIR);
+        bin_journal::footage_name(&self.rel) && bin_journal::relative(&self.bin_rel)
+            && self.bin_rel.starts_with(&prefix) && !self.bin_rel.split('/').any(bin_journal::managed)
+            && self.journal.as_ref().is_none_or(|j| bin_journal::footage_name(&j.origin) && j.copy_to.as_ref().is_none_or(|to| bin_journal::footage_name(to)) && self.size == j.proof.size && match &j.intent {
+                Intent::Restore { to } => bin_journal::footage_name(to),
+                Intent::Claim { name } | Intent::Unlink { name } => bin_journal::relative(name) && name.starts_with(&prefix)
+                    && !name.split('/').any(bin_journal::managed) && Path::new(name).parent() == Path::new(&self.bin_rel).parent()
+                    && name.rsplit('/').next().is_some_and(|n| n.starts_with(".delete-")),
+                _ => true,
+            })
     }
 }
 
@@ -84,23 +101,45 @@ pub struct BinItem {
 }
 
 impl BinItem {
+    pub fn held(&self) -> bool {
+        self.files.is_empty() || self.reason == "recovered" || self.files.iter().any(|f| {
+            f.pending || f.conflict || f.journal.as_ref().is_none_or(|j| j.hold || !j.verified || j.location != Location::Bin || j.intent != Intent::Idle)
+        })
+    }
+
+    pub fn bin_bytes(&self) -> u64 {
+        self.files.iter().filter(|f| matches!(f.location(), Location::Bin | Location::Both | Location::Unknown)).map(|f| f.size).sum()
+    }
+
+    pub fn locations(&self) -> Value {
+        let count = |a, b| self.files.iter().filter(|f| f.location() == a || f.location() == b).count();
+        json!({"footage":count(Location::Footage, Location::Both), "bin":count(Location::Bin, Location::Both),
+            "unknown":count(Location::Unknown, Location::Unknown), "deleted":count(Location::Deleted, Location::Deleted)})
+    }
+
     /// As GET /api/bin lists it (binRow's fields, files as stored).
     pub fn json(&self) -> Value {
         json!({
             "id": self.id, "vehicleId": self.vehicle_id, "label": self.label, "category": self.category, "startAt": self.start_at,
             "bytes": self.bytes, "files": self.files.iter().map(BinFile::json).collect::<Vec<_>>(), "trashedAt": self.trashed_at as i64,
-            "reason": self.reason
+            "reason": self.reason, "held": self.held(), "locations": self.locations()
         })
     }
 }
 
 fn files_json(files: &[BinFile]) -> String {
-    Value::Array(files.iter().map(BinFile::json).collect()).to_string()
+    serde_json::to_string(files).expect("serializable bin members")
 }
 
 fn bin_row(r: &rusqlite::Row) -> rusqlite::Result<BinItem> {
     let files: String = r.get("files")?;
-    let files = serde_json::from_str::<Value>(&files).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+    let id: String = r.get("id")?;
+    let files = serde_json::from_str::<Vec<BinFile>>(&files).ok().filter(|fs| {
+        // Distinct recovered names may share a restore destination. Atomic restore handles the conflict.
+        let mut targets = HashSet::new();
+        bin_journal::relative(&id) && !id.contains('/') && fs.iter().all(|f| f.valid(&id) && targets.insert(&f.bin_rel))
+    });
+    let valid = files.is_some();
     Ok(BinItem {
         id: r.get("id")?,
         vehicle_id: r.get("vehicle_id")?,
@@ -108,9 +147,9 @@ fn bin_row(r: &rusqlite::Row) -> rusqlite::Result<BinItem> {
         category: r.get("category")?,
         start_at: r.get("start_at")?,
         bytes: r.get::<_, i64>("bytes")? as u64,
-        files: files.iter().filter_map(BinFile::of).collect(),
+        files: files.unwrap_or_default(),
         trashed_at: r.get::<_, i64>("trashed_at")? as f64,
-        reason: r.get("reason")?,
+        reason: if valid { r.get("reason")? } else { "invalid-manifest".into() },
     })
 }
 
@@ -212,18 +251,18 @@ impl ManagerDb {
         Ok(())
     }
 
-    /// The items (one whose columns do not fit is left out), an error when the database failed.
+    /// Every item is accounted for before the list can authorize cleanup.
     pub fn bin_items(&self, vehicle: Option<&str>) -> DbResult<Vec<BinItem>> {
         let c = self.read_lock();
         let rows = match vehicle {
             Some(v) => {
                 let mut q = c.prepare_cached("SELECT * FROM bin_items WHERE vehicle_id = ? ORDER BY trashed_at DESC")?;
-                let rows = all(q.query_map([v], bin_row)?)?;
+                let rows = q.query_map([v], bin_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             }
             None => {
                 let mut q = c.prepare_cached("SELECT * FROM bin_items ORDER BY trashed_at DESC")?;
-                let rows = all(q.query_map([], bin_row)?)?;
+                let rows = q.query_map([], bin_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             }
         };
@@ -232,7 +271,8 @@ impl ManagerDb {
 
     pub fn bin_item(&self, id: &str) -> DbResult<Option<BinItem>> {
         let c = self.read_lock();
-        Ok(one(c.query_row("SELECT * FROM bin_items WHERE id = ?", [id], bin_row))?)
+        use rusqlite::OptionalExtension;
+        Ok(c.query_row("SELECT * FROM bin_items WHERE id = ?", [id], bin_row).optional()?)
     }
 
     pub fn remove_bin_item(&self, id: &str) -> DbResult<()> {
@@ -243,7 +283,9 @@ impl ManagerDb {
 
     pub fn update_bin_files(&self, id: &str, files: &[BinFile], bytes: u64) -> DbResult<()> {
         let c = self.lock();
-        c.execute("UPDATE bin_items SET files = ?, bytes = ? WHERE id = ?", params![files_json(files), bytes as i64, id])?;
+        if c.execute("UPDATE bin_items SET files = ?, bytes = ? WHERE id = ?", params![files_json(files), bytes as i64, id])? != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+        }
         Ok(())
     }
 
@@ -286,10 +328,12 @@ mod tests {
         db.set("x", &json!({ "a": 1 })).unwrap();
         db.add_bin_item(&item("a")).unwrap();
         db.set_protected("car", &["r1".to_string()], true).unwrap();
-        // a row whose columns do not fit is left out; the others stay listed
+        // An unreadable row leaves the answer unknown. A lone converter original must stay put.
         db.lock().execute("INSERT INTO bin_items (id, vehicle_id, label, category, bytes, files, trashed_at, reason) VALUES ('odd', 'car', 'odd', 'Recent', 'many', '[]', 2, 'manual')", []).unwrap();
-        assert_eq!(db.bin_items(None).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["a"]);
-        assert_eq!(db.bin_item("odd").unwrap(), None);
+        assert!(db.bin_items(None).is_err());
+        assert!(db.bin_item("odd").is_err());
+        assert!(db.bin_item("a").unwrap().is_some());
+        db.lock().execute("DELETE FROM bin_items WHERE id='odd'",[]).unwrap();
         // clips are protected together or none of them
         db.lock().execute_batch("CREATE TEMP TRIGGER refused BEFORE INSERT ON protected WHEN NEW.rel = 'r3' BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;").unwrap();
         assert!(db.set_protected("car", &["r2".to_string(), "r3".to_string()], true).is_err());
