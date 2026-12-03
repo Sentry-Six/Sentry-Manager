@@ -926,7 +926,9 @@ fn midrun_folder_pause(replace:bool) {
     let second=rt.manifest().items[1].value().clone();
     let path=locked.join("2026-10-20_07-10-01-front.mp4");fs::rename(second["sourcePath"].as_str().unwrap(),&path).unwrap();
     h.service().item_patch(&rt,second["id"].as_str().unwrap(),vec![("sourcePath",Some(json!(path))),("relativePath",Some(json!("SentryClips/new-upload/2026-10-20_07-10-01-front.mp4")))],vec![]).unwrap();
-    fs::set_permissions(&locked,fs::Permissions::from_mode(0o555)).unwrap();
+    // Replacement needs write access. Separate output needs read and search access here.
+    let blocked_mode = if replace { 0o555 } else { 0o111 };
+    fs::set_permissions(&locked,fs::Permissions::from_mode(blocked_mode)).unwrap();
     h.finish(&h.held()[0]);
     assert!(until(|| h.spawned().len() == 2 && h.held().len() == 1), "the third clip must start while the second is locked");
     let converting = h.service().get(&id).unwrap();
@@ -958,8 +960,8 @@ fn folder_scope_lock_during_encode_protects_publication_and_resumes_expert_work(
         let source = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
         let original = fs::read(&source).unwrap();
         // In copy mode both the source and the nearest existing destination parent matter.
-        let locked = if lock_source { root } else { h.dir.path().join("out") };
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let (locked, mode) = if lock_source { (root, 0o111) } else { (h.dir.path().join("out"), 0o555) };
+        fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
         h.finish_all();
         assert!(until(|| h.service().get(&id).unwrap()["state"] == "paused"), "{:?}", h.service().get(&id));
         let paused = h.service().get(&id).unwrap();
@@ -1024,8 +1026,11 @@ fn folder_scope_repairs_during_successive_encodes_run_without_a_permission_pause
         let folder = group.join(format!("locked-{i}"));
         fs::create_dir(&folder).unwrap();
         fs::rename(group.join(clip_name(i)), folder.join(clip_name(i))).unwrap();
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
-        locked.push(folder);
+        // The scanner can see both sources, while the separate destinations need repair.
+        let destination = h.dir.path().join("out/RecentClips").join(format!("locked-{i}"));
+        fs::create_dir_all(&destination).unwrap();
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o555)).unwrap();
+        locked.push(destination);
     }
     let id = h.service().start(&h.config(json!({}))).unwrap();
     let rt = h.service().ensure_runtime(&id).unwrap();

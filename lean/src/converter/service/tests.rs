@@ -1248,6 +1248,28 @@ fn safety49_keeps_generated_clip_with_audio_and_converts_silent_clip() {
 }
 
 #[test]
+fn alpha50_separate_output_converts_from_a_read_only_source() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = make_base("readonly-separate", 1);
+    let root = base.join("footage/TeslaCam");
+    let folder = base.join("footage").join(EVENT);
+    let clip = folder.join(clip_name(0));
+    let before = sha(&clip);
+    for dir in [&root, &folder] { fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap(); }
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    c.start().unwrap();
+    let result = c.service.start(&config(&base, "separate", "direct", 1))
+        .and_then(|id| c.service.when_idle(&id));
+    c.shutdown();
+    for dir in [&root, &folder] { fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap(); }
+    let job = result.unwrap();
+    assert_eq!(job["items"][0]["resultCode"], "converted", "{job}");
+    assert_eq!(codec_of(&output_of(&base, "separate", &clip_name(0))), "hevc");
+    assert_eq!(sha(&clip), before);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn alpha50_discard_stops_a_running_generated_job() {
     let base = make_base("discard-running", 3);
     let c = open(&base, "ffmpeg", &holding_probe(&base), None);

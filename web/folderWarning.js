@@ -1,3 +1,7 @@
+function reportFolders(report, root) {
+  if (root.folders) return root.folders;
+  return report.roots.some(r => Array.isArray(r.folders)) ? [] : (root.examples || []);
+}
 const folderGroups = {savedclips:'Saved', sentryclips:'Sentry', recentclips:'Recent'};
 function folderDate(name) {
   const match = /^(\d{4}-\d\d-\d\d)(?:_([01]\d|2[0-3])-([0-5]\d)-([0-5]\d))?$/.exec(name);
@@ -27,7 +31,7 @@ export function folderNotice(job, source, today) {
   const grouped = new Map();
   let newest = folderDate(report.newestFolder?.split('/').pop()), shown = 0, recent = true;
   for (const root of report.roots || []) {
-    for (const entry of root.folders || root.examples || []) {
+    for (const entry of reportFolders(report, root)) {
       const path = entry.folder;
       if (typeof path !== 'string') continue;
       const base = root.root?.replace(/\/$/, '');
@@ -62,10 +66,23 @@ export function folderFix(report) {
   const identityKnown = [uid,gid].every(id => Number.isSafeInteger(id) && id >= 0);
   let network = false;
   const container = /^[a-f0-9]{12,64}$/.test(host?.containerId) ? host.containerId.slice(0, 12) : 'YOUR_CONTAINER';
-  const prefix = host?.docker ? `docker exec -u 0 ${container} ` : 'sudo ';
+  const rootCommand = host?.docker ? `docker exec -u 0 ${container} ` : 'sudo ';
+  const ownerCommand = host?.docker ? `docker exec -u ${owner} ${container} ` : 'sudo ';
   for (const root of report.roots || []) {
-    for (const entry of root.folders || root.examples || []) {
+    for (const entry of reportFolders(report, root)) {
       const fs = entry.filesystem;
+      if (['9p','drvfs','virtiofs','grpcfuse','osxfs'].includes(fs)) {
+        steps.add(root.readOnlySource
+          ? 'In the Windows folder’s Properties → Security, give the user running Docker Desktop Read & execute access.'
+          : 'On Windows, open the folder’s Properties → Security and give the user running Docker Desktop Modify access.');
+        steps.add('Check host folder sharing in Docker Desktop, or move the footage into a Docker volume.');
+        if (entry.mountReadOnly && !root.readOnlySource) steps.add('Reconnect the destination or replacement footage mount with write access.');
+        continue;
+      }
+      if (root.readOnlySource) {
+        steps.add('Give the app user permission to read and enter the source folders on the machine that stores the footage.');
+        continue;
+      }
       if (['nfs','nfs4','cifs','smb3','smbfs'].includes(fs)) {
         network = true;
         steps.add(fs.startsWith('nfs')
@@ -88,13 +105,13 @@ export function folderFix(report) {
     }
   }
   // One command per action, one folder per continued line, so a long list stays readable.
-  const run = (action, targets) => {
+  const run = (prefix, action, targets) => {
     const list = [...new Set(targets)];
     if (!list.length) return [];
     const args = list.length === 1 ? ' ' + list[0] : ' \\\n' + list.map(t => '  ' + t).join(' \\\n');
     return [prefix + action + ' --' + args];
   };
-  const commands = [...run('chown -R ' + owner, recursive), ...run('chown ' + owner, single), ...run('chmod u+wx', chmod)];
+  const commands = [...run(rootCommand, 'chown -R ' + owner, recursive), ...run(rootCommand, 'chown ' + owner, single), ...run(ownerCommand, 'chmod u+wx', chmod)];
   // A warning saved by an older build has no machine details; the next folder check adds them.
   if (!host) steps.add('The exact steps for this machine appear after the next folder check, within a few minutes.');
   if (commands.length) {
@@ -102,7 +119,7 @@ export function folderFix(report) {
     if (host.platform === 'docker-desktop') steps.add('On Windows, use a WSL shell with access to Docker.');
     if (host.docker && container === 'YOUR_CONTAINER') steps.add('Replace YOUR_CONTAINER with the app’s container name.');
   }
-  if (identityKnown) notes.add(network ? `Set the uploader (such as Sentry USB) to use the writable share account mapped to ${owner}.`
+  if (identityKnown && (network || commands.length)) notes.add(network ? `Set the uploader (such as Sentry USB) to use the writable share account mapped to ${owner}.`
     : `To stop this happening again, have the uploader (such as Sentry USB) write as ${owner}.`);
   if (!network && commands.length && host.platform !== 'docker-desktop')
     notes.add(`For rsync uploads that can set ownership, use --chown=${owner}. Only if everyone should be able to write to this share, add --chmod=D777,F666.`);

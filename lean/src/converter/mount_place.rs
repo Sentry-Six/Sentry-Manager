@@ -262,6 +262,12 @@ impl Mount {
     }
 }
 
+fn desktop_mount(mount: &Mount, kernel: &str) -> bool {
+    matches!(mount.fstype.as_str(), "grpcfuse" | "osxfs")
+        || (kernel.contains("microsoft-standard-wsl2") && matches!(mount.fstype.as_str(), "9p" | "drvfs" | "virtiofs"))
+        || matches!(mount.source.to_str(), Some("com.docker.grpcfuse" | "com.docker.osxfs"))
+}
+
 impl Table {
     /// The bytes of a mountinfo file; None when any line of it is not one, or two lines
     /// share an id.
@@ -395,10 +401,8 @@ impl Table {
         Some((&mount.fstype, mount.read_only))
     }
 
-    pub(super) fn desktop_share(&self, path: &Path) -> bool {
-        self.place(path).and_then(|p| self.mount_for(&p)).is_some_and(|m|
-            matches!(m.fstype.as_str(), "grpcfuse" | "osxfs")
-            || matches!(m.source.to_str(), Some("com.docker.grpcfuse" | "com.docker.osxfs")))
+    pub(super) fn desktop_share(&self, path: &Path, kernel: &str) -> bool {
+        self.place(path).and_then(|p| self.mount_for(&p)).is_some_and(|m| desktop_mount(m, kernel))
     }
 
     /// Docker bind-mounts this container's hostname file from its own ID directory.
@@ -557,6 +561,16 @@ mod tests {
     impl Bare for Vec<Place> {
         fn bare(self) -> Vec<Place> {
             self.into_iter().map(Bare::bare).collect()
+        }
+    }
+
+    #[test]
+    fn alpha50_wsl2_shared_mount_is_a_desktop_hint() {
+        for fs in ["9p","drvfs","virtiofs","grpcfuse","osxfs","ext4","nfs"] {
+            let line = format!("7 1 8:1 / /footage rw - {fs} host rw");
+            let mount = parse_line(line.as_bytes()).unwrap();
+            assert_eq!(desktop_mount(&mount, "6.6.0-microsoft-standard-wsl2"), !matches!(fs,"ext4"|"nfs"));
+            assert_eq!(desktop_mount(&mount, "linux"), matches!(fs,"grpcfuse"|"osxfs"));
         }
     }
 

@@ -779,6 +779,12 @@ test('fix guidance follows the observed host and share and quotes only named fol
   assert.match(fix('linux').command, /chmod/);
   assert.equal(fix('linux').copyLabel, 'Copy');
   assert.doesNotMatch(fix('linux','ext4',false).command, /docker exec/);
+  for (const fs of ['9p','drvfs','virtiofs','grpcfuse','osxfs']) {
+    const result = fix('docker-desktop', fs);
+    assert.equal(result.command, '', fs);
+    assert.match(result.steps.join(' '), /Properties.*Security.*Modify/);
+    assert.match(result.steps.join(' '), /Docker volume/);
+  }
   for (const fs of ['nfs4','cifs']) {
     assert.match(fix('linux',fs).steps.join(' '), /NAS/);
     assert.equal(fix('linux',fs).command, '');
@@ -795,7 +801,7 @@ test('many folders share one command per action and prevention notes come after 
   assert.equal(lines[0], 'docker exec -u 0 0123456789ab chown -R 99:100 -- \\');
   assert.equal(lines[1], "  '/cam/SavedClips/2026-12-01_18-20-12' \\");
   assert.equal(lines[3], "  '/cam/RecentClips/2026-12-03'");
-  assert.match(lines[4], /^docker exec -u 0 0123456789ab chmod u\+wx -- \\$/);
+  assert.match(lines[4], /^docker exec -u 99:100 0123456789ab chmod u\+wx -- \\$/);
   assert.match(fix.steps.join(' '), /Docker Safe New Perms/);
   assert.doesNotMatch(fix.steps.join(' '), /uploader|rsync/);
   assert.match(fix.notes.join(' '), /uploader.*99:100/);

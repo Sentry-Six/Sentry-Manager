@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, ffi::CString, fs, os::unix::{ffi::OsStrExt, fs::MetadataExt}, path::{Path, PathBuf}, sync::{Mutex, OnceLock}};
 
 pub const EXAMPLES: usize = 5;
+const MAX_FOLDERS: usize = 500;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all="camelCase", deny_unknown_fields)]
 pub struct Issues { pub count: u64, pub examples: Vec<String> }
@@ -20,6 +21,8 @@ impl Issues {
 pub struct RootReport { pub root: String, pub role: String, pub read_only_count: u64, pub examples: Vec<Value>, pub unreadable: Issues,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_source: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all="camelCase", deny_unknown_fields)]
@@ -55,7 +58,8 @@ fn fix_host(table: Option<&super::mount_place::Table>, roots: &[RootReport]) -> 
     let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().to_lowercase();
     let desktop = docker && (kernel.contains("linuxkit") || kernel.contains("docker-desktop")
         || Path::new("/run/desktop/mnt/host").is_dir()
-        || table.is_some_and(|t| roots.iter().any(|r| t.desktop_share(Path::new(&r.root)))));
+        || table.is_some_and(|t| roots.iter().any(|r| t.desktop_share(Path::new(&r.root), &kernel)
+            || r.folders.iter().filter_map(|f| f["folder"].as_str()).any(|f| t.desktop_share(Path::new(f), &kernel)))));
     FixHost { platform: if desktop { "docker-desktop" } else { os.unwrap_or("unknown") }.into(),
         docker, containerized, container_id: id.map(str::to_owned) }
 }
@@ -93,13 +97,28 @@ impl Report {
         format!("{roots}.{newest} {}", self.hint)
     }
 }
-pub fn hint()->String {format!("Give these folders to the user the app runs as (uid/gid {}/{}), with write and search permission, e.g. Unraid > Tools > Docker Safe New Perms, or chown/chmod; check ACL masks and read-only mounts too. Fix the uploader's permissions: new footage arriving this way will be flagged again.",unsafe{libc::geteuid()},unsafe{libc::getegid()})}
-pub fn writable(dir:&Path)->std::io::Result<()> {
-    let path=CString::new(dir.as_os_str().as_bytes()).map_err(|_|std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    // glibc uses faccessat2 where available; AT_EACCESS includes effective uid,
-    // effective gid and supplementary groups. X_OK is needed to create entries.
-    if unsafe{libc::faccessat(libc::AT_FDCWD,path.as_ptr(),libc::W_OK|libc::X_OK,libc::AT_EACCESS)}==0 {Ok(())} else {Err(std::io::Error::last_os_error())}
+pub fn hint()->String {format!("Check the host permissions and mount settings for uid/gid {}/{}. A separate output needs read and search access to the source, and write and search access at the destination. Replacement needs write and search access in the footage folders. Check read-only mounts, ACL masks, and the permissions the uploader gives new footage.",unsafe{libc::geteuid()},unsafe{libc::getegid()})}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum FolderAccess { Read, Write }
+
+impl FolderAccess {
+    pub(super) fn source(config: &Value) -> Self {
+        if config["outputMode"] == "separate" { Self::Read } else { Self::Write }
+    }
+
+    pub(super) fn check(self, dir: &Path) -> std::io::Result<()> {
+        let path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let access = match self { Self::Read => libc::R_OK, Self::Write => libc::W_OK };
+        if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), access | libc::X_OK, libc::AT_EACCESS) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
 }
+
+pub fn writable(dir:&Path)->std::io::Result<()> { FolderAccess::Write.check(dir) }
 pub fn denied(error:&std::io::Error)->bool {matches!(error.raw_os_error(),Some(libc::EACCES|libc::EPERM|libc::EROFS))}
 pub fn folder_detail(dir:&Path)->Value {
     let m=fs::metadata(dir).ok();
@@ -119,11 +138,12 @@ fn footage_date_name(path: &str) -> Option<&str> {
 }
 
 impl RootReport {
-    fn note_read_only(&mut self, dir: &Path, table: Option<&super::mount_place::Table>, leaf: bool) {
+    fn note_read_only(&mut self, dir: &Path, table: Option<&super::mount_place::Table>, leaf: bool, limit: usize) {
         self.read_only_count += 1;
         let name = dir.to_str().and_then(footage_date_name);
         let at = self.examples.iter().position(|e| name > e["folder"].as_str().and_then(footage_date_name))
             .unwrap_or(self.examples.len());
+        if at >= EXAMPLES && self.folders.len() >= limit { return; }
         let mut detail = folder_detail(dir);
         if at < EXAMPLES {
             self.examples.insert(at, detail.clone());
@@ -135,13 +155,13 @@ impl RootReport {
         }
         detail["leaf"] = json!(leaf);
         if dir.to_str().is_none() { detail["pathLossy"] = json!(true); }
-        self.folders.push(detail);
+        if self.folders.len() < limit { self.folders.push(detail); }
     }
 }
 
-fn walk(dir: &Path, out: &mut RootReport, seen: &mut HashSet<PathBuf>, table: Option<&super::mount_place::Table>) {
+fn walk(dir: &Path, out: &mut RootReport, seen: &mut HashSet<PathBuf>, table: Option<&super::mount_place::Table>, access: FolderAccess, limit: usize) {
     if !seen.insert(dir.to_path_buf()) { return; }
-    let blocked = match writable(dir) {
+    let blocked = match access.check(dir) {
         Err(error) if denied(&error) => true,
         Err(error) => { out.unreadable.note(dir, &error); false }
         Ok(()) => false,
@@ -156,7 +176,7 @@ fn walk(dir: &Path, out: &mut RootReport, seen: &mut HashSet<PathBuf>, table: Op
                     Ok(t) if t.is_dir() => {
                         leaf = false;
                         if !entry.file_name().to_string_lossy().starts_with('.') {
-                            walk(&entry.path(), out, seen, table);
+                            walk(&entry.path(), out, seen, table, access, limit);
                         }
                     }
                     Ok(t) => leaf &= t.is_file(),
@@ -166,9 +186,9 @@ fn walk(dir: &Path, out: &mut RootReport, seen: &mut HashSet<PathBuf>, table: Op
             }
         },
     }
-    if blocked { out.note_read_only(dir, table, leaf); }
+    if blocked { out.note_read_only(dir, table, leaf, limit); }
 }
-fn key(config:&Value)->String {format!("{}\0{}",config["sourceRoot"].as_str().unwrap_or(""),config["destinationRoot"].as_str().unwrap_or(""))}
+fn key(config:&Value)->String {format!("{}\0{}\0{}",config["outputMode"].as_str().unwrap_or(""),config["sourceRoot"].as_str().unwrap_or(""),config["destinationRoot"].as_str().unwrap_or(""))}
 static REPORTS:OnceLock<Mutex<HashMap<String,Report>>>=OnceLock::new();
 pub fn scan(config: &Value) -> Report { inventory(config, false) }
 
@@ -183,22 +203,31 @@ pub fn assess(config: &Value) -> Report { inventory(config, true) }
 fn inventory(config:&Value, probe: bool)->Report {
     let mounts = super::mount_place::Table::read();
     let mut r=Report{process_uid:unsafe{libc::geteuid()},process_gid:unsafe{libc::getegid()},hint:hint(),..Default::default()};
+    let mut remaining = MAX_FOLDERS;
     for (field,role) in [("sourceRoot","Source"),("destinationRoot","Copy destination")] {
         let Some(root)=config[field].as_str().filter(|s|!s.is_empty()) else{continue};
         if field=="destinationRoot" && config["outputMode"]=="replace" {continue;}
-        let mut rr=RootReport{root:root.into(),role:role.into(),..Default::default()};
+        let access = if field == "sourceRoot" { FolderAccess::source(config) } else { FolderAccess::Write };
+        let mut rr=RootReport{root:root.into(),role:role.into(),read_only_source:access == FolderAccess::Read,..Default::default()};
         let dir=if field=="destinationRoot"{existing_parent(Path::new(root))}else{PathBuf::from(root)};
         // The root (or the parent where a future destination must be created)
         // is an admission prerequisite, independent of the examples we retain.
-        r.root_blocked |= writable(&dir).is_err_and(|e| denied(&e))
+        r.root_blocked |= access.check(&dir).is_err_and(|e| denied(&e))
             || (field == "sourceRoot" && fs::read_dir(&dir).is_err_and(|e| denied(&e)));
         if field=="destinationRoot" && dir!=Path::new(root) {
-            if let Err(e)=writable(&dir) {if denied(&e){rr.note_read_only(&dir, mounts.as_ref(), false);}else{rr.unreadable.note(&dir,&e);}}
-        } else {walk(&dir,&mut rr,&mut HashSet::new(),mounts.as_ref());}
+            if let Err(e)=writable(&dir) {if denied(&e){rr.note_read_only(&dir, mounts.as_ref(), false, remaining);}else{rr.unreadable.note(&dir,&e);}}
+        } else {walk(&dir,&mut rr,&mut HashSet::new(),mounts.as_ref(),access,remaining);}
+        remaining -= rr.folders.len();
         rr.folders.sort_by(|a,b| a["folder"].as_str().cmp(&b["folder"].as_str()));
         r.read_only_count+=rr.read_only_count;r.roots.push(rr);
     }
-    if r.has_warning() { r.fix_host = Some(fix_host(mounts.as_ref(), &r.roots)); }
+    if r.has_warning() {
+        let host = fix_host(mounts.as_ref(), &r.roots);
+        if host.platform == "unraid" || r.roots.iter().flat_map(|root| &root.folders).any(|f| f["filesystem"] == "fuse.shfs") {
+            r.hint.push_str(" On Unraid, open Tools > Docker Safe New Perms and check which shares it will change.");
+        }
+        r.fix_host = Some(host);
+    }
     r.newest_folder = r.roots.iter().flat_map(|root| &root.examples)
         .filter_map(|e| e["folder"].as_str()).filter_map(|p| footage_date_name(p).map(|date| (date, p)))
         .max().map(|(_, path)| path.to_owned());
@@ -224,9 +253,9 @@ pub(super) fn recheck_storage(config: &Value) -> Option<Report> {
 
 /// Only permission errors become a folder wait. A vanished file or a network
 /// error still goes through the existing source and publication recovery paths.
-fn check_dir(dir: &Path) -> SResult<()> {
+fn check_dir(dir: &Path, access: FolderAccess) -> SResult<()> {
     let parent = existing_parent(dir);
-    if let Err(error) = writable(&parent) {
+    if let Err(error) = access.check(&parent) {
         if denied(&error) {
             return Err(Fail { code: Some("FOLDER_NOT_WRITABLE".into()), retryable: true,
                 detail: Some(format!("{}: {error}", folder_detail(&parent))), ..Default::default() });
@@ -235,13 +264,13 @@ fn check_dir(dir: &Path) -> SResult<()> {
     Ok(())
 }
 
-fn check_targets(config: &Value, item: &Value, mut check: impl FnMut(&Path) -> SResult<()>) -> SResult<()> {
+fn check_targets(config: &Value, item: &Value, mut check: impl FnMut(&Path, FolderAccess) -> SResult<()>) -> SResult<()> {
     if let Some(dir) = item["sourcePath"].as_str().and_then(|p| Path::new(p).parent()) {
-        check(dir)?;
+        check(dir, FolderAccess::source(config))?;
     }
     if config["outputMode"] == "separate" {
         let output = super::service::output_path(config, item);
-        if let Some(dir) = Path::new(&output).parent() { check(dir)?; }
+        if let Some(dir) = Path::new(&output).parent() { check(dir, FolderAccess::Write)?; }
     }
     Ok(())
 }
@@ -253,14 +282,15 @@ pub fn check_item(config: &Value, item: &Value) -> SResult<()> {
 /// Cache only within one admission decision. The worker and the publisher
 /// check afresh, including permission changes on ancestors and remounted shares.
 #[derive(Default)]
-pub struct FolderChecks(HashMap<PathBuf, SResult<()>>);
+pub struct FolderChecks(HashMap<(PathBuf, FolderAccess), SResult<()>>);
 
 impl FolderChecks {
     pub fn allows(&mut self, config: &Value, item: &Value) -> bool {
-        check_targets(config, item, |dir| {
-            if let Some(result) = self.0.get(dir) { return result.clone(); }
-            let result = check_dir(dir);
-            self.0.insert(dir.to_owned(), result.clone());
+        check_targets(config, item, |dir, access| {
+            let key = (dir.to_owned(), access);
+            if let Some(result) = self.0.get(&key) { return result.clone(); }
+            let result = check_dir(dir, access);
+            self.0.insert(key, result.clone());
             result
         }).is_ok()
     }
@@ -317,6 +347,26 @@ mod tests {
         assert!(folder["folder"].as_str().unwrap().contains("/SavedClips/"));
         assert!(report["fixHost"]["docker"].is_boolean());
         assert!(report["fixHost"]["platform"].is_string());
+    }
+
+    #[test]
+    fn alpha50_folder_report_limits_details_and_keeps_the_exact_count() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        for i in 0..600 {
+            let dir = temp.path().join(i.to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let mut report = scan(&json!({"sourceRoot":temp.path(), "outputMode":"replace"}));
+        assert_eq!(report.read_only_count, 600);
+        assert_eq!(report.roots[0].folders.len(), 500);
+        // A separate source can be readable without being writable; the full
+        // detail budget remains available to the output's denied folders.
+        let source = crate::converter::testutil::tempdir().unwrap();
+        let out = scan(&json!({"sourceRoot":source.path(),"destinationRoot":temp.path(),"outputMode":"separate"}));
+        assert_eq!((out.read_only_count,out.roots.iter().map(|r|r.folders.len()).sum::<usize>()),(600,500));
+        report.roots[0].folders.resize(600, json!({"folder":"/old"}));
+        assert_eq!(serde_json::from_value::<Report>(json!(report)).unwrap().roots[0].folders.len(), 600);
     }
 
     #[test]

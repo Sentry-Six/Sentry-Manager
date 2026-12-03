@@ -591,7 +591,7 @@ impl Service {
             issues.lock().unwrap().note(path,error);
         };
         let visit = |dir: &Path| {
-            if super::super::folder_access::writable(dir).is_err_and(|e| super::super::folder_access::denied(&e)) {
+            if super::super::folder_access::FolderAccess::source(&config).check(dir).is_err_and(|e| super::super::folder_access::denied(&e)) {
                 if let Err(error) = self.refresh_folder_warning(rt, true) {
                     super::log_line(format!("[CONVERTER] Could not record folder warning: {error}"));
                 }

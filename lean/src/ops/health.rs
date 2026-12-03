@@ -445,7 +445,7 @@ mod readonly_tests {
         let finding=findings.iter().find(|c|c["id"].as_str().is_some_and(|id|id.starts_with("converter-folders-")));
         assert!(finding.is_some(),"missing folder health finding: {findings:?}");
         let finding=finding.unwrap(); assert_eq!(finding["status"],"warn");
-        let text=finding.to_string(); for expected in ["1 folder", "SavedClips/generated", "uid/gid", "Docker Safe New Perms", "new footage"] {assert!(text.contains(expected),"{expected}: {text}");}
+        let text=finding.to_string(); for expected in ["1 folder", "SavedClips/generated", "uid/gid", "read and search", "write and search", "new footage"] {assert!(text.contains(expected),"{expected}: {text}");}
         let after=std::fs::metadata(&folder).unwrap(); assert_eq!((before.mtime(),before.mtime_nsec()),(after.mtime(),after.mtime_nsec()));
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(),0);
         assert!(!checks(&*ctx,None).iter().any(|c|c["id"].as_str().is_some_and(|id|id.starts_with("converter-folders-"))),"healthy folder scans must preserve existing health answers");
