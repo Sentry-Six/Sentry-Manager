@@ -890,7 +890,8 @@
       "calledFrom": [
         "built-in",
         "sentry-six"
-      ]
+      ],
+      "contract": "bytes is the actual size of each database backup, including the footage catalog."
     },
     {
       "method": "POST",
@@ -1052,7 +1053,8 @@
         "flux",
         "horizon",
         "sentry-six"
-      ]
+      ],
+      "contract": "Each vehicle summary includes its cleanup policy revision."
     },
     {
       "method": "POST",

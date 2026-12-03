@@ -16,7 +16,7 @@
       "snapshots": [
         {
           "at": "<time>",
-          "bytes": 102400,
+          "bytes": 110592,
           "day": "2026-11-19",
           "name": "manager-2026-11-19.db"
         }
