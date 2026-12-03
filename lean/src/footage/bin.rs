@@ -219,7 +219,7 @@ fn issue(e: &io::Error, operation: &str, path: &Path) -> String {
         path
     };
     if safe_fs::is_escape(e) {
-        return format!("Cannot {operation} at {}: a path component is a link or is not a directory (ELINKESCAPE).",display.display());
+        return format!("Refusing to follow a link out of the share: cannot {operation} at {} (ELINKESCAPE).", display.display());
     }
     let message = io_message(e, operation, display, None);
     match e.raw_os_error() {
