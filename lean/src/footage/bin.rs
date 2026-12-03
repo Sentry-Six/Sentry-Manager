@@ -14,6 +14,8 @@ mod recovery;
 mod proof_worker;
 #[cfg(test)]
 mod proof_tests;
+#[cfg(test)]
+mod shfs_tests;
 pub use recovery::reconcile;
 mod actions;
 pub use actions::{restore, restore_as, delete_files, delete_forever};

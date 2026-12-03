@@ -36,7 +36,8 @@ s=s.replace(getattr, getattr+'''
 Path(sys.argv[2]).write_text("#include <stdlib.h>\n"+s.replace(a,b).replace('#define _GNU_SOURCE',''))
 PY
 gcc -D_GNU_SOURCE -DHAVE_SETXATTR -DHAVE_UTIMENSAT -I"$example" -I"$work/pkg/usr/include/fuse3" "$work/fs.c" -l:libfuse3.so.3 -o "$work/passthrough"
-"$work/passthrough" -o "modules=subdir,subdir=$work/upper" "$work/share"
+# A subtype exercises the application's real mountinfo dispatch (e.g. fuse.shfs).
+"$work/passthrough" -o "modules=subdir,subdir=$work/upper${S6_FUSE_SUBTYPE:+,subtype=$S6_FUSE_SUBTYPE}" "$work/share"
 mountpoint -q "$work/share"
 findmnt -n -o FSTYPE -T "$work/share"
 export S6_TEST_FUSE_SHARE="$work/share" S6_TEST_FUSE_BACKING="$work/upper"
