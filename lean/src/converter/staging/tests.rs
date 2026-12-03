@@ -1133,3 +1133,129 @@ fn safety49_disputed_exchange_recovery_retains_all_names() {
     assert_eq!(fs::read(&env.source).unwrap(), env.conversion);
     assert!(Path::new(&env.artifact.path).exists());
 }
+
+/// Run as the app uid against a root-owned fixture prepared with these modes and ACL.
+#[test]
+#[ignore = "requires ALPHA50_FOREIGN_ACCESS with root-owned files"]
+fn alpha50_foreign_access_is_checked_on_both_open_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = PathBuf::from(std::env::var_os("ALPHA50_FOREIGN_ACCESS").unwrap());
+    let env = setup("foreign-access");
+    let candidate = access::open(&env.source).unwrap();
+    assert_ne!(candidate.metadata().unwrap().uid(), 0);
+    for (name, mode, allowed) in [("public", 0o777, true), ("private-group", 0o707, false),
+        ("owner-write", 0o644, false), ("named-acl", 0o777, false), ("special", 0o1777, false)] {
+        let original = File::open(root.join(name)).unwrap();
+        let st = original.metadata().unwrap();
+        assert_eq!((st.uid(), st.gid(), st.mode() & 0o7777), (0, 0, mode));
+        candidate.set_permissions(fs::Permissions::from_mode(0o600)).unwrap();
+        let copied = access::copy(&original, &candidate);
+        if allowed {
+            copied.unwrap();
+            assert_eq!(candidate.metadata().unwrap().mode() & 0o7777, mode);
+            access::check(&original, &candidate).unwrap();
+            candidate.set_permissions(fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(access::check(&original, &candidate).is_err());
+            let named = File::open(root.join("named-acl")).unwrap();
+            let key = c"system.posix_acl_access".as_ptr();
+            let mut blob = [0u8; 64];
+            let len = unsafe { libc::fgetxattr(named.as_raw_fd(), key, blob.as_mut_ptr().cast(), blob.len()) };
+            assert!(len > 0);
+            assert_eq!(unsafe { libc::fsetxattr(candidate.as_raw_fd(), key, blob.as_ptr().cast(), len as usize, 0) }, 0);
+            assert!(access::check(&original, &candidate).is_err());
+            assert!(access::copy(&original, &candidate).is_err());
+            assert_eq!(unsafe { libc::fremovexattr(candidate.as_raw_fd(), key) }, 0);
+        } else {
+            assert_eq!(copied.unwrap_err().code, "REPLACEMENT_OWNERSHIP", "{name}");
+            candidate.set_permissions(fs::Permissions::from_mode(mode)).unwrap();
+            assert!(access::check(&original, &candidate).is_err(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn safety49_replacement_preserves_complete_access_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup("access");
+    fs::set_permissions(&env.source, fs::Permissions::from_mode(0o2640)).unwrap();
+    let before = fs::metadata(&env.source).unwrap();
+    env.tx.replace_original(&env.op(&env.recorder())).unwrap();
+    let after = fs::metadata(&env.source).unwrap();
+    assert_eq!((after.mode(), after.uid(), after.gid()), (before.mode(), before.uid(), before.gid()));
+}
+
+#[test]
+fn safety49_replacement_preserves_named_posix_acl() {
+    let env = setup("access-acl");
+    let mut acl = 2u32.to_le_bytes().to_vec(); // Linux POSIX ACL xattr format
+    for (tag, perm, id) in [(1u16, 6u16, u32::MAX), (2, 4, 12345), (4, 4, u32::MAX), (16, 4, u32::MAX), (32, 0, u32::MAX)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    let set = access::open(&env.source).unwrap();
+    let key = c"system.posix_acl_access".as_ptr();
+    let rc = unsafe { libc::fsetxattr(set.as_raw_fd(), key, acl.as_ptr().cast(), acl.len(), 0) };
+    if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EOPNOTSUPP) { return; }
+    assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+    drop(set);
+    env.tx.replace_original(&env.op(&env.recorder())).unwrap();
+    let after = access::open(&env.source).unwrap();
+    let mut saved = vec![0u8; acl.len()];
+    assert_eq!(unsafe { libc::fgetxattr(after.as_raw_fd(), key, saved.as_mut_ptr().cast(), saved.len()) }, acl.len() as isize);
+    assert_eq!(saved, acl);
+}
+
+#[test]
+fn safety49_reader_interrupted_link_pair_can_be_requeued() {
+    let env = setup("reader-recovery");
+    let rec = env.recorder();
+    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    fs::hard_link(&env.source, &p.backup).unwrap();
+    let mut paths = p.owned_paths;
+    paths.insert("replacementBackup".into(), p.backup.clone());
+    let mut arts = p.owned_artifacts;
+    arts.insert("replacementBackup".into(), artifact_metadata(&p.backup, &p.backup_nonce, ArtifactState::Intent, None, None, 0, None));
+    BackupReceipt::record_link(&env.artifact, &p.backup, &p.backup_nonce, &env.expected.expected());
+    let op = Op { action: Some("restore-backup".into()), owned_paths: paths, owned_artifacts: arts, ..env.op(&rec) };
+    assert_eq!(env.tx.recover_replacement(&op).unwrap().phase, Some(ReplacementPhase::BackupRestored));
+    assert_eq!(fs::read(&env.source).unwrap(), env.original);
+    assert_eq!(env.names().len(), 1);
+}
+
+#[test]
+fn safety49_failed_hardlink_is_not_a_filename_collision() {
+    let env = setup("foreign-owner");
+    let source = PathBuf::from(&env.source);
+    let r = fuse_hidden_tests::with_hook(Arc::new(move |step, from, _to| {
+        if from == source {
+            let errno = match step { "link-before" => libc::EOPNOTSUPP, "rename-noreplace" => libc::EINVAL,
+                "noreplace-link" => libc::EPERM, _ => return Ok(()) };
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        Ok(())
+    }), || env.tx.replace_original(&env.op(&env.recorder())));
+    assert_eq!(r.unwrap_err().code, "REPLACEMENT_OWNERSHIP");
+    assert_eq!(fs::read(&env.source).unwrap(), env.original);
+}
+
+#[test]
+fn safety49_disputed_exchange_recovery_retains_all_names() {
+    let env = setup("exchange-dispute");
+    let rec = env.recorder();
+    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    let mut paths = p.owned_paths;
+    paths.insert("replacementBackup".into(), p.backup.clone());
+    let mut arts = p.owned_artifacts;
+    fs::rename(&env.source, &p.backup).unwrap();
+    let bm = env.stat_meta(&p.backup, &p.backup_nonce, "owned", &env.expected.sha256);
+    arts.insert("replacementBackup".into(), bm);
+    fs::rename(env.candidate(), &env.source).unwrap();
+    fs::write(env.candidate(), b"unrecognized displaced file").unwrap();
+    let op = Op { action: Some("promote-candidate".into()), owned_paths: paths, owned_artifacts: arts, ..env.op(&rec) };
+    assert!(env.tx.recover_replacement(&op).is_err());
+    assert_eq!(fs::read(env.candidate()).unwrap(), b"unrecognized displaced file");
+    assert_eq!(fs::read(p.backup).unwrap(), env.original);
+    assert_eq!(fs::read(&env.source).unwrap(), env.conversion);
+    assert!(Path::new(&env.artifact.path).exists());
+}
