@@ -62,3 +62,46 @@ test('delete and empty explain when an open reader releases file space', async (
   assert.match(emptyResult({ ...receipt, deleted: 1, failed: 0, remaining: 0 }, String), /space.*when.*reader.*close/i);
   assert.doesNotMatch(deleteVerification([{ ...receipt, readerHeld: 0 }]), /reader/i);
 });
+
+test('the split receipt puts just the selected item back in one action and keeps a failed restore retryable', async t => {
+  const { showMove } = await import('../web/binResults.js');
+  const elements = [];
+  const createElement = tag => {
+    const element = {
+      tag, children: [], append(...nodes) { this.children.push(...nodes); },
+      setAttribute(name, value) { this[name] = value; }, showModal() {},
+    };
+    elements.push(element);
+    return element;
+  };
+  globalThis.document = { createElement, body: createElement('body') };
+  t.after(() => { delete globalThis.document; });
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push([url, options]);
+    if (requests.length === 1) return Response.json({ error: 'Folder is busy' }, { status: 409 });
+    if (requests.length === 2) return Response.json({});
+    return Response.json({ restored: 1, remaining: 0 });
+  });
+  const split = itemId => ({ itemId, locations: { footage: 7, bin: 1 }, message: '7 in Footage, 1 in the Recycle Bin.' });
+  showMove({ partial: [split('first'), split('second item')] });
+  const buttons = elements.filter(e => e.tag === 'button' && /put back in footage/i.test(e.textContent));
+  assert.equal(buttons.length, 2);
+  assert.equal(requests.length, 0);
+  await buttons[1].onclick();
+  assert.ok(elements.some(e => /Folder is busy/.test(e.textContent)));
+  assert.equal(buttons[1].disabled, false);
+  await buttons[1].onclick();
+  assert.equal(buttons[1].disabled, false, 'an unconfirmed response must keep the bin item reachable');
+  assert.ok(elements.some(e => /could not confirm/i.test(e.textContent)));
+  await buttons[1].onclick();
+  assert.ok(elements.some(e => /Restored 1 file, 0 remaining/.test(e.textContent)));
+  assert.ok(buttons[1].disabled || buttons[1].hidden);
+  assert.equal(requests.length, 3);
+  for (const [url, options] of requests) {
+    assert.equal(url, '/api/bin/second%20item/restore');
+    assert.equal(options.method, 'POST');
+    assert.equal(options.headers['X-Requested-With'], 'sentry-six-manager');
+    assert.deepEqual(JSON.parse(options.body), {});
+  }
+});

@@ -1,5 +1,7 @@
 // Presentation of the server's completed file operations, shared by the Manager interfaces.
 const number = (n) => Number(n || 0).toLocaleString();
+const restoreUrl = id => '/api/bin/' + encodeURIComponent(id) + '/restore';
+const putBackLabel = 'Put back in Footage';
 
 export function restoreResult(results) {
   const sum = key => results.reduce((n, r) => n + Number(r[key] || 0), 0);
@@ -16,7 +18,7 @@ export function restoreResult(results) {
 }
 
 export async function restoreItem(api, id, { single = true, signal } = {}) {
-  const url = '/api/bin/' + encodeURIComponent(id) + '/restore';
+  const url = restoreUrl(id);
   const first = await api(url, { body: {}, signal });
   if (single && !signal?.aborted && (first.conflicts || first.alternateAvailable) &&
       window.confirm('The original name could not be used. Restore the remaining files in new subfolders, keeping the original filenames?')) {
@@ -42,11 +44,42 @@ export function showMove(out) {
     dialog.append(heading);
     for (const part of out.partial) {
       const p = document.createElement('p'), link = document.createElement('a');
-      p.textContent = part.message + ' ';
+      const status = document.createElement('span');
+      status.setAttribute('role', 'status');
+      status.textContent = part.message;
       link.href = '#/bin?item=' + encodeURIComponent(part.itemId);
-      link.textContent = 'Open bin item ' + part.itemId;
+      link.textContent = 'View bin item ' + part.itemId;
       link.onclick = () => dialog.close();
-      p.append(link);
+      const putBack = document.createElement('button');
+      putBack.type = 'button';
+      putBack.textContent = putBackLabel;
+      putBack.onclick = async () => {
+        if (putBack.disabled) return;
+        putBack.disabled = true;
+        status.textContent = 'Putting files back in Footage…';
+        try {
+          const response = await fetch(restoreUrl(part.itemId), {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'sentry-six-manager' },
+            body: '{}',
+          });
+          const result = await response.json().catch(() => null);
+          if (!response.ok) throw new Error(result?.error || response.statusText);
+          if (!Number.isSafeInteger(result?.restored) || !Number.isSafeInteger(result?.remaining)) {
+            throw new Error('Could not confirm the restore. Check the bin item.');
+          }
+          const outcome = restoreResult([result]);
+          status.textContent = outcome.text;
+          if (!outcome.bad) {
+            link.hidden = putBack.hidden = true;
+            return;
+          }
+        } catch (e) {
+          status.textContent = e.message;
+        }
+        putBack.disabled = false;
+      };
+      p.append(status, ' ', putBack, ' ', link);
       dialog.append(p);
     }
     const button = document.createElement('button');
@@ -100,6 +133,10 @@ export function describeRows(container, items) {
     note.className = 'small';
     if (item.held) {
       const loc = item.locations || {};
+      if ((loc.footage && loc.bin) || item.files?.some(f => f.pending)) {
+        const restore = row.querySelector('[data-restore]');
+        if (restore) restore.textContent = putBackLabel;
+      }
       const summary = document.createElement('summary');
       summary.textContent = `Held from expiry · ${number(loc.footage)} files in Footage, ${number(loc.bin)} in the Recycle Bin, ${number(loc.unknown)} unconfirmed`;
       const details = document.createElement('details');
