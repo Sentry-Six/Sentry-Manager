@@ -7,6 +7,10 @@ use crate::ops::ctx::{ShareStatus, VehicleInfo};
 use crate::ops::testing::FakeCtx;
 
 fn ops() -> (Arc<FakeCtx>, Arc<Ops>) {
+    ops_with_env(HashMap::new())
+}
+
+fn ops_with_env(env: HashMap<String, String>) -> (Arc<FakeCtx>, Arc<Ops>) {
     let ctx = FakeCtx::new();
     *ctx.vehicles.lock().unwrap() = vec![VehicleInfo {
         id: "car".into(),
@@ -20,7 +24,7 @@ fn ops() -> (Arc<FakeCtx>, Arc<Ops>) {
         bin_items: Some(2.0),
         ..Default::default()
     }];
-    let o = Ops::new(ctx.clone(), Arc::new(reports::NoNetwork), HashMap::new());
+    let o = Ops::new(ctx.clone(), Arc::new(reports::NoNetwork), env);
     (ctx, o)
 }
 
@@ -105,7 +109,7 @@ fn savings_backfill_at_the_start() {
 // the report's diagnostics and heartbeat, built from the context's parts, pass the payload schema
 #[test]
 fn diagnostics_and_heartbeat_from_the_parts() {
-    let (ctx, o) = ops();
+    let (ctx, o) = ops_with_env(super::testing::receiver_env());
     store::set(&ctx.db(), "can", &json!({ "enabled": true })).unwrap();
     let pl = o.reports.build_payload("heartbeat", None, None, false, None).unwrap();
     let h = &pl["heartbeat"];
@@ -128,7 +132,7 @@ fn diagnostics_and_heartbeat_from_the_parts() {
 // index.js: a 500 from a route is noted as a crash ('error'), kept locally
 #[test]
 fn server_errors_are_noted() {
-    let (_ctx, o) = ops();
+    let (_ctx, o) = ops_with_env(super::testing::receiver_env());
     o.note_server_error("TypeError", "x is undefined", "at y");
     let c = o.reports.recent_crashes();
     assert_eq!(c.len(), 1);

@@ -8,14 +8,15 @@
     "kind": "no-such-kind"
   },
   "response": {
-    "status": 400,
+    "status": 409,
     "headers": {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
       "x-content-type-options": "nosniff"
     },
     "body": {
-      "error": "Write a message first."
+      "code": "NOT_SET_UP",
+      "error": "Reporting isn't set up in this build."
     }
   }
 }

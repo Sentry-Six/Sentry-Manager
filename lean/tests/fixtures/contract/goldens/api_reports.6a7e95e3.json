@@ -12,16 +12,16 @@
       "x-content-type-options": "nosniff"
     },
     "body": {
-      "configured": true,
-      "endpoint": "https://reports.skittles.live",
+      "configured": false,
+      "endpoint": null,
       "installCode": "<id>",
-      "kid": "208993f9bb2c38d1",
+      "kid": null,
       "lastError": null,
       "lastHeartbeat": null,
       "lastSent": null,
       "manualPerHour": 5,
       "nextHeartbeatAt": null,
-      "notSetUpText": null,
+      "notSetUpText": "Reporting isn't set up in this build.",
       "outbox": {
         "bytes": 0,
         "count": 0

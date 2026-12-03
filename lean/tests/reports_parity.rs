@@ -275,29 +275,15 @@ impl Transport for Mapped {
 }
 
 #[test]
-fn a_signed_move_is_followed_and_a_forged_one_is_not() {
-    if !node() {
-        return;
-    }
-    let target = Receiver::start(4, None);
+fn a_configured_receiver_stays_pinned_across_a_signed_move() {
+    if !node() { return; }
     let moved = Receiver::start(4, Some("https://reports2.example.org"));
     let ctx = FakeCtx::new();
-    let env: HashMap<String, String> = [("NODE_ENV", "test"), ("REPORTS_PUBLIC_KEY", moved.line.as_str())].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    let map = Mapped(vec![("https://reports.skittles.live".into(), moved.url.clone()), ("https://reports2.example.org".into(), target.url.clone())]);
-    let rep = Reports::new(ctx.clone(), env.clone(), json!({}), Arc::new(map), None);
-    assert_eq!(rep.endpoint().unwrap(), "https://reports.skittles.live");
+    let endpoint = "https://reports.example.org";
+    let mut env = env_for(&moved);
+    env.insert("REPORTS_URL".into(), endpoint.into());
+    sentry_lean::ops::store::set(&ctx.db.lock().unwrap(), "reports-state", &json!({"moved":{"url":"https://former.example.org"}})).unwrap();
+    let rep = Reports::new(ctx, env, json!({}), Arc::new(Mapped(vec![(endpoint.into(), moved.url.clone())])), None);
     rep.remote_config(true).unwrap();
-    assert_eq!(rep.endpoint().unwrap(), "https://reports2.example.org");
-    assert_eq!(sentry_lean::ops::store::get(&ctx.db.lock().unwrap(), "reports-state").unwrap().unwrap()["moved"]["url"], "https://reports2.example.org");
-
-    // REPORTS_URL set by hand is never moved
-    let fixed = Reports::new(FakeCtx::new(), env_for(&moved), json!({}), Arc::new(Https), None);
-    fixed.remote_config(true).unwrap();
-    assert_eq!(fixed.endpoint().unwrap(), moved.url);
-
-    // a move signed by another receiver's key is ignored
-    let forged = Receiver::start(4, Some("https://evil.example.org"));
-    let other = Reports::new(FakeCtx::new(), env, json!({}), Arc::new(Mapped(vec![("https://reports.skittles.live".into(), forged.url.clone())])), None);
-    other.remote_config(true).unwrap();
-    assert_eq!(other.endpoint().unwrap(), "https://reports.skittles.live");
+    assert_eq!(rep.endpoint().unwrap(), endpoint);
 }

@@ -2,30 +2,18 @@
 
 [← Back to the README](../README.md)
 
-Sentry Six Manager can send feedback and diagnostics to its developers.
-**It is opt-in only**: nothing is sent unless an admin turns on *Share
-diagnostics with the developers* (Settings → Help & feedback, or the same
-box on the first-start page, unticked by default: `POST /api/auth/setup`
-takes an optional `reports: { share, anonymous }`, both booleans) or presses
-Send for one feedback message or one support report. Reports go to the
-developers' receiver; who else sees what (Cloudflare carrying the
-connection, a private staff channel on Discord, Anthropic's Claude triaging
-support reports, staff-approved public GitHub issues with scrubbed evidence
-only) and how long it is kept is in [privacy.md](privacy.md). The receiver is the owner's
-private service and is not part of this repository; this page is the wire
-protocol the Manager speaks to it. What the user sees is in
-[security.md](security.md#reports-to-the-developers-off-by-default).
+This build has no reporting receiver. It queues and sends no heartbeat, daily, crash, feedback or support reports. To run a receiver, set both `REPORTS_URL` (HTTPS) and `REPORTS_PUBLIC_KEY`. Once configured, reports require the admin’s sharing preference or approval for an individual send. The protocol below describes that configured installation. See [privacy.md](privacy.md) for the data it can share.
 
 | Piece | Where |
 |---|---|
-| The endpoint and the receiver's key | `lean/src/ops/reports/mod.rs` (`DEFAULT_ENDPOINT`, `RECEIVER_KEYS`: the one place to change them) |
+| The endpoint and the receiver's key | `lean/src/ops/reports/mod.rs` (reads the two environment variables) |
 | The protocol (sealing, signing, proof of work, schema) | `lean/src/ops/reports/protocol.rs` (the receiver keeps its own copy; both change together) |
 | The sender: outbox, retries, crash notes, daily summary, hourly heartbeat | `lean/src/ops/reports/mod.rs` |
 | Secrets out, identifiers to ANON | `lean/src/ops/reports/scrub.rs` |
 
 ## Endpoints
 
-Base URL: `https://reports.skittles.live` (or `REPORTS_URL`).
+The server uses the HTTPS address in `REPORTS_URL`.
 
 ### `GET /v1/config`
 
@@ -144,7 +132,7 @@ them except `platform` and `arch` when Node does not know them (it always
 does).
 
 **Text** in the optional fields is plain: printable ASCII (space to `~`)
-without `"` and `\`, 1 character up to the field's limit, no space at either
+without `"` and ``, 1 character up to the field's limit, no space at either
 end; control, format, private-use and non-ASCII characters are refused (the
 Manager drops them, turns letters with accents into plain ones and runs of
 spaces into one, and trims, before it checks). So a character is one byte as
@@ -302,45 +290,18 @@ visible and unable to impersonate anyone:
 
 ## Changing the domain
 
-Everything is in `lean/src/ops/reports/mod.rs`: `DEFAULT_ENDPOINT` and
-`RECEIVER_KEYS`. For a single server, `REPORTS_URL` (https only) and
-`REPORTS_PUBLIC_KEY` override them without a new build; a `REPORTS_URL` set
-by hand is never moved.
-
-When the receiver moves, installs already out there follow it without a new
-build:
-
-1. The receiver at the old address answers `GET /v1/config` with `moved`,
-   signed by the receiver's long-term Ed25519 key: `sig` over
-   `sentry-reports v1 moved|<url>|<at>`.
-2. A Manager follows it only when the signature checks out against a
-   `signingKey` in `RECEIVER_KEYS` (only to `https://`, and only to a newer
-   `at` than one it already followed), so someone who takes over the old
-   domain or its DNS cannot send reports elsewhere. It remembers the new
-   address in its database.
-3. The next build changes `DEFAULT_ENDPOINT`; the old address keeps answering
-   for a while.
+The Manager pins the explicitly configured receiver address. To move it, update `REPORTS_URL` and restart the server.
 
 ## Rotating the key
 
-The sealing key (X25519) can be replaced; the signing key (Ed25519) stays.
-
-1. The receiver gets a new sealing key and keeps opening reports sealed to
-   the old one (it picks the key by `kid`; `GET /v1/config` lists both).
-2. The new entry goes **first** in `RECEIVER_KEYS` and the old one stays after
-   it. New builds seal to the new key; older installs keep using the old one.
-3. The old key is dropped only when no install needs it any more.
+Set `REPORTS_PUBLIC_KEY` to the new receiver key line and restart the Manager. The receiver should keep its old private sealing key while older installations or queued reports still need it.
 
 ## The receiver's key line
 
-The developers publish the receiver's key as one line, and as the entry for
-`RECEIVER_KEYS`:
+The receiver operator supplies a public key line in this form.
 
 ```
-line:  sr1:<base64 X25519 public key>:<base64 Ed25519 signing key>
-entry: { kid: '<16 hex>', publicKey: '<base64, 32 bytes>', signingKey: '<base64, 32 bytes>' }
+sr1:<base64 X25519 public key>:<base64 Ed25519 signing key>
 ```
 
-`kid` is the first 16 hex characters of sha256(the X25519 public key, raw).
-The `line` goes into `REPORTS_PUBLIC_KEY`; the object goes into
-`RECEIVER_KEYS`. Both hold only public halves.
+The key ID is the first 16 hexadecimal characters of SHA-256 of the raw X25519 public key.

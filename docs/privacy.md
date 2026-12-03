@@ -2,18 +2,13 @@
 
 [← Back to the README](../README.md)
 
-*Last updated: 12 November 2026.*
+*Last updated 2 December 2026.*
 
-Sentry Six Manager runs on your own hardware. Your footage, maps, vehicles,
-accounts and settings stay there. This page lists everything that leaves
-your server: what goes out without being asked, and what goes to the
-developers only when an admin opts in.
+Sentry Six Manager runs on your own hardware. This build ships without a reporting receiver or public key. It queues and sends no feedback, support, crash, daily or heartbeat reports, including after an upgrade with sharing enabled. Settings → Help & feedback shows “Reporting isn't set up in this build.”
 
 ## In short
 
-- **Nothing goes to the developers unless an admin opts in.** Sharing is off
-  by default. Pressing **Send** on one message or one support report is
-  consent for that one report only.
+- A server operator can enable the reporting feature by supplying both `REPORTS_URL` and `REPORTS_PUBLIC_KEY` for their receiver. An admin can then opt in to sharing or approve an individual report.
 - **Without opting in**, Sentry Six Manager makes only these outside
   connections: an update check, and the map tiles your browser loads when you
   open a map. Neither one carries your footage, settings or anything about
@@ -37,7 +32,7 @@ These happen with sharing off. None of them send anything to the developers.
 Encoding nodes and Sentry USB talk to your server directly on your own
 network.
 
-## 2. When an admin opts in
+## 2. When a receiver is configured and an admin opts in
 
 Opting in happens in **Settings → Help & feedback**, which only admins can
 use. **What will be sent** shows the exact report before it goes. Sending
@@ -144,46 +139,9 @@ Values stored under such names become `[removed]`. Secrets written inside
 text are cut out too: PEM blocks, `user:password@` in URLs, Bearer headers,
 `password=` pairs, session cookies and tokens.
 
-## Where reports go, and who sees them
+## Where reports go and how long they are kept
 
-Each report is encrypted on your server for the developers' receiver
-(`reports.skittles.live`) before it leaves (X25519 + AES-256-GCM). It is sent
-over HTTPS. Reports go to these places:
-
-- **Cloudflare**, the receiver's network provider, carries the connection. It
-  sees your IP address but only encrypted data.
-- **The developers' receiver**, a private server run by the developers, opens
-  and stores the reports. The developers and their support staff can read
-  them on a private page reached only over their own network.
-  - Your IP address is never stored as is: only a keyed hash, used for rate
-    limits and blocking abuse.
-  - Stored reports are encrypted.
-- **A private staff channel on Discord.** For each feedback, support, crash
-  and daily report, a short notice goes to this channel: the kind, build,
-  reference code, the first 8 characters of the install id (or `ANON`) and
-  the start of the message. For a **support report**, the whole report goes
-  to the channel as a file, with secrets stripped a second time. Heartbeats
-  are never posted to Discord.
-- **Anthropic (Claude).** A support assistant built on Claude, Anthropic's
-  AI, reads support reports in that staff channel. It writes a first triage
-  for staff: what the evidence shows, and what to ask you. Keys and passwords
-  are removed before Claude sees anything.
-- **GitHub issues (public).** If a support report reveals a bug, the
-  assistant can draft a GitHub issue. Staff decide whether to file it. An
-  issue holds only the relevant, scrubbed evidence, never the whole report.
-  Issues in the project's repository are public.
-
-Reports are not sold, not used for advertising, and not given to anyone else.
-
-## How long it's kept
-
-| What | Kept for |
-|---|---|
-| Reports | Until removed by the developers, or until 20,000 newer reports have arrived |
-| Heartbeat history per server | Hourly samples for 7 days, daily samples for 120 days |
-| A server's latest heartbeat | Until the server has been silent for 400 days |
-| Reports waiting on your server to be sent | At most 7 days (20 reports, 50 MB), encrypted |
-| Discord messages | Until deleted by the developers |
+On a server with a configured receiver, Manager encrypts each report to that receiver’s public key before sending it over HTTPS. The receiver operator controls who can read a report, where it is stored, and when it is deleted. Ask the operator for their privacy and retention policy before sharing.
 
 ## Your choices
 
@@ -194,8 +152,8 @@ Reports are not sold, not used for advertising, and not given to anyone else.
   show the exact JSON.
 - **Ask for deletion.** Settings → Help & feedback → **Your data** shows
   this install's **install code** (8 characters, with a Copy button) and the
-  reference codes (`SR-…`) of the reports it sent. Quote either one, and the
-  developers will remove that install's reports and heartbeat history.
+  reference codes (`SR-…`) of the reports it sent. Quote either one, and ask the
+  receiver operator to remove that install's reports and heartbeat history.
   Heartbeats have no reference code, so for a server that only shares
   heartbeats the install code is the way. Anonymous reports and heartbeats
   can't be tied to an install: an anonymous report can only be found by its

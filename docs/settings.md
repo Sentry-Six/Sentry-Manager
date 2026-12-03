@@ -28,7 +28,7 @@ All optional; put them in `.env` next to `docker-compose.yml`.
 | `SCAN_INTERVAL_MINUTES` | `15` | How often every vehicle is re-scanned |
 | `PORT`, `DATA_PATH`, `LOG_LEVEL` | `9000`, `/data`, `info` | |
 | `CAN_PORT` | `10000` | The device port: the Screenmate CAN Bridge's uploads; open only while CAN uploads are on |
-| `REPORTS_URL` / `REPORTS_PUBLIC_KEY` | (built in) | Another receiver for the opt-in feedback and diagnostics reports (Settings → Help & feedback), and its key line; https only ([reports-api.md](reports-api.md)) |
+| `REPORTS_URL` / `REPORTS_PUBLIC_KEY` | unset | Set both to configure a receiver for the opt-in feedback and diagnostics reports (Settings → Help & feedback), and its key line; https only ([reports-api.md](reports-api.md)) |
 | `REPORTS` | (on) | `off`: no feedback or diagnostics reports from this server at all; Help & feedback says reporting is turned off |
 
 `./data` holds the account, settings, job history, thumbnails, the

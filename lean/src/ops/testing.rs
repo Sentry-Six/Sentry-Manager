@@ -7,6 +7,13 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub fn receiver_env() -> std::collections::HashMap<String, String> {
+    std::collections::HashMap::from([
+        ("REPORTS_URL".into(), "https://reports.example.org".into()),
+        ("REPORTS_PUBLIC_KEY".into(), format!("sr1:{}", super::reports::protocol::b64(&[7; 32]))),
+    ])
+}
+
 pub struct FakeCtx {
     pub db: Mutex<Connection>,
     pub data: PathBuf,

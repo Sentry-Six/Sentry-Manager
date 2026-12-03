@@ -7,10 +7,8 @@
 //! health summary and an hourly heartbeat of numbers). Turning it off stops
 //! that and drops the automatic reports still waiting.
 //!
-//! Where they go: only the developers' private receiver,
-//! https://reports.skittles.live (REPORTS_URL may name another https://
-//! one; plain http only to localhost under NODE_ENV=test, for the tests'
-//! local fake receiver). Each report is cleaned (scrub.rs), sealed to the
+//! No receiver ships with this build. Both REPORTS_URL and REPORTS_PUBLIC_KEY
+//! must be supplied. Tests can use a loopback HTTP receiver. Each report is cleaned (scrub.rs), sealed to the
 //! receiver's key before it leaves this process, signed with the install's
 //! own key (data/reports/install-key.pem; anonymous ones with anon-key.pem),
 //! and stamped with a small proof of work. A report that cannot go now waits
@@ -32,10 +30,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-
-pub const DEFAULT_ENDPOINT: &str = "https://reports.skittles.live";
-/// The receiver's public keys, newest first (reportsConfig.js RECEIVER_KEYS).
-pub const RECEIVER_KEYS: [(&str, &str, &str); 1] = [("208993f9bb2c38d1", "vwM+s1D0pRqmxCJn8usIqDpkRp1yWIi61FptVfk88Sg=", "cy6caX77BNO5cPuE1GA6d/D68zl2zwXZL2HV4G8AA/k=")];
 
 pub const OUTBOX_MAX: usize = 20;
 pub const OUTBOX_BYTES: u64 = 50 * 1024 * 1024;
@@ -141,7 +135,7 @@ pub fn check_endpoint(value: &str, env: &HashMap<String, String>) -> Result<Stri
 }
 
 pub fn reports_config(env: &HashMap<String, String>) -> Config {
-    let mut out = Config { endpoint: DEFAULT_ENDPOINT.into(), keys: Vec::new(), from_env_url: false, from_env_key: false, off: false, error: None };
+    let mut out = Config { endpoint: String::new(), keys: Vec::new(), from_env_url: false, from_env_key: false, off: false, error: None };
     let r = (|| -> Result<(), String> {
         if let Some(u) = env.get("REPORTS_URL").filter(|s| !s.is_empty()) {
             out.endpoint = check_endpoint(u, env)?;
@@ -151,14 +145,9 @@ pub fn reports_config(env: &HashMap<String, String>) -> Config {
             out.off = true;
             return Ok(());
         }
-        match env.get("REPORTS_PUBLIC_KEY").filter(|s| !s.is_empty()) {
-            Some(line) => {
-                out.keys = p::parse_key_line(line)?;
-                out.from_env_key = true;
-            }
-            None => {
-                out.keys = RECEIVER_KEYS.iter().map(|(kid, pubk, sign)| p::normalize_key(Some(kid), pubk, Some(sign))).collect::<Result<_, _>>()?;
-            }
+        if let Some(line) = env.get("REPORTS_PUBLIC_KEY").filter(|s| !s.is_empty()) {
+            out.keys = p::parse_key_line(line)?;
+            out.from_env_key = true;
         }
         Ok(())
     })();
@@ -338,7 +327,7 @@ impl Reports {
         }
         let dir = ctx.data_dir().join("reports");
         Arc::new(Reports {
-            configured: !cfg.keys.is_empty(),
+            configured: !cfg.endpoint.is_empty() && !cfg.keys.is_empty(),
             off_text: if cfg.off { "Reporting is turned off on this server (REPORTS=off).".into() } else { NOT_SET_UP.into() },
             outbox_dir: dir.join("outbox"),
             crash_file: dir.join("crashes.json"),
@@ -441,7 +430,7 @@ impl Reports {
     }
 
     pub fn endpoint(&self) -> DbResult<String> {
-        if self.cfg.from_env_url {
+        if !self.configured || self.cfg.from_env_url {
             return Ok(self.cfg.endpoint.clone());
         }
         if let Some(u) = self.state()?["moved"]["url"].as_str().filter(|s| !s.is_empty()) {
@@ -583,6 +572,7 @@ impl Reports {
 
     /// Err: (message, retry)
     pub fn remote_config(&self, force: bool) -> Result<Value, String> {
+        if !self.configured { return Err(self.off_text.clone()); }
         let ep = self.endpoint().map_err(|e| e.to_string())?;
         if !force {
             if let Some(r) = self.remote.lock().unwrap().as_ref() {
@@ -905,6 +895,7 @@ impl Reports {
 
     /// Seals a payload into the outbox and tries it now.
     pub fn enqueue(&self, payload: &Value) -> Result<Value, ReportError> {
+        if !self.configured { return Err(self.not_set_up()); }
         let key = &self.cfg.keys[0];
         let env = p::seal(payload, &key.public_key).map_err(|m| err(500, m))?;
         let mut e = json!({ "id": rand_hex(12), "kind": payload["kind"], "anonymous": payload["anonymous"], "createdAt": self.now(), "attempts": 0, "nextAt": self.now(), "env": env });
@@ -962,6 +953,7 @@ impl Reports {
 
     /// Notes a crash or an unhandled error (a 500 from a route: source "error").
     pub fn note_crash(self: &Arc<Self>, name: &str, message: &str, stack: &str, source: &str) {
+        if !self.configured { return; }
         let now = self.now();
         ensure_dir(&self.dir);
         let one = self.lock_crashes();
@@ -1109,7 +1101,7 @@ impl Reports {
             "configured": self.configured,
             "notSetUpText": if self.configured { Value::Null } else { json!(self.off_text) },
             "endpoint": endpoint,
-            "kid": self.cfg.keys.first().map(|k| k.kid.clone()),
+            "kid": self.cfg.keys.first().filter(|_| self.configured).map(|k| k.kid.clone()),
             "settings": settings,
             "lastSent": or_null("lastSent"),
             "lastError": or_null("lastError"),
@@ -1463,11 +1455,28 @@ mod tests {
     }
 
     #[test]
-    fn this_build_has_the_receiver_key_for_reports_skittles_live() {
-        let c = reports_config(&HashMap::new());
-        assert_eq!(c.endpoint, "https://reports.skittles.live");
-        assert_eq!(c.keys[0].kid, "208993f9bb2c38d1");
-        assert_eq!(c.error, None);
+    fn alpha50_unconfigured_build_never_queues_or_contacts_a_receiver() {
+        for config in [HashMap::new(), env(&[("REPORTS_PUBLIC_KEY", &key_line())]),
+                       env(&[("REPORTS_URL", "https://reports.example.org")])] {
+            let ctx = FakeCtx::new();
+            store::set(&ctx.db(), "reports-settings", &json!({"share":true,"anonymous":true})).unwrap();
+            let transport = Arc::new(Counting(M::new(Vec::new())));
+            let rep = Reports::new(ctx, config, json!({}), transport.clone(), None);
+            assert_eq!(rep.status().unwrap()["notSetUpText"], NOT_SET_UP);
+            for kind in ["feedback", "support"] {
+                assert!(rep.preview(&json!({"kind":kind,"message":"generated"})).is_err());
+            }
+            rep.note_crash("Error", "generated", "", "crash");
+            assert!(rep.send_crashes().is_empty());
+            assert!(!rep.crash_file.exists());
+            assert!(rep.daily_if_due().is_none());
+            assert!(rep.send_heartbeat().is_none());
+            assert!(rep.flush(true).is_empty());
+            assert!(rep.enqueue(&json!({"kind":"heartbeat"})).is_err());
+            assert!(rep.remote_config(true).is_err());
+            assert!(rep.outbox().is_empty());
+            assert!(transport.0.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -1505,7 +1514,7 @@ mod tests {
     fn opt_in_off_crashes_and_daily_summaries_make_no_network_call() {
         let ctx = FakeCtx::new();
         let t = Arc::new(Counting(M::new(Vec::new())));
-        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), None);
+        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_URL", "https://reports.example.org"), ("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), None);
         rep.note_crash("TypeError", "boom at 192.168.1.4", "", "crash");
         assert!(rep.send_crashes().is_empty());
         assert_eq!(rep.daily_if_due(), None);
@@ -1523,7 +1532,7 @@ mod tests {
         *ctx.diagnostics.lock().unwrap() = json!({ "system": { "hostname": "tower", "os": "Debian", "ip": "192.168.1.9", "note": "smb password=hunter2 from 192.168.1.9" }, "logs": ["WARN share //nas/TeslaCam (Daily Driver) gone at 10.0.0.2"] });
         *ctx.identifiers.lock().unwrap() = vec!["tower".into(), "Daily Driver".into(), "nas".into()];
         let t = Arc::new(Counting(M::new(Vec::new())));
-        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_PUBLIC_KEY", &key_line())]), json!({ "build": 130, "sha": "1345348abcdef0", "builtAt": "2026-11-11T00:00:00Z", "tag": "latest" }), t.clone(), None);
+        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_URL", "https://reports.example.org"), ("REPORTS_PUBLIC_KEY", &key_line())]), json!({ "build": 130, "sha": "1345348abcdef0", "builtAt": "2026-11-11T00:00:00Z", "tag": "latest" }), t.clone(), None);
         let pv = rep.preview(&json!({ "kind": "feedback", "message": "Love it", "contact": "me@example.org", "attach": true })).unwrap();
         assert_eq!(pv["payload"]["install"].as_str().unwrap().len(), 32);
         assert_eq!(pv["payload"]["contact"], "me@example.org");
@@ -1554,7 +1563,7 @@ mod tests {
         let t = Arc::new(Counting(M::new(Vec::new())));
         let clock = Arc::new(M::new(store::now_ms()));
         let c2 = clock.clone();
-        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), Some(Arc::new(move || *c2.lock().unwrap())));
+        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_URL", "https://reports.example.org"), ("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), Some(Arc::new(move || *c2.lock().unwrap())));
         let pv = rep.preview(&json!({ "kind": "feedback", "message": "secret plan: tower", "attach": false })).unwrap();
         let r = rep.send_preview(&pv["previewId"]).unwrap();
         assert_eq!(r["result"], "retry");
@@ -1621,7 +1630,7 @@ mod tests {
     fn settings_or_state_that_cannot_be_read_or_kept_send_nothing_never_a_report_that_is_not_anonymous() {
         let ctx = FakeCtx::new();
         let t = Arc::new(Counting(M::new(Vec::new())));
-        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), None);
+        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_URL", "https://reports.example.org"), ("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), None);
         rep.set_settings(&json!({ "share": true, "anonymous": true })).unwrap();
         // the daily summary is due; one whose time cannot be noted does not go (it would every hour);
         // (the install's id is kept already: nothing else needs writing to build it)
@@ -1643,7 +1652,7 @@ mod tests {
     #[test]
     fn sharing_turned_on_whose_daily_clock_cannot_be_kept_stays_off() {
         let ctx = FakeCtx::new();
-        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), Arc::new(Counting(M::new(Vec::new()))), None);
+        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_URL", "https://reports.example.org"), ("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), Arc::new(Counting(M::new(Vec::new()))), None);
         for when in ["INSERT", "UPDATE"] {
             ctx.db().execute_batch(&format!("CREATE TEMP TRIGGER refused_{when} BEFORE {when} ON settings WHEN NEW.key = 'reports-state' BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;")).unwrap();
         }
@@ -1655,7 +1664,7 @@ mod tests {
     fn a_heartbeat_that_cannot_be_made_is_not_sent_and_its_preview_is_a_500() {
         let ctx = FakeCtx::new();
         let t = Arc::new(Counting(M::new(Vec::new())));
-        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), None);
+        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_URL", "https://reports.example.org"), ("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), None);
         rep.set_settings(&json!({ "share": true })).unwrap();
         rep.set_sources(Sources { diagnostics: Box::new(|_| json!({})), heartbeat: Box::new(|| Err("manager.db: database disk image is malformed".into())), identifiers: Box::new(|| Ok(Vec::new())) });
         assert_eq!(rep.preview(&json!({ "kind": "heartbeat" })).unwrap_err().status, 500);
@@ -1685,7 +1694,7 @@ mod tests {
         let t = Arc::new(Busy(M::new(Vec::new())));
         let clock = Arc::new(M::new(store::now_ms()));
         let c2 = clock.clone();
-        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), Some(Arc::new(move || *c2.lock().unwrap())));
+        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_URL", "https://reports.example.org"), ("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), Some(Arc::new(move || *c2.lock().unwrap())));
         rep.set_settings(&json!({ "share": true })).unwrap();
         let daily = rep.build_payload("daily", None, None, true, None).unwrap();
         assert_eq!(rep.enqueue(&daily).unwrap()["result"], "retry");
@@ -1712,7 +1721,7 @@ mod tests {
     fn a_report_being_tried_is_not_tried_again_by_the_flush() {
         let ctx = FakeCtx::new();
         let t = Arc::new(Busy(M::new(Vec::new())));
-        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), None);
+        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_URL", "https://reports.example.org"), ("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), None);
         let pl = rep.build_payload("feedback", Some(&json!("x")), None, false, None).unwrap();
         rep.enqueue(&pl).unwrap();
         let e = rep.outbox().remove(0);
@@ -1731,7 +1740,7 @@ mod tests {
     fn crashes_noted_and_sent_at_the_same_time_are_all_kept_and_each_sent_once() {
         let ctx = FakeCtx::new();
         let t = Arc::new(Counting(M::new(Vec::new())));
-        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), None);
+        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_URL", "https://reports.example.org"), ("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), t.clone(), None);
         let threads: Vec<_> = (0..12)
             .map(|i| {
                 let r = rep.clone();

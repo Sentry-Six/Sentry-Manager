@@ -121,7 +121,7 @@ export function createReportsSettings(el, { cls = {}, h24 = null, scope } = {}) 
     const s = st.settings;
     el.innerHTML = `<div class="sentry-rep">
       ${off ? `<p class="sr-off" role="status">${NOT_SET_UP} The buttons below are off and nothing is ever sent.</p>` : ''}
-      <p class="sr-muted">Reports go to the developers of Sentry Six Manager, sealed so only they can read them. Nothing is sent unless you press Send here, or turn on sharing below. Passwords, keys, tokens, cookies and share credentials are never in a report. <a href="https://github.com/skittles-fivem/Sentry-Manager/blob/main/docs/privacy.md" target="_blank" rel="noopener">Where reports go and who sees them</a></p>
+      <p class="sr-muted"${off ? ' hidden' : ''}>Reports are encrypted for the receiver configured by your server administrator. Nothing is sent unless you press Send here, or turn on sharing below. Passwords, keys, tokens, cookies and share credentials are never in a report. <a href="https://github.com/Sentry-Six/Sentry-Manager/blob/main/docs/privacy.md" target="_blank" rel="noopener">Where reports go and who sees them</a></p>
       <section aria-labelledby="sr-fb"><h3 id="sr-fb">Send feedback</h3>
         <label class="sr-f">Message<textarea class="${input}" data-msg maxlength="5000" required placeholder="What works, what doesn't, what you'd like…"${dis}></textarea></label>
         <div class="sr-count" data-msgcount>0 / 5000</div>

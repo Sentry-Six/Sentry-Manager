@@ -1976,7 +1976,7 @@
       "file": "POST__api_reports_preview.351cd0c2.json",
       "route": "POST /api/reports/preview",
       "label": "POST /api/reports/preview",
-      "status": 400,
+      "status": 409,
       "seq": 144,
       "mutating": true
     },
@@ -2240,7 +2240,7 @@
       "file": "PUT__api_reports_settings.51ad88cd.json",
       "route": "PUT /api/reports/settings",
       "label": "PUT /api/reports/settings",
-      "status": 400,
+      "status": 409,
       "seq": 143,
       "mutating": true
     },

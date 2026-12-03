@@ -582,6 +582,13 @@ mod tests {
         (ctx, o)
     }
 
+    fn reports_ops() -> (Arc<FakeCtx>, Arc<Ops>) {
+        let ctx = FakeCtx::new();
+        let env = crate::ops::testing::receiver_env();
+        let ops = Ops::new(ctx.clone(), Arc::new(crate::ops::reports::NoNetwork), env);
+        (ctx, ops)
+    }
+
     fn call(o: &Ops, method: &str, path: &str, query: &[(&str, &str)], body: Value, confirmed: bool) -> Reply {
         let q: HashMap<String, String> = query.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         let caller = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), confirmed, https: true };
@@ -689,13 +696,12 @@ mod tests {
     fn reports_off_without_a_key_and_the_bundle_hides_names() {
         let (ctx, o) = ops();
         let st = call(&o, "GET", "/api/reports", &[], Value::Null, false).body_json();
-        assert_eq!(st["configured"], true, "the built-in receiver key");
-        assert_eq!(st["endpoint"], "https://reports.skittles.live");
+        assert_eq!(st["configured"], false);
+        assert!(st["endpoint"].is_null() && st["kid"].is_null());
         assert_eq!(st["settings"], json!({ "share": false, "anonymous": false }));
-        let r = call(&o, "PUT", "/api/reports/settings", &[], json!({ "share": "x" }), false);
-        assert_eq!((r.status, r.body_json()), (400, json!({ "error": "share is on or off." })));
-        call(&o, "PUT", "/api/reports/settings", &[], json!({ "anonymous": true }), false);
-        assert_eq!(ctx.audit_lines().last().unwrap(), "Send reports anonymously turned on: admin from 127.0.0.1");
+        let r = call(&o, "PUT", "/api/reports/settings", &[], json!({ "anonymous": true }), false);
+        assert_eq!((r.status, r.body_json()["error"].clone()), (409, st["notSetUpText"].clone()));
+        assert!(ctx.audit_lines().is_empty());
         let z = call(&o, "GET", "/api/support-bundle", &[], Value::Null, false);
         assert_eq!(&z.body[..2], b"PK");
         // (as Node's: a compressed IPv6 address is not caught by this pass)
@@ -714,7 +720,7 @@ mod tests {
 
     #[test]
     fn a_report_that_cannot_read_what_it_leaves_out_answers_internal_error_and_logs_why() {
-        let (ctx, o) = ops();
+        let (ctx, o) = reports_ops();
         call(&o, "PUT", "/api/reports/settings", &[], json!({ "anonymous": true }), false);
         ctx.identifiers_fail.store(true, std::sync::atomic::Ordering::SeqCst);
         let r = call(&o, "POST", "/api/reports/preview", &[], json!({ "kind": "feedback", "message": "hi" }), false);
@@ -765,7 +771,7 @@ mod tests {
 
     #[test]
     fn report_settings_that_cannot_be_kept_answer_500_before_anything_changes() {
-        let (ctx, o) = ops();
+        let (ctx, o) = reports_ops();
         assert_eq!(call(&o, "PUT", "/api/reports/settings", &[], json!({ "share": true }), false).status, 200);
         // a heartbeat waits in the outbox (no network): turning sharing off would drop it
         o.reports.send_heartbeat();

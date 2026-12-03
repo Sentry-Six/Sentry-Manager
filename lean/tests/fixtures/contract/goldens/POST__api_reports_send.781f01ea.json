@@ -15,7 +15,8 @@
       "x-content-type-options": "nosniff"
     },
     "body": {
-      "error": "The preview is too old: look at what will be sent again."
+      "code": "NOT_SET_UP",
+      "error": "Reporting isn't set up in this build."
     }
   }
 }

@@ -319,6 +319,9 @@ but here.
 
 ## Reports to the developers (off by default)
 
+This build has no reporting endpoint or public key. It queues and sends no reports, even if sharing was enabled before an upgrade. Settings → Help & feedback shows “Reporting isn't set up in this build.” The controls below apply when the operator provides both `REPORTS_URL` and `REPORTS_PUBLIC_KEY`.
+
+
 **Settings → Help & feedback** (admins only; watch-only accounts don't see it
 and the API refuses them). This is the one place where Sentry Six Manager
 sends anything to anyone other than you, and only when you say so:
@@ -350,21 +353,7 @@ only and save in one click, and every change is in the audit log.
 Passwords, tokens, keys, cookies, link keys, webhook URLs, share credentials
 and TLS private keys are never in a report, anonymous or not.
 
-Reports go to the developers' private receiver (`https://reports.skittles.live`,
-set in `lean/src/ops/reports/mod.rs`). From there a short notice of each report
-(and a support report in full, secrets stripped again) goes to a private
-staff channel on Discord, a support assistant built on Anthropic's Claude
-triages support reports, and staff may file a public GitHub issue with the
-relevant, scrubbed evidence of a bug; Cloudflare carries the connection and
-sees only sealed data. Reports are not sold or given to anyone else. Who sees
-what, and for how long, is in [privacy.md](privacy.md). Each one is sealed to the receiver's key
-inside Sentry Six Manager before it leaves (X25519 + AES-256-GCM), so nothing
-on the way can read it; it is sent over HTTPS with
-normal certificate checks, and redirects are never followed. A report that
-cannot go yet waits, still sealed, in `data/reports/outbox` (at most 20
-reports, 50 MB, 7 days). A build without the receiver's key says "Reporting
-isn't set up in this build" and sends nothing. The protocol is in
-[reports-api.md](reports-api.md).
+Configured servers encrypt each report to the specified receiver's key before it leaves the Manager (X25519 and AES-256-GCM). Manager uses HTTPS certificate checks and refuses redirects. Unsent reports can wait in the encrypted local outbox (20 reports, 50 MB, seven days). The receiver operator controls access and retention. See [privacy.md](privacy.md) and [reports-api.md](reports-api.md).
 
 ## Metrics (off by default)
 
