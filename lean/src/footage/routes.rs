@@ -419,7 +419,7 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
         }
         ("GET", ["bin"]) => ok(json!({ "items": tri!(bin::list(app, qv("vehicle"))) })),
         ("POST", ["bin", item, "restore"]) => {
-            let out = tri!(bin::restore(app, item));
+            let out = tri!(bin::restore_as(app, item, b.get("alternate") == Some(&Value::Bool(true))));
             app.core.announce("bin");
             app.core.announce("inventory");
             ok(out)
@@ -433,7 +433,10 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             if let Some(v) = &vid {
                 tri!(vehicle_or_404(app, v));
             }
-            let out = tri!(bin::empty(app, vid.as_deref()));
+            let Some(ids) = b.get("ids").and_then(Value::as_array).and_then(|v| v.iter().map(|x| x.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()) else {
+                return fail(Fail::new(400,"Confirm the specific Recycle Bin items to delete."));
+            };
+            let out = tri!(bin::empty(app, vid.as_deref(), &ids));
             app.core.audit(Level::Info, &format!("Recycle Bin emptied{}: {} item(s), {}: {}", vid.as_ref().map(|v| format!(" for {v}")).unwrap_or_default(), out["deleted"], bin::format_bytes(js::number(out.get("bytes"))), who.by()));
             app.core.announce("bin");
             ok(out)
@@ -462,11 +465,13 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             let v = tri!(vehicle_or_404(app, id));
             // (a run with binDays deletes for good what sat in the bin longer: the password again,
             // as emptying the Recycle Bin)
-            if js::truthy(tri!(super::policies::get(app, &v.id)).get("binDays")) {
+            let authorized = tri!(super::policies::get(app,&v.id));
+            if js::truthy(authorized.get("binDays")) {
                 tri!(who.require_confirmed());
             }
             let expect = b.get("expect").filter(|e| e.is_object() || e.is_array());
-            let out = super::policies::run(app, id, expect);
+            tri!(super::policies::confirm_rule(expect,&authorized));
+            let out = super::policies::run(app, id, Some(&authorized));
             // (a run that stopped at its scan changed the vehicle's state too: its error)
             app.core.announce("inventory");
             let out = tri!(out);
@@ -525,45 +530,39 @@ fn trash_days(app: &Arc<App>, who: &Caller, id: &str, b: &Value) -> Option<Res<R
     // (what would refuse the move is answered now: once started, Activity shows the rest)
     tri!(bin::ready(app, &v.id));
     let with_can = b.get("withCan") == Some(&Value::Bool(true));
-    let ids: Vec<String> = movable.iter().map(|r| r.id.clone()).collect();
+    let ids: Vec<String> = list.iter().map(|r| r.id.clone()).collect();
     let files: HashMap<String, Vec<String>> = movable.iter().map(|r| (r.id.clone(), r.files().map(|(f, _)| f.to_string()).collect())).collect();
     let a = app.clone();
     let by = who.by();
-    std::thread::spawn(move || {
-        let mut can_ran = false;
+    let execute = move || -> Res<Value> {
+        let mut can_result = None;
         // only when footage really moved, and only the minutes of the recordings that did; the
         // result goes on the run's Activity row
         let after = |out: &bin::Trashed| {
             if !with_can || out.moved.is_empty() {
                 return None;
             }
-            can_ran = true;
+
             let rels: Vec<String> = out.moved.iter().flat_map(|m| files.get(m).cloned().unwrap_or_default()).collect();
             let r = a.core.can_delete_with(&v.id, &rels, until, &by);
             if let Some(r) = &r {
                 a.core.log("server", Level::Info, &format!("CAN data with {}'s footage: {r}", v.name));
             }
+            can_result = r.clone();
             r
         };
-        match bin::trash_then(&a, &v.id, &ids, "manual", after) {
-            Ok(_) => {}
-            Err(e) => {
-                a.core.log("server", Level::Warn, &format!("Moving {}'s footage to the Recycle Bin failed: {}", v.name, e.message));
-                // (refused before its Activity row was made, e.g. the share stopped being
-                // writable just now: a row says so instead of nothing showing; a run that
-                // stopped after it started answers 500 and has finished its own row)
-                if e.status != 500 {
-                    if let Ok(job) = a.core.job_start("trash", Some(&v.id), &format!("Move {} recording(s) to the Recycle Bin", ids.len())) {
-                        a.core.job_finish(job, "failed", &e.message, None);
-                    }
-                }
-            }
-        }
-        if can_ran {
-            a.core.announce("can");
-        }
+        let result = bin::trash_then(&a, &v.id, &ids, "manual", after);
+        if can_result.is_some() { a.core.announce("can"); }
         a.core.announce("inventory");
         a.core.announce("bin");
+        let mut out = result?.json();
+        if let Some(can) = can_result { out["can"] = can; }
+        Ok(out)
+    };
+    if b.get("waitForResult") == Some(&Value::Bool(true)) { return ok(tri!(execute())); }
+    let a = app.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = execute() { a.core.log("bin",Level::Warn,&format!("Moving day footage failed: {}",e.message)); }
     });
     summary.insert("started".into(), json!(true));
     ok(Value::Object(summary))

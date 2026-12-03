@@ -23,6 +23,7 @@ use std::time::Duration;
 struct TestCore {
     inner: LocalCore,
     busy: Mutex<HashSet<PathBuf>>,
+    converter: Mutex<Option<Arc<sentry_lean::converter::staging::Tx>>>,
     jobs: Mutex<Vec<(String, String)>>,
     /// what each finished job kept as its result
     results: Mutex<Vec<Option<Value>>>,
@@ -54,6 +55,7 @@ impl Ctx for TestCore {
         self.jobs.lock().unwrap().push((status.into(), detail.into()));
         self.inner.job_finish(id, status, detail, result)
     }
+    fn bin_converter(&self) -> Result<Option<Arc<sentry_lean::converter::staging::Tx>>,String> { Ok(self.converter.lock().unwrap().clone()) }
     fn busy_paths(&self) -> HashSet<PathBuf> {
         self.busy.lock().unwrap().clone()
     }
@@ -138,7 +140,7 @@ fn fixture(name: &str, files: &[(&str, &[u8])]) -> Fixture {
     }
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let core = Arc::new(TestCore { inner: LocalCore::open(&data).unwrap(), busy: Mutex::new(HashSet::new()), jobs: Mutex::new(Vec::new()), results: Mutex::new(Vec::new()), can_unread: Default::default() });
+    let core = Arc::new(TestCore { converter:Mutex::new(None), inner: LocalCore::open(&data).unwrap(), busy: Mutex::new(HashSet::new()), jobs: Mutex::new(Vec::new()), results: Mutex::new(Vec::new()), can_unread: Default::default() });
     // (the mount table the server reads: one file system; mounts() changes it)
     std::fs::write(dir.join("mountinfo"), ROOT_MOUNT).unwrap();
     let vehicles = Vehicles::new(core.clone(), Options { footage_root: footage.clone(), folder_roots: vec![footage.clone()], protected_dirs: vec![data.clone()], mountinfo: dir.join("mountinfo"), default_tz: None });
@@ -197,6 +199,272 @@ const B: &str = "TeslaCam/RecentClips/2020-01-01_09-00-00-front.mp4";
 const EV: &str = "TeslaCam/SentryClips/2020-01-02_12-30-00/2020-01-02_12-29-00-front.mp4";
 const EVT: &str = "TeslaCam/SentryClips/2020-01-02_12-30-00/thumb.png";
 
+fn bin_first(f: &Fixture) -> BinItem {
+    bin::trash(&f.app, "car", &[ids(&f.app)[0].0.clone()], "manual").unwrap();
+    f.core.db().bin_items(Some("car")).unwrap().remove(0)
+}
+
+#[test]
+fn rb51_recovery_lists_unknown_files_and_leaves_filesystem_names_alone() {
+    let f = fixture("unknown-members", &[]);
+    let dir = format!("{BIN_DIR}/unrecognized-item-folder");
+    for name in ["sub/video.mp4", ".nfs001", ".fuse_hidden002"] {
+        write(&f.root, &format!("{dir}/{name}"), b"survives");
+    }
+    bin::reconcile(&f.app, "car").unwrap();
+    assert_eq!(std::fs::read(f.root.join(&dir).join("sub/video.mp4")).unwrap(), b"survives");
+    let items = bin::list(&f.app, Some("car")).unwrap();
+    assert_eq!(items[0]["files"].as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["held"], true);
+    manager_db(&f, "UPDATE bin_items SET trashed_at=1");
+    policies::empty_old(&f.app, "car", 1.0, 1e12).unwrap();
+    for name in ["sub/video.mp4", ".nfs001", ".fuse_hidden002"] {
+        assert!(f.root.join(&dir).join(name).is_file());
+    }
+}
+
+#[test]
+fn rb51_delete_removes_only_confirmed_manifest_members() {
+    let f = fixture("unlisted", &[(A, b"original")]);
+    let item = bin_first(&f);
+    let unknown = format!("{BIN_DIR}/{}/another-camera.mp4", item.id);
+    write(&f.root, &unknown, b"new camera");
+    let _ = bin::delete_forever(&f.app, &item.id);
+    assert_eq!(std::fs::read(f.root.join(&unknown)).unwrap(), b"new camera");
+    bin::reconcile(&f.app, "car").unwrap();
+    assert!(bin::list(&f.app, Some("car")).unwrap().iter().any(|v| v["held"] == true));
+}
+
+#[test]
+fn rb51_restore_and_delete_require_writable_intent_before_touching_files() {
+    for op in ["restore", "delete"] {
+        let f = fixture(op, &[(A, b"original")]);
+        let item = bin_first(&f);
+        manager_db(&f, "CREATE TRIGGER fail BEFORE UPDATE ON bin_items BEGIN SELECT RAISE(ABORT,'journal full'); END;");
+        let out = call(&f, "POST", &format!("bin/{}/{op}", item.id), json!({"confirm":true}));
+        assert!(out.is_err(), "{op} proceeded without intent");
+        assert_eq!(std::fs::read(f.root.join(&item.files[0].bin_rel)).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn rb51_restore_and_delete_reconcile_after_final_journal_failure() {
+    for op in ["restore", "delete"] {
+        let f = fixture(op, &[(A, b"original")]);
+        let item = bin_first(&f);
+        manager_db(&f, "CREATE TRIGGER fail BEFORE DELETE ON bin_items BEGIN SELECT RAISE(ABORT,'journal full'); END;");
+        assert!(call(&f, "POST", &format!("bin/{}/{op}", item.id), json!({"confirm":true})).is_err());
+        manager_db(&f, "DROP TRIGGER fail");
+        bin::reconcile(&f.app, "car").unwrap();
+        assert!(f.core.db().bin_item(&item.id).unwrap().is_none(), "{op} still listed");
+        assert_eq!(f.root.join(A).exists(), op == "restore");
+    }
+}
+
+#[test]
+fn rb51_interrupted_delete_claim_returns_to_its_listed_name_on_replay() {
+    let f = fixture("delete-claim", &[(A, b"original")]);
+    let item = bin_first(&f);
+    manager_db(&f,"CREATE TRIGGER fail BEFORE UPDATE ON bin_items WHEN json_type(NEW.files,'$[0].journal.intent.unlink') IS NOT NULL BEGIN SELECT RAISE(ABORT,'journal full'); END;");
+    assert!(bin::delete_forever(&f.app, &item.id).is_err());
+    let pending = f.core.db().bin_item(&item.id).unwrap().unwrap();
+    let claim = pending.files[0].json()["claimRel"].as_str().unwrap().to_owned();
+    assert_eq!(std::fs::read(f.root.join(&claim)).unwrap(), b"original");
+    manager_db(&f, "DROP TRIGGER fail");
+    bin::reconcile(&f.app, "car").unwrap();
+    assert!(!f.root.join(claim).exists());
+    assert_eq!(std::fs::read(f.root.join(&item.files[0].bin_rel)).unwrap(), b"original");
+    assert_eq!(bin::restore(&f.app, &item.id).unwrap()["restored"], 1);
+}
+
+#[test]
+fn rb51_changed_recording_is_deferred_and_landed_replacement_survives_delete() {
+    let f = fixture("file-identity", &[(A, b"old")]);
+    let id = ids(&f.app)[0].0.clone();
+    write(&f.root, "next", b"new");
+    std::fs::rename(f.root.join("next"), f.root.join(A)).unwrap();
+    assert!(bin::trash(&f.app, "car", &[id], "manual").unwrap().moved.is_empty());
+    f.app.scan_now("car", false).unwrap();
+    let item = bin_first(&f);
+    write(&f.root, "next", b"two");
+    let bin_path = f.root.join(&item.files[0].bin_rel);
+    std::fs::rename(f.root.join("next"), &bin_path).unwrap();
+    assert!(bin::delete_forever(&f.app, &item.id).is_err());
+    assert_eq!(std::fs::read(bin_path).unwrap(), b"two");
+}
+
+#[test]
+fn rb51_new_event_member_since_scan_defers_the_event() {
+    let f = fixture("new-member", &[(EV, b"old")]);
+    write(&f.root, EVT, b"new sidecar");
+    assert!(bin::trash(&f.app, "car", &[ids(&f.app)[0].0.clone()], "manual").unwrap().moved.is_empty());
+    assert!(f.root.join(EV).is_file() && f.root.join(EVT).is_file());
+}
+
+#[test]
+fn rb51_empty_honors_only_confirmed_ids() {
+    let f = fixture("confirmed-list", &[(A, b"one"), (B, b"two")]);
+    let (_, b) = (id_at(&f.app, "2020-01-01 08:00:00"), id_at(&f.app, "2020-01-01 09:00:00"));
+    bin::trash(&f.app, "car", &[b], "manual").unwrap();
+    let confirmed = f.core.db().bin_items(None).unwrap()[0].id.clone();
+    bin::trash(&f.app, "car", &[ids(&f.app)[0].0.clone()], "manual").unwrap();
+    let out = call(&f, "POST", "bin/empty", json!({"ids":[confirmed], "confirm":true})).unwrap();
+    assert_eq!(out["deleted"], 1);
+    assert_eq!(f.core.db().bin_items(None).unwrap().len(), 1);
+    assert!(call(&f, "POST", "bin/empty", json!({"confirm":true})).is_err());
+}
+
+#[test]
+fn rb51_malformed_manifest_never_authorizes_cleanup() {
+    let f = fixture("corrupt-manifest", &[(A, b"original")]);
+    let item = bin_first(&f);
+    manager_db(&f, "UPDATE bin_items SET files='[{}]'");
+    assert!(bin::delete_forever(&f.app, &item.id).is_err());
+    assert!(f.root.join(&item.files[0].bin_rel).is_file());
+}
+
+#[test]
+fn rb51_converter_path_hold_blocks_trash_and_restore_before_any_file_moves() {
+    use sentry_lean::converter::{
+        snapshot::Registry,
+        staging::{Options, Tx},
+    };
+    let f = fixture("converter-path-hold", &[(A, b"generated")]);
+    let temp = f.dir.join("staging");
+    let tx = Arc::new(
+        Tx::new(
+            Options {
+                temp_root: temp.clone(),
+                chunk_size: 16384,
+                max_active_leases: 2,
+                before_replace_original: None,
+                replacement_free_space: None,
+            },
+            Arc::new(Registry::new(temp)),
+        )
+        .unwrap(),
+    );
+    *f.core.converter.lock().unwrap() = Some(tx.clone());
+    let id = ids(&f.app)[0].0.clone();
+    let source = f.root.join(A).to_string_lossy().into_owned();
+    let hold = tx.try_hold(&[&source]).unwrap();
+    std::thread::scope(|s| {
+        let result = s.spawn(|| bin::trash(&f.app, "car", &[id], "manual").unwrap()).join().unwrap();
+        assert_eq!(result.skipped[0].reason, "converting");
+        assert!(f.root.join(A).is_file());
+    });
+    drop(hold);
+    let item = bin_first(&f);
+    let _hold = tx.try_hold(&[&source]).unwrap();
+    std::thread::scope(|s| {
+        let error = s.spawn(|| bin::restore(&f.app, &item.id).unwrap_err()).join().unwrap();
+        assert_eq!(error.status, 409);
+        assert!(f.root.join(&item.files[0].bin_rel).is_file());
+    });
+}
+
+#[test]
+fn rb51_mixed_case_converter_names_are_excluded_from_event_assets() {
+    let f = fixture("mixed-artifact", &[(EV, b"video")]);
+    let artifact = EV.replace("2020-01-02_12-29", "bAcKuP-2020-01-02_12-29");
+    write(&f.root, &artifact, b"encoder original");
+    f.app.scan_now("car", false).unwrap();
+    let item = bin_first(&f);
+    assert!(f.root.join(artifact).is_file());
+    assert_eq!(item.files.len(), 1);
+}
+
+#[test]
+fn rb51_restore_under_alternate_names_preserves_the_upload() {
+    let f = fixture("rename-conflict", &[(A, b"original")]);
+    let item = bin_first(&f);
+    write(&f.root, A, b"upload");
+    let out = call(&f, "POST", &format!("bin/{}/restore", item.id), json!({"alternate":true})).unwrap();
+    assert_eq!(out["restored"], 1);
+    assert_eq!(std::fs::read(f.root.join(A)).unwrap(), b"upload");
+    assert_eq!(std::fs::read(f.root.join(out["paths"][0].as_str().unwrap())).unwrap(), b"original");
+}
+
+#[test]
+fn rb51_split_move_preserves_manifest_and_suspends_expiry() {
+    let f = fixture("split-move", &[(A, b"one"), (A2, b"two")]);
+    let item = bin_first(&f);
+    std::fs::rename(f.root.join(&item.files[0].bin_rel), f.root.join(&item.files[0].rel)).unwrap();
+    manager_db(&f, "UPDATE bin_items SET trashed_at=1, files=json_set(files,'$[0].pending',json('true'),'$[1].pending',json('true'))");
+    bin::reconcile(&f.app, "car").unwrap();
+    let item = bin::list(&f.app, Some("car")).unwrap().remove(0);
+    assert_eq!(item["files"].as_array().unwrap().len(), 2);
+    assert_eq!(item["held"], true);
+    policies::empty_old(&f.app, "car", 1.0, 1e12).unwrap();
+    assert!(f.core.db().bin_item(item["id"].as_str().unwrap()).unwrap().is_some());
+}
+
+#[test]
+fn rb51_cross_vehicle_orphan_conflict_leaves_other_folders_discoverable() {
+    let f = fixture("different-vehicle", &[]);
+    let id = "car1-aaaaaaaa";
+    f.core
+        .db()
+        .add_bin_item(&BinItem {
+            id: id.into(),
+            vehicle_id: "different".into(),
+            label: "Other source".into(),
+            category: "Other".into(),
+            start_at: None,
+            bytes: 0,
+            files: vec![],
+            trashed_at: 1.0,
+            reason: "manual".into(),
+        })
+        .unwrap();
+    for dir in [id, "other-bbbbbbbb"] {
+        write(&f.root, &format!("{BIN_DIR}/{dir}/readme.txt"), b"generated");
+    }
+    assert_eq!(bin::reconcile(&f.app, "car").unwrap().1, 1);
+    assert_eq!(f.core.db().bin_item(id).unwrap().unwrap().vehicle_id, "different");
+    let adopted = f.core.db().bin_item("other-bbbbbbbb").unwrap().unwrap();
+    assert!(adopted.held() && adopted.files.len() == 1);
+    assert_eq!(std::fs::read(f.root.join(format!("{BIN_DIR}/{id}/readme.txt"))).unwrap(), b"generated");
+}
+
+#[test]
+fn rb51_wrong_root_cannot_settle_a_pending_row() {
+    let f = fixture("storage-binding", &[(A, b"one")]);
+    let item = bin_first(&f);
+    manager_db(&f, "UPDATE bin_items SET files=json_set(files,'$[0].pending',json('true'))");
+    std::fs::rename(&f.root, f.dir.join("saved-root")).unwrap();
+    std::fs::create_dir(&f.root).unwrap();
+    bin::reconcile(&f.app, "car").unwrap();
+    assert!(f.core.db().bin_item(&item.id).unwrap().is_some());
+    assert!(f.dir.join("saved-root").join(&item.files[0].bin_rel).is_file());
+}
+
+#[test]
+fn rb51_quota_passes_a_blocked_oldest_recording_and_accounts_for_the_deficit() {
+    let f = fixture("quota-blocked", &[(A, b""), (B, b"")]);
+    for rel in [A, B] {
+        std::fs::OpenOptions::new().write(true).open(f.root.join(rel)).unwrap().set_len(1024u64.pow(3)).unwrap();
+    }
+    f.app.scan_now("car", false).unwrap();
+    f.core.busy.lock().unwrap().insert(f.root.join(A));
+    call(&f, "PUT", "vehicles/car/policy", json!({"maxGB":1})).unwrap();
+    let out = call(&f, "POST", "vehicles/car/policy/run", json!({})).unwrap();
+    assert_eq!(out["moved"].as_array().unwrap().len(), 1);
+    assert!(f.root.join(A).exists() && !f.root.join(B).exists());
+    assert_eq!(policies::get(&f.app, "car").unwrap()["lastResult"]["overLimitBytes"], 0);
+}
+
+#[test]
+fn rb51_policy_results_cannot_resave_a_disabled_rule() {
+    let f = fixture("policy-settings", &[(A, b"one")]);
+    call(&f, "PUT", "vehicles/car/policy", json!({"enabled":true, "keepDays":{"Recent":1}})).unwrap();
+    manager_db(&f, "CREATE TRIGGER disable AFTER INSERT ON bin_items BEGIN UPDATE settings SET value=json_set(value,'$.enabled',json('false'),'$.binDays',NULL) WHERE key='policy:car'; END;");
+    let _ = policies::run(&f.app, "car", None);
+    let saved = f.core.db().get("policy:car").unwrap().unwrap();
+    assert_eq!(saved["enabled"], false);
+    assert!(saved["lastResult"].is_null(), "editable settings contain old run statistics");
+}
+
 #[test]
 fn a_restore_that_cannot_move_a_file_back_says_why_and_not_that_the_name_is_taken() {
     let f = fixture("binfail", &[(A, b"clip"), (A2, b"clip!")]);
@@ -219,14 +487,15 @@ fn trash_restore_and_delete_forever() {
     let f = fixture("bin", &[(A, b"clip"), (A2, b"clip!"), (B, b"other"), (EV, b"event"), (EVT, b"png")]);
     let a = id_at(&f.app, "2020-01-01 08:00:00");
     let out = call(&f, "POST", "vehicles/car/trash", json!({ "ids": [a, "nope"] })).unwrap();
-    assert_eq!(out, json!({ "moved": [a], "skipped": [], "bytes": 9 }));
+    assert_eq!((out["moved"].clone(),out["skipped"].clone(),out["bytes"].clone()),(json!([a]),json!([]),json!(9)));
+    assert_eq!(out["itemIds"].as_array().unwrap().len(),1);
     assert!(!f.root.join(A).exists() && f.root.join("TeslaCam/RecentClips").is_dir(), "files moved, the clip folder stays");
     let items = call(&f, "GET", "bin", json!(null)).unwrap()["items"].clone();
     assert_eq!(items.as_array().unwrap().len(), 1);
     let item = &items[0];
     assert_eq!((item["label"].as_str(), item["category"].as_str(), item["bytes"].as_u64(), item["reason"].as_str()), (Some("Recent 2020-01-01 08:00:00"), Some("Recent"), Some(9), Some("manual")));
     let id = item["id"].as_str().unwrap().to_string();
-    assert_eq!(item["files"][0], json!({ "rel": A2, "binRel": format!("{BIN_DIR}/{id}/{A2}.binned"), "size": 5 }));
+    assert_eq!(item["files"][0], json!({ "rel": A2, "binRel": format!("{BIN_DIR}/{id}/{A2}.binned"), "size": 5, "location":"bin" }));
     assert!(f.root.join(format!("{BIN_DIR}/{id}/{A}.binned")).is_file());
     // the inventory and the catalog follow at once
     assert!(!ids(&f.app).iter().any(|(i, _)| *i == a));
@@ -238,10 +507,12 @@ fn trash_restore_and_delete_forever() {
     // restore: a file whose spot is taken stays in the bin
     write(&f.root, A2, b"new one");
     let r = call(&f, "POST", &format!("bin/{id}/restore"), json!({})).unwrap();
-    assert_eq!(r, json!({ "restored": 1, "conflicts": 1, "missing": 0, "failed": 0 }));
+    assert_eq!([&r["restored"],&r["remaining"],&r["conflicts"],&r["missing"],&r["failed"]],[&json!(1),&json!(1),&json!(1),&json!(0),&json!(0)]);
     assert_eq!(std::fs::read(f.root.join(A)).unwrap(), b"clip");
     let left = f.core.db().bin_item(&id).unwrap().unwrap();
-    assert_eq!(left.files, vec![BinFile { rel: A2.into(), bin_rel: format!("{BIN_DIR}/{id}/{A2}.binned"), size: 5, pending: false, conflict: true }]);
+    assert_eq!(left.files.len(),2);
+    assert!(left.files.iter().any(|f| f.rel == A2 && f.conflict && f.json()["location"] == "bin"));
+    assert!(left.files.iter().any(|f| f.rel == A && f.json()["location"] == "footage"));
     assert_eq!(left.bytes, 5);
 
     // delete forever: the password first, then confirm
@@ -266,10 +537,11 @@ fn trash_restore_and_delete_forever() {
     assert!(!f.root.join("TeslaCam/SentryClips/2020-01-02_12-30-00").exists(), "the emptied event folder goes");
     assert!(f.root.join("TeslaCam/SentryClips").is_dir(), "the clip folder stays");
     // empty the bin
-    assert_eq!(call(&f, "POST", "bin/empty", json!({ "confirm": true, "vehicle": "nope" })).unwrap_err().0, 404);
-    assert_eq!(call(&f, "POST", "bin/empty", json!({ "confirm": true })).unwrap(), json!({ "deleted": 1, "failed": 0, "bytes": 8 }));
+    assert_eq!(call(&f, "POST", "bin/empty", json!({ "confirm": true, "vehicle": "nope", "ids":[item.id] })).unwrap_err().0, 404);
+    let emptied = call(&f, "POST", "bin/empty", json!({ "confirm": true, "ids":[item.id] })).unwrap();
+    assert_eq!([&emptied["deleted"],&emptied["failed"],&emptied["bytes"],&emptied["remaining"]],[&json!(1),&json!(0),&json!(8),&json!(0)]);
     assert_eq!(f.core.db().bin_items(None).unwrap().len(), 0);
-    assert_eq!(f.core.jobs.lock().unwrap().last().unwrap(), &("done".to_string(), "8 B freed".to_string()));
+    assert_eq!(f.core.jobs.lock().unwrap().last().unwrap(), &("done".to_string(), "8 B removed".to_string()));
 }
 
 #[test]
@@ -337,7 +609,7 @@ fn a_move_that_fails_half_way_is_put_back() {
 fn an_interrupted_move_is_settled_and_unlisted_folders_recovered() {
     let f = fixture("reconcile", &[(A, b"clip"), (A2, b"clip")]);
     let id = "mvh7aaaa-0badf00d";
-    let files: Vec<BinFile> = [A, A2].iter().map(|rel| BinFile { rel: rel.to_string(), bin_rel: format!("{BIN_DIR}/{id}/{rel}.binned"), size: 4, pending: true, conflict: false }).collect();
+    let files: Vec<BinFile> = [A, A2].iter().map(|rel| BinFile { journal: None, rel: rel.to_string(), bin_rel: format!("{BIN_DIR}/{id}/{rel}.binned"), size: 4, pending: true, conflict: false }).collect();
     f.core.db().add_bin_item(&BinItem { id: id.into(), vehicle_id: "car".into(), label: "Recent".into(), category: "Recent".into(), start_at: None, bytes: 8, files: files.clone(), trashed_at: 1.0, reason: "manual".into() }).unwrap();
     // a crash after the first of two files moved
     std::fs::create_dir_all(f.root.join(&files[0].bin_rel).parent().unwrap()).unwrap();
@@ -348,17 +620,16 @@ fn an_interrupted_move_is_settled_and_unlisted_folders_recovered() {
     write(&f.root, &format!("{BIN_DIR}/mvh7cccc-00000000/x.txt"), b"not binned");
     // a restore of a pending item is refused
     assert_eq!(bin::restore(&f.app, id).unwrap_err().status, 409);
-    assert_eq!(bin::reconcile(&f.app, "car").unwrap(), (1, 1));
-    let settled = f.core.db().bin_item(id).unwrap().unwrap();
-    assert_eq!(settled.files.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), vec![A]);
-    assert!(!settled.files.iter().any(|f| f.pending));
+    assert_eq!(bin::reconcile(&f.app,"car").unwrap(),(0,2));
+    let legacy = f.core.db().bin_item(id).unwrap().unwrap();
+    assert_eq!(legacy.files,files);
+    assert!(legacy.held() && bin::restore(&f.app,id).unwrap_err().status == 409);
     let recovered = f.core.db().bin_item("mvh7bbbb-deadbeef").unwrap().unwrap();
-    assert_eq!((recovered.category.as_str(), recovered.label.as_str(), recovered.files[0].rel.as_str()), ("Sentry", "Sentry (recovered after a restart)", EV));
-    assert!(!f.root.join(format!("{BIN_DIR}/mvh7cccc-00000000")).exists(), "an item folder with nothing binned goes");
-    bin::restore(&f.app, id).unwrap();
-    bin::restore(&f.app, "mvh7bbbb-deadbeef").unwrap();
-    assert!(f.root.join(A).exists() && f.root.join(A2).exists() && f.root.join(EV).exists());
-    assert!(f.core.db().bin_items(None).unwrap().is_empty());
+    assert_eq!((recovered.category.as_str(),recovered.files[0].rel.as_str()),("Sentry",EV));
+    assert!(f.root.join(format!("{BIN_DIR}/mvh7cccc-00000000/x.txt")).is_file());
+    bin::restore(&f.app,"mvh7bbbb-deadbeef").unwrap();
+    assert!(f.root.join(&files[0].bin_rel).exists() && f.root.join(A2).exists() && f.root.join(EV).exists());
+    assert_eq!(f.core.db().bin_items(None).unwrap().len(),2);
 }
 
 #[test]
@@ -378,7 +649,7 @@ fn policies_preview_run_and_empty_the_bin_after_days() {
     let f = fixture("policy", &[(A, b"clip"), (B, b"clip2"), (EV, b"event")]);
     let p = call(&f, "GET", "vehicles/car/policy", json!(null)).unwrap();
     assert_eq!(p["policy"], policies::default_policy());
-    assert_eq!(p["preview"], json!({ "recordings": 0, "bytes": 0, "byCategory": {}, "overLimit": 0, "ids": [] }));
+    assert_eq!(p["preview"], json!({ "recordings": 0, "bytes": 0, "byCategory": {}, "overLimit": 0, "ids": [], "permanentDeletes":0 }));
     let put = call(&f, "PUT", "vehicles/car/policy", json!({ "keepDays": { "Recent": 30 }, "binDays": 10 })).unwrap();
     assert_eq!(put["preview"]["recordings"], 2);
     assert_eq!(put["preview"]["byCategory"], json!({ "Recent": { "recordings": 2, "bytes": 9 } }));
@@ -388,15 +659,19 @@ fn policies_preview_run_and_empty_the_bin_after_days() {
     assert_eq!(refused, (409, json!({ "error": "The cleanup rule changed after you confirmed. Check it and run it again." })));
     assert!(f.root.join(A).exists());
     // an old item in the bin goes for good at the run; a new one stays
-    let old = BinItem { id: "old-00000000".into(), vehicle_id: "car".into(), label: "old".into(), category: "Recent".into(), start_at: None, bytes: 100, files: vec![], trashed_at: 1.0, reason: "manual".into() };
-    f.core.db().add_bin_item(&old).unwrap();
+    let old_rel = "TeslaCam/RecentClips/2019-01-01_08-00-00-front.mp4";
+    write(&f.root,old_rel,b"old");
+    f.app.scan_now("car",false).unwrap();
+    bin::trash(&f.app,"car",&[id_at(&f.app,"2019-01-01 08:00:00")],"manual").unwrap();
+    let old = f.core.db().bin_items(None).unwrap().remove(0);
+    manager_db(&f,"UPDATE bin_items SET trashed_at=1");
     let out = call(&f, "POST", "vehicles/car/policy/run", json!({ "expect": { "keepDays": { "Recent": 30, "Sentry": null }, "binDays": 10 } })).unwrap();
     assert_eq!(out["moved"].as_array().unwrap().len(), 2);
     assert!(!f.root.join(A).exists() && f.root.join(EV).exists());
     let after = policies::get(&f.app, "car").unwrap();
-    assert_eq!(after["lastResult"], json!({ "moved": 2, "skipped": 0, "bytes": 9, "emptied": 1, "freed": 0 }));
+    assert_eq!(after["lastResult"], json!({ "moved": 2, "skipped": 0, "bytes": 9, "emptied": 1, "freed": 3, "partial":0,"blocked":0,"overLimitBytes":0,"failedDeletes":0 }));
     assert!(after["lastRunAt"].as_f64().unwrap() > 0.0);
-    assert!(f.core.db().bin_item("old-00000000").unwrap().is_none());
+    assert!(f.core.db().bin_item(&old.id).unwrap().is_none());
     assert_eq!(f.core.db().bin_items(Some("car")).unwrap().len(), 2);
 }
 
@@ -1476,7 +1751,8 @@ fn emptying_the_bin_stops_at_the_first_item_whose_removal_cannot_be_written() {
     let (a, b) = (id_at(&f.app, "2020-01-01 08:00:00"), id_at(&f.app, "2020-01-01 09:00:00"));
     call(&f, "POST", "vehicles/car/trash", json!({ "ids": [a, b] })).unwrap();
     manager_db(&f, "CREATE TRIGGER refused BEFORE DELETE ON bin_items BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;");
-    assert_eq!(call(&f, "POST", "bin/empty", json!({ "confirm": true })).unwrap_err(), internal());
+    let confirmed: Vec<_> = f.core.db().bin_items(None).unwrap().into_iter().map(|i| i.id).collect();
+    assert_eq!(call(&f, "POST", "bin/empty", json!({ "confirm": true, "ids":confirmed })).unwrap_err(), internal());
     let folders = std::fs::read_dir(f.root.join(BIN_DIR)).unwrap().filter(|e| e.as_ref().unwrap().file_type().unwrap().is_dir()).count();
     assert_eq!(folders, 1, "the second item stays, files and all");
     assert_eq!(f.core.db().bin_items(None).unwrap().len(), 2);

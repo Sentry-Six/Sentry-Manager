@@ -116,9 +116,9 @@ pub trait OriginalsBin: Send + Sync {
     /// Move `backup` (still the file `dev`:`ino`) into the Recycle Bin of the vehicle whose
     /// folder holds it, listed under `original`'s name (Restore puts it back there). The
     /// item's id, or why it was not moved (the file is then where it was).
-    fn adopt_original(&self, backup: &Path, original: &Path, dev: u64, ino: u64) -> Result<String, String>;
+    fn adopt_original(&self, backup: &Path, original: &Path, dev: u64, ino: u64, verified_pair: &dyn Fn() -> bool) -> Result<String, String>;
     /// The Recycle Bin lists a file that was at `original` (someone moved the clip there).
-    fn holds(&self, original: &Path) -> bool;
+    fn holds(&self, original: &Path) -> Result<bool, String>;
 }
 
 /// What the job records still own: a BACKUP- name in here is never touched.
@@ -851,11 +851,12 @@ fn put_back(t: &Tidy, dir: &OwnedFd, real_dir: &Path, clip: &str, backup: &str, 
         return kept("it is empty");
     }
     // (the converted clip was moved to the Recycle Bin by someone: the original is not brought back over that choice)
-    if let Some(bin) = t.bin.filter(|bin| bin.holds(&real_dir.join(clip))) {
-        return Ok(match bin.adopt_original(&real_dir.join(backup), &real_dir.join(clip), b.dev, b.ino) {
-            Ok(item) => Outcome::Binned { item, codec: None },
-            Err(why) => Outcome::Kept(format!("\"{clip}\" is in the Recycle Bin, and this original could not join it: {why}")),
-        });
+    if let Some(bin) = t.bin {
+        match bin.holds(&real_dir.join(clip)) {
+            Ok(false) => {}
+            Ok(true) => return kept(format!("The bin lists \"{clip}\", but no matching converted copy has been verified beside this original. Kept in this folder.")),
+            Err(e) => return kept(format!("Cannot check the Recycle Bin for \"{clip}\": {e}. Kept in this folder.")),
+        }
     }
     match rename_noreplace_at(dir, backup, clip) {
         Ok(()) => {}
@@ -897,7 +898,7 @@ fn beside_copy(t: &Tidy, dir: &OwnedFd, real_dir: &Path, clip: &str, backup: &st
     if !still(clip, x) || !still(backup, b) {
         return kept("it changed while it was tidied");
     }
-    Ok(match bin.adopt_original(&real_dir.join(backup), &real_dir.join(clip), b.dev, b.ino) {
+    Ok(match bin.adopt_original(&real_dir.join(backup), &real_dir.join(clip), b.dev, b.ino, &|| still(clip,x) && still(backup,b)) {
         Ok(item) => Outcome::Binned { item, codec: xc.map(str::to_string) },
         Err(why) => Outcome::Kept(format!("the original of \"{clip}\" (which is the converted {word} copy); not moved to the Recycle Bin: {why}")),
     })

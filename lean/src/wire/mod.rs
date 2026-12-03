@@ -251,6 +251,28 @@ pub fn start(srv: &Arc<Server>) {
             .await;
         }
     });
+    // Retry observational replay after DB space, folder permissions or hidden
+    // reader names recover, even when the share stayed healthy throughout.
+    let bins = app.clone();
+    srv.rt.spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let a = bins.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for v in a.vehicles.list() {
+                    if !a.vehicles.share(&v.id).is_some_and(|s| s.is_writable()) { continue; }
+                    match crate::footage::bin::reconcile(&a,&v.id) {
+                        Ok((0,0)) => {}
+                        Ok(_) => { let _ = a.scan_fresh(&v.id,false); a.core.announce("bin"); a.core.announce("inventory"); }
+                        Err(e) => a.core.log("bin",crate::footage::ctx::Level::Warn,&format!("Recycle Bin check of {}: {}",v.name,e.message)),
+                    }
+                }
+            }).await;
+        }
+    });
     // the cleanup policies whose time has come, every minute
     let policies = app.clone();
     srv.rt.spawn(async move {

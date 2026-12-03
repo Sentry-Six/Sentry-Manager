@@ -61,7 +61,8 @@ struct FakeBin {
 }
 
 impl OriginalsBin for FakeBin {
-    fn adopt_original(&self, backup: &Path, original: &Path, dev: u64, ino: u64) -> Result<String, String> {
+    fn adopt_original(&self, backup: &Path, original: &Path, dev: u64, ino: u64, verified_pair: &dyn Fn() -> bool) -> Result<String, String> {
+        assert!(verified_pair());
         if let Some(r) = &self.refuse {
             return Err(r.clone());
         }
@@ -73,8 +74,8 @@ impl OriginalsBin for FakeBin {
         self.adopted.lock().unwrap().push((backup.to_path_buf(), original.to_path_buf()));
         Ok("bin-item-1".into())
     }
-    fn holds(&self, original: &Path) -> bool {
-        self.holds.iter().any(|h| h == original)
+    fn holds(&self, original: &Path) -> Result<bool, String> {
+        Ok(self.holds.iter().any(|h| h == original))
     }
 }
 
@@ -206,15 +207,16 @@ fn a_clip_that_appears_while_it_is_put_back_keeps_both() {
 }
 
 #[test]
-fn a_clip_in_the_bin_is_not_brought_back_its_original_joins_it() {
+fn rb51_a_bin_listing_alone_cannot_send_the_only_original_to_expiry() {
     let e = env();
     fs::write(e.dir.join(format!("BACKUP-{A}")), h264()).unwrap();
     let real = fs::canonicalize(&e.dir).unwrap();
     let bin = FakeBin { holds: vec![real.join(A)], ..Default::default() };
     let r = run(&e, Some(&bin));
-    assert_eq!(outcome(&r, &format!("BACKUP-{A}")), &Outcome::Binned { item: "bin-item-1".into(), codec: None });
+    assert!(matches!(outcome(&r, &format!("BACKUP-{A}")), Outcome::Kept(_)));
     assert!(!e.dir.join(A).exists(), "the clip the owner binned is not resurrected");
-    assert_eq!(bin.adopted.lock().unwrap()[0], (real.join(format!("BACKUP-{A}")), real.join(A)));
+    assert!(bin.adopted.lock().unwrap().is_empty());
+    assert_eq!(fs::read(real.join(format!("BACKUP-{A}"))).unwrap(), h264());
 }
 
 #[test]

@@ -1,0 +1,375 @@
+use super::*;
+
+pub(super) fn check_storage(vehicle: &Vehicle, item: &BinItem) -> Res<journal::Root> {
+    if item.files.is_empty() || item.files.iter().any(|f| f.journal.is_none()) {
+        return Err(Fail::new(
+            409,
+            "This item has no verified storage or file identity. It is held for inspection.",
+        ));
+    }
+    let anchor = journal::Root::open(vehicle).map_err(|e| Fail::new(503, issue(&e, "check storage", &vehicle.root)))?;
+    if item.files.iter().any(|f| f.journal.as_ref().unwrap().storage != anchor.store) {
+        return Err(not_here(&vehicle.name));
+    }
+    Ok(anchor)
+}
+
+pub fn restore(app: &Arc<App>, id: &str) -> Res<Value> {
+    restore_as(app, id, false)
+}
+
+fn alternate_name(item: &str, rel: &str) -> String {
+    let path = Path::new(rel);
+    path.parent()
+        .unwrap()
+        .join(format!("Restored-{item}"))
+        .join(path.file_name().unwrap())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
+    let vid = app.core.db().bin_item(id)?.ok_or_else(not_in_bin)?.vehicle_id;
+    let out = with_lock(app, &vid, || -> Res<Value> {
+        let mut item = app.core.db().bin_item(id)?.ok_or_else(not_in_bin)?;
+        let (v, root) = root_of(app, &vid)?;
+        let anchor = check_storage(&v, &item)?;
+        if item.files.iter().any(|f| f.pending) {
+            return Err(still_moving());
+        }
+        let destinations: Vec<_> = item
+            .files
+            .iter()
+            .map(|f| {
+                if let Some(Intent::Restore { to }) = f.journal.as_ref().map(|j| &j.intent) {
+                    if !alternate {
+                        return to.clone();
+                    }
+                }
+                if alternate {
+                    alternate_name(id, &f.rel)
+                } else {
+                    f.rel.clone()
+                }
+            })
+            .collect();
+        let paths: Vec<_> = destinations
+            .iter()
+            .chain(item.files.iter().map(|f| &f.rel))
+            .map(|p| root.join(p).to_string_lossy().into_owned())
+            .collect();
+        let tx = app.core.bin_converter().map_err(|e| Fail::new(409, e))?;
+        let names: Vec<_> = paths.iter().map(String::as_str).collect();
+        let busy = app.core.busy_paths();
+        let _hold = match tx.as_ref().map(|tx| tx.try_hold(&names)) {
+            Some(None) => return Err(Fail::new(409, "The Encoder is using this recording.")),
+            h if paths.iter().all(|p| !busy.contains(Path::new(p))) => h,
+            _ => return Err(Fail::new(409, "The Encoder is using this recording.")),
+        };
+        let root = &anchor.path;
+        if none_here(&root, &item)?
+            && item
+                .files
+                .iter()
+                .all(|f| matches!(f.journal.as_ref().unwrap().intent, Intent::Idle))
+        {
+            return Err(not_here(&v.name));
+        }
+        let mut paths = Vec::new();
+        let mut conflicts = 0;
+        let mut missing = 0;
+        let mut failed = 0;
+        let mut access_errors = 0;
+        let mut alternate_available = false;
+        let mut copies = Vec::new();
+        let mut error = None;
+        for (i, to) in destinations.into_iter().enumerate() {
+            let f = &item.files[i];
+            let j = f.journal.as_ref().unwrap();
+            if matches!(j.intent, Intent::Claim { .. } | Intent::Unlink { .. }) {
+                return Err(Fail::new(
+                    409,
+                    "A deletion was interrupted. Check the item and retry Delete forever.",
+                ));
+            }
+            if matches!(j.location, Location::Deleted | Location::Footage) && j.intent == Intent::Idle {
+                if j.location == Location::Footage && j.proof.require(root, &j.origin, true).is_err() {
+                    let j = item.files[i].journal.as_mut().unwrap();
+                    j.location = Location::Unknown;
+                    j.hold = true;
+                    missing += 1;
+                    checkpoint(app, &item)?;
+                }
+                continue;
+            }
+            let from = f.bin_rel.clone();
+            let proof = j.proof.clone();
+            let replay_to = if let Intent::Restore { to } = &j.intent {
+                Some(to.clone())
+            } else {
+                None
+            };
+            let observed = proof.inspect(&root, &from, true);
+            if matches!(observed, Ok(Seen::Absent)) {
+                if let Some(prior) = replay_to.filter(|p| proof.inspect(&root, p, true).ok() == Some(Seen::Match)) {
+                    let j = item.files[i].journal.as_mut().unwrap();
+                    j.location = Location::Footage;
+                    j.intent = Intent::Idle;
+                    j.origin = prior.clone();
+                    paths.push(prior);
+                } else {
+                    missing += 1;
+                    item.files[i].journal.as_mut().unwrap().location = Location::Unknown;
+                }
+                checkpoint(app, &item)?;
+                continue;
+            }
+            // An outstanding two-name restore must retain its previous destination.
+            if replay_to
+                .as_ref()
+                .is_some_and(|prior| prior != &to && proof.inspect(&root, prior, true).ok() == Some(Seen::Match))
+            {
+                failed += 1;
+                error.get_or_insert_with(|| {
+                    "The previous restore already published a name. Both files are held for inspection.".into()
+                });
+                continue;
+            }
+            item.files[i].journal.as_mut().unwrap().intent = Intent::Restore { to: to.clone() };
+            checkpoint(app, &item)?;
+            let from_path = root.join(&from);
+            let to_path = root.join(&to);
+            let r = (|| -> io::Result<()> {
+                proof.require(&root, &from, true)?;
+                safe_fs::mkdirp_inside(&root, to_path.parent().unwrap())?;
+                safe_fs::rename_inside_noreplace(&root, &from_path, &to_path)?;
+                proof.require(&root, &to, true)
+            })();
+            let location = locate(&root, &item.files[i], &to);
+            let fallback = r.as_ref().err().is_some_and(|e| {
+                matches!(
+                    e.raw_os_error(),
+                    Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS | libc::EPERM | libc::EACCES | libc::EXDEV)
+                )
+            });
+            if fallback && location == Location::Bin {
+                alternate_available = true;
+                if alternate {
+                    let j = item.files[i].journal.as_mut().unwrap();
+                    j.copy_to = Some(to.clone());
+                    j.location = Location::Bin;
+                    j.hold = true;
+                    j.intent = Intent::Idle;
+                    checkpoint(app, &item)?;
+                    match proof.copy_new(root, &from, &to) {
+                        Ok(()) => copies.push(to),
+                        Err(e) => {
+                            failed += 1;
+                            if e.kind() == io::ErrorKind::PermissionDenied {
+                                access_errors += 1;
+                            }
+                            error.get_or_insert_with(|| issue(&e, "write alternate copy", &to_path));
+                        }
+                    }
+                    continue;
+                }
+            }
+            let f = &mut item.files[i];
+            let j = f.journal.as_mut().unwrap();
+            j.location = location;
+            f.conflict = false;
+            match (r, location) {
+                (_, Location::Footage) => {
+                    j.origin = to.clone();
+                    paths.push(to);
+                    j.intent = Intent::Idle;
+                }
+                (Err(e), Location::Bin) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    conflicts += 1;
+                    f.conflict = true;
+                    j.intent = Intent::Idle;
+                }
+                (result, _) => {
+                    let e = result
+                        .err()
+                        .unwrap_or_else(|| io::Error::other("The two names could not be verified after restore."));
+                    if matches!(e.kind(), io::ErrorKind::PermissionDenied) || safe_fs::is_escape(&e) {
+                        access_errors += 1;
+                    }
+                    failed += 1;
+                    j.hold = true;
+                    error.get_or_insert_with(|| {
+                        format!(
+                            "{}; bin member {}",
+                            issue(&e, "restore to folder", to_path.parent().unwrap()),
+                            from
+                        )
+                    });
+                }
+            }
+            checkpoint(app, &item)?;
+        }
+        let remaining = item
+            .files
+            .iter()
+            .filter(|f| !matches!(f.location(), Location::Footage | Location::Deleted))
+            .count();
+        prune_bin(&root, &item.files);
+        if remaining == 0 {
+            app.core.db().remove_bin_item(id)?;
+        }
+        let lock = app.footage.scan_lock(&vid);
+        lock.moved
+            .lock()
+            .unwrap()
+            .retain(|(s, r)| !(s == &v.source_key() && paths.contains(r)));
+        lock.restores.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let detail = format!("{} file(s) restored, {remaining} remaining", paths.len());
+        if let Ok(job) = app.core.job_start("restore", Some(&vid), &format!("Restore {}", item.label)) {
+            app.core
+                .job_finish(job, if remaining == 0 { "done" } else { "failed" }, &detail, None);
+        }
+        let mut out = json!({"restored":paths.len(),"paths":paths,"remaining":remaining,"conflicts":conflicts,"missing":missing,"failed":failed,"accessErrors":access_errors,"alternateAvailable":alternate_available,"copies":copies});
+        if let Some(error) = error {
+            out["error"] = json!(error);
+        }
+        Ok(out)
+    });
+    // A checkpoint can fail after the file reached Footage. Scan even on that error.
+    let a = app.clone();
+    std::thread::spawn(move || {
+        let _ = a.scan_fresh(&vid, false);
+        a.core.announce("inventory");
+    });
+    out
+}
+
+pub(super) fn claim_parent_changed(root: &Path, claim: &str, saved: Option<(u64, u64)>) -> bool {
+    saved.is_none() || safe_fs::directory_id(root, root.join(claim).parent().unwrap()).ok() != saved
+}
+
+pub fn delete_forever(app: &App, id: &str) -> Res<u64> {
+    let (bytes, kept) = delete_files(app, id)?;
+    kept?;
+    Ok(bytes)
+}
+
+pub fn delete_files(app: &App, id: &str) -> Res<(u64, DbResult<()>)> {
+    let vid = app.core.db().bin_item(id)?.ok_or_else(not_in_bin)?.vehicle_id;
+    with_lock(app, &vid, || delete_locked(app, &vid, id, false))
+}
+
+/// Call under the vehicle lock. Expiry rechecks eligibility on the exact row being changed.
+pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res<(u64, DbResult<()>)> {
+    let mut item = app.core.db().bin_item(id)?.ok_or_else(not_in_bin)?;
+    if item.vehicle_id != vid || (expiry && item.held()) {
+        return Err(Fail::new(409, "This item is held from expiry."));
+    }
+    let (v, _) = root_of(app, vid)?;
+    let anchor = check_storage(&v, &item)?;
+    let root = &anchor.path;
+    if item.files.iter().any(|f| f.pending) {
+        return Err(still_moving());
+    }
+    if none_here(&root, &item)? {
+        return Err(not_here(&v.name));
+    }
+    let mut bytes = 0;
+    let mut removed = Vec::new();
+    for i in 0..item.files.len() {
+        let f = &item.files[i];
+        let j = f.journal.as_ref().unwrap();
+        if matches!(j.location, Location::Footage | Location::Deleted) && j.intent == Intent::Idle {
+            continue;
+        }
+        if matches!(j.intent, Intent::Restore { .. } | Intent::Trash) || matches!(j.location, Location::Both | Location::Unknown)
+        {
+            return Err(Fail::new(
+                409,
+                "The file locations are uncertain. The item stays in the Recycle Bin.",
+            ));
+        }
+        if expiry
+            && j.companion
+                .as_ref()
+                .is_some_and(|copy| copy.require(root, &f.rel, true).is_err())
+        {
+            item.files[i].journal.as_mut().unwrap().hold = true;
+            checkpoint(app, &item)?;
+            return Err(Fail::new(
+                409,
+                "The verified converted copy is unavailable. The Encoder original is held from expiry.",
+            ));
+        }
+        let from = f.bin_rel.clone();
+        let proof = j.proof.clone();
+        let claim = match &j.intent {
+            Intent::Claim { name } | Intent::Unlink { name } => name.clone(),
+            _ => format!("{}/.delete-{}", dirname(&from), super::super::random_hex(16)),
+        };
+        let recorded_unlink = matches!(j.intent, Intent::Unlink { .. });
+        let failure = |e: io::Error| {
+            Fail::new(
+                if safe_fs::is_escape(&e) { 403 } else { 409 },
+                format!(
+                    "{} file(s) removed this time. {}. The remaining files stay listed.",
+                    removed.len(),
+                    issue(&e, "delete bin member", &root.join(&from))
+                ),
+            )
+        };
+        let claimed = proof.inspect(&root, &claim, true).map_err(failure)?;
+        if claimed == Seen::Other
+            || (claimed == Seen::Absent && proof.inspect(root,&from,true).map_err(failure)? != if recorded_unlink {Seen::Absent} else {Seen::Match})
+        {
+            let j = item.files[i].journal.as_mut().unwrap();
+            j.location = Location::Unknown;
+            j.hold = true;
+            checkpoint(app, &item)?;
+            return Err(failure(io::Error::from_raw_os_error(libc::ESTALE)));
+        }
+        if claimed == Seen::Absent && !recorded_unlink {
+            proof.require(&root, &from, true).map_err(failure)?;
+            let parent = safe_fs::directory_id(root, root.join(&claim).parent().unwrap()).map_err(failure)?;
+            let j = item.files[i].journal.as_mut().unwrap();
+            j.claim_parent = Some(parent);
+            j.intent = Intent::Claim { name: claim.clone() };
+            checkpoint(app, &item)?;
+            safe_fs::rename_inside_noreplace(&root, &root.join(&from), &root.join(&claim)).map_err(failure)?;
+        }
+        if recorded_unlink && claim_parent_changed(root, &claim, item.files[i].journal.as_ref().unwrap().claim_parent) {
+            return Err(failure(io::Error::from_raw_os_error(libc::ESTALE)));
+        }
+        if !recorded_unlink || claimed == Seen::Match {
+            // A failed link-based claim can leave two names. Neither is expendable
+            // until the source name has definitely been withdrawn.
+            if proof.inspect(&root, &from, false).map_err(failure)? != Seen::Absent {
+                return Err(failure(io::Error::other(
+                    "The original bin name is occupied after claiming the file",
+                )));
+            }
+            proof.require(&root, &claim, true).map_err(failure)?;
+            item.files[i].journal.as_mut().unwrap().intent = Intent::Unlink { name: claim.clone() };
+            checkpoint(app, &item)?;
+            let pinned = safe_fs::pinned(root, &root.join(&claim)).map_err(failure)?;
+            proof.require_pinned(&pinned.path).map_err(failure)?;
+            std::fs::remove_file(&pinned.path).map_err(failure)?;
+            bytes += proof.size;
+        }
+        let f = &mut item.files[i];
+        removed.push(f.rel.clone());
+        let j = f.journal.as_mut().unwrap();
+        j.location = Location::Deleted;
+        j.intent = Intent::Idle;
+        checkpoint(app, &item)?;
+    }
+    prune_bin(&root, &item.files);
+    let kept = app.core.db().remove_bin_item(id);
+    if let Err(e) = super::super::deleted_clips::add(app.core.db(), vid, &removed, super::super::js::now()) {
+        log(app, Level::Warn, &format!("Could not record deleted clips: {e}"));
+    }
+    let mut deleted = item.clone();
+    deleted.files.retain(|f| f.location() == Location::Deleted);
+    app.core.on_deleted(vid, &deleted.json());
+    Ok((bytes, kept))
+}

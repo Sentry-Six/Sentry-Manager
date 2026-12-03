@@ -157,12 +157,13 @@ struct OriginalsBin {
 }
 
 impl crate::converter::leftovers::OriginalsBin for OriginalsBin {
-    fn adopt_original(&self, backup: &std::path::Path, original: &std::path::Path, dev: u64, ino: u64) -> Result<String, String> {
+    fn adopt_original(&self, backup: &std::path::Path, original: &std::path::Path, dev: u64, ino: u64, verified_pair: &dyn Fn() -> bool) -> Result<String, String> {
         let s = self.srv.upgrade().ok_or("the server is stopping")?;
-        crate::footage::bin::adopt_original(s.app(), backup, original, dev, ino)
+        crate::footage::bin::adopt_original(s.app(), backup, original, dev, ino, verified_pair)
     }
-    fn holds(&self, original: &std::path::Path) -> bool {
-        self.srv.upgrade().is_some_and(|s| crate::footage::bin::holds_original(s.app(), original))
+    fn holds(&self, original: &std::path::Path) -> Result<bool, String> {
+        let s = self.srv.upgrade().ok_or("the server is stopping")?;
+        crate::footage::bin::holds_original(s.app(), original)
     }
 }
 
