@@ -217,7 +217,8 @@ pub fn error_json(status: u16, msg: &str, code: Option<&str>, accept: &str) -> R
     send_json(status, &v, accept)
 }
 
-const MAP_HOSTS: &str = "https://tiles.openfreemap.org https://*.google.com";
+// (the one map server, as in the other Sentry Six apps)
+const MAP_HOSTS: &str = "https://tiles.sentryusb.com";
 fn csp_with(script: &str, img: &str, connect: &str) -> String {
     [
         "default-src 'self'".to_string(),
@@ -662,17 +663,17 @@ mod tests {
         };
         // the map's worker, started by a versioned Studio script: it may fetch the tiles
         let worker = csp("/v/abc123/studio/vendor/maplibre/maplibre-gl-worker.mjs?v=6.17.0");
-        assert!(worker.contains("connect-src 'self' https://tiles.openfreemap.org https://*.google.com;"), "{worker}");
+        assert!(worker.contains("connect-src 'self' https://tiles.sentryusb.com;"), "{worker}");
         assert_eq!(worker, csp("/studio/vendor/maplibre/maplibre-gl-worker.mjs"));
         assert_eq!(csp("/v/abc123/"), csp("/"));
         assert_eq!(csp("/v/abc123/index.html"), csp("/index.html"));
         assert_eq!(csp("/v/abc123/web/app.js"), csp("/web/app.js"));
         // the Encoder page stays without the map, versioned or not
         assert_eq!(csp("/v/abc123/studio/encoder.html"), csp("/studio/encoder.html"));
-        assert!(!csp("/studio/encoder.html").contains("openfreemap"));
+        assert!(!csp("/studio/encoder.html").contains("tiles.sentryusb.com"));
         // not a versioned file: the plain policy, as before
         for p in ["/v/abc123/api/vehicles", "/v/a/v/b/studio/index.html", "/v/assets/icon.png", "/v/studio/x"] {
-            assert!(!csp(p).contains("openfreemap"), "{p}");
+            assert!(!csp(p).contains("tiles.sentryusb.com"), "{p}");
         }
         // the path as the handler decodes it: an encoded name is the file it names
         assert_eq!(csp("/v/abc123/studio/encoder%2ehtml"), csp("/studio/encoder.html"));

@@ -8,7 +8,7 @@
  *   the Viewer's numbers were tuned on (16 there is 15 here), so callers give
  *   raster levels and toGlZoom() converts.
  * - Overlays (the route, the preview's path): MapLibre drops a map's sources
- *   and layers when its style changes (light / dark / satellite), so the app's
+ *   and layers when its style changes (light / dark), so the app's
  *   own ones are kept here and added again on every 'style.load'. HTML
  *   markers are DOM elements and survive a style change on their own.
  */
@@ -103,8 +103,8 @@ export function createMap(container, opts = {}) {
         map.once('remove', () => observer.disconnect());
     }
     // The compact credits stay folded into their (i) button: MapLibre opens
-    // them whenever a style brings new credits (every light / dark /
-    // satellite swap); a tap on (i) still opens them.
+    // them whenever a style brings new credits (every light / dark swap);
+    // a tap on (i) still opens them.
     const foldCredits = () => {
         const el = map.getContainer().querySelector('.maplibregl-ctrl-attrib.maplibregl-compact');
         if (!el) return;
