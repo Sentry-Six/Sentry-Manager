@@ -351,9 +351,11 @@ fn run_policy(app: &Arc<App>, vid: &str, expect: Option<&Value>, scheduled: bool
         let (n, b, error) = purge(app, vid, days, js::now(), scheduled, || plan.current(app, vid))?;
         last["emptied"] = json!(n);
         last["freed"] = json!(b);
-        last["failedDeletes"] = json!(usize::from(error.is_some()));
-        if let Some(error) = error {
-            last["deleteError"] = json!(error);
+        last["failedDeletes"] = json!(usize::from(matches!(&error,Some(PurgeStop::File(_)))));
+        match error {
+            Some(PurgeStop::RuleChanged) => last["error"] = json!(changed().message),
+            Some(PurgeStop::File(message)) => last["deleteError"] = json!(message),
+            None => {}
         }
     }
     let saved = json!({"lastRunAt":js::now() as i64,"lastResult":last});
@@ -375,7 +377,12 @@ pub fn empty_old(app: &App, vid: &str, days: f64, now_ms: f64) -> Res<(usize, u6
     purge(app, vid, days, now_ms, false, || Ok(true)).map(|(n, b, _)| (n, b))
 }
 
-fn purge(app: &App, vid: &str, days: f64, now: f64, scheduled: bool, current: impl Fn() -> Res<bool>) -> Res<(usize, u64, Option<String>)> {
+enum PurgeStop {
+    RuleChanged,
+    File(String),
+}
+
+fn purge(app: &App, vid: &str, days: f64, now: f64, scheduled: bool, current: impl Fn() -> Res<bool>) -> Res<(usize, u64, Option<PurgeStop>)> {
     let before = now - days * 86_400_000.0;
     let (mut n, mut bytes, mut error) = (0, 0, None);
     let key = format!("policy-delete-refusal:{vid}");
@@ -392,7 +399,7 @@ fn purge(app: &App, vid: &str, days: f64, now: f64, scheduled: bool, current: im
         let directory = root.join(&folder);
         if let Some(block) = prior.as_ref().filter(|b| scheduled && b.folder == folder && b.retry_at > now && b.stamp == stamp(&directory))
         {
-            error = Some(block.message.clone());
+            error = Some(PurgeStop::File(block.message.clone()));
             saved = true;
             break;
         }
@@ -408,12 +415,13 @@ fn purge(app: &App, vid: &str, days: f64, now: f64, scheduled: bool, current: im
                 n += 1;
                 bytes += b;
             }
-            Err(e) if e.status == 0 || e == changed() => return Err(e),
+            Err(e) if e == changed() => { error = Some(PurgeStop::RuleChanged); break; }
+            Err(e) if e.status == 0 => return Err(e),
             Err(e) => {
                 app.core.log("policies", Level::Warn, &format!("Could not delete {}: {}", item.label, e.message));
                 let block = Refusal { folder, stamp: stamp(&directory), message: e.message.clone(), retry_at: now + 6.0 * 3_600_000.0 };
                 app.core.db().set(&key, &json!(block))?;
-                error = Some(e.message);
+                error = Some(PurgeStop::File(e.message));
                 saved = true;
                 break;
             }

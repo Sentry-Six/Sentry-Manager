@@ -455,6 +455,26 @@ fn rb51_quota_passes_a_blocked_oldest_recording_and_accounts_for_the_deficit() {
 }
 
 #[test]
+fn rb51_scheduled_expiry_stops_between_items_when_the_rule_is_disabled() {
+    let f = fixture("expiry-revision", &[(A,b"one"),(B,b"two")]);
+    let recordings = ids(&f.app).into_iter().map(|(id,_)| id).collect::<Vec<_>>();
+    bin::trash(&f.app,"car",&recordings,"manual").unwrap();
+    call(&f,"PUT","vehicles/car/policy",json!({"binDays":1,"enabled":true,"runAt":"00:00"})).unwrap();
+    manager_db(&f,"UPDATE bin_items SET trashed_at=1;
+        CREATE TRIGGER pause AFTER DELETE ON bin_items BEGIN
+        UPDATE settings SET value=json_set(value,'$.enabled',json('false')) WHERE key='policy:car'; END;");
+    assert!(policies::tick(&f.app,chrono::Local::now()));
+    let kept=f.core.db().bin_items(None).unwrap();
+    assert_eq!(kept.len(),1);
+    assert!(f.root.join(&kept[0].files[0].bin_rel).is_file());
+    let p=policies::get(&f.app,"car").unwrap();
+    assert_eq!(p["enabled"],false);
+    assert_eq!(p["lastResult"]["emptied"],1);
+    assert_eq!(p["lastResult"]["failedDeletes"],0);
+    assert!(p["lastResult"]["error"].as_str().unwrap().contains("changed"));
+}
+
+#[test]
 fn rb51_policy_results_cannot_resave_a_disabled_rule() {
     let f = fixture("policy-settings", &[(A, b"one")]);
     call(&f, "PUT", "vehicles/car/policy", json!({"enabled":true, "keepDays":{"Recent":1}})).unwrap();
