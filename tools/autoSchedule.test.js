@@ -155,7 +155,7 @@ test('aurora: Turn off takes every vehicle out of automatic conversion, and stop
 test('the original page: a schedule control sends the schedule only', async () => {
   const { createFootageConverterController } = await import(pathToFileURL(path.join(ROOT, 'src/renderer/scripts/features/footageConverter.js')).href);
   const control = (extra) => ({ heard: {}, addEventListener(type, fn) { this.heard[type] = fn; }, ...extra });
-  const els = { '#converterSourcePath': control({ value: '/a' }), '#converterAutoEnabled': control({ checked: false }), '#converterAutoInterval': control({ value: '60' }) };
+  const els = { '#converterAutoSave': control({}), '#converterSourcePath': control({ value: '/a' }), '#converterAutoEnabled': control({ checked: false }), '#converterAutoInterval': control({ value: '60' }) };
   const root = { querySelector: (sel) => els[sel] || null, querySelectorAll: () => [], getElementById: () => null };
   const sent = [];
   let configs = [car('/a')];
@@ -179,6 +179,8 @@ test('the original page: a schedule control sends the schedule only', async () =
       els['#converterAutoEnabled'].checked = list[0].sourceRoot !== '/a';
       els['#converterAutoInterval'].value = '180';
       els['#converterAutoInterval'].heard.change();
+      assert.equal(sent.length, 0, 'edits wait for Save schedule');
+      await els['#converterAutoSave'].heard.click();
       await new Promise(setImmediate);
       assert.equal(sent.length, 1);
       assert.deepEqual([sent[0].enabled, sent[0].intervalMinutes, 'config' in sent[0], 'removeSource' in sent[0]], [true, 180, false, false]);
