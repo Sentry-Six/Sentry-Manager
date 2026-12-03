@@ -37,3 +37,11 @@ test('footage and bin screens account for expiry in every interface', () => {
     assert.doesNotMatch(source,/nothing is deleted (?:for good )?until you empty|restore (?:it )?(?:from the Bin )?any time|waits? here until you restore|from there until you empty/i,page);
   }
 });
+
+test('watch-only bin renders suppress destructive controls on each draw', async () => {
+  const { readOnlyBin } = await import('../web/binResults.js');
+  const button = { hidden: false, disabled: false };
+  readOnlyBin({ querySelectorAll: () => [button] });
+  assert.equal(button.hidden, true);
+  assert.equal(button.disabled, true);
+});

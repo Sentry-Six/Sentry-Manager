@@ -1,4 +1,4 @@
-import { describeRows, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
+import { describeRows, readOnlyBin, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 // Recycle Bin: restore, delete forever or empty, per vehicle or for all of them.
 import { h, ico, api, app, car, size, count, stampFull, toast, ask, act, segs, onSegs, pill, loadCars, debounce, blank, paint, liveDraw } from '../core.js';
 
@@ -41,6 +41,7 @@ export default {
           ${pill(i.reason === 'encoder-backup' ? 'Encoder original' : i.reason === 'recovered' ? 'recovered' : i.reason === 'policy' ? 'by policy' : 'by you', i.reason === 'policy' ? 'mag' : '')}
           <div class="row bin-acts"><button class="btn sm" type="button" data-restore>${ico('refresh')}Restore</button><button class="btn sm danger" type="button" data-del>${ico('x')}Delete forever</button></div></li>`).join('') || `<li>${blank(items.length ? 'Nothing matches.' : 'The Recycle Bin is empty.')}</li>`);
       describeRows(el, items);
+      if (!app.admin) readOnlyBin(el);
     }
     async function restore(ids) {
       const results = [];

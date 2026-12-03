@@ -1921,7 +1921,7 @@
   }
 
   pages.bin = async () => {
-    const { describeRows, restoreItem, restoreResult, emptyResult } = await import('/web/binResults.js');
+    const { describeRows, readOnlyBin, restoreItem, restoreResult, emptyResult } = await import('/web/binResults.js');
     const v = current();
     const { items } = await api(`/api/bin${v ? `?vehicle=${encodeURIComponent(v.id)}` : ''}`);
     const total = items.reduce((n, i) => n + i.bytes, 0);
@@ -1934,6 +1934,7 @@
           <td class="actions"><button class="btn sm" data-restore>Restore</button><button class="btn sm danger" data-delete>Delete forever</button></td></tr>`).join('')}</tbody></table>`
         : '<p>The Recycle Bin is empty.</p>'}</div>`;
     describeRows(page, items);
+    if (!state.admin) readOnlyBin(page);
     page.querySelectorAll('[data-item]').forEach((row) => {
       const id = row.dataset.item;
       const item = items.find((i) => i.id === id);

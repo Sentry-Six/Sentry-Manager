@@ -1,4 +1,4 @@
-import { describeRows, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
+import { describeRows, readOnlyBin, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 // Recycle Bin: footage moved out of the way. Restore it, or delete it for good.
 
 import { api, esc, enc, icon, bytes, plural, when, emptyState, confirmDialog, toast, fail, busy, chip, CATEGORY, liveDraw } from '../core.js';
@@ -7,6 +7,7 @@ import { state, vehiclePicker, vehicleById, loadVehicles } from '../state.js';
 let filter = null; // a vehicle id, or null for all
 
 export async function render(ctx) {
+  const admin = (await api('/api/auth/me')).role === 'admin';
   const { view } = ctx;
   if (filter && !vehicleById(filter)) filter = null;
   let items = [];
@@ -39,6 +40,7 @@ export async function render(ctx) {
   const refresh = async () => { try { await load(); } catch (err) { return fail(err); } if (ctx.alive()) draw(); return undefined; };
   const wire = () => {
     describeRows(view, items);
+    if (!admin) readOnlyBin(view);
     view.querySelector('#bin-vehicle')?.addEventListener('change', (e) => { filter = e.target.value || null; refresh(); });
     view.querySelectorAll('[data-item]').forEach((row) => {
       const item = items.find((i) => i.id === row.dataset.item);

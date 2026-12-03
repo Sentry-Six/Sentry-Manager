@@ -1,14 +1,15 @@
-import { describeRows, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
+import { describeRows, readOnlyBin, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 // Recycle Bin: restore, delete forever, empty, per vehicle.
 
 import { $, esc, icon, api, state, bytes, plural, whenFull, toast, confirmDialog, empty, loadVehicles, store } from '../core.js';
 
 export default {
   title: 'Recycle Bin',
-  kicker: 'Nothing is lost',
+  kicker: 'Footage',
   icon: 'trash',
   topics: ['bin'],
   async mount(ctx) {
+    const admin = (await api('/api/auth/me')).role === 'admin';
     const { body, actions } = ctx;
     let dead = false;
     let scope = store.get('bin-scope', state.vehicles.length > 1 ? 'all' : (state.vehicles[0]?.id || 'all'));
@@ -29,6 +30,7 @@ export default {
           <div class="row"><button class="btn sm" type="button" data-restore>${icon('refresh')} Restore</button><button class="btn sm danger" type="button" data-delete>Delete forever</button></div></div>`).join('')
           : empty('The Recycle Bin is empty', 'Recordings you move here, or that a policy moves, can be restored here. Configured cleanup can permanently delete eligible items.')}`;
       describeRows(body, items);
+      if (!admin) readOnlyBin(body, actions);
     }
 
     actions.addEventListener('change', (e) => {

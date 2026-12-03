@@ -1,4 +1,4 @@
-import { describeRows, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
+import { describeRows, readOnlyBin, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 // Recycle Bin: restore, delete forever, empty — per vehicle or all.
 import { esc, api, state, current, bytes, plural, isoish, icon, toast, confirmDialog, busy, loadVehicles, debounce, liveDraw } from '../core.js';
 import { seg, wireSeg, empty, chip } from '../ui.js';
@@ -38,6 +38,7 @@ export default {
           <td class="r num">${bytes(i.bytes)}</td><td class="num small nowrap">${esc(isoish(i.trashedAt))}</td><td>${chip(i.reason === 'policy' ? 'policy' : 'you', i.reason === 'policy' ? 'violet' : '')}</td>
           <td class="r nowrap"><button class="btn sm" type="button" data-restore>${icon('refresh')}Restore</button><button class="btn sm danger" type="button" data-del>Delete forever</button></td></tr>`).join('') || `<tr><td colspan="7">${empty(items.length ? 'Nothing matches.' : 'The Recycle Bin is empty.')}</td></tr>`}</tbody>`;
       describeRows(el, items);
+      if (!state.admin) readOnlyBin(el);
     }
     async function restore(ids) {
       const results = [];

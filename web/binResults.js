@@ -115,3 +115,14 @@ export function describeRows(container, items) {
     }
   }
 }
+
+export function readOnlyBin(...containers) {
+  const actions = '[data-restore],[data-delete],[data-del],#b-restore,#b-empty,#empty,#bin-empty,#bin-restore-sel,input[type="checkbox"]';
+  for (const container of containers) {
+    for (const control of container.querySelectorAll(actions)) {
+      control.hidden = true;
+      control.disabled = true;
+      if (control.style) control.style.display = 'none';
+    }
+  }
+}
