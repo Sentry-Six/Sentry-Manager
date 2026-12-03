@@ -1,3 +1,4 @@
+import { recoveryText } from '/web/converterStatus.js';
 import { folderNotice, folderControls } from '/web/folderWarning.js';
 import { esc, invoke as previewInvoke, api as previewApi, clientId, scope, sheet } from '../core.js';
 import { icon } from '../icons.js';
@@ -104,6 +105,7 @@ async function renderStatus(mount, ctx, initial, show) {
     const config = auto.settings?.configs?.find((c) => c.sourceRoot === root);
     if (!config) return;
     const choice = fromSaved(config, auto.settings), status = auto.status || {};
+    const current = snapshot?.config?.sourceRoot === root ? snapshot : null;
     const active = activeJob(), c = active ? counts(active) : null;
     update('[data-plan]', esc(planSentence(choice)));
     const custom = mount.querySelector('[data-custom-status]');
@@ -120,6 +122,7 @@ async function renderStatus(mount, ctx, initial, show) {
     mount.querySelector('[data-savings-note]').hidden = !Number.isFinite(saved?.bytes) && !Number.isFinite(saved?.clips);
     mount.querySelector('[data-catchup]').hidden = !status.catchUp?.[root];
     const paused = active && PAUSED.has(active.state);
+    const recovery = recoveryText(current);
     const speed = speedStatus(status.speedTests?.[root], config);
     update('[data-speed-summary]', esc(speed.summary));
     update('[data-speed-current]', esc(speed.current));
@@ -132,14 +135,13 @@ async function renderStatus(mount, ctx, initial, show) {
       ? `<progress max="${progress.total}" value="${progress.done}" aria-label="Catch-up progress for the current job"></progress><div class="encoder-progress-caption"><span>${progress.percent}% · ${progress.unit === 'bytes' ? `${size(progress.done)} of ${size(progress.total)}` : `${progress.done.toLocaleString()} of ${progress.total.toLocaleString()} ${statusNoun(progress.total, 'clip')}`} processed in this job · ${paused ? 'Paused' : 'In progress'}</span>${device ? `<span>${esc(device)}</span>` : ''}</div>${active.discoveryComplete === false ? '<small>Still looking for clips; the total may grow.</small>' : ''}`
       : `<progress aria-label="Preparing catch-up"></progress><p>${active ? paused ? 'Paused.' : 'Looking for eligible clips…' : status.active?.[root] ? 'Reading catch-up progress…' : 'Waiting for the server to start the catch-up job.'}</p>`);
     const jobButton = mount.querySelector('[data-job-command]');
-    jobButton.hidden = !active; jobButton.disabled = busy || (paused && Object.values(status.speedTests || {}).some((s) => s.phase === 'running'));
+    jobButton.hidden = !active || Boolean(recovery && !active.startupRecovering); jobButton.disabled = busy || Boolean(recovery) || (paused && Object.values(status.speedTests || {}).some((s) => s.phase === 'running'));
     jobButton.title = jobButton.disabled && !busy ? 'A speed test is running; resume when it finishes' : '';
     jobButton.textContent = paused ? 'Resume' : 'Pause';
     mount.querySelector('[data-change]').disabled = busy;
     mount.querySelector('[data-off]').disabled = busy;
     const aging = nextAgingDay(days, choice.keep, vehicle.timezone);
     const dateLabel = (day) => new Date(day + 'T00:00:00Z').toLocaleDateString('en-US', {month:'short', day:'numeric', year:'numeric', timeZone:'UTC'});
-    const current = snapshot?.config?.sourceRoot === root ? snapshot : null;
     const last = jobs.filter((j) => j.vehicleId === vehicle.id && ['conversion', 'convert'].includes(j.type) && ['done', 'failed', 'interrupted', 'cancelled'].includes(j.status))
       .sort((a, b) => (b.finishedAt || b.updatedAt || b.createdAt || 0) - (a.finishedAt || a.updatedAt || a.createdAt || 0))[0];
     update('[data-coming-up]', (aging ? `<div class="encoder-review-row"><span class="encoder-review-icon">${icon('calendar_month')}</span><div><b>${esc(dateLabel(aging.day))} footage ages past ${choice.keep} ${statusNoun(choice.keep, 'day')} on ${esc(dateLabel(aging.agesOn))}</b><small>Included clips get shrunk on the first check after that.</small></div></div>` : '') +
@@ -147,7 +149,7 @@ async function renderStatus(mount, ctx, initial, show) {
     update('[data-next-work]', esc(waiting > 0
       ? `${c ? `${waiting.toLocaleString()} ${statusNoun(waiting, 'clip')} waiting or in progress.` : `About ${waiting.toLocaleString()} ${statusNoun(waiting, 'file')} waiting at the last check; eligible clips are counted when the job starts.`} Later checks look for included clips ${choice.keep == null ? 'that have not been shrunk yet' : `that are older than the ${choice.keep}-day keep window`}.`
       : `The next check looks for included clips ${choice.keep == null ? 'that have not been shrunk yet' : `that have aged past the ${choice.keep}-day keep window`}. The amount will be known when it checks.`));
-    const problems = [];
+    const problems = recovery ? [recovery] : [];
     if (readError) problems.push(readError);
     if (commandError) problems.push(commandError);
     const sourceError = status.sources?.[root]?.error;
@@ -161,14 +163,15 @@ async function renderStatus(mount, ctx, initial, show) {
     const discoveryText = discoveryIssueText(current?.discoveryIssues);
     mount.querySelector('[data-discovery-issues]').hidden = !discoveryText;
     update('[data-discovery-issues]', esc(discoveryText));
-    update('.encoder-on-pill', folders.blocked ? 'Automatic shrinking is blocked' : 'Automatic shrinking is on');
+    update('.encoder-on-pill', recovery ? 'Shrinking is paused' : folders.blocked ? 'Automatic shrinking is blocked' : 'Automatic shrinking is on');
     const hero = mount.querySelector('.encoder-status');
-    if (hero.classList.contains('is-blocked') !== folders.blocked) {
-      hero.classList.toggle('is-blocked', folders.blocked);
-      hero.querySelector('.encoder-status-icon').innerHTML = icon(folders.blocked ? 'warning' : 'check_circle');
+    const blocked = Boolean(recovery || folders.blocked);
+    if (hero.classList.contains('is-blocked') !== blocked) {
+      hero.classList.toggle('is-blocked', blocked);
+      hero.querySelector('.encoder-status-icon').innerHTML = icon(blocked ? 'warning' : 'check_circle');
     }
-    update('.encoder-status-copy h2', esc(folders.storage?.blocked ? `${vehicle.name} needs a separate output folder.` : folders.blocked ? `${vehicle.name} is waiting for folder access.` : `${vehicle.name} is set. You can forget about it.`));
-    update('[data-pause-hint]', current?.pauseReason === 'journal-space-low' ? "The app's data folder is almost full. Free up space, then press Resume." : folders.blocked && !folders.storage?.blocked ? 'After fixing permissions, press Check again. Shrinking can resume as soon as a remaining clip has writable folders.' : 'Pause holds until you press Resume.');
+    update('.encoder-status-copy h2', esc(recovery ? (current.startupRecovering ? 'Recovering the interrupted job' : 'A clip needs attention') : folders.storage?.blocked ? `${vehicle.name} needs a separate output folder.` : folders.blocked ? `${vehicle.name} is waiting for folder access.` : `${vehicle.name} is set. You can forget about it.`));
+    update('[data-pause-hint]', recovery ? esc(recovery) : current?.pauseReason === 'journal-space-low' ? "The app's data folder is almost full. Free up space, then press Resume." : folders.blocked && !folders.storage?.blocked ? 'After fixing permissions, press Check again. Shrinking can resume as soon as a remaining clip has writable folders.' : 'Pause holds until you press Resume.');
     mount.querySelector('[data-folder-block]').hidden = !folders.text;
     update('[data-folder-heading]', esc(folders.title || (folders.blocked ? 'Shrinking is blocked' : 'How clips are saved')));
     folderUI.update(folders);
@@ -177,7 +180,7 @@ async function renderStatus(mount, ctx, initial, show) {
     mount.querySelector('[data-gpu-retrying]').hidden = !issues.retrying;
     update('[data-gpu-retrying]', esc(issues.retryingText));
     const retry = mount.querySelector('[data-retry-temporary]');
-    retry.hidden = !(issues.temporary || issues.legacyGpu);
+    retry.hidden = Boolean(recovery) || !(issues.temporary || issues.legacyGpu);
     retry.disabled = busy || (current && !['paused','completed','failed'].includes(current.state)) || Object.values(status.speedTests || {}).some((s) => s.phase === 'running');
     retry.title = current && !['paused','completed','failed'].includes(current.state) ? 'Pause shrinking before retrying these clips.' : '';
     const nextKeptKey = `${current?.id || ''}:${issues.kept}:${JSON.stringify(current?.itemKeptCounts || current?.items)}`;
@@ -254,7 +257,7 @@ async function renderStatus(mount, ctx, initial, show) {
   };
   mount.querySelector('[data-job-command]').onclick = async () => {
     const job = activeJob();
-    if (!job || busy) return;
+    if (!job || busy || recoveryText(job)) return;
     busy = true; commandError = ''; draw();
     try {
       const result = await invoke(PAUSED.has(job.state) ? 'resume' : 'pause', { jobId: job.id });
@@ -330,6 +333,18 @@ export async function render(mount, ctx) {
     const screen = { ...ctx, scope: screenOwner, alive: () => ctx.alive() && screenOwner.alive() };
     const config = current.settings?.configs?.find((entry) => entry.sourceRoot === rootOf(vehicle));
     try {
+      if (!config && !editing) {
+        const job = await screen.scope.invoke('getCurrent').catch(() => null);
+        if (!screen.alive()) return;
+        const notice = job?.config?.sourceRoot === rootOf(vehicle) && recoveryText(job);
+        if (notice) {
+          mount.innerHTML = '<section class="card"><h2></h2><p role="status"></p><button type="button" class="btn" data-recheck>Check again</button></section>';
+          mount.querySelector('h2').textContent = job.startupRecovering ? 'Recovering the interrupted job' : 'A clip needs attention';
+          mount.querySelector('[role=status]').textContent = notice;
+          mount.querySelector('[data-recheck]').onclick = () => show(current);
+          return;
+        }
+      }
       const stop = config && !editing
         ? await renderStatus(mount, screen, current, show)
         : await renderWizard(mount, screen, current, editing, show);

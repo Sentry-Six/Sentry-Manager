@@ -49,6 +49,7 @@ const TABLES = { 'unsafe-owned-path': UNSAFE_OWNED_PATH, 'source-changed': SOURC
  * @returns {{ plain: string, detail: string } | null}
  */
 export function clipFailureWhy(failure) {
+    if (failure?.code === 'footage-drive-full') return { plain: 'The footage drive is full. The original was kept.', detail: '' };
     const detail = typeof failure?.detail === 'string' ? failure.detail.trim() : '';
     if (!detail) return null;
     const table = TABLES[failure?.code] || UNSAFE_OWNED_PATH;

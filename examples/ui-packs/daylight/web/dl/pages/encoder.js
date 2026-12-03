@@ -3,6 +3,7 @@
 // once (per GPU / node), automatic conversion, and a speed test.
 
 import '/web/vehicleEncoding.js';
+import { recoveryText } from '/web/converterStatus.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { api, esc, enc, icon, bytes, plural, pct, duration, meter, chip, emptyState, details, kv, confirmDialog, modal, toast, fail, busy, invoke, store, ago, fin, liveDraw, hourOpts, clockPref } from '../core.js';
@@ -153,10 +154,12 @@ async function overview(ctx) {
         <div class="grow" style="flex:1;min-width:200px"><h2>Nothing is converting</h2><p class="muted">Converting keeps every clip and its driving data, checks each result, and usually frees a lot of room.</p></div></div>
         <div class="row"><a class="btn btn-primary" href="#/encoder/new">${icon('sparkle')} Save space on my footage</a><a class="btn" href="#/encoder/speed-test">${icon('speed')} Test this server’s speed</a></div></div>`;
     }
+    const recovery = recoveryText(snap);
+    if (recovery) return `<div class="card enc-hero" id="job"><h2>${snap.startupRecovering ? 'Recovering the job' : 'A clip needs attention'}</h2><p role="status">${esc(recovery)}</p></div>`;
     const c = counts(snap);
     const p = pace.read(snap);
     const v = vehicleForRoot(snap.config?.sourceRoot);
-    const frac = c.total ? c.done / c.total : 0;
+    const frac = c.fraction;
     const paused = PAUSED.has(snap.state);
     const scanning = active && snap.discoveryComplete === false;
     const saved = Number(snap.counters?.savedBytes) || 0;

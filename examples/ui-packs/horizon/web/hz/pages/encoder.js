@@ -2,6 +2,7 @@
 // conversion lanes are cylinders, and the job's progress is a lap counter.
 // Everything goes through /api/converter/invoke/* and /api/converter/events.
 import '/web/vehicleEncoding.js';
+import { recoveryText } from '/web/converterStatus.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { h, ico, api, conv, app, car, carRoot, size, perSec, pc, fixed, count, span, stampFull, watt, wh, cash, ok, toast, ask, act, local, segs, onSegs, pill, bar, panelHead, bus, debounce, CLIENT, liveDraw } from '../core.js';
@@ -170,6 +171,13 @@ export default {
       bus.emit('converter-state', s?.state || null);
       const jc = jobCar();
       $('#e-sub').textContent = s ? `${jc?.name || s.config?.sourceRoot || ''} → ${String(s.config?.codec || '').toUpperCase()} · ${s.config?.outputMode === 'replace' ? 'replacing originals' : `copies in ${s.config?.destinationRoot}`} · verify ${s.config?.verifyMode || 'full'}${s.config?.autoConvert ? ' · automatic' : ''} · started ${stampFull(s.createdAt)} · job ${s.id.slice(0, 8)}` : 'The engine is off. Fill in the tune-up sheet to start a conversion.';
+      const recovery = recoveryText(s);
+      if (recovery) {
+        $('#e-acts').innerHTML = `<p role="status">${h(recovery)}</p>`;
+        $('#e-backup').replaceChildren();
+        delete $('#e-backup').dataset.html;
+        return;
+      }
       const a = [];
       const c = tally();
       if (s && RUNNING.has(s.state)) a.push(`<button class="btn" type="button" data-job="pause">${ico('pause')}Pause</button>`);

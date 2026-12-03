@@ -3,6 +3,7 @@
 // and below: the clips, a new conversion, automatic conversion and a benchmark.
 
 import '/web/vehicleEncoding.js';
+import { recoveryText } from '/web/converterStatus.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import {
@@ -72,7 +73,7 @@ export default {
     // ---------- the orbit ----------
     function drawOrbit() {
       const c = counts(snap);
-      const frac = snap && c.total ? c.done / c.total : 0;
+      const frac = c.fraction;
       const active = snap && ACTIVE.has(snap.state);
       // the lanes from /api/stats; until it answers, one light per clip at work
       const busyNow = snap ? (snap.progress?.encodingNow ?? c.working) : 0;
@@ -82,10 +83,10 @@ export default {
         const key = w.node || w.deviceId || w.device || (w.hardware ? 'gpu' : 'cpu');
         const color = LANE_COLORS[devs.indexOf(key) % LANE_COLORS.length];
         const period = 14 + (i % 4) * 3;
-        return `<div class="lane${w.started === false || w.waitingOnNode ? ' idle' : ''}" style="--c:${color};--period:${period}s;--delay:${(-(i * period) / Math.max(1, workers.length)).toFixed(2)}s;inset:${-2 - (i % 2) * 3}%"><i></i></div>`;
+        return `<div class="lane${w.started === false || w.waitingOnNode ? ' idle' : ''}" style="--c:${color};--period:${period}s;--delay:${(-(i * period) / Math.max(1, workers.length)).toFixed(2)}s;--lane-inset:${-2 - (i % 2) * 3}%"><i></i></div>`;
       }).join('');
       $('#orbit', body).innerHTML = `<div class="orbit-path"></div><div class="orbit-path p2"></div>
-        ${ring(frac, { size: 300, stroke: 14, cls: snap?.state === 'failed' ? 'bad' : PAUSED.has(snap?.state) ? 'warn' : '', label: `${pct(frac * 100)} converted` })}
+        ${ring(frac, { size: 300, stroke: 14, cls: snap?.state === 'failed' ? 'bad' : PAUSED.has(snap?.state) ? 'warn' : '', label: `${pct(frac * 100)} processed` })}
         <div class="lanes${PAUSED.has(snap?.state) ? ' paused-orbit' : ''}">${lanesHtml}</div>
         <div class="orbit-core"><span class="orbit-pct">${snap ? pct(frac * 100) : '—'}</span><span class="orbit-state">${snap ? esc(STATE_TEXT[snap.state] || snap.state) : 'Ready'}</span>${snap ? `<span class="muted small">${c.done} of ${c.total} clips</span>` : ''}</div>`;
       $('#orbit', body).setAttribute('aria-hidden', 'true');
@@ -103,6 +104,7 @@ export default {
         return;
       }
       const c = counts(snap);
+      const recovery = recoveryText(snap);
       const p = pace.read(snap);
       const active = ACTIVE.has(snap.state);
       const paused = PAUSED.has(snap.state);
@@ -113,17 +115,17 @@ export default {
       const lanes = Array.isArray(cfg.lanes) && cfg.lanes.length ? cfg.lanes : null;
       const prog = snap.progress || {};
       const headHtml = `<p class="muted small">${esc(veh?.name || cfg.sourceRoot || '')} · ${esc(CODEC[cfg.codec] || cfg.codec || '')} · ${esc((PROFILES.find((x) => x[0] === cfg.profileId) || [])[1] || cfg.profileId || '')}${cfg.qualityLevel ? ` (${esc(cfg.qualityLevel)})` : ''} · ${cfg.outputMode === 'replace' ? 'replacing originals' : 'separate folder'} · verify ${esc(cfg.verifyMode || 'full')}${cfg.autoConvert ? ' · automatic' : ''}</p>
-        <h2 style="font-size:30px;font-weight:250;margin:6px 0 16px">${esc(STATE_TEXT[snap.state] || snap.state)}</h2>`;
+        <h2 style="font-size:30px;font-weight:250;margin:6px 0 16px">${esc(recovery ? (snap.startupRecovering ? 'Recovering the job' : 'A clip needs attention') : STATE_TEXT[snap.state] || snap.state)}</h2>`;
       const statsHtml = `        <div class="enc-stats">
-          <div class="stat"><span class="stat-label">Clips</span><span class="stat-val">${c.done} / ${c.total}</span>${meter(c.total ? (c.done / c.total) * 100 : 0)}</div>
+          <div class="stat"><span class="stat-label">Clips</span><span class="stat-val">${c.done} / ${c.total}</span>${meter(c.fraction * 100)}</div>
           <div class="stat"><span class="stat-label">Speed</span><span class="stat-val">${p.perMin ? `${num(p.perMin, 1)}/min` : '—'}</span><span class="muted tiny">${fin(prog.fps) ? `${num(prog.fps, 1)} fps now` : ''}</span></div>
           <div class="stat"><span class="stat-label">Time left</span><span class="stat-val">${active && !paused ? dur(p.leftMs) : '—'}</span><span class="muted tiny">started ${esc(when(snap.createdAt))}</span></div>
           <div class="stat"><span class="stat-label">Saved</span><span class="stat-val">${bytes(saved)}</span><span class="muted tiny">${src ? `${pct((saved / src) * 100)} of ${bytes(src)}` : ''}</span></div>
           <div class="stat"><span class="stat-label">Working now</span><span class="stat-val">${prog.encodingNow ?? c.working}</span><span class="muted tiny">${prog.waitingOnNode ? `${plural(prog.waitingOnNode, 'clip')} waiting on nodes` : enc?.run?.wh ? `${num(enc.run.wh, 1)} Wh so far${enc.run.nodeWh > 0 ? ` (${num(enc.run.nodeWh, 1)} on nodes)` : ''}` : ''}</span></div>
           ${power?.combined && power.nodes?.length ? `<div class="stat"><span class="stat-label">All servers</span><span class="stat-val">${watts(power.combined.totalW)}</span><span class="muted tiny">${esc([`this ${fin(power.totalW) ? Math.round(power.totalW) : '—'}`, ...power.nodes.map((n) => `${n.name} ${n.online && fin(n.totalW) ? Math.round(n.totalW) : n.online ? '?' : 'off'}`)].join(' · '))}</span></div>` : ''}
-          <div class="stat"><span class="stat-label">Problems</span><span class="stat-val" style="${c.failed ? 'color:var(--bad)' : ''}">${c.failed}</span><span class="muted tiny">${c.skipped ? `${c.skipped} skipped` : ''}</span></div>
+          <div class="stat"><span class="stat-label">Problems</span><span class="stat-val" style="${c.failed ? 'color:var(--bad)' : ''}">${c.failed + (snap.recovery?.action === 'manual-intervention' ? 1 : 0)}</span><span class="muted tiny">${c.skipped ? `${c.skipped} skipped` : ''}</span></div>
         </div>`;
-      const ctrlHtml = `        ${active && !lanes ? `<div class="row" style="margin-top:18px"><span class="small">Conversions at once</span><div class="stepper" role="group" aria-label="Conversions at once"><button class="btn ghost" type="button" data-conc="-1" aria-label="Fewer at once">−</button><output id="conc">${cfg.concurrency || 1}</output><button class="btn ghost" type="button" data-conc="1" aria-label="More at once">+</button></div></div>` : ''}
+      const ctrlHtml = recovery ? `<p class="note warn" role="status">${esc(recovery)}</p>` : `        ${active && !lanes ? `<div class="row" style="margin-top:18px"><span class="small">Conversions at once</span><div class="stepper" role="group" aria-label="Conversions at once"><button class="btn ghost" type="button" data-conc="-1" aria-label="Fewer at once">−</button><output id="conc">${cfg.concurrency || 1}</output><button class="btn ghost" type="button" data-conc="1" aria-label="More at once">+</button></div></div>` : ''}
         ${active && lanes ? `<div class="stack" style="margin-top:18px;gap:8px"><span class="small">Conversions at once, per device</span>${laneSteppers(lanes, true)}</div>` : ''}
         <div class="actions start">
           ${active && !paused ? `<button class="btn" type="button" data-act="pause">${icon('pause')} Pause</button>` : ''}
@@ -135,7 +137,7 @@ export default {
         </div>
         ${snap.error?.code ? `<p class="note bad" style="margin-top:14px">${esc(explain(snap.error))}</p>` : ''}
         ${backupCleanupHtml(snap.backupCleanup, esc, 'backup-cleanup')}`;
-      const shape = JSON.stringify([snap.id, active ? (paused ? 'paused' : 'run') : snap.state, lanes, cfg.concurrency, c.failed > 0, snap.error?.code || '', snap.backupCleanup || null]);
+      const shape = JSON.stringify([snap.id, active ? (paused ? 'paused' : 'run') : snap.state, lanes, cfg.concurrency, c.failed > 0, snap.error?.code || '', recovery, snap.backupCleanup || null]);
       if (shape !== liveShape || !$('#live-ctrl', el)) {
         liveShape = shape;
         el.innerHTML = `<div id="live-head">${headHtml}</div><div id="live-stats">${statsHtml}</div><div id="live-ctrl">${ctrlHtml}</div>`;
@@ -197,7 +199,7 @@ export default {
     // ---------- clips ----------
     function drawClips() {
       const panel = $('#clips-panel', body);
-      const items = snap?.items || [];
+      const items = (snap?.items || []).filter(item => item.kind === 'video');
       panel.hidden = !snap;
       if (!snap) return;
       const c = counts(snap);
@@ -211,9 +213,9 @@ export default {
       };
       const order = { processing: 0, failed: 1, queued: 2, completed: 3, skipped: 4 };
       const shown = [...items].sort((a, b) => (order[a.state] ?? 5) - (order[b.state] ?? 5)).slice(0, 200);
-      box.innerHTML = shown.length ? `<table class="tbl stack-sm"><thead><tr><th>Clip</th><th>State</th><th>Size</th></tr></thead><tbody>${shown.map((i) => `<tr><td data-label="Clip">${esc(i.relativePath || i.id)}${i.kind === 'asset' ? ' <span class="muted tiny">(event file)</span>' : ''}</td>
+      box.innerHTML = shown.length ? `<table class="tbl stack-sm"><thead><tr><th>Clip</th><th>State</th><th>Size</th></tr></thead><tbody>${shown.map((i) => `<tr><td data-label="Clip">${esc(i.relativePath || i.id)}</td>
         <td data-label="State"><span class="chip ${i.state === 'completed' ? 'green' : i.state === 'failed' ? 'red' : i.state === 'processing' ? 'teal' : ''}">${esc(ITEM_TEXT[i.state] || i.state)}</span>${i.resultCode && i.state !== 'completed' ? ` <span class="muted tiny">${esc(String(i.resultCode).replace(/[_-]+/g, ' '))}</span>` : ''}${i.state === 'completed' && i.offTarget ? ` <span class="muted tiny">kept: ${esc(i.offTarget.savedPercent)}% smaller (target ${esc(i.offTarget.targetPercent)}%)</span>` : ''}${whyBox(i)}</td>
-        <td data-label="Size" class="mono small">${bytes(i.sourceBytes)}${fin(i.outputBytes) ? ` → ${bytes(i.outputBytes)}` : ''}</td></tr>`).join('')}</tbody></table>${snap.itemsTruncated ? `<p class="muted tiny" style="padding:8px 12px">Showing ${shown.length} of ${snap.itemCount} clips.</p>` : ''}` : '<p class="muted" style="padding:12px">Finding clips…</p>';
+        <td data-label="Size" class="mono small">${bytes(i.sourceBytes)}${fin(i.outputBytes) ? ` → ${bytes(i.outputBytes)}` : ''}</td></tr>`).join('')}</tbody></table>${snap.itemsTruncated ? `<p class="muted tiny" style="padding:8px 12px">Showing ${shown.length} of ${c.total} clips.</p>` : ''}` : '<p class="muted" style="padding:12px">Finding clips…</p>';
       box.scrollTop = top;
       const t = snap.timings?.totalMs;
       if (t && snap.timings.files) {
