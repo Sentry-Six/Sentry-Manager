@@ -231,6 +231,17 @@ fn vendor_name(v: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn display_only_driver(driver: Option<&str>) -> bool {
+    let name = driver.unwrap_or("").to_ascii_lowercase();
+    matches!(name.as_str(), "faux_driver" | "vgem" | "vkms" | "simpledrm" | "simple-framebuffer" | "bochs-drm" | "vesa-framebuffer" | "efi-framebuffer")
+        || name.contains("d3d12")
+}
+
+pub(crate) fn drm_driver(device: &Path) -> Option<String> {
+    std::fs::read_link(device.join("driver")).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .or_else(|| read_sys(device.join("uevent"))?.lines().find_map(|s| s.strip_prefix("DRIVER=").map(str::to_owned)))
+}
+
 fn read_sys(p: impl AsRef<Path>) -> Option<String> {
     std::fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).trim().to_string())
 }
@@ -309,7 +320,8 @@ pub fn detect_gpus(o: &DetectOptions, run_impl: &Runner) -> Value {
         if vendor.is_none() && !is_passed {
             continue;
         }
-        let driver_name = std::fs::read_link(o.sys_drm.join(&node).join("device/driver")).ok().map(|l| basename(&l.to_string_lossy()));
+        let driver_name = drm_driver(&o.sys_drm.join(&node).join("device"));
+        if display_only_driver(driver_name.as_deref()) { continue; }
         let mut entry = json!({
             "node": format!("/dev/dri/{node}"), "vendor": vendor,
             "vendorName": vendor.and_then(vendor_name).map(str::to_string).or(vendor_id.clone().filter(|s| !s.is_empty())).unwrap_or_else(|| "unknown".into()),
@@ -332,9 +344,7 @@ pub fn detect_gpus(o: &DetectOptions, run_impl: &Runner) -> Value {
             // Windows (WSL): a render node backed by Microsoft's D3D12 bridge
             let bridge = re!(r"(?i)d3d12").is(driver.as_deref().unwrap_or("")) || (wsl && driver.is_none());
             if vendor.is_none() && bridge {
-                entry["virtual"] = json!(true);
-                entry["name"] = json!("Windows (WSL) graphics bridge");
-                entry["encodes"] = Value::Null;
+                continue;
             }
         }
         gpus.push(entry);
@@ -490,18 +500,33 @@ mod tests {
 
     const SMI: &str = "NVIDIA GeForce RTX 4070 Ti, 617.42\n";
 
+    #[test]
+    fn alpha50_display_only_render_nodes_are_absent_even_without_dxg() {
+        let (dir, o) = fake_host(false);
+        let device = dir.join("drm/renderD128/device");
+        std::fs::create_dir(&device).unwrap();
+        for driver in ["faux_driver", "vgem", "vkms", "simpledrm", "simple-framebuffer", "d3d12"] {
+            std::os::unix::fs::symlink(driver, device.join("driver")).unwrap();
+            assert_eq!(detect_gpus(&o, &runner(fail(), fail()))["gpus"], json!([]), "{driver}");
+            std::fs::remove_file(device.join("driver")).unwrap();
+            std::fs::write(device.join("uevent"), format!("DRIVER={driver}\n")).unwrap();
+            assert_eq!(detect_gpus(&o, &runner(fail(), fail()))["gpus"], json!([]), "{driver} via uevent");
+            std::fs::remove_file(device.join("uevent")).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     // test/gpu.test.js
     #[test]
     fn wsl_bridge_and_hints() {
         let (dir, o) = fake_host(true);
         let out = detect_gpus(&o, &runner(ok("vainfo: Driver version: Mesa Gallium driver 24.0.5 for D3D12 (NVIDIA GeForce RTX 4070 Ti)\nVAProfileH264Main : VAEntrypointVLD\n"), ok(SMI)));
-        assert_eq!(out["gpus"][0]["virtual"], true);
-        assert_eq!(out["gpus"][0]["name"], "Windows (WSL) graphics bridge");
+        assert_eq!(out["gpus"], json!([]));
         assert_eq!(out["hints"], json!([]));
         assert_eq!(out["nvidia"], json!([{ "name": "NVIDIA GeForce RTX 4070 Ti", "driver": "617.42" }]));
         // without a working VA-API driver: still the bridge, no warning
         let out = detect_gpus(&o, &runner(RunResult { code: Some(1), stderr: "vaInitialize failed".into(), ..Default::default() }, ok(SMI)));
-        assert_eq!(out["gpus"][0]["virtual"], true);
+        assert_eq!(out["gpus"], json!([]));
         assert_eq!(out["hints"], json!([]));
         let _ = std::fs::remove_dir_all(dir);
 

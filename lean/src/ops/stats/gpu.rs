@@ -565,7 +565,7 @@ impl GpuProvider {
                 continue; // reported by nvidia-smi
             }
             // WSL's stand-in display device (faux_driver, d3d12): not a real GPU
-            if wsl && (driver.as_deref() == Some("faux_driver") || re!(r"(?i)d3d12").is(driver.as_deref().unwrap_or(""))) {
+            if crate::ops::gpu::display_only_driver(driver.as_deref()) {
                 continue;
             }
             // display-only devices (server BMC graphics, simpledrm) have no render node

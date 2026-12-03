@@ -557,6 +557,7 @@ pub struct Share {
     inner: Mutex<Inner>,
     /// one mount or check at a time (share.js queue)
     work: Mutex<()>,
+    initial_check: std::sync::Once,
     /// a probe of the share (listing, free space, write test) still running: one at a time,
     /// so a hung mount leaves at most one thread stuck on it (a new mount starts afresh: a
     /// probe stuck on the old one does not hold it up)
@@ -581,6 +582,7 @@ impl Share {
             ctx,
             inner: Mutex::new(Inner { st: ShareState::default(), mounted_by_us: false, failures: 0, next_mount_at: 0.0, backoff_ms: CHECK_INTERVAL_MS, read_only_now: false }),
             work: Mutex::new(()),
+            initial_check: std::sync::Once::new(),
             probe: Mutex::new(Arc::new(AtomicBool::new(false))),
             stopped: AtomicBool::new(false),
             events,
@@ -603,7 +605,7 @@ impl Share {
     pub fn start(self: &Arc<Self>) {
         let me = self.clone();
         std::thread::spawn(move || {
-            me.ensure(true);
+            me.ensure_initial();
             loop {
                 for _ in 0..(CHECK_INTERVAL_MS as u64 / 250) {
                     if me.stopped.load(Ordering::Relaxed) {
@@ -614,6 +616,15 @@ impl Share {
                 me.ensure(false);
             }
         });
+    }
+
+    fn ensure_initial(&self) {
+        self.initial_check.call_once(|| { self.ensure(true); });
+    }
+
+    pub fn ready_for_scan(&self) -> bool {
+        self.ensure_initial();
+        self.is_healthy()
     }
 
     fn current_mount(&self) -> Option<Mount> {

@@ -258,7 +258,7 @@ impl App {
 
     fn scan_with(self: &Arc<Self>, vid: &str, light: bool, share_answer: bool) -> Res<VehicleState> {
         let v = self.vehicle(vid).ok_or_else(|| Fail::new(404, "No such vehicle."))?;
-        if self.vehicles.share(vid).is_some_and(|s| !s.is_healthy()) {
+        if self.vehicles.share(vid).is_some_and(|s| !s.ready_for_scan()) {
             return Err(Fail::new(503, format!("{}: the share is not available.", v.name)));
         }
         let lock = self.footage.scan_lock(vid);
@@ -266,7 +266,7 @@ impl App {
         let _one = lock.running.lock().unwrap();
         // (the vehicle as it is now: its footage source, and its share, may have changed while this waited)
         let v = self.vehicle(vid).ok_or_else(|| Fail::new(404, "No such vehicle."))?;
-        if self.vehicles.share(vid).is_some_and(|s| !s.is_healthy()) {
+        if self.vehicles.share(vid).is_some_and(|s| !s.ready_for_scan()) {
             return Err(Fail::new(503, format!("{}: the share is not available.", v.name)));
         }
         let key = v.source_key();
