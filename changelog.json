@@ -1,8 +1,72 @@
 {
   "versions": [
     {
-      "version": "2026.12-folder-card-2",
+      "version": "2026.12-alpha-safety",
       "build": "next",
+      "date": "2026-12-03",
+      "title": "Safer converting, ready for testers",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Converting checks each original and its smaller copy by their content before the original is let go, and keeps every file when anything doesn’t match."
+        },
+        {
+          "type": "fix",
+          "description": "On drives that support it, the smaller copy takes the clip’s place in one step, so a clip that arrives at the same moment is never overwritten."
+        },
+        {
+          "type": "fix",
+          "description": "A restart never clears another job’s recovery files, and setting a job aside stops it first."
+        },
+        {
+          "type": "fix",
+          "description": "Clips with sound or other tracks are kept as recorded instead of losing those tracks."
+        },
+        {
+          "type": "fix",
+          "description": "A converted clip keeps its owner and permissions; if it can’t, the original is kept."
+        },
+        {
+          "type": "fix",
+          "description": "Converting pauses when the app’s data folder is almost full."
+        },
+        {
+          "type": "fix",
+          "description": "Windows Docker Desktop: a clip open in another program is retried later instead of stopping the run, and folders the app can’t replace say so plainly."
+        },
+        {
+          "type": "improvement",
+          "description": "A clip that needs attention is shown as a problem with the right actions, in every look."
+        },
+        {
+          "type": "improvement",
+          "description": "Read-only footage can be converted into a separate folder."
+        },
+        {
+          "type": "improvement",
+          "description": "How to fix gives commands that work, Windows folder steps on Docker Desktop, and lists up to 500 folders."
+        },
+        {
+          "type": "fix",
+          "description": "Aurora and Daylight count only videos, no longer show 100% for a run that converted nothing, and Aurora fits on phones."
+        },
+        {
+          "type": "fix",
+          "description": "A full footage drive is reported as full, and no display-only device is listed as a GPU."
+        },
+        {
+          "type": "improvement",
+          "description": "Install files and guides point to the Sentry Six image."
+        },
+        {
+          "type": "improvement",
+          "description": "Error reports are off in this build until our own receiver is set up."
+        }
+      ]
+    },
+    {
+      "version": "2026.12-folder-card-2",
+      "build": 42,
       "date": "2026-12-02",
       "title": "Folder warning fixes",
       "changes": [
