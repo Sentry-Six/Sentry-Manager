@@ -178,6 +178,10 @@ pub trait Ctx: Send + Sync {
     fn busy_paths(&self) -> HashSet<PathBuf> {
         HashSet::new()
     }
+    /// A test/local core can have no Encoder. A production runtime whose ownership
+    /// cannot be read refuses the operation.
+    fn bin_converter(&self) -> Result<Option<Arc<crate::converter::staging::Tx>>, String> { Ok(None) }
+
     /// The supervisor's mounter (None: an SMB vehicle cannot be mounted here).
     fn mounter(&self) -> Option<Arc<dyn Mounter>> {
         None

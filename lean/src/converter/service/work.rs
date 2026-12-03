@@ -1205,6 +1205,8 @@ impl Service {
 
     /// processAsset (also a video kept because converting saves nothing)
     pub fn process_asset(&self, rt: &Arc<Runtime>, item_v: &Value, codes: (&str, &str)) -> SResult<()> {
+        let source_name = item_v["sourcePath"].as_str().ok_or_else(|| service_error("SOURCE_MISSING"))?;
+        let _source_hold = self.0.o.staging.hold(&[source_name]);
         let item = Item_ { v: item_v.clone() };
         let id = item.s("id");
         let m = rt.manifest();
@@ -1314,6 +1316,8 @@ impl Service {
 
     /// processVideoOnceChecked
     fn process_video_once(&self, rt: &Arc<Runtime>, item_v: &Value, lane: Option<&lanes::Lane>) -> SResult<()> {
+        let source_name = item_v["sourcePath"].as_str().ok_or_else(|| service_error("SOURCE_MISSING"))?;
+        let _source_hold = self.0.o.staging.hold(&[source_name]);
         let item = Item_ { v: item_v.clone() };
         let id = item.s("id");
         let signal = rt.signal();
