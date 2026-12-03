@@ -285,7 +285,7 @@ async function security(box) {
     body += `<dt>certificate SHA-256</dt><dd class="mono small">${fp(tls.certificate?.fingerprint)}</dd><dt>valid until</dt><dd>${esc(tls.certificate?.validTo || '?')} (renews by itself)</dd>
       <dt>covers</dt><dd class="mono small">${esc((tls.hostnames || []).join(', '))}</dd><dt>certificate authority</dt><dd>valid until ${esc(tls.ca?.validTo || '?')} · <span class="mono small">${fp(tls.ca?.fingerprint)}</span></dd></dl>
       ${covered ? '' : `<div class="note amber small">You opened this page as <b>${esc(host)}</b>, which the certificate does not cover. <button class="btn sm" type="button" id="sec-add" data-host="${esc(host)}">Add ${esc(host)}</button></div>`}
-      <p class="small muted">Every device shows the browser's certificate warning once. To avoid it, install the certificate authority on the device (compare its fingerprint first). It can only vouch for local names and private addresses.</p>
+      <p class="small muted">Every device shows the browser's certificate warning, again after a few days or a browser restart. To avoid it, install the certificate authority on the device (compare its fingerprint first). It can only vouch for local names and private addresses.</p>
       <details class="more"><summary>How to install the certificate authority</summary><ul class="small">
         <li><b>iPhone / iPad:</b> open the download in Safari, install it in Settings › General › VPN &amp; Device Management, then turn on full trust in Settings › General › About › Certificate Trust Settings.</li>
         <li><b>Android:</b> Settings › Security › Encryption &amp; credentials › Install a certificate › CA certificate.</li>
