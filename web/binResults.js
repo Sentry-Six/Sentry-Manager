@@ -72,8 +72,17 @@ export function policyResult(result, bytes) {
   return parts.join(' ');
 }
 
+export function deleteVerification(results) {
+  const checks = [];
+  for (const [key, method] of [['metadata', 'metadata'], ['sha256', 'SHA-256']]) {
+    const count = results.reduce((sum, result) => sum + Number(result.verification?.[key] || 0), 0);
+    if (count) checks.push(`${number(count)} file${count === 1 ? '' : 's'} using ${method}`);
+  }
+  return checks.length ? ' Verified ' + checks.join(' and ') + '.' : '';
+}
+
 export function emptyResult(out, bytes) {
-  return `${number(out.deleted)} items deleted. ${bytes(out.bytes)} of files removed. ${number(out.failed)} failed. ${number(out.remaining)} remaining.${out.error ? ' ' + out.error : ''}`;
+  return `${number(out.deleted)} items deleted. ${bytes(out.bytes)} of files removed. ${number(out.failed)} failed. ${number(out.remaining)} remaining.${deleteVerification([out])}${out.error ? ' ' + out.error : ''}`;
 }
 
 export function describeRows(container, items) {
@@ -100,6 +109,12 @@ export function describeRows(container, items) {
         details.append(entry);
       }
       note.append(details);
+      const pending = (item.files || []).filter(f => f.proofPending).length;
+      if (pending) {
+        const status = document.createElement('div');
+        status.textContent = `Waiting for SHA-256 on ${number(pending)} file${pending === 1 ? '' : 's'}. Delete forever checks metadata for each file still waiting.`;
+        note.append(status);
+      }
     } else if (item.binDays) {
       note.textContent = `${item.scheduled ? 'Scheduled cleanup' : 'Running cleanup manually'} can permanently delete this item after ${number(item.binDays)} days.`;
     } else { note.textContent = 'Automatic expiry is off.'; }

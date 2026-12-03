@@ -1,4 +1,4 @@
-import { describeRows, readOnlyBin, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
+import { describeRows, deleteVerification, readOnlyBin, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 // Recycle Bin: restore, delete forever or empty, per vehicle or for all of them.
 import { h, ico, api, app, car, size, count, stampFull, toast, ask, act, segs, onSegs, pill, loadCars, debounce, blank, paint, liveDraw } from '../core.js';
 
@@ -66,7 +66,7 @@ export default {
       if (e.target.closest('[data-restore]')) { await act(e.target.closest('button'), () => restore([id])); return; }
       if (e.target.closest('[data-del]')) {
         if (!(await ask({ title: 'Delete forever?', body: `<p><b>${h(item.label)}</b> (${size(item.bytes)}) is deleted from the share for good. This cannot be undone.</p>`, yes: 'Delete forever', danger: true }))) return;
-        await act(null, async () => { await api(`/api/bin/${encodeURIComponent(id)}/delete`, { body: { confirm: true } }); toast('Deleted.'); });
+        await act(null, async () => { const result = await api(`/api/bin/${encodeURIComponent(id)}/delete`, { body: { confirm: true } }); toast('Deleted.' + deleteVerification([result])); });
         await loadCars().catch(() => {});
         await load();
       }

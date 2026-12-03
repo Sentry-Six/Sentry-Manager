@@ -1,4 +1,4 @@
-import { describeRows, restoreItem, restoreResult } from '/web/binResults.js';
+import { describeRows, deleteVerification, restoreItem, restoreResult } from '/web/binResults.js';
 import { ownedRender, scope } from '../core.js';
 import { esc, act, sheet } from '../core.js';
 import { binNote, expiresIn } from '../bin.js';
@@ -65,6 +65,7 @@ async function renderPage(el, ctx) {
     let completed = 0;
     const failures = [];
     const restores = [];
+    const deletes = [];
     try {
       for (const id of ids) {
         if (!active()) break;
@@ -76,6 +77,7 @@ async function renderPage(el, ctx) {
             : await api('/api/bin/' + encodeURIComponent(id) + '/delete', { body: { confirm: true }, signal: controller.signal });
           if (!active()) break;
           if (action === 'restore') restores.push(result);
+          else deletes.push(result);
           if (!result.remaining && !result.conflicts && !result.failed && !result.missing) {
             completed++;
             items = items.filter((item) => item.id !== id);
@@ -99,7 +101,7 @@ async function renderPage(el, ctx) {
         }
         if (valid()) {
           busy = false;
-          outcome = action === 'restore' ? restoreResult(restores).text : `Deleted ${completed} of ${ids.length} items.`;
+          outcome = action === 'restore' ? restoreResult(restores).text : `Deleted ${completed} of ${ids.length} items.` + deleteVerification(deletes);
           if (failures.length) outcome += ' Stopped: ' + failures.join('. ');
           draw();
           toast(outcome, failures.length > 0 || restores.some(r => r.remaining));

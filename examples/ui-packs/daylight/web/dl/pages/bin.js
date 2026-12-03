@@ -1,4 +1,4 @@
-import { describeRows, readOnlyBin, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
+import { describeRows, deleteVerification, readOnlyBin, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 // Recycle Bin: footage moved out of the way. Restore it, or delete it for good.
 
 import { api, esc, enc, icon, bytes, plural, when, emptyState, confirmDialog, toast, fail, busy, chip, CATEGORY, liveDraw } from '../core.js';
@@ -57,7 +57,7 @@ export async function render(ctx) {
         await busy(e.currentTarget, async () => {
           try {
             const result = await api(`/api/bin/${enc(item.id)}/delete`, { body: { confirm: true } });
-            toast(`Deleted. ${bytes(result.bytes)} of files removed.`, { kind: 'good' });
+            toast(`Deleted. ${bytes(result.bytes)} of files removed.` + deleteVerification([result]), { kind: 'good' });
           } catch (err) { fail(err); }
         });
         await loadVehicles().catch(() => {});

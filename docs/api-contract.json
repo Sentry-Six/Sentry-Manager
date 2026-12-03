@@ -2697,7 +2697,7 @@
         "horizon",
         "sentry-six"
       ],
-      "contract": "Each item includes held, locations, binDays and scheduled. File entries expose location and optional conflict, claimRel, restoreTo and copyTo paths."
+      "contract": "Each item includes held, locations, binDays and scheduled. File entries expose location, optional conflict, claimRel, restoreTo and copyTo paths, and proofPending while an unstable-inode member awaits its landed SHA-256."
     },
     {
       "method": "POST",
@@ -2740,7 +2740,7 @@
         "flux",
         "horizon"
       ],
-      "contract": "Requires confirm=true. bytes counts logical file bytes removed. Storage or file identity uncertainty holds the item."
+      "contract": "Requires confirm=true. bytes counts logical file bytes removed. verification.metadata and verification.sha256 count removed files checked by each method. A pending content proof permits a metadata-checked manual deletion. Storage or file identity uncertainty holds the item."
     },
     {
       "method": "POST",
@@ -2761,7 +2761,7 @@
         "flux",
         "horizon"
       ],
-      "contract": "Requires confirm=true and ids of the displayed items. A changed selection returns 409. Returns deleted, failed, remaining, bytes and error. Stops at the first failure."
+      "contract": "Requires confirm=true and ids of the displayed items. A changed selection returns 409. Returns deleted, failed, remaining, bytes, verification method counts and error. Stops at the first failure."
     },
     {
       "method": "GET",

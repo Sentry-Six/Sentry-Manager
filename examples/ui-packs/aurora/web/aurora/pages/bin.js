@@ -1,4 +1,4 @@
-import { describeRows, readOnlyBin, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
+import { describeRows, deleteVerification, readOnlyBin, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 // Recycle Bin: restore, delete forever, empty, per vehicle.
 
 import { $, esc, icon, api, state, bytes, plural, whenFull, toast, confirmDialog, empty, loadVehicles, store } from '../core.js';
@@ -62,8 +62,8 @@ export default {
       } else if (e.target.closest('[data-delete]')) {
         if (!(await confirmDialog({ title: 'Delete forever?', body: `<p><b>${esc(item.label)}</b> (${bytes(item.bytes)}) will be deleted from the share. This can’t be undone.</p>`, ok: 'Delete forever', danger: true }))) return;
         try {
-          await api(`/api/bin/${encodeURIComponent(item.id)}/delete`, { body: { confirm: true } });
-          toast('Deleted.');
+          const result = await api(`/api/bin/${encodeURIComponent(item.id)}/delete`, { body: { confirm: true } });
+          toast('Deleted.' + deleteVerification([result]));
         } catch (err) { toast(err.message, 'bad'); }
       } else return;
       await loadVehicles().catch(() => {});

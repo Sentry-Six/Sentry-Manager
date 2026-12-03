@@ -1921,7 +1921,7 @@
   }
 
   pages.bin = async () => {
-    const { describeRows, readOnlyBin, restoreItem, restoreResult, emptyResult } = await import('/web/binResults.js');
+    const { describeRows, deleteVerification, readOnlyBin, restoreItem, restoreResult, emptyResult } = await import('/web/binResults.js');
     const v = current();
     const { items } = await api(`/api/bin${v ? `?vehicle=${encodeURIComponent(v.id)}` : ''}`);
     const total = items.reduce((n, i) => n + i.bytes, 0);
@@ -1951,8 +1951,8 @@
       row.querySelector('[data-delete]').onclick = async () => {
         if (!(await confirmDialog({ title: 'Delete forever?', body: `<p><b>${esc(item.label)}</b> (${bytes(item.bytes)}) will be permanently deleted from the share. This cannot be undone.</p>`, ok: 'Delete forever', danger: true }))) return;
         try {
-          await api(`/api/bin/${encodeURIComponent(id)}/delete`, { body: { confirm: true } });
-          toast('Deleted.');
+          const result = await api(`/api/bin/${encodeURIComponent(id)}/delete`, { body: { confirm: true } });
+          toast('Deleted.' + deleteVerification([result]));
         } catch (err) {
           toast(err.message, true);
         }
