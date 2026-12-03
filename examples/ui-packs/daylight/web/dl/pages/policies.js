@@ -1,3 +1,4 @@
+import { policyResult } from '/web/binResults.js';
 // Cleanup rules (retention policies): how long to keep each kind of footage.
 
 // Per car (Encoding per vehicle) is its sub-tab (Cleanup rules | Per car, web/subTabs.js): #/policies/<tab>,
@@ -39,7 +40,7 @@ async function renderRetention(ctx) {
           <label class="field"><span>Empty the Recycle Bin after</span><input class="input" type="number" inputmode="numeric" min="1" max="365" name="binDays" value="${esc(policy.binDays ?? '')}" placeholder="Never"><span class="hint">Days in the bin before it is deleted for good. Empty: only when you empty it.</span></label>
           <label class="field"><span>Keep the footage under</span><input class="input" type="number" inputmode="decimal" min="1" step="any" name="maxGB" value="${esc(policy.maxGB ?? '')}" placeholder="No limit"><span class="hint">GB. Past it, the oldest recordings move to the Recycle Bin (protected ones stay).</span></label></div>
         <div class="note ${preview.recordings ? 'note-warn' : 'note-good'}">${icon(preview.recordings ? 'info' : 'checkCircle')}<span>${preview.recordings ? `With these rules, the next run moves <b>${plural(preview.recordings, 'recording')}</b> (${bytes(preview.bytes)}) to the Recycle Bin.` : 'With these rules, nothing would be moved right now.'}
-          ${policy.lastRunAt ? `<br><span class="muted small">Last run ${esc(when(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} kept`}.</span>` : ''}</span></div>
+          ${policy.lastRunAt ? `<br><span class="muted small">Last run ${esc(when(policy.lastRunAt))}: ${esc(policyResult(policy.lastResult, bytes))}.</span>` : ''}</span></div>
         <div class="row"><button class="btn btn-primary" type="submit">Save rules</button><button class="btn" type="button" id="run">${icon('play')} Run now</button></div>
       </form></div>`;
     wire();
@@ -83,10 +84,10 @@ async function renderRetention(ctx) {
       try {
         await save();
         draw();
-        if (!preview.recordings) return toast('Nothing needs moving right now.');
-        if (!(await confirmDialog({ title: 'Run the rules now?', body: `<p>${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>`, ok: 'Run now' }))) return undefined;
-        const out = await api(`/api/vehicles/${enc(v.id)}/policy/run`, { body: {} });
-        toast(`${plural(out.moved?.length ?? 0, 'recording')} moved to the Recycle Bin.`, { kind: 'good' });
+        if (!preview.recordings && !preview.permanentDeletes) return toast('Nothing needs moving right now.');
+        if (!(await confirmDialog({ title: 'Run the rules now?', body: `<p>${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) will move to the Recycle Bin. This run can also permanently delete ${Number(preview.permanentDeletes || 0)} eligible bin items.</p>`, ok: 'Run now' }))) return undefined;
+        const out = await api(`/api/vehicles/${enc(v.id)}/policy/run`, { body: { expect: policy } });
+        toast(policyResult(out.lastResult, bytes), { kind: 'good' });
         ({ policy, preview } = await api(`/api/vehicles/${enc(v.id)}/policy`));
         draw();
       } catch (err) { fail(err); }

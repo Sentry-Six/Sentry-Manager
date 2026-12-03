@@ -1,3 +1,4 @@
+import { policyResult } from '/web/binResults.js';
 // Policies: how long each kind of recording stays before the policy moves it
 // to the Recycle Bin (protected ones always stay); the bin can empty itself after some days.
 
@@ -32,7 +33,7 @@ const retention = {
       const el = $('#pol-note', body);
       if (!el) return;
       el.className = `note ${preview.recordings ? 'warn' : 'ok'}`;
-      el.innerHTML = `${preview.recordings ? `With these settings the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : 'With these settings nothing would move right now.'}${policy.lastRunAt ? `<br>Last run ${esc(whenFull(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.` : ''}`;
+      el.innerHTML = `${preview.recordings ? `With these settings the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : 'With these settings nothing would move right now.'}${policy.lastRunAt ? `<br>Last run ${esc(whenFull(policy.lastRunAt))}: ${esc(policyResult(policy.lastResult, bytes))}.` : ''}`;
     }
     function draw({ policy, preview }) {
       body.innerHTML = `<form id="pol" class="stack" novalidate>
@@ -74,10 +75,10 @@ const retention = {
       try {
         const saved = await api(url, { method: 'PUT', body: read() });
         note(saved);
-        if (!saved.preview.recordings) { toast('Nothing to move right now.'); return; }
-        if (!(await confirmDialog({ title: 'Run the policy now?', body: `<p>${plural(saved.preview.recordings, 'recording')} (${bytes(saved.preview.bytes)}) move to the Recycle Bin. You can restore them from there.</p>`, ok: 'Run now' }))) return;
-        const out = await api(`${url}/run`, { body: {} });
-        toast(`${plural(out.moved?.length ?? out.moved ?? 0, 'recording')} moved to the Recycle Bin.`);
+        if (!saved.preview.recordings && !saved.preview.permanentDeletes) { toast('Nothing to move right now.'); return; }
+        if (!(await confirmDialog({ title: 'Run the policy now?', body: `<p>${plural(saved.preview.recordings, 'recording')} (${bytes(saved.preview.bytes)}) move to the Recycle Bin. This run can also permanently delete ${Number(saved.preview.permanentDeletes || 0)} eligible bin items.</p>`, ok: 'Run now' }))) return;
+        const out = await api(`${url}/run`, { body: { expect: saved.policy } });
+        toast(policyResult(out.lastResult, bytes));
         await load(false);
       } catch (err) { toast(err.message, 'bad'); }
     });

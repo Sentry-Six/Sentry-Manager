@@ -1517,15 +1517,15 @@
     const ok = await confirmDialog({
       title: through ? 'Delete through this date?' : 'Delete this day?',
       body: `<p>${plural(preview.recordings, 'recording')} from ${what}${scope}, ${bytes(preview.bytes)}${through && preview.days > 1 ? ` over ${plural(preview.days, 'day')}` : ''}, move to the Recycle Bin.</p>
-        <p>Nothing is deleted for good until you empty the Recycle Bin; you can restore it until then.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay${preview.protected === 1 ? 's' : ''}.` : ''}</p>${canWithHtml(preview.can, through)}`,
+        <p>You can restore it until permanent deletion by you or a cleanup rule.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay${preview.protected === 1 ? 's' : ''}.` : ''}</p>${canWithHtml(preview.can, through)}`,
       ok: through ? 'Delete through this date' : 'Delete this day',
       danger: true
     });
     if (!ok) return;
     const withCan = withCanChecked();
     try {
-      const out = await api(`/api/vehicles/${v.id}/trash-days`, { body: { ...body, ...(withCan ? { withCan: true } : {}) } });
-      toast(`Moving ${plural(out.recordings, 'recording')} (${bytes(out.bytes)}) to the Recycle Bin${withCan ? ', and deleting its CAN data' : ''}. Jobs shows the progress.`);
+      const out = await api(`/api/vehicles/${v.id}/trash-days`, { body: { waitForResult: true, ...body, ...(withCan ? { withCan: true } : {}) } });
+      toast((await import('/web/binResults.js')).showMove(out) + (out.can?.skip ? ` CAN data: ${out.can.skip}.` : ''));
       f.selected.clear();
     } catch (err) {
       toast(err.message, true);
@@ -1610,16 +1610,15 @@
     const can = await api(`/api/vehicles/${v.id}/trash-preview`, { body: { ids } }).then((x) => x.can, () => null);
     const ok = await confirmDialog({
       title: `Move ${plural(ids.length, 'recording')} to the Recycle Bin?`,
-      body: `<p>${bytes(total)} moves to the Recycle Bin on the same share. Nothing is deleted: restore it any time, or delete it forever from the Recycle Bin.</p>${recs.some((r) => r.protected) ? '<p>Protected recordings are skipped.</p>' : ''}${canWithHtml(can, false)}`,
+      body: `<p>${bytes(total)} moves to the Recycle Bin on the same share. You can restore it until it is deleted manually or by a cleanup rule.</p>${recs.some((r) => r.protected) ? '<p>Protected recordings are skipped.</p>' : ''}${canWithHtml(can, false)}`,
       ok: 'Move to trash'
     });
     if (!ok) return;
     const withCan = withCanChecked();
     try {
       const out = await api(`/api/vehicles/${v.id}/trash`, { body: { ids, ...(withCan ? { withCan: true } : {}) } });
-      const why = out.skipped.length ? ` ${out.skipped.length} skipped (${[...new Set(out.skipped.map((s) => s.reason))].join(', ')}).` : '';
       const canWhy = !out.can ? '' : out.can.skip ? ` Its CAN data was not deleted: ${out.can.skip}.` : ` ${plural(out.can.removed, 'CAN log')} deleted${out.can.pending ? ` (${out.can.pending} still arriving stay)` : ''}.`;
-      toast(`${plural(out.moved.length, 'recording')} moved to the Recycle Bin (${bytes(out.bytes)}).${why}${canWhy}`, out.skipped.length > 0 && !out.moved.length);
+      toast((await import('/web/binResults.js')).showMove(out) + `${canWhy}`, out.skipped.length > 0 && !out.moved.length);
       ids.forEach((id) => state.footage.selected.delete(id));
     } catch (err) {
       toast(err.message, true);
@@ -1803,6 +1802,7 @@
   const POLICY_TABS = [['retention', 'Policies'], ['per-car', 'Per car']];
   let policiesTab = 'retention';
   pages.policies = async (sub) => {
+    const { policyResult } = await import('/web/binResults.js');
     const seq = renderSeq;
     const [{ pickSubTab, subTabsHtml }, { makeFormReadOnly }] = await Promise.all([import('/web/subTabs.js'), import('/web/readOnlyForm.js')]);
     if (seq !== renderSeq) return;
@@ -1828,7 +1828,7 @@
           <label class="field">Empty the Recycle Bin after (days)<input class="input" type="number" min="1" max="365" name="binDays" value="${policy.binDays ?? ''}" placeholder="never: you empty it"></label>
           <label class="field">Keep the footage under (GB)<input class="input" type="number" min="1" step="any" name="maxGB" value="${policy.maxGB ?? ''}" placeholder="no limit"></label></div>
         <div class="note${preview.recordings ? ' amber' : ''}">${preview.recordings ? `With these settings, the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : 'With these settings, nothing would be moved right now.'}
-          ${policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.` : ''}</div>
+          ${policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${esc(policyResult(policy.lastResult, bytes))}.` : ''}</div>
         <div class="form-actions"><button class="btn" type="button" id="pol-run">Run now</button><button class="btn solid" type="submit">Save policy</button></div>
       </form></div>`;
     page.innerHTML = html;
@@ -1855,10 +1855,10 @@
       try {
         await api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body: read() });
         const p = await api(`/api/vehicles/${v.id}/policy`);
-        if (!p.preview.recordings) return toast('Nothing to move right now.');
-        if (!(await confirmDialog({ title: 'Run the policy now?', body: `<p>${plural(p.preview.recordings, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>`, ok: 'Run now' }))) return;
-        const out = await api(`/api/vehicles/${v.id}/policy/run`, { body: {} });
-        toast(`${plural(out.moved.length, 'recording')} moved to the Recycle Bin.`);
+        if (!p.preview.recordings && !p.preview.permanentDeletes) return toast('Nothing to move right now.');
+        if (!(await confirmDialog({ title: 'Run the policy now?', body: `<p>${plural(p.preview.recordings, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. This run can also permanently delete ${Number(p.preview.permanentDeletes || 0)} eligible bin items.</p>`, ok: 'Run now' }))) return;
+        const out = await api(`/api/vehicles/${v.id}/policy/run`, { body: { expect: p.policy } });
+        toast(policyResult(out.lastResult, bytes));
         render();
       } catch (err) {
         toast(err.message, true);
@@ -1921,25 +1921,26 @@
   }
 
   pages.bin = async () => {
+    const { describeRows, restoreItem, restoreResult, emptyResult } = await import('/web/binResults.js');
     const v = current();
     const { items } = await api(`/api/bin${v ? `?vehicle=${encodeURIComponent(v.id)}` : ''}`);
     const total = items.reduce((n, i) => n + i.bytes, 0);
     page.innerHTML = head('Your archive workspace', 'Recycle Bin', items.length ? '<button class="btn danger" id="bin-empty">Empty Recycle Bin</button>' : '') + pills() + `
-      <div class="note green" style="margin:0 0 20px">Nothing in the Recycle Bin is deleted automatically. Restore puts recordings back exactly where they were; only "Delete forever" and "Empty Recycle Bin" free the space.</div>
+      <div class="note green" style="margin:0 0 20px">Cleanup can permanently delete eligible items after the time set for each vehicle. Restore returns files to Footage.</div>
       <div class="card">${items.length ? `<p class="muted" style="margin-bottom:12px">${plural(items.length, 'item')} · ${bytes(total)}</p>
         <table class="table"><thead><tr><th>Recording</th><th>Size</th><th>Moved</th><th>Why</th><th></th></tr></thead><tbody>
         ${items.map((i) => `<tr data-item="${esc(i.id)}"><td><b>${esc(i.label)}</b><br><span class="muted small">${plural(i.files.length, 'file')}${i.files.some((f) => f.conflict) ? ' · some files could not be restored (name taken)' : ''}</span></td>
           <td class="mono small">${bytes(i.bytes)}</td><td class="small">${when(i.trashedAt)}</td><td class="small">${i.reason === 'policy' ? 'Policy' : 'You'}</td>
           <td class="actions"><button class="btn sm" data-restore>Restore</button><button class="btn sm danger" data-delete>Delete forever</button></td></tr>`).join('')}</tbody></table>`
         : '<p>The Recycle Bin is empty.</p>'}</div>`;
+    describeRows(page, items);
     page.querySelectorAll('[data-item]').forEach((row) => {
       const id = row.dataset.item;
       const item = items.find((i) => i.id === id);
       row.querySelector('[data-restore]').onclick = async () => {
         try {
-          const out = await api(`/api/bin/${encodeURIComponent(id)}/restore`, { body: {} });
-          const why = [out.conflicts ? `${out.conflicts} could not be (a file with that name exists)` : '', out.missing ? `${out.missing} not found in the Recycle Bin` : '', out.failed ? `${out.failed} could not be moved back: ${out.error || 'unknown error'}` : ''].filter(Boolean).join('; ');
-          toast(why ? `Restored ${out.restored} file(s); ${why}.` : 'Restored.', Boolean(why));
+          const outcome = restoreResult([await restoreItem(api, id)]);
+          toast(outcome.text, outcome.bad);
         } catch (err) {
           toast(err.message, true);
         }
@@ -1960,10 +1961,11 @@
     });
     if ($('bin-empty')) {
       $('bin-empty').onclick = async () => {
+        const ids = items.map(item => item.id);
         if (!(await confirmDialog({ title: 'Empty the Recycle Bin?', body: `<p>${plural(items.length, 'item')} (${bytes(total)}) of ${esc(v ? v.name : 'all vehicles')} will be permanently deleted. This cannot be undone.</p>`, ok: 'Empty Recycle Bin', danger: true }))) return;
         try {
-          const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: v?.id || null } });
-          toast(`Deleted ${plural(out.deleted, 'item')} (${bytes(out.bytes)}).`, out.failed > 0);
+          const out = await api('/api/bin/empty', { body: { ids, confirm: true, vehicle: v?.id || null } });
+          toast(emptyResult(out, bytes), out.failed > 0);
         } catch (err) {
           toast(err.message, true);
         }

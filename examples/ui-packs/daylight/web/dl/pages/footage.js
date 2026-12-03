@@ -1,3 +1,4 @@
+import { showMove } from '/web/binResults.js';
 // Footage: a calendar of days with pictures. Tap a day to see what the car
 // recorded, play it, keep it safe (protect) or move it to the Recycle Bin.
 
@@ -67,39 +68,26 @@ export async function moveToBin(v, recs, { ask = true } = {}) {
   const can = ask ? await api(`/api/vehicles/${enc(v.id)}/trash-preview`, { body: { ids: recs.map((r) => r.id) } }).then((x) => x.can, () => null) : null;
   if (ask && !(await confirmDialog({
     title: recs.length === 1 ? 'Move this to the Recycle Bin?' : `Move ${plural(recs.length, 'recording')} to the Recycle Bin?`,
-    body: `<p>${bytes(total)} goes to the Recycle Bin on the same storage. Nothing is deleted: you can put it back any time.</p>${recs.some((r) => r.protected) ? '<p class="muted">Protected recordings stay where they are.</p>' : ''}${canWithHtml(can, false)}`,
+    body: `<p>${bytes(total)} goes to the Recycle Bin on the same storage. You can put it back until it is deleted manually or by a cleanup rule.</p>${recs.some((r) => r.protected) ? '<p class="muted">Protected recordings stay where they are.</p>' : ''}${canWithHtml(can, false)}`,
     ok: 'Move to Recycle Bin'
   }))) return false;
   const withCan = ask && withCanChecked();
   try {
     const out = await api(`/api/vehicles/${enc(v.id)}/trash`, { body: { ids: recs.map((r) => r.id), ...(withCan ? { withCan: true } : {}) } });
-    const skipped = out.skipped?.length ? ` ${plural(out.skipped.length, 'recording')} stayed (${[...new Set(out.skipped.map((s) => (s.reason === 'protected' ? 'protected' : s.reason === 'converting' ? 'being converted' : s.reason)))].join(', ')}).` : '';
-    if (!out.moved?.length) {
-      toast(`Nothing moved.${skipped}`, { kind: 'bad' });
-      return false;
-    }
-    const labels = new Set(recs.filter((r) => out.moved.includes(r.id)).map((r) => `${r.category} ${r.start || ''}`.trim()));
-    toast(`${plural(out.moved.length, 'recording')} moved to the Recycle Bin (${bytes(out.bytes)}).${skipped}${canToast(out.can)}${out.can?.removed ? ' Undo brings back only the footage.' : ''}`, {
+    const summary = showMove(out);
+    if (!out.itemIds?.length) { toast(summary, { kind: 'bad' }); return false; }
+    const mine = [...out.itemIds];
+    toast(summary + canToast(out.can), {
       kind: 'good',
       action: {
         label: 'Undo',
         run: async () => {
           try {
-            const { items } = await api(`/api/bin?vehicle=${enc(v.id)}`);
-            // the newest bin item of each recording just moved (by label: the browser's clock
-            // and the server's trashedAt need not agree)
-            const newest = new Map();
-            for (const i of items) {
-              if (!labels.has(i.label)) continue;
-              const had = newest.get(i.label);
-              if (!had || (i.trashedAt || 0) > (had.trashedAt || 0)) newest.set(i.label, i);
-            }
-            const mine = [...newest.values()];
             let restored = 0, conflicts = 0, missing = 0, failed = 0, error = '', errs = 0, errError = '';
-            for (const i of mine) {
+            for (const id of mine) {
               // each item on its own, so one refused restore doesn't hide the ones that worked
               try {
-                const r = await api(`/api/bin/${enc(i.id)}/restore`, { body: {} });
+                const r = await api(`/api/bin/${enc(id)}/restore`, { body: {} });
                 restored += Number(r?.restored) || 0;
                 conflicts += Number(r?.conflicts) || 0;
                 missing += Number(r?.missing) || 0;
@@ -158,14 +146,14 @@ async function trashDays(v, day, through) {
   const ok = await confirmDialog({
     title: through ? 'Clear out this day and older?' : 'Move this whole day to the Recycle Bin?',
     body: `<p>${plural(preview.recordings, 'recording')} from ${what}${view$.category !== 'all' ? ` (${esc(CATS.find((c) => c[0] === view$.category)?.[1] || '')} only)` : ''}, ${bytes(preview.bytes)}${through && preview.days > 1 ? ` across ${plural(preview.days, 'day')}` : ''}, will move to the Recycle Bin.</p>
-      <p class="muted">You can restore it from there until you empty the Recycle Bin.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} will stay.` : ''}</p>${canWithHtml(preview.can, through)}`,
+      <p class="muted">You can restore it from the Recycle Bin until manual deletion or configured cleanup removes it.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} will stay.` : ''}</p>${canWithHtml(preview.can, through)}`,
     ok: 'Move to Recycle Bin', danger: through
   });
   if (!ok) return false;
   const withCan = withCanChecked();
   try {
-    const out = await api(`/api/vehicles/${enc(v.id)}/trash-days`, { body: { ...body, ...(withCan ? { withCan: true } : {}) } });
-    toast(`Moving ${plural(out.recordings, 'recording')} (${bytes(out.bytes)}) to the Recycle Bin${withCan ? ', and deleting its CAN data' : ''}. Activity shows the progress.`, { kind: 'good', action: { label: 'Open Recycle Bin', run: () => go('#/bin') } });
+    const out = await api(`/api/vehicles/${enc(v.id)}/trash-days`, { body: { waitForResult: true, ...body, ...(withCan ? { withCan: true } : {}) } });
+    toast(showMove(out) + (out.can?.skip ? ` CAN data: ${out.can.skip}.` : ''));
     return true;
   } catch (err) { fail(err); return false; }
 }

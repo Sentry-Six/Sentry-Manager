@@ -1,3 +1,4 @@
+import { describeRows, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 // Recycle Bin: footage moved out of the way. Restore it, or delete it for good.
 
 import { api, esc, enc, icon, bytes, plural, when, emptyState, confirmDialog, toast, fail, busy, chip, CATEGORY, liveDraw } from '../core.js';
@@ -17,34 +18,34 @@ export async function render(ctx) {
     const total = items.reduce((n, i) => n + i.bytes, 0);
     const v = filter ? vehicleById(filter) : null;
     view.innerHTML = `<div class="page">
-      <div class="page-head"><div><h1>Recycle Bin</h1><p class="lede">Nothing in here is deleted on its own. Restore puts footage back exactly where it was.</p></div>
+      <div class="page-head"><div><h1>Recycle Bin</h1><p class="lede">Cleanup can permanently delete eligible items after the time set for each vehicle. Restore returns files to Footage.</p></div>
         <div class="head-actions">${state.vehicles.length > 1 ? vehiclePicker({ allowAll: true, selected: filter || '', id: 'bin-vehicle' }) : ''}</div></div>
       ${items.length ? `<div class="card">
-          <div class="row-between" style="margin-bottom:6px"><div><b>${plural(items.length, 'item')}</b> <span class="muted">· ${bytes(total)} you could free up</span></div>
+          <div class="row-between" style="margin-bottom:6px"><div><b>${plural(items.length, 'item')}</b> <span class="muted">· ${bytes(total)} of files</span></div>
             <button class="btn btn-danger btn-sm" type="button" id="empty">${icon('trash')} Empty Recycle Bin</button></div>
           <ul class="list">${items.map((i) => {
             const cat = CATEGORY[i.category] || CATEGORY.Other;
             const vname = state.vehicles.length > 1 ? vehicleById(i.vehicleId)?.name : '';
             return `<li class="list-item" data-item="${esc(i.id)}"><div class="grow"><b>${esc(cat.word)} · ${esc(i.startAt || i.label)}</b>
-              <div class="row" style="margin-top:6px">${chip(i.reason === 'policy' ? 'Moved by a cleanup rule' : 'Moved by you', i.reason === 'policy' ? 'violet' : 'grey')}<span class="muted small">${esc(vname ? `${vname} · ` : '')}${bytes(i.bytes)} · ${plural(i.files.length, 'file')} · moved ${esc(when(i.trashedAt))}</span></div>
+              <div class="row" style="margin-top:6px">${chip(i.reason === 'encoder-backup' ? 'Encoder original' : i.reason === 'policy' ? 'Moved by a cleanup rule' : i.reason === 'recovered' ? 'Recovered' : 'Moved by you', i.reason === 'policy' ? 'violet' : 'grey')}<span class="muted small">${esc(vname ? `${vname} · ` : '')}${bytes(i.bytes)} · ${plural(i.files.length, 'file')} · moved ${esc(when(i.trashedAt))}</span></div>
               ${i.files.some((f) => f.conflict) ? '<p class="small" style="color:var(--warn);margin-top:6px">Some files couldn’t be put back because a file with the same name is there now.</p>' : ''}</div>
               <div class="item-actions"><button class="btn btn-primary btn-sm" type="button" data-restore>${icon('restore')} Restore</button>
               <button class="btn btn-ghost btn-sm" type="button" data-delete>Delete forever</button></div></li>`;
           }).join('')}</ul></div>`
-        : emptyState({ art: 'trash', title: 'The Recycle Bin is empty', text: `Footage you move out of the way${v ? ` for ${esc(v.name)}` : ''} waits here until you restore it or delete it for good.`, action: '<a class="btn btn-soft" href="#/footage">Go to Footage</a>' })}
+        : emptyState({ art: 'trash', title: 'The Recycle Bin is empty', text: `Footage you move out of the way${v ? ` for ${esc(v.name)}` : ''} can be restored here. Configured cleanup can permanently delete eligible items.`, action: '<a class="btn btn-soft" href="#/footage">Go to Footage</a>' })}
     </div>`;
     wire();
   };
   const refresh = async () => { try { await load(); } catch (err) { return fail(err); } if (ctx.alive()) draw(); return undefined; };
   const wire = () => {
+    describeRows(view, items);
     view.querySelector('#bin-vehicle')?.addEventListener('change', (e) => { filter = e.target.value || null; refresh(); });
     view.querySelectorAll('[data-item]').forEach((row) => {
       const item = items.find((i) => i.id === row.dataset.item);
       row.querySelector('[data-restore]').onclick = (e) => busy(e.currentTarget, async () => {
         try {
-          const out = await api(`/api/bin/${enc(item.id)}/restore`, { body: {} });
-          const why = [out.conflicts ? `${out.conflicts} couldn’t be, because a file with that name exists` : '', out.missing ? `${out.missing} weren’t found in the Recycle Bin` : '', out.failed ? `${out.failed} couldn’t be moved back: ${out.error || 'unknown error'}` : ''].filter(Boolean).join('. ');
-          toast(why ? `Restored ${out.restored} file(s). ${why}.` : 'Restored. It’s back in Footage.', { kind: why ? 'bad' : 'good' });
+          const outcome = restoreResult([await restoreItem(api, item.id)]);
+          toast(outcome.text, { kind: outcome.bad ? 'bad' : 'good' });
         } catch (err) { fail(err); }
         await loadVehicles().catch(() => {});
         refresh();
@@ -53,8 +54,8 @@ export async function render(ctx) {
         if (!(await confirmDialog({ title: 'Delete forever?', body: `<p><b>${esc(item.label)}</b> (${bytes(item.bytes)}) will be permanently deleted from the storage.</p><p class="muted">This can’t be undone.</p>`, ok: 'Delete forever', danger: true }))) return;
         await busy(e.currentTarget, async () => {
           try {
-            await api(`/api/bin/${enc(item.id)}/delete`, { body: { confirm: true } });
-            toast(`Deleted. ${bytes(item.bytes)} freed.`, { kind: 'good' });
+            const result = await api(`/api/bin/${enc(item.id)}/delete`, { body: { confirm: true } });
+            toast(`Deleted. ${bytes(result.bytes)} of files removed.`, { kind: 'good' });
           } catch (err) { fail(err); }
         });
         await loadVehicles().catch(() => {});
@@ -64,11 +65,12 @@ export async function render(ctx) {
     view.querySelector('#empty')?.addEventListener('click', async (e) => {
       const total = items.reduce((n, i) => n + i.bytes, 0);
       const v = filter ? vehicleById(filter) : null;
+      const ids = items.map(item => item.id);
       if (!(await confirmDialog({ title: 'Empty the Recycle Bin?', body: `<p>${plural(items.length, 'item')} (${bytes(total)})${v ? ` of ${esc(v.name)}` : ''} will be permanently deleted.</p><p class="muted">This can’t be undone.</p>`, ok: 'Empty Recycle Bin', danger: true }))) return;
       await busy(e.currentTarget, async () => {
         try {
-          const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: filter || null } });
-          toast(`Deleted ${plural(out.deleted, 'item')} and freed ${bytes(out.bytes)}.${out.failed ? ` ${out.failed} couldn’t be deleted.` : ''}`, { kind: out.failed ? 'bad' : 'good' });
+          const out = await api('/api/bin/empty', { body: { ids, confirm: true, vehicle: filter || null } });
+          toast(emptyResult(out, bytes), { kind: out.failed ? 'bad' : 'good' });
         } catch (err) { fail(err); }
       });
       await loadVehicles().catch(() => {});

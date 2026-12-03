@@ -1,3 +1,4 @@
+import { policyResult } from '/web/binResults.js';
 import { ownedRender, scope } from '../../core.js';
 import { esc } from '../../core.js';
 import { plural, size as bytes, ago as when } from '../../format.js';
@@ -21,7 +22,7 @@ async function renderPage(page, ctx) {
           <label class="field">Empty the Recycle Bin after (days)<input class="input" type="number" min="1" max="365" name="binDays" value="${esc(policy.binDays ?? '')}" placeholder="never: you empty it"></label>
           <label class="field">Keep the footage under (GB)<input class="input" type="number" min="1" step="any" name="maxGB" value="${esc(policy.maxGB ?? '')}" placeholder="no limit"></label></div>
         <div class="note${preview.recordings ? ' amber' : ''}">${preview.recordings ? `With these settings, the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : 'With these settings, nothing would be moved right now.'}
-          ${policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${Number(policy.lastResult?.moved ?? 0).toLocaleString()} moved, ${Number(policy.lastResult?.skipped ?? 0).toLocaleString()} skipped`}.` : ''}</div>
+          ${policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${esc(policyResult(policy.lastResult, bytes))}.` : ''}</div>
         <div class="form-actions"><button class="btn" type="button" id="pol-run">Run now</button><button class="btn solid" type="submit">Save policy</button></div>
       </form></div>`;
   page.innerHTML = html;
@@ -66,18 +67,18 @@ async function renderPage(page, ctx) {
       const p = await flow.api(`/api/vehicles/${v.id}/policy`);
       const saved = p.policy;
       if (!saved) throw new Error('Could not read the saved policy. Try again.');
-      if (!p.preview.recordings && !saved.binDays) return toast('Nothing to move right now.');
+      if (!p.preview.recordings && !p.preview.permanentDeletes) return toast('Nothing to move right now.');
       if (
         !(await flow.confirmDialog({
           title: 'Run the policy now?',
-          body: `<p>${plural(p.preview.recordings, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>${saved.binDays ? '<p>Items already in the Recycle Bin older than ' + esc(saved.binDays) + ' days will be deleted for good. This cannot be undone.</p>' : ''}`,
+          body: `<p>${plural(p.preview.recordings, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. This run can also permanently delete ${Number(p.preview.permanentDeletes || 0)} eligible bin items.</p>`,
           ok: 'Run now',
           danger: !!saved.binDays,
         }))
       )
         return;
       const out = await flow.api(`/api/vehicles/${v.id}/policy/run`, { body: { expect: saved } });
-      toast(`${plural(out.moved.length, 'recording')} moved to the Recycle Bin.`);
+      toast(policyResult(out.lastResult, bytes));
       if (ctx.alive()) render();
     } catch (err) {
       if (err.name !== 'AbortError') flow.toast(err.message, true);

@@ -1,0 +1,117 @@
+// Presentation of the server's completed file operations, shared by the Manager interfaces.
+const number = (n) => Number(n || 0).toLocaleString();
+
+export function restoreResult(results) {
+  const sum = key => results.reduce((n, r) => n + Number(r[key] || 0), 0);
+  const restored = sum('restored');
+  const remaining = sum('remaining');
+  const reasons = [
+    sum('conflicts') && `${number(sum('conflicts'))} name conflicts`,
+    sum('missing') && `${number(sum('missing'))} missing`,
+    sum('accessErrors') && 'Folder access failed',
+    ...results.flatMap(r => (r.copies || []).map(p => 'Verified copy at ' + p + '. The original remains held in the Recycle Bin')),
+    ...new Set(results.map(r => r.error).filter(Boolean)),
+  ].filter(Boolean);
+  return { text: `Restored ${number(restored)} file${restored === 1 ? '' : 's'}, ${number(remaining)} remaining.${reasons.length ? ' ' + reasons.join('. ') + '.' : ''}`, bad: !!remaining || !!reasons.length };
+}
+
+export async function restoreItem(api, id, { single = true, signal } = {}) {
+  const url = '/api/bin/' + encodeURIComponent(id) + '/restore';
+  const first = await api(url, { body: {}, signal });
+  if (single && !signal?.aborted && (first.conflicts || first.alternateAvailable) &&
+      window.confirm('The original name could not be used. Restore the remaining files in new subfolders, keeping the original filenames?')) {
+    const next = await api(url, { body: { alternate: true }, signal });
+    return { ...next, restored: (first.restored || 0) + (next.restored || 0) };
+  }
+  return first;
+}
+
+export function moveResult(out) {
+  const partial = out.partial || [];
+  const reasons = [...new Set((out.skipped || []).map(s => s.message || s.reason))];
+  return `${number(out.moved?.length)} moved, ${number(out.skipped?.length)} skipped, ${number(partial.length)} partial.` +
+    (reasons.length ? ' ' + reasons.join('. ') : '') +
+    (out.stopped ? ' Stopped: ' + out.stopped : '');
+}
+
+export function showMove(out) {
+  if (out.partial?.length) {
+    const dialog = document.createElement('dialog');
+    const heading = document.createElement('h2');
+    heading.textContent = 'Recordings held in the Recycle Bin';
+    dialog.append(heading);
+    for (const part of out.partial) {
+      const p = document.createElement('p'), link = document.createElement('a');
+      p.textContent = part.message + ' ';
+      link.href = '#/bin?item=' + encodeURIComponent(part.itemId);
+      link.textContent = 'Open bin item ' + part.itemId;
+      link.onclick = () => dialog.close();
+      p.append(link);
+      dialog.append(p);
+    }
+    const button = document.createElement('button');
+    button.textContent = 'Close';
+    button.onclick = () => dialog.close();
+    dialog.append(button);
+    dialog.onclose = () => dialog.remove();
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+  return moveResult(out);
+}
+
+export function policyResult(result, bytes) {
+  if (!result) return '';
+  const parts = [`${number(result.moved)} moved, ${number(result.skipped)} skipped, ${number(result.partial)} partial.`];
+  if (result.blocked) parts.push(`${number(result.blocked)} blocked by folder access or sharing.`);
+  if (result.overLimitBytes) parts.push(`Active footage is still ${bytes(result.overLimitBytes)} over the limit.`);
+  if (result.emptied != null) parts.push(`${number(result.emptied)} bin items permanently deleted. ${number(result.failedDeletes)} failed.`);
+  parts.push(...(result.blockedReasons || []));
+  if (result.deleteError) parts.push(result.deleteError);
+  if (result.error) parts.push(result.error);
+  return parts.join(' ');
+}
+
+export function emptyResult(out, bytes) {
+  return `${number(out.deleted)} items deleted. ${bytes(out.bytes)} of files removed. ${number(out.failed)} failed. ${number(out.remaining)} remaining.${out.error ? ' ' + out.error : ''}`;
+}
+
+export function describeRows(container, items) {
+  const selected = new URLSearchParams(location.hash.split('?')[1]).get('item');
+  const byId = new Map(items.map(i => [i.id, i]));
+  for (const row of container.querySelectorAll('[data-item],[data-bin-row],li[data-id]')) {
+    const item = byId.get(row.dataset.item || row.dataset.binRow || row.dataset.id);
+    if (!item) continue;
+    const label = row.querySelector('b');
+    if (!label) continue;
+    if (item.reason === 'encoder-backup') label.textContent = item.label;
+    const note = document.createElement('div');
+    note.className = 'small';
+    if (item.held) {
+      const loc = item.locations || {};
+      const summary = document.createElement('summary');
+      summary.textContent = `Held from expiry · ${number(loc.footage)} files in Footage, ${number(loc.bin)} in the Recycle Bin, ${number(loc.unknown)} unconfirmed`;
+      const details = document.createElement('details');
+      details.append(summary);
+      for (const f of item.files || []) {
+        const entry = document.createElement('div');
+        entry.textContent = `${f.rel} · ${f.location || 'unknown'}${f.claimRel ? ' · ' + f.claimRel : ''}${f.copyTo ? ' · Alternate copy location: ' + f.copyTo : ''}`;
+        entry.style.overflowWrap = 'anywhere';
+        details.append(entry);
+      }
+      note.append(details);
+    } else if (item.binDays) {
+      note.textContent = `${item.scheduled ? 'Scheduled cleanup' : 'Running cleanup manually'} can permanently delete this item after ${number(item.binDays)} days.`;
+    } else { note.textContent = 'Automatic expiry is off.'; }
+    label.parentElement.querySelector('[data-bin-status]')?.remove();
+    note.dataset.binStatus = '';
+    label.insertAdjacentElement('afterend', note);
+    if (item.id === selected) {
+      row.tabIndex = -1;
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: 'center' });
+      const details = note.querySelector('details');
+      if (details) details.open = true;
+    }
+  }
+}

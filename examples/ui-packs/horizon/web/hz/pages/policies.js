@@ -1,3 +1,4 @@
+import { policyResult } from '/web/binResults.js';
 // Policies: each vehicle's service schedule. Recordings older than the days you
 // set move to the Recycle Bin once a day; protected ones are always skipped.
 // Per car (Encoding per vehicle) is its sub-tab (Policies | Per car, web/subTabs.js): #/policies/<tab>,
@@ -31,7 +32,7 @@ const retention = {
             <label class="fld" style="max-width:320px">Empty the Recycle Bin after (days)<input class="in num" type="number" inputmode="numeric" min="1" max="365" name="binDays" value="${h(p.binDays ?? '')}" placeholder="never: you empty it"></label>
             <label class="fld" style="max-width:320px">Keep the footage under (GB)<input class="in num" type="number" inputmode="decimal" min="1" step="any" name="maxGB" value="${h(p.maxGB ?? '')}" placeholder="no limit"></label>
             <div class="note ${pv.recordings ? 'org' : ''}">${pv.recordings ? `With the saved settings the next run moves <b>${count(pv.recordings, 'recording')}</b> (<b>${size(pv.bytes)}</b>) to the Recycle Bin.` : 'With the saved settings nothing would move right now.'}
-              ${p.lastRunAt ? `<br><span class="small">Last run ${h(stamp(p.lastRunAt))}: ${p.lastResult?.error ? h(p.lastResult.error) : h(`${p.lastResult?.moved ?? 0} moved, ${p.lastResult?.skipped ?? 0} skipped`)}.</span>` : ''}</div>
+              ${p.lastRunAt ? `<br><span class="small">Last run ${h(stamp(p.lastRunAt))}: ${h(policyResult(p.lastResult, size))}.</span>` : ''}</div>
             <div class="row"><button class="btn go" type="submit">Save policy</button><button class="btn" type="button" data-run>${ico('play')}Run now…</button></div>
           </form>`;
         }).join('')}</div>`;
@@ -54,10 +55,10 @@ const retention = {
         form.querySelector('[data-run]').onclick = (e) => act(e.currentTarget, async () => {
           await api(`/api/vehicles/${encodeURIComponent(id)}/policy`, { method: 'PUT', body: read() });
           const d = await api(`/api/vehicles/${encodeURIComponent(id)}/policy`);
-          if (!d.preview?.recordings) { toast('Nothing to move right now.'); await draw(); return; }
-          if (!(await ask({ title: 'Run the policy now?', body: `<p>${count(d.preview.recordings, 'recording')} (<b>${size(d.preview.bytes)}</b>) move to the Recycle Bin. You can restore them from there.</p>`, yes: 'Run now' }))) return;
-          const out = await api(`/api/vehicles/${encodeURIComponent(id)}/policy/run`, { body: {} });
-          toast(`${count(out.moved?.length ?? 0, 'recording')} moved to the Recycle Bin.`);
+          if (!d.preview.recordings && !d.preview.permanentDeletes) { toast('Nothing to move right now.'); await draw(); return; }
+          if (!(await ask({ title: 'Run the policy now?', body: `<p>${count(d.preview.recordings, 'recording')} (<b>${size(d.preview.bytes)}</b>) move to the Recycle Bin. This run can also permanently delete ${Number(d.preview.permanentDeletes || 0)} eligible bin items.</p>`, yes: 'Run now' }))) return;
+          const out = await api(`/api/vehicles/${encodeURIComponent(id)}/policy/run`, { body: { expect: d.policy } });
+          toast(policyResult(out.lastResult, size));
           await draw();
         });
       });

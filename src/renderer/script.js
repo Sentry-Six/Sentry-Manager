@@ -425,6 +425,7 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
     if (window.electronAPI?.checkPendingDelete) {
         const pendingResult = await window.electronAPI.checkPendingDelete();
         if (pendingResult.hasPending) {
+            if (pendingResult.summary) window._binResult = pendingResult;
             if (pendingResult.success) {
                 console.log('[DELETE] Pending deletion completed successfully:', pendingResult.folderPath);
                 // Store base folder path to reload after i18n is ready
@@ -1233,12 +1234,17 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
     initCameraDragAndDrop();
     
     // Handle pending deletion result (folder was deleted after reload)
+    const hasBinSummary = Boolean(window._binResult);
+    if (hasBinSummary) {
+        notify(window._binResult.summary, { type: window._binResult.success ? 'success' : 'error' });
+        delete window._binResult;
+    }
     if (window._pendingDeleteBasePath) {
         const basePath = window._pendingDeleteBasePath;
         delete window._pendingDeleteBasePath;
         
         // Show success notification
-        notify(t('ui.clipBrowser.deleteSuccess'), { type: 'success' });
+        if (!hasBinSummary) notify(t('ui.clipBrowser.deleteSuccess'), { type: 'success' });
         
         // Reload the folder to refresh the clip list
         if (basePath && window.electronAPI?.readDir) {

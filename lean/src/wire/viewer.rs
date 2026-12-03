@@ -222,14 +222,11 @@ pub fn trash_folder(srv: &Arc<Server>, c: &mut CoreCtx) -> Result<Reply, HttpErr
     let out = crate::footage::bin::trash(&app, &v.id, &ids, "manual").map_err(fail)?;
     srv.state.announce("inventory");
     srv.state.announce("bin");
-    Ok(Reply::json(if !out.skipped.is_empty() && out.moved.is_empty() {
-        let error = match out.skipped[0].reason {
-            "protected" => "This recording is protected.",
-            "converting" => "This recording is being converted right now.",
-            _ => "Could not move it to the Recycle Bin.",
-        };
-        serde_json::json!({ "success": false, "error": error })
-    } else {
-        serde_json::json!({ "success": true })
-    }))
+    let mut result = out.json();
+    let summary = format!("{} moved, {} skipped, {} partial. {} {}",out.moved.len(),out.skipped.len(),out.partial.len(),
+        crate::footage::bin::skip_why(&out.skipped),out.partial.iter().map(|p| format!("{} (bin item {})",p["message"],p["itemId"])).collect::<Vec<_>>().join(". "));
+    result["summary"] = serde_json::json!(summary.trim());
+    result["success"] = serde_json::json!(!out.moved.is_empty() && out.skipped.is_empty() && out.partial.is_empty() && out.stopped.is_none());
+    if result["success"] != true { result["error"] = result["summary"].clone(); }
+    Ok(Reply::json(result))
 }

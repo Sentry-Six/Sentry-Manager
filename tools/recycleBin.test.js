@@ -14,3 +14,26 @@ test('manual cleanup with expiry configured is described even when scheduling is
   assert.match(binNote({ enabled: false, binDays: 3 }), /3 days/);
   assert.match(binNote({ enabled: false, binDays: 3 }), /run/i);
 });
+
+test('a mixed restore reports file counts and the specific access failure', async () => {
+  const { restoreResult } = await import('../web/binResults.js');
+  const result = restoreResult([{ restored: 2, remaining: 1, failed: 1, accessErrors: 1, error: 'EACCES in event folder' }]);
+  assert.match(result.text, /2 files/);
+  assert.match(result.text, /1 remaining/);
+  assert.match(result.text, /access/i);
+  assert.match(result.text, /EACCES in event folder/);
+});
+
+test('footage and bin screens account for expiry in every interface', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = path.join(__dirname, '..');
+  const pages = ['web/app.js'];
+  for (const [pack,folder] of Object.entries({aurora:'aurora',daylight:'dl',flux:'flux',horizon:'hz','sentry-six':'s6'})) {
+    for (const name of ['bin','footage']) pages.push(`examples/ui-packs/${pack}/web/${folder}/pages/${name}.js`);
+  }
+  for (const page of pages) {
+    const source = fs.readFileSync(path.join(root,page),'utf8');
+    assert.doesNotMatch(source,/nothing is deleted (?:for good )?until you empty|restore (?:it )?(?:from the Bin )?any time|waits? here until you restore|from there until you empty/i,page);
+  }
+});

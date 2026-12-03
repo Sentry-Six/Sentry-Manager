@@ -1,3 +1,4 @@
+import { showMove } from '/web/binResults.js';
 import { icon } from '../icons.js';
 import { ownedRender, scope } from '../core.js';
 import { api, esc, act, sheet } from '../core.js';
@@ -190,7 +191,7 @@ async function renderPage(el, ctx) {
     f.selection.clear();
     f.dayRecs.clear();
     toast(
-      `${plural(out.moved?.length, 'recording')} moved to the Recycle Bin.${out.skipped?.length ? ' ' + out.skipped.length + ' skipped.' : ''}${out.can?.skip ? ' CAN data was not deleted: ' + out.can.skip : out.can ? ' ' + out.can.removed + ' CAN logs permanently deleted.' : ''}`,
+      showMove(out) + `${out.can?.skip ? ' CAN data was not deleted: ' + out.can.skip : out.can ? ' ' + out.can.removed + ' CAN logs permanently deleted.' : ''}`,
     );
     await draw();
   }

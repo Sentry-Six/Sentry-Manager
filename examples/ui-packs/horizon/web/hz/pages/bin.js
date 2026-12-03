@@ -1,3 +1,4 @@
+import { describeRows, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 // Recycle Bin: restore, delete forever or empty, per vehicle or for all of them.
 import { h, ico, api, app, car, size, count, stampFull, toast, ask, act, segs, onSegs, pill, loadCars, debounce, blank, paint, liveDraw } from '../core.js';
 
@@ -9,7 +10,7 @@ export default {
     const sel = new Set();
     el.innerHTML = `<section class="ptitle hud"><div><h1 class="chrome">Recycle Bin</h1><p id="b-sub"></p></div>
         <div class="pacts"><button class="btn" type="button" id="b-restore" disabled>${ico('refresh')}Restore selected</button><button class="btn danger" type="button" id="b-empty">${ico('bin')}Empty…</button></div></section>
-      <p class="note grn hud-note">Nothing here is deleted by itself. Restore puts recordings back exactly where they were; only Delete forever and Empty free the space.</p>
+      <p class="note grn hud-note">Cleanup can permanently delete eligible items after the time set for each vehicle. Restore returns files to Footage.</p>
       <section class="panel hud">
         <div class="row" style="margin-bottom:12px">${segs('bs', [['car', 'This vehicle'], ['all', 'Every vehicle']], scope, 'Vehicles')}
           <label class="chk"><input type="checkbox" id="b-all"> Select all</label>
@@ -37,29 +38,20 @@ export default {
           <label class="chk"><input type="checkbox" aria-label="Select ${h(i.label)}"${sel.has(i.id) ? ' checked' : ''}></label>
           <div class="bin-main"><b>${h(i.label)}</b><span class="small dim">${count(i.files?.length || 0, 'file')} · ${size(i.bytes)} · moved ${h(stampFull(i.trashedAt))}${scope === 'all' ? ` · ${h(name(i.vehicleId))}` : ''}</span>
             ${(i.files || []).some((f) => f.conflict) ? '<span class="small warm">Some files could not be restored: the name is taken.</span>' : ''}</div>
-          ${pill(i.reason === 'policy' ? 'by policy' : 'by you', i.reason === 'policy' ? 'mag' : '')}
+          ${pill(i.reason === 'encoder-backup' ? 'Encoder original' : i.reason === 'recovered' ? 'recovered' : i.reason === 'policy' ? 'by policy' : 'by you', i.reason === 'policy' ? 'mag' : '')}
           <div class="row bin-acts"><button class="btn sm" type="button" data-restore>${ico('refresh')}Restore</button><button class="btn sm danger" type="button" data-del>${ico('x')}Delete forever</button></div></li>`).join('') || `<li>${blank(items.length ? 'Nothing matches.' : 'The Recycle Bin is empty.')}</li>`);
+      describeRows(el, items);
     }
     async function restore(ids) {
-      let done = 0;
-      let files = 0;
-      let clash = 0;
-      let missing = 0;
-      let failed = 0;
-      let error = '';
+      const results = [];
       for (const id of ids) {
-        try {
-          const out = await api(`/api/bin/${encodeURIComponent(id)}/restore`, { body: {} });
-          done++;
-          files += out.restored || 0;
-          clash += out.conflicts || 0;
-          missing += out.missing || 0;
-          failed += out.failed || 0;
-          if (out.failed && !error) error = out.error || 'unknown error';
-        } catch (err) { toast(err.message, 'bad'); }
+        try { results.push(await restoreItem(api, id, { single: ids.length === 1 })); }
+        catch (err) { toast(err.message, 'bad'); break; }
       }
-      const why = [clash ? `${clash} file(s) could not be (name taken)` : '', missing ? `${missing} file(s) not found in the Recycle Bin` : '', failed ? `${failed} file(s) could not be moved back: ${error}` : ''].filter(Boolean).join('; ');
-      if (done) toast(why ? `Restored ${files} file(s); ${why}.` : `Restored ${count(done, 'item')}.`, why ? 'bad' : 'ok');
+      if (results.length) {
+        const outcome = restoreResult(results);
+        toast(outcome.text, outcome.bad ? 'bad' : 'ok');
+      }
       ids.forEach((id) => sel.delete(id));
       await loadCars().catch(() => {});
       await load();
@@ -83,10 +75,11 @@ export default {
     $('#b-empty').onclick = async () => {
       const v = scope === 'car' ? car() : null;
       const total = items.reduce((n, i) => n + i.bytes, 0);
+      const ids = items.map(item => item.id);
       if (!(await ask({ title: 'Empty the Recycle Bin?', body: `<p>${count(items.length, 'item')} (<b>${size(total)}</b>) of ${h(v ? v.name : 'every vehicle')} are deleted for good. This cannot be undone.</p>`, yes: 'Empty Recycle Bin', danger: true }))) return;
       await act($('#b-empty'), async () => {
-        const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: v?.id || null } });
-        toast(`Deleted ${count(out.deleted, 'item')} (${size(out.bytes)}).`, out.failed ? 'bad' : 'ok');
+        const out = await api('/api/bin/empty', { body: { ids, confirm: true, vehicle: v?.id || null } });
+        toast(emptyResult(out, size), out.failed ? 'bad' : 'ok');
       });
       await loadCars().catch(() => {});
       await load();

@@ -1,3 +1,4 @@
+import { describeRows, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 // Recycle Bin: restore, delete forever, empty — per vehicle or all.
 import { esc, api, state, current, bytes, plural, isoish, icon, toast, confirmDialog, busy, loadVehicles, debounce, liveDraw } from '../core.js';
 import { seg, wireSeg, empty, chip } from '../ui.js';
@@ -10,7 +11,7 @@ export default {
     const sel = new Set();
     el.innerHTML = `<div class="phead"><div><h1>Recycle Bin</h1><p class="muted small" id="bin-sub"></p></div>
       <div class="phead-actions"><button class="btn danger" type="button" id="bin-empty">${icon('bin')}Empty…</button></div></div>
-      <p class="note green small">Nothing here is deleted automatically. Restore puts recordings back exactly where they were; only Delete forever and Empty free the space.</p>
+      <p class="note green small">Cleanup can permanently delete eligible items after the time set for each vehicle. Restore returns files to Footage.</p>
       <div class="toolbar wrap">${seg('bscope', [['vehicle', 'This vehicle'], ['all', 'Every vehicle']], scope, 'Vehicles')}
         <input class="input grow" type="search" data-filter id="bin-text" placeholder="Filter  ( / )" aria-label="Filter the Recycle Bin">
         <button class="btn" type="button" id="bin-restore-sel" disabled>${icon('refresh')}Restore selected</button></div>
@@ -36,27 +37,18 @@ export default {
           ${scope === 'all' ? `<td>${esc(name(i.vehicleId))}</td>` : ''}
           <td class="r num">${bytes(i.bytes)}</td><td class="num small nowrap">${esc(isoish(i.trashedAt))}</td><td>${chip(i.reason === 'policy' ? 'policy' : 'you', i.reason === 'policy' ? 'violet' : '')}</td>
           <td class="r nowrap"><button class="btn sm" type="button" data-restore>${icon('refresh')}Restore</button><button class="btn sm danger" type="button" data-del>Delete forever</button></td></tr>`).join('') || `<tr><td colspan="7">${empty(items.length ? 'Nothing matches.' : 'The Recycle Bin is empty.')}</td></tr>`}</tbody>`;
+      describeRows(el, items);
     }
     async function restore(ids) {
-      let ok = 0;
-      let files = 0;
-      let conflicts = 0;
-      let missing = 0;
-      let failed = 0;
-      let error = '';
+      const results = [];
       for (const id of ids) {
-        try {
-          const out = await api(`/api/bin/${encodeURIComponent(id)}/restore`, { body: {} });
-          ok++;
-          files += out.restored || 0;
-          conflicts += out.conflicts || 0;
-          missing += out.missing || 0;
-          failed += out.failed || 0;
-          if (out.failed && !error) error = out.error || 'unknown error';
-        } catch (err) { toast(err.message, 'bad'); }
+        try { results.push(await restoreItem(api, id, { single: ids.length === 1 })); }
+        catch (err) { toast(err.message, 'bad'); break; }
       }
-      const why = [conflicts ? `${conflicts} file(s) could not be (name taken)` : '', missing ? `${missing} file(s) not found in the Recycle Bin` : '', failed ? `${failed} file(s) could not be moved back: ${error}` : ''].filter(Boolean).join('; ');
-      if (ok) toast(why ? `Restored ${files} file(s); ${why}.` : `Restored ${plural(ok, 'item')}.`, why ? 'bad' : 'ok');
+      if (results.length) {
+        const outcome = restoreResult(results);
+        toast(outcome.text, outcome.bad ? 'bad' : 'ok');
+      }
       ids.forEach((id) => sel.delete(id));
       await loadVehicles().catch(() => {});
       await load();
@@ -86,10 +78,11 @@ export default {
     $('#bin-empty').onclick = async () => {
       const v = scope === 'vehicle' ? current() : null;
       const total = items.reduce((n, i) => n + i.bytes, 0);
+      const ids = items.map(item => item.id);
       if (!(await confirmDialog({ title: 'Empty the Recycle Bin?', body: `<p>${plural(items.length, 'item')} (<b class="num">${bytes(total)}</b>) of ${esc(v ? v.name : 'every vehicle')} are permanently deleted. This cannot be undone.</p>`, ok: 'Empty Recycle Bin', danger: true }))) return;
       await busy($('#bin-empty'), async () => {
-        const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: v?.id || null } });
-        toast(`Deleted ${plural(out.deleted, 'item')} (${bytes(out.bytes)}).`, out.failed ? 'bad' : 'ok');
+        const out = await api('/api/bin/empty', { body: { ids, confirm: true, vehicle: v?.id || null } });
+        toast(emptyResult(out, bytes), out.failed ? 'bad' : 'ok');
       });
       await loadVehicles().catch(() => {});
       await load();

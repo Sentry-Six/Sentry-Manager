@@ -282,7 +282,7 @@
         // ignore
       }
       location.reload();
-      return result;
+      return { ...result, reloading: true };
     },
     checkPendingDelete: async () => {
       try {

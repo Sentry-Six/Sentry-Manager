@@ -1,3 +1,4 @@
+import { showMove } from '/web/binResults.js';
 // Footage: days on the left, a dense sortable/filterable recordings table on the right,
 // keyboard bulk selection and a raw-JSON inspector drawer.
 import { esc, api, state, current, bytes, plural, dayTitle, ago, icon, toast, confirmDialog, busy, jsonHtml, debounce, store, CAMERAS, CAMERA_LABEL, CAMERA_SHORT, humanize, liveDraw, wall, wallDay, footMinutes, trackLength, hourOpts } from '../core.js';
@@ -230,14 +231,14 @@ export default {
       const scope = f.category === 'all' ? '' : ` (${f.category} only, as filtered)`;
       const ok = await confirmDialog({
         title: through ? 'Move this day and every older day to the Recycle Bin?' : 'Move this day to the Recycle Bin?',
-        body: `<p><b>${plural(preview.recordings, 'recording')}</b> · <b>${bytes(preview.bytes)}</b> from ${esc(dayTitle(day))}${through ? ` and older${preview.days > 1 ? ` (${preview.days} days, oldest ${esc(preview.oldest)})` : ''}` : ''}${esc(scope)}.</p><p class="muted">Nothing is deleted until you empty the Recycle Bin.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay.` : ''}</p>${canWithHtml(preview.can, through)}`,
+        body: `<p><b>${plural(preview.recordings, 'recording')}</b> · <b>${bytes(preview.bytes)}</b> from ${esc(dayTitle(day))}${through ? ` and older${preview.days > 1 ? ` (${preview.days} days, oldest ${esc(preview.oldest)})` : ''}` : ''}${esc(scope)}.</p><p class="muted">Cleanup can permanently delete eligible items after the configured time.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay.` : ''}</p>${canWithHtml(preview.can, through)}`,
         ok: through ? 'Move day and older' : 'Move day', danger: true
       });
       if (!ok) return;
       const withCan = withCanChecked();
       await busy(null, async () => {
-        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { day, through, category: f.category, ...(withCan ? { withCan: true } : {}) } });
-        toast(`Moving ${plural(out.recordings, 'recording')} (${bytes(out.bytes)}) to the Recycle Bin${withCan ? ', and deleting its CAN data' : ''}. Jobs shows the progress.`);
+        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { waitForResult: true, day, through, category: f.category, ...(withCan ? { withCan: true } : {}) } });
+        toast(showMove(out) + (out.can?.skip ? ` CAN data: ${out.can.skip}.` : ''));
       });
     }
 
@@ -412,15 +413,14 @@ export default {
       const can = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-preview`, { body: { ids: movable.map((r) => r.id) } }).then((x) => x.can, () => null);
       const ok = await confirmDialog({
         title: `Move ${plural(movable.length, 'recording')} to the Recycle Bin?`,
-        body: `<p><b class="num">${bytes(b)}</b> moves to the Recycle Bin on the same share. Restore it any time; nothing is deleted until you empty the bin.</p>${list.length > movable.length ? `<p class="muted">${list.length - movable.length} protected recording(s) are skipped.</p>` : ''}${canWithHtml(can, false)}`,
+        body: `<p><b class="num">${bytes(b)}</b> moves to the Recycle Bin on the same share. You can restore it while it remains in the bin. Configured cleanup can permanently delete eligible items.</p>${list.length > movable.length ? `<p class="muted">${list.length - movable.length} protected recording(s) are skipped.</p>` : ''}${canWithHtml(can, false)}`,
         ok: 'Move to Bin', danger: true
       });
       if (!ok) return;
       const withCan = withCanChecked();
       await busy(null, async () => {
         const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash`, { body: { ids: movable.map((r) => r.id), ...(withCan ? { withCan: true } : {}) } });
-        const why = out.skipped?.length ? ` ${out.skipped.length} skipped (${[...new Set(out.skipped.map((s) => s.reason))].join(', ')}).` : '';
-        toast(`${plural(out.moved.length, 'recording')} moved to the Recycle Bin (${bytes(out.bytes)}).${why}${canToast(out.can)}`, out.skipped?.length && !out.moved.length ? 'bad' : 'ok');
+        toast(showMove(out) + `${canToast(out.can)}`, out.skipped?.length && !out.moved.length ? 'bad' : 'ok');
         movable.forEach((r) => f.selected.delete(r.id));
       });
       await Promise.all([loadRecs(), loadDays()]);
