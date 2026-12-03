@@ -121,7 +121,7 @@ function apiError(code, details) {
 
 // Cancel failures that are about the connection or the moment, not the job:
 // these never lead to the offer to set the job aside.
-const CANCEL_NOT_JOB_FAULT = new Set(['NETWORK_ERROR', 'SIGNED_OUT', 'JOB_ACTIVE', 'SERVICE_SHUTDOWN', 'CANCELLED', 'CONVERTER_STARTING']);
+const CANCEL_NOT_JOB_FAULT = new Set(['NETWORK_ERROR', 'HTTP_ERROR', 'SIGNED_OUT', 'JOB_ACTIVE', 'SERVICE_SHUTDOWN', 'CANCELLED', 'CONVERTER_STARTING']);
 export const cancelFailureOffersDiscard = (code) => !CANCEL_NOT_JOB_FAULT.has(code);
 
 function unwrap(result) {
@@ -449,6 +449,8 @@ function collectElements(root) {
         autoStatus: byId('converterAutoStatus'),
         autoList: byId('converterAutoList'),
         autoCheckNow: byId('converterAutoCheckNow'),
+        autoSave: byId('converterAutoSave'),
+        autoDiscard: byId('converterAutoDiscard'),
         concurrency: byId('converterConcurrency'),
         concurrencyCustom: byId('converterConcurrencyCustom'),
         concurrencyCustomRow: byId('converterConcurrencyCustomRow'),
@@ -2016,24 +2018,57 @@ function createFootageConverterController(options = {}) {
         }));
     }
 
+    // Edits to the automatic options wait for Save schedule: one stray click must not
+    // change what runs (an unchecked window would convert around the clock).
+    let autoDirty = false;
+    function setAutoDirty(dirty) {
+        autoDirty = dirty;
+        setHidden(elements.autoSave, !dirty);
+        setHidden(elements.autoDiscard, !dirty);
+        if (dirty && elements.autoStatus) elements.autoStatus.textContent = message('autoUnsaved', 'Unsaved changes: Save schedule to apply them');
+        else renderAutoStatus();
+    }
+
+    async function saveAutoChanges() {
+        const settings = autoState?.settings;
+        const windowOn = elements.autoWindowEnabled?.checked === true || elements.autoOffPeak?.checked === true;
+        if (elements.autoEnabled?.checked && settings?.window && !windowOn
+            && !confirmAction(message('autoAnyHourConfirm', 'Convert at any hour of the day? Without a time window, conversion can run around the clock.'))) return;
+        // (a save that fails keeps the draft and its Save and Discard)
+        if (!(await saveAuto())) return;
+        setAutoDirty(false);
+        renderAuto();
+    }
+
+    // The hours and "hold manual" follow the window choices on screen, saved or not yet.
+    function syncAutoWindowControls() {
+        const hours = elements.autoWindowEnabled?.checked === true;
+        for (const control of [elements.autoStart, elements.autoEnd]) setDisabled(control, !hours);
+        setDisabled(elements.autoHoldManual, !hours && elements.autoOffPeak?.checked !== true);
+    }
+
     function renderAuto() {
         const settings = autoState?.settings;
         const status = autoState?.status || {};
         if (!settings) return;
+        // (a live update must not overwrite options the person has not saved yet)
+        if (autoDirty) {
+            renderAutoList();
+            return;
+        }
         if (elements.autoEnabled) elements.autoEnabled.checked = Boolean(autoConfigFor(currentSource()));
         if (elements.autoInterval) elements.autoInterval.value = String(settings.intervalMinutes || 60);
         const offPeak = settings.window?.follow === 'off-peak';
         if (elements.autoWindowEnabled) elements.autoWindowEnabled.checked = Boolean(settings.window) && !offPeak;
         if (elements.autoOffPeak) elements.autoOffPeak.checked = offPeak;
         if (elements.autoHoldManual) elements.autoHoldManual.checked = settings.holdManual === true;
-        setDisabled(elements.autoHoldManual, !settings.window);
         if (settings.window && !offPeak) {
             if (elements.autoStart) elements.autoStart.value = String(settings.window.startHour);
             if (elements.autoEnd) elements.autoEnd.value = String(settings.window.endHour);
         }
         if (elements.autoKeepRunning) elements.autoKeepRunning.checked = settings.keepRunning === true;
         if (elements.autoLogin) elements.autoLogin.checked = settings.openAtLogin === true;
-        for (const control of [elements.autoStart, elements.autoEnd]) setDisabled(control, !settings.window || offPeak);
+        syncAutoWindowControls();
         setDisabled(elements.autoCheckNow, !settings.enabled || status.checking === true);
         renderAutoList();
         renderAutoStatus();
@@ -2118,7 +2153,7 @@ function createFootageConverterController(options = {}) {
     }
 
     async function saveAuto() {
-        if (typeof api.setConverterAuto !== 'function') return;
+        if (typeof api.setConverterAuto !== 'function') return false;
         const enabled = elements.autoEnabled?.checked === true;
         try {
             const windowOn = elements.autoWindowEnabled?.checked === true;
@@ -2142,9 +2177,10 @@ function createFootageConverterController(options = {}) {
         } catch (error) {
             notify(describeError(error), { type: 'error' });
             await refreshAuto();
-            return;
+            return false;
         }
         renderAuto();
+        return true;
     }
 
     async function checkAutoNow() {
@@ -2235,6 +2271,8 @@ function createFootageConverterController(options = {}) {
             });
         }
         if (error?.code === 'LANES_TOO_MANY') return message(...labels.LANES_TOO_MANY, { max: MAX_CONCURRENCY });
+        if (error?.code === 'NETWORK_ERROR') return message('errorNetwork', "Couldn't reach Sentry Six Manager. If the browser warned about this site's certificate, reload the page and continue past it, or install the certificate authority from Settings › Security & HTTPS.");
+        if (error?.code === 'HTTP_ERROR') return message('errorHttp', 'Sentry Six Manager answered {status}. Try again; if it keeps happening, look in Health › Logs.', { status: error.status || '?' });
         return labels[error?.code]
             ? message(...labels[error.code])
             : message('errorActionFailed', 'Converter action failed: {code}', { code: error?.code || 'OPERATION_FAILED' });
@@ -2422,14 +2460,18 @@ function createFootageConverterController(options = {}) {
         // Fixed hours and off-peak are one choice or the other
         elements.autoWindowEnabled?.addEventListener?.('change', () => {
             if (elements.autoWindowEnabled.checked && elements.autoOffPeak) elements.autoOffPeak.checked = false;
+            syncAutoWindowControls();
         });
         elements.autoOffPeak?.addEventListener?.('change', () => {
             if (elements.autoOffPeak.checked && elements.autoWindowEnabled) elements.autoWindowEnabled.checked = false;
+            syncAutoWindowControls();
         });
         for (const control of [elements.autoEnabled, elements.autoInterval, elements.autoWindowEnabled, elements.autoOffPeak,
             elements.autoHoldManual, elements.autoStart, elements.autoEnd, elements.autoKeepRunning, elements.autoLogin]) {
-            control?.addEventListener?.('change', () => saveAuto());
+            control?.addEventListener?.('change', () => setAutoDirty(true));
         }
+        elements.autoSave?.addEventListener?.('click', () => saveAutoChanges());
+        elements.autoDiscard?.addEventListener?.('click', () => { setAutoDirty(false); refreshAuto(); });
         elements.autoCheckNow?.addEventListener?.('click', () => checkAutoNow());
         // another vehicle chosen: its own automatic setting
         // (also when the vehicles' names arrive: the Start note names the running one)

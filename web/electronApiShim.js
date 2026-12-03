@@ -65,7 +65,11 @@
   // ---- converter: invoke + live progress
   // (the read-only calls the Encoder waits on to start: a stuck one ends as NETWORK_ERROR instead of a skeleton forever)
   const QUICK = new Set(['getCurrent', 'getCapabilities', 'getAuto']);
-  const invoke = (name, payload) => post(`/api/converter/invoke/${name}`, payload, { timeoutMs: QUICK.has(name) ? 15000 : 0 }).catch((err) => ({ ok: false, error: { code: err.status === 401 ? 'SIGNED_OUT' : 'NETWORK_ERROR' } }));
+  // (an answer that is not 2xx keeps its status; no answer at all, a refused certificate
+  // included, is NETWORK_ERROR: the browser does not say which)
+  const failed = (err) => ({ ok: false, error: err.status === 401 ? { code: 'SIGNED_OUT' }
+    : err.status ? { code: 'HTTP_ERROR', status: err.status } : { code: 'NETWORK_ERROR' } });
+  const invoke = (name, payload) => post(`/api/converter/invoke/${name}`, payload, { timeoutMs: QUICK.has(name) ? 15000 : 0 }).catch(failed);
   const converterListeners = { 'converter:progress': new Set(), 'converter:benchmarkProgress': new Set() };
   let recoveryModule;
   let recoveryView = 0;
@@ -328,7 +332,7 @@
       const fn = (p) => typeof onProgress === 'function' && onProgress(p);
       converterListeners['converter:benchmarkProgress'].add(fn);
       try {
-        return await post('/api/converter/invoke/runBenchmark', request).catch(() => ({ ok: false, error: { code: 'NETWORK_ERROR' } }));
+        return await post('/api/converter/invoke/runBenchmark', request).catch(failed);
       } finally {
         converterListeners['converter:benchmarkProgress'].delete(fn);
       }
