@@ -169,18 +169,20 @@ impl Proof {
         Ok(proven)
     }
 
-    /// Keep the source open across the namespace operation. Rename (and the link/unlink
-    /// fallback) can legitimately advance ctime. Take the new ctime from that descriptor
-    /// and require the landed name to agree before persisting it.
+    /// Rename and link/unlink can advance ctime. Carry the source descriptor or a
+    /// verified pin on its new hard link across withdrawal, then require the landed
+    /// name to agree with the held file before persisting its new ctime.
     pub(super) fn move_to(&mut self, root: &Path, from: &str, to: &str) -> io::Result<()> {
         let from = safe_fs::pinned(root, &safe_fs::safe_join(root, from)?)?;
         let to = safe_fs::pinned(root, &safe_fs::safe_join(root, to)?)?;
         let held = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(&from.path)?;
-        if !self.matches_stat(&held.metadata()?) || !self.matches(&from.path, true)? {
+        let before = held.metadata()?;
+        if !self.matches_stat(&before) || !self.matches(&from.path, true)? {
             return Err(changed());
         }
-        let moved = owned::move_noreplace(&from.path, &to.path);
-        let after = held.metadata()?;
+        let mut landing = None;
+        let moved = owned::move_noreplace_with_landing(&from.path, &to.path, &before, &mut landing);
+        let after = landing.as_ref().unwrap_or(&held).metadata()?;
         // A Windows reader may refuse the withdrawal after the new link succeeded.
         // Keep its actual ctime for identifying the split, without adopting a conflicting name.
         if moved.is_ok() || (after.nlink() == 2 && std::fs::symlink_metadata(&to.path).is_ok_and(|m|
@@ -264,8 +266,10 @@ impl Proof {
         }
         self.require_pinned(&source.path)?;
         self.require_pinned(&destination.path)?;
+        let landing = owned::pin_same_file(&destination.path, &before)?;
         owned::unlink_move_source(&source.path, &destination.path, &before, 2, false, None)?;
-        self.ctime = Some(change_time(&held.metadata()?));
+        drop(held);
+        self.ctime = Some(change_time(&landing.metadata()?));
         self.require_pinned(&destination.path)
     }
 
