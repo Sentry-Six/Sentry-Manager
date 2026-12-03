@@ -1248,7 +1248,22 @@ fn safety49_keeps_generated_clip_with_audio_and_converts_silent_clip() {
 }
 
 #[test]
-fn safety49_discard_leaves_a_running_worker_and_its_records_alone() {
+fn alpha50_discard_stops_a_running_generated_job() {
+    let base = make_base("discard-running", 3);
+    let c = open(&base, "ffmpeg", &holding_probe(&base), None);
+    c.start().unwrap();
+    let id = c.service.start(&config(&base, "replace", "direct", 1)).unwrap();
+    assert!(until(|| base.join("reached").exists(), 60_000));
+    let discarded = c.service.discard(&id);
+    fs::write(base.join("released"), b"").unwrap();
+    c.shutdown();
+    assert_eq!(discarded.unwrap()["discarded"], true);
+    assert!(c.store.load(&id).unwrap().is_none());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn alpha50_discard_requests_stop_and_preserves_records_of_a_blocked_worker() {
     let base = make_base("busy-discard", 0);
     let c = open(&base, "ffmpeg", "ffprobe", None);
     let m = c.store.create(json!({"config": config(&base, "replace", "direct", 1)}).as_object().unwrap()).unwrap();
@@ -1257,7 +1272,7 @@ fn safety49_discard_leaves_a_running_worker_and_its_records_alone() {
     let result = c.service.discard(m.id());
     let (cancelled, closed) = { let mut s = rt.lock(); s.running = false; (s.cancel_requested, s.queue_closed) };
     assert_eq!(result.unwrap_err().code.as_deref(), Some("JOB_ACTIVE"));
-    assert!(!cancelled && !closed);
+    assert!(cancelled && closed, "discard must ask even a blocked worker to stop");
     assert!(c.store.load(m.id()).unwrap().is_some());
     c.shutdown();
     fs::remove_dir_all(base).unwrap();

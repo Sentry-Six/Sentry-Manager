@@ -1657,14 +1657,7 @@ impl Service {
             if m.state() == JobState::Cancelled {
                 return Ok(public_snapshot(&m));
             }
-            {
-                let mut s = rt.lock();
-                s.cancel_requested = true;
-                s.queue_closed = true;
-            }
-            rt.do_abort();
-            Self::wake_paused(&rt);
-            self.terminate_children(&rt);
+            self.request_cancel(&rt);
             if rt.lock().running {
                 // (bounded, as Discard's: the other jobs' commands wait behind this one; a job whose
                 // thread is still stuck on a dead share is finalized by that thread when it ends)
@@ -1676,16 +1669,26 @@ impl Service {
         })
     }
 
+    fn request_cancel(&self, rt: &Runtime) {
+        {
+            let mut state = rt.lock();
+            state.cancel_requested = true;
+            state.queue_closed = true;
+        }
+        rt.do_abort();
+        Self::wake_paused(rt);
+        self.terminate_children(rt);
+    }
+
     /// discard(id)
     pub fn discard(&self, id: &str) -> SResult<Value> {
         self.mutate(|| {
             if let Some(rt) = self.runtime_of(id) {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                let mut s = rt.lock();
-                while s.running && std::time::Instant::now() < deadline {
-                    s = rt.cv.wait_timeout(s, std::time::Duration::from_millis(100)).unwrap().0;
+                if rt.lock().running {
+                    self.request_cancel(&rt);
+                    self.wait_idle_for(&rt, std::time::Duration::from_secs(30));
+                    if rt.lock().running { return Err(service_error("JOB_ACTIVE")); }
                 }
-                if s.running { return Err(service_error("JOB_ACTIVE")); }
             }
             self.0.o.store.discard(id).map_err(Fail::from)?;
             self.0.jobs.lock().unwrap().remove(id);
