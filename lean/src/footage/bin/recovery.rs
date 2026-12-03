@@ -98,25 +98,7 @@ fn withdraw_trash_link(app: &App, vehicle: &Vehicle, root: &Path, rel: &str, bin
     j.proof.withdraw_bin_link(root, &j.origin, bin)
 }
 
-fn recover_item(app: &App, vehicle: &Vehicle, root: &Path, store: &str, item: &mut BinItem) -> Res<bool> {
-    if item.files.is_empty()
-        || item
-            .files
-            .iter()
-            .any(|f| f.journal.as_ref().is_none_or(|j| j.storage != store))
-    {
-        return Ok(false);
-    }
-    let working = item.files.iter().any(|f| {
-        let j = f.journal.as_ref().unwrap();
-        f.pending
-            || j.intent != Intent::Idle
-            || matches!(j.location, Location::Unknown | Location::Both | Location::Deleted)
-    });
-    if !working && !item.files.iter().all(|f| f.location() == Location::Footage) {
-        return Ok(false);
-    }
-    let previous = item.files.clone();
+fn settle_members(app: &App, vehicle: &Vehicle, root: &Path, item: &mut BinItem, finish_trash_links: bool) {
     let trash = item
         .files
         .iter()
@@ -153,7 +135,7 @@ fn recover_item(app: &App, vehicle: &Vehicle, root: &Path, store: &str, item: &m
             f.pending = false;
             continue;
         }
-        if located == Some(Location::Both) && j.intent == Intent::Trash {
+        if finish_trash_links && located == Some(Location::Both) && j.intent == Intent::Trash {
             // Only this write-ahead direction authorizes withdrawing the Footage
             // name. An idle two-name hold or a restore may authorize the opposite.
             if j.proof.stable_on(root.join(&origin).parent().unwrap())
@@ -197,6 +179,45 @@ fn recover_item(app: &App, vehicle: &Vehicle, root: &Path, store: &str, item: &m
             j.hold = true;
         }
     }
+    // Explicit put-back must also hold an entirely landed item if the first
+    // restore checkpoint fails. Only forward reconciliation can release it.
+    if trash && (!finish_trash_links || !item.files.iter().all(|f| f.location() == Location::Bin)) {
+        for f in &mut item.files {
+            f.journal.as_mut().unwrap().hold = true;
+        }
+    }
+}
+
+/// The caller holds the vehicle and Encoder reservations. Preserve a surviving
+/// Footage link when the user has explicitly asked to put the item back.
+pub(super) fn prepare_interrupted_restore(app: &App, vehicle: &Vehicle, root: &Path, item: &mut BinItem) -> Res<()> {
+    if item.files.iter().any(|f| f.journal.as_ref().unwrap().intent != Intent::Trash) {
+        return Err(still_moving());
+    }
+    settle_members(app, vehicle, root, item, false);
+    Ok(checkpoint(app, item)?)
+}
+
+fn recover_item(app: &App, vehicle: &Vehicle, root: &Path, store: &str, item: &mut BinItem) -> Res<bool> {
+    if item.files.is_empty()
+        || item
+            .files
+            .iter()
+            .any(|f| f.journal.as_ref().is_none_or(|j| j.storage != store))
+    {
+        return Ok(false);
+    }
+    let working = item.files.iter().any(|f| {
+        let j = f.journal.as_ref().unwrap();
+        f.pending
+            || j.intent != Intent::Idle
+            || matches!(j.location, Location::Unknown | Location::Both | Location::Deleted)
+    });
+    if !working && !item.files.iter().all(|f| f.location() == Location::Footage) {
+        return Ok(false);
+    }
+    let previous = item.files.clone();
+    settle_members(app, vehicle, root, item, true);
     if item
         .files
         .iter()
@@ -212,11 +233,6 @@ fn recover_item(app: &App, vehicle: &Vehicle, root: &Path, store: &str, item: &m
         prune_bin(root, &item.files);
         app.core.db().remove_bin_item(&item.id)?;
         return Ok(true);
-    }
-    if trash && !item.files.iter().all(|f| f.location() == Location::Bin) {
-        for f in &mut item.files {
-            f.journal.as_mut().unwrap().hold = true;
-        }
     }
     if item.files != previous {
         checkpoint(app, item)?;

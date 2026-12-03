@@ -2719,7 +2719,7 @@
         "horizon",
         "sentry-six"
       ],
-      "contract": "Optional alternate requests new subfolders for conflicting names. The response reports restored, paths, remaining, conflicts, missing, failed, accessErrors, alternateAvailable and copies. A verified alternate copy can leave its original held."
+      "contract": "Restore puts verified bin members back in Footage, including a split or interrupted trash item, using its journal without a prior scan. Optional alternate requests new subfolders for conflicting names. The response reports restored, paths, remaining, conflicts, missing, failed, accessErrors, alternateAvailable and copies. A verified alternate copy can leave its original held."
     },
     {
       "method": "POST",

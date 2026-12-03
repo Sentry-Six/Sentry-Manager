@@ -34,9 +34,6 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
         let mut item = app.core.db().bin_item(id)?.ok_or_else(not_in_bin)?;
         let (v, root) = root_of(app, &vid)?;
         let anchor = check_storage(&v, &item)?;
-        if item.files.iter().any(|f| f.pending) {
-            return Err(still_moving());
-        }
         let destinations: Vec<_> = item
             .files
             .iter()
@@ -74,6 +71,9 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
                 .all(|f| matches!(f.journal.as_ref().unwrap().intent, Intent::Idle))
         {
             return Err(not_here(&v.name));
+        }
+        if item.files.iter().any(|f| f.pending) {
+            recovery::prepare_interrupted_restore(app, &v, root, &mut item)?;
         }
         let mut paths = Vec::new();
         let mut conflicts = 0;
