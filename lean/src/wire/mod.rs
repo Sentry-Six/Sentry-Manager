@@ -321,6 +321,8 @@ fn hooks(srv: &Arc<Server>) {
     }));
     let s = srv.clone();
     st.hooks.conversions_active.set(Arc::new(move || s.converter().map(|c| c.active_external()).unwrap_or_default()));
+    let s2 = srv.clone();
+    st.hooks.conversion_states.set(Arc::new(move || s2.converter().map(|c| c.external_states()).unwrap_or_default()));
     if let Some(ops) = srv.ops().cloned() {
         // the supervisor's RAPL readings (stats.setRapl), a 500's crash note, a panic's
         let o = ops.clone();

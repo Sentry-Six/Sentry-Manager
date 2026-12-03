@@ -1514,8 +1514,12 @@ impl Service {
         self.0.jobs.lock().unwrap().values().map(|rt| {
             let s = rt.lock();
             let m = &s.manifest;
-            let mut job = json!({ "id": m.id(), "state": m.state(), "autoConvert": m.config().get("autoConvert") == Some(&Value::Bool(true)) });
+            let mut job = json!({ "id": m.id(), "state": m.state(), "autoConvert": m.config().get("autoConvert") == Some(&Value::Bool(true)), "sourceRoot": m.config().get("sourceRoot").cloned().unwrap_or(Value::Null) });
             if let Some(block) = m.get("permissionBlock") { job["permissionBlock"] = block.clone(); }
+            // (a job still waiting for its startup recovery runs on once let go)
+            if let Some(rec) = m.get("recovery").filter(|r| !r.is_null()) { job["recovery"] = rec.clone(); }
+            // (a Pause asked for and still letting the clips in progress finish)
+            if s.pause_requested { job["pauseRequested"] = json!(true); }
             job
         }).collect()
     }
@@ -1691,6 +1695,12 @@ impl Service {
                 // (bounded, as Discard's: the other jobs' commands wait behind this one; a job whose
                 // thread is still stuck on a dead share is finalized by that thread when it ends)
                 self.wait_idle_for(&rt, std::time::Duration::from_secs(30));
+                // (a run that ended without finishing it, a recovery that left the job paused just
+                // as the Cancel came, is finished here)
+                let ended = { let s = rt.lock(); !s.running && s.cancel_requested };
+                if ended && !rt.manifest().state().is_terminal() {
+                    self.finalize(&rt)?;
+                }
             } else {
                 self.finalize(&rt)?;
             }

@@ -123,6 +123,12 @@ impl Service {
                         me.emit(&rt2, "recovery_failed", vec![("code", json!(stable_failure(&e, "operation-failed")))]);
                     }
                 }
+                // (a Cancel that came while its recovery left the job paused, and gave up waiting
+                // for it, is finished here: its runtime is not used again)
+                let pending = { let s = rt2.lock(); s.cancel_requested && !s.manifest.state().is_terminal() };
+                if pending {
+                    let _ = me.finalize(&rt2);
+                }
                 me.0.o.staging.finish_storage_checks(&id2);
                 {
                     let mut s = rt2.lock();

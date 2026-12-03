@@ -298,6 +298,9 @@ impl Converter {
                 }
             }
         }
+        // automatic conversion's settings and index before any automatic job resumes discovering,
+        // and the pause of a job whose folder was taken out before its recovery relaunches it
+        self.auto.start();
         let service = self.service.clone();
         let ids: Vec<String> = recovered.iter().filter_map(|s| s["id"].as_str().map(str::to_string)).collect();
         std::thread::spawn(move || {
@@ -307,8 +310,6 @@ impl Converter {
             }
             retry_recoveries(&service, retry);
         });
-        // automatic conversion's settings and index before any automatic job resumes discovering
-        self.auto.start();
         if complete {
             sweep_empty_snapshot_folders(&self.service, &self.bench, &self.temp_path);
             self.sweep_leftover_snapshot_folders(&summaries);

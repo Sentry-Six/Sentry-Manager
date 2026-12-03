@@ -75,6 +75,10 @@ impl Conv {
     pub fn active_external(&self) -> Vec<String> {
         self.jobs.lock().unwrap().iter().filter(|(_, st)| ACTIVE.contains(&st.as_str())).map(|(id, _)| format!("converter:{id}")).collect()
     }
+    /// the conversions under way by their Activity external id, with the job's state
+    pub fn external_states(&self) -> HashMap<String, String> {
+        self.jobs.lock().unwrap().iter().filter(|(_, st)| ACTIVE.contains(&st.as_str())).map(|(id, st)| (format!("converter:{id}"), st.clone())).collect()
+    }
     /// index.js busyPaths: the clips of active jobs in hand (`processing`), as absolute paths
     pub fn busy_paths(&self) -> Vec<String> {
         let ids: Vec<String> = self.jobs.lock().unwrap().iter().filter(|(_, st)| ACTIVE.contains(&st.as_str())).map(|(id, _)| id.clone()).collect();

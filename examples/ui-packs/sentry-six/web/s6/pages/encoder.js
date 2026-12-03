@@ -4,7 +4,7 @@ import { esc, invoke as previewInvoke, api as previewApi, clientId, scope, sheet
 import { icon } from '../icons.js';
 import { size } from '../format.js';
 import { KEEP_CHIPS, LEVELS, fromSaved, toVehicleConfig, toAutoSettings, planSentence, scheduleText, nextCheckLabel, expertSummary, dayStates, levelOf, levelDevice, previewPercent, previewMeasured, previewSource, previewMegabytes, previewProgress, previewFailure, dayHeat, footageEstimate, nextAgingDay, catchUpProgress, speedStatus, speedEstimate, statusNoun, clipFailures, currentFailureExplained, currentRunSummary, discoveryIssueText } from '../encoderModel.js';
-import { onPreview, streamReady, follow, counts, ACTIVE, PAUSED, describe, applySnapshot, hardwareLabel } from '../convert.js';
+import { onPreview, streamReady, follow, counts, ACTIVE, describe, applySnapshot, hardwareLabel, notePause, pausing } from '../convert.js';
 import { describeJob } from '../jobs.js';
 
 const GROUPS = {
@@ -121,7 +121,8 @@ async function renderStatus(mount, ctx, initial, show) {
     const waiting = c ? c.queued + c.inFlight : Number.isFinite(pending) ? pending : null;
     mount.querySelector('[data-savings-note]').hidden = !Number.isFinite(saved?.bytes) && !Number.isFinite(saved?.clips);
     mount.querySelector('[data-catchup]').hidden = !status.catchUp?.[root];
-    const paused = active && PAUSED.has(active.state);
+    // (paused by a person; a wait for the connection is neither paused nor resumable)
+    const paused = active?.state === 'paused', waitingNet = active?.state === 'paused_network';
     const recovery = recoveryText(current);
     const speed = speedStatus(status.speedTests?.[root], config);
     update('[data-speed-summary]', esc(speed.summary));
@@ -132,12 +133,13 @@ async function renderStatus(mount, ctx, initial, show) {
     mount.querySelector('[data-speed-apply]').disabled = busy;
     const progress = active && catchUpProgress(active, c), device = active && encoder ? hardwareLabel(active, encoder) : '';
     update('[data-catchup-progress]', progress
-      ? `<progress max="${progress.total}" value="${progress.done}" aria-label="Catch-up progress for the current job"></progress><div class="encoder-progress-caption"><span>${progress.percent}% · ${progress.unit === 'bytes' ? `${size(progress.done)} of ${size(progress.total)}` : `${progress.done.toLocaleString()} of ${progress.total.toLocaleString()} ${statusNoun(progress.total, 'clip')}`} processed in this job · ${paused ? 'Paused' : 'In progress'}</span>${device ? `<span>${esc(device)}</span>` : ''}</div>${active.discoveryComplete === false ? '<small>Still looking for clips; the total may grow.</small>' : ''}`
-      : `<progress aria-label="Preparing catch-up"></progress><p>${active ? paused ? 'Paused.' : 'Looking for eligible clips…' : status.active?.[root] ? 'Reading catch-up progress…' : 'Waiting for the server to start the catch-up job.'}</p>`);
+      ? `<progress max="${progress.total}" value="${progress.done}" aria-label="Catch-up progress for the current job"></progress><div class="encoder-progress-caption"><span>${progress.percent}% · ${progress.unit === 'bytes' ? `${size(progress.done)} of ${size(progress.total)}` : `${progress.done.toLocaleString()} of ${progress.total.toLocaleString()} ${statusNoun(progress.total, 'clip')}`} processed in this job · ${paused ? 'Paused' : waitingNet ? `Waiting for the connection to come back${pausing(active) ? '; it pauses once it is back' : ''}` : pausing(active) ? 'Pausing: the clips in progress finish first' : 'In progress'}</span>${device ? `<span>${esc(device)}</span>` : ''}</div>${active.discoveryComplete === false ? '<small>Still looking for clips; the total may grow.</small>' : ''}`
+      : `<progress aria-label="Preparing catch-up"></progress><p>${active ? paused ? 'Paused.' : waitingNet ? `Waiting for the connection to come back${pausing(active) ? '; it pauses once it is back' : ''}.` : pausing(active) ? 'Pausing: the clips in progress finish first.' : 'Looking for eligible clips…' : status.active?.[root] ? 'Reading catch-up progress…' : 'Waiting for the server to start the catch-up job.'}</p>`);
     const jobButton = mount.querySelector('[data-job-command]');
     jobButton.hidden = !active || Boolean(recovery && !active.startupRecovering); jobButton.disabled = busy || Boolean(recovery) || (paused && Object.values(status.speedTests || {}).some((s) => s.phase === 'running'));
     jobButton.title = jobButton.disabled && !busy ? 'A speed test is running; resume when it finishes' : '';
-    jobButton.textContent = paused ? 'Resume' : 'Pause';
+    jobButton.textContent = paused ? 'Resume' : active && pausing(active) ? 'Pausing…' : 'Pause';
+    if (active && pausing(active)) jobButton.disabled = true;
     mount.querySelector('[data-change]').disabled = busy;
     mount.querySelector('[data-off]').disabled = busy;
     const aging = nextAgingDay(days, choice.keep, vehicle.timezone);
@@ -260,7 +262,10 @@ async function renderStatus(mount, ctx, initial, show) {
     if (!job || busy || recoveryText(job)) return;
     busy = true; commandError = ''; draw();
     try {
-      const result = await invoke(PAUSED.has(job.state) ? 'resume' : 'pause', { jobId: job.id });
+      // (Resume only a job paused by a person: a wait for the connection takes a Pause)
+      const pause = job.state !== 'paused';
+      const result = await invoke(pause ? 'pause' : 'resume', { jobId: job.id });
+      notePause(job.id, pause);
       if (valid()) { snapshot = result; applySnapshot(result); }
     } catch (error) { if (valid()) commandError = errorText(error); }
     finally { busy = false; draw(); }

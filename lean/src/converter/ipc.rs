@@ -960,7 +960,16 @@ impl Bridge {
                 let next = offset.saturating_add(items.len());
                 bounded(&json!({"total":matches.len(),"nextOffset":if next < matches.len() {Some(next)} else {None},"items":items}), MAX_SNAPSHOT_BYTES, true, true)
             }
-            "pause" => sanitize_snapshot(&self.service.pause(&job_id(p)?)?),
+            "pause" => {
+                let id = job_id(p)?;
+                // paused by the owner: no automatic resume runs it on until they resume it
+                // (recorded before the pause, between two of automatic conversion's ticks)
+                let snap = match self.extras().auto {
+                    Some(auto) => auto.owner_pause(&id, || self.service.pause(&id))?,
+                    None => self.service.pause(&id)?,
+                };
+                sanitize_snapshot(&snap)
+            }
             "setConcurrency" => {
                 let m = p.and_then(Value::as_object);
                 if !m.is_some_and(|m| m.len() == 2 && m.get("concurrency").is_some_and(contracts::is_valid_concurrency)) {
@@ -1010,20 +1019,57 @@ impl Bridge {
             }
             "resume" => {
                 let id = job_id(p)?;
-                let snap = self.service.resume(&id)?;
+                let (snap, mark) = match self.extras().auto {
+                    Some(auto) => {
+                        let (r, m) = auto.owner_guarded(&id, || self.service.resume(&id));
+                        (r?, Some(m))
+                    }
+                    None => (self.service.resume(&id)?, None),
+                };
                 // resumed by the owner: "pause my own conversions" leaves it alone now
-                if let Some(auto) = self.extras().auto {
-                    auto.owner_resumed(&id);
+                // (a Pause that came in meanwhile is newer and stays)
+                if let (Some(auto), Some(mark)) = (self.extras().auto, mark) {
+                    auto.owner_resumed_since(&id, mark);
                 }
                 sanitize_snapshot(&snap)
             }
-            "cancel" => sanitize_snapshot(&self.service.cancel(&job_id(p)?)?),
-            "discard" => {
-                self.service.discard(&job_id(p)?)?;
-                self.current_job()
+            "cancel" | "discard" | "retryFailed" | "retryTemporary" => {
+                let id = job_id(p)?;
+                let auto = self.extras().auto;
+                // (Cancel may wait for the run to go idle: not under job_control; the job ends,
+                // and an ended job's record is dropped on the next tick anyway)
+                let mut mark = auto.as_ref().map(|a| a.owner_mark(&id));
+                let mut guarded = |op: &dyn Fn() -> SResult<Value>| -> SResult<Value> {
+                    match &auto {
+                        Some(a) => {
+                            let (r, m) = a.owner_guarded(&id, op);
+                            mark = Some(m);
+                            r
+                        }
+                        None => op(),
+                    }
+                };
+                let (ended, out) = match name {
+                    "cancel" => (true, sanitize_snapshot(&self.service.cancel(&id)?)),
+                    "discard" => {
+                        self.service.discard(&id)?;
+                        (true, self.current_job())
+                    }
+                    "retryFailed" => (true, sanitize_snapshot(&guarded(&|| self.service.retry_failed(&id))?)),
+                    // (a retry on a paused job keeps it paused: still the person's pause)
+                    _ => {
+                        let snap = guarded(&|| self.service.retry_temporary(&id))?;
+                        (snap["state"] != "paused", sanitize_snapshot(&snap))
+                    }
+                };
+                // (ended, or started again: no longer a job the person keeps paused)
+                if ended {
+                    if let (Some(auto), Some(mark)) = (auto, mark) {
+                        auto.clear_owner_paused_since(&id, mark);
+                    }
+                }
+                out
             }
-            "retryFailed" => sanitize_snapshot(&self.service.retry_failed(&job_id(p)?)?),
-            "retryTemporary" => sanitize_snapshot(&self.service.retry_temporary(&job_id(p)?)?),
             "dismissSummary" => sanitize_snapshot(&self.service.dismiss_summary(&job_id(p)?)?),
             "getCapabilities" => {
                 no_payload(p)?;

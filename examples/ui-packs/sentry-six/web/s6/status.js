@@ -149,6 +149,7 @@ export function overviewStatus({
   checks = [],
   days = [],
   now = new Date(),
+  conversionPaused = false,
 } = {}) {
   if (!vehicle)
     return {
@@ -180,7 +181,8 @@ export function overviewStatus({
   )
     first = 'Your footage is safe and up to date.';
   else first = 'Your footage is safe. The newest is from ' + label(inv.lastDay, now) + '.';
-  let second = 'Nothing needs you right now.';
+  // (a paused conversion waits for the person, though nothing is wrong)
+  let second = conversionPaused ? 'Its conversion is paused.' : 'Nothing needs you right now.';
   if (attention.length) {
     if (attention[0].kind === 'space-' + vehicle.id) {
       second =
