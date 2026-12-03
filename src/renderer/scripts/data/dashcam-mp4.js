@@ -87,12 +87,12 @@ class DashcamMP4 {
         const entries = this.boxes(stsd.start + 8, stsd.end);
         if (this.view.getUint32(stsd.start + 4) !== 1 || entries.length !== 1) throw new Error('Unsupported video sample descriptions');
         const entry = entries[0];
-        const configName = { avc1: 'avcC', hvc1: 'hvcC', av01: 'av1C' }[entry.type];
+        const configName = { avc1: 'avcC', hvc1: 'hvcC', hev1: 'hvcC', av01: 'av1C' }[entry.type];
         if (!configName) throw new Error(`Unsupported video sample entry ${entry.type}`);
         this.requireBytes(entry.start, 78, entry.end, `${entry.type} sample entry`);
         const description = this.findBox(entry.start + 78, entry.end, configName);
         const o = description.start;
-        this.requireBytes(o, entry.type === 'avc1' ? 7 : entry.type === 'hvc1' ? 23 : 4, description.end, configName);
+        this.requireBytes(o, entry.type === 'avc1' ? 7 : configName === 'hvcC' ? 23 : 4, description.end, configName);
         if (this.view.getUint8(o) !== (entry.type === 'av01' ? 0x81 : 1)) throw new Error(`Unsupported ${configName} version`);
         let codec = entry.type, sps = null, pps = null, lengthSize = 4;
         if (entry.type === 'avc1') {
@@ -113,7 +113,7 @@ class DashcamMP4 {
             sps = readSets(this.view.getUint8(o + 5) & 31);
             this.requireBytes(p, 1, description.end, 'AVC PPS count');
             pps = readSets(this.view.getUint8(p++));
-        } else if (entry.type === 'hvc1') {
+        } else if (configName === 'hvcC') {
             lengthSize = (this.view.getUint8(o + 21) & 3) + 1;
         }
 
@@ -276,6 +276,8 @@ class DashcamMP4 {
             // zero-length sample (which has no picture of its own), kept as `seiMore`
             const seis = av1 ? [...(av1[frames.length] || [])] : [];
             let data = null, keyframe = false, markers = 0;
+            const standard = [], samePicture = [];
+            const seenPayloads = new Set();
             if (av1) data = new Uint8Array(this.buffer.slice(sample.offset, sample.offset + sample.size));
             else for (const nal of this.records(sample.offset, sample.offset + sample.size, config.lengthSize)) {
                 if (config.sampleEntry === 'avc1') {
@@ -294,33 +296,54 @@ class DashcamMP4 {
                     else if (nal[0] === 0x61 && nal[1] === 0x01) throw new Error('Invalid HEVC carrier picture marker');
                     else if (nal[0] === 0x66 && nal[1] === 0x01) {
                         const original = DashcamMP4.concat(Uint8Array.of(6, 5), nal.subarray(2));
-                        if (!this.seiPayload(original)) throw new Error('Invalid HEVC compatibility record');
+                        const payload = this.seiPayload(original);
+                        if (!payload) throw new Error('Invalid HEVC compatibility record');
                         const decoded = this.decodeSei(original, SeiMetadata);
                         if (SeiMetadata && !decoded) throw new Error('Invalid HEVC telemetry protobuf');
-                        if (decoded) { seis.push(decoded); if (messages) messages.push(decoded); }
+                        if (decoded) seis.push(decoded);
                         hasCompatibility = true;
+                        seenPayloads.add(payload.toString());
+                    } else if (type === 39 || type === 40) {
+                        // Tesla's record in a standard SEI, as other archive converters write it
+                        // (the server's hevc_sei_payload reads the same form)
+                        if (SeiMetadata) for (const payload of this.hevcSeiPayloads(nal)) standard.push(payload);
                     } else if (type <= 31) { if (!data) data = nal; keyframe ||= type >= 16 && type <= 23; }
                 }
+            }
+            // Keep compatibility records in their original order, including the closing sample.
+            // Standard prefix/suffix NALs can repeat the same bytes on this picture.
+            for (const payload of standard) {
+                const key = payload.toString();
+                if (seenPayloads.has(key)) continue;
+                seenPayloads.add(key);
+                let decoded;
+                try { decoded = SeiMetadata.decode(payload); } catch { continue; }
+                if (decoded) (seis.length ? samePicture : seis).push(decoded);
             }
             if (!data) throw new Error('Invalid video sample: missing picture');
             markerCounts.push(markers);
             const frame = { index: frames.length, timestamp: sample.timestamp, duration: config.durations[frames.length],
                 keyframe, data, sei: seis.length ? seis[0] : null, sps: currentSps, pps: currentPps };
             if (seis.length > 1) frame.seiMore = seis.slice(1);
+            if (samePicture.length) frame.seiSamePicture = samePicture;
+            if (messages && (config.sampleEntry === 'hvc1' || config.sampleEntry === 'hev1')) {
+                for (const [, record] of DashcamMP4.recordsOf(frame)) messages.push(record);
+            }
             frames.push(frame);
         }
-        if (config.sampleEntry === 'hvc1' && (hasCompatibility || markerCounts.some(Boolean)) && markerCounts.some(count => count !== 1)) throw new Error('Invalid HEVC carrier picture marker count');
+        if ((hasCompatibility || markerCounts.some(Boolean)) && markerCounts.some(count => count !== 1)) throw new Error('Invalid HEVC carrier picture marker count');
         return frames;
     }
 
     /**
-     * A frame's telemetry records with their times: [[ms, sei], ...]. The frame's own
+     * A frame's telemetry records with their times: [[ms, sei], ...]. Its standard SEI records
      * at its time; a record carried from Tesla's closing zero-length sample (a converted
      * clip keeps it on the last picture) where that sample was, one frame later.
      */
     static recordsOf(frame) {
         if (!frame || !frame.sei) return [];
         const out = [[frame.timestamp, frame.sei]];
+        for (const record of frame.seiSamePicture || []) out.push([frame.timestamp, record]);
         for (const more of frame.seiMore || []) out.push([frame.timestamp + (frame.duration || 0), more]);
         return out;
     }
@@ -356,6 +379,32 @@ class DashcamMP4 {
         while (i < rbsp.length && rbsp[i] === 0x42) i++;
         if (i === prefix || rbsp[i++] !== 0x69 || i >= rbsp.length - 1) return null;
         return rbsp.subarray(i, rbsp.length - 1);
+    }
+
+    /**
+     * Tesla protobufs in a standard H.265 SEI NAL (prefix 39 or suffix 40), in message order.
+     */
+    *hevcSeiPayloads(nal) {
+        if (nal.length < 4 || nal[nal.length - 1] !== 0x80) return;
+        const rbsp = this.stripEmulationBytes(nal.subarray(2));
+        const last = rbsp.length - 1;
+        let i = 0;
+        const coded = () => {
+            let n = 0;
+            while (i < rbsp.length && rbsp[i] === 255) { n += 255; i++; }
+            if (i >= rbsp.length) return null;
+            return n + rbsp[i++];
+        };
+        while (i < last) {
+            const type = coded();
+            const size = coded();
+            if (type === null || size === null || i + size > last) return;
+            const body = rbsp.subarray(i, i + size);
+            i += size;
+            let marks = 0;
+            while (marks < body.length && body[marks] === 0x42) marks++;
+            if (type === 5 && marks > 0 && body[marks] === 0x69 && body.length > marks + 1) yield body.subarray(marks + 1);
+        }
     }
 
     /** Strip H.264 emulation prevention bytes */
