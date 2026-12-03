@@ -54,3 +54,11 @@ test('a permanent delete reports how each removed file was verified', async () =
   assert.match(mixed, /1 file (?:by|using) SHA-256/i);
   assert.equal(deleteVerification([]), '');
 });
+
+test('delete and empty explain when an open reader releases file space', async () => {
+  const { deleteVerification, emptyResult } = await import('../web/binResults.js');
+  const receipt = { bytes: 24, verification: { metadata: 1, sha256: 0 }, readerHeld: 1 };
+  assert.match(deleteVerification([{}, receipt]), /space.*when.*reader.*close/i);
+  assert.match(emptyResult({ ...receipt, deleted: 1, failed: 0, remaining: 0 }, String), /space.*when.*reader.*close/i);
+  assert.doesNotMatch(deleteVerification([{ ...receipt, readerHeld: 0 }]), /reader/i);
+});

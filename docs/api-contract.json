@@ -2740,7 +2740,7 @@
         "flux",
         "horizon"
       ],
-      "contract": "Requires confirm=true. bytes counts logical file bytes removed. verification.metadata and verification.sha256 count removed files checked by each method. A pending content proof permits a metadata-checked manual deletion. Storage or file identity uncertainty holds the item."
+      "contract": "Requires confirm=true. bytes counts logical file bytes removed. verification.metadata and verification.sha256 count removed files checked by each method. When present, readerHeld counts removed files whose space returns when the last reader closes. A pending content proof permits a metadata-checked manual deletion. Storage or file identity uncertainty holds the item."
     },
     {
       "method": "POST",
@@ -2761,7 +2761,7 @@
         "flux",
         "horizon"
       ],
-      "contract": "Requires confirm=true and ids of the displayed items. A changed selection returns 409. Returns deleted, failed, remaining, bytes, verification method counts and error. Stops at the first failure."
+      "contract": "Requires confirm=true and ids of the displayed items. A changed selection returns 409. Returns deleted, failed, remaining, bytes, verification method counts and error. When present, readerHeld counts removed files still open by a reader. Stops at the first failure."
     },
     {
       "method": "GET",

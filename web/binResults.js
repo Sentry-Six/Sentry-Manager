@@ -78,7 +78,9 @@ export function deleteVerification(results) {
     const count = results.reduce((sum, result) => sum + Number(result.verification?.[key] || 0), 0);
     if (count) checks.push(`${number(count)} file${count === 1 ? '' : 's'} using ${method}`);
   }
-  return checks.length ? ' Verified ' + checks.join(' and ') + '.' : '';
+  const verified = checks.length ? ' Verified ' + checks.join(' and ') + '.' : '';
+  const waiting = results.some(result => result.readerHeld > 0);
+  return verified + (waiting ? ' Space used by open files returns when the last reader closes.' : '');
 }
 
 export function emptyResult(out, bytes) {
