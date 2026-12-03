@@ -418,6 +418,24 @@ fn rb51_two_private_delete_links_survive_until_retry_or_recovery() {
 }
 
 #[test]
+fn rb51b_legacy_split_refuses_another_trash_by_metadata() {
+    let f = fixture("split-legacy", &[(A, b"original")]);
+    let item = bin_first(&f);
+    std::fs::hard_link(f.root.join(&item.files[0].bin_rel), f.root.join(A)).unwrap();
+    // A legacy content mismatch cannot release the earlier item's claim to this
+    // recording. A retry needs only metadata to defer both names to that item.
+    manager_db(&f, r#"UPDATE bin_items SET files=json_set(files,
+        '$[0].journal.location','both', '$[0].journal.hold',json('true'),
+        '$[0].journal.proof.content',json('{"samples":"different","digest":"different"}'))"#);
+    f.app.scan_now("car", true).unwrap();
+    let retried = bin::trash(&f.app, "car", &[ids(&f.app)[0].0.clone()], "manual").unwrap();
+    assert!(retried.moved.is_empty());
+    assert_eq!(retried.partial[0]["itemId"], item.id);
+    assert!(f.root.join(A).is_file());
+    assert_eq!(f.core.db().bin_items(Some("car")).unwrap().len(), 1);
+}
+
+#[test]
 fn rb51_retry_of_a_two_name_move_uses_the_existing_item() {
     use sentry_lean::footage::bin_journal::Location;
     let f = fixture("two-name-retry", &[(A, b"original")]);

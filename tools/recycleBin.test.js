@@ -45,3 +45,12 @@ test('watch-only bin renders suppress destructive controls on each draw', async 
   assert.equal(button.hidden, true);
   assert.equal(button.disabled, true);
 });
+
+test('a permanent delete reports how each removed file was verified', async () => {
+  const { deleteVerification } = await import('../web/binResults.js');
+  assert.match(deleteVerification([{ verification: { metadata: 2, sha256: 0 } }]), /2 files? (?:by|using) metadata/i);
+  const mixed = deleteVerification([{ verification: { metadata: 0, sha256: 1 } }, { verification: { metadata: 1, sha256: 0 } }]);
+  assert.match(mixed, /1 file (?:by|using) metadata/i);
+  assert.match(mixed, /1 file (?:by|using) SHA-256/i);
+  assert.equal(deleteVerification([]), '');
+});

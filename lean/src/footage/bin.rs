@@ -11,6 +11,8 @@ use super::bin_journal::{self as journal, Intent, Location, Member, Proof, Seen}
 use std::io;
 use std::os::fd::AsRawFd;
 mod recovery;
+#[cfg(test)]
+mod proof_tests;
 pub use recovery::reconcile;
 mod actions;
 pub use actions::{restore, restore_as, delete_files, delete_forever};

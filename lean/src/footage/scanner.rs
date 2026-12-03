@@ -314,6 +314,10 @@ fn birth_ms(md: &std::fs::Metadata) -> f64 {
 }
 
 pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> ScanResult {
+    scan_with_mounts(root, previous, concurrency, crate::converter::mount_place::Table::read())
+}
+
+pub(super) fn scan_with_mounts(root: &Path, previous: Option<&Previous>, concurrency: usize, mounts: Option<crate::converter::mount_place::Table>) -> ScanResult {
     let started = now_ms();
     // "the last two hours" reach back from when the previous scan started (the first after a restart)
     let recent_from = started.min(previous.and_then(|p| p.started_ms).unwrap_or(started)) - RECENT_MS;
@@ -417,7 +421,6 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
             }
         }
     };
-    let mounts = crate::converter::mount_place::Table::read();
     let stat_files = |batch: Vec<(String, Class, u64)>| {
         let mut done = Vec::with_capacity(batch.len());
         let mut errors = Vec::new();
