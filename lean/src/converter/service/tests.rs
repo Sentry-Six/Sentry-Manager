@@ -1248,6 +1248,23 @@ fn safety49_keeps_generated_clip_with_audio_and_converts_silent_clip() {
 }
 
 #[test]
+fn alpha50_early_resume_explains_startup_recovery_and_preserves_the_job() {
+    let base = make_base("startup-resume", 0);
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    let m = c.store.create(json!({"config":config(&base,"replace","direct",1),"state":"paused",
+        "recovery":{"fromState":"waiting","action":"resume-queue"}}).as_object().unwrap()).unwrap();
+    c.service.recover(m.id(), true).unwrap();
+    let snapshot = c.service.get(m.id()).unwrap();
+    let response = c.service.resume(m.id());
+    c.service.continue_recovery(m.id()).unwrap();
+    c.service.wait_for_recovery(m.id()).unwrap();
+    c.shutdown();
+    assert_eq!(snapshot["startupRecovering"], true);
+    assert_eq!(response.unwrap_err().code.as_deref(), Some("RECOVERY_IN_PROGRESS"));
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn alpha50_separate_output_converts_from_a_read_only_source() {
     use std::os::unix::fs::PermissionsExt;
     let base = make_base("readonly-separate", 1);
@@ -1333,6 +1350,18 @@ fn safety49_restart_checks_a_clip_after_its_snapshot_record_was_cleared() {
             let m = c.store.load(m.id()).unwrap().unwrap();
             assert_eq!(m.get("recovery").unwrap()["action"], "manual-intervention");
             assert_eq!(m.items[0].str("state"), Some("processing"));
+            let current = c.service.get(m.id()).unwrap();
+            assert_eq!(super::super::ipc::sanitize_snapshot(&current).unwrap()["recoveryFiles"]["relativePath"], rel);
+            let mut second = m.items[0].value().clone();
+            second["id"] = json!("item-000002");
+            second["relativePath"] = json!("RecentClips/other-generated.mp4");
+            second["sourcePath"] = json!(base.join("footage/TeslaCam/RecentClips/other-generated.mp4"));
+            let other = c.store.create(json!({"config":m.config(),"state":"replacing","items":[second],
+                "activeItemId":"item-000002","replacementPhase":phase}).as_object().unwrap()).unwrap();
+            let mut ambiguous = m.clone();
+            ambiguous.top.remove("activeItemId");
+            Arc::make_mut(&mut ambiguous.items).push(other.items[0].clone());
+            assert!(super::public_snapshot(&ambiguous).get("recoveryFiles").is_none());
         }
         c.shutdown();
         fs::remove_dir_all(base).unwrap();

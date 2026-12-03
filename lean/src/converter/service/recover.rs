@@ -95,6 +95,7 @@ impl Service {
                 }
                 s.running = true;
                 s.run_kind = Some("recovery");
+                s.startup_recovering = true;
                 s.release_recovery = if defer { Some(false) } else { None };
             }
             let me = self.clone();
@@ -127,10 +128,12 @@ impl Service {
                     let mut s = rt2.lock();
                     s.running = false;
                     s.run_kind = None;
+                    s.startup_recovering = false;
                 }
                 rt2.cv.notify_all();
+                me.queue_snapshot(&rt2, true);
             });
-            Ok(public_snapshot(&rt.manifest()))
+            Ok(rt.snapshot().to_value())
         })
     }
 

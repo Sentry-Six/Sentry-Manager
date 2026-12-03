@@ -1095,7 +1095,12 @@ impl Service {
                 s.queue_closed = true;
             }
         }
-        let from_recovery = rt.lock().run_kind == Some("recovery");
+        let from_recovery = {
+            let mut s = rt.lock();
+            s.startup_recovering = false;
+            s.run_kind == Some("recovery")
+        };
+        if from_recovery { self.queue_snapshot(rt, true); }
         let me = self.clone();
         let rt2 = rt.clone();
         let body = move || {

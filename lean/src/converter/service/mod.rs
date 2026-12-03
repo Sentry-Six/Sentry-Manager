@@ -202,8 +202,13 @@ fn failure_details_of(job: &str) -> HashMap<String, String> {
 
 /// with_failure_detail, the clip's detail looked up by `detail`
 fn with_detail_from(v: &Value, detail: impl FnOnce(&str) -> Option<String>) -> Option<Value> {
-    detailed_failure(v.get("failure").and_then(|f| f.get("code")).and_then(Value::as_str)?)?;
-    let d = detail(v.get("id")?.as_str()?).unwrap_or_else(|| DETAIL_NOT_KNOWN.to_string());
+    let code = v.get("failure")?.get("code")?.as_str()?;
+    let d = if code == "footage-drive-full" {
+        super::staging::message_of("FOOTAGE_DRIVE_FULL").to_owned()
+    } else {
+        detailed_failure(code)?;
+        detail(v.get("id")?.as_str()?).unwrap_or_else(|| DETAIL_NOT_KNOWN.to_string())
+    };
     let mut c = v.clone();
     c["failure"]["detail"] = Value::String(d);
     Some(c)
@@ -666,6 +671,26 @@ impl Snap {
             }
             head.insert(k.clone(), v.clone());
         }
+        if m.get("recovery").is_some_and(|r| r["action"] == "manual-intervention") {
+            let active = m.active_item();
+            let item = active.or_else(|| {
+                let mut pending = m.items.iter().filter(|i| i.state() == ItemState::Processing);
+                let first = pending.next()?;
+                pending.next().is_none().then_some(first)
+            });
+            if let Some(item) = item {
+                let mut files = json!({"relativePath":item.str("relativePath")});
+                let backup = item.get("ownedPaths").and_then(|p| p["replacementBackup"].as_str())
+                    .or_else(|| active.and_then(|_| m.get("ownedPaths"))?.get("replacementBackup")?.as_str());
+                if let (Some(src), Some(bak)) = (item.str("sourcePath"), backup) {
+                    let bak = Path::new(bak);
+                    if bak.parent() == Path::new(src).parent() {
+                        files["backup"] = json!(bak.file_name().and_then(|s| s.to_str()));
+                    }
+                }
+                head.insert("recoveryFiles".into(), files);
+            }
+        }
         // (only when this process tidied something for the job: every other snapshot is as before)
         if let Some(c) = backup_cleanup_json(m.id()) {
             head.insert("backupCleanup".into(), c);
@@ -774,6 +799,7 @@ pub struct RtState {
     pub commit_holder: Option<String>,
     pub running: bool,
     pub run_kind: Option<&'static str>,
+    startup_recovering: bool,
     /// the step a stop interrupted (the job's state, or the one its pause recorded)
     pub stop_phase: Option<JobState>,
     pub stop_item_id: Option<String>,
@@ -836,6 +862,7 @@ impl Runtime {
                 commit_holder: None,
                 running: false,
                 run_kind: None,
+                startup_recovering: false,
                 stop_phase: None,
                 stop_item_id: None,
                 stop_while_paused: false,
@@ -865,6 +892,13 @@ impl Runtime {
     pub fn manifest(&self) -> Manifest {
         self.lock().manifest.clone()
     }
+    fn snapshot(&self) -> Snap {
+        let (m, recovering) = { let s = self.lock(); (s.manifest.clone(), s.startup_recovering) };
+        let mut snap = Snap::of(&m);
+        if recovering { snap.head.insert("startupRecovering".into(), json!(true)); }
+        snap
+    }
+
     pub fn signal(&self) -> Arc<AtomicBool> {
         self.abort.lock().unwrap().clone()
     }
@@ -1099,7 +1133,7 @@ impl Service {
             return;
         }
         if urgent || self.0.o.snapshot_interval_ms == 0 {
-            let snap = Snap::of(&rt.manifest());
+            let snap = rt.snapshot();
             self.emit_snapshot(rt, snap);
             return;
         }
@@ -1123,7 +1157,7 @@ impl Service {
                 std::mem::take(&mut s.snapshot_dirty)
             };
             if dirty && me.has_listeners() {
-                me.emit_snapshot(&rt, Snap::of(&rt.manifest()));
+                me.emit_snapshot(&rt, rt.snapshot());
             }
             let mut s = rt.lock();
             if !s.running && !s.snapshot_dirty {
@@ -1422,10 +1456,8 @@ impl Service {
 
     /// get(id) as a Snap (its clips not copied)
     pub fn get_snap(&self, id: &str) -> SResult<Snap> {
-        let m = match self.runtime_of(id) {
-            Some(rt) => rt.manifest(),
-            None => self.0.o.store.load(id).map_err(Fail::from)?.ok_or_else(|| service_error("JOB_NOT_FOUND"))?,
-        };
+        if let Some(rt) = self.runtime_of(id) { return Ok(rt.snapshot()); }
+        let m = self.0.o.store.load(id).map_err(Fail::from)?.ok_or_else(|| service_error("JOB_NOT_FOUND"))?;
         Ok(Snap::of(&m))
     }
 
@@ -1564,16 +1596,13 @@ impl Service {
         if self.preview_active() { return Err(service_error("JOB_ACTIVE")); }
         let rt = self.live_runtime(id)?;
         // A drained worker can have persisted Paused just before releasing
-        // its run. Startup can likewise be finishing an already paused job.
+        // its run. A startup transaction must settle before an external resume.
         let finishing = {
             let s = rt.lock();
-            if s.release_recovery == Some(false) && s.manifest.get("permissionBlock").is_some() {
-                // Another job may still own startup recovery. A later tick
-                // retries without holding the service command lock over it.
-                return Err(service_error("JOB_ACTIVE"));
+            if s.startup_recovering {
+                return Err(Fail { code: Some("RECOVERY_IN_PROGRESS".into()), retryable: true, ..Default::default() });
             }
-            s.running && !s.consuming && s.manifest.state() == JobState::Paused
-                && (s.producer_done || (s.run_kind == Some("recovery") && s.release_recovery != Some(false) && s.manifest.get("recovery").is_none()))
+            s.running && !s.consuming && s.manifest.state() == JobState::Paused && s.producer_done
         };
         if finishing { self.wait_idle(&rt); }
         rt.lock().preview_pause = None;

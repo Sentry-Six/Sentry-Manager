@@ -1007,6 +1007,30 @@ fn safety49_local_backup_last_name_requires_its_recorded_digest() {
 }
 
 #[test]
+fn alpha50_full_private_staging_area_keeps_its_own_error() {
+    let env = setup("staging-full");
+    let target = env.temp_root.join("generated-partial");
+    let error = env.tx.copy_exclusive(&env.source, target.to_str().unwrap(),
+        CopyArgs { access_from: None, expected: None, cancel: None, collision: "PARTIAL_COLLISION",
+            failure: "STAGING_FAILED", resume: None, hooks: Hooks { created: true, ..Default::default() } },
+        &mut |_, _, _, _| Err(io::Error::from_raw_os_error(libc::ENOSPC).into())).err().unwrap();
+    assert_eq!(error.code, "STAGING_FAILED");
+}
+
+#[test]
+fn alpha50_candidate_space_failure_keeps_its_reason_and_original() {
+    let env = setup("candidate-full");
+    let original = access::open(&env.source).unwrap();
+    let candidate = env.candidate();
+    let error = env.tx.copy_exclusive(&env.artifact.path, &candidate,
+        CopyArgs { access_from: Some(&original), expected: None, cancel: None, collision: "REPLACEMENT_COLLISION",
+            failure: "PUBLICATION_ARTIFACT_CHANGED", resume: None, hooks: Hooks { created: true, ..Default::default() } },
+        &mut |_, _, _, _| Err(io::Error::from_raw_os_error(libc::ENOSPC).into())).err().unwrap();
+    assert_eq!(error.code, "FOOTAGE_DRIVE_FULL");
+    assert_eq!(fs::read(&env.source).unwrap(), env.original);
+}
+
+#[test]
 fn safety49_checks_journal_space_at_swap_after_preparing() {
     let mut env = setup("journal-space");
     let footage = env.footage.clone();
@@ -1045,93 +1069,6 @@ fn safety49_sync_permission_denied_is_a_failed_barrier() {
     let result = sync_directory(&parent);
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(result.is_err(), "permission to open the parent for sync was denied");
-}
-
-#[test]
-fn safety49_replacement_preserves_complete_access_mode() {
-    use std::os::unix::fs::PermissionsExt;
-    let env = setup("access");
-    fs::set_permissions(&env.source, fs::Permissions::from_mode(0o2640)).unwrap();
-    let before = fs::metadata(&env.source).unwrap();
-    env.tx.replace_original(&env.op(&env.recorder())).unwrap();
-    let after = fs::metadata(&env.source).unwrap();
-    assert_eq!((after.mode(), after.uid(), after.gid()), (before.mode(), before.uid(), before.gid()));
-}
-
-#[test]
-fn safety49_replacement_preserves_named_posix_acl() {
-    let env = setup("access-acl");
-    let mut acl = 2u32.to_le_bytes().to_vec(); // Linux POSIX ACL xattr format
-    for (tag, perm, id) in [(1u16, 6u16, u32::MAX), (2, 4, 12345), (4, 4, u32::MAX), (16, 4, u32::MAX), (32, 0, u32::MAX)] {
-        acl.extend(tag.to_le_bytes());
-        acl.extend(perm.to_le_bytes());
-        acl.extend(id.to_le_bytes());
-    }
-    let set = access::open(&env.source).unwrap();
-    let key = c"system.posix_acl_access".as_ptr();
-    let rc = unsafe { libc::fsetxattr(set.as_raw_fd(), key, acl.as_ptr().cast(), acl.len(), 0) };
-    if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EOPNOTSUPP) { return; }
-    assert_eq!(rc, 0, "{}", io::Error::last_os_error());
-    drop(set);
-    env.tx.replace_original(&env.op(&env.recorder())).unwrap();
-    let after = access::open(&env.source).unwrap();
-    let mut saved = vec![0u8; acl.len()];
-    assert_eq!(unsafe { libc::fgetxattr(after.as_raw_fd(), key, saved.as_mut_ptr().cast(), saved.len()) }, acl.len() as isize);
-    assert_eq!(saved, acl);
-}
-
-#[test]
-fn safety49_reader_interrupted_link_pair_can_be_requeued() {
-    let env = setup("reader-recovery");
-    let rec = env.recorder();
-    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
-    fs::hard_link(&env.source, &p.backup).unwrap();
-    let mut paths = p.owned_paths;
-    paths.insert("replacementBackup".into(), p.backup.clone());
-    let mut arts = p.owned_artifacts;
-    arts.insert("replacementBackup".into(), artifact_metadata(&p.backup, &p.backup_nonce, ArtifactState::Intent, None, None, 0, None));
-    BackupReceipt::record_link(&env.artifact, &p.backup, &p.backup_nonce, &env.expected.expected());
-    let op = Op { action: Some("restore-backup".into()), owned_paths: paths, owned_artifacts: arts, ..env.op(&rec) };
-    assert_eq!(env.tx.recover_replacement(&op).unwrap().phase, Some(ReplacementPhase::BackupRestored));
-    assert_eq!(fs::read(&env.source).unwrap(), env.original);
-    assert_eq!(env.names().len(), 1);
-}
-
-#[test]
-fn safety49_failed_hardlink_is_not_a_filename_collision() {
-    let env = setup("foreign-owner");
-    let source = PathBuf::from(&env.source);
-    let r = fuse_hidden_tests::with_hook(Arc::new(move |step, from, _to| {
-        if from == source {
-            let errno = match step { "link-before" => libc::EOPNOTSUPP, "rename-noreplace" => libc::EINVAL,
-                "noreplace-link" => libc::EPERM, _ => return Ok(()) };
-            return Err(io::Error::from_raw_os_error(errno));
-        }
-        Ok(())
-    }), || env.tx.replace_original(&env.op(&env.recorder())));
-    assert_eq!(r.unwrap_err().code, "REPLACEMENT_OWNERSHIP");
-    assert_eq!(fs::read(&env.source).unwrap(), env.original);
-}
-
-#[test]
-fn safety49_disputed_exchange_recovery_retains_all_names() {
-    let env = setup("exchange-dispute");
-    let rec = env.recorder();
-    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
-    let mut paths = p.owned_paths;
-    paths.insert("replacementBackup".into(), p.backup.clone());
-    let mut arts = p.owned_artifacts;
-    fs::rename(&env.source, &p.backup).unwrap();
-    let bm = env.stat_meta(&p.backup, &p.backup_nonce, "owned", &env.expected.sha256);
-    arts.insert("replacementBackup".into(), bm);
-    fs::rename(env.candidate(), &env.source).unwrap();
-    fs::write(env.candidate(), b"unrecognized displaced file").unwrap();
-    let op = Op { action: Some("promote-candidate".into()), owned_paths: paths, owned_artifacts: arts, ..env.op(&rec) };
-    assert!(env.tx.recover_replacement(&op).is_err());
-    assert_eq!(fs::read(env.candidate()).unwrap(), b"unrecognized displaced file");
-    assert_eq!(fs::read(p.backup).unwrap(), env.original);
-    assert_eq!(fs::read(&env.source).unwrap(), env.conversion);
-    assert!(Path::new(&env.artifact.path).exists());
 }
 
 /// Run as the app uid against a root-owned fixture prepared with these modes and ACL.

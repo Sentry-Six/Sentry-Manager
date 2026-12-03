@@ -263,6 +263,7 @@ pub fn sanitize_snap(snap: &super::service::Snap) -> R<Value> {
 /// selected rows need a public copy with private fields stripped and failure detail added.
 fn truncated<'a>(head: &Map<String, Value>, count: usize, stored: impl Fn(usize) -> &'a Value, item: impl Fn(usize) -> Value) -> R<Value> {
     let mut state_counts = Map::new();
+    let mut video_states = BTreeMap::new();
     let mut by_state = [0usize; ITEM_STATE_KEYS.len()];
     let mut processing = 0usize;
     let mut cleanup_pending = 0usize;
@@ -274,6 +275,13 @@ fn truncated<'a>(head: &Map<String, Value>, count: usize, stored: impl Fn(usize)
     for n in 0..count {
         let clip = stored(n);
         let st = &clip["state"];
+        if clip["kind"] == "video" {
+            if let Some(state) = st.as_str() {
+                // The public snapshot uses active for processing so the privacy filter preserves the count.
+                let state = if state == "processing" { "active" } else { state };
+                *video_states.entry(state).or_insert(0usize) += 1;
+            }
+        }
         let result = clip["resultCode"].as_str().unwrap_or("");
         for (i, k) in ITEM_STATE_KEYS.iter().enumerate() {
             if st == k {
@@ -336,6 +344,7 @@ fn truncated<'a>(head: &Map<String, Value>, count: usize, stored: impl Fn(usize)
         let mut prepared = head.clone();
         prepared.insert("items".into(), Value::Array(selected.iter().map(|n| item(*n)).collect()));
         prepared.insert("itemCount".into(), json!(count));
+        prepared.insert("videoStateCounts".into(), json!(video_states));
         prepared.insert("itemStateCounts".into(), Value::Object(state_counts.clone()));
         prepared.insert("itemFailureCounts".into(), failure_counts.clone());
         prepared.insert("itemGpuRetryCount".into(), json!(gpu_retries));
@@ -401,6 +410,9 @@ pub fn response_error(e: &IpcError) -> Value {
         let message = e.details.as_ref().and_then(|d| d["message"].as_str()).unwrap_or(fallback);
         err.insert("message".into(), json!(message));
         err.insert("blocked".into(), json!(true));
+    }
+    if e.code == "RECOVERY_IN_PROGRESS" {
+        err.insert("message".into(), json!("The Encoder is still recovering this job. Try again in a moment."));
     }
     if e.code == "SPEED_TEST_RUNNING" {
         err.insert("message".into(), json!("A speed test is running; resume when it finishes"));
@@ -1235,12 +1247,30 @@ mod snap_tests {
     use super::*;
     use crate::converter::service::{snap_tests as jobs, Snap};
 
+    #[test]
+    fn alpha50_trimmed_job_counts_only_video_states_for_clip_displays() {
+        let mut items = vec![json!({"kind":"asset","state":"completed"}); 300];
+        items.push(json!({"kind":"video","state":"skipped"}));
+        items.push(json!({"kind":"video","state":"processing"}));
+        let snap = sanitize_snapshot(&json!({"items":items})).unwrap();
+        assert_eq!(snap["itemCount"], 302);
+        assert_eq!(snap["videoStateCounts"], json!({"skipped":1, "active":1}));
+    }
+
     // (sanitize_snapshot as it was)
     fn reference_sanitize_snapshot(snapshot: &Value) -> R<Value> {
         let Some(m) = snapshot.as_object() else { return fail("INVALID_SNAPSHOT") };
         let items = m.get("items").and_then(Value::as_array);
         let Some(items) = items.filter(|i| i.len() > 256) else { return bounded(snapshot, MAX_SNAPSHOT_BYTES, true, true) };
         let count = items.len();
+        let mut video_states = BTreeMap::new();
+        for item in items.iter().filter(|i| i["kind"] == "video") {
+            if let Some(state) = item["state"].as_str() {
+                // The public snapshot uses active for processing so the privacy filter preserves the count.
+                let state = if state == "processing" { "active" } else { state };
+                *video_states.entry(state).or_insert(0usize) += 1;
+            }
+        }
         let mut state_counts = Map::new();
         for k in ITEM_STATE_KEYS {
             state_counts.insert(k.into(), json!(items.iter().filter(|i| i["state"] == k).count()));
@@ -1289,6 +1319,7 @@ mod snap_tests {
             let mut prepared = m.clone();
             prepared.insert("items".into(), Value::Array(selected.iter().map(|n| items[*n].clone()).collect()));
             prepared.insert("itemCount".into(), json!(count));
+            prepared.insert("videoStateCounts".into(), json!(video_states));
             prepared.insert("itemStateCounts".into(), Value::Object(state_counts.clone()));
             prepared.insert("itemFailureCounts".into(), failure_counts.clone());
             prepared.insert("itemGpuRetryCount".into(), json!(gpu_retries));
@@ -1579,7 +1610,12 @@ mod tests {
         copy["replacementConfirmed"] = json!(false);
         fs::create_dir_all(destination.join("RecentClips")).unwrap();
         fs::write(destination.join("RecentClips").join(old), b"already copied").unwrap();
-        assert_eq!(check(&copy)["startBlocked"], true, "a finished copy cannot admit another, blocked clip");
+        assert_eq!(check(&copy)["startBlocked"], false, "a separate output only needs to read the source folder");
+        let blocked_output = destination.join("RecentClips/2020-03-01");
+        fs::create_dir(&blocked_output).unwrap();
+        fs::set_permissions(&blocked_output, fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(check(&copy)["startBlocked"], true, "a finished copy cannot admit work whose destination is blocked");
+        fs::set_permissions(&blocked_output, fs::Permissions::from_mode(0o755)).unwrap();
 
         fs::remove_file(group.join(old)).unwrap();
         fs::set_permissions(&locked[0], fs::Permissions::from_mode(0)).unwrap();

@@ -43,6 +43,7 @@ pub fn message_of(code: &str) -> &'static str {
         "STAGING_FAILED" => "The source file could not be staged.",
         "CANCELLED" => "The file transaction was cancelled.",
         "INVALID_PUBLICATION_ARTIFACT" => "The verified publication artifact is invalid.",
+        "FOOTAGE_DRIVE_FULL" => "The footage drive is full. The original was kept.",
         "PUBLICATION_ARTIFACT_CHANGED" => "The verified publication artifact changed before publication.",
         "PUBLICATION_ARTIFACT_CONSUMED" => "The verified publication artifact was already consumed.",
         "PUBLICATION_CLEANUP_FAILED" => "The verified publication artifact could not be cleaned up.",
@@ -1396,7 +1397,12 @@ impl Tx {
                 stat: target_after,
             })
         })();
-        r.map_err(|e| if !e.tx && e.code == "EEXIST" { txe(a.collision) } else if e.tx { e } else { txe(a.failure) })
+        r.map_err(|e| match (e.tx, e.code.as_str()) {
+            (true, _) => e,
+            (false, "EEXIST") => txe(a.collision),
+            (false, "ENOSPC") if !contained(&self.temp_root, Path::new(target)) => txe("FOOTAGE_DRIVE_FULL"),
+            _ => txe(a.failure),
+        })
     }
 
     fn publication_denial(target: &str, error: &io::Error) -> Option<TxError> {
