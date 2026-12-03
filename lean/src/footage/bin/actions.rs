@@ -86,6 +86,11 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
         for (i, to) in destinations.into_iter().enumerate() {
             let f = &item.files[i];
             let j = f.journal.as_ref().unwrap();
+            if j.intent == Intent::Inspect {
+                failed += 1;
+                error.get_or_insert_with(|| "The file locations could not be verified. The item is held for inspection.".into());
+                continue;
+            }
             if matches!(j.intent, Intent::Claim { .. } | Intent::Unlink { .. }) {
                 return Err(Fail::new(
                     409,
@@ -116,6 +121,13 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
             if matches!(observed, Ok(Seen::Absent)) {
                 if let Some(prior) = replay_to.filter(|p| proof.at_moved_name(root, p).is_ok()) {
                     let j = item.files[i].journal.as_mut().unwrap();
+                    if !journal::sole_landing(root, &prior).unwrap_or(false) {
+                        j.hold_unconfirmed();
+                        failed += 1;
+                        error.get_or_insert_with(|| "The interrupted restore has an unverified link. The item is held for inspection.".into());
+                        checkpoint(app, &item)?;
+                        continue;
+                    }
                     j.location = Location::Footage;
                     j.intent = Intent::Idle;
                     j.proof = proof.at_moved_name(root, &prior)?;
@@ -193,6 +205,11 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
             j.location = location;
             f.conflict = false;
             match (r, location) {
+                (Err(e), _) if journal::is_unconfirmed(&e) => {
+                    j.hold_unconfirmed();
+                    failed += 1;
+                    error.get_or_insert_with(|| issue(&e, "verify restored file", &to_path));
+                }
                 (_, Location::Footage) => {
                     j.origin = to.clone();
                     paths.push(to);
@@ -318,7 +335,7 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
             continue;
         }
         let continuing_claim = matches!(j.intent, Intent::Claim { .. } | Intent::Unlink { .. });
-        if matches!(j.intent, Intent::Restore { .. } | Intent::Trash)
+        if matches!(j.intent, Intent::Restore { .. } | Intent::Trash | Intent::Inspect)
             || (matches!(j.location, Location::Both | Location::Unknown) && !continuing_claim)
         {
             return Err(Fail::new(

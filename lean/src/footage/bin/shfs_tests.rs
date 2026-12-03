@@ -169,6 +169,19 @@ fn rb51c_shfs_occupied_private_destination_keeps_both_files() {
 
 #[test]
 #[ignore = "run on the fuse-hidden.sh shfs subtype with S6_FUSE_FALLBACK=1"]
+fn rb51c_shfs_private_item_cannot_be_reused_or_redirected() {
+    let (_c, root, _) = fixture(true);
+    let fresh = PrivateItem::prepare(&root, "fixture-id").unwrap().unwrap();
+    assert_eq!(PrivateItem::prepare(&root, "fixture-id").err().unwrap().kind(), io::ErrorKind::AlreadyExists);
+    let path = root.join(BIN_DIR).join("fixture-id");
+    fs::rename(&path, path.with_file_name("displaced")).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(fresh.destination(&root, &format!("{BIN_DIR}/fixture-id/nested/clip.binned")).is_err());
+    assert!(!path.join("nested").exists());
+}
+
+#[test]
+#[ignore = "run on the fuse-hidden.sh shfs subtype with S6_FUSE_FALLBACK=1"]
 fn rb51c_shfs_other_unsupported_errnos_still_use_no_clobber_links() {
     let (c, root, id) = fixture(true);
     let path = root.join(CLIP);

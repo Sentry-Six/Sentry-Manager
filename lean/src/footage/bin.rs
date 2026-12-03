@@ -11,6 +11,8 @@ use super::bin_journal::{self as journal, Intent, Location, Member, Proof, Seen}
 use std::io;
 use std::os::fd::AsRawFd;
 mod recovery;
+mod private_item;
+use private_item::PrivateItem;
 mod proof_worker;
 #[cfg(test)]
 mod proof_tests;
@@ -300,13 +302,24 @@ fn locate(root: &Path, f: &BinFile, origin: &str) -> Location {
     }
 }
 
-fn move_member(root: &Path, f: &mut BinFile) -> Result<(), (String, bool)> {
+fn move_member(root: &Path, f: &mut BinFile, private: Option<&PrivateItem>) -> Result<(), (String, bool)> {
     let j = f.journal.as_mut().expect("planned member");
     let from = root.join(&j.origin);
     let to = root.join(&f.bin_rel);
     let bin_parent = to.parent().unwrap();
-    safe_fs::mkdirp_inside(root, bin_parent).map_err(|e| (issue(&e, "create bin folder", bin_parent), true))?;
-    j.proof.move_to(root, &j.origin, &f.bin_rel).map_err(|e| {
+    let moved = if let Some(item) = private {
+        let dest = item.destination(root, &f.bin_rel).map_err(|e| (issue(&e, "prepare bin member", &to), true))?;
+        j.proof.move_into(root, &j.origin, &dest)
+            .and_then(|_| item.check(root).and_then(|_| j.proof.require(root, &f.bin_rel, false)).map_err(journal::unconfirmed))
+    } else {
+        safe_fs::mkdirp_inside(root, bin_parent).map_err(|e| (issue(&e, "create bin folder", bin_parent), true))?;
+        j.proof.move_to(root, &j.origin, &f.bin_rel)
+    };
+    moved.map_err(|e| {
+        if journal::is_unconfirmed(&e) {
+            j.hold_unconfirmed();
+            return (issue(&e, "verify bin landing", &to), false);
+        }
         if e.raw_os_error() == Some(libc::ESTALE) {
             return (issue(&e, "verify recording move", &from), false);
         }
@@ -319,13 +332,38 @@ fn move_member(root: &Path, f: &mut BinFile) -> Result<(), (String, bool)> {
     })
 }
 
+/// A stop after rollback publishes the Footage link must never look like a
+/// forward move. Save the reverse direction before changing any member name.
+fn rollback(app: &App, root: &Path, record: &mut BinItem) -> DbResult<()> {
+    for f in &mut record.files {
+        let j = f.journal.as_mut().unwrap();
+        if j.intent != Intent::Inspect {
+            j.intent = Intent::Restore { to: j.origin.clone() };
+        }
+        j.hold = true;
+        f.pending = false;
+    }
+    checkpoint(app, record)?;
+    put_back(root, &mut record.files);
+    Ok(())
+}
+
 fn put_back(root: &Path, files: &mut [BinFile]) {
     for f in files.iter_mut().rev() {
+        if matches!(f.journal.as_ref().unwrap().intent, Intent::Inspect) {
+            f.pending = false;
+            continue;
+        }
         let origin = f.journal.as_ref().unwrap().origin.clone();
         if locate(root, f, &origin) == Location::Bin {
             let to = root.join(&origin);
-            let _ = safe_fs::mkdirp_inside(root, to.parent().unwrap())
+            let result = safe_fs::mkdirp_inside(root, to.parent().unwrap())
                 .and_then(|_| f.journal.as_mut().unwrap().proof.move_to(root, &f.bin_rel, &origin));
+            if result.as_ref().is_err_and(journal::is_unconfirmed) {
+                f.journal.as_mut().unwrap().hold_unconfirmed();
+                f.pending = false;
+                continue;
+            }
         }
         let location = locate(root, f, &origin);
         let j = f.journal.as_mut().unwrap();
@@ -522,13 +560,22 @@ fn trash_run(
                 trashed_at: super::js::now().trunc(),
                 reason: reason.to_string(),
             };
+            let private = match PrivateItem::prepare(&root, &id) {
+                Ok(item) => item,
+                Err(e) => {
+                    let why = issue(&e, "create bin folder", &root.join(BIN_DIR));
+                    result.skipped.push(Skip { id: rec.id.clone(), reason: "error", message: Some(why.clone()) });
+                    result.stopped = Some(why);
+                    return;
+                }
+            };
             if let Err(e) = app.core.db().add_bin_item(&record) {
                 db_failed = Some(e);
                 return;
             }
             let mut refusal = None;
             for i in 0..record.files.len() {
-                if let Err(e) = move_member(&root, &mut record.files[i]) {
+                if let Err(e) = move_member(&root, &mut record.files[i], private.as_ref()) {
                     refusal = Some(e);
                     break;
                 }
@@ -546,7 +593,10 @@ fn trash_run(
                 }
             }
             if let Some((why, stop)) = refusal {
-                put_back(&root, &mut record.files);
+                if let Err(e) = rollback(app, &root, &mut record) {
+                    db_failed = Some(e);
+                    return;
+                }
                 if record.files.iter().all(|f| f.location() == Location::Footage) {
                     if let Err(e) = app.core.db().remove_bin_item(&id) {
                         db_failed = Some(e);
@@ -753,9 +803,10 @@ pub fn adopt_original(
             trashed_at: super::js::now().trunc(),
             reason: "encoder-backup".into(),
         };
+        let private = PrivateItem::prepare(real_root, &id).map_err(|e| e.to_string())?;
         app.core.db().add_bin_item(&record).map_err(|e| e.to_string())?;
-        if let Err((why, _)) = move_member(&real_root, &mut record.files[0]) {
-            put_back(&real_root, &mut record.files);
+        if let Err((why, _)) = move_member(&real_root, &mut record.files[0], private.as_ref()) {
+            rollback(app, real_root, &mut record).map_err(|e| e.to_string())?;
             if record.files[0].location() == Location::Footage {
                 app.core.db().remove_bin_item(&id).map_err(|e| e.to_string())?;
             } else {

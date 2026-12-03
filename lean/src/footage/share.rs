@@ -332,6 +332,8 @@ pub fn errno_name(n: i32) -> &'static str {
         libc::ENOSPC => "ENOSPC",
         libc::EIO => "EIO",
         libc::EBUSY => "EBUSY",
+        libc::ETXTBSY => "ETXTBSY",
+        libc::ESTALE => "ESTALE",
         libc::EXDEV => "EXDEV",
         libc::ENOTEMPTY => "ENOTEMPTY",
         libc::EISDIR => "EISDIR",

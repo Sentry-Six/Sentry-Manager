@@ -12,6 +12,10 @@ use std::path::{Component, Path};
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Content {
     digest: String,
+    /// A witnessed shfs reader will change the landed inode's ctime on close.
+    /// Keep its stable inode identity as well as the bytes across that change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stable_inode: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -32,6 +36,39 @@ pub struct Proof {
 fn changed() -> io::Error {
     io::Error::from_raw_os_error(libc::ESTALE)
 }
+
+fn vacant(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn on_shfs(dir: &Path) -> bool {
+    crate::converter::mount_place::Table::read()
+        .and_then(|table| table.permission_mount(dir).map(|(fs, _)| fs == "fuse.shfs"))
+        .unwrap_or(false)
+}
+
+/// After a stop there is no descriptor for the withdrawn name. A second link
+/// on shfs now needs a lost witness, even if its spelling resembles libfuse's.
+pub(super) fn sole_landing(root: &Path, rel: &str) -> io::Result<bool> {
+    let path = safe_fs::pinned(root, &safe_fs::safe_join(root, rel)?)?;
+    Ok(!on_shfs(path.path.parent().unwrap()) || std::fs::symlink_metadata(&path.path)?.nlink() == 1)
+}
+
+#[derive(Debug)]
+struct Unconfirmed(io::Error);
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The file names could not be verified after the move ({}). The item is held for inspection.", self.0)
+    }
+}
+impl std::error::Error for Unconfirmed {}
+
+pub(super) fn unconfirmed(e: io::Error) -> io::Error { io::Error::new(e.kind(), Unconfirmed(e)) }
+pub(super) fn is_unconfirmed(e: &io::Error) -> bool { e.get_ref().is_some_and(|e| e.is::<Unconfirmed>()) }
 
 fn regular(path: &Path) -> io::Result<File> {
     let f = File::options()
@@ -91,7 +128,7 @@ impl Proof {
 
     fn unstable_inode(&self) -> bool {
         // Earlier journals used the presence of a content baseline to select this mode.
-        self.unstable || self.has_digest()
+        self.unstable || self.content.as_ref().is_some_and(|c| !c.stable_inode)
     }
 
     fn same_version(&self, m: &Metadata) -> bool {
@@ -165,7 +202,7 @@ impl Proof {
         if self.content.as_ref().is_some_and(|prior| prior.digest != digest) {
             return Err(changed());
         }
-        proven.content = Some(Box::new(Content { digest }));
+        proven.content = Some(Box::new(Content { digest, stable_inode: false }));
         Ok(proven)
     }
 
@@ -173,12 +210,51 @@ impl Proof {
     /// verified pin on its new hard link across withdrawal, then require the landed
     /// name to agree with the held file before persisting its new ctime.
     pub(super) fn move_to(&mut self, root: &Path, from: &str, to: &str) -> io::Result<()> {
-        let from = safe_fs::pinned(root, &safe_fs::safe_join(root, from)?)?;
         let to = safe_fs::pinned(root, &safe_fs::safe_join(root, to)?)?;
+        self.move_pinned(root, from, &to, false)
+    }
+
+    pub(super) fn move_into(&mut self, root: &Path, from: &str, private: &safe_fs::Pinned) -> io::Result<()> {
+        self.move_pinned(root, from, private, true)
+    }
+
+    fn move_pinned(&mut self, root: &Path, from: &str, to: &safe_fs::Pinned, private: bool) -> io::Result<()> {
+        let from = safe_fs::pinned(root, &safe_fs::safe_join(root, from)?)?;
         let held = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(&from.path)?;
         let before = held.metadata()?;
         if !self.matches_stat(&before) || !self.matches(&from.path, true)? {
             return Err(changed());
+        }
+        if !self.unstable_inode() && on_shfs(from.path.parent().unwrap()) && on_shfs(to.path.parent().unwrap()) {
+            let mut reader = false;
+            let anchor = match owned::rename_noreplace(&from.path, &to.path) {
+                Ok(()) => held,
+                Err(e) if private && e.raw_os_error() == Some(libc::EINVAL) => {
+                    self.require_pinned(&from.path)?;
+                    owned::test_hook("shfs-renaming", &from.path, &to.path)?;
+                    vacant(&to.path).map_err(unconfirmed)?;
+                    from.rename_to(to)?;
+                    held
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)) => {
+                    self.require_pinned(&from.path)?;
+                    if before.nlink() != 1 {
+                        // Preserve EEXIST so an authorized retry can verify a split pair.
+                        vacant(&to.path)?;
+                        return Err(changed());
+                    }
+                    std::fs::hard_link(&from.path, &to.path)?;
+                    let landing = owned::pin_same_file(&to.path, &before).map_err(unconfirmed)?;
+                    reader = owned::shfs_withdraw(&from.path, &to.path, &held, &before).map_err(unconfirmed)?;
+                    landing
+                }
+                Err(e) if private && e.kind() == io::ErrorKind::AlreadyExists => return Err(unconfirmed(e)),
+                Err(e) => return Err(e),
+            };
+            // A link-based move can retire the source dentry. Its surviving anchor was
+            // checked against the held inode by shfs_withdraw. For rename the original
+            // O_PATH descriptor still names the moved object.
+            return self.bind_landing(&anchor, &to.path, reader).map_err(unconfirmed);
         }
         let mut landing = None;
         let moved = owned::move_noreplace_with_landing(&from.path, &to.path, &before, &mut landing);
@@ -195,6 +271,25 @@ impl Proof {
             *self = landed;
         }
         moved
+    }
+
+    fn bind_landing(&mut self, anchor: &File, path: &Path, reader: bool) -> io::Result<()> {
+        let landed = std::fs::symlink_metadata(path)?;
+        let after = anchor.metadata()?;
+        if !self.same_version(&landed) || !self.same_version(&after) || change_time(&landed) != change_time(&after) {
+            return Err(changed());
+        }
+        let mut next = self.clone();
+        next.ctime = Some(change_time(&after));
+        next.require_pinned(path)?;
+        if reader && after.nlink() == 2 {
+            let digest = next.digest(path, regular(path)?)?;
+            next.content = Some(Box::new(Content { digest, stable_inode: true }));
+            // Only this inode, version and full SHA can survive the delayed unlink.
+            next.ctime = None;
+        }
+        *self = next;
+        Ok(())
     }
 
     /// A filesystem can forbid both no-replace rename and linking a foreign-owned file.
@@ -254,12 +349,14 @@ impl Proof {
         }
     }
 
-    /// Finish an interrupted two-name restore only when both names are the same
-    /// held inode and the bin member and destination are its only two links.
+    /// Finish the journaled direction only when these are the held inode's only two links.
     pub fn withdraw_bin_link(&mut self, root: &Path, from: &str, to: &str) -> io::Result<()> {
         let source = safe_fs::pinned(root, &root.join(from))?;
         let destination = safe_fs::pinned(root, &root.join(to))?;
-        let held = regular(&source.path)?;
+        let shfs = !self.unstable_inode() && on_shfs(source.path.parent().unwrap());
+        let held = if shfs {
+            File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(&source.path)?
+        } else { regular(&source.path)? };
         let before = held.metadata()?;
         if before.nlink() != 2 {
             return Err(changed());
@@ -267,10 +364,18 @@ impl Proof {
         self.require_pinned(&source.path)?;
         self.require_pinned(&destination.path)?;
         let landing = owned::pin_same_file(&destination.path, &before)?;
+        if shfs {
+            let reader = owned::shfs_withdraw(&source.path, &destination.path, &held, &before).map_err(unconfirmed)?;
+            return self.bind_landing(&landing, &destination.path, reader).map_err(unconfirmed);
+        }
         owned::unlink_move_source(&source.path, &destination.path, &before, 2, false, None)?;
         drop(held);
         self.ctime = Some(change_time(&landing.metadata()?));
         self.require_pinned(&destination.path)
+    }
+
+    pub(super) fn stable_on(&self, dir: &Path) -> bool {
+        !self.unstable_inode() && !unstable_inodes(crate::converter::mount_place::Table::read().as_ref(), dir)
     }
 
     pub fn require_pinned(&self, path: &Path) -> io::Result<()> {
@@ -338,6 +443,9 @@ pub enum Location {
 #[serde(rename_all = "camelCase")]
 pub enum Intent {
     Idle,
+    /// The result of a namespace change could not be proven. Replay must not
+    /// turn a later matching name into a successful receipt for that operation.
+    Inspect,
     Trash,
     Restore { to: String },
     Claim { name: String },
@@ -364,6 +472,12 @@ pub struct Member {
 }
 
 impl Member {
+    pub(super) fn hold_unconfirmed(&mut self) {
+        self.intent = Intent::Inspect;
+        self.location = Location::Unknown;
+        self.hold = true;
+    }
+
     pub fn planned(storage: &str, origin: &str, proof: Proof) -> Self {
         Self {
             storage: storage.into(),

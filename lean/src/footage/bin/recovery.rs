@@ -80,7 +80,25 @@ fn walk_binned(root: &Path, id: &str, store: &str) -> Walk {
     walk
 }
 
-fn recover_item(app: &App, root: &Path, store: &str, item: &mut BinItem) -> Res<bool> {
+fn withdraw_trash_link(app: &App, vehicle: &Vehicle, root: &Path, rel: &str, bin: &str, j: &mut Member) -> io::Result<()> {
+    if app.core.db().protected_set(&vehicle.id).map_err(io::Error::other)?.contains(rel) {
+        return Err(io::Error::other("The recording is protected."));
+    }
+    let names = [vehicle.root.join(rel), vehicle.root.join(&j.origin)];
+    let busy = app.core.busy_paths();
+    if names.iter().any(|p| busy.contains(p) || p.canonicalize().is_ok_and(|real| busy.contains(&real))) {
+        return Err(io::Error::other("The Encoder is using the recording."));
+    }
+    let tx = app.core.bin_converter().map_err(io::Error::other)?;
+    let keys = names.each_ref().map(|p| p.to_string_lossy());
+    let _hold = match &tx {
+        Some(tx) => Some(tx.try_hold(&[&keys[0], &keys[1]]).ok_or_else(|| io::Error::other("The Encoder is using the recording."))?),
+        None => None,
+    };
+    j.proof.withdraw_bin_link(root, &j.origin, bin)
+}
+
+fn recover_item(app: &App, vehicle: &Vehicle, root: &Path, store: &str, item: &mut BinItem) -> Res<bool> {
     if item.files.is_empty()
         || item
             .files
@@ -105,15 +123,15 @@ fn recover_item(app: &App, root: &Path, store: &str, item: &mut BinItem) -> Res<
         .any(|f| f.pending || matches!(f.journal.as_ref().unwrap().intent, Intent::Trash));
     for f in &mut item.files {
         let j = f.journal.as_ref().unwrap();
+        if j.intent == Intent::Inspect { continue; }
         let origin = match &j.intent {
             Intent::Restore { to } => to.clone(),
             _ => j.origin.clone(),
         };
         let uncertain = j.intent == Intent::Idle && matches!(j.location, Location::Unknown | Location::Both);
         let landing = match &j.intent {
-            Intent::Trash if j.location == Location::Footage => Some(f.bin_rel.as_str()),
+            Intent::Trash if matches!(j.location, Location::Footage | Location::Both) => Some(f.bin_rel.as_str()),
             Intent::Restore { to } => Some(to.as_str()),
-            Intent::Claim { name } => Some(name.as_str()),
             _ => None,
         };
         let rebound = landing.and_then(|rel| j.proof.at_moved_name(root, rel).ok());
@@ -125,7 +143,41 @@ fn recover_item(app: &App, root: &Path, store: &str, item: &mut BinItem) -> Res<
             None
         };
         let j = f.journal.as_mut().unwrap();
-        if let Some(location) = located {
+        let replayed = match (&j.intent, located) {
+            (Intent::Trash, Some(Location::Bin)) if j.location != Location::Bin => Some(&f.bin_rel),
+            (Intent::Restore { to }, Some(Location::Footage)) => Some(to),
+            _ => None,
+        };
+        if replayed.is_some_and(|rel| !journal::sole_landing(root, rel).unwrap_or(false)) {
+            j.hold_unconfirmed();
+            f.pending = false;
+            continue;
+        }
+        if located == Some(Location::Both) && j.intent == Intent::Trash {
+            // Only this write-ahead direction authorizes withdrawing the Footage
+            // name. An idle two-name hold or a restore may authorize the opposite.
+            if j.proof.stable_on(root.join(&origin).parent().unwrap())
+                && j.proof.stable_on(root.join(&f.bin_rel).parent().unwrap()) {
+                match withdraw_trash_link(app, vehicle, root, &f.rel, &f.bin_rel, j) {
+                    Ok(()) => {
+                        j.location = Location::Bin;
+                        j.intent = Intent::Idle;
+                        j.hold = false;
+                        f.pending = false;
+                        continue;
+                    }
+                    Err(e) if journal::is_unconfirmed(&e) => {
+                        j.hold_unconfirmed();
+                        f.pending = false;
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+            }
+            j.location = Location::Both;
+            j.hold = true;
+            f.pending = false;
+        } else if let Some(location) = located {
             j.location = location;
             if location == Location::Footage {
                 j.origin = origin;
@@ -137,39 +189,8 @@ fn recover_item(app: &App, root: &Path, store: &str, item: &mut BinItem) -> Res<
                 j.hold = true;
             }
             f.pending = false;
-        } else if let Intent::Claim { name } | Intent::Unlink { name } = &j.intent {
-            let committed_unlink = matches!(j.intent, Intent::Unlink { .. });
-            j.hold = true;
-            if actions::claim_parent_changed(root, name, j.claim_parent) {
-                j.location = Location::Unknown;
-                continue;
-            }
-            match (j.proof.inspect(root, name, true), j.proof.inspect(root, &f.bin_rel, true)) {
-                (Ok(Seen::Absent), Ok(Seen::Absent)) if committed_unlink => {
-                    j.location = Location::Deleted;
-                    j.intent = Intent::Idle;
-                }
-                (Ok(Seen::Absent), Ok(Seen::Match)) => {
-                    j.location = Location::Bin;
-                    j.intent = Intent::Idle;
-                }
-                (Ok(Seen::Match), Ok(Seen::Match)) if !committed_unlink => {
-                    if j.proof.withdraw_bin_link(root, name, &f.bin_rel).is_ok() {
-                        j.location = Location::Bin;
-                        j.intent = Intent::Idle;
-                    } else {
-                        j.location = Location::Unknown;
-                    }
-                }
-                (Ok(Seen::Match), Ok(Seen::Absent)) => {
-                    // Return the verified claim to its listed name so Restore is available again.
-                    if j.proof.move_to(root, name, &f.bin_rel).is_ok() {
-                        j.location = Location::Bin;
-                        j.intent = Intent::Idle;
-                    }
-                }
-                _ => j.location = Location::Unknown,
-            }
+        } else if matches!(j.intent, Intent::Claim { .. } | Intent::Unlink { .. }) {
+            recover_claim(root, &f.bin_rel, j);
         }
         if j.location == Location::Footage && j.proof.inspect(root, &j.origin, true).ok() != Some(Seen::Match) {
             j.location = Location::Unknown;
@@ -204,7 +225,35 @@ fn recover_item(app: &App, root: &Path, store: &str, item: &mut BinItem) -> Res<
     Ok(false)
 }
 
-/// Observational replay. A recovered intent never initiates a new permanent delete.
+pub(super) fn recover_claim(root: &Path, bin: &str, j: &mut Member) {
+    let (name, committed, needs_witness) = match &j.intent {
+        Intent::Claim { name } => (name, false, false),
+        Intent::Unlink { name } => (name, true, false),
+        _ => return,
+    };
+    j.hold = true;
+    j.location = Location::Unknown;
+    if actions::claim_parent_changed(root, name, j.claim_parent) { return; }
+    if !committed || needs_witness {
+        if let Ok(rebound) = j.proof.at_moved_name(root, name) { j.proof = rebound; }
+    }
+    match (j.proof.inspect(root, name, true), j.proof.inspect(root, bin, true)) {
+        (Ok(Seen::Absent), Ok(Seen::Absent)) if committed && !needs_witness => j.location = Location::Deleted,
+        (Ok(Seen::Absent), Ok(Seen::Match)) => j.location = Location::Bin,
+        (Ok(Seen::Match), Ok(Seen::Match)) if !committed => {
+            if j.proof.withdraw_bin_link(root, name, bin).is_err() { return; }
+            j.location = Location::Bin;
+        }
+        (Ok(Seen::Match), Ok(Seen::Absent)) => {
+            if j.proof.move_to(root, name, bin).is_err() { return; }
+            j.location = Location::Bin;
+        }
+        _ => return,
+    }
+    j.intent = Intent::Idle;
+}
+
+/// Complete proven journaled moves. Permanent deletion needs a separate authorization.
 pub fn reconcile(app: &Arc<App>, vid: &str) -> Res<(usize, usize)> {
     with_lock(app, vid, || {
         let (v, _) = root_of(app, vid)?;
@@ -214,7 +263,7 @@ pub fn reconcile(app: &Arc<App>, vid: &str) -> Res<(usize, usize)> {
         let mut fixed = 0;
         let mut adopted = 0;
         for mut item in db.bin_items(Some(vid))? {
-            if recover_item(app, &root, &store, &mut item)? {
+            if recover_item(app, &v, &root, &store, &mut item)? {
                 fixed += 1;
             }
             proof_worker::enqueue(app, &item);
