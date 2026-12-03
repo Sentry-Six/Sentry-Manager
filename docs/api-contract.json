@@ -1589,7 +1589,8 @@
         "daylight",
         "flux",
         "horizon"
-      ]
+      ],
+      "contract": "waitForResult=true returns completed move counts and details. Omitting the flag preserves the background response."
     },
     {
       "method": "GET",
@@ -2633,7 +2634,8 @@
         "daylight",
         "flux",
         "horizon"
-      ]
+      ],
+      "contract": "Returns moved recording IDs, itemIds, skipped with reasons, partial entries with itemId and locations, stopped and logical bytes."
     },
     {
       "method": "POST",
@@ -2692,7 +2694,8 @@
         "flux",
         "horizon",
         "sentry-six"
-      ]
+      ],
+      "contract": "Each item includes held, locations, binDays and scheduled. File entries expose location and optional conflict, claimRel, restoreTo and copyTo paths."
     },
     {
       "method": "POST",
@@ -2713,7 +2716,8 @@
         "flux",
         "horizon",
         "sentry-six"
-      ]
+      ],
+      "contract": "Optional alternate requests new subfolders for conflicting names. The response reports restored, paths, remaining, conflicts, missing, failed, accessErrors, alternateAvailable and copies. A verified alternate copy can leave its original held."
     },
     {
       "method": "POST",
@@ -2733,7 +2737,8 @@
         "daylight",
         "flux",
         "horizon"
-      ]
+      ],
+      "contract": "Requires confirm=true. bytes counts logical file bytes removed. Storage or file identity uncertainty holds the item."
     },
     {
       "method": "POST",
@@ -2753,7 +2758,8 @@
         "daylight",
         "flux",
         "horizon"
-      ]
+      ],
+      "contract": "Requires confirm=true and ids of the displayed items. A changed selection returns 409. Returns deleted, failed, remaining, bytes and error. Stops at the first failure."
     },
     {
       "method": "GET",
@@ -2774,7 +2780,8 @@
         "flux",
         "horizon",
         "sentry-six"
-      ]
+      ],
+      "contract": "The policy includes revision and the separately stored lastResult. Preview includes permanentDeletes, the currently eligible count."
     },
     {
       "method": "PUT",
@@ -2794,7 +2801,8 @@
         "flux",
         "horizon",
         "sentry-six"
-      ]
+      ],
+      "contract": "Saving increments revision. Changing the rule cannot be undone by a concurrent run saving its result."
     },
     {
       "method": "POST",
@@ -2814,7 +2822,8 @@
         "flux",
         "horizon",
         "sentry-six"
-      ]
+      ],
+      "contract": "Pass the confirmed policy in expect, including revision. lastResult includes blocked, partial, overLimitBytes, failedDeletes and logical bytes removed when applicable."
     },
     {
       "method": "GET",

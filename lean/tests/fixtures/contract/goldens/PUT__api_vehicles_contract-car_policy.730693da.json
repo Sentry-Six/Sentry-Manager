@@ -27,6 +27,7 @@
         "lastResult": null,
         "lastRunAt": null,
         "maxGB": null,
+        "revision": 1,
         "runAt": "03:30"
       },
       "preview": {
@@ -34,6 +35,7 @@
         "bytes": 0,
         "ids": [],
         "overLimit": 0,
+        "permanentDeletes": 0,
         "recordings": 0
       }
     }

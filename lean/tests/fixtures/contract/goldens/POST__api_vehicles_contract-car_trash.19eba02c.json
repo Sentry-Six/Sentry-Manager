@@ -16,8 +16,11 @@
     },
     "body": {
       "bytes": 0,
+      "itemIds": [],
       "moved": [],
-      "skipped": []
+      "partial": [],
+      "skipped": [],
+      "stopped": null
     }
   }
 }
