@@ -68,7 +68,7 @@ impl BinFile {
                 v["proofPending"] = json!(true);
             }
             if let Some(to) = &j.copy_to { v["copyTo"] = json!(to); }
-            if let Intent::Claim { name } | Intent::Unlink { name } = &j.intent { v["claimRel"] = json!(name); }
+            if let Intent::Claim { name } | Intent::Unlink { name, .. } = &j.intent { v["claimRel"] = json!(name); }
             if let Intent::Restore { to } = &j.intent {
                 if to != &self.rel { v["restoreTo"] = json!(to); }
             }
@@ -82,7 +82,7 @@ impl BinFile {
             && self.bin_rel.starts_with(&prefix) && !self.bin_rel.split('/').any(bin_journal::managed)
             && self.journal.as_ref().is_none_or(|j| bin_journal::footage_name(&j.origin) && j.copy_to.as_ref().is_none_or(|to| bin_journal::footage_name(to)) && self.size == j.proof.size && match &j.intent {
                 Intent::Restore { to } => bin_journal::footage_name(to),
-                Intent::Claim { name } | Intent::Unlink { name } => bin_journal::relative(name) && name.starts_with(&prefix)
+                Intent::Claim { name } | Intent::Unlink { name, .. } => bin_journal::relative(name) && name.starts_with(&prefix)
                     && !name.split('/').any(bin_journal::managed) && Path::new(name).parent() == Path::new(&self.bin_rel).parent()
                     && name.rsplit('/').next().is_some_and(|n| n.starts_with(".delete-")),
                 _ => true,

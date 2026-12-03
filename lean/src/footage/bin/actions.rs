@@ -290,6 +290,7 @@ pub(super) struct Verification {
 pub(super) struct Removed {
     pub bytes: u64,
     pub verification: Verification,
+    pub reader_held: usize,
 }
 
 pub fn delete_forever(app: &App, id: &str) -> Res<u64> {
@@ -329,6 +330,19 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
     let mut out = Removed::default();
     let mut removed = Vec::new();
     for i in 0..item.files.len() {
+        let from = item.files[i].bin_rel.clone();
+        let shfs = journal::on_shfs(root.join(&from).parent().unwrap());
+        let intent = &item.files[i].journal.as_ref().unwrap().intent;
+        if (shfs && matches!(intent, Intent::Claim { .. } | Intent::Unlink { .. }))
+            || matches!(intent, Intent::Unlink { witness: true, .. }) {
+            // A fresh unlink needs a live reader witness. Recover a surviving
+            // claim first so a retry starts from the verified bin name.
+            recovery::recover_claim(root, &from, item.files[i].journal.as_mut().unwrap());
+            checkpoint(app, &item)?;
+            if item.files[i].journal.as_ref().unwrap().intent != Intent::Idle {
+                return Err(Fail::new(409, "The interrupted delete could not be verified. The item is held for inspection."));
+            }
+        }
         let f = &item.files[i];
         let j = f.journal.as_ref().unwrap();
         if matches!(j.location, Location::Footage | Location::Deleted) && j.intent == Intent::Idle {
@@ -355,18 +369,18 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
                 "The verified converted copy is unavailable. The Encoder original is held from expiry.",
             ));
         }
-        let from = f.bin_rel.clone();
         let mut proof = j.proof.clone();
         let claim = match &j.intent {
-            Intent::Claim { name } | Intent::Unlink { name } => name.clone(),
+            Intent::Claim { name } | Intent::Unlink { name, .. } => name.clone(),
             _ => format!("{}/.delete-{}", dirname(&from), super::super::random_hex(16)),
         };
         let recorded_unlink = matches!(j.intent, Intent::Unlink { .. });
         let failure = |e: io::Error| {
+            let waiting = if out.reader_held > 0 { " Space used by open files returns when the last reader closes." } else { "" };
             Fail::new(
                 if safe_fs::is_escape(&e) { 403 } else { 409 },
                 format!(
-                    "{} file(s) removed this time. {}. The remaining files stay listed.",
+                    "{} file(s) removed this time. {}. The remaining files stay listed.{waiting}",
                     removed.len(),
                     issue(&e, "delete bin member", &root.join(&from))
                 ),
@@ -388,13 +402,21 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
             checkpoint(app, &item)?;
             return Err(failure(io::Error::from_raw_os_error(libc::ESTALE)));
         }
+        let mut shfs_claim = None;
         if claimed == Seen::Absent && !recorded_unlink {
             let parent = safe_fs::directory_id(root, root.join(&claim).parent().unwrap()).map_err(failure)?;
             let j = item.files[i].journal.as_mut().unwrap();
             j.claim_parent = Some(parent);
             j.intent = Intent::Claim { name: claim.clone() };
             checkpoint(app, &item)?;
-            proof.move_to(root, &from, &claim).map_err(failure)?;
+            if shfs {
+                let source = safe_fs::pinned(root, &root.join(&from)).map_err(failure)?;
+                let target = source.path.with_file_name(Path::new(&claim).file_name().unwrap());
+                let removal = proof.claim_shfs(&source.path, &target).map_err(failure)?;
+                shfs_claim = Some((source, target, removal));
+            } else {
+                proof.move_to(root, &from, &claim).map_err(failure)?;
+            }
         }
         if claim_parent_changed(root, &claim, item.files[i].journal.as_ref().unwrap().claim_parent) {
             return Err(failure(io::Error::from_raw_os_error(libc::ESTALE)));
@@ -413,11 +435,20 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
             proof.require(root, &claim, false).map_err(failure)?;
             let j = item.files[i].journal.as_mut().unwrap();
             j.proof = proof.clone();
-            j.intent = Intent::Unlink { name: claim.clone() };
+            j.intent = Intent::Unlink { name: claim.clone(), witness: shfs_claim.is_some() };
             checkpoint(app, &item)?;
-            let pinned = safe_fs::pinned(root, &root.join(&claim)).map_err(failure)?;
-            proof.require_pinned(&pinned.path).map_err(failure)?;
-            std::fs::remove_file(&pinned.path).map_err(failure)?;
+            if let Some((source, target, removal)) = shfs_claim {
+                proof.require_pinned(&target).map_err(failure)?;
+                let reader = removal.unlink(&source.path, &target).map_err(failure)?;
+                out.reader_held += usize::from(reader);
+                if reader {
+                    log(app, Level::Info, &format!("Removed {from}. Its space returns when the last reader closes."));
+                }
+            } else {
+                let pinned = safe_fs::pinned(root, &root.join(&claim)).map_err(failure)?;
+                proof.require_pinned(&pinned.path).map_err(failure)?;
+                std::fs::remove_file(&pinned.path).map_err(failure)?;
+            }
             out.bytes += proof.size;
             if proof.has_digest() { out.verification.sha256 += 1; } else { out.verification.metadata += 1; }
         }

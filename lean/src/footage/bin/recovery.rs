@@ -228,7 +228,7 @@ fn recover_item(app: &App, vehicle: &Vehicle, root: &Path, store: &str, item: &m
 pub(super) fn recover_claim(root: &Path, bin: &str, j: &mut Member) {
     let (name, committed, needs_witness) = match &j.intent {
         Intent::Claim { name } => (name, false, false),
-        Intent::Unlink { name } => (name, true, false),
+        Intent::Unlink { name, witness } => (name, true, *witness),
         _ => return,
     };
     j.hold = true;

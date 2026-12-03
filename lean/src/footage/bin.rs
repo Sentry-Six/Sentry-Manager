@@ -924,7 +924,9 @@ fn not_here(vehicle: &str) -> Fail {
 
 pub(super) fn delete_receipt(app: &App, id: &str) -> Res<Value> {
     let out = actions::delete_report(app, id)?;
-    Ok(json!({"bytes":out.bytes,"verification":out.verification}))
+    let mut receipt = json!({"bytes":out.bytes,"verification":out.verification});
+    if out.reader_held > 0 { receipt["readerHeld"] = json!(out.reader_held); }
+    Ok(receipt)
 }
 
 /// Empty exactly the confirmed items and report the completed file checks.
@@ -937,6 +939,7 @@ pub fn empty(app: &App, vid: Option<&str>, ids: &[String]) -> Res<Value> {
     let job = app.core.job_start("empty-bin", vid, &format!("Empty the Recycle Bin ({} item(s))", items.len())).map_err(Fail::internal)?;
     let mut bytes = 0;
     let mut verification = actions::Verification::default();
+    let mut reader_held = 0;
     let mut failed = 0;
     let mut deleted = 0;
     let mut error = None;
@@ -948,6 +951,7 @@ pub fn empty(app: &App, vid: Option<&str>, ids: &[String]) -> Res<Value> {
                 bytes += out.bytes;
                 verification.metadata += out.verification.metadata;
                 verification.sha256 += out.verification.sha256;
+                reader_held += out.reader_held;
                 if let Err(e) = kept {
                     stopped = Some(e);
                     break;
@@ -975,7 +979,9 @@ pub fn empty(app: &App, vid: Option<&str>, ids: &[String]) -> Res<Value> {
     if let Some(e) = error.as_ref().filter(|e| e.status == 0) {
         return Err(e.clone());
     }
-    Ok(json!({ "deleted": deleted, "failed": failed, "bytes": bytes, "verification": verification, "remaining":items.len()-deleted, "error":error.map(|e| e.message) }))
+    let mut receipt = json!({ "deleted": deleted, "failed": failed, "bytes": bytes, "verification": verification, "remaining":items.len()-deleted, "error":error.map(|e| e.message) });
+    if reader_held > 0 { receipt["readerHeld"] = json!(reader_held); }
+    Ok(receipt)
 }
 
 #[cfg(test)]

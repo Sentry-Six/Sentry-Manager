@@ -378,6 +378,19 @@ impl Proof {
         !self.unstable_inode() && !unstable_inodes(crate::converter::mount_place::Table::read().as_ref(), dir)
     }
 
+    pub(super) fn claim_shfs(&mut self, from: &Path, claim: &Path) -> io::Result<owned::ShfsRemoval> {
+        if !on_shfs(from.parent().ok_or_else(changed)?) { return Err(changed()); }
+        let file = regular(from)?;
+        let before = file.metadata()?;
+        if !self.matches_stat(&before) { return Err(changed()); }
+        self.require_pinned(from)?;
+        let removal = owned::ShfsRemoval::claim(from, claim, file, before)?;
+        let landed = std::fs::symlink_metadata(claim)?;
+        if !self.same_version(&landed) { return Err(changed()); }
+        self.ctime = Some(change_time(&landed));
+        Ok(removal)
+    }
+
     pub fn require_pinned(&self, path: &Path) -> io::Result<()> {
         if self.matches(path, true)? {
             Ok(())
@@ -449,7 +462,7 @@ pub enum Intent {
     Trash,
     Restore { to: String },
     Claim { name: String },
-    Unlink { name: String },
+    Unlink { name: String, #[serde(default, skip_serializing_if = "std::ops::Not::not")] witness: bool },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
