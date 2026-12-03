@@ -232,7 +232,7 @@ pub fn reconcile(app: &App, vid: &str) -> Res<(usize, usize)> {
             let Ok(id) = ent.file_name().into_string() else { continue };
             // Also surface manually named item folders. Only generated item IDs are
             // eligible for automatic pruning when an orphan is already empty.
-            if !journal::relative(&id) || id.starts_with('.') || journal::managed(&id) {
+            if !journal::relative(&id) || journal::managed(&id) {
                 continue;
             }
             if let Some(item) = known.get(&id) {

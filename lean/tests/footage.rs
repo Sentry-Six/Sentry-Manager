@@ -207,7 +207,7 @@ fn bin_first(f: &Fixture) -> BinItem {
 #[test]
 fn rb51_recovery_lists_unknown_files_and_leaves_filesystem_names_alone() {
     let f = fixture("unknown-members", &[]);
-    let dir = format!("{BIN_DIR}/unrecognized-item-folder");
+    let dir = format!("{BIN_DIR}/.unrecognized-item-folder");
     for name in ["sub/video.mp4", ".nfs001", ".fuse_hidden002"] {
         write(&f.root, &format!("{dir}/{name}"), b"survives");
     }
@@ -383,6 +383,27 @@ fn rb51_restore_under_alternate_names_preserves_the_upload() {
     assert_eq!(out["restored"], 1);
     assert_eq!(std::fs::read(f.root.join(A)).unwrap(), b"upload");
     assert_eq!(std::fs::read(f.root.join(out["paths"][0].as_str().unwrap())).unwrap(), b"original");
+}
+
+#[test]
+fn rb51_alternate_restore_keeps_the_destination_access_error() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root bypasses the directory write permissions exercised by this test.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = fixture("alternate-denied", &[(A, b"original")]);
+    let item = bin_first(&f);
+    let file = f.root.join(A);
+    let folder = file.parent().unwrap();
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = bin::restore_as(&f.app, &item.id, true).unwrap();
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out["restored"], 0);
+    assert_eq!(out["accessErrors"], 1);
+    assert_eq!(out["remaining"], 1);
+    assert!(out["error"].as_str().unwrap().contains("EACCES"));
+    assert_eq!(std::fs::read(f.root.join(&item.files[0].bin_rel)).unwrap(), b"original");
 }
 
 #[test]

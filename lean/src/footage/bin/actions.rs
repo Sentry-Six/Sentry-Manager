@@ -139,9 +139,11 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
             checkpoint(app, &item)?;
             let from_path = root.join(&from);
             let to_path = root.join(&to);
+            let mut attempted_publish = false;
             let r = (|| -> io::Result<()> {
                 proof.require(&root, &from, true)?;
                 safe_fs::mkdirp_inside(&root, to_path.parent().unwrap())?;
+                attempted_publish = true;
                 safe_fs::rename_inside_noreplace(&root, &from_path, &to_path)?;
                 proof.require(&root, &to, true)
             })();
@@ -152,7 +154,11 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
                     Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS | libc::EPERM | libc::EACCES | libc::EXDEV)
                 )
             });
-            if fallback && location == Location::Bin {
+            if attempted_publish
+                && fallback
+                && location == Location::Bin
+                && safe_fs::writable_dir(root, to_path.parent().unwrap()).is_ok()
+            {
                 alternate_available = true;
                 if alternate {
                     let j = item.files[i].journal.as_mut().unwrap();
@@ -160,6 +166,7 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
                     j.location = Location::Bin;
                     j.hold = true;
                     j.intent = Intent::Idle;
+                    item.files[i].conflict = false;
                     checkpoint(app, &item)?;
                     match proof.copy_new(root, &from, &to) {
                         Ok(()) => copies.push(to),
