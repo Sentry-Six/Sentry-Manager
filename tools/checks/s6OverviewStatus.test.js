@@ -57,3 +57,13 @@ test('days with gaps are not clear', () => {
 test('no car is never reported clear', () => {
   assert.equal(overviewStatus({ now }).clear, false);
 });
+
+test('a paused conversion is named in the headline when nothing else needs the person', () => {
+  assert.equal(overviewStatus({ vehicle, now }).second, 'Nothing needs you right now.');
+  assert.equal(overviewStatus({ vehicle, now, conversionPaused: true }).second, 'Its conversion is paused.');
+});
+
+test('a real problem still comes first', () => {
+  const checks = [{ status: 'bad', vehicleId: 'car', id: 'x', title: 'Car: Disk is failing' }];
+  assert.notEqual(overviewStatus({ vehicle, now, checks, conversionPaused: true }).second, 'Its conversion is paused.');
+});

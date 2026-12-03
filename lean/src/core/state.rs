@@ -38,6 +38,9 @@ pub struct Hooks {
     pub vehicle_exists: Hook<dyn Fn(&str) -> bool + Send + Sync>,
     /// converter: the external ids (`converter:<id>`) of conversions still going (waiting, paused), kept by Clear jobs
     pub conversions_active: Hook<dyn Fn() -> Vec<String> + Send + Sync>,
+    /// each conversion under way, by its Activity row's external id: the converter's state
+    /// (the row itself stays "running" while the job is paused)
+    pub conversion_states: Hook<dyn Fn() -> std::collections::HashMap<String, String> + Send + Sync>,
     /// converter: give rows of conversions the converter no longer runs their real end (settleConversionRows)
     pub settle_conversions: Hook<dyn Fn() + Send + Sync>,
     /// ops: whether this build can send reports (/api/auth/me on the first-run page). Unset: unless REPORTS=off.

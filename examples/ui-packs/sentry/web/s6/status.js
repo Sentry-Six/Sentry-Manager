@@ -149,6 +149,7 @@ export function overviewStatus({
   checks = [],
   days = [],
   now = new Date(),
+  conversionPaused = false,
 } = {}) {
   if (!vehicle)
     return {
@@ -201,7 +202,7 @@ export function overviewStatus({
       'The newest is from ' +
       label(newest, now) +
       '.';
-  let second = vehicle.scanError && share?.healthy ? 'Check the drive or folder it is on.' : 'Nothing needs you right now.';
+  let second = vehicle.scanError && share?.healthy ? 'Check the drive or folder it is on.' : conversionPaused ? 'Its conversion is paused.' : 'Nothing needs you right now.';
   if (attention.length) {
     if (attention[0].kind === 'space-' + vehicle.id) {
       second =
