@@ -73,7 +73,7 @@ hide it. Only change the file for the next critical release.
 
 Images are built by GitHub Actions for amd64 and arm64
 ([`image.yml`](../.github/workflows/image.yml)) and published to
-`ghcr.io/skittles-fivem/sentry-manager`. The build number is the workflow's
+`ghcr.io/sentry-six/sentry-manager`. The build number is the workflow's
 run number. `latest` follows `main`, and every release from `main` is also
 tagged `build-<number>` and `sha-<commit>`; the image carries the label
 `org.opencontainers.image.version=build-<number>`, which is how Settings →

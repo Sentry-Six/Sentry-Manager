@@ -53,7 +53,8 @@ test('TrueNAS: same capabilities, image and clean indentation as docker-compose.
   for (const cap of ['SYS_ADMIN', 'DAC_READ_SEARCH', 'DAC_OVERRIDE', 'SETUID', 'SETGID', 'SETPCAP', 'CHOWN', 'KILL', 'ALL']) {
     assert.ok(truenasActive.some((line) => line.trim() === `- ${cap}`), cap);
   }
-  assert.ok(truenasActive.some((line) => line.trim() === 'image: ghcr.io/skittles-fivem/sentry-manager:latest'));
+  assert.ok(active.some((line) => line.trim() === 'image: ghcr.io/sentry-six/sentry-manager:${SENTRY_TAG:-latest}'));
+  assert.ok(truenasActive.some((line) => line.trim() === 'image: ghcr.io/sentry-six/sentry-manager:latest'));
   for (const line of truenasActive) {
     assert.equal(line.includes('\t'), false, line);
     assert.equal((line.match(/^ */)[0].length) % 2, 0, `odd indentation: ${JSON.stringify(line)}`);

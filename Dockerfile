@@ -3,7 +3,7 @@
 # binaries, the root supervisor and the app it runs unprivileged. The pages
 # (web/, the Studio pages, the interface packs) are the same files as before.
 #
-#   docker build -t ghcr.io/skittles-fivem/sentry-manager:latest .
+#   docker build -t ghcr.io/sentry-six/sentry-manager:latest .
 #
 # Behind a proxy that inspects TLS, hand the build its certificates (used for
 # the downloads only, never kept in the image):

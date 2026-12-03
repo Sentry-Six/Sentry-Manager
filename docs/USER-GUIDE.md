@@ -64,7 +64,7 @@ Do **one** of these sections, the one for your system.
 ```bash
 mkdir sentry-six-manager
 cd sentry-six-manager
-curl -fsSLO https://raw.githubusercontent.com/skittles-fivem/Sentry-Manager/main/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/Sentry-Six/Sentry-Manager/main/docker-compose.yml
 docker compose up -d
 ```
 
@@ -143,10 +143,10 @@ another way, then:
 3. Follow [Linux or most NAS](#linux-or-most-nas) from the `curl` line on.
 
 Unraid notes:
-- For footage on the Unraid box itself, mount it from `/mnt/disk1/...` or
-  `/mnt/cache/...`, **not** `/mnt/user/...`. On `/mnt/user` the app can't
-  safely replace originals with converted copies, so it greys that option
-  out.
+- Footage can be mounted from an Unraid user share (`/mnt/user/...`), a disk,
+  or a cache pool. For in-place shrinking on a user share, the Encoder tests
+  the file operations it needs on that storage. If the check fails, open
+  Expert and choose a separate output folder.
 
 ### TrueNAS SCALE
 
@@ -194,7 +194,7 @@ instead. If you try it:
    mkdir $HOME\sentry-six-manager
    cd $HOME\sentry-six-manager
    docker compose version
-   curl.exe -fsSLO https://raw.githubusercontent.com/skittles-fivem/Sentry-Manager/main/docker-compose.yml
+   curl.exe -fsSLO https://raw.githubusercontent.com/Sentry-Six/Sentry-Manager/main/docker-compose.yml
    docker compose up -d
    ```
 
@@ -264,10 +264,7 @@ On Windows, open the app at `https://localhost:9000` on the PC itself.
    Write the user name and password down: there is no "forgot password"
    (the only way back in is [Start over](#start-over-completely), which
    resets the account and settings).
-   Below the setup code, **Share diagnostics with the developers** (and
-   **Send anonymously**) are unticked: leave them off, or tick them to send
-   crash reports, a daily summary and an hourly heartbeat. You can change
-   this any time in Settings → Help & feedback.
+   This build has no reports receiver. Settings → Help & feedback shows that reporting is off.
 
    ![The first-start page](images/guide/first-start.png)
 
@@ -448,7 +445,7 @@ TrueNAS: in *System → Shell* run (with `sudo`: the shell is not root, and
 it asks for your TrueNAS password)
 
 ```bash
-sudo docker pull ghcr.io/skittles-fivem/sentry-manager:latest
+sudo docker pull ghcr.io/sentry-six/sentry-manager:latest
 ```
 
 then *Apps → Installed → sentry-six-manager → Stop*, then *Start*. If
@@ -622,6 +619,6 @@ Then go back to [3. First sign-in](#3-first-sign-in).
 
 ### Still stuck
 
-Open an issue on [GitHub](https://github.com/skittles-fivem/Sentry-Manager/issues)
+Open an issue on [GitHub](https://github.com/Sentry-Six/Sentry-Manager/issues)
 with your system (Synology, Unraid, TrueNAS, Linux, Windows), the output of
 `docker compose version`, and the last 50 log lines. Leave out passwords.

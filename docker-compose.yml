@@ -14,7 +14,7 @@
 services:
   sentry-six-manager:
     # latest, or set SENTRY_TAG in .env to follow another image tag
-    image: ghcr.io/skittles-fivem/sentry-manager:${SENTRY_TAG:-latest}
+    image: ghcr.io/sentry-six/sentry-manager:${SENTRY_TAG:-latest}
     container_name: sentry-six-manager
     restart: unless-stopped
     # time to stop cleanly mid-conversion (it carries on after an update)

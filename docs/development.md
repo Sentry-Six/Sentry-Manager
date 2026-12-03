@@ -24,7 +24,7 @@ cd lean && cargo build --release
 node tools/contract/frozen.js                # the whole API contract against the frozen answers
 node --test "tools/**/*.test.js"             # the dev tools and the image workflow
 DATA_PATH=./data FOOTAGE_PATH=/path/to/TeslaCam APP_ROOT=$PWD/.. lean/target/release/sentry-lean
-docker build -t ghcr.io/skittles-fivem/sentry-manager:latest .
+docker build -t ghcr.io/sentry-six/sentry-manager:latest .
 ```
 
 | Folder | |

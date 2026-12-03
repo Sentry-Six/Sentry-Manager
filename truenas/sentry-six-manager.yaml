@@ -9,14 +9,14 @@
 # Workloads > the log icon).
 #
 # Update (System > Shell, it asks for your password), then Stop and Start the app:
-#   sudo docker pull ghcr.io/skittles-fivem/sentry-manager:latest
+#   sudo docker pull ghcr.io/sentry-six/sentry-manager:latest
 #
 # OPTIONAL lines start with # in the first column. To turn one on, delete only
 # that # (nothing else): the rest of the line is already lined up.
 
 services:
   sentry-six-manager:
-    image: ghcr.io/skittles-fivem/sentry-manager:latest
+    image: ghcr.io/sentry-six/sentry-manager:latest
     container_name: sentry-six-manager
     restart: unless-stopped
     # time to stop cleanly mid-conversion

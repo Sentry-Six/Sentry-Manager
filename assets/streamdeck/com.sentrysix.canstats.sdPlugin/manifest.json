@@ -4,7 +4,7 @@
   "Version": "1.1.0.0",
   "Author": "Sentry Six Manager",
   "Description": "Your car's newest CAN values from Sentry Six Manager on Stream Deck keys: speed, battery, power, temperatures, tire pressures and more.",
-  "URL": "https://github.com/skittles-fivem/Sentry-Manager/blob/main/docs/can-bridge-api.md#live-stats-for-a-stream-deck",
+  "URL": "https://github.com/Sentry-Six/Sentry-Manager/blob/main/docs/can-bridge-api.md#live-stats-for-a-stream-deck",
   "Icon": "images/plugin",
   "Category": "Sentry Six",
   "CategoryIcon": "images/category",

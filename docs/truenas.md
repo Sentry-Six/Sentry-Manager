@@ -49,7 +49,7 @@ copy of `latest` it already has, so fetch the new one in *System → Shell*. The
 shell is not root, so it needs `sudo` (it asks for your TrueNAS password):
 
 ```bash
-sudo docker pull ghcr.io/skittles-fivem/sentry-manager:latest
+sudo docker pull ghcr.io/sentry-six/sentry-manager:latest
 ```
 
 Then *Apps → Installed → sentry-six-manager → Stop*, then *Start*. The version

@@ -73,13 +73,11 @@ Two things to check:
 
 - **Permissions.** The web app runs as user `1000:1000`. If the footage
   belongs to another user on the server, set `PUID` and `PGID` in `.env` to
-  that user's numbers (`id <user>` shows them). Otherwise the vehicle shows
-  as read-only and nothing can be converted or moved to the Recycle Bin.
-- **Replacing originals** needs a filesystem that can rename a file without
-  ever overwriting another one. Local disks with ext4, XFS or Btrfs can.
-  Sentry Six Manager tests this when it opens the folder; where it can't
-  (for example Unraid's pooled `/mnt/user` shares), *Replace originals* is
-  greyed out and only a separate destination is offered. On Unraid, use the
-  disk or cache path (`/mnt/disk1/...`, `/mnt/cache/...`) instead.
+  that user's numbers (`id <user>` shows them). A separate output folder
+  needs write access. Its source folders need read and traverse access.
+  The Recycle Bin and in-place shrinking need write access to the footage.
+- **Replacing originals.** On pooled and network storage, including Unraid
+  `/mnt/user` shares, the Encoder tests the file operations it needs using
+  scratch files. If the storage check fails, choose a separate output folder.
 
 Keep `/data` in its own folder, not inside the footage folder.

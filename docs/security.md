@@ -226,7 +226,7 @@ Let's Encrypt certificate by itself, inside its one container (Let's Encrypt
 is the only outside service it talks to). One line:
 
 ```sh
-docker run -d --name sentry-manager --restart unless-stopped -p 80:9000 -p 443:9000 -v sentry-manager:/data -e TLS_ACME_DOMAIN=example.com ghcr.io/skittles-fivem/sentry-manager:latest
+docker run -d --name sentry-manager --restart unless-stopped -p 80:9000 -p 443:9000 -v sentry-manager:/data -e TLS_ACME_DOMAIN=example.com ghcr.io/sentry-six/sentry-manager:latest
 ```
 
 **Before you start:**

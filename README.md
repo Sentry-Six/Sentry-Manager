@@ -1,6 +1,6 @@
 # Sentry Six Manager
 
-[![Downloads](docs/badges/downloads.svg)](https://github.com/skittles-fivem/Sentry-Manager/pkgs/container/sentry-manager)
+[![Downloads](docs/badges/downloads.svg)](https://github.com/Sentry-Six/Sentry-Manager/pkgs/container/sentry-manager)
 
 Watch, convert and look after your Tesla's dashcam archive from any browser.
 Sentry Six Manager runs on your NAS or home server in Docker. It brings the
@@ -47,15 +47,14 @@ The short version, with Docker and Compose 2.24 or newer:
 
 ```bash
 mkdir sentry-six-manager && cd sentry-six-manager
-curl -fsSLO https://raw.githubusercontent.com/skittles-fivem/Sentry-Manager/main/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/Sentry-Six/Sentry-Manager/main/docker-compose.yml
 docker compose up -d
 docker logs sentry-six-manager
 ```
 
 Open `https://<server>:9000`, continue past the one-time certificate
-warning, and create your account with the **setup code** from the log (the
-same page has an unticked *Share diagnostics with the developers* box: leave
-it off, or tick it to send crash reports and an hourly heartbeat). Then
+warning, and create your account with the **setup code** from the log.
+Reporting is disabled in this build. Then open
 **Settings → Add vehicle**: an SMB share, or a folder you mount into the
 container (see [Vehicles and SMB shares](docs/vehicles-and-shares.md)).
 
@@ -75,7 +74,7 @@ docker compose pull && docker compose up -d
 Nov 11, 2026*: give this number when you ask for help) and says when a newer
 one is out; it never installs anything itself. Your account, settings and footage stay, and a conversion
 that was running carries on by itself. More in [Updates](docs/updates.md);
-on TrueNAS, run `sudo docker pull ghcr.io/skittles-fivem/sentry-manager:latest`
+on TrueNAS, run `sudo docker pull ghcr.io/sentry-six/sentry-manager:latest`
 in *System → Shell*, then stop and start the app ([TrueNAS](docs/truenas.md#updating)).
 
 ## Documentation
