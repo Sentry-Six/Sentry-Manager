@@ -147,6 +147,28 @@ pub struct TidyDir<'a> {
 }
 pub type Tidy<'a> = &'a dyn Fn(&TidyDir) -> bool;
 
+/// A directory discovery can actually enter, with the same file and group
+/// classification as the worker. Folder inventory only needs capture names.
+pub(super) struct ScanFolder<'a> {
+    pub dir: &'a Path,
+    group: Option<&'static str>,
+    group_rel: &'a [String],
+    entries: &'a [(String, fs::FileType)],
+}
+
+impl ScanFolder<'_> {
+    pub fn needs_access(&self, copies_assets: bool, window: Option<&super::keep_recent::Window<'_>>) -> bool {
+        self.entries.iter().any(|(name, ty)| {
+            if !ty.is_file() || name.starts_with('.') || crate::footage::is_converter_artifact(name) { return false; }
+            if let Some((stamp, _)) = parse_tesla_filename(name) {
+                return !window.is_some_and(|w| w.protects_stamp(Some(&stamp)));
+            }
+            copies_assets && classify_event_asset(name, self.group, self.group_rel).is_some()
+                && !window.is_some_and(|w| w.protects_folder(self.group_rel.first().map(String::as_str)))
+        })
+    }
+}
+
 struct Walk<'a> {
     included: Vec<&'static str>,
     order: Vec<&'static str>,
@@ -160,6 +182,7 @@ struct Walk<'a> {
     tidy: Option<Tidy<'a>>,
     issue: &'a dyn Fn(&Path, &std::io::Error),
     visit: Option<&'a dyn Fn(&Path)>,
+    folders: Option<&'a dyn Fn(ScanFolder<'_>)>,
 }
 
 fn vanished(e: &std::io::Error) -> bool {
@@ -236,10 +259,14 @@ impl<'a> Walk<'a> {
                 }
             }
         }
+        if let Some(folders) = self.folders {
+            folders(ScanFolder { dir, group, group_rel, entries: &named });
+        }
         for (name, t) in named {
             if self.aborted() {
                 return Err(cancelled());
             }
+            if self.folders.is_some() && !t.is_dir() { continue; }
             if t.is_file() && crate::footage::is_converter_artifact(&name) {
                 continue;
             }
@@ -369,6 +396,14 @@ pub fn scan_tidy(config: &Value, cancel: Option<&AtomicBool>, retry: Option<Retr
 }
 
 pub fn scan_reporting(config:&Value,cancel:Option<&AtomicBool>,retry:Option<Retry>,tidy:Option<Tidy>,issue:&dyn Fn(&Path,&std::io::Error),visit:Option<&dyn Fn(&Path)>,out:&mut dyn FnMut(Discovered)->bool)->CResult<()> {
+    scan_with(config, cancel, retry, tidy, issue, visit, None, out)
+}
+
+pub(super) fn scan_folders(config: &Value, issue: &dyn Fn(&Path, &std::io::Error), folders: &dyn Fn(ScanFolder<'_>)) -> CResult<()> {
+    scan_with(config, None, None, None, issue, None, Some(folders), &mut |_| true)
+}
+
+fn scan_with(config:&Value,cancel:Option<&AtomicBool>,retry:Option<Retry>,tidy:Option<Tidy>,issue:&dyn Fn(&Path,&std::io::Error),visit:Option<&dyn Fn(&Path)>,folders:Option<&dyn Fn(ScanFolder<'_>)>,out:&mut dyn FnMut(Discovered)->bool)->CResult<()> {
     let Some(root) = config.get("sourceRoot").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return Err(CError::type_error("sourceRoot is required")) };
     let included: Vec<&'static str> = match config.get("includedGroups") {
         None | Some(Value::Null) => GROUPS.to_vec(),
@@ -403,7 +438,7 @@ pub fn scan_reporting(config:&Value,cancel:Option<&AtomicBool>,retry:Option<Retr
     }
     let dest_abs_inside = destination.as_ref().is_some_and(|(a, _)| same_or_descendant(&source_root, a));
     let dest_real_inside = destination.as_ref().is_some_and(|(_, r)| same_or_descendant(&source_real, r));
-    let w = Walk { included, order, source_root: source_root.clone(), source_real, destination, dest_abs_inside, dest_real_inside, cancel, retry, tidy, issue, visit };
+    let w = Walk { included, order, source_root: source_root.clone(), source_real, destination, dest_abs_inside, dest_real_inside, cancel, retry, tidy, issue, visit, folders };
     w.walk(&source_root, &[], root_group, &[], out)?;
     Ok(())
 }

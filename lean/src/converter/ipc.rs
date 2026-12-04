@@ -1587,6 +1587,13 @@ mod tests {
         let old = "2020-03-01_12-00-00-front.mp4";
         fs::write(locked[0].join(old), b"fixture").unwrap();
         for path in &locked { fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap(); }
+        let young = group.join("2099-12-01");
+        let excluded = root.join("SavedClips/2020-03-01_12-00-00");
+        for (folder, clip) in [(&young, "2099-12-01_12-00-00-front.mp4"), (&excluded, old)] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join(clip), b"fixture").unwrap();
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
+        }
         // A writable folder containing only protected footage cannot admit the blocked older clip.
         fs::write(group.join("2099-12-01_12-00-00-front.mp4"), b"fixture").unwrap();
         let check = |selection: &Value| {
@@ -1595,14 +1602,14 @@ mod tests {
             result["value"].clone()
         };
         let blocked = check(&config);
-        assert_eq!(blocked["readOnlyCount"], 7);
+        assert_eq!(blocked["readOnlyCount"], 1, "{blocked}");
         assert_eq!(blocked["startBlocked"], true, "{blocked}");
         fs::write(group.join(old), b"fixture").unwrap();
         let mixed = check(&config);
         assert_eq!(mixed["startBlocked"], false, "{mixed}");
-        assert_eq!(mixed["readOnlyCount"], 7);
-        assert_eq!(mixed["newestFolder"], json!(locked.last().unwrap()));
-        assert_eq!(mixed["roots"][0]["examples"].as_array().unwrap().len(), 5);
+        assert_eq!(mixed["readOnlyCount"], 1);
+        assert_eq!(mixed["newestFolder"], json!(locked[0]));
+        assert_eq!(mixed["roots"][0]["folders"][0]["folder"], json!(locked[0]));
         let mut copy = config.clone();
         let destination = base.join("allowed/copies");
         copy["outputMode"] = json!("separate");
@@ -1624,6 +1631,7 @@ mod tests {
         assert_eq!(check(&config)["startBlocked"], true, "an unusable root still refuses a start");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         for path in locked { fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap(); }
+        for path in [young, excluded] { fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap(); }
         fs::remove_dir_all(base).unwrap();
     }
 

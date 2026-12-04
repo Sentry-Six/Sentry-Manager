@@ -65,6 +65,7 @@ fn temporary_retry(item:&Value)->bool {
 pub const QUICK_RETRY_LIMIT: u32 = 2;
 pub const SOURCE_READS_AT_ONCE: usize = 2;
 pub const DEFAULT_JOB_CLIP_LIMIT: usize = 40_000;
+pub(crate) const FOLDER_WORK_READY: &str = "folder-work-ready";
 
 /// An error as the service sees it: a code, and what Node attaches to one.
 #[derive(Debug, Clone, Default)]
@@ -1402,6 +1403,10 @@ impl Service {
 
     /// start(config): the new job's id
     pub fn start(&self, config: &Value) -> SResult<String> {
+        self.start_part(config, None)
+    }
+
+    fn start_part(&self, config: &Value, folder_run: Option<&str>) -> SResult<String> {
         let mut config = config.clone();
         if let Some(c) = config.as_object_mut() { c.shift_remove("deviceSettingsSource"); }
         let config = &config;
@@ -1427,9 +1432,14 @@ impl Service {
             if !active.is_empty() && !Self::may_run_alongside(config, &active.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>()) {
                 return Err(service_error("JOB_ACTIVE"));
             }
-            let folders = self.start_folder_report(config)?;
+            let parts = self.folder_parts(config, folder_run)?;
+            let folders = self.start_folder_report(config, &parts)?;
+            if let Some(id) = self.resume_folder_part(config, &parts, &folders)? { return Ok(id); }
             let now = (self.0.o.now)();
             let mut initial = Map::new();
+            if let Some(part) = parts.first() {
+                initial.insert("folderWaitRun".into(), json!(part.run));
+            }
             initial.insert("config".into(), config.clone());
             if folders.has_warning() || folders.storage.is_some() { initial.insert("folderWarning".into(), json!(folders)); }
             initial.insert("state".into(), JobState::Discovering.into());
@@ -1560,10 +1570,15 @@ impl Service {
             let mut s = rt.lock(); s.pause_requested = true; s.preview_pause = owner;
         }
         // Taking over an existing permission wait revokes its automatic resume.
-        self.update(&rt, |s| s.manifest.get("permissionBlock").map(|block| {
-            let patch = Patch::new().set("permissionBlock", Value::Null);
-            if s.manifest.get("folderWarning").is_none() { patch.set("folderWarning", block.clone()) } else { patch }
-        }))?;
+        self.update(&rt, |s| {
+            if s.manifest.str("pauseReason") == Some(FOLDER_WORK_READY) {
+                return Some(Patch::new().set("pauseReason", Value::Null));
+            }
+            s.manifest.get("permissionBlock").map(|block| {
+                let patch = Patch::new().set("permissionBlock", Value::Null);
+                if s.manifest.get("folderWarning").is_none() { patch.set("folderWarning", block.clone()) } else { patch }
+            })
+        })?;
         self.emit(&rt, "pause_requested", vec![]);
         Ok(public_snapshot(&rt.manifest()))
     }
@@ -1584,7 +1599,7 @@ impl Service {
         self.mutate(|| {
             let rt = self.ensure_runtime(id)?;
             let m = rt.manifest();
-            if m.state() != JobState::Paused || m.get("permissionBlock").is_none() {
+            if m.state() != JobState::Paused || (m.get("permissionBlock").is_none() && m.str("pauseReason") != Some(FOLDER_WORK_READY)) {
                 return Err(service_error("JOB_NOT_PAUSED"));
             }
             self.resume_now(id)

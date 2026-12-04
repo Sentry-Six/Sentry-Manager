@@ -25,15 +25,48 @@ pub fn cutoff_ms(days: i64, zone: &str, now_ms: i64) -> i64 {
     first.map_or(f64::NAN, |d| crate::footage::tz::zoned_to_utc(d.year(), d.month(), d.day(), 0, 0, 0, zone)) as i64
 }
 
-/// True when the config keeps recent footage and this clip is inside the window. A clip whose
-/// date cannot be read counts as inside: unknown dates are left alone.
+pub(super) struct Window<'a> {
+    zone: &'a str,
+    cutoff: f64,
+}
+
+impl<'a> Window<'a> {
+    pub fn from_config(config: &'a Value, now: i64) -> Option<Self> {
+        let k = config.get("keepRecent").filter(|k| valid(k))?;
+        let zone = k["zone"].as_str()?;
+        Some(Self { zone, cutoff: cutoff_ms(k["days"].as_i64()?, zone, now) as f64 })
+    }
+
+    pub fn protects_stamp(&self, stamp: Option<&str>) -> bool {
+        let t = stamp.map_or(f64::NAN, |s| crate::viewer::recording_place::utc_of(s, self.zone));
+        t.is_nan() || t >= self.cutoff
+    }
+
+    pub fn protects_folder(&self, folder: Option<&str>) -> bool {
+        folder.and_then(folder_day).is_none_or(|day| self.protects_stamp(Some(&format!("{day}_00-00-00"))))
+    }
+}
+
+/// Clips use their individual capture times, including in an event spanning
+/// midnight. Sidecars use the event/day. An unknown capture date stays protected.
 pub fn is_young(config: &Value, d: &Value, now_ms: i64) -> bool {
-    // Event metadata and thumbnails have no clip date and still accompany copies.
-    if d["kind"] == "asset" { return false; }
-    let Some(k) = config.get("keepRecent").filter(|k| valid(k)) else { return false };
-    let (days, zone) = (k["days"].as_i64().unwrap_or(0), k["zone"].as_str().unwrap_or("UTC"));
-    let t = d.get("timestampKey").and_then(Value::as_str).map_or(f64::NAN, |s| crate::viewer::recording_place::utc_of(s, zone));
-    t.is_nan() || t >= cutoff_ms(days, zone, now_ms) as f64
+    let Some(window) = Window::from_config(config, now_ms) else { return false };
+    if d["kind"] == "asset" {
+        let folder = d["eventId"].as_str().or_else(|| {
+            let (dirs, _) = d["relativePath"].as_str()?.rsplit_once('/')?;
+            let mut parts = dirs.split('/');
+            if parts.by_ref().any(|p| super::scanner::canonical_group(p).is_some()) { parts.next() }
+            else { dirs.split('/').next() }
+        });
+        window.protects_folder(folder)
+    } else { window.protects_stamp(d["timestampKey"].as_str()) }
+}
+
+pub(super) fn folder_day(name: &str) -> Option<&str> {
+    let day = name.get(..10)?;
+    if name.len() != 10 && name.as_bytes().get(10) != Some(&b'_') { return None; }
+    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+    Some(day)
 }
 
 #[cfg(test)]
@@ -82,11 +115,20 @@ mod tests {
     }
 
     #[test]
-    fn assets_without_timestamps_remain_eligible_for_copying() {
-        let c = json!({ "keepRecent": { "days": 30, "zone": "UTC" } });
-        for name in ["event.json", "thumb.png"] {
-            assert!(!is_young(&c, &json!({ "kind": "asset", "relativePath": name }), ms(2026, 11, 21, 12)));
+    fn folder_scope_sidecars_follow_the_event_or_recent_day_at_the_local_cutoff() {
+        let c = json!({"keepRecent":{"days":30,"zone":"America/New_York"}});
+        let now = ms(2026, 12, 3, 12); // November 4 is the first protected day.
+        for (item, young) in [
+            (json!({"eventId":"2026-11-04_00-00-00","relativePath":"SentryClips/2026-11-04_00-00-00/event.json"}), true),
+            (json!({"eventId":"2026-11-03_23-59-59","relativePath":"SavedClips/2026-11-03_23-59-59/thumb.png"}), false),
+            (json!({"relativePath":"RecentClips/2026-11-04/thumb.png"}), true),
+            (json!({"relativePath":"RecentClips/2026-11-03/thumb.png"}), false),
+            (json!({"relativePath":"SentryClips/undated/event.json"}), true),
+        ] {
+            let mut asset = item;
+            asset["kind"] = json!("asset");
+            assert_eq!(is_young(&c, &asset, now), young, "{asset}");
+            assert!(!is_young(&json!({}), &asset, now));
         }
-        assert!(is_young(&c, &json!({ "kind": "video" }), ms(2026, 11, 21, 12)));
     }
 }

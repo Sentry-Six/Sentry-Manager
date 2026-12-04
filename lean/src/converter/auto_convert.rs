@@ -231,6 +231,20 @@ pub fn setup_key(config: &Value) -> String {
     super::tesla_sei::hex(&Sha256::digest(text.as_bytes()))[..24].to_string()
 }
 
+fn read_json_file(directory: &Path, name: &str) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(directory.join(name)).ok()?).ok()
+}
+
+/// Startup Health can run while a large job is still being recovered and the
+/// live converter is unavailable. Use the same saved vehicle selections.
+pub(crate) fn stored_folder_configs(directory: &Path) -> Vec<Value> {
+    let mut configs = read_json_file(directory, SETTINGS_FILE).map(|s| normalize_configs(&s)).unwrap_or_default();
+    if let Some(saved) = read_json_file(directory, SAVED_FILE) {
+        configs.extend(normalize_configs(&json!({"configs":saved})));
+    }
+    configs
+}
+
 /// planLanes({ cars, wanting, localHolder, devices, priorities }): which
 /// devices each vehicle's automatic job gets, as lanes
 pub fn plan_lanes(cars: &[Value], wanting: &[String], local_holder: Option<&str>, devices: &[Value], priorities: &Value) -> IndexMap<String, Vec<Value>> {
@@ -471,7 +485,7 @@ impl Auto {
     }
 
     fn read_json(&self, name: &str) -> Option<Value> {
-        serde_json::from_str(&std::fs::read_to_string(self.o.directory.join(name)).ok()?).ok()
+        read_json_file(&self.o.directory, name)
     }
 
     fn load_index(&self, config: &Value) {
@@ -629,6 +643,9 @@ impl Auto {
         let key = setup_key(config);
         let replace = config["outputMode"] == "replace";
         for item in job["items"].as_array().into_iter().flatten() {
+            // A revisited page still displays every original result. Only
+            // retries from this pass can change the handled or failure index.
+            if job.get("folderRetryPass").is_some_and(|p| item.get("folderRetryPass") != Some(p)) { continue; }
             let rel = item["relativePath"].as_str().unwrap_or("").to_string();
             let (state, code) = (item["state"].as_str().unwrap_or(""), item["resultCode"].as_str().unwrap_or(""));
             // Deferred eligibility is temporary, not a handled or failed clip.
@@ -823,7 +840,7 @@ impl Auto {
                 continue;
             }
             let inside = inside || catching.contains(&root);
-            if job["state"]=="paused" && job.get("permissionBlock").is_some_and(|v|!v.is_null()) {
+            if job["state"] == "paused" && (!job["permissionBlock"].is_null() || job["pauseReason"] == super::service::FOLDER_WORK_READY) {
                 if !inside || entry["pausedForDevices"] == true {continue;}
                 match self.o.service.resume_folder_wait(&id) {
                     Ok(resumed) => Self::note_source(&mut self.lock(), &root, json!({

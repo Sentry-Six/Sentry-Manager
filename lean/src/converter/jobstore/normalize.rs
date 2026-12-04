@@ -22,17 +22,17 @@ pub const MAX_SAFE: i64 = 9_007_199_254_740_991;
 // (JOB_STATES, ITEM_STATES, REPLACEMENT_PHASES and the owned files' states: states.rs)
 pub const DEFAULT_GROUP_ORDER: [&str; 3] = ["SavedClips", "SentryClips", "RecentClips"];
 
-pub const TOP_FIELDS: [&str; 26] = [
+pub const TOP_FIELDS: [&str; 28] = [
     "schemaVersion", "id", "state", "revision", "config", "items", "counters", "summary", "summaryDismissed", "discoveryComplete", "createdAt", "updatedAt", "activeItemId", "ownedPaths", "ownedArtifacts",
-    "publicationArtifact", "replacementPhase", "recovery", "failure", "timings", "pausedMs", "pauseReason", "moreAfter", "permissionBlock", "folderWarning", "discoveryIssues",
+    "publicationArtifact", "replacementPhase", "recovery", "failure", "timings", "pausedMs", "pauseReason", "moreAfter", "permissionBlock", "folderWarning", "folderWaitRun", "folderRetryPass", "discoveryIssues",
 ];
 const CONFIG_FIELDS: [&str; 20] = [
     "sourceRoot", "destinationRoot", "codec", "profileId", "networkMode", "outputMode", "includedGroups", "groupOrder", "replacementConfirmed", "concurrency", "bitrateKbps", "qualityLevel", "autoConvert", "verifyMode", "lanes",
     "keepOffTarget", "keepLarger", "resumeAfter", "part", "keepRecent",
 ];
-const ITEM_FIELDS: [&str; 28] = [
+const ITEM_FIELDS: [&str; 29] = [
     "id", "state", "kind", "group", "eventId", "relativePath", "sourcePath", "sourceBytes", "mtimeMs", "timestampKey", "camera", "assetType", "eligibleVideo", "outputPath", "outputBytes", "attempts", "encoder", "failure",
-    "resultCode", "ownedPaths", "ownedArtifacts", "publicationArtifact", "replacementPhase", "expectedSource", "expectedOutput", "replacementMethod", "replacementDispute", "offTarget",
+    "resultCode", "ownedPaths", "ownedArtifacts", "publicationArtifact", "replacementPhase", "expectedSource", "expectedOutput", "replacementMethod", "replacementDispute", "offTarget", "folderRetryPass",
 ];
 const COUNTER_FIELDS: [&str; 6] = ["files", "sourceVideoBytes", "outputVideoBytes", "savedBytes", "copiedAssetBytes", "groups"];
 const SUMMARY_FIELDS: [&str; 10] = ["files", "sourceVideoBytes", "outputVideoBytes", "savedBytes", "copiedAssetBytes", "groups", "source", "output", "saved", "copiedAssets"];
@@ -757,6 +757,7 @@ pub fn normalize_item(v: &Value) -> R<Value> {
     }
     optional(&mut out, m, "outputPath", abs_path)?;
     optional(&mut out, m, "outputBytes", |x| safe_integer(x, false))?;
+    optional(&mut out, m, "folderRetryPass", |x| safe_integer(x, false))?;
     optional(&mut out, m, "attempts", |x| {
         let a = safe_integer(x, false)?;
         if a.as_i64().unwrap() > 3 {
@@ -1069,6 +1070,11 @@ pub fn normalize_top(top: &Map<String, Value>, items: impl FnOnce() -> R<(std::s
         }
     }
     optional(&mut out, top, "activeItemId", portable_item_id)?;
+    optional(&mut out, top, "folderRetryPass", |x| safe_integer(x, false))?;
+    optional(&mut out, top, "folderWaitRun", |value| {
+        assert_safe_job_id(value.as_str().unwrap_or(""))?;
+        Ok(value.clone())
+    })?;
     optional(&mut out, top, "ownedPaths", normalize_owned_paths)?;
     let op = out.get("ownedPaths").cloned();
     optional(&mut out, top, "ownedArtifacts", |x| normalize_owned_artifacts(x, op.as_ref()))?;
@@ -1078,7 +1084,7 @@ pub fn normalize_top(top: &Map<String, Value>, items: impl FnOnce() -> R<(std::s
         None => invalid("expected known replacement phase"),
     })?;
     optional(&mut out, top, "failure", normalize_failure)?;
-    optional(&mut out, top, "pauseReason", |x| if x == "journal-space-low" { Ok(x.clone()) } else { invalid("unknown pause reason") })?;
+    optional(&mut out, top, "pauseReason", |x| if x == "journal-space-low" || x == super::super::service::FOLDER_WORK_READY { Ok(x.clone()) } else { invalid("unknown pause reason") })?;
     optional(&mut out, top, "timings", normalize_timings)?;
     if let Some(r) = top.get("recovery") {
         if !r.is_null() {

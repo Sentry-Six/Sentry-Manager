@@ -528,6 +528,14 @@ impl Service {
         let resume_after = m.config().get("resumeAfter").and_then(Value::as_str).map(str::to_string);
         let order = super::super::scanner::group_order(m.config().get("groupOrder")).unwrap_or_else(|_| super::super::scanner::DEFAULT_GROUP_ORDER.to_vec());
         let config = m.config().clone();
+        let parts = match m.str("folderWaitRun") {
+            Some(run) => self.folder_parts(&config, Some(run)).inspect_err(|_| {
+                rt.lock().producer_done = true;
+                Self::close_queue(rt);
+            })?,
+            None => vec![],
+        };
+        let reserved = Self::reserved_folder_paths(&parts);
         let mut full = false;
         let mut pending: Vec<Value> = vec![];
         let mut pending_work = 0usize;
@@ -599,7 +607,10 @@ impl Service {
         };
         let check_discovered = m.get("folderWarning").is_some();
         let mut folder_checks = super::super::folder_access::FolderChecks::default();
-        let scan = super::super::scanner::scan_reporting(&config, Some(&signal), Some(&retry), tidy_ref, &on_issue, Some(&visit), &mut |d| {
+        // A scoped scan has already assessed its eligible clip folders. A
+        // protected, read-only upload must not trigger another inventory walk.
+        let visit: Option<&dyn Fn(&Path)> = (!super::super::folder_access::scoped(&config)).then_some(&visit);
+        let scan = super::super::scanner::scan_reporting(&config, Some(&signal), Some(&retry), tidy_ref, &on_issue, visit, &mut |d| {
             if stopped(rt) {
                 return false;
             }
@@ -620,7 +631,7 @@ impl Service {
                 }
             }
             let key = identity(&d.value);
-            if known.contains(&key) {
+            if known.contains(&key) || reserved.contains(d.value["relativePath"].as_str().unwrap_or("")) {
                 return passed(&mut pending, &mut pending_work, &mut last_flush);
             }
             if let Some(skip) = &self.0.o.skip_discovered {
@@ -2070,23 +2081,32 @@ impl Service {
             return Ok(());
         }
         if m.state() == JobState::Failed {return Ok(());}
-        if self.finish_folder_wait(rt, &m)? { return Ok(()); }
         if m.get("discoveryComplete") == Some(&json!(false)) {
             let from = if m.state() == JobState::Discovering { JobState::Discovering } else { JobState::Waiting };
             self.update(rt, |_| Some(Patch::new().state(JobState::Paused).set("activeItemId", Value::Null).set("summary", Value::Null).set("summaryDismissed", json!(false)).set("failure", Value::Null).set("recovery", json!({ "fromState": from, "action": "resume-discovery" }))))?;
             self.emit(rt, "paused", vec![]);
             return Ok(());
         }
+        let Some(completion) = self.finish_folder_wait(rt, &m)? else { return Ok(()) };
+        let deferring_waits = completion.top.get("folderWaitRun").is_some_and(Value::is_string);
+        let folder_run = m.str("folderWaitRun").or_else(|| deferring_waits.then_some(m.id())).map(str::to_owned);
         let summary = contracts::serialize_summary(m.get("counters").unwrap_or(&Value::Null));
         let s2 = summary.clone();
-        self.update(rt, |s| {
+        let done = self.update(rt, |s| {
+            if folder_run.is_some() && s.pause_requested {
+                return Some(Patch::new().state(JobState::Paused).set("activeItemId", Value::Null).set("permissionBlock", Value::Null));
+            }
             let un = s.manifest.items.iter().find(|i| owns(i.value())).map(|i| i.value().clone()).unwrap_or(json!({}));
-            Some(Patch::new().state(JobState::Completed).set("activeItemId", Value::Null).set("summary", s2.clone()).set("summaryDismissed", json!(false))
+            Some(completion.state(JobState::Completed).set("activeItemId", Value::Null).set("summary", s2.clone()).set("summaryDismissed", json!(false))
                 .set("ownedPaths", un.get("ownedPaths").cloned().unwrap_or(json!({})))
                 .set("ownedArtifacts", un.get("ownedArtifacts").cloned().unwrap_or(json!({})))
                 .set("publicationArtifact", un.get("publicationArtifact").cloned().unwrap_or(Value::Null))
                 .set("replacementPhase", Value::Null))
         })?;
+        if done.state() == JobState::Paused {
+            self.emit(rt, "paused", vec![]);
+            return Ok(());
+        }
         self.emit(rt, "completed", vec![("summary", summary)]);
         let m = rt.manifest();
         if let Some(more) = m.str("moreAfter") {
@@ -2103,7 +2123,7 @@ impl Service {
                 std::thread::spawn(move || {
                     // (after this run has ended)
                     std::thread::sleep(Duration::from_millis(50));
-                    if let Err(e) = me.start(&config) {
+                    if let Err(e) = me.start_part(&config, folder_run.as_deref()) {
                         eprintln!("[CONVERTER] The next part of the conversion could not start: {e}");
                     }
                 });

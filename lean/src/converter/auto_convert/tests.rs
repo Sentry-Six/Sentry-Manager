@@ -8,6 +8,16 @@ use std::collections::HashMap;
 #[path = "speed_tests.rs"]
 mod speed_tests;
 
+#[test]
+fn folder_scope_startup_health_loads_both_active_and_saved_vehicle_selections() {
+    let temp = tempdir().unwrap();
+    let active = json!({"sourceRoot":"/cars/active","includedGroups":["SentryClips"],"keepRecent":{"days":30,"zone":"UTC"}});
+    let saved = json!({"sourceRoot":"/cars/saved","includedGroups":["RecentClips"],"keepRecent":{"days":7,"zone":"America/New_York"}});
+    std::fs::write(temp.path().join(SETTINGS_FILE), json!({"enabled":true,"config":active}).to_string()).unwrap();
+    std::fs::write(temp.path().join(SAVED_FILE), json!([saved]).to_string()).unwrap();
+    assert_eq!(stored_folder_configs(temp.path()), vec![active, saved]);
+}
+
 #[derive(Default)]
 struct FakeService {
     validate_manifest: bool,
@@ -1789,6 +1799,19 @@ fn readonly_automatic_checks_retry_permissions_and_legacy_publication_failures()
             assert!(!auto.is_known(&c,&clip(&rel,100)),"must retry {state} {code}");
         }
     }
+}
+
+#[test]
+fn folder_scope_revisiting_a_part_accounts_only_for_its_retried_waits() {
+    let d = tempdir().unwrap();
+    let c = give_up_config(d.path());
+    let (auto, _) = give_up_setup(d.path(), json!({"id":"batch","state":"encoding","config":c,"items":[]}));
+    let earlier = json!({"state":"failed","relativePath":"RecentClips/first.mp4","sourceBytes":100,"mtimeMs":5});
+    auto.record_finished_job(&json!({"config":c,"items":[earlier]}));
+    auto.record_finished_job(&json!({"config":c,"folderRetryPass":10,"items":[earlier,
+        {"state":"skipped","resultCode":"already-converted","relativePath":"RecentClips/repaired.mp4","sourceBytes":100,"mtimeMs":5,"folderRetryPass":10}]}));
+    assert_eq!(auto.lock().indexes[&setup_key(&c)].failures["RecentClips/first.mp4"], 1);
+    assert!(auto.is_known(&c, &clip("RecentClips/repaired.mp4", 100)));
 }
 
 #[test]

@@ -10,9 +10,14 @@ fn chmod(dir: &Path, mode: u32) {
 }
 
 fn open(base: &Path, cheap: Arc<AtomicBool>) -> Converter {
+    open_with_limit(base, cheap, crate::converter::service::DEFAULT_JOB_CLIP_LIMIT)
+}
+
+fn open_with_limit(base: &Path, cheap: Arc<AtomicBool>, limit: usize) -> Converter {
     fs::create_dir_all(base.join("temp")).unwrap();
     let mut options = RuntimeOptions::new(base.join("data"), base.join("temp"), "ffmpeg", "ffprobe");
     options.auto_timer = false;
+    options.tune = Some(Box::new(move |service| service.job_clip_limit = limit));
     options.is_cheap_now = Some(Arc::new(move |_| Some(cheap.load(Ordering::SeqCst))));
     Converter::open(options).unwrap()
 }
@@ -25,6 +30,240 @@ fn config(base: &Path, separate: bool) -> Value {
 }
 
 const NAME: &str = "2020-01-01_12-00-00-front.mp4";
+
+#[test]
+fn folder_scope_keep_window_skips_young_sidecars_and_retains_old_replace_assets_read_only() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let young = base.join("footage/SentryClips/2099-01-01_12-00-00");
+    let old = base.join("footage/SentryClips/2020-01-01_12-00-00");
+    for event in [&old, &young] {
+        fs::create_dir_all(event).unwrap();
+        fs::write(event.join("event.json"), b"{}").unwrap();
+        fs::write(event.join("thumb.png"), b"generated thumbnail fixture").unwrap();
+    }
+    generate(&young.join("2099-01-01_12-00-00-front.mp4"), &[400; 4]);
+    chmod(&young, 0o555);
+    chmod(&old, 0o555);
+    let mut setup = config(base, false);
+    setup["includedGroups"] = json!(["SentryClips"]);
+    setup["keepRecent"] = json!({"days":30,"zone":"America/New_York"});
+    let converter = open(base, Arc::new(AtomicBool::new(true)));
+    converter.start().unwrap();
+    converter.auto.configure(&json!({"enabled":true, "config":setup})).unwrap();
+    converter.auto.check_now();
+    let id = converter.auto.get_state()["status"]["lastJobId"].as_str().expect("old assets can be retained in place").to_owned();
+    let done = converter.service.when_idle(&id).unwrap();
+    assert_eq!(done["state"], "completed", "{done}");
+    let items = done["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|i| i["eventId"] == "2020-01-01_12-00-00" && i["resultCode"] == "asset-retained"));
+    assert!(done["folderWarning"].is_null());
+    for event in [&old, &young] {
+        assert_eq!(fs::read(event.join("event.json")).unwrap(), b"{}");
+        chmod(event, 0o755);
+    }
+    converter.shutdown();
+}
+
+#[test]
+fn folder_scope_blocked_full_batch_cannot_starve_later_writable_clips_or_lose_waits() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let group = base.join("footage/RecentClips");
+    let locked = group.join("2020-01-01");
+    let writable = group.join("2020-01-02");
+    fs::create_dir_all(&locked).unwrap();
+    fs::create_dir(&writable).unwrap();
+    generate(&locked.join(NAME), &[400; 48]);
+    let original = fs::read(locked.join(NAME)).unwrap();
+    let second = "2020-01-01_12-01-00-front.mp4";
+    fs::write(locked.join(second), &original).unwrap();
+    fs::write(writable.join(NAME), &original).unwrap();
+    chmod(&locked, 0o555);
+    let converter = open_with_limit(base, Arc::new(AtomicBool::new(true)), 2);
+    converter.start().unwrap();
+    let mut setup = config(base, false);
+    setup["keepRecent"] = json!({"days":30,"zone":"America/New_York"});
+    converter.auto.configure(&json!({"enabled":true,"config":setup,"catchUp":true})).unwrap();
+    converter.auto.check_now();
+    let run_part = || {
+        let status = converter.auto.get_state()["status"].clone();
+        if let Some(id) = status["activeJobId"].as_str() { converter.service.when_idle(id).unwrap(); }
+        converter.auto.tick();
+    };
+    for _ in 0..4 { run_part(); }
+    assert!(fs::metadata(writable.join(NAME)).unwrap().len() < original.len() as u64, "writable footage after a full page of waits must publish");
+    assert_eq!(fs::read(locked.join(NAME)).unwrap(), original);
+    let before_repair = converter.service.list().unwrap();
+    assert!(before_repair.iter().any(|j| j["items"].as_array().is_some_and(|items| items.iter().any(|i| i["resultCode"] == "folder-not-writable"))));
+    chmod(&locked, 0o755);
+    for _ in 0..5 { run_part(); }
+    for name in [NAME, second] {
+        assert!(fs::metadata(locked.join(name)).unwrap().len() < original.len() as u64, "the original wait must retry after repair");
+    }
+    converter.shutdown();
+}
+
+#[test]
+fn folder_scope_build44_resume_finds_writable_video_after_the_saved_cursor() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let group = base.join("footage/RecentClips");
+    let locked = group.join("2020-01-01");
+    let writable = group.join("2020-01-02");
+    fs::create_dir_all(&locked).unwrap();
+    fs::create_dir(&writable).unwrap();
+    generate(&locked.join(NAME), &[400; 48]);
+    let original = fs::read(locked.join(NAME)).unwrap();
+    fs::write(writable.join(NAME), &original).unwrap();
+    chmod(&locked, 0o555);
+    let mut setup = config(base, false);
+    setup["autoConvert"] = json!(true);
+    setup["keepRecent"] = json!({"days":30,"zone":"America/New_York"});
+    let before = open(base, Arc::new(AtomicBool::new(true)));
+    let path = locked.join(NAME);
+    let meta = fs::metadata(&path).unwrap();
+    let rel = format!("RecentClips/2020-01-01/{NAME}");
+    let job = before.store.create(json!({"state":"paused","config":setup,"discoveryComplete":true,"moreAfter":rel,
+        "permissionBlock":crate::converter::folder_access::scan(&setup),"counters":contracts::create_empty_counters(),
+        "items":[{"id":"item-000001","state":"skipped","kind":"video","group":"RecentClips","eventId":null,
+            "timestampKey":"2020-01-01_12-00-00","camera":"front","sourcePath":path,"relativePath":rel,
+            "sourceBytes":meta.len(),"mtimeMs":jobstore::mtime_ms(&meta),"resultCode":"folder-not-writable",
+            "failure":{"code":"folder-not-writable","retryable":true}}]}).as_object().unwrap()).unwrap();
+    before.shutdown();
+    drop(before);
+    let converter = open(base, Arc::new(AtomicBool::new(false)));
+    converter.start().unwrap();
+    converter.service.when_idle(job.id()).unwrap();
+    converter.service.pause(job.id()).unwrap();
+    assert!(converter.service.resume_folder_wait(job.id()).unwrap_err().is("JOB_NOT_PAUSED"), "an explicit user pause owns Resume");
+    converter.service.resume(job.id()).expect("the Build 44 permission pause has a writable continuation");
+    converter.service.when_idle(job.id()).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+    chmod(&locked, 0o755);
+    converter.shutdown();
+}
+
+#[test]
+fn folder_scope_manual_parts_retry_the_repaired_page_while_another_page_is_still_locked() {
+    use std::time::{Duration, Instant};
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let group = base.join("footage/RecentClips");
+    let folders = ["a", "b", "c"].map(|name| group.join(name));
+    for folder in &folders { fs::create_dir_all(folder).unwrap(); }
+    generate(&folders[2].join(NAME), &[400; 48]);
+    let original = fs::read(folders[2].join(NAME)).unwrap();
+    for folder in &folders[..2] {
+        fs::write(folder.join(NAME), &original).unwrap();
+        chmod(folder, 0o555);
+    }
+    let converter = open_with_limit(base, Arc::new(AtomicBool::new(true)), 1);
+    converter.start().unwrap();
+    converter.service.start(&config(base, false)).unwrap();
+    let wait_for_pause = || {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(job) = converter.service.list().unwrap().into_iter().find(|j| j["state"] == "paused" && j["permissionBlock"].is_object()) {
+                return job;
+            }
+            assert!(Instant::now() < until, "waiting for the manual run to drain");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let paused = wait_for_pause();
+    assert!(fs::metadata(folders[2].join(NAME)).unwrap().len() < original.len() as u64);
+    let blocked = Path::new(paused["items"][0]["sourcePath"].as_str().unwrap()).parent().unwrap();
+    let other = folders[..2].iter().find(|f| f.as_path() != blocked).unwrap();
+    chmod(other, 0o755);
+    let id = paused["id"].as_str().unwrap();
+    converter.service.resume(id).unwrap();
+    converter.service.when_idle(id).unwrap();
+    let again = wait_for_pause();
+    assert!(fs::metadata(other.join(NAME)).unwrap().len() < original.len() as u64);
+    assert_eq!(fs::read(blocked.join(NAME)).unwrap(), original);
+    chmod(blocked, 0o755);
+    let id = again["id"].as_str().unwrap();
+    converter.service.resume(id).unwrap();
+    assert_eq!(converter.service.when_idle(id).unwrap()["state"], "completed");
+    assert!(fs::metadata(blocked.join(NAME)).unwrap().len() < original.len() as u64);
+    converter.shutdown();
+}
+
+#[test]
+fn folder_scope_build44_young_asset_pause_resumes_on_schedule_and_publishes_the_next_part() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let supplied = std::env::var_os("LEAN_KEEP_FOLDER_FIXTURE").map(std::path::PathBuf::from);
+    let root = supplied.clone().unwrap_or_else(|| base.join("footage"));
+    let stamp = "2099-12-01_12-00-00";
+    let event = root.join("SentryClips").join(stamp);
+    let recent = root.join("RecentClips");
+    fs::create_dir_all(&recent).unwrap();
+    if supplied.is_some() {
+        let meta = fs::metadata(&event).unwrap();
+        assert_eq!((meta.uid(), meta.gid(), meta.mode() & 0o777), (0, 0, 0o755));
+    } else {
+        fs::create_dir_all(&event).unwrap();
+        fs::write(event.join("event.json"), b"{}").unwrap();
+        chmod(&event, 0o555);
+    }
+    let clip = recent.join(NAME);
+    generate(&clip, &[400; 48]);
+    let original = fs::read(&clip).unwrap();
+    let mut setup = config(base, false);
+    setup["sourceRoot"] = json!(root);
+    setup["autoConvert"] = json!(true);
+    setup["includedGroups"] = json!(["SentryClips","RecentClips"]);
+    setup["keepRecent"] = json!({"days":30,"zone":"America/New_York"});
+    let cheap = Arc::new(AtomicBool::new(false));
+    let before = open(base, cheap.clone());
+    before.start().unwrap();
+    before.auto.configure(&json!({"enabled":true,"config":setup,"window":{"follow":"off-peak"},"catchUp":false})).unwrap();
+    let sidecar = event.join("event.json");
+    let meta = fs::metadata(&sidecar).unwrap();
+    let rel = format!("SentryClips/{stamp}/event.json");
+    let legacy = before.store.create(json!({"state":"paused","config":setup,"discoveryComplete":true,"moreAfter":rel,
+        "permissionBlock":{"roots":[],"readOnlyCount":1,"processUid":99,"processGid":100,"hint":"Check folder permissions"},
+        "counters":contracts::create_empty_counters(),"items":[{"id":"item-000001","state":"skipped","kind":"asset",
+        "group":"SentryClips","eventId":stamp,"assetType":"event-json","sourcePath":sidecar,"relativePath":rel,
+        "sourceBytes":meta.len(),"mtimeMs":jobstore::mtime_ms(&meta),"resultCode":"folder-not-writable",
+        "failure":{"code":"folder-not-writable","retryable":true}}]}).as_object().unwrap()).unwrap();
+    before.shutdown();
+    drop(before);
+    let converter = open(base, cheap.clone());
+    converter.start().unwrap();
+    converter.service.when_idle(legacy.id()).unwrap();
+    let outside = converter.service.get(legacy.id()).unwrap();
+    assert_eq!(outside["state"], "paused");
+    assert!(outside["permissionBlock"].is_null(), "the electricity window owns this delay; the young folder needs no repair");
+    assert_eq!(outside["folderWarning"]["readOnlyCount"].as_u64().unwrap_or(0), 0);
+    converter.shutdown();
+    drop(converter);
+    let converter = open(base, cheap.clone());
+    converter.start().unwrap();
+    let outside = converter.service.when_idle(legacy.id()).unwrap();
+    assert_eq!(outside["state"], "paused");
+    assert!(outside["permissionBlock"].is_null());
+    cheap.store(true, Ordering::SeqCst);
+    converter.auto.tick();
+    let released = converter.service.when_idle(legacy.id()).unwrap();
+    assert_eq!(released["items"][0]["resultCode"], "auto-deferred", "{released}");
+    assert!(released["permissionBlock"].is_null());
+    assert_eq!(released["folderWarning"]["readOnlyCount"].as_u64().unwrap_or(0), 0);
+    converter.auto.tick();
+    let id = converter.auto.get_state()["status"]["lastJobId"].as_str().unwrap().to_owned();
+    assert_ne!(id, legacy.id());
+    let next = converter.service.when_idle(&id).unwrap();
+    assert_eq!(next["items"].as_array().unwrap().len(), 1);
+    assert_eq!(next["items"][0]["resultCode"], "converted");
+    assert!(fs::metadata(clip).unwrap().len() < original.len() as u64);
+    assert_eq!(fs::read(sidecar).unwrap(), b"{}");
+    if supplied.is_none() { chmod(&event, 0o755); }
+    converter.shutdown();
+}
 
 #[test]
 fn writable_clips_publish_and_partial_repairs_resume_the_same_job() {

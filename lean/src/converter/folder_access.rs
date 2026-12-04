@@ -188,9 +188,82 @@ fn walk(dir: &Path, out: &mut RootReport, seen: &mut HashSet<PathBuf>, table: Op
     }
     if blocked { out.note_read_only(dir, table, leaf, limit); }
 }
-fn key(config:&Value)->String {format!("{}\0{}\0{}",config["outputMode"].as_str().unwrap_or(""),config["sourceRoot"].as_str().unwrap_or(""),config["destinationRoot"].as_str().unwrap_or(""))}
+pub(super) fn scoped(config: &Value) -> bool { config.get("keepRecent").is_some_and(super::keep_recent::valid) }
+
+/// Expert may carry a saved keep setting, but its manual runs include every
+/// selected age. Guided checks and automatic jobs use the vehicle's window.
+pub(super) fn job_eligibility(config: &Value) -> std::borrow::Cow<'_, Value> {
+    if config["autoConvert"] != true && scoped(config) {
+        let mut all_ages = config.clone();
+        all_ages.as_object_mut().unwrap().remove("keepRecent");
+        std::borrow::Cow::Owned(all_ages)
+    } else { std::borrow::Cow::Borrowed(config) }
+}
+
+fn protected_folder(config: &Value, path: &Path, window: Option<&super::keep_recent::Window<'_>>) -> bool {
+    let Some(root) = config["sourceRoot"].as_str() else { return false };
+    path.strip_prefix(root).ok().and_then(|rel| rel.iter().filter_map(|c| c.to_str()).find_map(super::keep_recent::folder_day))
+        .is_some_and(|day| window.is_some_and(|w| w.protects_folder(Some(day))))
+}
+
+/// A copy destination can be empty, or several of its subdirectories may
+/// still need creating. Match access to the selected *source* clip names and
+/// their actual output parents. Healthy folders need no per-file stat or probe.
+fn selected_folders(config: &Value, roots: &mut [RootReport], mounts: Option<&super::mount_place::Table>) {
+    use std::cell::RefCell;
+    let Some(source) = config["sourceRoot"].as_str().map(Path::new) else { return };
+    let target = config["destinationRoot"].as_str().filter(|_| config["outputMode"] == "separate").map(Path::new);
+    let window = super::keep_recent::Window::from_config(config, super::jobstore::now_ms() as i64);
+    let denied_dirs = RefCell::new([HashSet::<PathBuf>::new(), HashSet::new()]);
+    let unreadable = RefCell::new(Issues::default());
+    let issue = |path: &Path, error: &std::io::Error| {
+        if protected_folder(config, path, window.as_ref()) { return; }
+        unreadable.borrow_mut().note(path, error);
+        if denied(error) && !fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir()) {
+            denied_dirs.borrow_mut()[0].insert(path.to_owned());
+        }
+    };
+    let denied_at = |path: &Path, access: FolderAccess| access.check(path).is_err_and(|e| denied(&e));
+    let result = super::scanner::scan_folders(config, &issue, &|folder| {
+        let source_denied = denied_at(folder.dir, FolderAccess::source(config));
+        let dest_denied = target.and_then(|root| {
+            let dest = existing_parent(&root.join(folder.dir.strip_prefix(source).ok()?));
+            denied_at(&dest, FolderAccess::Write).then_some(dest)
+        });
+        if (source_denied || dest_denied.is_some()) && folder.needs_access(target.is_some(), window.as_ref()) {
+            let mut dirs = denied_dirs.borrow_mut();
+            if source_denied { dirs[0].insert(folder.dir.to_owned()); }
+            if let Some(dest) = dest_denied { dirs[1].insert(dest); }
+        }
+    });
+    if let Some(root) = roots.first_mut() {
+        root.unreadable = unreadable.into_inner();
+        if let Err(e) = result { root.unreadable.note(source, &std::io::Error::other(e)); }
+    }
+    let mut remaining = MAX_FOLDERS;
+    for (root, mut dirs) in roots.iter_mut().zip(denied_dirs.into_inner()) {
+        let base = PathBuf::from(&root.root);
+        let dir = existing_parent(&base);
+        let access = if root.read_only_source { FolderAccess::Read } else { FolderAccess::Write };
+        if denied_at(&dir, access) { dirs.insert(dir); }
+        let mut ordered: Vec<_> = dirs.into_iter().collect();
+        ordered.sort();
+        for path in ordered {
+            let leaf = path.starts_with(&base) && path != base && fs::read_dir(&path)
+                .is_ok_and(|mut entries| entries.all(|e| e.and_then(|entry| entry.file_type()).is_ok_and(|ty| ty.is_file())));
+            root.note_read_only(&path, mounts, leaf, remaining);
+        }
+        remaining -= root.folders.len();
+    }
+}
+
+fn key(config:&Value, job: bool)->String {
+    let manual = job && config["autoConvert"] != true && scoped(config);
+    json!([config["outputMode"], config["sourceRoot"], config["destinationRoot"], config["keepRecent"], config["includedGroups"], manual]).to_string()
+}
 static REPORTS:OnceLock<Mutex<HashMap<String,Report>>>=OnceLock::new();
-pub fn scan(config: &Value) -> Report { inventory(config, false) }
+pub fn scan(config: &Value) -> Report { inventory(config, false, false) }
+pub(super) fn job_report(config: &Value, probe: bool) -> Report { inventory(config, probe, true) }
 
 pub fn automatic_check(config: &Value) -> Report {
     if cached(config).is_some_and(|r| r.storage_refusal().is_some()) { assess(config) } else { scan(config) }
@@ -198,9 +271,9 @@ pub fn automatic_check(config: &Value) -> Report {
 
 /// Setup, start and resume test replacement on this mount configuration.
 /// Periodic permission walks and Health only report the last observed result.
-pub fn assess(config: &Value) -> Report { inventory(config, true) }
+pub fn assess(config: &Value) -> Report { inventory(config, true, false) }
 
-fn inventory(config:&Value, probe: bool)->Report {
+fn inventory(config:&Value, probe: bool, job: bool)->Report {
     let mounts = super::mount_place::Table::read();
     let mut r=Report{process_uid:unsafe{libc::geteuid()},process_gid:unsafe{libc::getegid()},hint:hint(),..Default::default()};
     let mut remaining = MAX_FOLDERS;
@@ -214,12 +287,21 @@ fn inventory(config:&Value, probe: bool)->Report {
         // is an admission prerequisite, independent of the examples we retain.
         r.root_blocked |= access.check(&dir).is_err_and(|e| denied(&e))
             || (field == "sourceRoot" && fs::read_dir(&dir).is_err_and(|e| denied(&e)));
+        if scoped(config) {
+            r.roots.push(rr);
+            continue;
+        }
         if field=="destinationRoot" && dir!=Path::new(root) {
             if let Err(e)=writable(&dir) {if denied(&e){rr.note_read_only(&dir, mounts.as_ref(), false, remaining);}else{rr.unreadable.note(&dir,&e);}}
         } else {walk(&dir,&mut rr,&mut HashSet::new(),mounts.as_ref(),access,remaining);}
         remaining -= rr.folders.len();
         rr.folders.sort_by(|a,b| a["folder"].as_str().cmp(&b["folder"].as_str()));
         r.read_only_count+=rr.read_only_count;r.roots.push(rr);
+    }
+    if scoped(config) {
+        let selection = if job { job_eligibility(config) } else { std::borrow::Cow::Borrowed(config) };
+        selected_folders(&selection, &mut r.roots, mounts.as_ref());
+        r.read_only_count = r.roots.iter().map(|root| root.read_only_count).sum();
     }
     if r.has_warning() {
         let host = fix_host(mounts.as_ref(), &r.roots);
@@ -233,21 +315,23 @@ fn inventory(config:&Value, probe: bool)->Report {
         .max().map(|(_, path)| path.to_owned());
     if probe && !r.root_blocked { r.storage = super::replacement_storage::assess(config); }
     let mut cache=REPORTS.get_or_init(Default::default).lock().unwrap();
+    let key = key(config, job);
     if !probe && config["outputMode"] != "separate" {
-        r.storage = cache.get(&key(config)).and_then(|last| last.storage.clone());
+        r.storage = cache.get(&key).and_then(|last| last.storage.clone());
     }
-    if cache.len()>=128 && !cache.contains_key(&key(config)){cache.clear();}
-    cache.insert(key(config),r.clone());r
+    if cache.len()>=128 && !cache.contains_key(&key){cache.clear();}
+    cache.insert(key,r.clone());r
 }
-pub fn cached(config:&Value)->Option<Report>{REPORTS.get_or_init(Default::default).lock().unwrap().get(&key(config)).cloned()}
+pub fn cached(config:&Value)->Option<Report>{REPORTS.get_or_init(Default::default).lock().unwrap().get(&key(config, false)).cloned()}
 /// Recovery and explicit retry must report the result for the current mounts.
 pub(super) fn recheck_storage(config: &Value) -> Option<Report> {
     let storage = super::replacement_storage::assess(config);
-    let previous = cached(config);
+    let key = key(config, true);
+    let previous = REPORTS.get_or_init(Default::default).lock().unwrap().get(&key).cloned();
     if storage.is_none() && previous.as_ref().is_none_or(|r| r.storage.is_none()) { return None; }
-    let mut report = previous.unwrap_or_else(|| scan(config));
+    let mut report = previous.unwrap_or_else(|| job_report(config, false));
     report.storage = storage;
-    REPORTS.get_or_init(Default::default).lock().unwrap().insert(key(config), report.clone());
+    REPORTS.get_or_init(Default::default).lock().unwrap().insert(key, report.clone());
     Some(report)
 }
 
@@ -265,6 +349,8 @@ fn check_dir(dir: &Path, access: FolderAccess) -> SResult<()> {
 }
 
 fn check_targets(config: &Value, item: &Value, mut check: impl FnMut(&Path, FolderAccess) -> SResult<()>) -> SResult<()> {
+    // process_asset retains a sidecar in place without opening or modifying it.
+    if config["outputMode"] == "replace" && item["kind"] == "asset" { return Ok(()); }
     if let Some(dir) = item["sourcePath"].as_str().and_then(|p| Path::new(p).parent()) {
         check(dir, FolderAccess::source(config))?;
     }
@@ -304,8 +390,9 @@ pub fn discovery_access(config: &Value, skip: impl Fn(&super::scanner::Discovere
     let mut checks = FolderChecks::default();
     let mut writable_work = None;
     let inaccessible = std::cell::Cell::new(false);
+    let window = super::keep_recent::Window::from_config(config, super::jobstore::now_ms() as i64);
     let issue = |path: &Path, error: &std::io::Error| {
-        if denied(error) { inaccessible.set(true); }
+        if denied(error) && !protected_folder(config, path, window.as_ref()) { inaccessible.set(true); }
         super::service::log_line(format!("[CONVERTER] Discovery skipped {}: {}: {error}", path.display(), super::owned::errno_code(error)));
     };
     super::scanner::scan_reporting(config, None, None, None, &issue, None, &mut |clip| {
@@ -324,6 +411,33 @@ pub fn discovery_access(config: &Value, skip: impl Fn(&super::scanner::Discovere
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn folder_scope_copy_assesses_the_destination_of_selected_older_sidecars() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let src = temp.path().join("source");
+        let dst = temp.path().join("copy");
+        let old = "SavedClips/2020-02-01_12-00-00";
+        let young = "SavedClips/2099-12-01_12-00-00";
+        for event in [old, young] {
+            fs::create_dir_all(src.join(event)).unwrap();
+            fs::write(src.join(event).join("event.json"), b"{}").unwrap();
+        }
+        // Both output event directories are missing. Only the parent needed
+        // by an actual eligible source belongs in the destination report.
+        let parent = dst.join("SavedClips");
+        fs::create_dir_all(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let config = json!({"sourceRoot":src,"destinationRoot":dst,"includedGroups":["SavedClips"],
+            "outputMode":"separate","keepRecent":{"days":30,"zone":"America/New_York"}});
+        let denied = scan(&config);
+        assert_eq!(denied.read_only_count, 1);
+        assert_eq!(denied.roots[1].folders[0]["folder"], json!(parent));
+        fs::remove_file(src.join(old).join("event.json")).unwrap();
+        assert_eq!(scan(&config).read_only_count, 0);
+        assert_eq!(job_report(&config, false).read_only_count, 1, "Expert also copies the young sidecar");
+        assert_eq!(cached(&config).unwrap().read_only_count, 0, "manual inventory cannot replace a guided report");
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     #[test]
     fn folder_inventory_retains_all_denied_paths_and_observed_fix_context() {
         let temp = crate::converter::testutil::tempdir().unwrap();

@@ -75,6 +75,38 @@ impl CoreOps {
     }
 }
 
+fn health_folder_configs(vehicles: &[VehicleInfo], setups: &[Value]) -> Vec<Value> {
+    let mut configs = Vec::<Value>::new();
+    for c in setups {
+        if !configs.iter().any(|v| v["sourceRoot"] == c["sourceRoot"] && v["destinationRoot"] == c["destinationRoot"]) {
+            configs.push(c.clone());
+        }
+    }
+    for vehicle in vehicles {
+        // The share root, Studio's TeslaCam directory and the source path can
+        // identify the same vehicle. A second, unscoped walk of its parent
+        // would put the protected folders back in the startup warning.
+        if vehicle.roots.iter().any(|root| setups.iter().any(|c| c["sourceRoot"].as_str() == Some(root))) { continue; }
+        for root in &vehicle.roots {
+            let fallback = json!({"sourceRoot":root});
+            if !configs.contains(&fallback) { configs.push(fallback); }
+        }
+    }
+    configs
+}
+
+#[cfg(test)]
+#[test]
+fn folder_scope_health_uses_vehicle_setup_for_all_its_root_aliases() {
+    let car = VehicleInfo { roots: vec!["/cars/a".into(), "/cars/a/TeslaCam".into(), "/cars/a".into()], ..Default::default() };
+    let other = VehicleInfo { roots: vec!["/cars/b".into()], ..Default::default() };
+    let setup = json!({"sourceRoot":"/cars/a/TeslaCam","keepRecent":{"days":30,"zone":"UTC"},"includedGroups":["SavedClips"]});
+    let configs = health_folder_configs(&[car, other], std::slice::from_ref(&setup));
+    assert_eq!(configs.len(), 2, "{configs:?}");
+    assert!(configs.contains(&setup));
+    assert!(configs.contains(&json!({"sourceRoot":"/cars/b"})));
+}
+
 impl OpsCtx for CoreOps {
     fn db(&self) -> MutexGuard<'_, Connection> {
         self.state.db.conn()
@@ -118,15 +150,14 @@ impl OpsCtx for CoreOps {
         srv.app().vehicles.list().iter().filter_map(|v| vehicle_info(&srv, &v.id)).collect()
     }
     fn converter_folders(&self)->Vec<Value> {
-        let mut configs:Vec<Value>=self.vehicles().iter().flat_map(|v|v.roots.iter().map(|r|json!({"sourceRoot":r}))).collect();
-        if let Some(conv)=self.srv().and_then(|s|s.converter().cloned()) {
-            let auto=conv.runtime.auto.get_state();
-            for c in auto["settings"]["configs"].as_array().into_iter().flatten().chain(auto["saved"].as_array().into_iter().flatten()) {
-                configs.retain(|v|v["sourceRoot"]!=c["sourceRoot"] || v["destinationRoot"]!=Value::Null);
-                if !configs.iter().any(|v|v["sourceRoot"]==c["sourceRoot"] && v["destinationRoot"]==c["destinationRoot"]) {configs.push(c.clone());}
+        let setups = match self.srv().and_then(|s| s.converter().cloned()) {
+            Some(converter) => {
+                let state = converter.runtime.auto.get_state();
+                state["settings"]["configs"].as_array().into_iter().flatten().chain(state["saved"].as_array().into_iter().flatten()).cloned().collect()
             }
-        }
-        configs
+            None => crate::converter::auto_convert::stored_folder_configs(&self.data_dir().join("converter/converter-auto")),
+        };
+        health_folder_configs(&self.vehicles(), &setups)
     }
     fn vehicle_of_source(&self, source_root: &str) -> Result<Option<String>, String> {
         let Some(srv) = self.srv() else { return Err("the server is stopping".into()) };

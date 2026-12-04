@@ -86,12 +86,14 @@ impl Service {
                 // A drained permission pause has no worker to recover. Register
                 // the manifest so the very first scheduled check can resume it.
                 let owns = |paths: Option<&Value>| paths.and_then(Value::as_object).is_some_and(|p| !p.is_empty());
-                if recovered.state() == JobState::Paused && recovered.get("permissionBlock").is_some()
+                if recovered.state() == JobState::Paused && (recovered.get("permissionBlock").is_some() || recovered.str("pauseReason") == Some(FOLDER_WORK_READY))
                     && recovered.get("recovery").is_none() && recovered.str("activeItemId").is_none()
                     && recovered.replacement_phase().is_none() && recovered.get("publicationArtifact").is_none()
                     && !owns(recovered.get("ownedPaths"))
                     && recovered.items.iter().all(|i| i.state() != ItemState::Processing && !owns(i.get("ownedPaths")) && i.get("publicationArtifact").is_none()) {
-                    return Ok(public_snapshot(&recovered));
+                    drop(s);
+                    self.refresh_recovered_folder_pause(&rt, &recovered)?;
+                    return Ok(public_snapshot(&rt.manifest()));
                 }
                 s.running = true;
                 s.run_kind = Some("recovery");
