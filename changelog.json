@@ -1,8 +1,32 @@
 {
   "versions": [
     {
-      "version": "2026.12-recycle-bin-safety",
+      "version": "2026.12-keep-window-permissions",
       "build": "next",
+      "date": "2026-12-04",
+      "title": "Read-only new uploads no longer stop the Encoder",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "Keep recent footage now also covers each event's event.json and thumbnail, so the Encoder leaves new events completely alone."
+        },
+        {
+          "type": "fix",
+          "description": "A few clips in read-only folders no longer pause the whole run. It carries on with the rest and tries those clips again once their folder is fixed."
+        },
+        {
+          "type": "fix",
+          "description": "Resume works on a run that was already stuck this way, without fixing the folder first."
+        },
+        {
+          "type": "fix",
+          "description": "Folder warnings only list folders the Encoder would actually work on. Folders inside your keep window are no longer reported."
+        }
+      ]
+    },
+    {
+      "version": "2026.12-recycle-bin-safety",
+      "build": 44,
       "date": "2026-12-03",
       "title": "A safer Recycle Bin on every kind of storage",
       "changes": [
