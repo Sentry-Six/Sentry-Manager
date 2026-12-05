@@ -1,10 +1,9 @@
 // The Viewer's map for the interface packs: MapLibre GL with the same maps as
-// the built-in Viewer (OpenFreeMap's street map, Google satellite on request,
-// the same label rule), the drive's route and the car's arrow. A pack puts it
+// the built-in Viewer (the Sentry Six map server, the same label rule), the drive's route and the car's arrow. A pack puts it
 // in its own page and colours it with CSS variables:
 //
 //   --vm-bg            the map's background while tiles load
-//   --vm-btn-bg        the round buttons (re-center, heading, map / satellite)
+//   --vm-btn-bg        the round buttons (re-center, heading)
 //   --vm-btn-fg
 //   --vm-btn-border
 //   --vm-btn-active    a button that is on
@@ -29,8 +28,7 @@
 // map loads with nothing to show yet, `onClick(lat, lon)` gets a tap on the
 // map, and `heading: false` leaves out the heading-up button.
 //
-// The street-map / satellite choice and Map Labels are the Viewer's own
-// settings (/api/studio/settings), so a choice made in one interface holds
+// Map Labels is the Viewer's own setting (/api/studio/settings), so a choice made in one interface holds
 // in the others. Light or dark follows the pack's look (`dark`).
 
 import '/shared/mapProviders.js';
@@ -62,13 +60,11 @@ function loadMapLib() {
 const P = () => self.MapProviders;
 const AUTOPILOT = '#22c55e';
 const MANUAL = '#3b82f6';
-const SATELLITE = 'google-satellite';
 
 const ICON = {
   centre: '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm8.94 3A9 9 0 0 0 13 3.06V1h-2v2.06A9 9 0 0 0 3.06 11H1v2h2.06A9 9 0 0 0 11 20.94V23h2v-2.06A9 9 0 0 0 20.94 13H23v-2h-2.06zM12 19a7 7 0 1 1 0-14 7 7 0 0 1 0 14z"/></svg>',
   compass: '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 2 7 20l5-3 5 3z"/></svg>',
   pin: '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z"/></svg>',
-  layers: '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="m12 3 10 5-10 5L2 8zm-7.6 8.8L12 15.6l7.6-3.8L22 13l-10 5-10-5zm0 5L12 20.6l7.6-3.8L22 18l-10 5-10-5z"/></svg>'
 };
 
 const CSS = `
@@ -132,15 +128,6 @@ let settingsJob = null;
 function settings() {
   settingsJob ||= fetch('/api/studio/settings', { credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
   return settingsJob;
-}
-
-function saveSetting(key, value) {
-  settingsJob = settings().then((all) => ({ ...all, [key]: value }));
-  return fetch('/api/studio/settings', {
-    method: 'POST', credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'sentry-six-manager' },
-    body: JSON.stringify({ key, value })
-  }).catch(() => {});
 }
 
 // Each pack names the Autopilot state its own way ('off', 'Off', '', 'FSD',
@@ -228,7 +215,6 @@ function buildViewerMap(container, opts = {}) {
       <button type="button" class="vm-btn" data-vm="centre" title="Follow the car" aria-label="Follow the car" hidden>${ICON.centre}</button>
       ${opts.heading === false ? '' : `<button type="button" class="vm-btn" data-vm="heading" title="Heading up (tap for north up)" aria-label="Heading up" aria-pressed="true">${ICON.compass}</button>`}
       ${opts.onPlaceClip ? `<button type="button" class="vm-btn" data-vm="place" title="Find clips recorded at a place" aria-label="Find clips recorded at a place" aria-pressed="false">${ICON.pin}</button>` : ''}
-      <button type="button" class="vm-btn" data-vm="layers" title="Satellite" aria-label="Satellite" aria-pressed="false">${ICON.layers}</button>
     </div>`;
   const note = container.querySelector('.vm-note');
   const btn = (k) => container.querySelector(`[data-vm="${k}"]`);
@@ -247,7 +233,8 @@ function buildViewerMap(container, opts = {}) {
   }
 
   let dark = !!opts.dark;
-  let provider = P().DEFAULT_PROVIDER_ID;
+  // the map server's style did not load: its background, with the routes on top
+  let offline = false;
   let labels = P().DEFAULT_LABELS_ENABLED;
   let applied = null;
   let headingUp = opts.heading !== false;
@@ -273,26 +260,29 @@ function buildViewerMap(container, opts = {}) {
   }
   map.on('style.load', applyLabels);
 
-  // Satellite failing to load falls back to the street map for this page
-  let satErrors = 0;
-  let satLoaded = false;
-  map.on('sourcedata', (e) => { if (e.sourceId === P().RASTER_SOURCE_ID && e.tile) satLoaded = true; });
+  // The map server not answering (no internet, the server down): its plain background for
+  // this page, the routes and markers still drawn on it, as in SentryUSB and Sentry Connect
+  let styled = false;
+  map.on('style.load', () => { styled = true; });
   map.on('error', (e) => {
-    if (e?.sourceId !== P().RASTER_SOURCE_ID || satLoaded || provider !== SATELLITE) return;
-    if (++satErrors >= 3) { provider = P().DEFAULT_PROVIDER_ID; applyStyle(); }
+    const url = String(e?.error?.url || '');
+    // (a style answered with something that is not one, a captive portal's page, has no address)
+    const styleFailed = (url.startsWith(P().SENTRY_SIX_HOST) && /style\.json/.test(url)) || (!styled && !url && !e?.sourceId);
+    if (offline || !styleFailed) return;
+    offline = true;
+    applyStyle();
   });
 
   function applyStyle() {
-    const key = `${provider}|${dark}`;
-    btn('layers').setAttribute('aria-pressed', String(provider === SATELLITE));
+    const key = `${offline}|${dark}`;
     if (key === applied) return;
     applied = key;
-    try { map.setStyle(P().getStyle(provider, { dark }), { diff: false }); } catch (err) { console.warn('[map]', err); }
+    const style = offline ? P().getBackgroundStyle({ dark }) : P().getStyle(P().DEFAULT_PROVIDER_ID, { dark });
+    try { map.setStyle(style, { diff: false }); } catch (err) { console.warn('[map]', err); }
   }
 
   settings().then((all) => {
     if (destroyed) return;
-    provider = P().getProvider(all.mapTileProvider).id;
     labels = all[P().LABELS_SETTING_KEY] === undefined || all[P().LABELS_SETTING_KEY] === null ? P().DEFAULT_LABELS_ENABLED : !!all[P().LABELS_SETTING_KEY];
     applyStyle();
   });
@@ -337,13 +327,6 @@ function buildViewerMap(container, opts = {}) {
     b.title = headingUp ? 'Heading up (tap for north up)' : 'North up (tap for heading up)';
     b.setAttribute('aria-label', headingUp ? 'Heading up' : 'North up');
     map.easeTo({ bearing: headingUp ? bearing : 0, duration: 300 });
-  });
-  btn('layers').addEventListener('click', () => {
-    provider = provider === SATELLITE ? P().DEFAULT_PROVIDER_ID : SATELLITE;
-    satErrors = 0;
-    satLoaded = false;
-    saveSetting('mapTileProvider', provider);
-    applyStyle();
   });
   // ---- pins (the event map) ----
   let pinMarkers = [];

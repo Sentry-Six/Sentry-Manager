@@ -385,9 +385,6 @@
     getSetting: async (key) => {
       // The Encoder tab never loads footage into the viewer behind it.
       if (key === 'defaultFolder') return embed === 'encoder' ? null : startFolder;
-      // The Encoder tab has no visible map: use the street map there so Studio
-      // does not probe Google Satellite and show its fallback notice over the form.
-      if (key === 'mapTileProvider' && embed === 'encoder') return 'openfreemap';
       const all = await settings();
       if (Object.prototype.hasOwnProperty.call(all, key)) return all[key];
       return WEB_DEFAULTS[key];
@@ -445,7 +442,6 @@
       }
     },
     relaunchApp: async () => location.reload(),
-    notifyMapProviderFallback: () => {},
     isMas: true,
     getSystemInfo: async () => ({ platform: 'web', userAgent: navigator.userAgent }),
     getDiagnostics: async () => ({ platform: 'web' }),
