@@ -210,17 +210,18 @@ fn protected_folder(config: &Value, path: &Path, window: Option<&super::keep_rec
 /// still need creating. Match access to the selected *source* clip names and
 /// their actual output parents. Healthy folders need no per-file stat or probe.
 fn selected_folders(config: &Value, roots: &mut [RootReport], mounts: Option<&super::mount_place::Table>) {
-    use std::cell::RefCell;
+    use std::sync::Mutex;
     let Some(source) = config["sourceRoot"].as_str().map(Path::new) else { return };
     let target = config["destinationRoot"].as_str().filter(|_| config["outputMode"] == "separate").map(Path::new);
     let window = super::keep_recent::Window::from_config(config, super::jobstore::now_ms() as i64);
-    let denied_dirs = RefCell::new([HashSet::<PathBuf>::new(), HashSet::new()]);
-    let unreadable = RefCell::new(Issues::default());
+    // (filled by several folder listers at once)
+    let denied_dirs = Mutex::new([HashSet::<PathBuf>::new(), HashSet::new()]);
+    let unreadable = Mutex::new(Issues::default());
     let issue = |path: &Path, error: &std::io::Error| {
         if protected_folder(config, path, window.as_ref()) { return; }
-        unreadable.borrow_mut().note(path, error);
+        unreadable.lock().unwrap().note(path, error);
         if denied(error) && !fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir()) {
-            denied_dirs.borrow_mut()[0].insert(path.to_owned());
+            denied_dirs.lock().unwrap()[0].insert(path.to_owned());
         }
     };
     let denied_at = |path: &Path, access: FolderAccess| access.check(path).is_err_and(|e| denied(&e));
@@ -231,17 +232,17 @@ fn selected_folders(config: &Value, roots: &mut [RootReport], mounts: Option<&su
             denied_at(&dest, FolderAccess::Write).then_some(dest)
         });
         if (source_denied || dest_denied.is_some()) && folder.needs_access(target.is_some(), window.as_ref()) {
-            let mut dirs = denied_dirs.borrow_mut();
+            let mut dirs = denied_dirs.lock().unwrap();
             if source_denied { dirs[0].insert(folder.dir.to_owned()); }
             if let Some(dest) = dest_denied { dirs[1].insert(dest); }
         }
     });
     if let Some(root) = roots.first_mut() {
-        root.unreadable = unreadable.into_inner();
+        root.unreadable = unreadable.into_inner().unwrap();
         if let Err(e) = result { root.unreadable.note(source, &std::io::Error::other(e)); }
     }
     let mut remaining = MAX_FOLDERS;
-    for (root, mut dirs) in roots.iter_mut().zip(denied_dirs.into_inner()) {
+    for (root, mut dirs) in roots.iter_mut().zip(denied_dirs.into_inner().unwrap()) {
         let base = PathBuf::from(&root.root);
         let dir = existing_parent(&base);
         let access = if root.read_only_source { FolderAccess::Read } else { FolderAccess::Write };

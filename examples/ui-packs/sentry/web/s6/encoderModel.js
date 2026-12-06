@@ -1,8 +1,8 @@
 // Guided Encoder choices and wire settings. No page state or DOM dependencies.
 export const LEVELS = [
-  { id: 'std', name: 'Standard', profileId: 'balanced', pct: 20 },
-  { id: 'med', name: 'Medium', profileId: 'aggressive', pct: 50, rec: true },
-  { id: 'high', name: 'High', profileId: 'smallest', pct: 60 },
+  { id: 'std', name: 'Balanced', profileId: 'balanced', pct: 20 },
+  { id: 'med', name: 'Smaller', profileId: 'aggressive', pct: 50, rec: true },
+  { id: 'high', name: 'Smallest', profileId: 'smallest', pct: 60 },
 ];
 export const KEEP_CHIPS = [3, 7, 14, 30, 60];
 
@@ -159,13 +159,28 @@ export function speedStatus(state, config, now = Date.now()) {
   return {summary, current, active, canApply};
 }
 
-export function levelDevice(answer, level) {
+const workingGpu = (device) => device.id !== 'cpu' && !device.id?.startsWith('node:') &&
+  device.name && typeof device.encoders?.h265 === 'string' && device.encoders.h265.startsWith('hevc_');
+function gpuFor(answer) {
   const devices = answer?.devices || [];
   const preferred = answer?.defaultDevices?.h265 ?? answer?.defaultDevice;
-  const working = (device) => device.id !== 'cpu' && !device.id?.startsWith('node:') &&
-    device.name && typeof device.encoders?.h265 === 'string' && device.encoders.h265.startsWith('hevc_');
-  const device = preferred ? devices.find((entry) => entry.id === preferred) : devices.find(working);
-  return level !== 'high' && device && working(device) ? `Uses your ${device.name}` : 'Uses the CPU';
+  const candidates = preferred ? devices.filter((entry) => entry.id === preferred) : devices;
+  const device = candidates.find(workingGpu);
+  if (device) return device;
+  // The single-GPU response lists the hardware without probing its encoders.
+  const unprobed = candidates.some(d => d.id !== 'cpu' && !d.id?.startsWith('node:') && d.encoders == null);
+  return !candidates.length || unprobed ? undefined : null;
+}
+export function levelDevice(answer, level) {
+  if (level === 'high') return 'Uses the CPU';
+  const device = gpuFor(answer);
+  if (device === undefined) return '';
+  return device ? `Uses your ${device.name}` : 'Uses the CPU';
+}
+// Without a GPU every level runs on the CPU, where Smallest (x265) gives the
+// best picture for its size. A GPU makes Smaller the fast choice.
+export function recommendedLevel(answer) {
+  return gpuFor(answer) === null ? 'high' : 'med';
 }
 
 export function previewPercent(value, compact = false) {
@@ -495,4 +510,15 @@ export function expertSummary(config) {
     config.lanes?.length && `${config.lanes.length} device lane${config.lanes.length === 1 ? "" : "s"}`,
     config.keepLarger && "Larger results can be kept (set in Expert).",
   ].filter(Boolean).join(" · ");
+}
+
+// The folder check's line while it runs: how long it has taken, and why a long
+// wait is normal on a network share.
+export function folderCheckText(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (s < 3) return 'Checking the footage folders…';
+  const took = s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`;
+  return s < 20
+    ? `Checking the footage folders… ${took}`
+    : `Checking the footage folders… ${took}. On a network share this can take a few minutes; the button turns on when it finishes.`;
 }

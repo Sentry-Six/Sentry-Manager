@@ -3,7 +3,7 @@ import { folderNotice, folderControls } from '/web/folderWarning.js';
 import { esc, invoke as previewInvoke, api as previewApi, clientId, scope, sheet } from '../core.js';
 import { icon } from '../icons.js';
 import { size } from '../format.js';
-import { KEEP_CHIPS, LEVELS, fromSaved, toVehicleConfig, toAutoSettings, planSentence, scheduleText, nextCheckLabel, expertSummary, dayStates, levelOf, levelDevice, previewPercent, previewMeasured, previewSource, previewMegabytes, previewProgress, previewFailure, dayHeat, footageEstimate, nextAgingDay, catchUpProgress, speedStatus, speedEstimate, statusNoun, clipFailures, currentFailureExplained, currentRunSummary, discoveryIssueText } from '../encoderModel.js';
+import { DEFAULTS, folderCheckText, recommendedLevel, KEEP_CHIPS, LEVELS, fromSaved, toVehicleConfig, toAutoSettings, planSentence, scheduleText, nextCheckLabel, expertSummary, dayStates, levelOf, levelDevice, previewPercent, previewMeasured, previewSource, previewMegabytes, previewProgress, previewFailure, dayHeat, footageEstimate, nextAgingDay, catchUpProgress, speedStatus, speedEstimate, statusNoun, clipFailures, currentFailureExplained, currentRunSummary, discoveryIssueText } from '../encoderModel.js';
 import { onPreview, streamReady, follow, counts, ACTIVE, PAUSED, describe, applySnapshot, hardwareLabel } from '../convert.js';
 import { describeJob } from '../jobs.js';
 
@@ -488,18 +488,24 @@ async function renderWizard(mount, ctx, auto, editing, show) {
       : `Nothing older than the last ${choice.keep} ${choice.keep === 1 ? 'day' : 'days'} is waiting to be shrunk yet.`;
   }
   const folderUI = folderControls(mount.querySelector('[data-folder-controls]'), esc, sheet);
-  let folderReport = null, checkingFolders = false, foldersChecked = false, folderCheckId = 0;
+  let folderReport = null, checkingFolders = false, foldersChecked = false, folderCheckId = 0, folderCheckStarted = 0, folderTicker = null;
   async function checkFolders() {
     if (!ctx.alive()) return;
     const id = ++folderCheckId;
-    checkingFolders = true; foldersChecked = false; drawReview();
+    checkingFolders = true; foldersChecked = false; folderCheckStarted = Date.now();
+    clearInterval(folderTicker); folderTicker = setInterval(() => {
+      if (!ctx.alive() || !checkingFolders) { clearInterval(folderTicker); return; }
+      const reason = mount.querySelector('[data-setup-folder-reason]');
+      if (reason) reason.textContent = folderCheckText((Date.now() - folderCheckStarted) / 1000);
+    }, 1000);
+    drawReview();
     try {
       const report = await invoke('checkFolders', {config:toVehicleConfig(choice, vehicle, saved)});
       if (id === folderCheckId) { folderReport = report; foldersChecked = true; saveError = ''; }
     } catch (error) {
       if (id === folderCheckId) { folderReport = null; saveError = errorText(error); }
     } finally {
-      if (id === folderCheckId) { checkingFolders = false; if (ctx.alive()) drawReview(); }
+      if (id === folderCheckId) { checkingFolders = false; clearInterval(folderTicker); if (ctx.alive()) drawReview(); }
     }
   }
   mount.querySelector('[data-setup-folder-check]').onclick = checkFolders;
@@ -545,13 +551,13 @@ async function renderWizard(mount, ctx, auto, editing, show) {
     mount.querySelector('[data-setup-folder-title]').textContent = folders.title || '';
     folderUI.update(folders);
     mount.querySelector('[data-setup-folders]').hidden = !folderText && foldersChecked;
-    mount.querySelector('[data-setup-folder-reason]').textContent = checkingFolders ? 'Checking the footage folders…' : folderText || 'Check folder permissions before starting.';
+    mount.querySelector('[data-setup-folder-reason]').textContent = checkingFolders ? folderCheckText((Date.now() - folderCheckStarted) / 1000) : folderText || 'Check folder permissions before starting.';
     mount.querySelector('[data-setup-folder-check]').disabled = checkingFolders;
     button.textContent = saving ? 'Saving…' : 'Turn on automatic shrinking';
     mount.querySelector('[data-review-expert]').hidden = step !== 4 || (!replacementUnavailable && !expertOnly && !folderReport?.storage?.blocked);
     const error = mount.querySelector('[data-save-error]'); error.hidden = !saveError; error.textContent = saveError;
   }
-  let devices = null;
+  let devices = null, levelPicked = false;
   let previewId = null, previewOwner = null, previewTimer = null, previewGeneration = 0;
   let previewWasCancelled = false;
   let previewState = 'idle', waitingFor = null, previewError = '', previewKind = 'saved', requestedKind = null;
@@ -567,7 +573,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
   }
   function drawLevels() {
     mount.querySelector('[data-levels]').innerHTML = LEVELS.map((level) => `<button type="button" class="encoder-tile" data-level="${level.id}" aria-pressed="${choice.level === level.id}">
-      <span class="encoder-tile-title">${level.name}${level.rec ? '<span class="encoder-recommended">Recommended</span>' : ''}</span>
+      <span class="encoder-tile-title">${level.name}${(devices ? level.id === recommendedLevel(devices) : level.rec) ? '<span class="encoder-recommended">Recommended</span>' : ''}</span>
       <span class="encoder-pct"><small>about</small> ${level.pct}% <small>smaller</small></span>
       <span class="encoder-bars"><span>Typical space used</span><span class="encoder-bar"><i style="width:100%"></i></span><span class="encoder-bar after"><i style="width:${100 - level.pct}%"></i></span><span>Original → about ${100 - level.pct}% of its size</span></span>
       <span class="encoder-quality" aria-label="Picture quality: ${QUALITY[level.id].dots} out of 5">Picture ${[1, 2, 3, 4, 5].map((n) => `<i class="${n <= QUALITY[level.id].dots ? 'filled' : ''}" aria-hidden="true"></i>`).join('')}</span>
@@ -614,7 +620,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
     if (previewStatusMarkup !== status) { previewStatusMarkup = status; previewStatus.innerHTML = status; }
     drawElapsed();
     let body = '';
-    if (clip && choice.level === 'custom') body = '<p>Your Expert settings are kept. Pick Standard, Medium or High to compare the guided levels; this preview does not measure your custom settings.</p>';
+    if (clip && choice.level === 'custom') body = '<p>Your Expert settings are kept. Pick Balanced, Smaller or Smallest to compare the guided levels; this preview does not measure your custom settings.</p>';
     else if (original && selected) {
       body = `<div class="encoder-preview-source"><span class="encoder-review-icon" aria-hidden="true">${icon('videocam')}</span><span>${esc(previewSource(clip, selected, vehicle.timezone))}</span></div>
         <div class="encoder-cmp-grid"><div class="encoder-cmp" data-cmpdrag style="--split:${split}%">
@@ -841,7 +847,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
     mount.querySelector(`[data-include="${input.dataset.include}"]`).focus();
   };
   mount.querySelector('[data-back]').onclick = () => { if (step > 1) { step--; showStep(); } };
-  next.onclick = () => { if (!next.disabled && step < STEPS.length) { step++; showStep(); } };
+  next.onclick = () => { if (!next.disabled && step < STEPS.length) { if (step === 2) levelPicked = true; step++; showStep(); } };
   mount.querySelector('[data-schedules]').onclick = (event) => {
     const button = event.target.closest('[data-when]');
     if (!button) return;
@@ -891,6 +897,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
       openExpert();
       return;
     }
+    levelPicked = true;
     choice.level = button.dataset.level;
     drawLevels(); drawPreview();
     mount.querySelector(`[data-level="${choice.level}"]`).focus();
@@ -924,8 +931,14 @@ async function renderWizard(mount, ctx, auto, editing, show) {
   window.addEventListener('pagehide', onPageHide);
   ctx.scope.signal.addEventListener('abort', cancelPreview, { once: true });
   invoke('devices').then((answer) => {
-    devices = answer; if (ctx.alive()) drawLevels();
-  }).catch(() => { /* Unknown hardware keeps the honest CPU fallback. */ });
+    devices = answer;
+    // A new setup starts on the level that suits this server, until the person picks one.
+    if (!saved && !levelPicked && step <= 2 && choice.level === DEFAULTS.level) {
+      choice.level = recommendedLevel(answer);
+      if (ctx.alive() && step === 2) drawPreview();
+    }
+    if (ctx.alive()) { drawLevels(); drawReview(); }
+  }).catch(() => { /* Keep the default level until the hardware is known. */ });
   drawLevels();
   drawChips();
   drawFootage();
@@ -940,6 +953,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
   });
   if (editing) showStep();
   return () => {
+    clearInterval(folderTicker);
     folderUI.close();
     cancelPreview();
     phoneCalendar.removeEventListener('change', resizeCalendar);
