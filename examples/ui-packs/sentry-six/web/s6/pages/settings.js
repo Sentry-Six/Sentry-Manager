@@ -5,6 +5,10 @@ import { size, ago, plural } from '../format.js';
 import { forms } from './settings/forms.js';
 // the built-in interfaces with a picture in web/s6/previews (an uploaded pack gets the drawn one)
 const PREVIEWS = ['sentry-six', 'aurora', 'daylight', 'flux', 'horizon'];
+// Opening Updates with an answer over an hour old asks again (the server checks only every
+// 12 hours), at most once a minute however often the page is opened.
+const STALE_UPDATE_MS = 3600 * 1000;
+let lastFreshCheck = 0;
 const groups = [
   [
     'Your car',
@@ -170,6 +174,12 @@ async function renderPage(el, ctx) {
     else if (key === 'updates') {
       box.innerHTML = f.updatesCard(upd, await ctx.scope.wait(import('/web/buildLabel.js'))) + '<sentry-changelog details></sentry-changelog>';
       f.wireSettings(null);
+      if (admin && upd.enabled && Date.now() - (upd.checkedAt || 0) > STALE_UPDATE_MS && Date.now() - lastFreshCheck > 60000) {
+        lastFreshCheck = Date.now();
+        api('/api/updates/check', { body: {} })
+          .catch(() => null)
+          .then(() => ctx.alive() && ctx.render());
+      }
     } else if (key === 'security') {
       box.innerHTML = f.securityCard(sec);
       f.wireSecurity(sec);
