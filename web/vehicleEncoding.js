@@ -320,7 +320,7 @@
       const body = entry
         ? `<dl class="ve-rows">${describe(entry, state.settings, devices).map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join('')}</dl>
           <div class="ve-actions"><button type="button" class="${k.primary}" data-ve-edit="${esc(v.id)}">Edit</button></div>`
-        : `<p class="ve-empty">Not set up yet — uses the Encoder’s settings when you start a run.</p>
+        : `<p class="ve-empty">Not set up yet. A run you start uses the Encoder’s settings.</p>
           <div class="ve-actions"><button type="button" class="${k.primary}" data-ve-edit="${esc(v.id)}">Set up</button></div>`;
       return `<section class="${k.card} ve-card" data-ve-car="${esc(v.id)}"><div class="ve-head"><h2>${esc(v.name)}</h2>${tag}</div>${body}</section>`;
     }
