@@ -174,6 +174,7 @@ struct Walk<'a> {
     order: Vec<&'static str>,
     source_root: PathBuf,
     source_real: PathBuf,
+    root_group: Option<&'static str>,
     destination: Option<(PathBuf, PathBuf)>,
     dest_abs_inside: bool,
     dest_real_inside: bool,
@@ -193,10 +194,10 @@ impl<'a> Walk<'a> {
     fn aborted(&self) -> bool {
         self.cancel.is_some_and(|c| c.load(AtOrd::SeqCst))
     }
-    fn list(&self, dir: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
+    fn list_with(&self, dir: &Path, issue: &dyn Fn(&Path, &std::io::Error)) -> std::io::Result<Vec<fs::DirEntry>> {
         let mut op = || -> std::io::Result<Vec<fs::DirEntry>> {
             let mut entries=vec![];
-            for e in fs::read_dir(dir)? {match e {Ok(e)=>entries.push(e),Err(e)=>(self.issue)(dir,&e)}}
+            for e in fs::read_dir(dir)? {match e {Ok(e)=>entries.push(e),Err(e)=>issue(dir,&e)}}
             Ok(entries)
         };
         match self.retry {
@@ -215,14 +216,17 @@ impl<'a> Walk<'a> {
     }
     /// The folder's entries in scan order; None: it vanished (not the source root).
     fn listed(&self, dir: &Path) -> CResult<Option<Vec<(String, fs::FileType)>>> {
-        let entries = match self.list(dir) {
+        self.listed_with(dir, self.issue)
+    }
+    fn listed_with(&self, dir: &Path, issue: &dyn Fn(&Path, &std::io::Error)) -> CResult<Option<Vec<(String, fs::FileType)>>> {
+        let entries = match self.list_with(dir, issue) {
             Ok(e) => e,
-            Err(e) if dir != self.source_root && !self.aborted() => { (self.issue)(dir,&e); return Ok(None); },
+            Err(e) if dir != self.source_root && !self.aborted() => { issue(dir,&e); return Ok(None); },
             Err(e) => return Err(CError::new(super::owned::errno_code(&e),format!("Unreadable source root {}: {e}",dir.display()))),
         };
         let mut named: Vec<(String, fs::FileType)> = Vec::new();
         for e in entries {
-            let t = match e.file_type() {Ok(t)=>t,Err(err)=>{(self.issue)(&e.path(),&err);continue;}};
+            let t = match e.file_type() {Ok(t)=>t,Err(err)=>{issue(&e.path(),&err);continue;}};
             named.push((e.file_name().to_string_lossy().to_string(), t));
         }
         // (Array.prototype.sort is stable; equal group ranks keep the listing's order)
@@ -399,11 +403,146 @@ pub fn scan_reporting(config:&Value,cancel:Option<&AtomicBool>,retry:Option<Retr
     scan_with(config, cancel, retry, tidy, issue, visit, None, out)
 }
 
-pub(super) fn scan_folders(config: &Value, issue: &dyn Fn(&Path, &std::io::Error), folders: &dyn Fn(ScanFolder<'_>)) -> CResult<()> {
+/// Folder listings in flight at once while checking folders. On a network
+/// share one listing is a run of round trips, so listing the selected folders
+/// one after another took minutes on a NAS.
+const FOLDER_LISTERS: usize = 8;
+
+/// Every selected folder with its entries, in no particular order, listed by
+/// up to FOLDER_LISTERS threads. The folders visited and what each one is
+/// given are those of the scanner's own walk (`scan_folders_in_order`).
+pub(super) fn scan_folders(config: &Value, issue: &(dyn Fn(&Path, &std::io::Error) + Sync), folders: &(dyn Fn(ScanFolder<'_>) + Sync)) -> CResult<()> {
+    use std::collections::VecDeque;
+    use std::sync::{Condvar, Mutex};
+    let no_issue = |_: &Path, _: &std::io::Error| {};
+    let Some(w) = walk_for(config, None, None, None, &no_issue, None, None)? else { return Ok(()) };
+    let first = Job { dir: w.source_root.clone(), rel: vec![], group: w.root_group, group_rel: vec![] };
+    let lister = Lister { included: w.included, order: w.order, source_root: w.source_root, source_real: w.source_real, destination: w.destination, dest_abs_inside: w.dest_abs_inside, dest_real_inside: w.dest_real_inside, issue, folders };
+    // (folders still to list, folders being listed)
+    let work = Mutex::new((VecDeque::from([first]), 0usize));
+    let changed = Condvar::new();
+    let failed: Mutex<Option<CError>> = Mutex::new(None);
+    // A panic in a folder (or a callback) stops every lister and is raised again here.
+    let panicked: Mutex<Option<Box<dyn std::any::Any + Send>>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..FOLDER_LISTERS {
+            scope.spawn(|| loop {
+                let job = {
+                    let mut g = work.lock().unwrap();
+                    loop {
+                        if failed.lock().unwrap().is_some() || panicked.lock().unwrap().is_some() { return; }
+                        if let Some(job) = g.0.pop_front() { g.1 += 1; break job; }
+                        if g.1 == 0 { changed.notify_all(); return; }
+                        g = changed.wait(g).unwrap();
+                    }
+                };
+                let children = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lister.visit(&job))) {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => { failed.lock().unwrap().get_or_insert(e); Vec::new() }
+                    Err(p) => { panicked.lock().unwrap().get_or_insert(p); Vec::new() }
+                };
+                let mut g = work.lock().unwrap();
+                g.1 -= 1;
+                g.0.extend(children);
+                changed.notify_all();
+            });
+        }
+    });
+    if let Some(p) = panicked.into_inner().unwrap() { std::panic::resume_unwind(p); }
+    match failed.into_inner().unwrap() { Some(e) => Err(e), None => Ok(()) }
+}
+
+/// The scanner's own walk over the folders, one at a time and in scan order.
+#[cfg(test)]
+pub(super) fn scan_folders_in_order(config: &Value, issue: &dyn Fn(&Path, &std::io::Error), folders: &dyn Fn(ScanFolder<'_>)) -> CResult<()> {
     scan_with(config, None, None, None, issue, None, Some(folders), &mut |_| true)
 }
 
+struct Job { dir: PathBuf, rel: Vec<String>, group: Option<&'static str>, group_rel: Vec<String> }
+
+struct Lister<'a> {
+    included: Vec<&'static str>,
+    order: Vec<&'static str>,
+    source_root: PathBuf,
+    source_real: PathBuf,
+    destination: Option<(PathBuf, PathBuf)>,
+    dest_abs_inside: bool,
+    dest_real_inside: bool,
+    issue: &'a (dyn Fn(&Path, &std::io::Error) + Sync),
+    folders: &'a (dyn Fn(ScanFolder<'_>) + Sync),
+}
+
+impl Lister<'_> {
+    /// Walk::listed without retries: the entries in scan order; None when a
+    /// folder other than the source root cannot be read.
+    fn listed(&self, dir: &Path) -> CResult<Option<Vec<(String, fs::FileType)>>> {
+        let read = fs::read_dir(dir).and_then(|it| {
+            let mut entries = vec![];
+            for e in it { match e { Ok(e) => entries.push(e), Err(e) => (self.issue)(dir, &e) } }
+            Ok(entries)
+        });
+        let entries = match read {
+            Ok(e) => e,
+            Err(e) if dir != self.source_root => { (self.issue)(dir, &e); return Ok(None); }
+            Err(e) => return Err(CError::new(super::owned::errno_code(&e), format!("Unreadable source root {}: {e}", dir.display()))),
+        };
+        let mut named: Vec<(String, fs::FileType)> = Vec::new();
+        for e in entries {
+            let t = match e.file_type() { Ok(t) => t, Err(err) => { (self.issue)(&e.path(), &err); continue; } };
+            named.push((e.file_name().to_string_lossy().to_string(), t));
+        }
+        let rank = |g: &str| self.order.iter().position(|x| *x == g).unwrap_or(0);
+        named.sort_by(|a, b| match (canonical_group(&a.0), canonical_group(&b.0)) {
+            (Some(l), Some(r)) => rank(l).cmp(&rank(r)),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            _ => js_cmp(&a.0, &b.0),
+        });
+        Ok(Some(named))
+    }
+    /// Lists one folder, hands it to `folders` and returns the subfolders the
+    /// walk enters (the same choices as Walk::walk makes for a folder check).
+    fn visit(&self, job: &Job) -> CResult<Vec<Job>> {
+        let named = match self.listed(&job.dir)? {
+            Some(n) => n,
+            None => return Ok(vec![]),
+        };
+        (self.folders)(ScanFolder { dir: &job.dir, group: job.group, group_rel: &job.group_rel, entries: &named });
+        let mut next = vec![];
+        for (name, t) in named {
+            if !t.is_dir() || name.starts_with('.') { continue; }
+            let child = job.dir.join(&name);
+            let child_group = job.group.or_else(|| canonical_group(&name));
+            if child_group.is_some_and(|g| !self.included.contains(&g)) { continue; }
+            let real = match fs::canonicalize(&child) {
+                Ok(r) => r,
+                Err(e) => { (self.issue)(&child, &e); continue; }
+            };
+            if !same_or_descendant(&self.source_real, &real) { continue; }
+            if let Some((abs, dreal)) = &self.destination {
+                if (self.dest_abs_inside && same_or_descendant(abs, &child)) || (self.dest_real_inside && same_or_descendant(dreal, &real)) { continue; }
+            }
+            let group_rel = match child_group {
+                Some(_) if job.group.is_some() => { let mut g = job.group_rel.clone(); g.push(name.clone()); g }
+                _ => vec![],
+            };
+            let mut rel = job.rel.clone();
+            rel.push(name);
+            next.push(Job { dir: child, rel, group: child_group, group_rel });
+        }
+        Ok(next)
+    }
+}
+
 fn scan_with(config:&Value,cancel:Option<&AtomicBool>,retry:Option<Retry>,tidy:Option<Tidy>,issue:&dyn Fn(&Path,&std::io::Error),visit:Option<&dyn Fn(&Path)>,folders:Option<&dyn Fn(ScanFolder<'_>)>,out:&mut dyn FnMut(Discovered)->bool)->CResult<()> {
+    let Some(w) = walk_for(config, cancel, retry, tidy, issue, visit, folders)? else { return Ok(()) };
+    let root = w.source_root.clone();
+    w.walk(&root, &[], w.root_group, &[], out)?;
+    Ok(())
+}
+
+/// The walk scan_with makes for `config`; None: the source root is a group that is not included.
+fn walk_for<'a>(config:&Value,cancel:Option<&'a AtomicBool>,retry:Option<Retry<'a>>,tidy:Option<Tidy<'a>>,issue:&'a dyn Fn(&Path,&std::io::Error),visit:Option<&'a dyn Fn(&Path)>,folders:Option<&'a dyn Fn(ScanFolder<'_>)>)->CResult<Option<Walk<'a>>> {
     let Some(root) = config.get("sourceRoot").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return Err(CError::type_error("sourceRoot is required")) };
     let included: Vec<&'static str> = match config.get("includedGroups") {
         None | Some(Value::Null) => GROUPS.to_vec(),
@@ -429,7 +568,7 @@ fn scan_with(config:&Value,cancel:Option<&AtomicBool>,retry:Option<Retry>,tidy:O
     };
     let root_group = source_root.file_name().and_then(|n| canonical_group(&n.to_string_lossy()));
     if root_group.is_some_and(|g| !included.contains(&g)) {
-        return Ok(());
+        return Ok(None);
     }
     if let Some((abs, real)) = &destination {
         if *abs == source_root || *real == source_real {
@@ -438,14 +577,82 @@ fn scan_with(config:&Value,cancel:Option<&AtomicBool>,retry:Option<Retry>,tidy:O
     }
     let dest_abs_inside = destination.as_ref().is_some_and(|(a, _)| same_or_descendant(&source_root, a));
     let dest_real_inside = destination.as_ref().is_some_and(|(_, r)| same_or_descendant(&source_real, r));
-    let w = Walk { included, order, source_root: source_root.clone(), source_real, destination, dest_abs_inside, dest_real_inside, cancel, retry, tidy, issue, visit, folders };
-    w.walk(&source_root, &[], root_group, &[], out)?;
-    Ok(())
+    Ok(Some(Walk { included, order, source_root, source_real, root_group, destination, dest_abs_inside, dest_real_inside, cancel, retry, tidy, issue, visit, folders }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parallel folder check visits the folders the scanner's own walk
+    /// visits, with the same entries and groups, and reports the same issues.
+    #[test]
+    fn parallel_folder_listing_matches_the_walk() {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::Mutex;
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let root = temp.path().join("car");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(outside.join("2024-01-01_00-00-00")).unwrap();
+        for d in ["SavedClips/2024-02-01_10-00-00", "SentryClips/2024-03-01_11-00-00", "SentryClips/2024-03-02_12-00-00/nested",
+                  "RecentClips/2024-04-01", "sentryclips/2024-05-01_09-00-00", "Other/stuff", ".hidden/x", "SentryClips/.trash", "copies/SentryClips/a", "copies/RecentClips/2024-06-01"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ["SavedClips/2024-02-01_10-00-00/2024-02-01_09-59-00-front.mp4", "SavedClips/2024-02-01_10-00-00/event.json",
+                  "SentryClips/2024-03-01_11-00-00/2024-03-01_10-59-00-back.mp4", "RecentClips/2024-04-01/2024-04-01_08-00-00-front.mp4", "top.txt"] {
+            fs::write(root.join(f), b"x").unwrap();
+        }
+        symlink(&outside, root.join("SentryClips/escape")).unwrap();
+        symlink(root.join("SavedClips"), root.join("SavedAgain")).unwrap();
+        let locked = root.join("SentryClips/2024-03-02_12-00-00/nested");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let dest = root.join("copies").to_string_lossy().into_owned();
+        let configs = [
+            json!({"sourceRoot": root.to_string_lossy(), "includedGroups": ["SavedClips", "SentryClips"]}),
+            json!({"sourceRoot": root.to_string_lossy()}),
+            json!({"sourceRoot": root.to_string_lossy(), "includedGroups": ["RecentClips"], "destinationRoot": dest}),
+            json!({"sourceRoot": root.join("SentryClips").to_string_lossy(), "includedGroups": ["SentryClips"]}),
+            json!({"sourceRoot": root.join("SentryClips").to_string_lossy(), "includedGroups": ["SavedClips"]}),
+        ];
+        type Seen = BTreeSet<(String, Option<&'static str>, Vec<String>, Vec<String>)>;
+        let record = |seen: &Mutex<Seen>, f: ScanFolder<'_>| {
+            let names = f.entries.iter().map(|(n, t)| format!("{n}:{}", t.is_dir())).collect();
+            seen.lock().unwrap().insert((f.dir.to_string_lossy().into_owned(), f.group, f.group_rel.to_vec(), names));
+        };
+        for config in configs {
+            let (a, b) = (Mutex::new(Seen::new()), Mutex::new(Seen::new()));
+            let (ia, ib) = (Mutex::new(BTreeSet::new()), Mutex::new(BTreeSet::new()));
+            scan_folders_in_order(&config, &|p, _| { ia.lock().unwrap().insert(p.to_path_buf()); }, &|f| record(&a, f)).unwrap();
+            scan_folders(&config, &|p, _| { ib.lock().unwrap().insert(p.to_path_buf()); }, &|f| record(&b, f)).unwrap();
+            assert_eq!(a.into_inner().unwrap(), b.into_inner().unwrap(), "{config}");
+            assert_eq!(ia.into_inner().unwrap(), ib.into_inner().unwrap(), "{config}");
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_panic_while_listing_is_raised_instead_of_hanging() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        for i in 0..40 { fs::create_dir_all(temp.path().join(format!("SentryClips/2024-01-{:02}_00-00-00", i % 28 + 1)).join(i.to_string())).unwrap(); }
+        let config = json!({"sourceRoot": temp.path().to_string_lossy()});
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // one lister panics; the others must not wait forever for its folder
+            let once = std::sync::atomic::AtomicBool::new(false);
+            let r = std::panic::catch_unwind(|| scan_folders(&config, &|_, _| {}, &|f| if f.group_rel.len() == 1 && !once.swap(true, AtOrd::SeqCst) { panic!("boom") }));
+            let _ = tx.send(r.is_err());
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(20)), Ok(true), "the panic must reach the caller");
+    }
+
+    #[test]
+    fn parallel_folder_listing_fails_like_the_walk_on_a_missing_root() {
+        let config = json!({"sourceRoot": "/no/such/footage/root"});
+        let walk = scan_folders_in_order(&config, &|_, _| {}, &|_| {}).unwrap_err();
+        let par = scan_folders(&config, &|_, _| {}, &|_| {}).unwrap_err();
+        assert_eq!(format!("{walk:?}"), format!("{par:?}"));
+    }
 
     #[test]
     fn names_and_order() {

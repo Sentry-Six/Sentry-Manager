@@ -182,11 +182,11 @@ Recent are all included by default, in that order.
 
 **Space levels** all use H.265:
 
-- **Standard** uses Balanced (`balanced`), aiming for about 20% smaller.
-- **Medium**, the recommended default, uses Aggressive (`aggressive`),
-  aiming for about 50% smaller.
-- **High** uses Smallest (`smallest`), aiming for about 60% smaller. It uses
-  the CPU and can take longer.
+- **Balanced** (`balanced`) aims for about 20% smaller.
+- **Smaller** (`aggressive`), the recommended default, aims for about 50%
+  smaller.
+- **Smallest** (`smallest`) aims for about 60% smaller. It uses the CPU and
+  can take longer.
 
 These are targets, not promised savings. The **preview** picks one Saved
 clip and one Sentry clip from the vehicle's original front-camera footage.
@@ -321,7 +321,7 @@ An admission wait ends after 30 seconds and counts toward the bounded attempts.
 **Speed test.** Before the first automatic run, a setup without chosen device
 settings tests temporary copies of original H.264 clips on this server. It uses
 H.265 at the selected space level and the configured verification mode. Each
-local GPU is tested on its own at 1, 2, 4, 6 and 8 clips at once; High tests the
+local GPU is tested on its own at 1, 2, 4, 6 and 8 clips at once; Smallest tests the
 CPU instead. It chooses the lightest successful setting within 5% of the fastest
 for each device. It never replaces footage during the test. A change to the
 server's devices prompts another test for settings managed by the speed test.
