@@ -563,22 +563,13 @@ pub fn spawn(srv: &Arc<Server>) {
                 // and clips of a recording protected in Footage are never converted
                 o.hold_discovered = Some(Arc::new(move |_config: &Value, discovered: &Value| {
                     let path = discovered["sourcePath"].as_str().unwrap_or("");
-                    w.upgrade().is_some_and(|srv| super::arrival::holds(&srv, path) || protected_clip(&srv, path))
+                    w.upgrade().is_none_or(|srv| super::arrival::holds(&srv, path) || protected_clip(srv.app(), path))
                 }));
                 let w = Arc::downgrade(&s);
                 o.swap_gate = Some(Arc::new(move |item: &Value, f: &mut dyn FnMut()| {
                     let path = item["sourcePath"].as_str().unwrap_or("");
-                    let srv = w.upgrade();
-                    let vid = srv.as_ref().and_then(|srv| {
-                        crate::footage::vehicles::vehicle_root_or_unknown(srv.app().vehicles.list(), std::path::Path::new(path), |_| true).ok().flatten().map(|(v, _)| v.id)
-                    });
-                    match (&srv, vid) {
-                        (Some(srv), Some(vid)) => {
-                            let gate = srv.app().footage.protect_gate(&vid);
-                            let _shared = gate.read().unwrap_or_else(|e| e.into_inner());
-                            f()
-                        }
-                        _ => f(),
+                    if let Some(srv) = w.upgrade() {
+                        with_clip_gate(srv.app(), path, f);
                     }
                 }));
                 o.power_meter = Some(meter.clone());
@@ -791,14 +782,50 @@ mod cpu_heat_tests {
     }
 }
 
+fn clip_owner(app: &crate::app::App, path: &str) -> Result<Option<(crate::app::Vehicle, PathBuf)>, ()> {
+    if path.is_empty() { return Err(()); }
+    let vehicles = &app.vehicles;
+    let list = vehicles.try_list().map_err(|_| ())?;
+    crate::footage::vehicles::vehicle_root_or_unknown(list, std::path::Path::new(path), |v| {
+        vehicles.share(&v.id).is_none_or(|share| share.is_healthy())
+    }).map_err(|_| ())
+}
+
+fn with_clip_gate(app: &crate::app::App, path: &str, f: &mut dyn FnMut()) {
+    match clip_owner(app, path) {
+        Ok(Some((vehicle, _))) => {
+            let gate = app.footage.protect_gate(&vehicle.id);
+            let _shared = gate.read().unwrap_or_else(|e| e.into_inner());
+            f();
+        }
+        Ok(None) => f(),
+        Err(()) => {} // the service keeps the original when the swap callback does not run
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn unreadable_vehicle_ownership_holds_the_clip_and_the_swap_until_retry() {
+    let c = crate::footage::testing::on_core("converter-protection");
+    let path = c.dir.join("footage/car/RecentClips/2024-01-01_12-00-00-front.mp4");
+    let abs = path.to_str().unwrap();
+    let admitted = || {
+        let mut ran = false;
+        with_clip_gate(&c.app, abs, &mut || ran = true);
+        (protected_clip(&c.app, abs), ran)
+    };
+    assert_eq!(admitted(), (false, true));
+    c.db.fail_setting_reads("vehicles");
+    assert!(c.app.vehicles.try_list().is_err());
+    assert_eq!(admitted(), (true, false), "an unknown owner cannot authorize the swap");
+    c.db.mend_reads();
+    assert_eq!(admitted(), (false, true));
+}
+
 /// A clip of a recording protected in Footage. A protection that can't be read holds the clip
 /// back too: the converter replaces originals, and protected footage stays as it is.
-fn protected_clip(s: &Server, abs: &str) -> bool {
-    if abs.is_empty() {
-        return true;
-    }
-    let app = s.app();
-    let (v, root) = match crate::footage::vehicles::vehicle_root_or_unknown(app.vehicles.list(), std::path::Path::new(abs), |_| true) {
+fn protected_clip(app: &crate::app::App, abs: &str) -> bool {
+    let (v, root) = match clip_owner(app, abs) {
         Ok(Some(found)) => found,
         // not a vehicle's clip: nothing in Footage can protect it
         Ok(None) => return false,
