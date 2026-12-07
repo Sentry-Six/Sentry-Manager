@@ -318,7 +318,7 @@ export async function render(mount, ctx) {
   const vehicle = ctx.current();
   mount.className = 'encoder-setup';
   if (!vehicle) {
-    mount.innerHTML = '<section class="card"><h2>Add your first vehicle to get started.</h2><a class="btn primary" href="#/settings/vehicles">Add a vehicle</a></section>';
+    mount.innerHTML = '<section class="card"><h2>Add your car to get started.</h2><a class="btn primary" href="#/settings/vehicle-new">Add your car</a></section>';
     return;
   }
   mount.innerHTML = '<p role="status">Loading encoder setup…</p>';
@@ -414,14 +414,14 @@ async function renderWizard(mount, ctx, auto, editing, show) {
         <div class="encoder-cal-wrap" data-calendar></div>
       </section>
       <div class="encoder-summary" data-summary aria-live="polite" aria-atomic="true"></div>
-      <p class="encoder-estimate-note">Day-level estimates across all clip kinds${total > days.length ? `, using the ${days.length} loaded days` : ''}. Actual savings depend on the kinds included and the footage.</p>
-      <div class="encoder-subhead"><h3 id="encoder-order-heading">What gets shrunk first</h3><p>Matters most on the first run, when there's a lot to catch up on. Turn a kind off to keep it as recorded for good.</p></div>
+      <p class="encoder-estimate-note">Rough estimates${total > days.length ? `, based on the last ${days.length} days` : ''}. Actual savings depend on your footage.</p>
+      <div class="encoder-subhead"><h3 id="encoder-order-heading">What gets shrunk first</h3><p>Turn a kind off to never shrink it.</p></div>
       <ol class="encoder-order" data-order aria-labelledby="encoder-order-heading"></ol>
       <p class="encoder-estimate-note" id="encoder-order-help">At least one kind must stay included.</p>
     </section>
     <section data-encoder-step="2" hidden aria-labelledby="encoder-step-2-heading">
       <div class="encoder-eyebrow">Step 2 of 4</div><h2 id="encoder-step-2-heading" tabindex="-1">How much space should older footage save?</h2>
-      <p class="encoder-lead">Choose how much space to save, then compare the picture on your own footage.</p>
+      <p class="encoder-lead">Typical results. Compare the picture on your own footage below.</p>
       ${saved && levelOf(saved) === 'custom' ? `<div class="encoder-customized"><h3>Customized in Expert</h3>
         <p>${esc(expertSummary(saved))}</p>
         <div class="form-actions"><button type="button" data-keep-expert>Keep my Expert settings</button><button type="button" data-pick-level>Pick a level</button></div></div>` : ''}
@@ -439,19 +439,19 @@ async function renderWizard(mount, ctx, auto, editing, show) {
     </section>
     <section data-encoder-step="3" hidden aria-labelledby="encoder-step-3-heading">
       <div class="encoder-eyebrow">Step 3 of 4</div><h2 id="encoder-step-3-heading" tabindex="-1">When should it shrink footage?</h2>
-      <p class="encoder-lead">It runs by itself in the background. A scheduled check starts work; it doesn't promise to finish by a set time.</p>
+      <p class="encoder-lead">It runs by itself in the background.</p>
       <div class="encoder-when" data-schedules role="group" aria-label="When to check"></div>
-      <div class="encoder-schedule-line"><div class="encoder-picker" data-picker></div><small><span data-schedule-zone></span> One schedule for every vehicle that shrinks automatically.</small></div>
+      <div class="encoder-schedule-line"><div class="encoder-picker" data-picker></div><small><span data-schedule-zone></span></small></div>
       ${otherVehicles.length ? `<p class="encoder-callout">Changing this also changes the schedule for ${esc(otherVehicles.join(', '))}.</p>` : ''}
-      <div class="encoder-switches"><label class="encoder-switch"><input class="toggle-switch" type="checkbox" role="switch" data-off-peak><span><b>Only when electricity is cheapest</b><small>Uses the off-peak hours of your plan in Settings › Electricity price. <span data-schedule-help></span></small></span></label>
-      <label class="encoder-switch"><input class="toggle-switch" type="checkbox" role="switch" data-catch-up><span><b>Finish the first catch-up run as soon as possible</b><small>The first run shrinks everything already older than your cut-off. With this on, it starts as soon as setup finishes and keeps going until done, ignoring the schedule and electricity hours. After that, only clips that age past the cut-off get shrunk, at the scheduled times.</small><small>Turning a vehicle back on, shortening its keep window, including another kind of clip or changing the space level can start another catch-up run. Pause holds until you press Resume.</small></span></label></div>
+      <div class="encoder-switches"><label class="encoder-switch"><input class="toggle-switch" type="checkbox" role="switch" data-off-peak><span><b>Only when electricity is cheapest</b><small>Uses the cheap hours set in Settings › Electricity price. <span data-schedule-help></span></small></span></label>
+      <label class="encoder-switch"><input class="toggle-switch" type="checkbox" role="switch" data-catch-up><span><b>Start on older footage right away</b><small>Shrinks what is already older than your cut-off now, even outside the schedule and the cheap electricity hours. After that, it keeps to the schedule.</small></span></label></div>
     </section>
     <section data-encoder-step="4" hidden aria-labelledby="encoder-step-4-heading">
       <div class="encoder-eyebrow">Step 4 of 4</div><h2 id="encoder-step-4-heading" tabindex="-1">Here's what will happen</h2>
       <p class="encoder-lead" data-plan></p><div class="encoder-review" data-review></div>
       <p class="encoder-callout" data-level-change hidden></p>
-      <label class="encoder-switch encoder-ack"><input class="toggle-switch" type="checkbox" role="switch" data-ack required><span><b>Replace the originals with the smaller copies</b><small>Needed to free space. Each copy is checked against the original before the original is replaced.</small></span></label>
-      <p class="encoder-callout encoder-info">${icon('info')}<span>Footage settings are saved for ${esc(vehicle.name)} only. Other vehicles keep their own; the schedule is shared. You can change anything later, or flip Expert for every detail.</span></p>
+      <label class="encoder-switch encoder-ack"><input class="toggle-switch" type="checkbox" role="switch" data-ack required><span><b>Replace the originals with the smaller copies</b><small>This is what frees the space. Each copy is checked first.</small></span></label>
+      <p class="encoder-callout encoder-info">${icon('info')}<span>You can change any of this later.</span></p>
       <div class="encoder-callout" data-replacement hidden></div>
       <div data-setup-folders hidden><h3 data-setup-folder-title></h3><p data-setup-folder-reason></p><button type="button" data-setup-folder-check>Check again</button><div data-folder-controls></div></div>
       <p class="encoder-problem" data-save-error role="alert" hidden></p>
@@ -540,7 +540,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
     notice.hidden = !replacementUnavailable && !expertOnly && acknowledged;
     notice.textContent = replacementUnavailable
       ? 'This storage cannot safely replace the originals. Automatic shrinking needs replacement to free space. Open Expert to set up separate copies instead.'
-      : !expertOnly ? 'Turn on replacing to free space; automatic shrinking needs it.'
+      : !expertOnly ? 'Turn on “Replace the originals” to continue.'
       : 'Separate copies stay in Expert because they need a destination and do not free space on this share. Open Expert to keep these settings, or pick a space level to replace originals.';
     const ack = mount.querySelector('[data-ack]');
     ack.checked = acknowledged; ack.disabled = saving || replacementUnavailable || expertOnly;
@@ -578,7 +578,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
       <span class="encoder-pct"><small>about</small> ${level.pct}% <small>smaller</small></span>
       <span class="encoder-bars"><span>Typical space used</span><span class="encoder-bar"><i style="width:100%"></i></span><span class="encoder-bar after"><i style="width:${100 - level.pct}%"></i></span><span>Original → about ${100 - level.pct}% of its size</span></span>
       <span class="encoder-quality" aria-label="Picture quality: ${QUALITY[level.id].dots} out of 5">Picture ${[1, 2, 3, 4, 5].map((n) => `<i class="${n <= QUALITY[level.id].dots ? 'filled' : ''}" aria-hidden="true"></i>`).join('')}</span>
-      <span class="encoder-quality-note">${QUALITY[level.id].note}</span><span class="encoder-device">${esc(levelDevice(devices, level.id))}</span><small>Typical results, not a promise</small>
+      <span class="encoder-quality-note">${QUALITY[level.id].note}</span><span class="encoder-device">${esc(levelDevice(devices, level.id))}</span>
     </button>`).join('') + `<button type="button" class="encoder-tile" data-open-expert aria-pressed="${choice.level === 'custom'}"><span class="encoder-tile-title">Custom</span>${icon('tune')}<span>Pick the codec, quality or bitrate yourself</span><small>Opens Expert</small></button>`;
     mount.querySelector('[data-keep-expert]')?.setAttribute('aria-pressed', String(choice.level === 'custom'));
     const speed = speedEstimate(auto.status?.speedTests?.[root], choice.level);

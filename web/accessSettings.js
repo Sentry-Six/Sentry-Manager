@@ -102,29 +102,29 @@ export function createAccessSettings(el, { cls = {}, h24 = null } = {}) {
           <br><span class="sx-muted sx-small">${v.trustProxy ? `Behind a reverse proxy (TRUST_PROXY): the address it forwards counts only when the connection comes from ${v.trustedProxies ? `TRUSTED_PROXIES (${esc(v.trustedProxies)})` : 'an address on the local network'}.` : 'The connection\'s own address (no reverse proxy is trusted).'} Check it from a phone on mobile data before relying on the rules below: it must say outside.</span></div>
       </section>
       <section aria-labelledby="sx-b"><h3 id="sx-b">Bans after failed sign-ins</h3>
-        ${check('bans.enabled', 'Ban an address after repeated failed attempts', 'Wrong passwords, wrong two-step codes, wrong password confirmations and wrong setup codes all count. A banned address cannot sign in at all for a while (it is told only to try again later), and each ban within a week of the last one lasts twice as long. The usual slow-down after a few wrong passwords stays on as well.', s.bans.enabled)}
+        ${check('bans.enabled', 'Ban an address after repeated failed attempts', 'Wrong passwords and wrong codes count. A repeat ban within a week lasts twice as long.', s.bans.enabled)}
         <div class="sx-nums">
           ${num('bans.maxFailures', 'Failed attempts', s.bans.maxFailures, 3, 100)}
           ${num('bans.windowMinutes', 'Within (minutes)', s.bans.windowMinutes, 1, 1440)}
           ${num('bans.banMinutes', 'First ban (minutes)', s.bans.banMinutes, 1, 10080)}
           ${num('bans.maxBanHours', 'Longest ban (hours)', s.bans.maxBanHours, 1, 720)}
         </div>
-        ${check('bans.exemptHome', 'Never ban addresses on the home network', 'So you cannot lock yourself out at home. Turn it off only if the home network itself is not to be trusted.', s.bans.exemptHome)}
+        ${check('bans.exemptHome', 'Never ban addresses on the home network', 'So you cannot lock yourself out at home.', s.bans.exemptHome)}
         <h3 style="margin-top:6px">Banned now</h3>
         ${bans}
       </section>
       <section aria-labelledby="sx-t"><h3 id="sx-t">Two-step sign-in rules</h3>
-        ${check('twoFactor.outside', 'Require two-step sign-in for sign-ins from outside the home network', 'An account without two-step sign-in can then only sign in at home (it is told to set it up there, under Account); devices of such accounts already signed in from outside are signed out. Accounts with it use their code (or a recovery code) as always.', s.twoFactor.outside)}
-        ${check('twoFactor.everyone', 'Require two-step sign-in for every account, everywhere', 'An account without it can sign in only at home, and then only to set it up (on a page of its own); from outside it cannot sign in. Your own account needs two-step sign-in before this can be turned on.', s.twoFactor.everyone)}
+        ${check('twoFactor.outside', 'Require two-step sign-in for sign-ins from outside the home network', 'Accounts without it can then only sign in at home, where they are asked to set it up. Their devices already signed in from outside are signed out.', s.twoFactor.outside)}
+        ${check('twoFactor.everyone', 'Require two-step sign-in for every account, everywhere', 'Accounts without it must set it up at home first. Your own account needs it before you can turn this on.', s.twoFactor.everyone)}
         <p class="sx-muted sx-small">${v.twoFactor.without.length ? `Accounts without two-step sign-in now: <b>${v.twoFactor.without.map(esc).join(', ')}</b>.` : 'Every account has two-step sign-in.'}</p>
       </section>
       <section aria-labelledby="sx-h"><h3 id="sx-h">Admin work only from the home network</h3>
-        ${check('homeOnly.adminChanges', 'Admin changes only from the home network', 'From outside, admins can still look at everything, but every change that needs an admin (settings, vehicles and shares, accounts, deleting, the CAN Bridge\'s tokens, interfaces, updates) is refused with a message saying so. Turning this off again also needs the home network.', s.homeOnly.adminChanges)}
-        ${check('homeOnly.adminPages', 'Settings and the other admin pages only from the home network', 'From outside, admin accounts are watch-only: footage, the Viewer, maps, exports and starred moments, no Settings, logs or accounts.', s.homeOnly.adminPages)}
+        ${check('homeOnly.adminChanges', 'Admin changes only from the home network', 'From outside, admins can look but not change anything. Turning this off also needs the home network.', s.homeOnly.adminChanges)}
+        ${check('homeOnly.adminPages', 'Settings and the other admin pages only from the home network', 'From outside, admins see footage only, not Settings.', s.homeOnly.adminPages)}
       </section>
       <section aria-labelledby="sx-n"><h3 id="sx-n">The home network</h3>
-        <p class="sx-muted sx-small">Always: this server itself, the private ranges 10.x, 172.16–31.x, 192.168.x, link-local 169.254.x, and IPv6 ::1, fc00::/7 (unique local) and fe80::/10.</p>
-        ${check('home.tailscale', 'Count Tailscale as the home network', '100.64.0.0/10 and fd7a:115c:a1e0::/48. Off by default: 100.64/10 is also the range carriers use for shared addresses (CGNAT).', s.home.tailscale)}
+        <p class="sx-muted sx-small">Always counts: this server and the usual home addresses (10.x, 172.16–31.x, 192.168.x and their IPv6 equivalents).</p>
+        ${check('home.tailscale', 'Count Tailscale as the home network', 'Off by default, because mobile carriers use the same addresses.', s.home.tailscale)}
         <label class="sx-f">Extra addresses and ranges that count as home (one per line)<textarea class="${input}" data-k="home.extra" spellcheck="false" placeholder="198.51.100.0/24">${esc(s.home.extra.join('\n'))}</textarea></label>
       </section>
       <form class="sx-row sx-confirm" data-confirm hidden><span>Enter your password to save:</span><input class="${input}" style="width:auto;flex:1 1 180px" type="password" name="password" autocomplete="current-password" aria-label="Your password" required><button type="submit" class="${primary}">Confirm</button><button type="button" class="${btn}" data-cancel>Cancel</button></form>

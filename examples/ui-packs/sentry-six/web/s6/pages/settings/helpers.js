@@ -117,7 +117,7 @@ async function renderPage(page, ctx) {
   document.title = 'Nodes · Settings · Sentry Six Manager';
   page.innerHTML = `
       <div class="card"><h2>Nodes this server uses</h2>
-        <p class="muted" style="margin-top:6px">Other servers running Sentry Six Manager can encode clips for this one. This server reads each clip, sends it to the node over HTTPS and checks the encoded file before it saves anything, as with its own GPUs. Nodes never get your share passwords and never touch the footage.</p>
+        <p class="muted" style="margin-top:6px">Another computer running Manager can help shrink clips for this one. Each clip is sent to it securely and checked here before anything is saved. The helper never gets your passwords or touches your footage.</p>
         ${
           nodes.length
             ? `<div class="node-list">${nodeRows}</div>

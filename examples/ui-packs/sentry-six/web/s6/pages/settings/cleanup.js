@@ -14,7 +14,7 @@ async function renderPage(page, ctx) {
   }
   const { policy, preview } = await api(`/api/vehicles/${v.id}/policy`);
   html += `<div class="card"><h2>Retention for ${esc(v.name)}</h2>
-      <p>Recordings older than the number of days below are moved to the Recycle Bin once a day. Protected recordings are always skipped, and nothing is deleted for good unless you set the Recycle Bin to empty itself after some days. Leave a field empty to keep that category forever.</p>
+      <p>Once a day, footage older than these days goes to the Recycle Bin. Protected clips are never touched, and nothing is erased for good until the Recycle Bin is emptied. Leave a box empty to keep that kind forever.</p>
       <form id="pol" style="margin-top:22px">
         <label class="setting-row" style="margin-bottom:18px">Run this policy every day<input type="checkbox" class="toggle-switch" role="switch" name="enabled"${policy.enabled ? ' checked' : ''}></label>
         <div class="keep">${['Recent', 'Sentry', 'Saved', 'Other'].map((c) => `<label class="field">Keep ${{ Recent: 'Driving', Sentry: 'Sentry', Saved: 'Saved', Other: 'other' }[c]} clips (days)<input class="input" type="number" min="1" max="3650" name="keep-${c}" value="${esc(policy.keepDays[c] ?? '')}" placeholder="forever"></label>`).join('')}</div>
