@@ -4,7 +4,7 @@ pub(super) fn check_storage(vehicle: &Vehicle, item: &BinItem) -> Res<journal::R
     if item.files.is_empty() || item.files.iter().any(|f| f.journal.is_none()) {
         return Err(Fail::new(
             409,
-            "This item has no verified storage or file identity. It is held for inspection.",
+            "Manager can't confirm where this item's files are, so it won't restore or delete it. It stays in the Recycle Bin untouched.",
         ));
     }
     let anchor = journal::Root::open(vehicle).map_err(|e| Fail::new(503, issue(&e, "check storage", &vehicle.root)))?;
@@ -88,7 +88,7 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
             let j = f.journal.as_ref().unwrap();
             if j.intent == Intent::Inspect {
                 failed += 1;
-                error.get_or_insert_with(|| "The file locations could not be verified. The item is held for inspection.".into());
+                error.get_or_insert_with(|| "Manager couldn't confirm where this item's files went. It stays in the Recycle Bin untouched.".into());
                 continue;
             }
             if matches!(j.intent, Intent::Claim { .. } | Intent::Unlink { .. }) {
@@ -124,7 +124,7 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
                     if !journal::sole_landing(root, &prior).unwrap_or(false) {
                         j.hold_unconfirmed();
                         failed += 1;
-                        error.get_or_insert_with(|| "The interrupted restore has an unverified link. The item is held for inspection.".into());
+                        error.get_or_insert_with(|| "A restore was interrupted and Manager can't confirm its files. The item stays in the Recycle Bin untouched.".into());
                         checkpoint(app, &item)?;
                         continue;
                     }
@@ -340,7 +340,7 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
             recovery::recover_claim(root, &from, item.files[i].journal.as_mut().unwrap());
             checkpoint(app, &item)?;
             if item.files[i].journal.as_ref().unwrap().intent != Intent::Idle {
-                return Err(Fail::new(409, "The interrupted delete could not be verified. The item is held for inspection."));
+                return Err(Fail::new(409, "A delete was interrupted and Manager can't confirm what was removed. The item stays in the Recycle Bin untouched."));
             }
         }
         let f = &item.files[i];
