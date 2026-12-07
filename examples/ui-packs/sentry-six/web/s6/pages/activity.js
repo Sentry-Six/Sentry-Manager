@@ -3,7 +3,7 @@ import { esc, act } from '../core.js';
 import { describeJob, jobProgress } from '../jobs.js';
 import { plural, dayLabel, dayKey, timeLabel, duration, size } from '../format.js';
 import { icon } from '../icons.js';
-import { follow, counts, ACTIVE, PAUSED, Pace, workingMs, hardwareLabel } from '../convert.js';
+import { follow, counts, ACTIVE, PAUSED, STATE_WORDS, Pace, workingMs, hardwareLabel, notePause, pausing } from '../convert.js';
 async function renderPage(el, ctx) {
   const { api, confirmDialog, toast, invoke } = ctx.scope;
   const { current, state, alive } = ctx;
@@ -44,7 +44,7 @@ async function renderPage(el, ctx) {
       if (!groups.has(day)) groups.set(day, []);
       groups.get(day).push(j);
     }
-    el.innerHTML = `<div class="toolbar"><span class="grow"></span>${admin ? `<button data-clear ${!history.length ? 'disabled' : ''}>Clear finished</button>` : ''}</div>${running.length || mine || speed.running ? '<h2>Now</h2>' : '<p>Nothing running right now</p>'}${mine ? `<section class="card"><h3>Converting ${esc(v.name)}</h3><p>${esc(hardware || 'Preparing the encoder')} · started ${timeLabel(mine.createdAt, state.h24)}</p>${c.total ? `<progress value="${c.done}" max="${c.total}" aria-label="Conversion progress"></progress><p>${Number(c.done || 0).toLocaleString()} of ${plural(c.total, 'clip')} · ${Math.round((100 * c.done) / c.total)}%</p>` : '<p>Looking for clips…</p>'}${p.leftMs != null ? `<p>About ${duration(p.leftMs / 60000)} left</p>` : ''}${Number.isFinite(mine.counters?.savedBytes) ? `<p>${size(mine.counters.savedBytes)} saved so far</p>` : ''}${p.perMinute ? `<p>${p.perMinute.toFixed(1)} clips/min</p>` : ''}${mine.discoveryComplete === false ? '<p>Still looking for clips; the total may grow.</p>' : ''}<div class="row">${admin ? `<button data-command="${PAUSED.has(mine.state) ? 'resume' : 'pause'}">${PAUSED.has(mine.state) ? 'Resume' : 'Pause'}</button><button data-command="cancel">Stop</button>` : ''}<a href="#/encoder">Open Encoder</a></div></section>` : ''}${speed.running ? `<section class="card"><h3>Indexing speed data</h3>${speed.total ? `<progress value="${speed.done}" max="${speed.total}"></progress><p>${Number(speed.done || 0).toLocaleString()} of ${plural(speed.total, 'clip')} read</p>` : '<p>Reading clips…</p>'}${speed.day ? `<p>Working on ${dayLabel(speed.day)}</p>` : ''}</section>` : ''}${running
+    el.innerHTML = `<div class="toolbar"><span class="grow"></span>${admin ? `<button data-clear ${!history.length ? 'disabled' : ''}>Clear finished</button>` : ''}</div>${running.length || mine || speed.running ? '<h2>Now</h2>' : '<p>Nothing running right now</p>'}${mine ? `<section class="card"><h3>Converting ${esc(v.name)}</h3><p>${PAUSED.has(mine.state) ? `${STATE_WORDS[mine.state]}${mine.state === 'paused_network' && pausing(mine) ? '; it pauses once it is back' : ''}` : pausing(mine) ? 'Pausing: the clips in progress finish first' : esc(hardware || 'Preparing the encoder')} · started ${timeLabel(mine.createdAt, state.h24)}</p>${c.total ? `<progress value="${c.done}" max="${c.total}" aria-label="Conversion progress"></progress><p>${Number(c.done || 0).toLocaleString()} of ${plural(c.total, 'clip')} · ${Math.round((100 * c.done) / c.total)}%</p>` : '<p>Looking for clips…</p>'}${p.leftMs != null && !PAUSED.has(mine.state) ? `<p>About ${duration(p.leftMs / 60000)} left</p>` : ''}${Number.isFinite(mine.counters?.savedBytes) ? `<p>${size(mine.counters.savedBytes)} saved so far</p>` : ''}${p.perMinute && !PAUSED.has(mine.state) ? `<p>${p.perMinute.toFixed(1)} clips/min</p>` : ''}${mine.discoveryComplete === false ? '<p>Still looking for clips; the total may grow.</p>' : ''}<div class="row">${admin ? `<button data-command="${mine.state === 'paused' ? 'resume' : 'pause'}" ${pausing(mine) ? 'disabled' : ''}>${mine.state === 'paused' ? 'Resume' : pausing(mine) ? 'Pausing…' : 'Pause'}</button><button data-command="cancel">Stop</button>` : ''}<a href="#/encoder">Open Encoder</a></div></section>` : ''}${speed.running ? `<section class="card"><h3>Indexing speed data</h3>${speed.total ? `<progress value="${speed.done}" max="${speed.total}"></progress><p>${Number(speed.done || 0).toLocaleString()} of ${plural(speed.total, 'clip')} read</p>` : '<p>Reading clips…</p>'}${speed.day ? `<p>Working on ${dayLabel(speed.day)}</p>` : ''}</section>` : ''}${running
       .filter((j) => !mine || j.type !== 'conversion')
       .map(row)
       .join(
@@ -81,7 +81,10 @@ async function renderPage(el, ctx) {
           }))
         )
           return;
+        // (noted once the server took it: a refused Pause leaves the button to try again)
         await invoke(b.dataset.command, { jobId: mine.id });
+        notePause(mine.id, b.dataset.command === 'pause');
+        draw();
       }
     });
   }

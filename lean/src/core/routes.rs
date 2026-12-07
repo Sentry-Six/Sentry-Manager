@@ -555,6 +555,7 @@ fn logs_search(c: &mut Ctx) -> Result<Reply, HttpError> {
 fn jobs(c: &mut Ctx) -> Result<Reply, HttpError> {
     let limit = number_or(c.query.get("limit"), 200.0).min(500.0);
     let vehicle = c.query.get("vehicle").filter(|v| !v.is_empty()).cloned();
+    let states = c.state.hooks.conversion_states.get().map(|f| f()).unwrap_or_default();
     let list: Vec<Value> = c
         .state
         .jobs
@@ -572,6 +573,9 @@ fn jobs(c: &mut Ctx) -> Result<Reply, HttpError> {
                 }
                 out.insert("cost".into(), e.get("cost").cloned().unwrap_or(Value::Null));
                 v["energy"] = Value::Object(out);
+            }
+            if let Some(st) = j.external_id.as_deref().and_then(|e| states.get(e)) {
+                v["converterState"] = json!(st);
             }
             v
         })

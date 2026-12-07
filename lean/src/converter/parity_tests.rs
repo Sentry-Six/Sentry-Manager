@@ -377,6 +377,22 @@ fn automatic_conversion_decides_as_node_decides() {
             }
         }
     }
+    // A folder taken out of automatic conversion now pauses its running automatic job
+    // (Node left it working on clips the setup no longer asked for): that pause is the one
+    // service call the frozen model lacks. Assert it happened, then compare the rest.
+    let mut removal_pauses = 0;
+    for (step, theirs_step) in mine["steps"].as_array_mut().unwrap().iter_mut().zip(theirs["steps"].as_array().unwrap()) {
+        if theirs_step["op"] != "configure" {
+            continue;
+        }
+        let expected = theirs_step["calls"].as_array().cloned().unwrap_or_default();
+        if let Some(calls) = step.get_mut("calls").and_then(Value::as_array_mut) {
+            let before = calls.len();
+            calls.retain(|c| c.get(0) != Some(&json!("pause")) || expected.contains(c));
+            removal_pauses += before - calls.len();
+        }
+    }
+    assert!(removal_pauses > 0, "removing an automatic folder pauses its running job");
     let metadata = mine["files"].as_object_mut().unwrap().shift_remove("speed-tests.json").unwrap();
     let metadata: Value = serde_json::from_str(metadata.as_str().unwrap()).unwrap();
     assert!(metadata.as_object().unwrap().values().all(|v| v["settingsSource"] == "user"), "legacy manual choices stay user-owned");

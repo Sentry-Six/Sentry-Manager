@@ -30,3 +30,12 @@ test('a failed status read counts as not indexing', () => {
   assert.equal(activityCard([{}], {}).lines[0], '1 active job');
   assert.equal(activityCard([], undefined).title, 'Idle');
 });
+
+test('a parked conversion shows Paused while a running speed index still shows Running', () => {
+  const jobs = [{type: 'conversion', status: 'running'}];
+  const paused = job => job.type === 'conversion';
+  assert.equal(activityCard(jobs, {}, paused).title, 'Paused');
+  const withIndex = activityCard(jobs, {running: true}, paused);
+  assert.equal(withIndex.title, 'Running');
+  assert.deepEqual(withIndex.lines, ['1 paused job', 'Indexing speed data']);
+});
