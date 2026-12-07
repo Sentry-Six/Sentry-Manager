@@ -160,7 +160,7 @@ export function forms(page, ctx) {
         : 'not checked yet';
     const behind = u.updateAvailable && bl.behindText(u);
     return `<div class="card" data-section="updates"><h2>Updates</h2>
-      <p>Updates come as a new image. To install one, run ${how} where you set up Sentry Six Manager. Settings, footage and the Recycle Bin stay as they are.</p>
+      <p>To update, open a terminal in the folder where you installed Manager and run ${how}. Your settings and footage stay as they are.</p>
       <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
         <dt>Newest</dt><dd${l ? ' class="mono"' : ''}>${latest}${u.checkedAt ? ` <span class="muted">(checked ${when(u.checkedAt)})</span>` : ''}</dd></dl>
       ${u.updateAvailable ? `<div class="note green">${behind ? `${esc(behind)}.` : 'An update is available.'}</div>` : ''}
@@ -187,13 +187,18 @@ export function forms(page, ctx) {
     } else if (tls.error) {
       body += `<dt>Certificate</dt><dd>${esc(tls.error)}</dd></dl>`;
     } else {
-      body += `<dt>Certificate fingerprint (SHA-256)</dt><dd class="mono small">${esc(tls.certificate?.fingerprint || '?').replace(/:/g, ':<wbr>')}</dd>
-        <dt>Certificate</dt><dd>Sentry Six Manager's own · stays the same until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
-        <dt>Certificate covers</dt><dd>${esc((tls.hostnames || []).join(', '))}</dd>
+      body += `</dl>
+        <p style="margin-top:14px">The first time a phone or computer opens Manager, the browser warns about the certificate. That is expected: choose <b>Advanced</b>, then <b>Continue</b> (or <b>Proceed</b>). The device remembers.</p>
+        <details class="more" style="margin-top:10px"><summary>Certificate details</summary><dl class="kv" style="margin-top:10px">
+        <dt>Fingerprint (SHA-256)</dt><dd class="mono small">${esc(tls.certificate?.fingerprint || '?').replace(/:/g, ':<wbr>')}</dd>
+        <dt>Certificate</dt><dd>Manager's own, renews by itself on ${esc(tls.certificate?.validTo || '?')}</dd>
+        <dt>Covers</dt><dd>${esc((tls.hostnames || []).join(', '))}</dd>
         <dt>Certificate authority</dt><dd>valid until ${esc(ca?.validTo || '?')} · fingerprint <span class="mono small">${esc(ca?.fingerprint || '?').replace(/:/g, ':<wbr>')}</span></dd></dl>
-        <p style="margin-top:14px">Every phone, tablet and computer shows the browser's certificate warning once; continue past it (Advanced, then Proceed / visit this website / Accept the Risk) and the device remembers. To be sure it is this server, compare the certificate fingerprint above with the one in the browser's certificate details or the container log (<code>docker logs sentry-six-manager</code>). If a device that continued before warns again and you changed nothing here, don't continue.</p>
-        <p style="margin-top:10px">No warning at all: install the certificate authority on a device instead (download it below and compare its fingerprint before trusting it). It can only vouch for local names and private IP addresses.</p>
+        <p class="small" style="margin-top:10px">To make sure it is this server, compare the fingerprint above with the one in the browser's certificate details. If a device that already continued warns again and nothing changed here, don't continue.</p>
+        <p class="small" style="margin-top:10px">For no warning at all, install the certificate authority on the device (download below).</p></details>
         ${covered ? '' : `<div class="note amber">You opened this page as <b>${esc(host)}</b>, which the certificate does not cover, so it warns even on devices with the certificate authority installed. <button class="btn sm" type="button" id="sec-add-host" data-host="${esc(host)}">Add ${esc(host)}</button></div>`}
+        <details class="more" style="margin-top:10px"><summary>Stop the warning for good (advanced)</summary>
+        <p class="small" style="margin-top:10px">Install Manager's certificate authority on a device and it never warns there again.</p>
         <details class="more" style="margin-top:10px"><summary>How to install the certificate authority</summary>
           <ul class="small" style="margin:10px 0 0 18px;display:grid;gap:6px">
             <li><b>iPhone / iPad:</b> open the download in Safari, then Settings &gt; General &gt; VPN &amp; Device Management to install it, and Settings &gt; General &gt; About &gt; Certificate Trust Settings to turn on full trust.</li>
@@ -204,12 +209,12 @@ export function forms(page, ctx) {
           </ul></details>
         <form id="sec-hosts" class="form" style="margin-top:16px">
           <label class="field full">Extra names and addresses for the certificate<input class="input" name="hostnames" value="${esc((tls.editable || []).join(', '))}" placeholder="192.168.1.20, nas.local"></label>
-          <p class="muted small full">The IP addresses or names you type in the browser to reach this server; only devices with the certificate authority installed need them. Saving makes a new certificate, so devices that continued past the warning see it once more. Names from TLS_HOSTNAMES: ${esc((tls.fromEnv || []).join(', ') || 'none')}.</p>
+          <p class="muted small full">The addresses you type to reach Manager, like 192.168.1.20. Saving makes a new certificate, so other devices see the warning once more.${(tls.fromEnv || []).length ? ` Also from TLS_HOSTNAMES: ${esc(tls.fromEnv.join(', '))}.` : ''}</p>
           <div class="full form-actions" style="margin-top:0"><a class="btn" href="/api/security/ca.crt" download>Download certificate authority</a><button class="btn solid" type="submit">Save names</button></div>
-        </form>`;
+        </form></details>`;
     }
     // sign-in protection for a server open to the internet (web/accessSettings.js, the same in every interface)
-    body += `<h3 style="margin:26px 0 4px">Sign-in protection</h3><p class="muted small" style="margin:0 0 14px">Rules for a server that is reachable from the internet. They decide by the address each request comes from; the home network is defined at the bottom.</p><div id="sec-access"></div>`;
+    body += `<h3 style="margin:26px 0 4px">Sign-in protection</h3><p class="muted small" style="margin:0 0 14px">Only matters if Manager can be reached from the internet.</p><div id="sec-access"></div>`;
     return `<div class="card" data-section="security"><h2>Security</h2>${body}</div>`;
   }
   function wireSecurity(sec) {
@@ -278,15 +283,18 @@ export function forms(page, ctx) {
       encrypt: true,
     };
     return `<form id="veh" class="form" style="margin-top:22px;padding-top:22px;border-top:1px solid var(--border)">
-      <h3 class="full">${v ? `Edit ${esc(v.name)}` : 'Add a vehicle'}</h3>
-      <label class="field">Name<input class="input" name="name" required value="${esc(v?.name || '')}" placeholder="Daily Driver"></label>
+      <h3 class="full">${v ? `Edit ${esc(v.name)}` : 'Add your car'}</h3>
+      ${v ? '' : '<p class="muted full" style="margin:0">Tell Manager where your car\'s dashcam footage is kept. You can change this later.</p>'}
+      <label class="field">Car name<input class="input" name="name" required value="${esc(v?.name || '')}" placeholder="My Model Y"></label>
       <label class="field">Time zone<input class="input" name="timezone" value="${esc(v?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone)}" placeholder="America/Chicago"></label>
       <div data-car-slot style="display:contents"></div>
-      <div class="field full">Footage source<div class="seg" id="src-type"><button type="button" data-type="smb" class="${s.type !== 'path' ? 'on' : ''}">SMB share</button><button type="button" data-type="path" class="${s.type === 'path' ? 'on' : ''}">Folder in the container</button></div></div>
+      <div class="field full">Where is the footage?<div class="seg" id="src-type"><button type="button" data-type="smb" class="${s.type !== 'path' ? 'on' : ''}">On my NAS</button><button type="button" data-type="path" class="${s.type === 'path' ? 'on' : ''}">In a folder on this server</button></div></div>
       <div class="full form" data-src="smb"${s.type === 'path' ? ' hidden' : ''}>
-        <label class="field full">Share<input class="input" name="share" value="${esc(s.share || '')}" placeholder="//192.168.1.50/TeslaCam"></label>
-        <label class="field">User name<input class="input" name="username" value="${esc(s.username || '')}" autocomplete="off"></label>
-        <label class="field">Password<input class="input" name="password" type="password" placeholder="${s.passwordSet ? 'saved — leave empty to keep' : ''}" autocomplete="new-password"></label>
+        <label class="field full">Shared folder<input class="input" name="share" value="${esc(s.share || '')}" placeholder="//192.168.1.50/TeslaCam"><span class="muted small">The folder on your NAS that holds the TeslaCam footage.</span></label>
+        <label class="field">NAS user name<input class="input" name="username" value="${esc(s.username || '')}" autocomplete="off"></label>
+        <label class="field">NAS password<input class="input" name="password" type="password" placeholder="${s.passwordSet ? 'Saved. Leave empty to keep it.' : ''}" autocomplete="new-password"></label>
+        <div class="full smb-test"><button class="btn" type="button" id="smb-test">Test connection</button><p class="small" id="smb-test-result" role="status" aria-live="polite"></p></div>
+        <details class="full"><summary class="muted small">More connection options</summary><div class="form" style="margin-top:10px">
         <label class="field">Domain (optional)<input class="input" name="domain" value="${esc(s.domain || '')}"></label>
         <label class="field">SMB version<select class="input" name="version">${Object.entries(
           versions,
@@ -297,15 +305,15 @@ export function forms(page, ctx) {
           )
           .join('')}</select></label>
         <label class="field">Port (optional)<input class="input" name="port" inputmode="numeric" value="${esc(s.port || '')}" placeholder="445"></label>
-        <label class="check full"><input type="checkbox" name="encrypt"${s.encrypt === false ? '' : ' checked'}> Encrypt the connection (recommended). Without it the connection is still signed, so nobody can change the footage, but others on the network could watch it.</label>
-        <div class="full smb-test"><button class="btn" type="button" id="smb-test">Test connection</button><p class="small" id="smb-test-result" role="status" aria-live="polite"></p></div>
-        <p class="muted small full">Only SMB 3 is allowed and every connection is signed, so a man in the middle cannot read or change footage, or pose as your NAS. Files on the share can never run as programs inside the container. Use a dedicated NAS account with access to this share only.</p>
+        <label class="check full"><input type="checkbox" name="encrypt"${s.encrypt === false ? '' : ' checked'}> Encrypt the connection (recommended)</label>
+        <p class="muted small full">Manager only uses SMB 3 and always signs the connection. A NAS account that can open only this folder is safest.</p>
+        </div></details>
       </div>
       <div class="full" data-src="path"${s.type === 'path' ? '' : ' hidden'}>
-        <label class="field">Folder<input class="input" name="path" value="${esc(s.path || '')}" placeholder="/footage/weekend-car"></label>
-        <p class="muted small" style="margin-top:8px">A folder you mounted into the container yourself (bind mount or Docker CIFS volume).</p>
+        <label class="field">Folder<input class="input" name="path" value="${esc(s.path || '')}" placeholder="/footage/my-car"></label>
+        <p class="muted small" style="margin-top:8px">A folder Manager can already see, like the one set up in docker-compose.yml.</p>
       </div>
-      <div class="full form-actions">${v ? '<button class="btn danger" type="button" id="veh-del">Remove vehicle</button><button class="btn" type="button" id="veh-saved">Reset space saved</button>' : ''}<a class="btn" href="#/settings">Cancel</a><button class="btn solid" type="submit">${v ? 'Save' : 'Add vehicle'}</button></div>
+      <div class="full form-actions">${v ? '<button class="btn danger" type="button" id="veh-del">Remove vehicle</button><button class="btn" type="button" id="veh-saved">Reset space saved</button>' : ''}<a class="btn" href="#/settings">Cancel</a><button class="btn solid" type="submit">${v ? 'Save' : 'Add car'}</button></div>
     </form>`;
   }
   function wireSettings(editing) {

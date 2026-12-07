@@ -34,7 +34,7 @@ async function renderPage(el, ctx) {
   let v = current();
   if (!v) {
     el.innerHTML = admin
-      ? '<h2>Add your first vehicle to get started.</h2><a href="#/settings/vehicles">Add a vehicle</a>'
+      ? '<h2>Add your car to get started.</h2><a href="#/settings/vehicle-new">Add your car</a>'
       : '<h2>No vehicles yet.</h2><p>An administrator can add a vehicle.</p>';
     return;
   }

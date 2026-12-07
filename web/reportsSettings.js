@@ -95,10 +95,10 @@ export function createReportsSettings(el, { cls = {}, h24 = null, scope } = {}) 
     const words = { feedback: 'Feedback', support: 'Diagnostics to support', crash: 'Crash report', daily: 'Daily summary' };
     const refs = st.sentRefs || [];
     return `<div class="sr-row"><span>Install code</span><span class="sr-ref" data-code>${esc(st.installCode || '')}</span><button type="button" class="${btn}" data-copycode>Copy</button><span class="sr-muted sr-small" data-copied role="status"></span></div>
-      <p class="sr-muted sr-small">Quote this to ask the developers to delete your data. Heartbeats get no reference code, so for an install that only shares heartbeats this code is the only way to find it.</p>
+      <p class="sr-muted sr-small">Quote this code to ask the developers to delete your data. Heartbeats have no reference code, so this is the only way to find them.</p>
       ${st.settings.anonymous ? '<p class="sr-small">"Send anonymously" is on: anonymous reports and heartbeats can\'t be tied to this install, so there is nothing to delete by this code. An anonymous report can only be found by its own reference code below.</p>' : ''}
-      <p class="sr-small" style="font-weight:600;margin-top:6px">Reports sent</p>
-      ${refs.length ? `<dl class="sr-kv">${refs.map((r) => `<dt>${esc(stamp(r.at))}</dt><dd>${esc(words[r.kind] || r.kind)} · <span class="sr-ref">${esc(r.ref)}</span>${r.anonymous ? ' <span class="sr-muted">(anonymous)</span>' : ''}</dd>`).join('')}</dl>` : '<p class="sr-muted sr-small">None yet. Each report you send gets a reference code (SR-…), listed here, the last 20.</p>'}`;
+      <p class="sr-small" style="font-weight:600;margin-top:6px">Reports sent (the last 20)</p>
+      ${refs.length ? `<dl class="sr-kv">${refs.map((r) => `<dt>${esc(stamp(r.at))}</dt><dd>${esc(words[r.kind] || r.kind)} · <span class="sr-ref">${esc(r.ref)}</span>${r.anonymous ? ' <span class="sr-muted">(anonymous)</span>' : ''}</dd>`).join('')}</dl>` : '<p class="sr-muted sr-small">None yet. Each report you send gets a reference code (SR-…) that shows up here.</p>'}`;
   }
   async function copyCode() {
     const code = st.installCode || '';
@@ -127,11 +127,11 @@ export function createReportsSettings(el, { cls = {}, h24 = null, scope } = {}) 
         <div class="sr-count" data-msgcount>0 / 5000</div>
         <label class="sr-f">Contact (optional)<input class="${input}" data-contact maxlength="200" autocomplete="email" placeholder="An e-mail address or a name to reply to"${dis || (s.anonymous ? ' disabled' : '')}></label>
         ${s.anonymous ? '<p class="sr-muted sr-small">"Send anonymously" is on: no contact is sent.</p>' : ''}
-        <label class="sr-check"><input type="checkbox" data-attach checked${dis}><span>Attach diagnostics<small>The same as "Send diagnostics to support" below: the set-up, versions, health checks and recent warnings, without secrets.</small></span></label>
+        <label class="sr-check"><input type="checkbox" data-attach checked${dis}><span>Attach diagnostics<small>Adds your set-up, versions, health checks and recent warnings. Never passwords or keys.</small></span></label>
         <div class="sr-row"><button type="button" class="${primary}" data-preview="feedback"${dis}>Review and send…</button></div>
       </section>
       <section aria-labelledby="sr-sp"><h3 id="sr-sp">Send diagnostics to support</h3>
-        <p class="sr-muted sr-small">A full diagnostics report for the support team, now (it works with sharing off: pressing Send is the yes for this one report). You get a reference code to quote.</p>
+        <p class="sr-muted sr-small">Sends one full report to the support team now, even with sharing off. You get a reference code to quote.</p>
         <label class="sr-f">What's wrong (optional)<input class="${input}" data-note maxlength="1000" placeholder="A few words for the support team"${dis}></label>
         <div class="sr-row"><button type="button" class="${btn}" data-preview="support"${dis}>Review and send…</button></div>
       </section>
@@ -142,9 +142,9 @@ export function createReportsSettings(el, { cls = {}, h24 = null, scope } = {}) 
       </section>
       <p data-result role="status" hidden></p>
       <section aria-labelledby="sr-opt"><h3 id="sr-opt">Sharing</h3>
-        <label class="sr-check"><input type="checkbox" data-k="share"${s.share ? ' checked' : ''}${dis}><span>Share diagnostics with the developers<small>Off unless you turn it on. Then a report goes after a crash or an unhandled error, a health summary once a day, and a short heartbeat every hour (version, health, how much footage and space saved, and the CPU, GPU and car models). Turning it off stops that and drops the ones still waiting.</small></span></label>
+        <label class="sr-check"><input type="checkbox" data-k="share"${s.share ? ' checked' : ''}${dis}><span>Share diagnostics with the developers<small>Off unless you turn it on. When on: a report after a crash or error, a health summary once a day, and an hourly heartbeat (version, health, footage and space saved, CPU, GPU and car models). Turning it off stops all of it and drops anything not yet sent.</small></span></label>
         <p class="sr-small"><a href="#" data-samplehb${dis}>Show a heartbeat</a> <span class="sr-muted">(what one would send now: numbers and model names only, no names, paths or hosts)</span></p>
-        <label class="sr-check"><input type="checkbox" data-k="anonymous"${s.anonymous ? ' checked' : ''}${dis}><span>Send anonymously<small>For every report: the install id, host name, addresses, account, vehicle and Sentry USB names, share paths, Wi-Fi names, VINs, e-mail addresses and places become ANON, and no contact is sent.</small></span></label>
+        <label class="sr-check"><input type="checkbox" data-k="anonymous"${s.anonymous ? ' checked' : ''}${dis}><span>Send anonymously<small>Every report has the install id, host name, addresses, account, vehicle and Sentry USB names, share paths, Wi-Fi names, VINs, e-mail addresses and places replaced with ANON, and no contact is sent.</small></span></label>
       </section>
       <form class="sr-row sr-box" data-confirm hidden><span>Enter your password to confirm:</span><input class="${input}" style="width:auto;flex:1 1 180px" type="password" name="password" autocomplete="current-password" aria-label="Your password" required><button type="submit" class="${primary}">Confirm</button><button type="button" class="${btn}" data-cancel>Cancel</button></form>
       <section aria-labelledby="sr-yd"><h3 id="sr-yd">Your data</h3><div class="sr-col" data-yourdata>${yourDataHtml()}</div></section>

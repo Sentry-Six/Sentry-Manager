@@ -25,20 +25,27 @@ async function renderPage(el, ctx) {
     const me = await api('/api/auth/me');
     if (!alive()) return;
     el.innerHTML = me.role === 'admin'
-      ? '<h2 class="hero">Add your first vehicle to get started.</h2><a class="btn primary" href="#/settings/vehicles">Add a vehicle</a>'
-      : '<h2 class="hero">No vehicles yet.</h2><p>Recordings will appear here after an administrator adds a vehicle.</p>';
+      ? '<h2 class="hero">Add your car to get started.</h2><p>Manager needs to know where your dashcam footage is kept.</p><a class="btn primary" href="#/settings/vehicle-new">Add your car</a>'
+      : '<h2 class="hero">No cars yet.</h2><p>Footage appears here once an administrator adds a car.</p>';
     return;
   }
-  const [d, h, j, sp] = await Promise.all([
+  // (the first read after a start runs every check; on a busy network share
+  // that can take minutes, so the page draws without it and adds it after)
+  const health = api('/api/health', { timeout: 60000 }).catch(() => null);
+  const [d, j, sp] = await Promise.all([
     api(`/api/vehicles/${encodeURIComponent(v.id)}/days?limit=40`),
-    // (the first read after a start runs every check)
-    api('/api/health', { timeout: 60000 }),
     api('/api/jobs'),
     api('/api/speeds/status').catch(() => ({})),
   ]);
   if (!alive()) return;
+  const early = await Promise.race([health, new Promise((r) => setTimeout(() => r(undefined), HEALTH_WAIT_MS))]);
+  if (!alive()) return;
+  draw(early);
+  if (early === undefined) health.then((h) => { if (alive()) draw(h); });
+  function draw(h) {
+  const pending = h === undefined;
   const days = d.days || [],
-    checks = h.checks || [],
+    checks = h?.checks || [],
     status = overviewStatus({
       vehicle: v,
       notes: state.notes,
@@ -55,6 +62,11 @@ async function renderPage(el, ctx) {
     jobs = (j.jobs || []).filter(
       (j) => j.vehicleId === v.id && ['running', 'waiting', 'paused'].includes(j.status),
     );
+  // a real warning from the car or its days stays; only the all-clear waits on Health
+  if (status.clear) {
+    if (pending) status.second = 'Checking everything else…';
+    else if (!h) status.second = 'Some checks did not finish. See Health.';
+  }
   const card = activityCard(jobs, sp);
   el.innerHTML = `<h2 class="hero ${status.tone === 'bad' ? 'bad' : ''}">${esc(status.first)} <span class="${status.tone === 'warn' ? 'warn' : ''}">${esc(status.second)}</span></h2><p class="hero-sub">${status.sub ? esc(status.sub) + ' · ' : ''}${plural(inv.recordings, 'recording')} over ${plural(inv.days, 'day')} · checked ${ago(inv.scannedAt)}</p>
  <section class="card"><div class="row"><h3 class="grow">What happened lately</h3><a href="#/footage">Open Footage</a></div><div class="day-strip" style="--strip-days:${cells.length}">${cells.map((c) => `<a class="strip-cell ${c.state}" title="${esc(dayLabel(c.day))}" aria-label="${esc(dayLabel(c.day))}: ${plural(c.drives + c.other, 'recording')}" href="#/footage?from=${c.day}&to=${c.day}"><span style="height:${(100 * c.saved) / max}%;background:var(--saved)"></span><span style="height:${(100 * c.sentry) / max}%;background:var(--sentry)"></span><span style="height:${(100 * c.drives) / max}%;background:var(--driving)"></span></a>`).join('')}</div><div class="row muted"><small class="grow">${dayLabel(cells[0].day)}</small><small>Today</small></div><p class="strip-legend"><span><i style="color:var(--driving)">●</i> Driving</span><span><i style="color:var(--sentry)">●</i> Sentry</span><span><i style="color:var(--saved)">●</i> Saved</span><span>◌ No footage</span></p><div class="latest-days">${days
@@ -88,6 +100,10 @@ async function renderPage(el, ctx) {
         img.hidden = true;
       }),
   );
+  }
 }
+
+/** How long the Overview waits for Health before drawing without it. */
+const HEALTH_WAIT_MS = 3000;
 
 export const render = ownedRender(renderPage);
