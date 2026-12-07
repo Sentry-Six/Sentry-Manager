@@ -1,4 +1,5 @@
 import { esc } from '../../core.js';
+import { carDataBlock } from '../../carData.js';
 import { icon } from '../../icons.js';
 import { size as bytes, ago as when } from '../../format.js';
 export function forms(page, ctx) {
@@ -314,11 +315,14 @@ export function forms(page, ctx) {
       let carField = null;
       const slot = veh.querySelector('[data-car-slot]');
       if (slot) {
-        import('/web/carModelField.js')
-          .then((m) => {
-            if (!slot.isConnected) return;
+        // only with Screenmate CAN Bridge uploads on (the Nerd panel): otherwise
+        // nothing about CAN, and a save leaves the car setting as it is
+        Promise.all([api('/api/can/settings').catch(() => null), import('/web/carModelField.js')])
+          .then(([can, m]) => {
+            const block = carDataBlock(can, editing === 'new' ? null : editing);
+            if (!slot.isConnected || !block.show) return;
             carField = m;
-            slot.innerHTML = m.carModelFields(
+            slot.innerHTML = `<p class="field full"><b>Car data · Screenmate CAN Bridge</b><span class="muted small">${esc(block.status)}</span></p>` + m.carModelFields(
               state.vehicles.find((x) => x.id === editing),
               { hint: 'muted small full' },
             );
