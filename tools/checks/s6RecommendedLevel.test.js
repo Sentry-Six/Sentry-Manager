@@ -16,8 +16,16 @@ const intel = { devices: [{ id: 'cpu', name: 'CPU', encoders: { h265: 'libx265' 
 
 test('a CPU-only server is recommended Smallest', () => {
   assert.equal(m.recommendedLevel(cpuOnly), 'high');
-  assert.equal(m.recommendedLevel(undefined), 'high');
-  assert.equal(m.recommendedLevel({ devices: [] }), 'high');
+  assert.equal(m.recommendedLevel(undefined), 'med');
+  assert.equal(m.recommendedLevel({ devices: [] }), 'med');
+});
+
+test('an unprobed local GPU keeps Smaller selected without naming the encoder', () => {
+  const devices = intel.devices.map(device => ({ ...device, encoders: null }));
+  const answer = { devices, defaultDevice: null, defaultDevices: null };
+  assert.equal(m.recommendedLevel(answer), 'med');
+  assert.equal(m.levelDevice(answer, 'med'), '');
+  assert.equal(m.levelDevice(answer, 'std'), '');
 });
 
 test('a working GPU is recommended Smaller', () => {

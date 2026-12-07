@@ -404,11 +404,12 @@ test('tile hardware uses the working local H.265 default, never a remote or unte
   assert.equal(model.levelDevice(answer, 'med'), 'Uses your Test GPU');
   assert.equal(model.levelDevice(answer, 'high'), 'Uses the CPU');
   assert.equal(model.levelDevice({ ...answer, defaultDevices: { h265: 'cpu' } }, 'std'), 'Uses the CPU');
-  for (const device of [{ ...gpu, name: '' }, { ...gpu, encoders: null }, { ...gpu, encoders: { av1: 'av1_qsv' } },
+  for (const device of [{ ...gpu, name: '' }, { ...gpu, encoders: { av1: 'av1_qsv' } },
     { ...gpu, id: 'node:remote:gpu' }, { ...gpu, encoders: { h265: null } }]) {
     assert.equal(model.levelDevice({ devices: [device] }, 'med'), 'Uses the CPU');
   }
-  assert.equal(model.levelDevice(null, 'med'), 'Uses the CPU');
+  assert.equal(model.levelDevice({ devices: [{ ...gpu, encoders: null }] }, 'med'), '');
+  assert.equal(model.levelDevice(null, 'med'), '');
 });
 function freeze(value) {
   if (value && typeof value === 'object') {

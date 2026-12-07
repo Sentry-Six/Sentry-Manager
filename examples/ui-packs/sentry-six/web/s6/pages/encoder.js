@@ -939,7 +939,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
       if (ctx.alive() && step === 2) drawPreview();
     }
     if (ctx.alive()) { drawLevels(); drawReview(); }
-  }).catch(() => { /* Unknown hardware keeps the honest CPU fallback. */ });
+  }).catch(() => { /* Keep the default level until the hardware is known. */ });
   drawLevels();
   drawChips();
   drawFootage();

@@ -146,17 +146,23 @@ const workingGpu = (device) => device.id !== 'cpu' && !device.id?.startsWith('no
 function gpuFor(answer) {
   const devices = answer?.devices || [];
   const preferred = answer?.defaultDevices?.h265 ?? answer?.defaultDevice;
-  const device = preferred ? devices.find((entry) => entry.id === preferred) : devices.find(workingGpu);
-  return device && workingGpu(device) ? device : null;
+  const candidates = preferred ? devices.filter((entry) => entry.id === preferred) : devices;
+  const device = candidates.find(workingGpu);
+  if (device) return device;
+  // The single-GPU response lists the hardware without probing its encoders.
+  const unprobed = candidates.some(d => d.id !== 'cpu' && !d.id?.startsWith('node:') && d.encoders == null);
+  return !candidates.length || unprobed ? undefined : null;
 }
 export function levelDevice(answer, level) {
+  if (level === 'high') return 'Uses the CPU';
   const device = gpuFor(answer);
-  return level !== 'high' && device ? `Uses your ${device.name}` : 'Uses the CPU';
+  if (device === undefined) return '';
+  return device ? `Uses your ${device.name}` : 'Uses the CPU';
 }
 // Without a GPU every level runs on the CPU, where Smallest (x265) gives the
 // best picture for its size. A GPU makes Smaller the fast choice.
 export function recommendedLevel(answer) {
-  return gpuFor(answer) ? 'med' : 'high';
+  return gpuFor(answer) === null ? 'high' : 'med';
 }
 
 export function previewPercent(value, compact = false) {
