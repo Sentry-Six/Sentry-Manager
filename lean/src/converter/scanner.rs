@@ -246,7 +246,7 @@ impl<'a> Walk<'a> {
             Some(n) => n,
             None => return Ok(true),
         };
-        if let Some(tidy) = self.tidy {
+        if let Some(tidy) = self.tidy.filter(|_| group.is_some() || self.include_other) {
             let found: Vec<super::leftovers::Found> = named
                 .iter()
                 .filter(|(n, _)| super::leftovers::is_leftover_name(n))
@@ -867,6 +867,29 @@ mod tests {
             assert_eq!(Value::Array(compared), theirs["compared"], "config {n}");
         }
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cleanup_only_touches_selected_folders_even_under_an_unselected_ancestor() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let root = temp.path();
+        let other = root.join("Imported");
+        let saved = other.join("SavedClips/2024-01-01_12-00-00");
+        fs::create_dir_all(&saved).unwrap();
+        let clip = "2024-01-01_12-00-00-front.mp4";
+        let backup = format!("BACKUP-{clip}");
+        for dir in [&other, &saved] {
+            fs::write(dir.join(&backup), b"original").unwrap();
+        }
+        let tidy = |d: &TidyDir| fs::rename(d.dir.join(&backup), d.dir.join(clip)).is_ok();
+        let run = |group: &str| {
+            scan_tidy(&json!({"sourceRoot":root, "includedGroups":[group]}), None, None, Some(&tidy), &mut |_| true).unwrap();
+        };
+        run("SavedClips");
+        assert_eq!(fs::read(saved.join(clip)).unwrap(), b"original");
+        assert!(other.join(&backup).exists() && !other.join(clip).exists(), "an unselected backup stays put");
+        run("OtherClips");
+        assert_eq!(fs::read(other.join(clip)).unwrap(), b"original");
     }
 
     #[test]
