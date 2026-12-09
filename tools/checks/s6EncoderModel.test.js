@@ -298,8 +298,8 @@ test('preview progress counts verified steps for the current clip, never invente
   assert.match(extracting.steps[1].text, /5.25 seconds/);
   const encoding = model.previewProgress({phase:'encoding', level:'med', device:'Test GPU', results:{orig:{}, std:{saved_percent:-2.4}}}, 'saved', 'UTC');
   assert.equal(encoding.done, 3);
-  assert.equal(encoding.steps[2].text, 'Standard 2% larger');
-  assert.equal(encoding.steps[3].text, 'Shrinking at Medium on Test GPU');
+  assert.equal(encoding.steps[2].text, 'Balanced 2% larger');
+  assert.equal(encoding.steps[3].text, 'Shrinking at Smaller on Test GPU');
   assert.equal(encoding.steps[3].active, true);
   assert.equal(model.previewProgress({phase:'cached'}, 'saved', 'UTC').done, 5);
 });
@@ -388,9 +388,9 @@ test('preview copy distinguishes targets, measured savings, growth and shorter s
   assert.equal(model.previewMegabytes(4_800), '<0.01 MB');
   const results = [{ level: 'orig', duration_us: 5_250_000 },
     { level: 'std', saved_percent: 18.4 }, { level: 'med', saved_percent: -2.1 }, { level: 'high', saved_percent: 63.8 }];
-  assert.equal(model.previewMeasured(results), 'Measured on this 5.25-second sample: Standard 18% · Medium 2% larger · High 64%.');
+  assert.equal(model.previewMeasured(results), 'Measured on this 5.25-second sample: Balanced 18% · Smaller 2% larger · Smallest 64%.');
   assert.equal(model.previewMeasured([{ level: 'orig', duration_us: 6_000_000 }]),
-    'Measured on this 6-second sample: Standard not measured · Medium not measured · High not measured.');
+    'Measured on this 6-second sample: Balanced not measured · Smaller not measured · Smallest not measured.');
   assert.equal(model.previewSource({ kind: 'saved', when: '2026-06-02T21:25:00' }, { duration_us: 5_250_000, device: 'CPU' }, 'America/New_York'),
     'From your footage: Saved clip, Jun 2, 21:25 · Front camera · 5.25 seconds around the moment it was saved, shrunk just now on the CPU with the same settings a real run uses. Your clip is only read.');
   assert.match(model.previewSource({ kind: 'sentry', when: '2026-06-03T01:25:00Z' }, { duration_us: 6_000_000, device: 'Test GPU' }, 'America/New_York'),
@@ -424,9 +424,9 @@ test('levelOf recognises the three presets, including High with or without keepO
     assert.equal(model.levelOf({ ...simple, profileId, keepOffTarget: true }), level);
   }
   assert.deepEqual(model.LEVELS, [
-    { id: 'std', name: 'Standard', profileId: 'balanced', pct: 20 },
-    { id: 'med', name: 'Medium', profileId: 'aggressive', pct: 50, rec: true },
-    { id: 'high', name: 'High', profileId: 'smallest', pct: 60 },
+    { id: 'std', name: 'Balanced', profileId: 'balanced', pct: 20 },
+    { id: 'med', name: 'Smaller', profileId: 'aggressive', pct: 50, rec: true },
+    { id: 'high', name: 'Smallest', profileId: 'smallest', pct: 60 },
   ]);
   assert.deepEqual(model.KEEP_CHIPS, [3, 7, 14, 30, 60]);
 });

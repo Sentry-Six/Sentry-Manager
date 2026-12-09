@@ -23,7 +23,7 @@ function yearOptions(model, chosen) {
 
 /** What decodes the car's CAN data now, in words (from the vehicle's `car`, GET /api/vehicles). */
 export function carModelNote(car) {
-  if (!car) return 'Automatic: the car\'s VIN on the CAN bus says which car it is.';
+  if (!car) return 'Automatic: the model comes from the car\'s VIN in its CAN logs.';
   const det = car.detected;
   const said = det ? `The car's VIN${det.vin ? ` (${det.vin})` : ''} says ${det.model ? M.MODELS[det.model] : 'an unknown model'}${det.year ? `, model year ${det.year}` : ''}.` : 'No VIN in its CAN data yet.';
   const using = car.model ? `Decoded as a ${car.modelLabel}${car.generationLabel ? `, ${car.generationLabel}` : ''}` : 'Decoded as a Model 3/Y';
@@ -40,7 +40,7 @@ export function carModelFields(v, { field = (text, control) => `<label class="fi
   const models = [['auto', 'Automatic (from the VIN)'], ...Object.entries(M.MODELS)];
   const modelSel = `<select class="${esc(input)}" name="carModel" data-car-model>${models.map(([id, label]) => `<option value="${esc(id)}"${id === s.model ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
   const yearSel = `<select class="${esc(input)}" name="carGeneration" data-car-year${s.model === 'auto' ? ' disabled' : ''}>${yearOptions(s.model, s.generation)}</select>`;
-  return `${field('Car model', modelSel)}${field('Year', yearSel)}<p class="${esc(hint)}" data-car-note style="grid-column:1/-1;margin:0">${esc(carModelNote(v?.car))} It picks how its CAN data is read; changing it reads its CAN logs again in the background.</p>`;
+  return `${field('Car model', modelSel)}${field('Year', yearSel)}<p class="${esc(hint)}" data-car-note style="grid-column:1/-1;margin:0">${esc(carModelNote(v?.car))} Only used for car data (speed, battery, temperatures) from a Screenmate CAN Bridge. Changing it reads those logs again in the background.</p>`;
 }
 
 /** The Year list follows the model (and is off for Automatic). */

@@ -33,9 +33,10 @@ export const STATE_WORDS = {
 };
 export const CODEC_WORD = { h265: 'H.265', av1: 'AV1' };
 export const PROFILE_WORD = {
-  conservative: 'Light (about 5% smaller)',
+  conservative: 'High quality (about 5% smaller)',
   balanced: 'Balanced (about 20% smaller)',
-  aggressive: 'Strong (about 50% smaller)',
+  aggressive: 'Smaller (about 50% smaller)',
+  smallest: 'Smallest (about 60% smaller)',
   quality: 'Constant quality',
   custom: 'Custom bitrate',
 };

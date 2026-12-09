@@ -263,7 +263,7 @@
       const body = entry
         ? `<dl class="ve-rows">${describe(entry, state.settings, devices).map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join('')}</dl>
           <div class="ve-actions"><button type="button" class="${k.primary}" data-ve-edit="${esc(v.id)}">Edit</button></div>`
-        : `<p class="ve-empty">Not set up yet — uses the Encoder’s settings when you start a run.</p>
+        : `<p class="ve-empty">Not set up yet. A run you start uses the Encoder’s settings.</p>
           <div class="ve-actions"><button type="button" class="${k.primary}" data-ve-edit="${esc(v.id)}">Set up</button></div>`;
       return `<section class="${k.card} ve-card" data-ve-car="${esc(v.id)}"><div class="ve-head"><h2>${esc(v.name)}</h2>${tag}</div>${body}</section>`;
     }
@@ -370,7 +370,7 @@
 
     function draw() {
       if (dead) return;
-      const intro = opts.intro === false ? '' : `<p class="${k.muted}" style="margin:0">What each vehicle converts with. A vehicle with automatic conversion on uses these for its automatic runs; in the Encoder, “Load these” fills the form with them for a run you start.${opts.encoderHref ? ` <a href="${esc(opts.encoderHref)}">Open the Encoder</a>` : ''}</p>`;
+      const intro = opts.intro === false ? '' : `<p class="${k.muted}" style="margin:0">The settings each car's automatic shrinking uses. In the Encoder, “Load these” copies them into a run you start.${opts.encoderHref ? ` <a href="${esc(opts.encoderHref)}">Open the Encoder</a>` : ''}</p>`;
       el.innerHTML = `<div class="ve">${intro}${cars.length ? `<div class="ve-cards">${cars.map(card).join('')}</div>` : `<p class="ve-empty">Add a vehicle in Settings first.</p>`}</div>`;
       const form = el.querySelector('[data-ve-form]');
       if (form) {

@@ -159,7 +159,98 @@ impl RootReport {
     }
 }
 
+/// Folder listings in flight at once during a permission walk. Over a network
+/// share each listing is a run of round trips, and Health walks every car
+/// without an Encoder setup, so one folder at a time took minutes on a NAS.
+const WALK_LISTERS: usize = 8;
+
+/// What listing one folder found; `walk` notes these in path order.
+struct Visit { dir: PathBuf, issues: Vec<(PathBuf, std::io::Error)>, blocked: bool, leaf: bool }
+
+fn visit(dir: &Path, root: &Path, access: FolderAccess) -> (Visit, Vec<PathBuf>) {
+    #[cfg(test)]
+    if dir.file_name().is_some_and(|n| n == "panic-while-listing") { panic!("boom") }
+    let mut v = Visit { dir: dir.to_path_buf(), issues: Vec::new(), blocked: false, leaf: dir != root };
+    match access.check(dir) {
+        Err(error) if denied(&error) => v.blocked = true,
+        Err(error) => v.issues.push((dir.to_path_buf(), error)),
+        Ok(()) => {}
+    }
+    let mut children = Vec::new();
+    match fs::read_dir(dir) {
+        Err(error) => { v.issues.push((dir.to_path_buf(), error)); v.leaf = false; }
+        Ok(entries) => for entry in entries {
+            match entry {
+                Ok(entry) => match entry.file_type() {
+                    Ok(t) if t.is_dir() => {
+                        v.leaf = false;
+                        if !entry.file_name().to_string_lossy().starts_with('.') { children.push(entry.path()); }
+                    }
+                    Ok(t) => v.leaf &= t.is_file(),
+                    Err(error) => { v.issues.push((entry.path(), error)); v.leaf = false; }
+                },
+                Err(error) => { v.issues.push((dir.to_path_buf(), error)); v.leaf = false; }
+            }
+        },
+    }
+    (v, children)
+}
+
+/// Every folder under `dir` (dot folders skipped), listed by up to WALK_LISTERS
+/// threads, then noted in path order: the same folders, counts and problems
+/// as `walk_in_order`. Recurse in a suggested ownership command only for a
+/// known leaf below the root.
 fn walk(dir: &Path, out: &mut RootReport, seen: &mut HashSet<PathBuf>, table: Option<&super::mount_place::Table>, access: FolderAccess, limit: usize) {
+    use std::collections::VecDeque;
+    use std::sync::Condvar;
+    if !seen.insert(dir.to_path_buf()) { return; }
+    let root = PathBuf::from(&out.root);
+    // (folders still to list, folders being listed)
+    let work = Mutex::new((VecDeque::from([dir.to_path_buf()]), 0usize));
+    let changed = Condvar::new();
+    let seen_now = Mutex::new(std::mem::take(seen));
+    let visits = Mutex::new(Vec::<Visit>::new());
+    // A panic while listing stops every lister and is raised again here.
+    let panicked: Mutex<Option<Box<dyn std::any::Any + Send>>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..WALK_LISTERS {
+            scope.spawn(|| loop {
+                let next = {
+                    let mut g = work.lock().unwrap();
+                    loop {
+                        if panicked.lock().unwrap().is_some() { return; }
+                        if let Some(next) = g.0.pop_front() { g.1 += 1; break next; }
+                        if g.1 == 0 { changed.notify_all(); return; }
+                        g = changed.wait(g).unwrap();
+                    }
+                };
+                let children = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| visit(&next, &root, access))) {
+                    Ok((v, children)) => {
+                        visits.lock().unwrap().push(v);
+                        let mut seen = seen_now.lock().unwrap();
+                        children.into_iter().filter(|c| seen.insert(c.clone())).collect()
+                    }
+                    Err(p) => { panicked.lock().unwrap().get_or_insert(p); Vec::new() }
+                };
+                let mut g = work.lock().unwrap();
+                g.1 -= 1;
+                g.0.extend(children);
+                changed.notify_all();
+            });
+        }
+    });
+    if let Some(p) = panicked.into_inner().unwrap() { std::panic::resume_unwind(p); }
+    *seen = seen_now.into_inner().unwrap();
+    let mut visits = visits.into_inner().unwrap();
+    visits.sort_by(|a, b| a.dir.cmp(&b.dir));
+    for v in visits {
+        for (path, error) in &v.issues { out.unreadable.note(path, error); }
+        if v.blocked { out.note_read_only(&v.dir, table, v.leaf, limit); }
+    }
+}
+/// The walk one folder at a time, in listing order: what `walk` must match.
+#[cfg(test)]
+fn walk_in_order(dir: &Path, out: &mut RootReport, seen: &mut HashSet<PathBuf>, table: Option<&super::mount_place::Table>, access: FolderAccess, limit: usize) {
     if !seen.insert(dir.to_path_buf()) { return; }
     let blocked = match access.check(dir) {
         Err(error) if denied(&error) => true,
@@ -176,7 +267,7 @@ fn walk(dir: &Path, out: &mut RootReport, seen: &mut HashSet<PathBuf>, table: Op
                     Ok(t) if t.is_dir() => {
                         leaf = false;
                         if !entry.file_name().to_string_lossy().starts_with('.') {
-                            walk(&entry.path(), out, seen, table, access, limit);
+                            walk_in_order(&entry.path(), out, seen, table, access, limit);
                         }
                     }
                     Ok(t) => leaf &= t.is_file(),
@@ -210,17 +301,18 @@ fn protected_folder(config: &Value, path: &Path, window: Option<&super::keep_rec
 /// still need creating. Match access to the selected *source* clip names and
 /// their actual output parents. Healthy folders need no per-file stat or probe.
 fn selected_folders(config: &Value, roots: &mut [RootReport], mounts: Option<&super::mount_place::Table>) {
-    use std::cell::RefCell;
+    use std::sync::Mutex;
     let Some(source) = config["sourceRoot"].as_str().map(Path::new) else { return };
     let target = config["destinationRoot"].as_str().filter(|_| config["outputMode"] == "separate").map(Path::new);
     let window = super::keep_recent::Window::from_config(config, super::jobstore::now_ms() as i64);
-    let denied_dirs = RefCell::new([HashSet::<PathBuf>::new(), HashSet::new()]);
-    let unreadable = RefCell::new(Issues::default());
+    // (filled by several folder listers at once)
+    let denied_dirs = Mutex::new([HashSet::<PathBuf>::new(), HashSet::new()]);
+    let unreadable = Mutex::new(Issues::default());
     let issue = |path: &Path, error: &std::io::Error| {
         if protected_folder(config, path, window.as_ref()) { return; }
-        unreadable.borrow_mut().note(path, error);
+        unreadable.lock().unwrap().note(path, error);
         if denied(error) && !fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir()) {
-            denied_dirs.borrow_mut()[0].insert(path.to_owned());
+            denied_dirs.lock().unwrap()[0].insert(path.to_owned());
         }
     };
     let denied_at = |path: &Path, access: FolderAccess| access.check(path).is_err_and(|e| denied(&e));
@@ -231,17 +323,17 @@ fn selected_folders(config: &Value, roots: &mut [RootReport], mounts: Option<&su
             denied_at(&dest, FolderAccess::Write).then_some(dest)
         });
         if (source_denied || dest_denied.is_some()) && folder.needs_access(target.is_some(), window.as_ref()) {
-            let mut dirs = denied_dirs.borrow_mut();
+            let mut dirs = denied_dirs.lock().unwrap();
             if source_denied { dirs[0].insert(folder.dir.to_owned()); }
             if let Some(dest) = dest_denied { dirs[1].insert(dest); }
         }
     });
     if let Some(root) = roots.first_mut() {
-        root.unreadable = unreadable.into_inner();
+        root.unreadable = unreadable.into_inner().unwrap();
         if let Err(e) = result { root.unreadable.note(source, &std::io::Error::other(e)); }
     }
     let mut remaining = MAX_FOLDERS;
-    for (root, mut dirs) in roots.iter_mut().zip(denied_dirs.into_inner()) {
+    for (root, mut dirs) in roots.iter_mut().zip(denied_dirs.into_inner().unwrap()) {
         let base = PathBuf::from(&root.root);
         let dir = existing_parent(&base);
         let access = if root.read_only_source { FolderAccess::Read } else { FolderAccess::Write };
@@ -411,6 +503,79 @@ pub fn discovery_access(config: &Value, skip: impl Fn(&super::scanner::Discovere
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    fn walk_both(root: &Path, access: FolderAccess, limit: usize) -> (RootReport, RootReport) {
+        let new = |r: &Path| RootReport { root: r.to_string_lossy().into(), role: "Source".into(), ..Default::default() };
+        let (mut par, mut seq) = (new(root), new(root));
+        let table = super::super::mount_place::Table::read();
+        walk(root, &mut par, &mut HashSet::new(), table.as_ref(), access, limit);
+        walk_in_order(root, &mut seq, &mut HashSet::new(), table.as_ref(), access, limit);
+        (par, seq)
+    }
+    fn sorted(v: &[Value]) -> Vec<String> { let mut v: Vec<String> = v.iter().map(|f| f.to_string()).collect(); v.sort(); v }
+    fn sorted_issues(i: &Issues) -> Vec<String> { let mut v = i.examples.clone(); v.sort(); v }
+
+    #[test]
+    fn parallel_permission_walk_matches_the_walk_in_order() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let root = temp.path().join("TeslaCam");
+        for d in ["SavedClips/2026-12-01_10-00-00", "SavedClips/2026-12-02_10-00-00", "SentryClips/2026-11-30_09-00-00",
+                  "RecentClips/2026-12-03", "RecentClips/2026-12-04/sub", ".hidden/2026-12-05", "Other/a/b/c"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ["SavedClips/2026-12-01_10-00-00/event.json", "RecentClips/2026-12-03/front.mp4", "Other/a/b/c/x.mp4", "top.txt"] {
+            fs::write(root.join(f), b"x").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("SavedClips"), root.join("link-to-saved")).unwrap();
+        // read-only folders (a leaf and a parent), and one that cannot be listed at all
+        for (d, mode) in [("SavedClips/2026-12-01_10-00-00", 0o555), ("RecentClips/2026-12-04", 0o555), ("SentryClips/2026-11-30_09-00-00", 0o000), (".hidden/2026-12-05", 0o555)] {
+            fs::set_permissions(root.join(d), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        for access in [FolderAccess::Write, FolderAccess::Read] {
+            for limit in [500, 1] {
+                let (par, seq) = walk_both(&root, access, limit);
+                assert_eq!(par.read_only_count, seq.read_only_count);
+                assert_eq!(par.unreadable.count, seq.unreadable.count);
+                assert_eq!(sorted_issues(&par.unreadable), sorted_issues(&seq.unreadable));
+                assert_eq!(sorted(&par.examples), sorted(&seq.examples));
+                assert_eq!(par.folders.len(), seq.folders.len());
+                if limit == 500 { assert_eq!(sorted(&par.folders), sorted(&seq.folders)); }
+            }
+        }
+        let (par, _) = walk_both(&root, FolderAccess::Write, 500);
+        assert!(par.read_only_count >= 2, "{par:?}");
+        assert!(par.folders.iter().all(|f| !f["folder"].as_str().unwrap().contains(".hidden")));
+        assert!(par.folders.iter().any(|f| f["folder"].as_str().unwrap().ends_with("2026-12-01_10-00-00") && f["leaf"] == true));
+        assert!(par.folders.iter().any(|f| f["folder"].as_str().unwrap().ends_with("RecentClips/2026-12-04") && f["leaf"] == false));
+        for d in ["SavedClips/2026-12-01_10-00-00", "RecentClips/2026-12-04", "SentryClips/2026-11-30_09-00-00", ".hidden/2026-12-05"] {
+            fs::set_permissions(root.join(d), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn parallel_permission_walk_matches_on_a_missing_root() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let (par, seq) = walk_both(&temp.path().join("gone"), FolderAccess::Write, 500);
+        assert_eq!((par.read_only_count, par.unreadable.count), (seq.read_only_count, seq.unreadable.count));
+        assert_eq!(sorted_issues(&par.unreadable), sorted_issues(&seq.unreadable));
+    }
+
+    #[test]
+    fn a_panic_during_the_permission_walk_is_raised_instead_of_hanging() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        for i in 0..40 { fs::create_dir_all(temp.path().join(format!("d{i}/e"))).unwrap(); }
+        fs::create_dir_all(temp.path().join("d7/panic-while-listing")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = temp.path().to_path_buf();
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(|| {
+                let mut out = RootReport { root: root.to_string_lossy().into(), ..Default::default() };
+                walk(&root, &mut out, &mut HashSet::new(), None, FolderAccess::Write, 500);
+            });
+            let _ = tx.send(r.is_err());
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(20)), Ok(true), "the walk must raise the panic, not hang");
+    }
     #[test]
     fn folder_scope_copy_assesses_the_destination_of_selected_older_sidecars() {
         let temp = crate::converter::testutil::tempdir().unwrap();
