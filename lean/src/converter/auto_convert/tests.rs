@@ -29,7 +29,11 @@ struct FakeService {
     fixed_id: Option<String>,
     start_error: Mutex<Option<String>>,
     preview_active: AtomicBool,
+    /// resume answers RECOVERY_IN_PROGRESS (the job is still in its startup recovery)
+    recovering: AtomicBool,
     start_attempts: std::sync::atomic::AtomicUsize,
+    /// the service's live job list, as the real one gives it (folder and flag at the top)
+    live: Mutex<Option<Vec<Value>>>,
 }
 
 impl AutoService for FakeService {
@@ -54,6 +58,9 @@ impl AutoService for FakeService {
     fn list(&self) -> SResult<Vec<Value>> {
         Ok(self.jobs.lock().unwrap().values().cloned().collect())
     }
+    fn live_jobs(&self) -> Option<Vec<Value>> {
+        self.live.lock().unwrap().clone()
+    }
     fn pause(&self, id: &str) -> SResult<Value> {
         self.paused.lock().unwrap().push(id.into());
         Ok(json!({}))
@@ -61,6 +68,9 @@ impl AutoService for FakeService {
     fn resume(&self, id: &str) -> SResult<Value> {
         if self.preview_active.load(Ordering::SeqCst) {
             return Err(Fail::code("JOB_ACTIVE"));
+        }
+        if self.recovering.load(Ordering::SeqCst) {
+            return Err(Fail::code("RECOVERY_IN_PROGRESS"));
         }
         self.resumed.lock().unwrap().push(id.into());
         Ok(json!({}))
@@ -1600,8 +1610,120 @@ fn a_user_pause_outlives_a_device_going_and_coming_back() {
     assert_eq!(t.status("active")["/cars/a"]["pausedForDevices"], true);
     t.s.set("job-1", |j| j["state"] = json!("paused"));
     devices.lock().unwrap().push(json!({ "id": LANE_GPU, "kind": "dri" }));
+    // (the job is still in its startup recovery, or the service is busy: the hold stays)
+    for busy in [&t.s.recovering, &t.s.preview_active] {
+        busy.store(true, Ordering::SeqCst);
+        t.auto.tick();
+        assert!(t.s.resumed.lock().unwrap().is_empty());
+        assert_eq!(t.status("active")["/cars/a"]["pausedForDevices"], true, "kept until the job runs again");
+        busy.store(false, Ordering::SeqCst);
+    }
     t.auto.tick();
     assert_eq!(*t.s.resumed.lock().unwrap(), vec!["job-1".to_string()]);
+    assert_eq!(t.status("active")["/cars/a"]["pausedForDevices"], false);
+}
+
+#[test]
+fn a_pause_still_finishing_its_clips_is_not_taken_over_by_a_device_hold() {
+    let devices = Arc::new(Mutex::new(vec![json!({ "id": LANE_GPU, "kind": "dri" })]));
+    let d = devices.clone();
+    let t = sched_with(tempdir().unwrap(), utc_ms(2026, 11, 21, 10), move |o| {
+        o.devices = Some(Arc::new(move || Ok(d.lock().unwrap().clone())));
+        o.is_cheap_now = Some(Arc::new(|_| Some(false)));
+    });
+    let mut c = car("/cars/a", "h265");
+    c["lanes"] = json!([{ "device": LANE_GPU, "concurrency": 1 }]);
+    t.auto.configure(&shared(json!({ "enabled": true, "window": { "follow": "off-peak" }, "schedule": nightly(), "catchUp": true, "config": c }))).unwrap();
+    assert_eq!(t.s.started().len(), 1);
+    // the person pressed Pause: the clips in progress still finish, the job still says encoding
+    *t.s.live.lock().unwrap() = Some(vec![json!({ "id": "job-1", "state": "encoding", "autoConvert": true, "sourceRoot": "/cars/a", "pauseRequested": true })]);
+    devices.lock().unwrap().clear();
+    t.auto.tick();
+    assert!(t.s.paused.lock().unwrap().is_empty(), "no device hold over the person's pause");
+    assert_eq!(t.status("active")["/cars/a"]["pausedForDevices"], false);
+    // it finishes pausing; the device comes back: it stays paused until the person resumes it
+    t.s.set("job-1", |j| j["state"] = json!("paused"));
+    *t.s.live.lock().unwrap() = Some(vec![json!({ "id": "job-1", "state": "paused", "autoConvert": true, "sourceRoot": "/cars/a" })]);
+    devices.lock().unwrap().push(json!({ "id": LANE_GPU, "kind": "dri" }));
+    t.auto.tick();
+    assert!(t.s.resumed.lock().unwrap().is_empty(), "only Resume resumes it");
+}
+
+#[test]
+fn a_job_the_person_paused_is_never_resumed_by_an_automatic_hold() {
+    let devices = Arc::new(Mutex::new(vec![json!({ "id": LANE_GPU, "kind": "dri" })]));
+    let d = devices.clone();
+    let dir = tempdir().unwrap();
+    let t = sched_with(dir, utc_ms(2026, 11, 21, 10), move |o| {
+        o.devices = Some(Arc::new(move || Ok(d.lock().unwrap().clone())));
+        o.is_cheap_now = Some(Arc::new(|_| Some(false)));
+    });
+    let mut c = car("/cars/a", "h265");
+    c["lanes"] = json!([{ "device": LANE_GPU, "concurrency": 1 }]);
+    t.auto.configure(&shared(json!({ "enabled": true, "window": { "follow": "off-peak" }, "schedule": nightly(), "catchUp": true, "config": c }))).unwrap();
+    assert_eq!(t.s.started().len(), 1);
+    // a Pause that fails leaves no record, and the automatic holds as they were
+    t.auto.set_entry("/cars/a", "pausedForWindow", true);
+    let failed: Result<(), &str> = t.auto.owner_pause("job-1", || Err("JOB_NOT_FOUND"));
+    assert!(failed.is_err());
+    assert!(!t.auto.owner_paused("job-1"));
+    assert_eq!(t.status("active")["/cars/a"]["pausedForWindow"], true, "a failed Pause ends no hold");
+    t.auto.set_entry("/cars/a", "pausedForWindow", false);
+    // the person presses Pause while the clips in progress still finish: recorded first
+    let seen = t.auto.owner_pause("job-1", || -> Result<bool, ()> { Ok(t.auto.owner_paused("job-1")) }).unwrap();
+    assert!(seen, "recorded before the pause itself");
+    t.s.set("job-1", |j| j["state"] = json!("paused"));
+    // holds the automatic side had, or takes, never resume it: window, devices, both
+    for (window, devices_hold) in [(true, false), (false, true), (true, true)] {
+        t.auto.set_entry("/cars/a", "pausedForWindow", window);
+        t.auto.set_entry("/cars/a", "pausedForDevices", devices_hold);
+        t.auto.tick();
+        assert!(t.s.resumed.lock().unwrap().is_empty(), "window {window}, devices {devices_hold}");
+    }
+    // a device gap now takes no hold on it either
+    devices.lock().unwrap().clear();
+    t.auto.tick();
+    devices.lock().unwrap().push(json!({ "id": LANE_GPU, "kind": "dri" }));
+    t.auto.tick();
+    assert!(t.s.resumed.lock().unwrap().is_empty());
+    // the record outlives a restart
+    let again = Auto::new(opts(t.s.clone(), scanner_of(Default::default(), Default::default()), t.d.path()));
+    again.start();
+    assert!(again.owner_paused("job-1"), "the person's pause outlives a restart");
+    // (with its own mark: a retry or resume after the restart clears it)
+    let m = again.owner_mark("job-1");
+    assert!(m.is_some());
+    // once the person resumes it, holds are the automatic side's again
+    t.auto.owner_resumed("job-1");
+    t.auto.set_entry("/cars/a", "pausedForWindow", true);
+    t.auto.set_entry("/cars/a", "pausedForDevices", false);
+    t.auto.tick();
+    assert_eq!(*t.s.resumed.lock().unwrap(), vec!["job-1".to_string()]);
+    // a job the person paused that then ended is forgotten
+    t.auto.owner_paused_job("job-1");
+    t.s.set("job-1", |j| j["state"] = json!("completed"));
+    t.auto.tick();
+    assert!(!t.auto.owner_paused("job-1"));
+}
+
+#[test]
+fn a_pause_made_while_a_retry_or_resume_runs_stays_the_persons() {
+    let t = sched(utc_ms(2026, 11, 21, 10));
+    // no record before a retry, the person pauses while it runs: the newer pause stays
+    let before = t.auto.owner_mark("job-1");
+    assert_eq!(before, None);
+    t.auto.owner_paused_job("job-1");
+    t.auto.clear_owner_paused_since("job-1", before);
+    assert!(t.auto.owner_paused("job-1"), "a Pause made during the retry is kept");
+    // a resume read the record, the person paused again meanwhile: still theirs
+    let read = t.auto.owner_mark("job-1");
+    t.auto.owner_paused_job("job-1");
+    t.auto.owner_resumed_since("job-1", read);
+    assert!(t.auto.owner_paused("job-1"), "a Pause made during the resume is kept");
+    // nothing in between: the resume clears it
+    let read = t.auto.owner_mark("job-1");
+    t.auto.owner_resumed_since("job-1", read);
+    assert!(!t.auto.owner_paused("job-1"));
 }
 
 /// A store with an off-peak window outside its cheap period, whose share is down while `down` holds.
@@ -1915,4 +2037,75 @@ fn settings_that_cannot_be_saved_are_refused_and_never_used() {
     assert!(t.auto.set_concurrency(&json!(5), Some("/cars/c")).is_err());
     assert_eq!(t.auto.get_state()["status"]["speedTests"]["/cars/c"], speed);
     assert_eq!(t.auto.get_state()["settings"]["configs"][0]["concurrency"], 2, "the change not saved is not used");
+}
+
+#[test]
+fn taking_a_folder_out_of_automatic_conversion_pauses_its_running_job_only() {
+    let d = tempdir().unwrap();
+    let s = Arc::new(FakeService::default());
+    let auto = Auto::new(opts(s.clone(), scanner_of(Default::default(), Default::default()), d.path()));
+    let config = car(d.path().to_str().unwrap(), "h265");
+    auto.configure(&json!({ "enabled": true, "intervalMinutes": 60, "window": null, "config": config })).unwrap();
+    wait_ticks(&auto);
+    let mut job_config = config.clone();
+    job_config["autoConvert"] = json!(true);
+    let mut manual = job_config.clone();
+    manual["autoConvert"] = json!(false);
+    s.jobs.lock().unwrap().insert("auto1".into(), json!({ "id": "auto1", "state": "encoding", "config": job_config }));
+    s.jobs.lock().unwrap().insert("hand1".into(), json!({ "id": "hand1", "state": "encoding", "config": manual }));
+    s.jobs.lock().unwrap().insert("done1".into(), json!({ "id": "done1", "state": "completed", "config": job_config }));
+    s.paused.lock().unwrap().clear();
+    // an unrelated save pauses nothing
+    auto.configure(&json!({ "enabled": true, "intervalMinutes": 120, "window": null, "config": config })).unwrap();
+    assert!(s.paused.lock().unwrap().is_empty());
+    auto.configure(&json!({ "enabled": false, "intervalMinutes": 60, "window": null, "removeSource": config["sourceRoot"] })).unwrap();
+    assert_eq!(*s.paused.lock().unwrap(), vec!["auto1".to_string()]);
+}
+
+#[test]
+fn taking_a_folder_out_pauses_its_job_from_the_live_list() {
+    let d = tempdir().unwrap();
+    let s = Arc::new(FakeService::default());
+    let auto = Auto::new(opts(s.clone(), scanner_of(Default::default(), Default::default()), d.path()));
+    let root = d.path().to_str().unwrap().to_string();
+    let config = car(&root, "h265");
+    auto.configure(&json!({ "enabled": true, "intervalMinutes": 60, "window": null, "config": config })).unwrap();
+    wait_ticks(&auto);
+    // the live list: no config, folder and flag at the top; a network wait counts as running
+    *s.live.lock().unwrap() = Some(vec![
+        json!({ "id": "auto1", "state": "paused_network", "autoConvert": true, "sourceRoot": root }),
+        json!({ "id": "hand1", "state": "encoding", "autoConvert": false, "sourceRoot": root }),
+        json!({ "id": "mine", "state": "paused", "autoConvert": true, "sourceRoot": root }),
+        // (still waiting for its startup recovery: listed paused, with its recovery)
+        json!({ "id": "recovering", "state": "paused", "autoConvert": true, "sourceRoot": root, "recovery": { "action": "resume-queue" } }),
+        json!({ "id": "other", "state": "encoding", "autoConvert": true, "sourceRoot": "/elsewhere" }),
+    ]);
+    s.paused.lock().unwrap().clear();
+    auto.configure(&json!({ "enabled": false, "intervalMinutes": 60, "window": null, "removeSource": root })).unwrap();
+    assert_eq!(*s.paused.lock().unwrap(), vec!["auto1".to_string(), "recovering".to_string()]);
+}
+
+#[test]
+fn after_a_restart_a_job_whose_folder_was_taken_out_is_paused_again() {
+    let d = tempdir().unwrap();
+    let s = Arc::new(FakeService::default());
+    let root = d.path().to_str().unwrap().to_string();
+    let job = |id: &str, state: &str, root: &str| json!({ "id": id, "state": state, "config": { "sourceRoot": root, "autoConvert": true }, "items": [] });
+    {
+        let mut jobs = s.jobs.lock().unwrap();
+        // (the pause asked for before the restart never reached the manifest: still a network wait)
+        jobs.insert("gone".into(), job("gone", "paused_network", "/taken-out"));
+        jobs.insert("already".into(), job("already", "paused", "/taken-out-too"));
+        // (interrupted mid-run: recovery lists it paused, and relaunches it)
+        let mut recovering = job("recovering", "paused", "/taken-out");
+        recovering["recovery"] = json!({ "fromState": "encoding", "action": "resume-queue" });
+        jobs.insert("recovering".into(), recovering);
+        jobs.insert("kept".into(), job("kept", "encoding", &root));
+    }
+    let first = Auto::new(opts(s.clone(), scanner_of(Default::default(), Default::default()), d.path()));
+    first.configure(&json!({ "enabled": true, "intervalMinutes": 60, "window": null, "config": car(&root, "h265") })).unwrap();
+    s.paused.lock().unwrap().clear();
+    let again = Auto::new(opts(s.clone(), scanner_of(Default::default(), Default::default()), d.path()));
+    again.start();
+    assert_eq!(*s.paused.lock().unwrap(), vec!["gone".to_string(), "recovering".to_string()]);
 }

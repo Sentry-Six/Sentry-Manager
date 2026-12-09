@@ -1000,6 +1000,138 @@ fn stopped_between_two_clips_the_job_carries_on_after_the_restart() {
     fs::remove_dir_all(&base).unwrap();
 }
 
+/// An automatic job interrupted by a restart, whose folder was taken out of automatic
+/// conversion meanwhile, stays paused: its recovery does not run it on.
+#[test]
+fn an_interrupted_automatic_job_of_a_removed_folder_stays_paused_after_the_restart() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("removed-restart", 4);
+    // a second car's folder with its own job (started by hand), interrupted the same way
+    let other = base.join("other");
+    let folder = other.join(EVENT);
+    fs::create_dir_all(&folder).unwrap();
+    for i in 0..4 {
+        fs::copy(&fixtures().clip, folder.join(clip_name(i))).unwrap();
+    }
+    let probe = holding_probe(&base);
+    let c = open(&base, "ffmpeg", &probe, None);
+    c.start().unwrap();
+    let mut auto = config(&base, "replace", "direct", 1);
+    auto["autoConvert"] = json!(true);
+    let id = c.service.start(&auto).unwrap();
+    let done = |j: &Value| j["items"].as_array().unwrap().iter().filter(|i| i["state"] == "completed").count();
+    assert!(until(|| base.join("reached").exists(), 60_000), "the third clip is reached");
+    c.shutdown();
+    // (one job runs at a time: the other car's job, started by hand and cut off while still
+    // looking for clips, is written as the restart finds it)
+    let mut by_hand = config(&base, "replace", "direct", 1);
+    by_hand["sourceRoot"] = json!(fs::canonicalize(other.join("TeslaCam")).unwrap());
+    // (named to come after it: startup recovers jobs in name order, the taken-out one first)
+    let hand = "ffffffff-ffff-4fff-bfff-ffffffffffff".to_string();
+    let mut m = serde_json::Map::new();
+    m.insert("id".into(), json!(hand));
+    m.insert("state".into(), json!("discovering"));
+    m.insert("config".into(), by_hand);
+    m.insert("items".into(), json!([]));
+    m.insert("discoveryComplete".into(), json!(false));
+    c.store.create(&m).unwrap();
+    assert!(super::super::jobstore::normalize::truthy(&c.service.get(&id).unwrap()["recovery"]), "left for recovery");
+    // (the live list the automatic side reads carries it too)
+    assert!(c.service.live_jobs().iter().any(|j| j["id"] == id.as_str() && super::super::jobstore::normalize::truthy(&j["recovery"])));
+    let before = done(&c.service.get(&id).unwrap());
+    // (no automatic setup names the folder any more)
+    fs::write(base.join("released"), b"").unwrap();
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    c.start().unwrap();
+    let job = c.service.when_idle(&hand).unwrap();
+    assert_eq!(job["state"], "completed", "the other job recovers and finishes: {job}");
+    assert!(until(|| { let j = c.service.get(&id).unwrap(); j["state"] == "paused" && j["recovery"].is_null() }, 30_000), "{}", c.service.get(&id).unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let job = c.service.get(&id).unwrap();
+    assert_eq!(job["state"], "paused", "{job}");
+    assert_eq!(done(&job), before, "no further clip converted");
+    // a Resume by the person runs it on
+    c.service.resume(&id).unwrap();
+    assert_eq!(c.service.when_idle(&id).unwrap()["state"], "completed");
+    c.shutdown();
+    fs::remove_dir_all(&base).unwrap();
+}
+
+/// A Resume the moment such a job shows Paused, while its recovery run is still ending (a job
+/// still looking for clips: no worker to wait for), is told to try again until that run ends,
+/// then runs the job on; it is never left waiting with nothing running it.
+#[test]
+fn a_resume_right_after_the_recovery_parked_a_job_runs_it_on() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("removed-resume-race", 4);
+    // an automatic job cut off while still looking for clips: its recovery runs it on with discovery
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    let mut auto = config(&base, "replace", "direct", 1);
+    auto["autoConvert"] = json!(true);
+    let id = "eeeeeeee-eeee-4eee-beee-eeeeeeeeeeee".to_string();
+    let mut m = serde_json::Map::new();
+    m.insert("id".into(), json!(id));
+    m.insert("state".into(), json!("discovering"));
+    m.insert("config".into(), auto);
+    m.insert("items".into(), json!([]));
+    m.insert("discoveryComplete".into(), json!(false));
+    c.store.create(&m).unwrap();
+    // (no automatic setup names the folder any more: startup pauses it before its recovery runs it on)
+    fs::write(base.join("released"), b"").unwrap();
+    c.start().unwrap();
+    assert!(until(|| c.service.get(&id).unwrap()["state"] == "paused", 30_000), "{}", c.service.get(&id).unwrap());
+    let mut tries = 0;
+    loop {
+        match c.service.resume(&id) {
+            Ok(_) => break,
+            Err(e) if e.code.as_deref() == Some("RECOVERY_IN_PROGRESS") && tries < 2000 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => panic!("resume refused: {e:?}"),
+        }
+    }
+    assert!(until(|| c.service.get(&id).unwrap()["state"] == "completed", 120_000), "runs on to the end: {}", c.service.get(&id).unwrap());
+    c.shutdown();
+    fs::remove_dir_all(&base).unwrap();
+}
+
+/// A Cancel of an automatic job that its startup recovery left paused (its folder was taken
+/// out) ends it, keeping the originals of the clips it had not converted.
+#[test]
+fn a_job_its_recovery_left_paused_can_be_cancelled() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("removed-cancel", 4);
+    let probe = holding_probe(&base);
+    let c = open(&base, "ffmpeg", &probe, None);
+    c.start().unwrap();
+    let mut auto = config(&base, "replace", "direct", 1);
+    auto["autoConvert"] = json!(true);
+    let id = c.service.start(&auto).unwrap();
+    assert!(until(|| base.join("reached").exists(), 60_000), "the third clip is reached");
+    c.shutdown();
+    fs::write(base.join("released"), b"").unwrap();
+    let last = base.join("footage").join(EVENT).join(clip_name(3));
+    let before = sha(&last);
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    c.start().unwrap();
+    assert!(until(|| { let j = c.service.get(&id).unwrap(); j["state"] == "paused" && j["recovery"].is_null() }, 30_000), "{}", c.service.get(&id).unwrap());
+    let job = c.service.cancel(&id).unwrap();
+    assert_eq!(job["state"], "cancelled", "{job}");
+    assert_eq!(sha(&last), before, "a clip it never reached keeps its original");
+    c.shutdown();
+    fs::remove_dir_all(&base).unwrap();
+}
+
 /// An ffmpeg that does not end on SIGTERM (stuck on a dropped share) is killed a few seconds after
 /// a Cancel: the Cancel, and every other job's commands behind it, do not wait out the stall timeout.
 #[test]

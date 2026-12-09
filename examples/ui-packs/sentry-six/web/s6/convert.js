@@ -16,6 +16,20 @@ export const ACTIVE = new Set([
   'paused_network',
 ]);
 export const PAUSED = new Set(['paused', 'paused_network']);
+// A Pause lets the clips in progress finish first (a few minutes): until the job says
+// paused, the page that asked says so instead of "Converting" (a wait for the connection
+// included: the pause takes hold once it is back).
+const pauseAsked = new Set();
+export function notePause(id, asked = true) {
+  if (asked) pauseAsked.add(id);
+  else pauseAsked.delete(id);
+}
+export function pausing(snap) {
+  if (!snap?.id || !pauseAsked.has(snap.id)) return false;
+  if (ACTIVE.has(snap.state) && snap.state !== 'paused') return true;
+  pauseAsked.delete(snap.id);
+  return false;
+}
 export const STATE_WORDS = {
   discovering: 'Looking for clips to convert',
   waiting: 'Getting the next clip ready',

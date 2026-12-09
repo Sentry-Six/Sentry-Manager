@@ -1106,12 +1106,36 @@ impl Service {
                 s.queue_closed = true;
             }
         }
-        let from_recovery = {
-            let mut s = rt.lock();
-            s.startup_recovering = false;
-            s.run_kind == Some("recovery")
-        };
-        if from_recovery { self.queue_snapshot(rt, true); }
+        let from_recovery = rt.lock().run_kind == Some("recovery");
+        // Asked to pause before its recovery let it run on (its folder was taken out of automatic
+        // conversion): it stays paused here. Run inside the startup recovery, parked workers would
+        // hold that run, and every other job's recovery behind it, until a Resume.
+        if from_recovery {
+            let park = {
+                let mut s = rt.lock();
+                let park = s.pause_requested && !s.cancel_requested && !s.stop_requested && !s.halted && !s.recovery_required;
+                if park {
+                    s.pause_persisted = true;
+                }
+                park
+            };
+            if park {
+                match self.update(rt, |_| Some(Patch::new().state(JobState::Paused).set("activeItemId", Value::Null).set("recovery", Value::Null))) {
+                    Ok(_) => self.emit(rt, "paused", vec![]),
+                    Err(e) => {
+                        // (still asked to pause: a Resume runs it on, a restart recovers it again)
+                        rt.lock().pause_persisted = false;
+                        super::log_line(format!("[CONVERTER] Job {} could not be recorded as paused after its recovery: {}", rt.manifest().id(), stable_failure(&e, "operation-failed")));
+                    }
+                }
+                // (a clip its recovery finished is kept in the converted index now, not at the next job's end;
+                // still recovering until the recovery run ends: a Resume meanwhile is told to try again)
+                self.flush_converted_index();
+                return;
+            }
+            rt.lock().startup_recovering = false;
+            self.queue_snapshot(rt, true);
+        }
         let me = self.clone();
         let rt2 = rt.clone();
         let body = move || {
