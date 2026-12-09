@@ -62,7 +62,7 @@ pub(super) fn sole_landing(root: &Path, rel: &str) -> io::Result<bool> {
 struct Unconfirmed(io::Error);
 impl std::fmt::Display for Unconfirmed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "The file names could not be verified after the move ({}). The item is held for inspection.", self.0)
+        write!(f, "Manager couldn't confirm the file names after the move ({}). The item stays in the Recycle Bin untouched.", self.0)
     }
 }
 impl std::error::Error for Unconfirmed {}

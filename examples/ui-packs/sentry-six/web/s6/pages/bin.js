@@ -2,6 +2,7 @@ import { describeRows, deleteVerification, restoreItem, restoreResult } from '/w
 import { ownedRender, scope } from '../core.js';
 import { esc, act, sheet } from '../core.js';
 import { binNote, expiresIn } from '../bin.js';
+import { binView } from '../binView.js';
 import { createSelection, longPress } from '../selection.js';
 import { plural, dayLabel, timeLabel, dayKey, size } from '../format.js';
 import { icon } from '../icons.js';
@@ -127,7 +128,10 @@ async function renderPage(el, ctx) {
       if (!groups.has(group)) groups.set(group, []);
       groups.get(group).push(i);
     }
-    el.innerHTML = `<div class="toolbar"><span class="grow"></span>${selecting ? `<button data-all>Select all</button><b>${selection.count().toLocaleString()} selected</b>` : ''}${admin ? `<button data-select>${selecting ? 'Done' : 'Select'}</button>` : ''}</div>${items.length || progress || outcome ? `<section class="card"><div class="number">${plural(items.length, 'item')} · ${size(total)}</div><p>File sizes are shown before deletion. Available space is measured separately.</p>${admin ? `<div class="row"><button data-restore-all ${busy ? 'disabled' : ''}>Restore all</button><button class="danger" data-empty ${busy ? 'disabled' : ''}>Empty Recycle Bin</button></div>` : ''}${progress ? `<div role="status" aria-live="polite"><p>${progress.action === 'restore' ? 'Restoring' : 'Deleting'} ${progress.at.toLocaleString()} of ${progress.total.toLocaleString()}…</p><progress value="${progress.at - 1}" max="${progress.total.toLocaleString()}"></progress></div>` : outcome ? `<p role="status">${esc(outcome)}</p>` : ''}</section>` : '<div class="empty"><h2>The Recycle Bin is empty</h2><p>Footage moved here can be restored until it is deleted permanently.</p></div>'}<div class="segments bin-segments">${[
+    // nothing left to select: leave selection mode with the last item
+    if (!items.length && selecting) { selecting = false; selection.clear(); }
+    const view = binView({ count: items.length, visible: visible.length, reason, busy: !!progress });
+    el.innerHTML = `${view.toolbar ? `<div class="toolbar"><span class="grow"></span>${selecting ? `<button data-all>Select all</button><b>${selection.count().toLocaleString()} selected</b>` : ''}${admin && items.length ? `<button data-select>${selecting ? 'Done' : 'Select'}</button>` : ''}</div>` : ''}${view.summary ? `<section class="card"><div class="number">${plural(items.length, 'item')} · ${size(total)}</div><p>File sizes are shown before deletion. Available space is measured separately.</p>${admin ? `<div class="row"><button data-restore-all ${busy ? 'disabled' : ''}>Restore all</button><button class="danger" data-empty ${busy ? 'disabled' : ''}>Empty Recycle Bin</button></div>` : ''}${progress ? `<div role="status" aria-live="polite"><p>${progress.action === 'restore' ? 'Restoring' : 'Deleting'} ${progress.at.toLocaleString()} of ${progress.total.toLocaleString()}…</p><progress value="${progress.at - 1}" max="${progress.total.toLocaleString()}"></progress></div>` : outcome ? `<p role="status">${esc(outcome)}</p>` : ''}</section>` : `<div class="empty"><h2>The Recycle Bin is empty</h2>${outcome ? `<p role="status">${esc(outcome)}</p>` : `<p>Footage you remove lands here. You can restore it until it is deleted for good.</p><p>${esc(binNote(policy))}</p>`}</div>`}${view.filters ? `<div class="segments bin-segments">${[
       ['', 'All'],
       ['manual', 'Moved by you'],
       ['policy', 'Cleanup rules'],
@@ -137,7 +141,7 @@ async function renderPage(el, ctx) {
         ([r, l]) =>
           `<button data-reason="${r}" class="${reason === r ? 'active' : ''}">${r === 'manual' || r === 'policy' ? `<span class="desktop-label">${l}</span><span class="phone-label">${r === 'manual' ? 'By you' : 'Rules'}</span>` : l}</button>`,
       )
-      .join('')}</div><p>${esc(binNote(policy))}</p>${[...groups]
+      .join('')}</div><p>${esc(binNote(policy))}</p>` : ''}${view.noMatch ? '<div class="empty"><p>Nothing here for this filter.</p></div>' : ''}${[...groups]
       .map(
         ([g, rows]) =>
           `<h3>${esc(g)}</h3><section class="card">${rows
