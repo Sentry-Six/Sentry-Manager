@@ -78,4 +78,10 @@ original clips, and the exported video is made new.
   `EXPORT_ENCODER=cpu` always uses the CPU. The job says when the GPU made it.
 - The finished file is kept on the server for **a day** (the 10 newest at
   most), in `data/exports`, then removed. Download it before then.
+- A video takes about twice its own size on the disk with the server's data
+  folder while it is made: its clips, then the joined video beside them (a
+  half-hour grid is about 600 MB, so 1.2 GB). Separate files per camera take
+  their own total and one camera more. An export that can't fit stops as
+  early as that is certain, and says how much is free and, once a minute of
+  it is made, about how much it needs. Nothing unfinished is left behind.
 - No sound: Tesla's cameras record none.

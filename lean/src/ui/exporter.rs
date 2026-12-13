@@ -41,6 +41,12 @@ const KEEP_MS: f64 = 24.0 * 3600.0 * 1000.0;
 const KEEP_FILES: usize = 10;
 /// Finished, failed, cancelled and expired exports listed at most (the newest)
 const KEEP_LISTED: usize = 50;
+/// This much of a video is rendered before its size is judged against the disk's room.
+const ROOM_CHECK_SECONDS: f64 = 60.0;
+/// What the time not rendered yet takes at the least, of the size so far: the
+/// encoders keep the quality, so parked or dark minutes are far smaller than a
+/// drive by day. Only an export that can't fit even so is stopped early.
+const ROOM_LEAST: f64 = 0.1;
 /// How long reading one camera file's picture size may take
 const PROBE_LIMIT: Duration = Duration::from_secs(20);
 pub const GPU_ENCODERS: [&str; 3] = ["h264_nvenc", "h264_qsv", "h264_vaapi"];
@@ -347,6 +353,52 @@ pub fn mb(b: u64) -> String {
     } else {
         format!("{} MB", js::number_string(js::round(b / 1e6).max(1.0)))
     }
+}
+
+/// What an export stopped by a full disk answers inside the exporter; room_error words it for people.
+const NO_ROOM: &str = "no room on the disk";
+
+/// A write error here: NO_ROOM when the disk (or its quota) is full.
+fn io_error(e: std::io::Error) -> String {
+    if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+        NO_ROOM.into()
+    } else {
+        e.to_string()
+    }
+}
+
+/// Whether ffmpeg stopped because dir's disk is full: it says so in any of its
+/// lines, or (some of its messages name only what came of it) nothing is left.
+fn stopped_by_full_disk(stderr: &str, dir: &Path) -> bool {
+    stderr.contains("No space left on device") || stderr.contains("Disk quota exceeded") || crate::can::util::free_bytes(dir).is_some_and(|f| f < 256.0 * 1024.0)
+}
+
+/// The room an export takes on the disk at its fullest, from the part made so
+/// far: `bytes` for `seconds` of this video's `total`, `later` videos of the
+/// same length still to come after it, and the time not made yet taking `share`
+/// of the rate so far. Each video is there twice while it is joined.
+fn room_taken(bytes: f64, seconds: f64, total: f64, later: f64, share: f64) -> f64 {
+    let rate = bytes / seconds * share;
+    let video = bytes + rate * (total - seconds).max(0.0);
+    if later > 0.0 {
+        // this one and all but the last are finished files by then
+        (video + (later + 1.0) * rate * total).max(2.0 * video)
+    } else {
+        2.0 * video
+    }
+}
+
+/// NO_ROOM (or "NO_ROOM:<bytes it takes>") in plain words; free: what the disk has once the unfinished videos are gone.
+fn room_error(e: &str, free: Option<f64>) -> String {
+    let need = e.strip_prefix(NO_ROOM).and_then(|r| r.strip_prefix(':')).and_then(|n| n.parse::<f64>().ok());
+    let free = free.map(|f| mb(f as u64));
+    let what = match (need, free) {
+        (Some(n), Some(f)) => format!("not enough room on the disk with the server's data folder. This export needs about {} there while it is made, and {f} is free", mb(n as u64)),
+        (Some(n), None) => format!("not enough room on the disk with the server's data folder. This export needs about {} there while it is made", mb(n as u64)),
+        (None, Some(f)) => format!("the disk with the server's data folder is full ({f} free now that the unfinished video is gone). A video needs about twice its own size there while it is made"),
+        (None, None) => "the disk with the server's data folder is full. A video needs about twice its own size there while it is made".into(),
+    };
+    format!("{what}. Free some space there, or choose a shorter stretch.")
 }
 
 fn now_ms() -> f64 {
@@ -793,13 +845,21 @@ impl Exporter {
         if g.cancel {
             return Err("cancelled".into());
         }
+        if stopped_by_full_disk(&err, cwd) {
+            return Err(NO_ROOM.into());
+        }
         let last = err.trim().split('\n').last().unwrap_or("").to_string();
         Err(if last.is_empty() { format!("ffmpeg exited with {}", status.code().map_or("null".into(), |c| c.to_string())) } else { last })
     }
 
     fn render_parts(&self, x: &Shared, layout: &Layout, work: &Path, enc: &str, notes: &mut Vec<String>) -> Result<Vec<String>, String> {
         let mut parts = Vec::new();
-        let n = x.lock().unwrap().req.clips.len();
+        let (n, mut total, later, finished) = {
+            let g = x.lock().unwrap();
+            // (an "each" export: the cameras after this one, and the videos already there)
+            (g.req.clips.len(), g.req.seconds, (g.passes - 1.0 - g.files.len() as f64).max(0.0), g.files.iter().map(|f| f.bytes as f64).sum::<f64>())
+        };
+        let (mut made_bytes, mut made_seconds) = (0.0, 0.0);
         for i in 0..n {
             if x.lock().unwrap().cancel {
                 return Err("cancelled".into());
@@ -834,6 +894,7 @@ impl Exporter {
             if !each && !layout.cams.iter().any(|c| clip.file(c).is_some()) {
                 notes.push(format!("the clip at {} could not be read (left out)", wall_at(&clip.key, 0.0, self.clock24()).chars().skip(11).collect::<String>()));
                 x.lock().unwrap().done_seconds += clip.to - clip.from;
+                total -= clip.to - clip.from;
                 continue;
             }
             let speeds = match (privacy, &speed_file) {
@@ -842,8 +903,17 @@ impl Exporter {
             };
             let ass_name = format!("part-{i}.ass");
             let out_name = format!("part-{i}.mp4");
-            std::fs::write(work.join(&ass_name), overlay_ass(&clip, speeds.as_deref(), &units, self.clock24(), layout.w, layout.h, layout)).map_err(|e| e.to_string())?;
+            std::fs::write(work.join(&ass_name), overlay_ass(&clip, speeds.as_deref(), &units, self.clock24(), layout.w, layout.h, layout)).map_err(io_error)?;
             self.ffmpeg(x, &part_args(&clip, layout, &ass_name, &out_name, enc), work, clip.to - clip.from)?;
+            // the rest won't fit: say so now, not after the whole render
+            made_bytes += std::fs::metadata(work.join(&out_name)).map_or(0.0, |m| m.len() as f64);
+            made_seconds += clip.to - clip.from;
+            if made_seconds >= ROOM_CHECK_SECONDS {
+                let more = room_taken(made_bytes, made_seconds, total, later, ROOM_LEAST) - made_bytes;
+                if crate::can::util::free_bytes(work).is_some_and(|free| free < more) {
+                    return Err(format!("{NO_ROOM}:{}", (finished + room_taken(made_bytes, made_seconds, total, later, 1.0)).round()));
+                }
+            }
             parts.push(out_name);
         }
         Ok(parts)
@@ -886,7 +956,8 @@ impl Exporter {
         let parts = match self.render_parts(x, &layout, dir, enc, notes) {
             Ok(p) => p,
             Err(e) => {
-                if x.lock().unwrap().cancel || enc == "libx264" {
+                // (a full disk is not the GPU's fault: no second render, and the GPU stays chosen)
+                if x.lock().unwrap().cancel || enc == "libx264" || e.starts_with(NO_ROOM) {
                     return Err(e);
                 }
                 self.ctx.log(Level::Warn, "export", &format!("Export {id}: the GPU encoder ({enc}) failed ({e}); rendering on the CPU"));
@@ -909,7 +980,7 @@ impl Exporter {
         if parts.is_empty() {
             return Ok(None);
         }
-        std::fs::write(dir.join("parts.txt"), parts.iter().map(|p| format!("file '{p}'")).collect::<Vec<_>>().join("\n")).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("parts.txt"), parts.iter().map(|p| format!("file '{p}'")).collect::<Vec<_>>().join("\n")).map_err(io_error)?;
         let job_id = x.lock().unwrap().job_id.clone();
         self.ctx.job_update(&job_id, json!({ "detail": "Joining the clips…" }));
         let privacy = x.lock().unwrap().req.privacy;
@@ -936,7 +1007,7 @@ impl Exporter {
         let work = self.cfg.dir.join(format!("{id}.work"));
         let res = (|| -> Result<(), String> {
             self.ctx.job_update(&job_id, json!({ "status": "running", "detail": "Starting…" }));
-            std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&work).map_err(io_error)?;
             let (clips, camera, name) = {
                 let g = x.lock().unwrap();
                 (g.req.clips.clone(), g.req.camera.clone(), g.name.clone())
@@ -957,7 +1028,7 @@ impl Exporter {
                     x.lock().unwrap().req.clips = clips.clone();
                     self.ctx.job_update(&job_id, json!({ "detail": format!("{} ({} of {})…", cam_name(cam), k + 1, cams.len()) }));
                     let dir = work.join(cam);
-                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    std::fs::create_dir_all(&dir).map_err(io_error)?;
                     let mut cam_notes = Vec::new();
                     let made = self.render_one(x, &clips, cam, &dir, &mut enc, &mut cam_notes)?;
                     let fresh: Vec<String> = cam_notes.into_iter().filter(|n| !notes.contains(n)).collect();
@@ -967,7 +1038,9 @@ impl Exporter {
                         continue;
                     };
                     let path = self.cfg.dir.join(format!("{id}-{cam}.mp4"));
-                    std::fs::rename(&made, &path).map_err(|e| e.to_string())?;
+                    std::fs::rename(&made, &path).map_err(io_error)?;
+                    // (its clips are joined: their room goes to the next camera)
+                    let _ = std::fs::remove_dir_all(&dir);
                     let bytes = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
                     x.lock().unwrap().files.push(CamFile { camera: cam.clone(), name: cam_file_name(&name, cam), path, bytes });
                 }
@@ -982,7 +1055,7 @@ impl Exporter {
                     return Err("none of these clips could be read".into());
                 };
                 let file = x.lock().unwrap().file.clone();
-                std::fs::rename(&made, &file).map_err(|e| e.to_string())?;
+                std::fs::rename(&made, &file).map_err(io_error)?;
                 std::fs::metadata(&file).map_err(|e| e.to_string())?.len()
             };
             let mut g = x.lock().unwrap();
@@ -1002,11 +1075,16 @@ impl Exporter {
             Ok(())
         })();
         if let Err(e) = res {
+            {
+                // (the cameras an "each" export had made before it stopped)
+                let mut g = x.lock().unwrap();
+                remove_files(&g);
+                g.files.clear();
+            }
+            let _ = std::fs::remove_dir_all(&work);
+            let e = if e.starts_with(NO_ROOM) { room_error(&e, crate::can::util::free_bytes(&self.cfg.dir)) } else { e };
             let mut g = x.lock().unwrap();
             g.finished_at = Some(now_ms());
-            // (the cameras an "each" export had made before it stopped)
-            remove_files(&g);
-            g.files.clear();
             if g.cancel {
                 g.state = "cancelled".into();
                 self.ctx.job_finish(&job_id, json!({ "status": "cancelled", "detail": "Cancelled." }));
@@ -1164,6 +1242,28 @@ mod tests {
         assert!(normalize(&json!({ "clips": four(45), "camera": "each" })).is_ok());
         assert!(refused(json!({ "clips": four(46), "camera": "each" })).contains("up to 45 minutes for 4 cameras"));
         assert!(normalize(&json!({ "clips": four(46), "camera": "grid" })).is_ok(), "the grid keeps its 60 minutes");
+    }
+
+    #[test]
+    fn a_full_disk_is_said_in_plain_words() {
+        for errno in [libc::ENOSPC, libc::EDQUOT] {
+            assert_eq!(io_error(std::io::Error::from_raw_os_error(errno)), NO_ROOM);
+        }
+        assert!(io_error(std::io::Error::from_raw_os_error(libc::EACCES)).contains("ermission denied"));
+        let dir = std::env::temp_dir();
+        assert!(stopped_by_full_disk("[out#0/mp4 @ 0x1] Error closing file: No space left on device\nConversion failed!", &dir), "whatever line it is in");
+        assert!(!stopped_by_full_disk("Invalid data found when processing input", &dir));
+        // a minute made 20 MB of a ten-minute video: 200 MB of clips, and the joined one beside them
+        assert_eq!(room_taken(20e6, 60.0, 600.0, 0.0, 1.0).round(), 400e6);
+        assert_eq!(room_taken(200e6, 600.0, 600.0, 0.0, ROOM_LEAST).round(), 400e6, "all made: known, not guessed");
+        // six cameras: five finished ones, and the last one twice
+        assert_eq!(room_taken(20e6, 60.0, 600.0, 5.0, 1.0).round(), 1400e6);
+        // a bright first minute of a half hour that is dark after it is not stopped with 600 MB free
+        assert!(room_taken(20e6, 60.0, 1800.0, 0.0, ROOM_LEAST) < 600e6);
+        let full = room_error(NO_ROOM, Some(12e6));
+        assert!(full.contains("data folder is full (12 MB free") && !full.contains("os error") && full.ends_with("stretch."), "{full}");
+        let short = room_error(&format!("{NO_ROOM}:1200000000"), Some(300e6));
+        assert!(short.contains("needs about 1.2 GB there while it is made, and 300 MB is free."), "{short}");
     }
 
     #[test]

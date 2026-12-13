@@ -24,16 +24,40 @@ test('a saved copy of minutes already in Recent does not play them again', async
   assert.deepEqual(marked.map((c) => c.key), ['2026-12-12_20-09-00']);
 });
 
-test('the copy with more cameras is played, and keeps the event of the other', async () => {
+test('the copy with more cameras is played, under the name and event of the saved one', async () => {
   const { inOrder } = await load();
   const at = Date.UTC(2026, 11, 12, 20, 9, 30);
   for (const order of [0, 1]) {
     const two = [clip(9, 'recent', 4), clip(9, 'saved', 2, at)];
     const [c, ...rest] = inOrder(order ? two.reverse() : two);
     assert.equal(rest.length, 0);
-    assert.equal(c.rec, 'recent');
+    assert.equal(c.files.front, 'recent/9-front');
+    assert.equal(Object.keys(c.files).length, 4);
+    assert.equal(c.rec, 'saved');
     assert.equal(c.eventAt, at);
   }
+});
+
+test('an empty or cut-short copy is never played in place of a good one', async () => {
+  const { inOrder } = await load();
+  const at = Date.UTC(2026, 11, 12, 20, 9, 30);
+  const sized = (c, n) => ({ ...c, bytes: Object.fromEntries(Object.keys(c.files).map((k) => [k, n])) });
+  for (const bad of [0, 4e6]) for (const order of [0, 1]) {
+    const two = [sized(clip(9, 'saved', 4, at), bad), sized(clip(9, 'recent', 4), 40e6)];
+    const [c] = inOrder(order ? two.reverse() : two);
+    assert.equal(c.files.front, 'recent/9-front', `${bad} bytes, order ${order}`);
+    assert.equal(c.bytes.front, 40e6);
+    assert.equal(c.eventAt, at);
+  }
+});
+
+test('two events in one minute are both marked', async () => {
+  const { inOrder, eventsOf } = await load();
+  const [a, b] = [10, 40].map((s) => Date.UTC(2026, 11, 12, 20, 9, s));
+  const [c] = inOrder([clip(9, 'sentry', 4, a), clip(9, 'recent'), clip(9, 'saved', 4, b)]);
+  assert.deepEqual(eventsOf(c), [a, b]);
+  assert.deepEqual(eventsOf(clip(9, 'saved', 4, a)), [a], 'a recording on its own');
+  assert.deepEqual(eventsOf(clip(9, 'recent')), []);
 });
 
 test('every viewer that joins a day uses it', () => {

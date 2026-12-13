@@ -42,9 +42,10 @@ function clipsOf(detail) {
     const m = FILE.exec(f.rel || f.path || '');
     if (!m) continue;
     const key = m[1];
-    if (!by.has(key)) by.set(key, { key, at: stampMs(key), cams: {}, codecs: {}, rec: detail });
+    if (!by.has(key)) by.set(key, { key, at: stampMs(key), cams: {}, codecs: {}, bytes: {}, rec: detail, eventAt: stampMs(detail.eventAt) });
     const c = by.get(key);
     c.cams[m[2].toLowerCase()] = f.path;
+    c.bytes[m[2].toLowerCase()] = f.size;
     c.codecs[m[2].toLowerCase()] = f.codec || null;
   }
   return [...by.values()].sort((a, b) => a.at - b.at);
@@ -426,16 +427,17 @@ export default {
         clips = clipsOf(d);
         await loadDayList(day);
       }
+      durations = clips.map((c, k) => (clips[k + 1] ? Math.min(60, Math.max(1, (clips[k + 1].at - c.at) / 1000)) : 60));
       events = [];
       // (every recording's: a minute two of them hold is in the playlist once)
       for (const rec of recs) {
         const at = stampMs(rec.eventAt);
-        if (!fin(at)) continue;
+        // (an event whose clips are gone has no place here)
+        if (!fin(at) || !clipsOf(rec).length) continue;
         let ci = -1;
         clips.forEach((c, k) => { if (c.at <= at) ci = k; });
-        if (ci >= 0) events.push({ clip: ci, offset: (at - clips[ci].at) / 1000, why: rec.event?.reason || '' });
+        if (ci >= 0) events.push({ clip: ci, offset: Math.min(durations[ci], (at - clips[ci].at) / 1000), why: rec.event?.reason || '' });
       }
-      durations = clips.map((c, k) => (clips[k + 1] ? Math.min(60, Math.max(1, (clips[k + 1].at - c.at) / 1000)) : 60));
       return clips.length > 0;
     }
 

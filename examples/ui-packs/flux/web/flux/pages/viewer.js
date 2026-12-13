@@ -9,7 +9,7 @@ import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
 import { syncTo, readyTogether, clipAhead } from '/web/camSync.js';
-import { inOrder } from '/web/playlist.js';
+import { inOrder, eventsOf } from '/web/playlist.js';
 import { TimeChart, C } from '../charts.js';
 import { split, seg, wireSeg, empty } from '../ui.js';
 import '/web/units.js';
@@ -42,8 +42,9 @@ function segmentsOf(detail) {
     const m = CLIP_RE.exec(f.rel);
     if (!m) continue;
     const key = m[1];
-    if (!by.has(key)) by.set(key, { key, at: keyTime(key), files: {}, rec: detail.id, recLabel: detail.start, category: detail.category, eventAt: textTime(detail.eventAt), dur: null });
+    if (!by.has(key)) by.set(key, { key, at: keyTime(key), files: {}, bytes: {}, rec: detail.id, recLabel: detail.start, category: detail.category, eventAt: textTime(detail.eventAt), dur: null });
     by.get(key).files[m[2].toLowerCase()] = f.path;
+    by.get(key).bytes[m[2].toLowerCase()] = f.size;
   }
   return [...by.values()].sort((a, b) => a.key.localeCompare(b.key));
 }
@@ -271,9 +272,10 @@ export default {
       denseBar();
       $('#vw-tl-segs').innerHTML = st.segs.map((s, i) => {
         let mark = '';
-        if (s.eventAt && s.at && s.eventAt >= s.at && s.eventAt < s.at + durOf(s) * 1000 + 30000) {
-          const p = Math.min(100, ((s.eventAt - s.at) / 1000 / durOf(s)) * 100);
-          mark = `<i class="tl-event" style="left:${p.toFixed(1)}%" title="Event"></i>`;
+        for (const ev of eventsOf(s)) {
+          if (!s.at || ev < s.at || ev >= s.at + durOf(s) * 1000 + 30000) continue;
+          const p = Math.min(100, ((ev - s.at) / 1000 / durOf(s)) * 100);
+          mark += `<i class="tl-event" style="left:${p.toFixed(1)}%" title="Event"></i>`;
         }
         return `<span class="tl-seg cat-${esc(s.category)}${i === st.idx ? ' on' : ''}" style="width:${((durOf(s) / T) * 100).toFixed(3)}%" title="${esc(s.key)}">${mark}</span>`;
       }).join('');

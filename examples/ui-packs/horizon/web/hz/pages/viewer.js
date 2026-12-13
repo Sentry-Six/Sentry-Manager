@@ -10,7 +10,7 @@ import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
 import { syncTo, readyTogether, clipAhead } from '/web/camSync.js';
-import { inOrder } from '/web/playlist.js';
+import { inOrder, eventsOf } from '/web/playlist.js';
 import '/web/units.js';
 
 // mph or km/h: the one choice of every page (web/units.js); the car data under the
@@ -32,8 +32,9 @@ function clipsOf(d) {
   for (const f of d.files || []) {
     const m = FILE_RE.exec(f.rel);
     if (!m) continue;
-    if (!by.has(m[1])) by.set(m[1], { key: m[1], at: utc(m[1]), files: {}, rec: d.id, cat: d.category, eventAt: utc(d.eventAt), len: null });
+    if (!by.has(m[1])) by.set(m[1], { key: m[1], at: utc(m[1]), files: {}, bytes: {}, rec: d.id, cat: d.category, eventAt: utc(d.eventAt), len: null });
     by.get(m[1]).files[m[2].toLowerCase()] = f.path;
+    by.get(m[1]).bytes[m[2].toLowerCase()] = f.size;
   }
   return [...by.values()].sort((a, b) => a.key.localeCompare(b.key));
 }
@@ -248,7 +249,7 @@ export default {
       denseBar();
       $('#vw-tlc').innerHTML = st.clips.map((c, i) => {
         let mark = '';
-        if (c.eventAt && c.at && c.eventAt >= c.at && c.eventAt < c.at + lenOf(c) * 1000 + 30000) mark = `<i class="tl-ev" style="left:${Math.min(100, ((c.eventAt - c.at) / 1000 / lenOf(c)) * 100).toFixed(1)}%"></i>`;
+        for (const ev of eventsOf(c)) if (c.at && ev >= c.at && ev < c.at + lenOf(c) * 1000 + 30000) mark += `<i class="tl-ev" style="left:${Math.min(100, ((ev - c.at) / 1000 / lenOf(c)) * 100).toFixed(1)}%"></i>`;
         return `<span class="tl-c c-${h(c.cat)}${i === st.i ? ' on' : ''}" style="width:${((lenOf(c) / T) * 100).toFixed(3)}%">${mark}</span>`;
       }).join('');
       drawSpeed();
