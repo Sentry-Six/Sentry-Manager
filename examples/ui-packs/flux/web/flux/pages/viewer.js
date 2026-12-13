@@ -9,6 +9,7 @@ import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
 import { syncTo, readyTogether, clipAhead } from '/web/camSync.js';
+import { inOrder } from '/web/playlist.js';
 import { TimeChart, C } from '../charts.js';
 import { split, seg, wireSeg, empty } from '../ui.js';
 import '/web/units.js';
@@ -237,7 +238,7 @@ export default {
         st.title = `${dayTitle(date)} · whole day`;
         $('#vw-sub').textContent = `${recs.length} recordings played in order`;
       }
-      st.segs = recs.flatMap(segmentsOf);
+      st.segs = inOrder(recs.flatMap(segmentsOf));
       return { pickList, recId, day };
     }
 

@@ -10,6 +10,7 @@ import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
 import { syncTo, readyTogether, clipAhead } from '/web/camSync.js';
+import { inOrder } from '/web/playlist.js';
 import '/web/units.js';
 
 // mph or km/h: the one choice of every page (web/units.js); the car data under the
@@ -219,7 +220,7 @@ export default {
         $('#vw-title').textContent = 'Whole day';
         $('#vw-sub').textContent = `${dayName(day, true)} · ${recs.length} recordings in order`;
       }
-      st.clips = recs.flatMap(clipsOf);
+      st.clips = inOrder(recs.flatMap(clipsOf));
       return { list, recId, day };
     }
     function drawPick({ list, recId, day }) {

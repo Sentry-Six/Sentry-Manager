@@ -13,6 +13,7 @@ import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
 import { syncTo, readyTogether, clipAhead } from '/web/camSync.js';
+import { inOrder } from '/web/playlist.js';
 import '/web/units.js';
 
 // mph or km/h: the one choice of every page (web/units.js); the car data under the
@@ -403,13 +404,14 @@ export default {
 
     async function setup() {
       let target = params[1] || null;
+      let recs = [];
       if (!params[0] || params[0] !== v.id) target = null;
       if (target === 'day') {
         day = params[2];
         recId = null;
         await loadDayList(day);
-        const details = await pool(dayRecs, 6, (r) => detail(r.id));
-        clips = details.filter(Boolean).flatMap(clipsOf).sort((a, b) => a.at - b.at);
+        recs = (await pool(dayRecs, 6, (r) => detail(r.id))).filter(Boolean);
+        clips = inOrder(recs.flatMap(clipsOf));
       } else {
         if (!target) {
           // the newest recording
@@ -420,15 +422,17 @@ export default {
         const d = await detail(target);
         recId = d.id;
         day = d.day;
+        recs = [d];
         clips = clipsOf(d);
         await loadDayList(day);
       }
       events = [];
-      for (const rec of new Set(clips.map((c) => c.rec))) {
+      // (every recording's: a minute two of them hold is in the playlist once)
+      for (const rec of recs) {
         const at = stampMs(rec.eventAt);
         if (!fin(at)) continue;
         let ci = -1;
-        clips.forEach((c, k) => { if (c.rec === rec && c.at <= at) ci = k; });
+        clips.forEach((c, k) => { if (c.at <= at) ci = k; });
         if (ci >= 0) events.push({ clip: ci, offset: (at - clips[ci].at) / 1000, why: rec.event?.reason || '' });
       }
       durations = clips.map((c, k) => (clips[k + 1] ? Math.min(60, Math.max(1, (clips[k + 1].at - c.at) / 1000)) : 60));
