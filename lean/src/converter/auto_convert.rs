@@ -284,6 +284,8 @@ pub struct AutoOptions {
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     pub hour_of: Arc<dyn Fn(i64) -> i64 + Send + Sync>,
     pub is_busy: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// what is_busy is about, for status.blocked: { why: 'benchmark' } or { why: 'busy', sourceRoot, state }
+    pub busy_with: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
     pub tick_ms: u64,
     /// false: no ticks of its own (tests call tick; configure ticks before it answers)
     pub timer: bool,
@@ -309,6 +311,7 @@ impl AutoOptions {
                 Local.timestamp_millis_opt(ms).single().map(|t| t.hour() as i64).unwrap_or(0)
             }),
             is_busy: Arc::new(|| false),
+            busy_with: None,
             tick_ms: 30_000,
             timer: true,
             on_change: None,
@@ -341,6 +344,10 @@ pub struct Auto {
     st: Mutex<Inner>,
     ticking: Mutex<()>,
     sweep_abort: Mutex<Option<Arc<AtomicBool>>>,
+    /// what kept allocate() from starting a job, for this tick's status.blocked
+    in_the_way: Mutex<Option<Value>>,
+    /// checkNow()'s checks begun so far
+    checks: std::sync::atomic::AtomicU64,
     /// set when one of its jobs ended: the timer ticks at once instead of at its next interval
     wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
@@ -364,7 +371,7 @@ impl Auto {
             "activeSource": null, "round": [], "sources": {}, "pending": {}, "active": {},
             "heldManual": [], "handledManual": []
         });
-        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), timer: None }), ticking: Mutex::new(()), sweep_abort: Mutex::new(None), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
+        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), timer: None }), ticking: Mutex::new(()), sweep_abort: Mutex::new(None), in_the_way: Mutex::new(None), checks: Default::default(), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -478,18 +485,31 @@ impl Auto {
         std::fs::metadata(super::owned::resolve(&p)).is_ok_and(|m| m.is_file() && m.len() > 0)
     }
 
-    fn sweep(&self, config: &Value) -> Result<i64, String> {
+    /// The clips new since the last check, and those held back (hold_discovered).
+    fn sweep(&self, config: &Value) -> Result<(i64, i64), String> {
         self.load_index(config);
         let key = setup_key(config);
         let abort = Arc::new(AtomicBool::new(false));
         *self.sweep_abort.lock().unwrap() = Some(abort.clone());
         let mut new_files = 0;
+        let mut held = 0;
+        let in_place = config["outputMode"] == "replace";
         let r = (self.o.scanner)(config, &abort, &mut |d: Value| {
             let known = self.lock().indexes.get(&key).is_some_and(|ix| Self::known_in(ix, &d, Some(config)));
             if known {
                 return true;
             }
             if self.o.hold_discovered.as_ref().is_some_and(|h| h(config, &d)) {
+                if d["kind"] != "asset" {
+                    held += 1;
+                }
+                return true;
+            }
+            // (an event's own files stay as they are in place: no job for those alone)
+            if in_place && d["kind"] == "asset" {
+                if let Some(ix) = self.lock().indexes.get_mut(&key) {
+                    Self::remember(ix, d["relativePath"].as_str().unwrap_or(""), d["sourceBytes"].clone(), d["mtimeMs"].clone());
+                }
                 return true;
             }
             if Self::destination_exists(config, &d) {
@@ -509,7 +529,7 @@ impl Auto {
         }
         r?;
         self.save_index(&key);
-        Ok(new_files)
+        Ok((new_files, held))
     }
 
     fn record_finished_job(&self, job: &Value) {
@@ -773,6 +793,26 @@ impl Auto {
         s.status["sources"][root] = cur;
     }
 
+    /// status.blocked: why no check or job starts now ({ why, ... }; no key when nothing is in the way).
+    fn set_blocked(&self, why: Option<Value>) {
+        {
+            let mut s = self.lock();
+            let m = s.status.as_object_mut().unwrap();
+            if m.get("blocked") == why.as_ref() {
+                return;
+            }
+            match why {
+                Some(w) => m.insert("blocked".into(), w),
+                None => m.shift_remove("blocked"),
+            };
+        }
+        self.changed();
+    }
+
+    fn busy_with(&self) -> Value {
+        self.o.busy_with.as_ref().map(|f| f()).filter(Value::is_object).unwrap_or_else(|| json!({ "why": "busy" }))
+    }
+
     fn sweep_round(&self) {
         {
             let mut s = self.lock();
@@ -801,9 +841,9 @@ impl Auto {
             };
             self.lock().status["activeSource"] = json!(root);
             self.changed();
-            let (new_files, error) = match self.sweep(&config) {
-                Ok(n) => (Some(n), None),
-                Err(e) => (None, Some(e)),
+            let (new_files, held, error) = match self.sweep(&config) {
+                Ok((n, h)) => (Some(n), h, None),
+                Err(e) => (None, 0, Some(e)),
             };
             let now = (self.o.now)();
             let mut s = self.lock();
@@ -813,6 +853,13 @@ impl Auto {
                 s.status["error"] = json!(e);
             }
             Self::note_source(&mut s, &root, json!({ "lastCheckAt": now, "lastNewFiles": new_files, "error": error }));
+            // (clips Sentry USB is still copying, so a check that starts nothing says why)
+            if let Some(o) = s.status["sources"][&root].as_object_mut() {
+                o.shift_remove("heldFiles");
+                if held > 0 {
+                    o.insert("heldFiles".into(), json!(held));
+                }
+            }
             if new_files.unwrap_or(0) > 0 {
                 s.status["pending"][&root] = json!(new_files);
             } else {
@@ -838,7 +885,10 @@ impl Auto {
                 self.changed();
                 true
             }
-            Err(e) if e.is("JOB_ACTIVE") => false,
+            Err(e) if e.is("JOB_ACTIVE") => {
+                *self.in_the_way.lock().unwrap_or_else(|p| p.into_inner()) = Some(self.busy_with());
+                false
+            }
             Err(e) => {
                 {
                     let mut s = self.lock();
@@ -923,6 +973,9 @@ impl Auto {
                 self.changed();
             }
         }
+        if active_roots.is_empty() && !waiting.is_empty() && waiting.iter().all(|r| plan.get(r).is_none_or(Vec::is_empty)) {
+            *self.in_the_way.lock().unwrap_or_else(|p| p.into_inner()) = Some(json!({ "why": "devices", "sourceRoots": waiting }));
+        }
         for root in &waiting {
             let Some(lanes) = plan.get(root).filter(|l| !l.is_empty()) else { continue };
             let (enabled, config) = {
@@ -946,11 +999,22 @@ impl Auto {
         let inside = self.inside_window_at(time);
         self.hold_manual_jobs(inside);
         self.follow_active_jobs(inside)?;
-        if self.lock().settings["enabled"] != true || !inside {
+        if self.lock().settings["enabled"] != true {
+            self.set_blocked(None);
+            return Ok(());
+        }
+        if !inside {
+            let off_peak = self.lock().settings["window"]["follow"] == "off-peak";
+            self.set_blocked(Some(json!({ "why": if off_peak { "off-peak" } else { "window" } })));
             return Ok(());
         }
         if (self.o.is_busy)() {
+            self.set_blocked(Some(self.busy_with()));
             return Ok(());
+        }
+        // (nothing in the way of the check now; "devices" stands until allocate() has looked)
+        if self.lock().status.get("blocked").is_some_and(|b| b["why"] != "devices") {
+            self.set_blocked(None);
         }
         let round_left = {
             let mut s = self.lock();
@@ -978,7 +1042,11 @@ impl Auto {
                 s.status["nextCheckAt"] = json!(n);
             }
         }
-        self.allocate()
+        *self.in_the_way.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let done = self.allocate();
+        let why = self.in_the_way.lock().unwrap_or_else(|p| p.into_inner()).take();
+        self.set_blocked(why);
+        done
     }
 
     /// tick(): one at a time; a caller while one runs waits for it
@@ -1306,14 +1374,25 @@ impl Auto {
         Ok(self.get_state())
     }
 
-    /// checkNow()
+    /// checkNow(): a check of its own, after the one running now (if any) has ended; asked
+    /// several times meanwhile, one check answers them all
     pub fn check_now(&self) -> Value {
+        let begun = self.checks.load(Ordering::SeqCst);
+        let guard = self.ticking.lock().unwrap_or_else(|p| p.into_inner());
+        if self.checks.load(Ordering::SeqCst) != begun {
+            drop(guard);
+            return self.get_state();
+        }
+        self.checks.fetch_add(1, Ordering::SeqCst);
         {
             let mut s = self.lock();
             s.status["nextCheckAt"] = Value::Null;
             s.status["round"] = json!([]);
         }
-        self.tick();
+        if let Err(e) = self.tick_once() {
+            self.lock().status["error"] = json!(e);
+        }
+        drop(guard);
         self.get_state()
     }
 

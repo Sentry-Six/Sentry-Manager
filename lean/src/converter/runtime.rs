@@ -97,7 +97,12 @@ impl Bench {
 
 /// hasActiveJob({ manualOnly })
 pub fn has_active_job(service: &Service, manual_only: bool) -> bool {
-    service.list_summaries().unwrap_or_default().iter().any(|j| {
+    active_job(service, manual_only).is_some()
+}
+
+/// The first job that is not finished (its summary).
+fn active_job(service: &Service, manual_only: bool) -> Option<Value> {
+    service.list_summaries().unwrap_or_default().into_iter().find(|j| {
         !["completed", "failed", "cancelled"].contains(&j["state"].as_str().unwrap_or(""))
             && !(j["state"] == "paused" && j["recovery"]["action"] == "manual-intervention")
             && !(manual_only && (j["autoConvert"] == true || j["config"]["autoConvert"] == true))
@@ -217,6 +222,12 @@ impl Converter {
         let mut ao = super::auto_convert::AutoOptions::new(Arc::new(service.clone()), super::auto_convert::real_scanner(), o.data_path.join("converter-auto"));
         let (s3, b3) = (service.clone(), bench.clone());
         ao.is_busy = Arc::new(move || b3.active() || has_active_job(&s3, true));
+        let (s5, b5) = (service.clone(), bench.clone());
+        ao.busy_with = Some(Arc::new(move || match active_job(&s5, true) {
+            _ if b5.active() => json!({ "why": "benchmark" }),
+            Some(j) => json!({ "why": "busy", "sourceRoot": j["config"]["sourceRoot"], "state": j["state"] }),
+            None => json!({ "why": "busy" }),
+        }));
         ao.devices = Some(auto_devices(devices.clone()));
         let h3 = held.clone();
         ao.hold_discovered = Some(Arc::new(move |c: &Value, d: &Value| h3(c, d)));

@@ -19,6 +19,7 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 ### Improved
 
+- The Encoder page says why automatic conversion isn't starting, also after Check now: clips held back while Sentry USB is copying, its hours, off-peak electricity, another conversion, a speed test or no device free. Before, it said nothing. Event thumbnails alone no longer start an empty conversion.
 - Setting up an export is easier: the panel shows the time the player is at, the start and end move by a second or five without jumping over gaps between drives, and it says when a stretch skips one. In Horizon the stretch shows on the timeline, Go to jumps to its start or end, the playback bar shows the time of day, and the clip list follows the playing clip.
 - The app is now called Sentry Manager everywhere, and its main interface is called Sentry. A server that uses the old Sentry Six interface moves to Sentry by itself, with the same look and settings. The example Docker Compose and TrueNAS files now name the container sentry-manager; an existing install keeps its own name and data.
 - A big conversion job keeps its clip list on disk instead of in memory: a 40,000-clip job peaks at about 108 MB instead of about 300 MB, and the Encoder page refreshes faster.
@@ -33,6 +34,7 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 ### Fixed
 
+- Conversion no longer stops when the car drives off in the middle of a Sentry USB transfer. Clips from that transfer on, sometimes every newer clip, were held back until the next archive. They now convert once the transfer is given up, and clips already held back convert at the next check.
 - An export that runs out of room on the server's disk says so in plain words, with how much is free, instead of No space left on device (os error 28). A long one that can't fit stops early and says about how much it needs. It no longer starts over on the CPU or leaves later exports off the GPU, and separate files per camera need less room while they are made.
 - A whole day in Horizon, Flux and Aurora plays each minute once and in order. Minutes the car keeps both in Recent and in a Saved or Sentry event were in the list twice, so in Horizon and Flux the day, and an export of it, jumped back and played them again.
 - Sentry USB: Checksums recorded now counts the checksums a conversion writes for the originals it replaces, so a car with auto-convert no longer shows 0 clips today. The Last archive line no longer shows a finished time while the archive is still in progress.

@@ -289,7 +289,11 @@ Manager reads it to:
 
 - **leave arriving clips alone:** while the state is `transferring`, the clips
   from `first_clip` to `last_clip` (by name) are still arriving, so nothing in
-  that range is flagged as missing or converted yet;
+  that range is flagged as missing or converted yet. When the last file is not a
+  clip (an event's `event.json`, `event.mp4` or `thumb.png`), that is every clip
+  from the first on. Past `give_up_unix` (a day after the start when there is
+  none) they convert as usual, except a file that changed in the last 10
+  minutes;
 - **say "waiting for Sentry USB":** still `transferring` after `give_up_unix`
   means the car drove off or the Pi lost its connection. The days in that
   range get the **Waiting for Sentry USB** tag instead of a missing-footage

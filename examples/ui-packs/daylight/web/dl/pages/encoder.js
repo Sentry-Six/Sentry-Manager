@@ -5,6 +5,7 @@
 import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
+import { autoWhy, checkedNow } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { api, esc, enc, icon, bytes, plural, pct, duration, meter, chip, emptyState, details, kv, confirmDialog, modal, toast, fail, busy, invoke, store, ago, fin, liveDraw, hourOpts, clockPref } from '../core.js';
 import { state, vehicle, setVehicle, vehiclePicker, vehicleById } from '../state.js';
@@ -278,6 +279,7 @@ async function overview(ctx) {
     return `<div class="card" id="auto"><div class="row-between"><div><h2>Automatic conversion</h2><p class="muted" style="margin-top:6px">New footage is converted by itself, a little at a time.</p></div>
         <label class="switch"><input type="checkbox" id="auto-on"${on ? ' checked' : ''}${v ? '' : ' disabled'}><span>${v ? `For ${esc(v.name)}` : 'Add a vehicle first'}</span></label></div>
       <p class="small" style="margin-top:12px">${chip(s.enabled ? 'On' : 'Off', s.enabled ? 'good' : 'grey')} <span class="muted">${esc(statusLine)}</span></p>
+      ${on && autoWhy(auto, mine.sourceRoot, (r) => vehicleForRoot(r)?.name || '') ? `<p class="small" style="margin-top:6px">${esc(autoWhy(auto, mine.sourceRoot, (r) => vehicleForRoot(r)?.name || ''))}.</p>` : ''}
       ${others.length ? `<p class="muted small" style="margin-top:6px">Also converting automatically: ${esc(others.join(', '))}.</p>` : ''}
       ${st.error ? `<div class="note note-warn" style="margin-top:10px">${icon('alert')}<span>The last check didn’t work: ${esc(describe({ code: st.error }))}</span></div>` : ''}
       <details class="more"${autoOpen ? ' open' : ''} id="auto-more"><summary>Options</summary><div class="more-body"><form id="auto-form" class="form-grid">
@@ -405,7 +407,7 @@ async function overview(ctx) {
       form.onsubmit = (e) => { e.preventDefault(); saveAuto(view.querySelector('#auto-on').checked, e.submitter); };
       view.querySelector('#auto-on').onchange = (e) => saveAuto(e.target.checked, e.target);
       view.querySelector('#auto-check').onclick = (e) => busy(e.currentTarget, async () => {
-        try { auto = await invoke('checkAutoNow'); toast('Checking for new clips now.'); draw(); } catch (err) { toast(describe(err), { kind: 'bad' }); }
+        try { auto = await invoke('checkAutoNow'); toast(checkedNow(auto, auto.settings.configs.find((c) => vehicleForRoot(c.sourceRoot)?.id === vehicle()?.id)?.sourceRoot || footageOf(vehicle() || {}), (r) => vehicleForRoot(r)?.name || '')); draw(); } catch (err) { toast(describe(err), { kind: 'bad' }); }
       });
     }
   };

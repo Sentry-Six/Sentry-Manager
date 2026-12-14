@@ -3,6 +3,7 @@
 import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
+import { autoWhy, checkedNow, keepWhy } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { esc, api, invoke, state, current, sourceOf, bytes, rate, pct, num, dur, energy, watts, money, icon, toast, confirmDialog, busy, store, fin, plural, isoish, debounce, bus, CLIENT_ID, liveDraw } from '../core.js';
 import { split, seg, wireSeg, meter, chip, empty } from '../ui.js';
@@ -537,6 +538,8 @@ export default {
     });
 
     // ---------- automatic ----------
+    let readWhy = () => '';
+    const nameOfRoot = (root) => state.vehicles.find((x) => sourceOf(x) === root || x.root === root)?.name || '';
     function drawAuto() {
       const box = $('#enc-auto');
       if (!auto) { box.innerHTML = '<header class="card-h"><h2>Automatic conversion</h2></header><p class="muted small">Not available.</p>'; return; }
@@ -550,6 +553,9 @@ export default {
       const st = auto.status || {};
       const last = st.sources?.[src] || {};
       const status = st.checking ? 'checking for new clips…' : st.activeJobId ? `converting ${st.activeSource === src ? 'this vehicle' : 'another vehicle'}` : st.pausedForWindow ? 'paused outside the time window' : last.error ? `last check failed: ${last.error}` : Number.isSafeInteger(last.lastNewFiles) ? `${last.lastNewFiles} new clips at ${isoish(last.lastCheckAt)}` : '';
+      const whyNow = () => { const now = auto?.settings || {}; return now.enabled && (now.configs || []).some((c) => c.sourceRoot === src) ? autoWhy(auto, src, nameOfRoot) : ''; };
+      readWhy = whyNow;
+      const why = whyNow();
       box.innerHTML = `<header class="card-h"><h2>Automatic conversion</h2>${chip(on ? 'on' : 'off', on ? 'green' : '')}</header>
         <p class="small muted">Checks ${esc(veh?.name || 'the vehicle')}'s footage for new clips and converts them with the settings above.</p>
         <form id="auto-form" class="grid2">
@@ -562,6 +568,7 @@ export default {
           <label class="check span2"><input type="checkbox" name="keep"${s.keepRunning ? ' checked' : ''}> Keep running past the window until the job ends</label>
           <div class="row-actions span2"><button class="btn primary" type="submit">Save automatic</button><button class="btn" type="button" id="auto-now">${icon('refresh')}Check now</button></div>
         </form>
+        <p class="small" data-auto-why${why ? '' : ' hidden'}>${why ? `${esc(why)}.` : ''}</p>
         <p class="small faint">${esc(status)}${st.nextCheckAt ? ` · next check ${esc(isoish(st.nextCheckAt))}` : ''}${(s.configs || []).length ? ` · ${(s.configs || []).length} vehicle(s) set up` : ''}</p>`;
       const f = $('#auto-form');
       f.wmode.onchange = () => f.querySelectorAll('[data-w]').forEach((n) => { n.hidden = f.wmode.value !== 'hours'; });
@@ -590,7 +597,7 @@ export default {
       };
       $('#auto-now').onclick = (e) => busy(e.currentTarget, async () => {
         auto = unwrap(await invoke('checkAutoNow'));
-        toast('Checking for new clips…');
+        toast(checkedNow(auto, src, nameOfRoot));
         drawAuto();
       });
     }
@@ -764,6 +771,7 @@ export default {
     loadLog();
     logTimer = setInterval(() => { if (document.visibilityState === 'visible' && snap && ACTIVE.has(snap.state)) loadLog(); }, 4000);
     if (params.get('new')) $('#enc-form')?.scrollIntoView({ block: 'start' });
+    const stopWhy = keepWhy(() => $('#enc-auto [data-auto-why]'), async () => { auto = unwrap(await invoke('getAuto')); return readWhy(); });
     const cmdOff = bus.on('cmd', (cmd) => {
       if (cmd === 'converter:pause' && snap && RUNNING.has(snap.state)) jobAction('pause');
       if (cmd === 'converter:resume' && snap && !RUNNING.has(snap.state)) jobAction('resume');
@@ -773,6 +781,7 @@ export default {
       unmount() {
         alive = false;
         cmdOff();
+        stopWhy();
         clearTimeout(statsTimer);
         clearInterval(logTimer);
         es?.close();

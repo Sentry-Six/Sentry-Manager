@@ -5,6 +5,8 @@
       "build": "next",
       "title": "What's new, and big jobs that use far less memory",
       "changes": [
+        { "type": "fixed", "text": "Conversion no longer stops when the car drives off in the middle of a Sentry USB transfer. Clips from that transfer on, sometimes every newer clip, were held back until the next archive. They now convert once the transfer is given up, and clips already held back convert at the next check." },
+        { "type": "improved", "text": "The Encoder page says why automatic conversion isn't starting, also after Check now: clips held back while Sentry USB is copying, its hours, off-peak electricity, another conversion, a speed test or no device free. Before, it said nothing. Event thumbnails alone no longer start an empty conversion." },
         { "type": "new", "text": "Export can make each camera a video of its own: choose Each camera, separate files, and the panel gives one download per camera, each with the date, time and speed, instead of one grid." },
         { "type": "fixed", "text": "An export that runs out of room on the server's disk says so in plain words, with how much is free, instead of No space left on device (os error 28). A long one that can't fit stops early and says about how much it needs. It no longer starts over on the CPU or leaves later exports off the GPU, and separate files per camera need less room while they are made." },
         { "type": "fixed", "text": "A whole day in Horizon, Flux and Aurora plays each minute once and in order. Minutes the car keeps both in Recent and in a Saved or Sentry event were in the list twice, so in Horizon and Flux the day, and an export of it, jumped back and played them again." },

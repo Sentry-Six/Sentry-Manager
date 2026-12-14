@@ -357,6 +357,17 @@ fn auto_scenario(dir: &Path) -> Value {
     })
 }
 
+fn without_blocked(v: &mut Value) -> bool {
+    match v {
+        Value::Object(m) => {
+            let had = m.contains_key("lastNewFiles") && m.shift_remove("blocked").is_some();
+            m.values_mut().fold(had, |a, x| without_blocked(x) || a)
+        }
+        Value::Array(a) => a.iter_mut().fold(false, |h, x| without_blocked(x) || h),
+        _ => false,
+    }
+}
+
 #[test]
 fn automatic_conversion_decides_as_node_decides() {
     let d = tempdir().unwrap();
@@ -367,7 +378,13 @@ fn automatic_conversion_decides_as_node_decides() {
     if let Ok(p) = std::env::var("LEAN_PARITY_DUMP") {
         std::fs::write(p, theirs.to_string()).unwrap();
     }
-    let mine = run_auto(&auto_scenario(&rd), theirs["steps"].as_array().unwrap());
+    let mut mine = run_auto(&auto_scenario(&rd), theirs["steps"].as_array().unwrap());
+    // (why nothing starts, status.blocked, is told by this server only)
+    let mut told = 0;
+    for s in mine["steps"].as_array_mut().unwrap() {
+        told += usize::from(without_blocked(s));
+    }
+    assert!(told > 0, "the scenario is blocked somewhere");
     for (i, (a, b)) in mine["steps"].as_array().unwrap().iter().zip(theirs["steps"].as_array().unwrap()).enumerate() {
         if let Some(e) = diff(a, b, &format!("step {i} ({})", b["op"])) {
             panic!("{e}");

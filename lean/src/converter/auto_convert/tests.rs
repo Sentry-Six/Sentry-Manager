@@ -464,3 +464,60 @@ fn settings_that_cannot_be_saved_are_refused_and_never_used() {
     assert!(t.auto.set_concurrency(&json!(5), Some("/cars/c")).is_err());
     assert_eq!(t.auto.get_state()["settings"]["configs"][0]["concurrency"], 2, "the change not saved is not used");
 }
+
+/// One vehicle converted in place, over a list of clips and a list of held ones.
+fn in_place(dir: &Path, found: Vec<Value>, held: Arc<Mutex<Vec<String>>>, edit: impl FnOnce(&mut AutoOptions)) -> (Arc<Auto>, Arc<FakeService>) {
+    let s = Arc::new(FakeService::default());
+    let scan: Arc<Scanner> = Arc::new(move |_c: &Value, _a: &AtomicBool, out: &mut dyn FnMut(Value) -> bool| {
+        found.iter().all(|d| out(d.clone()));
+        Ok(())
+    });
+    let mut o = opts(s.clone(), scan, dir);
+    o.hold_discovered = Some(Arc::new(move |_c: &Value, d: &Value| held.lock().unwrap().iter().any(|h| d["relativePath"] == h.as_str())));
+    edit(&mut o);
+    (Auto::new(o), s)
+}
+
+#[test]
+fn held_clips_are_counted_and_convert_once_let_go_and_event_files_alone_start_no_job() {
+    let d = tempdir().unwrap();
+    let mut c = give_up_config(d.path());
+    c.as_object_mut().unwrap().shift_remove("autoConvert");
+    let root = c["sourceRoot"].as_str().unwrap().to_string();
+    let mut thumb = clip("SentryClips/e/thumb.png", 9);
+    thumb["kind"] = json!("asset");
+    let held = Arc::new(Mutex::new(vec!["RecentClips/a.mp4".to_string(), "RecentClips/b.mp4".to_string()]));
+    let (auto, s) = in_place(d.path(), vec![clip("RecentClips/a.mp4", 1), clip("RecentClips/b.mp4", 1), thumb], held.clone(), |_| {});
+    auto.configure(&json!({ "enabled": true, "intervalMinutes": 60, "window": null, "config": c })).unwrap();
+    let st = auto.check_now();
+    assert_eq!(s.started().len(), 0, "{st}");
+    assert_eq!(st["status"]["sources"][&root]["heldFiles"], 2);
+    assert_eq!(st["status"]["sources"][&root]["lastNewFiles"], 0);
+    assert_eq!(st["status"].get("blocked"), None);
+    held.lock().unwrap().clear();
+    let st = auto.check_now();
+    assert_eq!(s.started().len(), 1);
+    assert_eq!(st["status"]["sources"][&root]["lastNewFiles"], 2);
+    assert_eq!(st["status"]["sources"][&root].get("heldFiles"), None);
+}
+
+#[test]
+fn a_check_that_cannot_run_says_what_is_in_the_way() {
+    let d = tempdir().unwrap();
+    let c = give_up_config(d.path());
+    let (busy, cheap) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+    let (b, ch) = (busy.clone(), cheap.clone());
+    let (auto, s) = in_place(d.path(), vec![clip("RecentClips/a.mp4", 1)], Default::default(), |o| {
+        o.is_busy = Arc::new(move || b.load(Ordering::SeqCst));
+        o.busy_with = Some(Arc::new(|| json!({ "why": "busy", "sourceRoot": "/cars/x", "state": "paused" })));
+        o.is_cheap_now = Some(Arc::new(move |_| Some(ch.load(Ordering::SeqCst))));
+    });
+    auto.configure(&json!({ "enabled": true, "intervalMinutes": 60, "window": { "follow": "off-peak" }, "config": c })).unwrap();
+    assert_eq!(auto.check_now()["status"]["blocked"], json!({ "why": "off-peak" }));
+    cheap.store(true, Ordering::SeqCst);
+    assert_eq!(auto.check_now()["status"]["blocked"], json!({ "why": "busy", "sourceRoot": "/cars/x", "state": "paused" }));
+    assert_eq!(s.started().len(), 0);
+    busy.store(false, Ordering::SeqCst);
+    assert_eq!(auto.check_now()["status"].get("blocked"), None);
+    assert_eq!(s.started().len(), 1);
+}

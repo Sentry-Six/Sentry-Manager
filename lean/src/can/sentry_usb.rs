@@ -262,16 +262,13 @@ pub fn interpret(status: Option<&Status>, now_ms: f64) -> Now {
     let Some(s) = status else { return Now::default() };
     let transferring = s.state == "transferring";
     let t = s.transfer.as_ref();
-    let give_up = t.and_then(|t| t.give_up_unix);
+    let give_up = t.and_then(|t| t.give_up_unix.or_else(|| t.started_unix.or(s.written_unix).map(|x| x + crate::arrival::holds::GIVE_UP_S as i64)));
     let overdue = transferring && give_up.is_some_and(|g| now_ms / 1000.0 > g as f64);
     let mut range = None;
     if transferring {
         if let Some(t) = t {
-            let first = clip_name(&t.first_clip);
-            let last = clip_name(&t.last_clip).or(first.clone());
-            if let (Some(f), Some(l)) = (first, last) {
-                range = Some(if f <= l { (f, l) } else { (l, f) });
-            }
+            // (the same range the converter holds back)
+            range = crate::arrival::holds::range_of(t.first_clip.as_deref(), t.last_clip.as_deref());
         }
     }
     Now { transferring, overdue, range }
@@ -340,7 +337,15 @@ pub fn describe(s: &Status, now_ms: f64, zone: &str) -> (String, Option<String>,
         );
     } else if now.transferring {
         tone = "info";
-        let range = now.range.as_ref().map(|(f, l)| format!(" ({}–{})", clip_clock(f, zone, now_ms).unwrap_or_else(|| "null".into()), clip_clock(l, zone, now_ms).unwrap_or_else(|| "null".into()))).unwrap_or_default();
+        let range = now
+            .range
+            .as_ref()
+            .and_then(|(f, l)| {
+                let from = clip_clock(f, zone, now_ms)?;
+                // (an event's file last: no clip to name as the end)
+                Some(clip_clock(l, zone, now_ms).map_or_else(|| format!(" (from {from})"), |to| format!(" ({from}–{to})")))
+            })
+            .unwrap_or_default();
         let tt = t.clone().unwrap_or_default();
         summary = format!(
             "Sentry USB is copying {}{}{}{}. Those clips are not converted or reported missing until they are in.",

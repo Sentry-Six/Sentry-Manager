@@ -4,6 +4,7 @@
 import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
+import { autoWhy, checkedNow, keepWhy } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { h, ico, api, conv, app, car, carRoot, size, perSec, pc, fixed, count, span, stampFull, watt, wh, cash, ok, toast, ask, act, local, segs, onSegs, pill, bar, panelHead, bus, debounce, CLIENT, liveDraw } from '../core.js';
 import { dial, setDial, ring, setRing } from '../gauges.js';
@@ -532,6 +533,8 @@ export default {
     });
 
     // ---------- automatic ----------
+    let readWhy = () => '';
+    const nameOfRoot = (root) => app.vehicles.find((x) => carRoot(x) === root || x.root === root)?.name || '';
     function drawAuto() {
       const box = $('#e-auto');
       if (!auto) { box.innerHTML = `${panelHead(`${ico('refresh')}Automatic conversion`)}<p class="small dim">Not available.</p>`; return; }
@@ -545,6 +548,9 @@ export default {
       const as = auto.status || {};
       const last = as.sources?.[src] || {};
       const line = as.checking ? 'checking for new clips…' : as.activeJobId ? `converting ${as.activeSource === src ? 'this vehicle' : 'another vehicle'}` : as.pausedForWindow ? 'waiting for the time window' : last.error ? `last check failed: ${last.error}` : Number.isSafeInteger(last.lastNewFiles) ? `${last.lastNewFiles} new clips at ${stampFull(last.lastCheckAt)}` : '';
+      const whyNow = () => { const now = auto?.settings || {}; return now.enabled && (now.configs || []).some((c) => c.sourceRoot === src) ? autoWhy(auto, src, nameOfRoot) : ''; };
+      readWhy = whyNow;
+      const why = whyNow();
       box.innerHTML = `${panelHead(`${ico('refresh')}Automatic conversion`, pill(on ? 'on' : 'off', on ? 'grn' : ''))}
         <p class="small dim">Checks ${h(veh?.name || 'the vehicle')}'s footage for new clips and converts them with the tune-up sheet above.</p>
         <form id="e-autof" class="grid2" style="margin-top:10px">
@@ -557,6 +563,7 @@ export default {
           <label class="chk span-all"><input type="checkbox" name="keep"${s.keepRunning ? ' checked' : ''}> Keep running past the window until the job ends</label>
           <div class="row span-all"><button class="btn go" type="submit">Save automatic</button><button class="btn" type="button" id="e-autonow">${ico('refresh')}Check now</button></div>
         </form>
+        <p class="small" style="margin-top:8px" data-auto-why${why ? '' : ' hidden'}>${why ? `${h(why)}.` : ''}</p>
         <p class="small faint" style="margin-top:8px">${h(line)}${as.nextCheckAt ? ` · next check ${h(stampFull(as.nextCheckAt))}` : ''}${(s.configs || []).length ? ` · ${count((s.configs || []).length, 'vehicle')} set up` : ''}</p>`;
       const f = $('#e-autof');
       f.wmode.onchange = () => f.querySelectorAll('[data-w]').forEach((n) => { n.hidden = f.wmode.value !== 'hours'; });
@@ -575,7 +582,7 @@ export default {
           drawAuto();
         });
       };
-      $('#e-autonow').onclick = (e) => act(e.currentTarget, async () => { auto = must(await call('checkAutoNow')); toast('Checking for new clips…'); drawAuto(); });
+      $('#e-autonow').onclick = (e) => act(e.currentTarget, async () => { auto = must(await call('checkAutoNow')); toast(checkedNow(auto, src, nameOfRoot)); drawAuto(); });
     }
 
     // ---------- dyno run (benchmark) ----------
@@ -733,11 +740,13 @@ export default {
     loadLog();
     logTimer = setInterval(() => { if (document.visibilityState === 'visible' && snap && ACTIVE.has(snap.state)) loadLog(); }, 5000);
     if (params.get('new')) $('#e-form')?.scrollIntoView({ block: 'start' });
+    const stopWhy = keepWhy(() => $('#e-auto [data-auto-why]'), async () => { auto = must(await call('getAuto')); return readWhy(); });
 
     return {
       unmount() {
         alive = false;
         offRefresh();
+        stopWhy();
         clearTimeout(statsTimer);
         clearInterval(logTimer);
         es?.close();

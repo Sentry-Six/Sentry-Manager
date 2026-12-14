@@ -415,7 +415,8 @@ pub fn analyze(files: &Files, inp: &Input) -> Analysis {
     let mut days: BTreeMap<String, DayAcc> = BTreeMap::new();
     // Sentry USB is still copying this minute (its status file): not missing
     let pi = inp.sentry_usb.as_ref().filter(|p| p.first_s.is_finite());
-    let pi_last = pi.map(|p| p.last_s.filter(|x| x.is_finite()).unwrap_or(p.first_s));
+    // (no last clip to go by, an event's file being the Pi's last: every minute from the first on)
+    let pi_last = pi.map(|p| p.last_s.filter(|x| x.is_finite()).unwrap_or(f64::INFINITY));
     let pi_holds = |s: f64| pi.is_some_and(|p| s >= p.first_s - MIN && (p.overdue || s <= pi_last.unwrap() + MIN));
     let hold_pi = |days: &mut BTreeMap<String, DayAcc>, s: f64| {
         if s >= first_day_sec && now - s >= GRACE_S {

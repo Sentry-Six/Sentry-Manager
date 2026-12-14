@@ -2104,6 +2104,24 @@ function createFootageConverterController(options = {}) {
         renderAutoStatus();
     }
 
+    // What keeps new clips from converting now (status.blocked, and clips Sentry USB is still copying).
+    function autoBlocked(status, source, last) {
+        const b = status.blocked || {};
+        if (b.why === 'window') return message('autoBlockedWindow', 'Not converting now: outside the time window');
+        if (b.why === 'off-peak') return message('autoBlockedPeak', 'Not converting now: waiting for off-peak electricity');
+        if (b.why === 'benchmark') return message('autoBlockedBenchmark', 'Not converting now: a benchmark is running');
+        if (b.why === 'busy') {
+            return b.state === 'paused'
+                ? message('autoBlockedPaused', 'Not converting now: a paused conversion has to finish or be cancelled first')
+                : message('autoBlockedBusy', 'Not converting now: another conversion has to finish first');
+        }
+        if (b.why === 'devices' && b.sourceRoots?.includes(source)) return message('autoBlockedDevices', 'Not converting now: none of its devices is available');
+        if (Number.isSafeInteger(last.heldFiles) && last.heldFiles > 0) {
+            return message('autoHeld', '{count} clip(s) held back while Sentry USB is copying', { count: last.heldFiles });
+        }
+        return '';
+    }
+
     // Status line only (also refreshed with job updates, e.g. a pause).
     function renderAutoStatus() {
         const settings = autoState?.settings;
@@ -2142,6 +2160,8 @@ function createFootageConverterController(options = {}) {
             const parts = [];
             // this folder's own last check
             const last = status.sources?.[source] || {};
+            const why = autoBlocked(status, source, last);
+            if (why) parts.push(why);
             if (last.error) parts.push(message('autoError', 'Last check failed: {code}', { code: last.error }));
             else if (Number.isSafeInteger(last.lastNewFiles)) {
                 parts.push(last.lastNewFiles === 0
@@ -2149,7 +2169,7 @@ function createFootageConverterController(options = {}) {
                     : message('autoFoundNew', '{count} new clips found at {time}', { count: last.lastNewFiles, time: clockTime(last.lastCheckAt) }));
             }
             if (status.nextCheckAt) parts.push(message('autoNext', 'Next check {time}', { time: clockTime(status.nextCheckAt) }));
-            else parts.push(message('autoSoon', 'Checks shortly'));
+            else if (!why) parts.push(message('autoSoon', 'Checks shortly'));
             text = parts.join(' · ');
         }
         setText(elements.autoStatus, text);

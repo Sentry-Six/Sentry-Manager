@@ -5,6 +5,7 @@
 import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
+import { autoWhy, checkedNow, keepWhy } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import {
   $, $$, esc, icon, api, invoke, state, current, footageRoot, bytes, plural, pct, num, dur, when, ago, fin, ring, meter, toast,
@@ -339,6 +340,8 @@ export default {
     }
 
     // ---------- automatic conversion ----------
+    const whyNow = () => (auto?.settings?.enabled ? autoWhy(auto, footageRoot(veh()), nameOfRoot) : '');
+    const nameOfRoot = (root) => state.vehicles.find((x) => footageRoot(x) === root || x.root === root)?.name || '';
     function drawAuto() {
       const panel = $('#auto-panel', body);
       if (!auto) {
@@ -351,6 +354,7 @@ export default {
       const winMode = !w ? 'any' : w.follow === 'off-peak' ? 'offpeak' : 'hours';
       const name = (root) => state.vehicles.find((x) => footageRoot(x) === root || x.root === root)?.name || root;
       const hours = Array.from({ length: 24 }, (_, h) => h);
+      const autoNow = whyNow();
       panel.innerHTML = `<div class="panel-head"><h2>Automatic conversion</h2><span class="chip ${s.enabled ? 'green' : ''}">${s.enabled ? 'On' : 'Off'}</span></div>
         <p class="lead">New footage is converted by itself, with the settings above, for the vehicles you turn on here.</p>
         ${(s.configs || []).length ? `<ul class="list" style="margin-top:14px">${s.configs.map((c) => `<li class="attn"><div><b>${esc(name(c.sourceRoot))}</b><br><span class="muted small">${esc(CODEC[c.codec] || c.codec)} · ${esc(c.profileId)}${c.qualityLevel ? ` (${esc(c.qualityLevel)})` : ''} · ${c.outputMode === 'replace' ? 'replace originals' : 'separate folder'}${st.activeSource === c.sourceRoot ? ' · converting now' : ''}</span></div><button class="btn sm" type="button" data-auto-remove="${esc(c.sourceRoot)}">Remove</button></li>`).join('')}</ul>` : '<p class="muted small" style="margin-top:10px">No vehicle is converted automatically.</p>'}
@@ -362,6 +366,7 @@ export default {
           <label class="check full"><input type="checkbox" id="a-keep"${s.keepRunning ? ' checked' : ''}> Let a running conversion finish when the hours end</label>
         </div>
         <p class="muted small">${st.lastCheckAt ? `Last checked ${esc(ago(st.lastCheckAt))}${fin(st.lastNewFiles) ? `, ${plural(st.lastNewFiles, 'new clip')}` : ''}. ` : ''}${s.enabled && st.nextCheckAt ? `Next check ${esc(when(st.nextCheckAt))}.` : ''}${st.pausedForWindow ? ' Paused outside the hours.' : ''}${st.error ? ` <span style="color:var(--bad)">${esc(typeof st.error === 'string' ? st.error : explain(st.error))}</span>` : ''}</p>
+        <p class="small" data-auto-why${autoNow ? '' : ' hidden'}>${autoNow ? `${esc(autoNow)}.` : ''}</p>
         <div class="actions">
           <button class="btn" type="button" id="a-check"${s.enabled ? '' : ' disabled'}>${icon('refresh')} Check now</button>
           ${s.enabled ? '<button class="btn" type="button" id="a-off">Turn off</button>' : ''}
@@ -469,6 +474,7 @@ export default {
     drawLive();
     drawStart();
     drawAuto();
+    const stopWhy = keepWhy(() => (dead ? null : $('#auto-panel [data-auto-why]', body)), async () => { const r = await invoke('getAuto'); if (r.ok) auto = r.value; return whyNow(); });
     drawBench();
     pollStats();
 
@@ -565,7 +571,7 @@ export default {
       if (t.closest('#a-off')) { await setAuto(autoPayload({ enabled: false }), 'Automatic conversion is off.'); return; }
       if (t.closest('#a-check')) {
         const r = await invoke('checkAutoNow');
-        if (r.ok) { auto = r.value; drawAuto(); toast('Checking for new footage…'); } else toast(explain(r.error), 'bad');
+        if (r.ok) { auto = r.value; drawAuto(); toast(checkedNow(auto, footageRoot(veh()), nameOfRoot)); } else toast(explain(r.error), 'bad');
         return;
       }
       if (t.closest('#b-run')) { runBench(); return; }
@@ -684,6 +690,7 @@ export default {
         clearTimeout(statsTimer);
         stop();
         stopBench();
+        stopWhy();
       }
     };
   }
