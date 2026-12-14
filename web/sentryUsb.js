@@ -118,7 +118,7 @@ export function sentryUsbView(s, { timeZone, now = Date.now(), locale, h24 = fal
     const last = clip(t.lastClip, firstDay);
     const range = first && last && t.firstClip !== t.lastClip ? ` (from ${first} to ${last})` : first ? ` (${first})` : '';
     const got = arrivedOf(t);
-    const by = measuredFinish(t, got) ?? (fin(t.expectedFinishAt) ? t.expectedFinishAt : null);
+    const by = measuredFinish(t, got) ?? (fin(t.expectedFinishAt) && t.expectedFinishAt > now ? t.expectedFinishAt : null);
     text = `sending ${plural(t.files, 'clip')}${range}${got ? ` · ${got.files.toLocaleString('en-US')} of ${num(t.files).toLocaleString('en-US')} here (${got.pct}%)` : ''}${by != null ? ` · expected by ${when(by)}` : ''}`;
   } else if (s.state === 'waiting') {
     tone = 'wait';
@@ -198,8 +198,8 @@ export function sentryUsbView(s, { timeZone, now = Date.now(), locale, h24 = fal
 }
 
 // what of a transfer is on the share already (the server counts it): { files, bytes, fraction, pct }, or null
-// when the rest of the transfer should be in, at the speed clips are reaching the share now
-// (the server measures it over the last 10 min); null until it has, or when it stalled
+// when the rest of the transfer should be in, at its average speed since it started (the server
+// works it out); null in the first minute, until a clip has arrived, or after 10 min without one
 function measuredFinish(t, got) {
   const speed = Number(t?.arrived?.bytesPerSecond);
   const at = Number(t?.arrived?.countedAt);

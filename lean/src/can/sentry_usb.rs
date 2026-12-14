@@ -12,6 +12,7 @@ use super::util::{self, mtime_ms};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
 
 pub const DIR: &str = ".sentryusb";
@@ -37,6 +38,25 @@ pub fn speed_of(samples: &[(f64, u64)]) -> Option<f64> {
     }
     Some((b1 - b0) as f64 / ((t1 - t0) / 1000.0))
 }
+/// The bytes a second of a transfer since it started: `bytes` are those of the clips that reached
+/// the share since then. It needs no page open and survives a restart.
+/// None in the first minute, before a clip has arrived, or when the newest one arrived more than
+/// RATE_WINDOW_MS ago (the car left: the average would put the finish later and later).
+pub fn average_speed(started_ms: f64, newest_ms: f64, now_ms: f64, bytes: u64) -> Option<f64> {
+    let span = now_ms - started_ms;
+    (span >= RATE_MIN_SPAN_MS && bytes > 0 && now_ms - newest_ms <= RATE_WINDOW_MS).then(|| bytes as f64 / (span / 1000.0))
+}
+
+/// A clip of a transfer as last looked at: its size, and when it reached the share (its status
+/// change: a copy keeps the car's modification time).
+#[derive(Clone, Copy)]
+struct Clip {
+    size: u64,
+    at: f64,
+    looked: f64,
+}
+/// A clip this new when it was looked at may still be growing: it is looked at again.
+const CLIP_SETTLED_MS: f64 = 60_000.0;
 const IDLE_LOOK_MS: f64 = 5000.0;
 pub const DEFAULT_INTERVAL_S: i64 = 3480;
 const SNAP_MARGIN_S: i64 = 7 * 60;
@@ -748,7 +768,7 @@ pub struct SentryUsb {
     cache: Mutex<HashMap<String, Read>>,
     devices: Mutex<HashMap<String, Option<Device>>>,
     car_files: Mutex<HashMap<String, Option<CarFilesRead>>>,
-    arrived: Mutex<HashMap<String, (String, f64, Option<Value>, HashMap<PathBuf, u64>)>>,
+    arrived: Mutex<HashMap<String, (String, f64, Option<Value>, HashMap<PathBuf, Clip>)>>,
     /// per car: (transfer key, (when, bytes on the share) counts of the last RATE_WINDOW_MS)
     speeds: Mutex<HashMap<String, (String, std::collections::VecDeque<(f64, u64)>)>>,
     pub on_change: Box<dyn Fn(&str) + Send + Sync>,
@@ -971,7 +991,9 @@ impl SentryUsb {
                 }
             }
         }
-        let (mut files, mut bytes) = (0u64, 0u64);
+        let started = c.as_ref().and_then(|c| c.status.as_ref()).and_then(|s| s.transfer.as_ref()).and_then(|t| t.started_unix).map(|s| s as f64 * 1000.0);
+        let looked = (self.now)();
+        let (mut files, mut bytes, mut since, mut newest) = (0u64, 0u64, 0u64, 0f64);
         let mut seen = HashSet::new();
         for dir in dirs {
             for name in util::names(&dir).unwrap_or_default() {
@@ -983,19 +1005,24 @@ impl SentryUsb {
                     continue;
                 }
                 let f = dir.join(&name);
-                let size = match a.3.get(&f) {
-                    Some(s) => *s,
-                    None => match std::fs::metadata(&f) {
+                let clip = match a.3.get(&f) {
+                    Some(c) if c.looked - c.at >= CLIP_SETTLED_MS => *c,
+                    _ => match std::fs::metadata(&f) {
                         Ok(st) if st.is_file() => {
-                            a.3.insert(f.clone(), st.len());
-                            st.len()
+                            let c = Clip { size: st.len(), at: crate::scanner::ms_of(st.ctime(), st.ctime_nsec()), looked };
+                            a.3.insert(f.clone(), c);
+                            c
                         }
                         _ => continue,
                     },
                 };
                 seen.insert(f);
                 files += 1;
-                bytes += size;
+                bytes += clip.size;
+                if started.is_some_and(|s| clip.at >= s) {
+                    since += clip.size;
+                    newest = newest.max(clip.at);
+                }
             }
         }
         a.3.retain(|k, _| seen.contains(k));
@@ -1010,7 +1037,7 @@ impl SentryUsb {
             while s.1.front().is_some_and(|(t, _)| now - t > RATE_WINDOW_MS) {
                 s.1.pop_front();
             }
-            speed_of(s.1.make_contiguous())
+            started.and_then(|s| average_speed(s, newest, now, since)).or_else(|| speed_of(s.1.make_contiguous()))
         };
         let r = json!({ "files": files, "bytes": bytes, "countedAt": n(now), "bytesPerSecond": speed.map_or(Value::Null, n) });
         a.1 = (self.now)();
@@ -1081,6 +1108,50 @@ mod poll_tests {
         std::fs::write(root.join(DIR).join(FILE), format!("{{\"schema\":1,\"state\":\"{state}\"{pad}}}")).unwrap();
     }
 
+    // the first look at a transfer that has run for ten minutes has a speed already, made only of
+    // the clips that arrived since it started
+    #[test]
+    fn the_first_look_at_a_running_transfer_has_its_average_speed() {
+        let root = std::env::temp_dir().join(format!("sentry-usb-average-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let clips = root.join("RecentClips");
+        std::fs::create_dir_all(&clips).unwrap();
+        std::fs::create_dir_all(root.join(DIR)).unwrap();
+        std::fs::write(clips.join("2026-12-13_10-53-00-front.mp4"), vec![0u8; 9000]).unwrap();
+        let before = util::now_ms();
+        // (the start is a whole second: the clips of the transfer come after one)
+        let start = (before / 1000.0).floor() as i64 + 1;
+        while util::now_ms() < start as f64 * 1000.0 + 50.0 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::write(clips.join("2026-12-13_10-54-00-front.mp4"), vec![0u8; 6000]).unwrap();
+        std::fs::write(
+            root.join(DIR).join(FILE),
+            json!({ "schema": 1, "state": "transferring", "written_unix": start, "archive": { "result": "in_progress", "started_unix": start },
+                "transfer": { "started_unix": start, "files": 4, "bytes": 30000, "first_clip": "RecentClips/2026-12-13_10-53-00-front.mp4",
+                    "last_clip": "RecentClips/2026-12-13_10-56-00-front.mp4", "expected_finish_unix": start + 9000, "give_up_unix": start + 20000 } }).to_string(),
+        )
+        .unwrap();
+        let mut usb = SentryUsb::new(Arc::new(OneCar { root: root.clone(), healthy: std::sync::atomic::AtomicBool::new(true) }));
+        let now = start as f64 * 1000.0 + 600_000.0;
+        usb.now = Box::new(move || now);
+        usb.fresh("car1");
+        let a = usb.arrived("car1");
+        assert_eq!((a["files"].as_f64(), a["bytes"].as_f64()), (Some(2.0), Some(15000.0)), "{a}");
+        assert_eq!(a["bytesPerSecond"].as_f64(), Some(10.0), "{a}");
+        // a clip that was still growing when first seen is counted at its full size, however long
+        // until the next look
+        let seen = util::now_ms();
+        let mut usb = SentryUsb::new(Arc::new(OneCar { root: root.clone(), healthy: std::sync::atomic::AtomicBool::new(true) }));
+        usb.now = Box::new(move || seen);
+        usb.fresh("car1");
+        assert_eq!(usb.arrived("car1")["bytes"].as_f64(), Some(15000.0));
+        std::fs::write(clips.join("2026-12-13_10-54-00-front.mp4"), vec![0u8; 8000]).unwrap();
+        usb.now = Box::new(move || seen + 120_000.0);
+        assert_eq!(usb.arrived("car1")["bytes"].as_f64(), Some(17000.0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_minute_poll_sees_a_transfer_that_started_after_an_idle_read() {
         let root = std::env::temp_dir().join(format!("sentry-usb-poll-{}", std::process::id()));
@@ -1104,7 +1175,21 @@ mod poll_tests {
 
 #[cfg(test)]
 mod speed_tests {
-    use super::speed_of;
+    use super::{average_speed, speed_of};
+
+    #[test]
+    fn the_average_speed_counts_from_the_start_of_the_transfer() {
+        let start = 1_000_000.0;
+        // the first minute, and a transfer nothing has arrived of yet: none
+        assert_eq!(average_speed(start, start + 58_000.0, start + 59_000.0, 5_000_000), None);
+        assert_eq!(average_speed(start, 0.0, start + 120_000.0, 0), None);
+        // a start in the future (the Pi's clock is ahead): none
+        assert_eq!(average_speed(start, start, start - 60_000.0, 5_000_000), None);
+        // nothing new for over ten minutes: none; a shorter pause only slows the average
+        assert_eq!(average_speed(start, start + 100_000.0, start + 701_000.0, 5_000_000), None);
+        assert_eq!(average_speed(start, start + 100_000.0, start + 500_000.0, 5_000_000), Some(10_000.0));
+        assert_eq!(average_speed(start, start + 99_000.0, start + 100_000.0, 500_000_000), Some(5_000_000.0));
+    }
 
     #[test]
     fn the_speed_is_measured_over_the_counts_kept_and_dropped_when_it_stalls() {
