@@ -54,7 +54,7 @@ function hero(v) {
     ? `<p class="note bad" style="margin-top:14px">${icon('warn')} ${esc(s.lastError || 'The footage can’t be reached right now.')}${s.hint ? ` ${esc(s.hint)}` : ''}</p>`
     : s.writable === false ? '<p class="note warn" style="margin-top:14px">Read-only: footage can be watched, not converted or moved.</p>' : '';
   const line = inv.recordings !== undefined
-    ? `${plural(inv.recordings, 'recording')} · ${bytes(inv.bytes)} of footage${typeof inv.days === 'number' ? ` · ${plural(inv.days, 'day')}` : ''}${v.saved?.bytes ? ` · ${bytes(v.saved.bytes)} freed by conversions` : ''}${v.scanning ? ' · scanning now' : inv.scannedAt ? ` · checked ${ago(inv.scannedAt)}` : ''}`
+    ? `${plural(inv.recordings, 'recording')} · ${bytes(inv.bytes)} of footage${typeof inv.days === 'number' ? ` · ${plural(inv.days, 'day')}` : ''}${v.saved?.bytes ? ` · ${bytes(v.saved.bytes)} saved by conversions` : ''}${v.scanning ? ' · scanning now' : inv.scannedAt ? ` · checked ${ago(inv.scannedAt)}` : ''}`
     : v.scanning ? 'Looking through the footage for the first time…' : 'Not scanned yet.';
   return `<section class="sky-hero glass">
     <div>
@@ -235,7 +235,7 @@ export default {
       const savedN = state.vehicles.reduce((n, x) => n + (x.saved?.clips || 0), 0);
       el.innerHTML = `<div class="stat-grid">
         <div class="stat"><span class="stat-label">Recycle Bin</span><span class="stat-val">${bytes(v.binBytes)}</span><span class="muted tiny">${plural(v.binItems || 0, 'item')}</span></div>
-        <div class="stat"><span class="stat-label">Freed by conversions</span><span class="stat-val">${savedB ? bytes(savedB) : 'None yet'}</span><span class="muted tiny">${savedB ? `${plural(savedN, 'clip')} replaced${state.vehicles.length > 1 ? ' · all cars' : ''}` : 'counted as clips are replaced'}</span></div>
+        <div class="stat"><span class="stat-label">Saved by conversions</span><span class="stat-val">${savedB ? bytes(savedB) : 'None yet'}</span><span class="muted tiny">${savedB ? `${plural(savedN, 'clip')} replaced${state.vehicles.length > 1 ? ' · all cars' : ''}` : 'counted as clips are replaced'}</span></div>
         <div class="stat"><span class="stat-label">Days of footage</span><span class="stat-val">${typeof state.footageDays === 'number' ? state.footageDays.toLocaleString() : '—'}</span><span class="muted tiny">${state.vehicles.length > 1 ? 'any car' : v.inventory?.firstDay ? `since ${esc(dayTitle(v.inventory.firstDay))}` : 'recorded'}</span></div>
         ${(() => { const f = fullIn(v.storage); return `<div class="stat${f?.tone === 'bad' ? ' bad' : f?.tone === 'warn' ? ' warn' : ''}"><span class="stat-label">Full in</span><span class="stat-val">${esc(f ? f.short : '—')}</span><span class="muted tiny">${f ? (v.storage.capped ? 'policies delete old footage' : `at ${bytes(v.storage.perDay)} a day`) : 'not known yet'}</span></div>`; })()}
         <div class="stat"><span class="stat-label">Policy</span><span class="stat-val">${p?.enabled ? 'On' : 'Off'}</span><span class="muted tiny">${p?.enabled ? (keeps.length ? keeps.map(([c, d]) => `${esc(c)} ${d} d`).join(' · ') : 'keeps everything') : 'nothing is moved by itself'}</span></div></div>

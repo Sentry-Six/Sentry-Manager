@@ -230,6 +230,11 @@ impl Ops {
             if let Err(e) = power::backfill(&db, |job| month_of_job(&db, job)) {
                 ops.ctx.log("server", Level::Warn, &format!("Space saved by month was not filled in from the job history (tried again at the next start): {e}"));
             }
+            match power::mend_months(&db, |job| month_of_job(&db, job), |job| job_cleared_at(&db, job)) {
+                Ok(v) if !v.is_empty() => ops.ctx.log("server", Level::Info, "Space saved by month held more than the total of a vehicle started over: corrected"),
+                Ok(_) => {}
+                Err(e) => ops.ctx.log("server", Level::Warn, &format!("Space saved by month was not checked against the totals (tried again at the next start): {e}")),
+            }
             // (unread: each job's first snapshot reads the savings)
             if let Ok(seen) = power::seen_jobs(&db) {
                 *ops.seen.lock().unwrap() = seen;
@@ -523,6 +528,11 @@ impl Ops {
         snap["encoder"] = ctx.encoder_block(&snap, &energy);
         Ok(snap)
     }
+}
+
+/// When a converter job's history row was cleared; None: it was not.
+fn job_cleared_at(db: &rusqlite::Connection, job: &str) -> store::DbResult<Option<i64>> {
+    Ok(crate::core::db::one(db.query_row("SELECT cleared_at FROM jobs_cleared WHERE external_id = ?", [format!("converter:{job}")], |r| r.get(0)))?)
 }
 
 /// The month ('YYYY-MM', local time) a converter job finished in, from the

@@ -344,6 +344,63 @@ pub fn backfill(db: &Connection, month_of_job: impl Fn(&str) -> DbResult<Option<
     Ok(true)
 }
 
+/// Months that hold more than their vehicle's total are cut back to it; the vehicles mended. The
+/// first versions of `backfill` also counted the jobs from before a vehicle's total was started
+/// over (`reset` keeps them remembered), each in the month it finished in or, without a history
+/// row, the month of the backfill: they are taken out of there again, the oldest job first. A
+/// month that is the whole total, to the byte, is the one that stays. Where the history was
+/// cleared after the backfill (`cleared_at`: when a job's row was) it no longer says where a job
+/// went: from there on, the oldest months give up what is too much. Run at every start: it finds
+/// nothing to do once they agree.
+pub fn mend_months(db: &Connection, month_of_job: impl Fn(&str) -> DbResult<Option<String>>, cleared_at: impl Fn(&str) -> DbResult<Option<i64>>) -> DbResult<Vec<String>> {
+    let mut s = load(db)?;
+    let Some(since) = s["monthsSince"].as_f64().map(|t| t as i64) else { return Ok(Vec::new()) };
+    let filled = month_of(since);
+    let mut mended = Vec::new();
+    for vid in s["months"].as_object().unwrap().keys().cloned().collect::<Vec<_>>() {
+        if !s["vehicles"][&vid].is_object() || !s["months"][&vid].is_object() {
+            continue;
+        }
+        let over = |k: &str| (s["months"][&vid].as_object().unwrap().values().map(|x| f(&x[k])).sum::<f64>() - f(&s["vehicles"][&vid][k])).max(0.0);
+        let (mut over_b, mut over_c) = (over("bytes"), over("clips"));
+        if over_b <= 0.0 && over_c <= 0.0 {
+            continue;
+        }
+        let mut months: Vec<String> = s["months"][&vid].as_object().unwrap().keys().cloned().collect();
+        months.sort();
+        let mut cuts: Vec<(String, f64, f64)> = Vec::new();
+        let total = &s["vehicles"][&vid];
+        let whole = |m: &&String| ["bytes", "clips"].iter().all(|k| f(&total[k]) > 0.0 && f(&s["months"][&vid][m.as_str()][k]) == f(&total[k]));
+        if let Some(stays) = months.iter().rfind(whole).cloned() {
+            months.retain(|m| *m != stays);
+        } else {
+            // (the jobs are kept in the order they came)
+            for (id, j) in s["jobs"].as_object().unwrap().iter().filter(|(_, j)| j["vehicleId"] == json!(vid)) {
+                let month = match month_of_job(id)?.filter(|m| !m.is_empty()) {
+                    Some(m) => m,
+                    None if cleared_at(id)?.is_some_and(|t| t >= since) => break,
+                    None => filled.clone(),
+                };
+                cuts.push((month, f(&j["bytes"]), f(&j["clips"])));
+            }
+        }
+        cuts.extend(months.into_iter().map(|m| (m, f64::INFINITY, f64::INFINITY)));
+        for (month, bytes, clips) in cuts {
+            let Some(m) = s["months"][&vid].get_mut(&month).filter(|m| m.is_object()) else { continue };
+            let (b, c) = (bytes.min(over_b).min(f(&m["bytes"])).max(0.0), clips.min(over_c).min(f(&m["clips"])).max(0.0));
+            m["bytes"] = num(f(&m["bytes"]) - b);
+            m["clips"] = num(f(&m["clips"]) - c);
+            over_b -= b;
+            over_c -= c;
+        }
+        mended.push(vid);
+    }
+    if !mended.is_empty() {
+        store::set(db, KEY, &s)?;
+    }
+    Ok(mended)
+}
+
 /// One vehicle's savings by month, oldest first, the last `count` months (empty ones too).
 pub fn by_month(db: &Connection, vehicle: &str, count: f64, now_ms: i64) -> DbResult<Vec<Value>> {
     let s = load(db)?;
@@ -550,6 +607,53 @@ mod tests {
         assert_eq!(s["months"].get("car"), None, "a reset vehicle gets no months back");
         assert_eq!(s["months"]["van"]["2020-02"], json!({ "bytes": 300, "clips": 3 }), "only what the total has beyond the months");
         assert_eq!(sum("car", "bytes"), 0.0);
+    }
+
+    // months filled by the first backfill after a total was started over: the jobs from before it
+    // come out again, the ones since stay in their months
+    #[test]
+    fn months_holding_more_than_the_total_are_mended_once() {
+        let db = mem();
+        let since = chrono::Local.with_ymd_and_hms(2026, 11, 7, 12, 0, 0).unwrap().timestamp_millis();
+        let saved = json!({
+            "vehicles": { "chad": { "bytes": 201, "clips": 8 }, "car": { "bytes": 500, "clips": 5 }, "van": { "bytes": 0, "clips": 0 } },
+            "jobs": { "a": { "vehicleId": "chad", "bytes": 400, "clips": 15 }, "b": { "vehicleId": "car", "bytes": 500, "clips": 5 }, "c": { "vehicleId": "chad", "bytes": 10, "clips": 1 },
+                "d": { "vehicleId": "chad", "bytes": 201, "clips": 8 } },
+            "months": { "chad": { "2026-11": { "bytes": 410, "clips": 16 }, "2026-10": { "bytes": 201, "clips": 8 } }, "car": { "2026-10": { "bytes": 500, "clips": 5 } },
+                "van": { "2026-09": { "bytes": 70, "clips": 7 } }, "gone": { "2026-09": { "bytes": 1, "clips": 1 } } },
+            "monthsSince": since });
+        store::set(&db, "savings", &saved).unwrap();
+        // only the job since the reset is still in the history
+        let month = |id: &str| Ok((id == "d").then(|| "2026-10".to_string()));
+        let never = |_: &str| Ok(None);
+        let no_row = |_: &str| Ok(None);
+        assert_eq!(mend_months(&db, month, never).unwrap(), vec!["chad".to_string(), "van".to_string()]);
+        let s = load(&db).unwrap();
+        assert_eq!(s["months"]["chad"], json!({ "2026-11": { "bytes": 0, "clips": 0 }, "2026-10": { "bytes": 201, "clips": 8 } }));
+        assert_eq!(s["months"]["van"], json!({ "2026-09": { "bytes": 0, "clips": 0 } }), "no job says where: the months still end at the total");
+        for k in ["vehicles", "jobs", "monthsSince"] {
+            assert_eq!(s[k], saved[k], "{k} stays");
+        }
+        assert_eq!((&s["months"]["car"], &s["months"]["gone"]), (&saved["months"]["car"], &saved["months"]["gone"]));
+        assert!(mend_months(&db, month, never).unwrap().is_empty(), "nothing more to do");
+        // the month that is the whole total stays, also with the history gone
+        store::set(&db, "savings", &saved).unwrap();
+        mend_months(&db, no_row, |_| Ok(Some(since + 1))).unwrap();
+        assert_eq!(load(&db).unwrap()["months"]["chad"]["2026-10"], json!({ "bytes": 201, "clips": 8 }));
+        // no month is (5 of the old job's clips were counted since): by the jobs
+        let mut part = saved.clone();
+        part["vehicles"]["chad"] = json!({ "bytes": 251, "clips": 13 });
+        store::set(&db, "savings", &part).unwrap();
+        mend_months(&db, month, never).unwrap();
+        assert_eq!(load(&db).unwrap()["months"]["chad"], json!({ "2026-11": { "bytes": 50, "clips": 5 }, "2026-10": { "bytes": 201, "clips": 8 } }));
+        // and with the history cleared after the backfill: what was saved last stays
+        store::set(&db, "savings", &part).unwrap();
+        mend_months(&db, no_row, |_| Ok(Some(since + 1))).unwrap();
+        assert_eq!(load(&db).unwrap()["months"]["chad"], json!({ "2026-11": { "bytes": 251, "clips": 13 }, "2026-10": { "bytes": 0, "clips": 0 } }));
+        // a history that cannot be read changes nothing
+        store::set(&db, "savings", &part).unwrap();
+        assert!(mend_months(&db, |_| Err(rusqlite::Error::InvalidQuery.into()), never).is_err());
+        assert_eq!(load(&db).unwrap()["months"], saved["months"]);
     }
 
     // a job's savings go to the month it saved them in

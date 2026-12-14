@@ -270,13 +270,13 @@ export default {
       const savedTxt = (s) => (s?.bytes ? `${size(s.bytes)} · ${count(s.clips, 'clip')} replaced` : 'none yet');
       const all = app.vehicles.reduce((t, v) => ({ bytes: t.bytes + (v.saved?.bytes || 0), clips: t.clips + (v.saved?.clips || 0) }), { bytes: 0, clips: 0 });
       // and how many days of footage there are (any car's; one day once)
-      box.innerHTML = `<p class="small num">Freed by conversions: <b>${savedTxt(all)}</b> · Days of footage: <b>${ok(app.footageDays) ? count(app.footageDays, 'day') : '—'}</b></p>` + app.vehicles.map((v) => {
+      box.innerHTML = `<p class="small num">Saved by conversions: <b>${savedTxt(all)}</b> · Days of footage: <b>${ok(app.footageDays) ? count(app.footageDays, 'day') : '—'}</b></p>` + app.vehicles.map((v) => {
         const sh = v.share || {};
         const u = ok(sh.totalBytes) && sh.totalBytes ? (1 - sh.freeBytes / sh.totalBytes) * 100 : null;
         const cats = Object.entries(v.inventory?.byCategory || {}).map(([c, x]) => pill(`${c} ${x.recordings}`, c === 'Sentry' ? 'org' : c === 'Saved' ? 'grn' : 'cyan')).join('');
         return `<div class="carcard"><div class="row"><b>${h(v.name)}</b>${!sh.healthy ? pill('offline', 'red') : sh.writable === false ? pill('read-only', 'org') : pill('online', 'grn')}</div>
           ${bar(u, u > 95 ? 'red' : u > 85 ? 'org' : '')}
-          <p class="small dim num">${size(sh.freeBytes)} free of ${size(sh.totalBytes)} · ${size(v.inventory?.bytes)} of footage · ${ok(v.inventory?.days) ? count(v.inventory.days, 'day') : '— days'} · freed ${savedTxt(v.saved)}</p>
+          <p class="small dim num">${size(sh.freeBytes)} free of ${size(sh.totalBytes)} · ${size(v.inventory?.bytes)} of footage · ${ok(v.inventory?.days) ? count(v.inventory.days, 'day') : '— days'} · saved ${savedTxt(v.saved)}</p>
           ${(() => { const f = fullIn(v.storage); return f ? `<p class="small num ${f.tone === 'bad' ? 'badtx' : f.tone === 'warn' ? 'warm' : 'dim'}">${h(f.text)}</p>` : ''; })()}
           <div class="row">${cats}</div>
           <div data-savings-chart="${h(v.id)}"></div>

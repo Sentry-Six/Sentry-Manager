@@ -47,7 +47,8 @@ so you don't need Glances or another tool:
 **Saved by converting**, on every main page with each car: the space
 conversions won back in each of the last 12 months, as bars, with this
 month's and the total. Savings from before this chart are put in the month
-their conversion finished (from the job history).
+their conversion finished (from the job history). After a vehicle's total was
+started over, the months count from then too.
 
 It only measures while a page shows it or a conversion runs (and reads the
 network's byte counters once a day, so the data used lands on the right

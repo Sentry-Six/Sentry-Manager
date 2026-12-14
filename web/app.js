@@ -825,8 +825,8 @@
     const inventory = ndTile('Inventory', 'last discovered', ndBig(inv && fin(inv.bytes) ? size(inv.bytes) : '—', 'all categories')
       + ndKv([
         ['Recordings', inv ? Number(inv.recordings || 0).toLocaleString() : '—'],
-        ['Freed by conversions', savedText(v.saved)],
-        ...(all.length > 1 ? [['Freed, all vehicles', savedText(savedTotal(all))]] : []),
+        ['Saved by conversions', savedText(v.saved)],
+        ...(all.length > 1 ? [['Saved, all vehicles', savedText(savedTotal(all))]] : []),
         // days with any footage, and since when
         ['Days of footage', inv && fin(inv.days) ? `${inv.days.toLocaleString()}${inv.firstDay ? ` <span class="muted small">since ${esc(new Date(`${inv.firstDay}T12:00:00`).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }))}</span>` : ''}` : '—'],
         ...(all.length > 1 && fin(allDays) ? [['All vehicles, days', allDays.toLocaleString()]] : []),
