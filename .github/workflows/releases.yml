@@ -3,13 +3,19 @@ name: Releases
 # Run by hand only (Actions > Releases > Run workflow): makes the GitHub
 # Release of every published build in changelog.json that has none yet,
 # tagged build-N at the commit the build was made from (its "commit"), with
-# only that build's changes. It never changes or removes a release that is
-# there, and never builds or publishes an image. The Image workflow makes
+# only that build's changes. A release that is there is changed only with
+# "rewrite" ticked: its title and notes are written again from changelog.json.
+# It never removes one, and never builds or publishes an image. The Image workflow makes
 # each new build's release by itself; this is for the builds from before
 # that, and for one whose release failed.
 
 on:
   workflow_dispatch:
+    inputs:
+      rewrite:
+        description: Also write the title and notes of the releases that are there again, from changelog.json
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -38,16 +44,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          REWRITE: ${{ inputs.rewrite }}
         run: |
           node tools/changelog/changelog.js check
           # build number and commit of each published build, oldest first
           node -e 'for (const e of require("./changelog.json").builds.filter((e) => Number.isSafeInteger(e.build) && e.commit).reverse()) console.log(e.build, e.commit)' > builds.txt
           made=0
           while read -r n sha; do
-            if gh release view "build-$n" >/dev/null 2>&1; then echo "build-$n: there already"; continue; fi
+            there=false
+            if gh release view "build-$n" >/dev/null 2>&1; then
+              there=true
+              if [ "$REWRITE" != true ]; then echo "build-$n: there already"; continue; fi
+            fi
             if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then echo "::warning::build-$n: commit $sha is not in this repository"; continue; fi
             node tools/changelog/changelog.js release "$n" > release.json
             node -e 'const r = require("./release.json"); require("fs").writeFileSync("notes.md", r.body + "\n"); require("fs").writeFileSync("title.txt", r.title)'
+            if [ "$there" = true ]; then
+              gh release edit "build-$n" --title "$(cat title.txt)" --notes-file notes.md
+              echo "build-$n: written again"
+              continue
+            fi
             gh release create "build-$n" --target "$sha" --title "$(cat title.txt)" --notes-file notes.md --latest=false
             git fetch -q origin "refs/tags/build-$n:refs/tags/build-$n" || true
             echo "build-$n: made"

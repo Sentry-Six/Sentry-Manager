@@ -3,26 +3,99 @@
   "builds": [
     {
       "build": "next",
-      "title": "What's new, and big jobs that use far less memory",
+      "title": "A changelog per build",
+      "changes": [
+        { "type": "fixed", "text": "What's new, the Changelog and the list of what an update brings show each change under the build it came in. Builds 176 to 185 each listed everything since build 173 again." }
+      ]
+    },
+    {
+      "build": 185,
+      "date": "2026-12-14",
+      "commit": "f4507ad5980a81ed807e88ccc110b6f7b5d7dc24",
+      "title": "Space saved adds up",
       "changes": [
         { "type": "fixed", "text": "The monthly bars of space saved by converting match the total again. For a vehicle whose total had been started over, they also counted conversions from before that. The numbers already stored are corrected at the first start after updating." },
-        { "type": "improved", "text": "The space won back by converting is called saved instead of freed, in every interface, so it no longer reads like the free space on the drive." },
-        { "type": "fixed", "text": "The time a Sentry USB transfer is expected to finish, on the Footage page, now follows its average speed since it started, so it is right soon after the start and stays close to the Pi's own time. Before, it was the Pi's one guess made at the start, which counted clips already copied. The details show that guess beside it." },
+        { "type": "improved", "text": "The space won back by converting is called saved instead of freed, in every interface, so it no longer reads like the free space on the drive." }
+      ]
+    },
+    {
+      "build": 184,
+      "date": "2026-12-14",
+      "commit": "3f6174f6cab7e742c7579063b3edcfd27308acf2",
+      "title": "A better finish time for transfers",
+      "changes": [
+        { "type": "fixed", "text": "The time a Sentry USB transfer is expected to finish, on the Footage page, now follows its average speed since it started, so it is right soon after the start and stays close to the Pi's own time. Before, it was the Pi's one guess made at the start, which counted clips already copied. The details show that guess beside it." }
+      ]
+    },
+    {
+      "build": 183,
+      "date": "2026-12-14",
+      "commit": "7cc357429a55f850d7029b02b5ddaf1bf4a766c7",
+      "title": "Conversion no longer stops when the car leaves",
+      "changes": [
         { "type": "fixed", "text": "Conversion no longer stops when the car drives off in the middle of a Sentry USB transfer. Clips from that transfer on, sometimes every newer clip, were held back until the next archive. They now convert once the transfer is given up, and clips already held back convert at the next check." },
-        { "type": "improved", "text": "The Encoder page says why automatic conversion isn't starting, also after Check now: clips held back while Sentry USB is copying, its hours, off-peak electricity, another conversion, a speed test or no device free. Before, it said nothing. Event thumbnails alone no longer start an empty conversion." },
+        { "type": "improved", "text": "The Encoder page says why automatic conversion isn't starting, also after Check now: clips held back while Sentry USB is copying, its hours, off-peak electricity, another conversion, a speed test or no device free. Before, it said nothing. Event thumbnails alone no longer start an empty conversion." }
+      ]
+    },
+    {
+      "build": 182,
+      "date": "2026-12-13",
+      "commit": "6522c7f370ff952ce88785d0a05f5f43f2119a26",
+      "title": "Exports and a full disk",
+      "changes": [
+        { "type": "fixed", "text": "An export that runs out of room on the server's disk says so in plain words, with how much is free, instead of No space left on device (os error 28). A long one that can't fit stops early and says about how much it needs. It no longer starts over on the CPU or leaves later exports off the GPU, and separate files per camera need less room while they are made." }
+      ]
+    },
+    {
+      "build": 181,
+      "date": "2026-12-13",
+      "commit": "c31599d101ad32cef6f550874bebf194a144ca6c",
+      "title": "A whole day plays once",
+      "changes": [
+        { "type": "fixed", "text": "A whole day in Horizon, Flux and Aurora plays each minute once and in order. Minutes the car keeps both in Recent and in a Saved or Sentry event were in the list twice, so in Horizon and Flux the day, and an export of it, jumped back and played them again." }
+      ]
+    },
+    {
+      "build": 180,
+      "date": "2026-12-11",
+      "commit": "6e0dcf277aeb7fbcfedda67bb07843e5dc02136a",
+      "title": "Exports: a file per camera, and easier to set up",
+      "changes": [
         { "type": "new", "text": "Export can make each camera a video of its own: choose Each camera, separate files, and the panel gives one download per camera, each with the date, time and speed, instead of one grid." },
-        { "type": "fixed", "text": "An export that runs out of room on the server's disk says so in plain words, with how much is free, instead of No space left on device (os error 28). A long one that can't fit stops early and says about how much it needs. It no longer starts over on the CPU or leaves later exports off the GPU, and separate files per camera need less room while they are made." },
-        { "type": "fixed", "text": "A whole day in Horizon, Flux and Aurora plays each minute once and in order. Minutes the car keeps both in Recent and in a Saved or Sentry event were in the list twice, so in Horizon and Flux the day, and an export of it, jumped back and played them again." },
-        { "type": "improved", "text": "Setting up an export is easier: the panel shows the time the player is at, the start and end move by a second or five without jumping over gaps between drives, and it says when a stretch skips one. In Horizon the stretch shows on the timeline, Go to jumps to its start or end, the playback bar shows the time of day, and the clip list follows the playing clip." },
+        { "type": "improved", "text": "Setting up an export is easier: the panel shows the time the player is at, the start and end move by a second or five without jumping over gaps between drives, and it says when a stretch skips one. In Horizon the stretch shows on the timeline, Go to jumps to its start or end, the playback bar shows the time of day, and the clip list follows the playing clip." }
+      ]
+    },
+    {
+      "build": 179,
+      "date": "2026-12-07",
+      "commit": "b71b1267b3eeac3830769b8237df30d155e3b21b",
+      "title": "Home Assistant",
+      "changes": [
+        { "type": "new", "text": "Home Assistant through MQTT (Settings → Home Assistant): the server and each vehicle show up by themselves, with footage, shares, conversions, alerts as events, the update, Sentry USB and the car's data and location. Controls you allow work from Home Assistant: pause or resume conversions, automatic conversion, clips at once, scan, reconnect, health check." }
+      ]
+    },
+    {
+      "build": 177,
+      "date": "2026-12-07",
+      "commit": "7d765da1f3e3c7e6f462b733799903abc85f3e5c",
+      "title": "See what an update brings",
+      "changes": [
+        { "type": "new", "text": "While a newer build is out, Settings → Updates lists what it brings before you install it, read from that build's own changelog." }
+      ]
+    },
+    {
+      "build": 176,
+      "date": "2026-12-06",
+      "commit": "6f8721ad8ce93b2bd5f48658c6c67907b7ffdbbe",
+      "title": "What's new, and big jobs that use far less memory",
+      "changes": [
         { "type": "improved", "text": "The app is now called Sentry Manager everywhere, and its main interface is called Sentry. A server that uses the old Sentry Six interface moves to Sentry by itself, with the same look and settings. The example Docker Compose and TrueNAS files now name the container sentry-manager; an existing install keeps its own name and data." },
-        { "type": "security", "text": "HTTPS uses post-quantum key exchange (X25519MLKEM768) with browsers and devices that support it, for the page, nodes, Let's Encrypt and the app's own requests; older devices connect as before." },
         { "type": "security", "text": "A post-quantum (ML-DSA-65) certificate can be turned on in Settings → Security, beside the usual one: browsers that can check it (Chrome 150 and newer) get it, every other device keeps the usual certificate. It is off until you install its certificate authority on your devices." },
         { "type": "new", "text": "After an update, a What's new window lists what changed since you last looked. Settings → Updates has a Changelog link that opens it any time." },
-        { "type": "new", "text": "While a newer build is out, Settings → Updates lists what it brings before you install it, read from that build's own changelog." },
-        { "type": "new", "text": "Home Assistant through MQTT (Settings → Home Assistant): the server and each vehicle show up by themselves, with footage, shares, conversions, alerts as events, the update, Sentry USB and the car's data and location. Controls you allow work from Home Assistant: pause or resume conversions, automatic conversion, clips at once, scan, reconnect, health check." },
         { "type": "improved", "text": "A big conversion job keeps its clip list on disk instead of in memory: a 40,000-clip job peaks at about 108 MB instead of about 300 MB, and the Encoder page refreshes faster." },
         { "type": "improved", "text": "Update notices and the red critical-update bar no longer show an install command: they say which build is out and link to Settings → Updates, where the instructions are." },
         { "type": "fixed", "text": "Sentry USB: Checksums recorded now counts the checksums a conversion writes for the originals it replaces, so a car with auto-convert no longer shows 0 clips today. The Last archive line no longer shows a finished time while the archive is still in progress." },
+        { "type": "fixed", "text": "Sentry USB: a transfer's expected finish time now comes from the speed clips are reaching the share (measured over the last 10 minutes), not the Pi's one guess made at the start, which counted clips already copied. The details show the Pi's guess beside it." },
         { "type": "fixed", "text": "A clip whose car-made file has a frame lasting no time (two frames at the same moment), a frame that repeats the frame number of the one before it, or both, now converts instead of failing as source-invalid: a frame lasting no time is left out, like a frame the car skipped, a frame with a repeated number is kept like any other, and every kept frame keeps its original time." },
         { "type": "improved", "text": "Converting on the CPU uses about 50 MB less per front camera and 15 MB less per side camera (a 12-clip test job peaked at 963 MB instead of 1,013 MB), with the same output and speed." },
         { "type": "improved", "text": "Adding Tesla's telemetry to a converted clip no longer holds extra copies of the clip: about half the memory during that step, and a little quicker, with the same file." },
@@ -34,6 +107,26 @@
         { "type": "fixed", "text": "AV1 on the CPU no longer runs more clips at once than the server's memory holds: each front-camera clip uses about 4.5 GB on a 32-thread CPU, so a server with 15 GB runs 2 of them at once even when set to 5; side-camera clips use less, so more of those run. The Encoder says when fewer run than set, and why. GPU encodes are unchanged." },
         { "type": "fixed", "text": "A clip whose encode Linux stopped for lack of memory no longer shows as cancelled: it is encoded again (up to 3 times) once there is memory for it, and if it still fails it shows \"out of memory\" and Retry failed runs it again. A Cancel still shows as cancelled." },
         { "type": "fixed", "text": "Retry failed pressed just as a job finished could run the job where Pause and Cancel did not reach it; it now always runs where they do." }
+      ]
+    },
+    {
+      "build": 175,
+      "date": "2026-12-05",
+      "commit": "f8de0e2384a712d0d730fb81c9ece8008ec8b097",
+      "title": "Post-quantum HTTPS",
+      "changes": [
+        { "type": "security", "text": "HTTPS uses post-quantum key exchange (X25519MLKEM768) with browsers and devices that support it, for the page, nodes, Let's Encrypt and the app's own requests; older devices connect as before." }
+      ]
+    },
+    {
+      "build": 174,
+      "date": "2026-12-05",
+      "commit": "e7acdd78862b9a5e5fa1432d2f15d923803b1cfd",
+      "title": "Dragging a day in the Viewer",
+      "changes": [
+        { "type": "improved", "text": "Dragging a day's timeline in the Viewer holds every camera still, shows the preview on the front camera too, and plays on from where you let go." },
+        { "type": "fixed", "text": "A Recent day in the Viewer plays through the minutes of a Saved or Sentry event instead of skipping them." },
+        { "type": "fixed", "text": "Deleting a clip in the Viewer asks once, and the Recent day stays open after the page reloads." }
       ]
     },
     {
@@ -260,6 +353,7 @@
     }
   ],
   "notPublished": [
+    { "build": 178, "why": "A check failed before it was published; its changes came out in build 179." },
     { "build": 171, "why": "Built, but a check failed before it was published; its changes came out in build 172." },
     { "build": 169, "why": "The arm64 image did not build; its changes came out in build 170." },
     { "build": 156, "why": "A check failed; its changes came out in build 157." },

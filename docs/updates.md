@@ -85,12 +85,12 @@ number or date: the run gives it its own. The app shows it as that build
 (the image's `BUILD_INFO.json` has the number), and the release takes its
 notes from it.
 
-Once that build is out, the first change of the next update runs
-`node tools/changelog/changelog.js stamp <number>` (the number of the
-`build-<number>` release), which turns the waiting entry into that build's,
-dated today. If nobody does, nothing breaks: an older entry is never shown as
-a newer build's, and the next release falls back to the commit subjects since
-the release before it.
+Once that build is out, the Image workflow closes the entry by itself: it
+commits to `main` that what waited at the published commit is build
+`<number>`'s, and what was added since still waits (`changelog.js close`). So
+pull `main` before adding the next change. If that step failed (the run shows
+a warning), run `node tools/changelog/changelog.js close <number> <commit>` by
+hand; until then a release still leaves out what the build before it listed.
 
 ### How releases are made
 
@@ -102,8 +102,9 @@ image: it runs after publishing, and a failed release leaves the run green
 with a warning. To make a missing release by hand, or the releases of the
 builds from before releases existed (145 to 172), run **Actions → Releases →
 Run workflow** once: it makes the release of every build in `changelog.json`
-that has none yet, at the commit it was built from, and changes nothing that
-is there.
+that has none yet, at the commit it was built from. It changes nothing that is
+there, unless you tick **rewrite**: then every release's title and notes are
+written again from `changelog.json`.
 
 ## Critical updates
 

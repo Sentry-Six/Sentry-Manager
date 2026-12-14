@@ -364,3 +364,27 @@ jobs:
       - name: Say so if the release failed (the image is published either way)
         if: failure()
         run: echo "::warning::The image was published, but its GitHub Release was not made. Make it with Actions > Releases > Run workflow."
+
+      # What waited at the published commit becomes this build's entry on main, so the next build
+      # lists only its own changes. (A push made with this token starts no workflow.)
+      - name: Close build-${{ needs.names.outputs.build }}'s changelog entry
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ needs.names.outputs.build }}
+          SHA: ${{ needs.names.outputs.sha }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          rm -f release.json notes.md title.txt
+          for try in 1 2 3; do
+            git fetch -q "$remote" main && git checkout -q --force --detach FETCH_HEAD || continue
+            node tools/changelog/changelog.js close "$N" "$SHA" || break
+            git add changelog.json CHANGELOG.md
+            if git diff --cached --quiet; then echo "Nothing to close"; exit 0; fi
+            git commit -q -m "Changelog: build $N is out"
+            if git push -q "$remote" HEAD:main; then exit 0; fi
+            sleep 5
+          done
+          echo "::warning::Build $N's changelog entry was not closed. Run node tools/changelog/changelog.js close $N $SHA on main."

@@ -10,8 +10,10 @@
 //   node tools/changelog/changelog.js write          rewrites CHANGELOG.md from changelog.json
 //   node tools/changelog/changelog.js release N      the GitHub Release of build N, as JSON
 //                                                    { tag, title, body, source }
-//   node tools/changelog/changelog.js stamp N        the waiting "next" entry becomes build N
-//                                                    (dated today), once N is published
+//   node tools/changelog/changelog.js close N SHA    build N was published from commit SHA: what waited
+//                                                    there becomes build N's entry, what was added since
+//                                                    still waits (the Image workflow does this)
+//   node tools/changelog/changelog.js stamp N        the same by hand, for the whole waiting entry
 //
 // The waiting entry is `"build": "next"`: the next build number is only known
 // when its Image run starts, so the run gives it its number (the release
@@ -115,6 +117,24 @@ const git = (...args) => {
   return r.status === 0 ? r.stdout.trim() : null;
 };
 
+/** The waiting entry of changelog.json at a commit; null without one. */
+function nextAt(ref, gitFn) {
+  try { return JSON.parse(gitFn('show', `${ref}:changelog.json`)).builds.find((e) => e.build === 'next') || null; } catch { return null; }
+}
+
+/** An entry without the changes `older` lists already; null when none are left. */
+function without(entry, older) {
+  const had = new Set((older?.changes || []).map((c) => c.text));
+  const changes = (entry?.changes || []).filter((c) => !had.has(c.text));
+  return changes.length ? { ...entry, changes } : null;
+}
+
+/** The newest build-* tag below `n`; null without one. */
+function tagBefore(n, gitFn) {
+  const tags = (gitFn('tag', '--list', 'build-*') || '').split('\n').map((t) => Number(t.replace(/^build-/, ''))).filter((x) => isBuild(x) && x < n);
+  return tags.length ? `build-${Math.max(...tags)}` : null;
+}
+
 /**
  * The release of build `n`: its own entry (or the waiting "next" one, which is
  * this build's when n is newer than every numbered build and changelog.json
@@ -124,18 +144,19 @@ const git = (...args) => {
 function release(doc, n, { gitFn = git } = {}) {
   const numbered = doc.builds.filter((e) => isBuild(e.build));
   const newest = numbered.length ? numbered[0].build : 0;
-  const tags = (gitFn('tag', '--list', 'build-*') || '').split('\n').map((t) => Number(t.replace(/^build-/, ''))).filter((x) => isBuild(x) && x < n);
-  const prevTag = tags.length ? `build-${Math.max(...tags)}` : null;
+  const prevTag = tagBefore(n, gitFn);
   // where the previous published build was made from: its tag, else its entry's commit
   const below = numbered.find((e) => e.build < n);
   const since = prevTag || below?.commit || null;
   let entry = numbered.find((e) => e.build === n) || null;
   let source = entry ? 'changelog' : null;
-  const next = doc.builds.find((e) => e.build === 'next');
-  if (!entry && next && n > newest) {
+  const waiting = doc.builds.find((e) => e.build === 'next');
+  if (!entry && waiting && n > newest) {
+    // (what the previous build listed already, when its entry was never closed, is not this build's)
+    const next = without(waiting, since && nextAt(since, gitFn));
     // a "next" entry left over from the build before (never stamped) is not this build's
     const changed = since ? gitFn('diff', '--name-only', since, 'HEAD', '--', 'changelog.json') : 'changelog.json';
-    if (changed === null || changed !== '') { entry = next; source = 'changelog'; }
+    if (next && changed !== '') { entry = next; source = 'changelog'; }
     else source = 'stale';
   }
   const title = entry ? `Build ${n}: ${entry.title}` : `Build ${n}`;
@@ -144,7 +165,7 @@ function release(doc, n, { gitFn = git } = {}) {
     body = changesMd(entry);
   } else {
     const subjects = since ? gitFn('log', '--no-merges', '--format=%s', `${since}..HEAD`) : gitFn('log', '--no-merges', '--format=%s', '-n', '30', 'HEAD');
-    const lines = (subjects || '').split('\n').map((s) => s.trim()).filter((s) => s && !/^Downloads badge: update the count$/.test(s));
+    const lines = (subjects || '').split('\n').map((s) => s.trim()).filter((s) => s && !/^(Downloads badge: update the count|Changelog: build \d+ is out)$/.test(s));
     body = ['### Changes', '', ...(lines.length ? lines.map((s) => `- ${s}`) : ['- Maintenance.'])].join('\n');
     source = source === 'stale' ? 'commits (the waiting changelog entry is from an earlier build)' : 'commits';
   }
@@ -164,7 +185,33 @@ function stamp(doc, n, day = new Date().toISOString().slice(0, 10)) {
   return doc;
 }
 
-const write = (doc, file = FILE) => fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+/**
+ * Build `n` was published from `commit`: the changes waiting there that the build before did not
+ * list become its entry. What was added to the waiting entry since then still waits. Nothing to do
+ * (false) when build n has an entry already or nothing waited. A published build before it that was
+ * never closed is closed first, so its changes are not lost.
+ */
+function close(doc, n, commit, { gitFn = git, day = new Date().toISOString().slice(0, 10) } = {}) {
+  if (doc.builds.some((e) => e.build === n)) return false;
+  const was = nextAt(commit, gitFn);
+  const prev = tagBefore(n, gitFn);
+  const p = prev ? Number(prev.slice('build-'.length)) : 0;
+  const newest = Math.max(0, ...doc.builds.filter((e) => isBuild(e.build)).map((e) => e.build));
+  const before = p > newest ? gitFn('rev-list', '-n', '1', prev) : null;
+  const done = before ? close(doc, p, before, { gitFn, day: gitFn('log', '-1', '--format=%cs', prev) || day }) : false;
+  const mine = without(was, prev && nextAt(prev, gitFn));
+  if (!mine) return done;
+  const i = doc.builds.findIndex((e) => e.build === 'next');
+  const rest = i < 0 ? null : without(doc.builds[i], was);
+  if (i >= 0) doc.builds.splice(i, 1, ...(rest ? [rest] : []));
+  const at = doc.builds.findIndex((e) => isBuild(e.build) && e.build < n);
+  doc.builds.splice(at < 0 ? doc.builds.length : at, 0, { build: n, date: day, commit, title: mine.title, changes: mine.changes });
+  return true;
+}
+
+/** The file's text: as JSON.stringify writes it, each change and each gap on one line. */
+const text = (doc) => `${JSON.stringify(doc, null, 2).replace(/\{\n\s+("(?:type|build)": [^\n]+)\n\s+("(?:text|why)": [^\n]+)\n\s+\}/g, '{ $1 $2 }')}\n`;
+const write = (doc, file = FILE) => fs.writeFileSync(file, text(doc));
 
 function main(argv) {
   const [cmd, arg] = argv;
@@ -179,10 +226,14 @@ function main(argv) {
   if (cmd === 'write') { fs.writeFileSync(MD, markdown(doc)); return 0; }
   if (cmd === 'release' && isBuild(Number(arg))) { console.log(JSON.stringify(release(doc, Number(arg)))); return 0; }
   if (cmd === 'stamp' && isBuild(Number(arg))) { stamp(doc, Number(arg)); write(doc); fs.writeFileSync(MD, markdown(doc)); return 0; }
-  console.error('usage: changelog.js check | write | release N | stamp N');
+  if (cmd === 'close' && isBuild(Number(arg)) && /^[0-9a-f]{40}$/.test(argv[2] || '')) {
+    if (close(doc, Number(arg), argv[2])) { write(doc); fs.writeFileSync(MD, markdown(doc)); }
+    return 0;
+  }
+  console.error('usage: changelog.js check | write | release N | close N SHA | stamp N');
   return 2;
 }
 
 if (require.main === module) process.exitCode = main(process.argv.slice(2));
 
-module.exports = { TYPES, load, validate, markdown, changesMd, release, stamp, longDate };
+module.exports = { TYPES, load, validate, markdown, changesMd, release, close, stamp, text, longDate };

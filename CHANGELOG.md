@@ -6,22 +6,100 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
-## Next build (waiting): What's new, and big jobs that use far less memory
+## Next build (waiting): A changelog per build
 
 _On `release/next-update`, not published yet. It gets its build number when it is._
 
-### New
+### Fixed
 
-- Export can make each camera a video of its own: choose Each camera, separate files, and the panel gives one download per camera, each with the date, time and speed, instead of one grid.
-- After an update, a What's new window lists what changed since you last looked. Settings → Updates has a Changelog link that opens it any time.
-- While a newer build is out, Settings → Updates lists what it brings before you install it, read from that build's own changelog.
-- Home Assistant through MQTT (Settings → Home Assistant): the server and each vehicle show up by themselves, with footage, shares, conversions, alerts as events, the update, Sentry USB and the car's data and location. Controls you allow work from Home Assistant: pause or resume conversions, automatic conversion, clips at once, scan, reconnect, health check.
+- What's new, the Changelog and the list of what an update brings show each change under the build it came in. Builds 176 to 185 each listed everything since build 173 again.
+
+## Build 185: Space saved adds up
+
+_December 14, 2026_
 
 ### Improved
 
 - The space won back by converting is called saved instead of freed, in every interface, so it no longer reads like the free space on the drive.
+
+### Fixed
+
+- The monthly bars of space saved by converting match the total again. For a vehicle whose total had been started over, they also counted conversions from before that. The numbers already stored are corrected at the first start after updating.
+
+## Build 184: A better finish time for transfers
+
+_December 14, 2026_
+
+### Fixed
+
+- The time a Sentry USB transfer is expected to finish, on the Footage page, now follows its average speed since it started, so it is right soon after the start and stays close to the Pi's own time. Before, it was the Pi's one guess made at the start, which counted clips already copied. The details show that guess beside it.
+
+## Build 183: Conversion no longer stops when the car leaves
+
+_December 14, 2026_
+
+### Improved
+
 - The Encoder page says why automatic conversion isn't starting, also after Check now: clips held back while Sentry USB is copying, its hours, off-peak electricity, another conversion, a speed test or no device free. Before, it said nothing. Event thumbnails alone no longer start an empty conversion.
+
+### Fixed
+
+- Conversion no longer stops when the car drives off in the middle of a Sentry USB transfer. Clips from that transfer on, sometimes every newer clip, were held back until the next archive. They now convert once the transfer is given up, and clips already held back convert at the next check.
+
+## Build 182: Exports and a full disk
+
+_December 13, 2026_
+
+### Fixed
+
+- An export that runs out of room on the server's disk says so in plain words, with how much is free, instead of No space left on device (os error 28). A long one that can't fit stops early and says about how much it needs. It no longer starts over on the CPU or leaves later exports off the GPU, and separate files per camera need less room while they are made.
+
+## Build 181: A whole day plays once
+
+_December 13, 2026_
+
+### Fixed
+
+- A whole day in Horizon, Flux and Aurora plays each minute once and in order. Minutes the car keeps both in Recent and in a Saved or Sentry event were in the list twice, so in Horizon and Flux the day, and an export of it, jumped back and played them again.
+
+## Build 180: Exports: a file per camera, and easier to set up
+
+_December 11, 2026_
+
+### New
+
+- Export can make each camera a video of its own: choose Each camera, separate files, and the panel gives one download per camera, each with the date, time and speed, instead of one grid.
+
+### Improved
+
 - Setting up an export is easier: the panel shows the time the player is at, the start and end move by a second or five without jumping over gaps between drives, and it says when a stretch skips one. In Horizon the stretch shows on the timeline, Go to jumps to its start or end, the playback bar shows the time of day, and the clip list follows the playing clip.
+
+## Build 179: Home Assistant
+
+_December 7, 2026_
+
+### New
+
+- Home Assistant through MQTT (Settings → Home Assistant): the server and each vehicle show up by themselves, with footage, shares, conversions, alerts as events, the update, Sentry USB and the car's data and location. Controls you allow work from Home Assistant: pause or resume conversions, automatic conversion, clips at once, scan, reconnect, health check.
+
+## Build 177: See what an update brings
+
+_December 7, 2026_
+
+### New
+
+- While a newer build is out, Settings → Updates lists what it brings before you install it, read from that build's own changelog.
+
+## Build 176: What's new, and big jobs that use far less memory
+
+_December 6, 2026_
+
+### New
+
+- After an update, a What's new window lists what changed since you last looked. Settings → Updates has a Changelog link that opens it any time.
+
+### Improved
+
 - The app is now called Sentry Manager everywhere, and its main interface is called Sentry. A server that uses the old Sentry Six interface moves to Sentry by itself, with the same look and settings. The example Docker Compose and TrueNAS files now name the container sentry-manager; an existing install keeps its own name and data.
 - A big conversion job keeps its clip list on disk instead of in memory: a 40,000-clip job peaks at about 108 MB instead of about 300 MB, and the Encoder page refreshes faster.
 - Update notices and the red critical-update bar no longer show an install command: they say which build is out and link to Settings → Updates, where the instructions are.
@@ -35,12 +113,8 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 ### Fixed
 
-- The monthly bars of space saved by converting match the total again. For a vehicle whose total had been started over, they also counted conversions from before that. The numbers already stored are corrected at the first start after updating.
-- The time a Sentry USB transfer is expected to finish, on the Footage page, now follows its average speed since it started, so it is right soon after the start and stays close to the Pi's own time. Before, it was the Pi's one guess made at the start, which counted clips already copied. The details show that guess beside it.
-- Conversion no longer stops when the car drives off in the middle of a Sentry USB transfer. Clips from that transfer on, sometimes every newer clip, were held back until the next archive. They now convert once the transfer is given up, and clips already held back convert at the next check.
-- An export that runs out of room on the server's disk says so in plain words, with how much is free, instead of No space left on device (os error 28). A long one that can't fit stops early and says about how much it needs. It no longer starts over on the CPU or leaves later exports off the GPU, and separate files per camera need less room while they are made.
-- A whole day in Horizon, Flux and Aurora plays each minute once and in order. Minutes the car keeps both in Recent and in a Saved or Sentry event were in the list twice, so in Horizon and Flux the day, and an export of it, jumped back and played them again.
 - Sentry USB: Checksums recorded now counts the checksums a conversion writes for the originals it replaces, so a car with auto-convert no longer shows 0 clips today. The Last archive line no longer shows a finished time while the archive is still in progress.
+- Sentry USB: a transfer's expected finish time now comes from the speed clips are reaching the share (measured over the last 10 minutes), not the Pi's one guess made at the start, which counted clips already copied. The details show the Pi's guess beside it.
 - A clip whose car-made file has a frame lasting no time (two frames at the same moment), a frame that repeats the frame number of the one before it, or both, now converts instead of failing as source-invalid: a frame lasting no time is left out, like a frame the car skipped, a frame with a repeated number is kept like any other, and every kept frame keeps its original time.
 - AV1 on the CPU no longer runs more clips at once than the server's memory holds: each front-camera clip uses about 4.5 GB on a 32-thread CPU, so a server with 15 GB runs 2 of them at once even when set to 5; side-camera clips use less, so more of those run. The Encoder says when fewer run than set, and why. GPU encodes are unchanged.
 - A clip whose encode Linux stopped for lack of memory no longer shows as cancelled: it is encoded again (up to 3 times) once there is memory for it, and if it still fails it shows "out of memory" and Retry failed runs it again. A Cancel still shows as cancelled.
@@ -48,8 +122,28 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 ### Security
 
-- HTTPS uses post-quantum key exchange (X25519MLKEM768) with browsers and devices that support it, for the page, nodes, Let's Encrypt and the app's own requests; older devices connect as before.
 - A post-quantum (ML-DSA-65) certificate can be turned on in Settings → Security, beside the usual one: browsers that can check it (Chrome 150 and newer) get it, every other device keeps the usual certificate. It is off until you install its certificate authority on your devices.
+
+## Build 175: Post-quantum HTTPS
+
+_December 5, 2026_
+
+### Security
+
+- HTTPS uses post-quantum key exchange (X25519MLKEM768) with browsers and devices that support it, for the page, nodes, Let's Encrypt and the app's own requests; older devices connect as before.
+
+## Build 174: Dragging a day in the Viewer
+
+_December 5, 2026_
+
+### Improved
+
+- Dragging a day's timeline in the Viewer holds every camera still, shows the preview on the front camera too, and plays on from where you let go.
+
+### Fixed
+
+- A Recent day in the Viewer plays through the minutes of a Saved or Sentry event instead of skipping them.
+- Deleting a clip in the Viewer asks once, and the Recent day stays open after the page reloads.
 
 ## Build 173: Faster and lighter, part two
 
@@ -290,6 +384,7 @@ _November 14, 2026_
 
 A build number is the Image workflow's run number, so a run that published nothing leaves a gap:
 
+- Build 178: A check failed before it was published; its changes came out in build 179.
 - Build 171: Built, but a check failed before it was published; its changes came out in build 172.
 - Build 169: The arm64 image did not build; its changes came out in build 170.
 - Build 156: A check failed; its changes came out in build 157.
