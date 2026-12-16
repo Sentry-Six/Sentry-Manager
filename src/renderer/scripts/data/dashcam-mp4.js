@@ -275,7 +275,8 @@ class DashcamMP4 {
             // converted clip's last picture also carries the record of Tesla's closing
             // zero-length sample (which has no picture of its own), kept as `seiMore`
             const seis = av1 ? [...(av1[frames.length] || [])] : [];
-            let data = null, keyframe = false, markers = 0;
+            let data = null, keyframe = false, markers = 0, sampleHasCompatibility = false;
+            const standard = [];
             if (av1) data = new Uint8Array(this.buffer.slice(sample.offset, sample.offset + sample.size));
             else for (const nal of this.records(sample.offset, sample.offset + sample.size, config.lengthSize)) {
                 if (config.sampleEntry === 'avc1') {
@@ -299,8 +300,20 @@ class DashcamMP4 {
                         if (SeiMetadata && !decoded) throw new Error('Invalid HEVC telemetry protobuf');
                         if (decoded) { seis.push(decoded); if (messages) messages.push(decoded); }
                         hasCompatibility = true;
+                        sampleHasCompatibility = true;
+                    } else if (type === 39 || type === 40) {
+                        // Tesla's record in a standard SEI, as other archive converters write it
+                        // (the server's hevc_sei_payload reads the same form)
+                        const payload = SeiMetadata && this.hevcSeiPayload(nal);
+                        let decoded = null;
+                        if (payload) try { decoded = SeiMetadata.decode(payload); } catch { decoded = null; }
+                        if (decoded) standard.push(decoded);
                     } else if (type <= 31) { if (!data) data = nal; keyframe ||= type >= 16 && type <= 23; }
                 }
+            }
+            if (!sampleHasCompatibility && standard.length) {
+                seis.push(...standard);
+                if (messages) messages.push(...standard);
             }
             if (!data) throw new Error('Invalid video sample: missing picture');
             markerCounts.push(markers);
@@ -356,6 +369,34 @@ class DashcamMP4 {
         while (i < rbsp.length && rbsp[i] === 0x42) i++;
         if (i === prefix || rbsp[i++] !== 0x69 || i >= rbsp.length - 1) return null;
         return rbsp.subarray(i, rbsp.length - 1);
+    }
+
+    /**
+     * Tesla's protobuf in a standard H.265 SEI NAL (prefix 39 or suffix 40): the first
+     * user-data message carrying Tesla's 0x42.. 0x69 marker, among any other messages.
+     */
+    hevcSeiPayload(nal) {
+        if (nal.length < 4) return null;
+        const rbsp = this.stripEmulationBytes(nal.subarray(2));
+        const last = rbsp.length - 1;
+        let i = 0;
+        const coded = () => {
+            let n = 0;
+            while (i < rbsp.length && rbsp[i] === 255) { n += 255; i++; }
+            if (i >= rbsp.length) return null;
+            return n + rbsp[i++];
+        };
+        while (i < last) {
+            const type = coded();
+            const size = coded();
+            if (type === null || size === null || i + size > last) return null;
+            const body = rbsp.subarray(i, i + size);
+            i += size;
+            let marks = 0;
+            while (marks < body.length && body[marks] === 0x42) marks++;
+            if (type === 5 && marks > 0 && body[marks] === 0x69 && body.length > marks + 1) return body.subarray(marks + 1);
+        }
+        return null;
     }
 
     /** Strip H.264 emulation prevention bytes */
