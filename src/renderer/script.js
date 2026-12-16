@@ -277,6 +277,8 @@ function resetDashboardAndMap() {
     mapPath = [];
     window._lastMapBounds = null;
     window._lastMapPath = null;
+    // (no route yet: the map waits for one rather than showing the whole world)
+    mapVis?.classList.add('no-route');
     
     // Clear FSD event markers
     for (const m of fsdEventMarkers) m.remove();
@@ -367,6 +369,8 @@ function showEventJsonLocation(coll, { recenter = true } = {}) {
             </svg>
         </div>`
     });
+    // (a parked event has no route, but its place is worth the map)
+    mapVis?.classList.remove('no-route');
 
     // Center map on location (skipped on re-call after polyline fitBounds)
     map.resize();
@@ -488,8 +492,8 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
         updateTileLabels();
     });
     
-    // Map dark mode: OpenFreeMap has a real dark style, so a change swaps the
-    // style on every map. Satellite imagery is shown as it is either way.
+    // Map dark mode: the Sentry Six map has a dark style, so a change swaps the
+    // style on every map.
     window._mapDarkMode = false;
 
     function applyMapDarkMode(enabled) {
@@ -505,9 +509,8 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
             // Left drag moves the floating panel, so the map pans with the
             // right button instead (below); scroll, double-click and pinch zoom.
             map = createMap(mapEl);
-            // Style from the shared provider registry (OpenFreeMap by
-            // default, Google Satellite on request): see
-            // scripts/ui/mapStyles.js and src/shared/mapProviders.js.
+            // The Sentry Six map, light or dark: see scripts/ui/mapStyles.js
+            // and src/shared/mapProviders.js.
             attachMapStyle(map);
 
             // Enable right-click drag for panning (to avoid conflict with dashboard left-click drag)
@@ -5348,6 +5351,11 @@ async function loadNativeSegment(segIdx) {
             const driveMapPath = state.collection.active?.driveMapPath;
             const effectiveMapPath = (driveMapPath?.length > 0) ? driveMapPath : mapPath;
             nativeVideo.mapPath = effectiveMapPath;
+            // (a recording with no GPS at all, parked or before a fix, shows no map)
+            if (effectiveMapPath?.length > 0 && mapVis?.classList.contains('no-route')) {
+                mapVis.classList.remove('no-route');
+                map?.resize();
+            }
             if (effectiveMapPath?.length) {
                 window._lastMapPath = effectiveMapPath; // cache for re-center
             }

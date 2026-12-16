@@ -6,7 +6,7 @@
 import { initKeybindSettings } from '../lib/keybinds.js';
 import { getCurrentLanguage, setLanguage, getAvailableLanguages, onLanguageChange, t } from '../lib/i18n.js';
 import { initFeatureBadges, FEATURE_BADGE_KEYS } from '../features/exportVideo.js';
-import { setMapTileProvider, getSelectedProviderId, setMapLabels, getMapLabelsEnabled } from './mapStyles.js';
+import { setMapLabels, getMapLabelsEnabled } from './mapStyles.js';
 
 
 /**
@@ -164,8 +164,9 @@ export function initSettingsModal() {
                 if (settingsMapToggle && currentState) settingsMapToggle.checked = currentState.ui.mapEnabled;
                 if (settingsMetricToggle) settingsMetricToggle.checked = currentUseMetric;
 
-                // Sync map provider + style dropdowns
-                syncMapSettingsUI(getSelectedProviderId(), window._mapDarkMode);
+                // Sync the map style dropdown
+                const mapModeEl = $('settingsMapMode');
+                if (mapModeEl) mapModeEl.value = window._mapDarkMode ? 'dark' : 'light';
 
                 // Sync map labels toggle
                 const settingsMapLabelsEl = $('settingsMapLabels');
@@ -312,26 +313,12 @@ export function initSettingsModal() {
         };
     }
 
-    // Map style dropdown (Light / Dark / Satellite). Light and Dark are
-    // OpenFreeMap's street map; Satellite is the google-satellite provider.
-    // While Satellite is active, the mapDarkMode setting keeps the remembered
-    // Light/Dark choice for when the user returns to the street map.
+    // Map style dropdown (Light / Dark): the Sentry Six map by day or by night.
     const settingsMapMode = $('settingsMapMode');
 
-    // Reflect a provider id + dark flag into the Map Style dropdown.
-    function syncMapSettingsUI(providerId, dark) {
-        if (settingsMapMode) {
-            settingsMapMode.value = providerId === 'google-satellite' ? 'satellite' : (dark ? 'dark' : 'light');
-        }
-    }
-
     if (settingsMapMode && window.electronAPI?.getSetting) {
-        Promise.all([
-            window.electronAPI.getSetting('mapTileProvider'),
-            window.electronAPI.getSetting('mapDarkMode')
-        ]).then(([savedProvider, savedDark]) => {
-            const providerId = window.MapProviders?.getProvider?.(savedProvider)?.id || 'openfreemap';
-            syncMapSettingsUI(providerId, savedDark === true);
+        window.electronAPI.getSetting('mapDarkMode').then((savedDark) => {
+            settingsMapMode.value = savedDark === true ? 'dark' : 'light';
         });
     }
 
@@ -345,27 +332,15 @@ export function initSettingsModal() {
         };
     }
 
-    // Map style dropdown (light/dark/satellite)
+    // Map style dropdown (light/dark)
     if (settingsMapMode) {
         settingsMapMode.onchange = async () => {
-            const style = settingsMapMode.value;
-            if (style === 'satellite') {
-                // Satellite imagery: swap the provider, leaving the
-                // persisted Light/Dark choice untouched.
-                await setMapTileProvider('google-satellite');
-            } else {
-                const enabled = style === 'dark';
-                window._mapDarkMode = enabled;
-                if (window.electronAPI?.setSetting) {
-                    await window.electronAPI.setSetting('mapDarkMode', enabled);
-                }
-                if (getSelectedProviderId() === 'google-satellite') {
-                    // Sets the street map in the dark flag just saved
-                    await setMapTileProvider('openfreemap');
-                } else if (window.applyMapDarkMode) {
-                    window.applyMapDarkMode(enabled);
-                }
+            const enabled = settingsMapMode.value === 'dark';
+            window._mapDarkMode = enabled;
+            if (window.electronAPI?.setSetting) {
+                await window.electronAPI.setSetting('mapDarkMode', enabled);
             }
+            if (window.applyMapDarkMode) window.applyMapDarkMode(enabled);
             settingsMapMode.blur();
         };
     }

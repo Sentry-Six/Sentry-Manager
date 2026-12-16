@@ -372,7 +372,7 @@ function syncValueScaleOptionsForStyle(selectId, style) {
 
 /**
  * Auto-configure the GPS minimap the first time the user picks Tesla Screen Dash.
- * The Tesla Dash look needs the satellite tile + heading arrow in the top-right —
+ * The Tesla Dash look needs the map tile + heading arrow in the top-right:
  * we toggle on the existing minimap with a Tesla-style preset (dark, small,
  * top-right). Runs ONCE; if the user later disables the minimap, we respect that.
  */

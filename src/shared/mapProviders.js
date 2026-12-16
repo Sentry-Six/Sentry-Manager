@@ -6,16 +6,14 @@
  * `window.MapProviders` (classic scripts run before ES modules, so module
  * code can rely on the global), and via require() in Node for tests.
  *
- * Providers:
- *  - 'openfreemap' (default): OpenFreeMap's free vector maps (no key, no
- *    sign-up), "liberty" by day and the blue-grey "fiord" by night. Both use the
- *    OpenMapTiles schema, so the label rule below works on either.
- *  - 'google-satellite': Google's public satellite tiles (the key-less
- *    mt{n}.google.com endpoint Sentry Drive uses, NOT the Google Maps JS
- *    API). That endpoint is unofficial, so the Viewer falls back to
- *    OpenFreeMap for the session when its tiles stop loading.
+ * One provider, as in SentryUSB, Sentry Connect and Sentry Cloud: the Sentry
+ * Six map server (tiles.sentryusb.com, VersaTiles OpenStreetMap maps),
+ * "colorful" by day and "sentry-dark" by night. Shortbread schema. When the
+ * server does not answer, the map shows its plain background with the
+ * routes and markers on top; no other map server is asked.
  *
- * Saved ids from the Leaflet days ('google', 'osm') resolve to the default.
+ * Saved ids from earlier builds ('openfreemap', 'google-satellite', and
+ * 'google' / 'osm' from the Leaflet days) resolve to it.
  */
 (function (root, factory) {
   const api = factory();
@@ -26,32 +24,25 @@
     root.MapProviders = api;
   }
 })(typeof self !== 'undefined' ? self : this, function () {
-  const OPENFREEMAP = 'https://tiles.openfreemap.org';
+  const SENTRY_SIX = 'https://tiles.sentryusb.com';
 
   const PROVIDERS = {
-    'openfreemap': {
-      id: 'openfreemap',
-      label: 'OpenFreeMap',
+    'sentry-six': {
+      id: 'sentry-six',
+      label: 'Sentry Six',
       vector: true,
       styles: {
-        light: OPENFREEMAP + '/styles/liberty',
-        dark: OPENFREEMAP + '/styles/fiord'
+        light: SENTRY_SIX + '/assets/styles/colorful/style.json',
+        dark: SENTRY_SIX + '/assets/styles/sentry-dark/style.json'
       }
-    },
-    'google-satellite': {
-      id: 'google-satellite',
-      label: 'Google Satellite',
-      photographic: true,
-      tiles: ['mt0', 'mt1', 'mt2', 'mt3'].map(function (s) {
-        return 'https://' + s + '.google.com/vt/lyrs=s&x={x}&y={y}&z={z}';
-      }),
-      maxzoom: 20,
-      attribution: '&copy; Google'
     }
   };
 
-  const DEFAULT_PROVIDER_ID = 'openfreemap';
-  const FALLBACK_PROVIDER_ID = 'openfreemap';
+  const DEFAULT_PROVIDER_ID = 'sentry-six';
+  const SENTRY_SIX_HOST = SENTRY_SIX;
+  // The styles' own background colours: shown under the routes while a style loads and,
+  // as the whole map, when the server does not answer (as SentryUSB and Sentry Connect).
+  const BACKGROUNDS = { light: '#f8f4f0', dark: '#141c21' };
 
   // Settings key + default for the map-labels toggle (Settings → Map → "Map
   // Labels").
@@ -62,46 +53,33 @@
   // place names (cities, neighbourhoods) and road names and shields show;
   // points of interest, water names, airports and one-way arrows stay off.
   // With labels off, no symbol layer shows at all.
-  const CURATED_LABEL_SOURCE_LAYERS = ['place', 'transportation_name'];
-
-  // Known-good tile used to cheaply test whether Google tiles are reachable.
-  const GOOGLE_PROBE_URL = 'https://mt1.google.com/vt/lyrs=s&x=0&y=0&z=0';
-
-  // The source id of a raster provider's tiles inside its style, so error
-  // events can be told apart from the app's own route and marker sources.
-  const RASTER_SOURCE_ID = 'provider-raster';
+  // (the Shortbread names of the Sentry Six maps)
+  const CURATED_LABEL_SOURCE_LAYERS = ['place_labels', 'street_labels', 'street_labels_points'];
 
   function getProvider(id) {
     return PROVIDERS[id] || PROVIDERS[DEFAULT_PROVIDER_ID];
   }
 
-  function isGoogleProvider(id) {
-    return getProvider(id).id.indexOf('google') === 0;
-  }
-
   /**
-   * The MapLibre style for a provider: a style URL for vector providers,
-   * a small inline raster style for imagery.
-   * @param {string} id - Provider id
+   * The MapLibre style URL of the map, light or dark.
+   * @param {string} id - Provider id (any: there is one map)
    * @param {{dark?: boolean}} [opts]
-   * @returns {string|Object} style URL or style object
+   * @returns {string} style URL
    */
   function getStyle(id, opts) {
     const p = getProvider(id);
-    if (p.vector) return (opts && opts.dark) ? p.styles.dark : p.styles.light;
-    const sources = {};
-    sources[RASTER_SOURCE_ID] = {
-      type: 'raster',
-      tiles: p.tiles.slice(),
-      tileSize: 256,
-      maxzoom: p.maxzoom,
-      attribution: p.attribution
-    };
-    return {
-      version: 8,
-      sources: sources,
-      layers: [{ id: RASTER_SOURCE_ID, type: 'raster', source: RASTER_SOURCE_ID }]
-    };
+    return (opts && opts.dark) ? p.styles.dark : p.styles.light;
+  }
+
+  /**
+   * The style shown when the map server does not answer: its background only, so the
+   * app's routes and markers still draw.
+   * @param {{dark?: boolean}} [opts]
+   * @returns {Object} style object
+   */
+  function getBackgroundStyle(opts) {
+    const bg = (opts && opts.dark) ? BACKGROUNDS.dark : BACKGROUNDS.light;
+    return { version: 8, sources: {}, layers: [{ id: 'background', type: 'background', paint: { 'background-color': bg } }] };
   }
 
   /**
@@ -124,14 +102,13 @@
   return {
     PROVIDERS,
     DEFAULT_PROVIDER_ID,
-    FALLBACK_PROVIDER_ID,
+    SENTRY_SIX_HOST,
+    BACKGROUNDS,
     LABELS_SETTING_KEY,
     DEFAULT_LABELS_ENABLED,
-    GOOGLE_PROBE_URL,
-    RASTER_SOURCE_ID,
     getProvider,
-    isGoogleProvider,
     getStyle,
+    getBackgroundStyle,
     isLayerVisible
   };
 });

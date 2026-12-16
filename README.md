@@ -20,9 +20,9 @@ Recycle Bin, retention policies, jobs and notifications.
   picks the HW3 (four cameras) or HW4 (six cameras) layout from the footage
   itself. Dragging the timeline shows every camera at the second under
   your finger at once, across clips, from small preview frames; the full
-  video takes over when you let go. The map (OpenFreeMap, or Google satellite) is fetched by your
-  browser straight from those services, so they see which area is on
-  screen; no footage is sent anywhere.
+  video takes over when you let go. The map (the Sentry Six map server, tiles.sentryusb.com) is fetched by your
+  browser straight from it, so it sees which area is on screen; no footage
+  is sent anywhere.
 - **Encoder.** Converts footage to H.265 or AV1 on the GPU (NVIDIA, AMD
   including APUs, Intel) or the CPU. Tesla's per-frame telemetry is copied
   into every converted file and verified, and nothing is converted twice.

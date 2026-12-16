@@ -1485,7 +1485,8 @@ canvas,
 }
 
 .dashboard-vis.user-hidden,
-.map-vis.user-hidden {
+.map-vis.user-hidden,
+.map-vis.no-route {
     display: none !important;
 }
 
