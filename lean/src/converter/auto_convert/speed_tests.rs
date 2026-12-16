@@ -163,3 +163,19 @@ fn speed_test_requested_on_owner_pause_recommends_without_overwriting_manual_lan
     auto.set_lanes(&c["lanes"], Some("/generated")).unwrap();
     assert_eq!(state(&auto)["settingsSource"], "user");
 }
+
+#[test]
+fn speed_notes_are_written_again_only_when_they_change() {
+    use std::os::unix::fs::MetadataExt;
+    let (_d, auto, _backend) = rig();
+    let file = auto.o.directory.join("speed-tests.json");
+    let mut config = configuration();
+    auto.note_speed_settings(&config, true);
+    let first = std::fs::metadata(&file).unwrap().ino();
+    auto.note_speed_settings(&config, true);
+    assert_eq!(std::fs::metadata(&file).unwrap().ino(), first, "the same notes are not written again");
+    config["concurrency"] = json!(2);
+    auto.note_speed_settings(&config, true);
+    assert_ne!(std::fs::metadata(&file).unwrap().ino(), first, "changed notes are written");
+    assert_eq!(read_json_file(&auto.o.directory, "speed-tests.json").unwrap()["/generated"]["deviceSettings"]["concurrency"], json!(2));
+}

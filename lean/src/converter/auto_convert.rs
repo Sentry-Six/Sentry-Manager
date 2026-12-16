@@ -232,6 +232,14 @@ pub fn setup_key(config: &Value) -> String {
     super::tesla_sei::hex(&Sha256::digest(text.as_bytes()))[..24].to_string()
 }
 
+/// A rename in this folder made durable; a filesystem that cannot sync a folder is skipped.
+fn sync_folder(dir: &Path) -> std::io::Result<()> {
+    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Err(e) if !["EINVAL", "EOPNOTSUPP", "ENOTSUP", "ENOSYS", "EISDIR"].contains(&super::owned::errno_code(&e)) => Err(e),
+        _ => Ok(()),
+    }
+}
+
 fn read_json_file(directory: &Path, name: &str) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(directory.join(name)).ok()?).ok()
 }
@@ -464,7 +472,8 @@ pub struct Auto {
     job_control: Mutex<()>,
     sweep_abort: Mutex<Option<Arc<AtomicBool>>>,
     speed_backend: Mutex<Option<Arc<dyn speed::Backend>>>,
-    speed_write: Mutex<()>,
+    speed_write: Mutex<Option<String>>,
+    folder_synced: AtomicBool,
     state_write: Mutex<()>,
     settings_edit: Mutex<()>,
     /// set when one of its jobs ended: the timer ticks at once instead of at its next interval
@@ -490,19 +499,44 @@ impl Auto {
             "activeSource": null, "round": [], "sources": {}, "pending": {}, "active": {},
             "heldManual": [], "handledManual": []
         });
-        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), timer: None, calendar: [Value::Null, Value::Null], round_open: false, round_at: None, catch_up_retry: Default::default(), owner_paused: vec![], owner_epoch: 0, owner_marks: Default::default(), window_open: true }), ticking: Mutex::new(()), job_control: Mutex::new(()), sweep_abort: Mutex::new(None), speed_backend: Mutex::new(None), speed_write: Mutex::new(()), state_write: Mutex::new(()), settings_edit: Mutex::new(()), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
+        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), timer: None, calendar: [Value::Null, Value::Null], round_open: false, round_at: None, catch_up_retry: Default::default(), owner_paused: vec![], owner_epoch: 0, owner_marks: Default::default(), window_open: true }), ticking: Mutex::new(()), job_control: Mutex::new(()), sweep_abort: Mutex::new(None), speed_backend: Mutex::new(None), speed_write: Mutex::new(None), folder_synced: AtomicBool::new(false), state_write: Mutex::new(()), settings_edit: Mutex::new(()), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.st.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Synced before it replaces the old copy, so a power cut leaves the old file or the new one,
+    /// never an empty one (an unreadable state.json keeps the converter from starting); the folder
+    /// is synced after, as for the job manifests. Once the file is in place, a folder that cannot
+    /// be synced is logged rather than failing a save that has already happened.
     fn write_json(&self, name: &str, value: &Value) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.o.directory)?;
-        let target = self.o.directory.join(name);
-        let tmp = self.o.directory.join(format!("{name}.tmp"));
-        std::fs::write(&tmp, value.to_string())?;
-        std::fs::rename(&tmp, &target)
+        use std::io::Write;
+        let dir = &self.o.directory;
+        std::fs::create_dir_all(dir)?;
+        // (the folder's own entry, once per start and again after a failure: a folder made now must survive too)
+        if !self.folder_synced.load(Ordering::SeqCst) {
+            if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                sync_folder(parent)?;
+            }
+            self.folder_synced.store(true, Ordering::SeqCst);
+        }
+        let tmp = dir.join(format!("{name}.tmp"));
+        let written = (|| {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(value.to_string().as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, dir.join(name))
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return written;
+        }
+        if let Err(e) = sync_folder(dir) {
+            super::service::log_line(format!("[CONVERTER] Automatic conversion could not sync the folder {dir:?}: {}", super::owned::errno_code(&e)));
+        }
+        Ok(())
     }
 
     fn read_json(&self, name: &str) -> Option<Value> {

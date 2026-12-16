@@ -2151,3 +2151,47 @@ fn a_pause_is_acknowledged_only_after_it_can_be_restored() {
     retried.unwrap();
     assert_eq!(t.auto.read_json(STATE_FILE).unwrap()["ownerPausedJobIds"], json!(["job-1"]));
 }
+
+#[test]
+fn a_saved_file_is_replaced_whole_and_a_failed_write_leaves_no_temporary() {
+    let d = tempdir().unwrap();
+    let scanner: Arc<Scanner> = Arc::new(|_, _, _| Ok(()));
+    let auto = Auto::new(opts(Arc::new(FakeService::default()), scanner, d.path()));
+    let dir = auto.o.directory.clone();
+    auto.write_json(STATE_FILE, &json!({"ownerPausedJobIds": ["job-1"]})).unwrap();
+    assert_eq!(read_json_file(&dir, STATE_FILE).unwrap()["ownerPausedJobIds"], json!(["job-1"]));
+    assert!(!dir.join(format!("{STATE_FILE}.tmp")).exists());
+    auto.write_json(STATE_FILE, &json!({"ownerPausedJobIds": ["job-2"]})).unwrap();
+    assert_eq!(read_json_file(&dir, STATE_FILE).unwrap()["ownerPausedJobIds"], json!(["job-2"]));
+    assert!(!dir.join(format!("{STATE_FILE}.tmp")).exists());
+    std::fs::create_dir_all(dir.join(SETTINGS_FILE).join("taken")).unwrap();
+    assert!(auto.write_json(SETTINGS_FILE, &json!({"enabled": true})).is_err());
+    assert!(!dir.join(format!("{SETTINGS_FILE}.tmp")).exists(), "a failed write leaves no temporary behind");
+    assert!(dir.join(SETTINGS_FILE).join("taken").is_dir());
+}
+
+#[test]
+fn a_new_folder_whose_parent_cannot_be_opened_to_sync_fails_each_save_until_it_can() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root reads a folder without read permission");
+        return;
+    }
+    let d = tempdir().unwrap();
+    let parent = d.path().join("data");
+    std::fs::create_dir(&parent).unwrap();
+    let scanner: Arc<Scanner> = Arc::new(|_, _, _| Ok(()));
+    let mut o = opts(Arc::new(FakeService::default()), scanner, d.path());
+    o.directory = parent.join("converter-auto");
+    let auto = Auto::new(o);
+    // (write and search, not read: the folder can be made in it, but not opened to sync it)
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let failed = auto.write_json(STATE_FILE, &json!({"ownerPausedJobIds": ["job-1"]}));
+    let again = auto.write_json(STATE_FILE, &json!({"ownerPausedJobIds": ["job-1"]}));
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(failed.is_err(), "the new folder's entry could not be synced");
+    assert!(again.is_err(), "a failed sync is not counted as done");
+    assert!(!parent.join("converter-auto").join(STATE_FILE).exists());
+    auto.write_json(STATE_FILE, &json!({"ownerPausedJobIds": ["job-1"]})).unwrap();
+    assert_eq!(read_json_file(&parent.join("converter-auto"), STATE_FILE).unwrap()["ownerPausedJobIds"], json!(["job-1"]));
+}
