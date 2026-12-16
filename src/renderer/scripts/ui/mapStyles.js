@@ -104,6 +104,7 @@ function applyStyle(map, entry, force) {
     if (!force && entry.key === key) return;
     entry.key = key;
     const style = offline ? registry().getBackgroundStyle({ dark }) : registry().getStyle(registry().DEFAULT_PROVIDER_ID, { dark });
+    entry.pendingStyle = typeof style === 'string' ? style : null;
     try {
         map.setStyle(style, { diff: false });
     } catch (err) {
@@ -111,17 +112,16 @@ function applyStyle(map, entry, force) {
     }
 }
 
-function watchMapForFailure(map) {
-    let styled = false;
-    map.on('style.load', () => { styled = true; applyLabels(map); });
+function watchMapForFailure(map, entry) {
+    map.on('style.load', () => { entry.pendingStyle = null; applyLabels(map); });
     map.on('error', e => {
         const url = String(e?.error?.url || '');
         console.warn('[MAP]', e?.error?.message || e);
         // Only the style itself decides: without it nothing draws, not even the routes.
         // A tile that fails leaves the style's background in its place. (A style answered
         // with something that is not one, a captive portal's page, fails with no address.)
-        const styleFailed = (url.startsWith(registry().SENTRY_SIX_HOST) && /style\.json/.test(url)) || (!styled && !url && !e?.sourceId);
-        if (!offline && styleFailed) {
+        const styleFailed = entry.pendingStyle && (url === entry.pendingStyle || (!url && !e?.sourceId));
+        if (!offline && styleFailed && registeredMaps.get(map) === entry) {
             offline = true;
             console.warn('[MAP] The Sentry Six map server did not answer: showing its background with the routes for this session');
             applyEffectiveStyleToAllMaps();
@@ -148,9 +148,9 @@ export function refreshMapStyles() {
  * @param {maplibregl.Map} map
  */
 export function attachMapStyle(map) {
-    const entry = { key: null };
+    const entry = { key: null, pendingStyle: null };
     registeredMaps.set(map, entry);
-    watchMapForFailure(map);
+    watchMapForFailure(map, entry);
     loadSettings().then(() => {
         if (!registeredMaps.has(map)) return; // detached before setting loaded
         applyStyle(map, entry, true);

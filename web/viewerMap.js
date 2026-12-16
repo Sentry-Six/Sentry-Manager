@@ -262,13 +262,13 @@ function buildViewerMap(container, opts = {}) {
 
   // The map server not answering (no internet, the server down): its plain background for
   // this page, the routes and markers still drawn on it, as in SentryUSB and Sentry Connect
-  let styled = false;
-  map.on('style.load', () => { styled = true; });
+  let pendingStyle = null;
+  map.on('style.load', () => { pendingStyle = null; });
   map.on('error', (e) => {
     const url = String(e?.error?.url || '');
     // (a style answered with something that is not one, a captive portal's page, has no address)
-    const styleFailed = (url.startsWith(P().SENTRY_SIX_HOST) && /style\.json/.test(url)) || (!styled && !url && !e?.sourceId);
-    if (offline || !styleFailed) return;
+    const styleFailed = pendingStyle && (url === pendingStyle || (!url && !e?.sourceId));
+    if (destroyed || offline || !styleFailed) return;
     offline = true;
     applyStyle();
   });
@@ -278,6 +278,7 @@ function buildViewerMap(container, opts = {}) {
     if (key === applied) return;
     applied = key;
     const style = offline ? P().getBackgroundStyle({ dark }) : P().getStyle(P().DEFAULT_PROVIDER_ID, { dark });
+    pendingStyle = typeof style === 'string' ? style : null;
     try { map.setStyle(style, { diff: false }); } catch (err) { console.warn('[map]', err); }
   }
 

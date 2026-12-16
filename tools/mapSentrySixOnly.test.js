@@ -91,3 +91,21 @@ test('a provider saved by an earlier build resolves to the Sentry Six map', () =
   for (const old of ['openfreemap', 'google-satellite', 'google', 'osm', undefined]) assert.equal(P.getProvider(old).id, 'sentry-six', String(old));
   assert.deepEqual(Object.keys(P.PROVIDERS), ['sentry-six']);
 });
+
+test('a non-JSON response after a previous style loaded installs the local background', async () => {
+  const m = await load();
+  const map = fakeMap();
+  window._mapDarkMode = false;
+  m.attachMapStyle(map);
+  map.emit('style.load'); // the empty style supplied to the Map constructor
+  await settle();
+  map.emit('style.load'); // the requested light style
+  window._mapDarkMode = true;
+  m.refreshMapStyles();
+  assert.equal(typeof map.styles.at(-1), 'string');
+  quiet(() => map.emit('error', { error: { message: 'Unexpected token < in JSON' } }));
+  assert.equal(m.isMapOffline(), true);
+  assert.equal(map.styles.at(-1).layers[0].paint['background-color'], '#141c21');
+  m.detachMapStyle(map);
+  window._mapDarkMode = false;
+});
