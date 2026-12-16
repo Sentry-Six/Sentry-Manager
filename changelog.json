@@ -1,8 +1,64 @@
 {
   "versions": [
     {
-      "version": "2026.12-keep-window-permissions",
+      "version": "2026.12-community-fixes",
       "build": "next",
+      "date": "2026-12-16",
+      "title": "Faster setup on network shares, a Pause that stays put, and fixes from chufleco",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "The Encoder setup's folder check now takes seconds instead of minutes on a network share. While it runs, the page shows how long it has been going and why the button is waiting."
+        },
+        {
+          "type": "fix",
+          "description": "The Overview Activity card says Running while speed data is being indexed, instead of Idle."
+        },
+        {
+          "type": "fix",
+          "description": "A Pause you press stays paused, also after the app or the server restarts."
+        },
+        {
+          "type": "fix",
+          "description": "The Encoder never replaces a recording you protected in Footage, and never touches folders you did not choose. If it cannot check, it keeps the original and tries again later."
+        },
+        {
+          "type": "improvement",
+          "description": "The guided Encoder levels use the same names as Expert: Balanced, Smaller and Smallest. The recommended level follows your hardware."
+        },
+        {
+          "type": "improvement",
+          "description": "Plainer words across first-time setup and Settings. The Overview no longer waits for Health to finish."
+        },
+        {
+          "type": "fix",
+          "description": "An empty Recycle Bin shows only its message, and held items explain plainly why they are held."
+        },
+        {
+          "type": "improvement",
+          "description": "The vehicle form asks for car model and year only when Screenmate CAN Bridge uploads are on."
+        },
+        {
+          "type": "fix",
+          "description": "Export reads Tesla telemetry from standard H.265 files too."
+        },
+        {
+          "type": "fix",
+          "description": "Encoder page errors show the real reason, and schedule changes wait for Save and stay with the car you edited."
+        },
+        {
+          "type": "improvement",
+          "description": "Maps use only the Sentry Six map server. A route stays on the map when a hotel or airport Wi-Fi sign-in page gets in the way."
+        },
+        {
+          "type": "fix",
+          "description": "The Updates page checks again after an hour, and the certificate warning explains itself better."
+        }
+      ]
+    },
+    {
+      "version": "2026.12-keep-window-permissions",
+      "build": 45,
       "date": "2026-12-04",
       "title": "Read-only new uploads no longer stop the Encoder",
       "changes": [
