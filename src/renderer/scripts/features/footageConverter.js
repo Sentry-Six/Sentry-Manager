@@ -127,7 +127,9 @@ export const cancelFailureOffersDiscard = (code) => !CANCEL_NOT_JOB_FAULT.has(co
 function unwrap(result) {
     if (result && typeof result === 'object' && Object.prototype.hasOwnProperty.call(result, 'ok')) {
         if (result.ok === true) return result.value;
-        throw apiError(result.error?.code, result.error?.details);
+        const error = apiError(result.error?.code, result.error?.details);
+        if (Number.isInteger(result.error?.status)) error.status = result.error.status;
+        throw error;
     }
     return result;
 }
@@ -1240,7 +1242,10 @@ function createFootageConverterController(options = {}) {
     }
 
     function syncSettings(config) {
-        if (elements.sourcePath) elements.sourcePath.value = config.sourceRoot || '';
+        if (elements.sourcePath && currentSource() !== (config.sourceRoot || '')) {
+            elements.sourcePath.value = config.sourceRoot || '';
+            renderAuto();
+        }
         if (elements.destinationPath) elements.destinationPath.value = config.destinationRoot || '';
         setChecked(elements.codecOptions, 'converterCodec', config.codec);
         setChecked(elements.profileOptions, 'converterProfile', config.profileId);
@@ -2018,9 +2023,9 @@ function createFootageConverterController(options = {}) {
 
     // Edits to the automatic options wait for Save schedule: one stray click must not
     // change what runs (an unchecked window would convert around the clock).
-    let autoDirty = false;
+    let autoDraft = null;
     function setAutoDirty(dirty) {
-        autoDirty = dirty;
+        autoDraft = dirty ? { source: currentSource() } : null;
         setHidden(elements.autoSave, !dirty);
         setHidden(elements.autoDiscard, !dirty);
         if (dirty && elements.autoStatus) elements.autoStatus.textContent = message('autoUnsaved', 'Unsaved changes: Save schedule to apply them');
@@ -2028,13 +2033,16 @@ function createFootageConverterController(options = {}) {
     }
 
     async function saveAutoChanges() {
+        const draft = autoDraft;
+        if (!draft || draft.source !== currentSource()) { renderAuto(); return; }
         const settings = autoState?.settings;
         const windowOn = elements.autoWindowEnabled?.checked === true || elements.autoOffPeak?.checked === true;
         if (elements.autoEnabled?.checked && settings?.window && !windowOn
             && !confirmAction(message('autoAnyHourConfirm', 'Convert at any hour of the day? Without a time window, conversion can run around the clock.'))) return;
         // (a save that fails keeps the draft and its Save and Discard)
         if (!(await saveAuto())) return;
-        setAutoDirty(false);
+        // A different car or another edit can have its own draft by the time Save returns.
+        if (draft === autoDraft) setAutoDirty(false);
         renderAuto();
     }
 
@@ -2048,9 +2056,10 @@ function createFootageConverterController(options = {}) {
     function renderAuto() {
         const settings = autoState?.settings;
         const status = autoState?.status || {};
+        if (autoDraft && autoDraft.source !== currentSource()) setAutoDirty(false);
         if (!settings) return;
         // (a live update must not overwrite options the person has not saved yet)
-        if (autoDirty) {
+        if (autoDraft) {
             renderAutoList();
             return;
         }
@@ -2197,6 +2206,7 @@ function createFootageConverterController(options = {}) {
             const chosen = unwrap(await api.chooseConverterFolder(purpose, field?.value || undefined));
             if (chosen && field) {
                 field.value = chosen;
+                if (purpose === 'source') renderAuto();
                 updateOutputMode();
             }
         } catch (error) {

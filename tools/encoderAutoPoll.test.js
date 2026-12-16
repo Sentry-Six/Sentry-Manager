@@ -72,3 +72,64 @@ test('put away before the start: no poll until shown', async () => {
     c.destroy();
   }
 });
+
+test('switching cars discards the prior schedule draft and cannot remove the new car', async () => {
+  const { createFootageConverterController } = await load();
+  const control = value => Object.assign(new EventTarget(), { value, hidden: true });
+  const source = control('/car-a'), enabled = control(''), save = control('');
+  const choose = control('');
+  const fields = { '#converterSourcePath': source, '#converterAutoEnabled': enabled, '#converterAutoSave': save, '#converterChooseSource': choose };
+  const state = { settings: { enabled: true, configs: [{ sourceRoot: '/car-a' }, { sourceRoot: '/car-b' }] } };
+  const writes = [];
+  const { api } = fakeApi();
+  api.getConverterAuto = async () => state;
+  api.setConverterAuto = async change => { writes.push(change); return state; };
+  const root = { ...emptyRoot, querySelector: key => fields[key] };
+  const c = createFootageConverterController({ api, root, storage: null, autoPollMs: 0 });
+  try {
+    await c.init();
+    assert.equal(enabled.checked, true);
+    enabled.checked = false;
+    enabled.dispatchEvent(new Event('change'));
+    source.dispatchEvent(new Event('input'));
+    assert.equal(save.hidden, false, 'same car keeps its draft');
+    source.value = '/car-b';
+    source.dispatchEvent(new Event('change'));
+    assert.equal(enabled.checked, true, 'the new car shows its saved schedule');
+    assert.equal(save.hidden, true);
+    save.dispatchEvent(new Event('click'));
+    assert.deepEqual(writes, []);
+    let finish;
+    api.setConverterAuto = change => { writes.push(change); return new Promise(resolve => { finish = resolve; }); };
+    enabled.checked = false;
+    enabled.dispatchEvent(new Event('change'));
+    save.dispatchEvent(new Event('click'));
+    assert.equal(writes[0].removeSource, '/car-b');
+    source.value = '/car-a';
+    source.dispatchEvent(new Event('change'));
+    enabled.checked = false;
+    enabled.dispatchEvent(new Event('change'));
+    finish(state);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(save.hidden, false, 'finishing the old save preserves the newer draft');
+    assert.equal(enabled.checked, false);
+    api.chooseConverterFolder = async () => '/car-b';
+    choose.dispatchEvent(new Event('click'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(source.value, '/car-b');
+    assert.equal(save.hidden, true, 'the folder picker also discards the old draft');
+    assert.equal(enabled.checked, true);
+  } finally { c.destroy(); }
+});
+
+test('an HTTP error from the converter bridge shows its numeric status', async () => {
+  const { createFootageConverterController } = await load();
+  const { api } = fakeApi();
+  api.getConverterCapabilities = async () => ({ ok: false, error: { code: 'HTTP_ERROR', status: 503 } });
+  const notices = [];
+  const c = createFootageConverterController({ api, root: emptyRoot, storage: null, autoPollMs: 0, notify: text => notices.push(text) });
+  try {
+    await c.init();
+    assert.match(notices[0], /answered 503/);
+  } finally { c.destroy(); }
+});
