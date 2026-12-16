@@ -23,18 +23,33 @@ const compatibility = (body) => [0x66, 0x01, body.length, ...body, 0x80];
 const x265Info = () => standardSei(39, [...new Array(16).fill(0xab), ...Buffer.from('x265 (build 215)')]);
 const picture = () => [0x02, 0x01, 0xd0];
 
-function clip(samples) {
-    const bytes = [];
-    const table = [];
-    for (const nals of samples) {
-        const offset = bytes.length;
-        for (const nal of nals) bytes.push(0, 0, 0, nal.length, ...nal);
-        table.push({ offset, size: bytes.length - offset, timestamp: table.length * 33 });
-    }
-    const mp4 = new DashcamMP4(Uint8Array.from(bytes).buffer);
-    mp4._samples = table;
-    mp4.getConfig = () => ({ sampleEntry: 'hvc1', lengthSize: 4, durations: table.map(() => 33), sps: null, pps: null });
-    return mp4;
+// Build the sample tables and length-prefixed pictures consumed by the export entry point.
+function u32(n) {
+    const bytes = Buffer.alloc(4);
+    bytes.writeUInt32BE(n);
+    return bytes;
+}
+function box(name, ...parts) {
+    const body = Buffer.concat(parts);
+    return Buffer.concat([u32(8 + body.length), Buffer.from(name), body]);
+}
+function clip(samples, entry = 'hvc1') {
+    const lengthSize = entry === 'hev1' ? 2 : 4;
+    const pictures = samples.map(nals => Buffer.concat(nals.flatMap(nal => [u32(nal.length).subarray(4 - lengthSize), Buffer.from(nal)])));
+    const mdat = box('mdat', ...pictures);
+    const hvcc = Buffer.alloc(23);
+    hvcc[0] = 1;
+    hvcc[21] = lengthSize - 1;
+    const stbl = box('stbl',
+        box('stsd', u32(0), u32(1), box(entry, Buffer.alloc(78), box('hvcC', hvcc))),
+        box('stts', u32(0), u32(1), u32(samples.length), u32(33)),
+        box('stsc', u32(0), u32(1), u32(1), u32(samples.length), u32(1)),
+        box('stsz', u32(0), u32(0), u32(samples.length), ...pictures.map(pic => u32(pic.length))),
+        box('stco', u32(0), u32(1), u32(8)));
+    const mdia = box('mdia', box('hdlr', Buffer.alloc(8), Buffer.from('vide')),
+        box('mdhd', Buffer.alloc(12), u32(1000)), box('minf', stbl));
+    const file = Buffer.concat([mdat, box('moov', box('trak', mdia))]);
+    return new DashcamMP4(Uint8Array.from(file).buffer);
 }
 
 const SeiMetadata = { decode: (payload) => ({ id: payload[0] }) };
@@ -75,4 +90,32 @@ test('Tesla\'s record after other messages in the same SEI NAL is found', () => 
 test('SEI that is not Tesla\'s (encoder info, other user data) is ignored', () => {
     const frames = clip([[x265Info(), standardSei(39, [1, 2, 3, 4, 5]), picture()]]).readFrames(SeiMetadata);
     assert.deepEqual(ids(frames), [[null]]);
+});
+
+for (const entry of ['hvc1', 'hev1']) {
+    test(`CSV export keeps distinct records in one ${entry} SEI and removes per-picture copies`, () => {
+        const a = tesla(1), b = tesla(2);
+        const together = [39 << 1, 1, 5, a.length, ...a, 5, b.length, ...b, 0x80];
+        const file = clip([[together, picture(), standardSei(40, a)], [standardSei(39, b), picture()]], entry);
+        assert.deepEqual(plain(file.extractSeiMessages(SeiMetadata).map(record => record.id)), [1, 2, 2]);
+        const timed = file.parseFrames(SeiMetadata).flatMap(frame =>
+            DashcamMP4.recordsOf(frame).map(([ms, record]) => [ms, record.id]));
+        assert.deepEqual(plain(timed), [[0, 1], [0, 2], [33, 2]]);
+    });
+}
+
+test('a compatibility record keeps its own copies and the other standard record on that picture', () => {
+    const marker = [0x61, 0x01, 0x80];
+    const file = clip([[standardSei(39, tesla(4)), compatibility(tesla(4)), compatibility(tesla(4)),
+        marker, picture(), standardSei(40, tesla(5))]]);
+    const [frame] = file.parseFrames(SeiMetadata);
+    assert.deepEqual(plain(DashcamMP4.recordsOf(frame).map(([ms, r]) => [ms, r.id])), [[0, 4], [0, 5], [33, 4]]);
+    assert.deepEqual(plain(file.extractSeiMessages(SeiMetadata).map(r => r.id)), [4, 5, 4]);
+});
+
+test('a bad SEI stop byte cannot supply telemetry and a later valid record still exports', () => {
+    const bad = standardSei(39, tesla(6));
+    bad[bad.length - 1] = 0;
+    const file = clip([[bad, picture(), standardSei(40, tesla(7))]]);
+    assert.deepEqual(plain(file.extractSeiMessages(SeiMetadata).map(r => r.id)), [7]);
 });
