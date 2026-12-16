@@ -24,6 +24,10 @@
         },
         {
           "type": "improvement",
+          "description": "Replacing originals now always decodes every frame of the smaller copy before the original is swapped. Each clip takes about 10% longer, and a copy with a bad frame can no longer replace a good original."
+        },
+        {
+          "type": "improvement",
           "description": "The guided Encoder levels use the same names as Expert: Balanced, Smaller and Smallest. The recommended level follows your hardware."
         },
         {

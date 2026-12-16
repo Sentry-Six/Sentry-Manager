@@ -283,6 +283,15 @@ fn conversions_as_node_runs_them() {
         let ran = ffmpeg_calls(&fixtures().ffmpeg, &rust_base);
         let encodes = ran.iter().filter(|c| c.windows(2).any(|w| w[0] == "-i" && w[1].starts_with("<base>/")) && c.iter().any(|a| a == "libx265")).count();
         assert_eq!(encodes, names.len(), "{mode} {network}: every clip's encode recorded: {ran:?}");
+        // Replacing originals always runs Full verification (every frame decoded) before the
+        // swap, which Node's quick-verified reference runs never did: one decode per clip,
+        // left out of the comparison with Node's runs below.
+        // (other tests share the recording ffmpeg: count this job's own decodes only)
+        let full_decode = |c: &Vec<String>| c.windows(2).any(|w| w[0] == "-err_detect" && w[1] == "explode")
+            && c.windows(2).any(|w| w[0] == "-i" && w[1].starts_with("<base>/"));
+        let decodes = ran.iter().filter(|c| full_decode(c)).count();
+        assert_eq!(decodes, if mode == "replace" { names.len() } else { 0 }, "{mode} {network}: one full decode per replaced clip: {ran:?}");
+        let ran: Vec<Vec<String>> = ran.into_iter().filter(|c| !full_decode(c)).collect();
         if same_ffmpeg {
             // (libx265's pool: one thread per usable CPU, on Node's machine then and on this one now)
             let read = |p: &str| fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default();
