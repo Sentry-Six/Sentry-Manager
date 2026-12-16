@@ -10,6 +10,7 @@
 //! file writes happen outside it) and one tick at a time.
 
 use super::contracts::{lanes_total, node_key_of, normalize_lanes};
+use super::error::{CError, CResult};
 use super::service::SResult;
 use indexmap::IndexMap;
 pub mod speed;
@@ -464,6 +465,7 @@ pub struct Auto {
     sweep_abort: Mutex<Option<Arc<AtomicBool>>>,
     speed_backend: Mutex<Option<Arc<dyn speed::Backend>>>,
     speed_write: Mutex<()>,
+    state_write: Mutex<()>,
     settings_edit: Mutex<()>,
     /// set when one of its jobs ended: the timer ticks at once instead of at its next interval
     wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
@@ -488,7 +490,7 @@ impl Auto {
             "activeSource": null, "round": [], "sources": {}, "pending": {}, "active": {},
             "heldManual": [], "handledManual": []
         });
-        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), timer: None, calendar: [Value::Null, Value::Null], round_open: false, round_at: None, catch_up_retry: Default::default(), owner_paused: vec![], owner_epoch: 0, owner_marks: Default::default(), window_open: true }), ticking: Mutex::new(()), job_control: Mutex::new(()), sweep_abort: Mutex::new(None), speed_backend: Mutex::new(None), speed_write: Mutex::new(()), settings_edit: Mutex::new(()), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
+        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), timer: None, calendar: [Value::Null, Value::Null], round_open: false, round_at: None, catch_up_retry: Default::default(), owner_paused: vec![], owner_epoch: 0, owner_marks: Default::default(), window_open: true }), ticking: Mutex::new(()), job_control: Mutex::new(()), sweep_abort: Mutex::new(None), speed_backend: Mutex::new(None), speed_write: Mutex::new(()), state_write: Mutex::new(()), settings_edit: Mutex::new(()), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -738,6 +740,13 @@ impl Auto {
     }
 
     fn save_state(&self) {
+        let _ = self.persist_state();
+    }
+
+    fn persist_state(&self) -> CResult<()> {
+        // Serialize the snapshot as well as the rename. A tick with an older snapshot
+        // must never overwrite a Pause that has already been acknowledged.
+        let _write = self.state_write.lock().unwrap_or_else(|p| p.into_inner());
         let body = {
             let s = self.lock();
             let active = s.status["active"].as_object().cloned().unwrap_or_default();
@@ -759,7 +768,8 @@ impl Auto {
             }
             body
         };
-        let _ = self.write_json(STATE_FILE, &body);
+        self.write_json(STATE_FILE, &body)?;
+        Ok(())
     }
 
     /// The vehicles in their catch-up run: status `catchUp`, `{ "<sourceRoot>": { "since": ms } }`,
@@ -1566,8 +1576,26 @@ impl Auto {
         Ok(())
     }
 
-    /// start(): the saved settings, the automatic jobs still running when the app closed, the ticks
-    pub fn start(self: &Arc<Self>) -> Value {
+    /// Read once before reconciling jobs. A missing file is normal on first use.
+    /// An unreadable one could contain a person's Pause, including for a manual job.
+    pub(crate) fn startup_state(&self) -> CResult<Value> {
+        let bytes = match std::fs::read(self.o.directory.join(STATE_FILE)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+            Err(e) => return Err(e.into()),
+        };
+        let invalid = || CError::new("INVALID_AUTO_STATE", "Could not read the saved conversion pauses");
+        let state: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if !state.is_object() || state.get("ownerPausedJobIds").is_some_and(|ids| {
+            ids.as_array().is_none_or(|ids| ids.iter().any(|id| id.as_str().is_none_or(str::is_empty)))
+        }) {
+            return Err(invalid());
+        }
+        Ok(state)
+    }
+
+    /// The saved settings, the automatic jobs still running when the app closed, the ticks.
+    pub(crate) fn start_with_state(self: &Arc<Self>, st: &Value) -> Value {
         self.load_speed();
         if let Some(stored) = self.read_json(SETTINGS_FILE) {
             let stored = self.repair_legacy_device_settings(SETTINGS_FILE, stored);
@@ -1583,7 +1611,6 @@ impl Auto {
             self.load_index(c);
         }
         if let Ok(jobs) = self.o.service.list_summaries() {
-            let st = self.read_json(STATE_FILE).unwrap_or(Value::Null);
             let mut paused: Vec<Value> = st["pausedForWindowJobIds"].as_array().cloned().unwrap_or_default();
             if super::jobstore::normalize::truthy(&st["pausedForWindowJobId"]) {
                 paused.push(st["pausedForWindowJobId"].clone());
@@ -1617,17 +1644,15 @@ impl Auto {
             }
             self.changed();
         }
-        let st = self.read_json(STATE_FILE).unwrap_or(Value::Null);
         let ids = |v: &Value| v.as_array().cloned().unwrap_or_default().into_iter().filter(Value::is_string).take(64).collect::<Vec<_>>();
         {
             let mut s = self.lock();
-            for id in st["ownerPausedJobIds"].as_array().cloned().unwrap_or_default().into_iter().filter(Value::is_string).take(4096) {
-                let id = id.as_str().unwrap().to_string();
-                if !s.owner_paused.contains(&id) {
+            for id in st["ownerPausedJobIds"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if !s.owner_marks.contains_key(id) {
                     s.owner_epoch += 1;
                     let e = s.owner_epoch;
-                    s.owner_marks.insert(id.clone(), e);
-                    s.owner_paused.push(id);
+                    s.owner_marks.insert(id.to_string(), e);
+                    s.owner_paused.push(id.to_string());
                 }
             }
             for k in ["heldManual", "handledManual"] {
@@ -1918,9 +1943,9 @@ impl Auto {
     }
 
     /// A Pause from a page: recorded as the person's before the job is paused, between two
-    /// ticks, so a tick deciding to resume it never runs in between. A pause that fails
-    /// leaves no record.
-    pub fn owner_pause<T, E>(&self, id: &str, pause: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    /// ticks, so a tick deciding to resume it never runs in between. If saving fails,
+    /// keep the live hold but report the error so the person can retry.
+    pub fn owner_pause<T>(&self, id: &str, pause: impl FnOnce() -> SResult<T>) -> SResult<T> {
         let r = {
             let _ctl = self.job_control.lock().unwrap_or_else(|p| p.into_inner());
             let had = self.owner_paused(id);
@@ -1939,8 +1964,9 @@ impl Auto {
             r
         };
         if r.is_ok() {
-            self.save_state();
+            let saved = self.persist_state();
             self.changed();
+            saved?;
         }
         r
     }

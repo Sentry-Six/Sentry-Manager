@@ -1452,7 +1452,7 @@ fn alpha50_early_resume_explains_startup_recovery_and_preserves_the_job() {
     c.service.recover(m.id(), true).unwrap();
     let snapshot = c.service.get(m.id()).unwrap();
     let response = c.service.resume(m.id());
-    c.service.continue_recovery(m.id()).unwrap();
+    c.service.continue_recovery(m.id(), false).unwrap();
     c.service.wait_for_recovery(m.id()).unwrap();
     c.shutdown();
     assert_eq!(snapshot["startupRecovering"], true);
@@ -1562,4 +1562,74 @@ fn safety49_restart_checks_a_clip_after_its_snapshot_record_was_cleared() {
         c.shutdown();
         fs::remove_dir_all(base).unwrap();
     }
+}
+
+fn restart_with_acknowledged_pause(automatic: bool) {
+    let base = make_base("owner-restart", 1);
+    let open_runtime = || {
+        let mut options = RuntimeOptions::new(base.join("data"), base.join("temp"), "ffmpeg", "ffprobe");
+        options.auto_timer = false;
+        Converter::open(options).unwrap()
+    };
+    let id = "aaaaaaaa-aaaa-4aaa-baaa-aaaaaaaaaaaa";
+    let path = base.join("footage").join(EVENT).join(clip_name(0));
+    let before = sha(&path);
+    {
+        let c = open_runtime();
+        let mut cfg = config(&base, "replace", "direct", 1);
+        if automatic {
+            cfg["autoConvert"] = json!(true);
+        }
+        let initial = json!({"id":id, "state":"discovering", "config":cfg, "items":[], "discoveryComplete":false});
+        c.store.create(initial.as_object().unwrap()).unwrap();
+        // The user has received their Pause response while the worker has yet to park.
+        c.auto.owner_pause(id, || c.service.pause(id)).unwrap();
+        assert_eq!(c.service.get(id).unwrap()["state"], "discovering");
+        let dir = base.join("data/converter-auto");
+        let saved: Value = serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
+        assert_eq!(saved["ownerPausedJobIds"], json!([id]));
+        if automatic {
+            fs::write(dir.join("settings.json"), json!({"enabled":true,"configs":[cfg]}).to_string()).unwrap();
+        }
+    }
+    let reopened = open_runtime();
+    reopened.start().unwrap();
+    reopened.service.wait_for_recovery(id).unwrap();
+    let job = reopened.store.load(id).unwrap().unwrap();
+    let state = job.state();
+    let untouched = job.items.is_empty() && job.get("recovery").is_none() && sha(&path) == before;
+    reopened.shutdown();
+    fs::remove_dir_all(base).unwrap();
+    assert_eq!(state, super::super::jobstore::states::JobState::Paused);
+    assert!(untouched, "startup must park before it discovers or replaces another clip");
+}
+
+#[test]
+fn restart_restores_a_persons_pause_before_manual_recovery_runs() {
+    restart_with_acknowledged_pause(false);
+}
+
+#[test]
+fn restart_restores_a_persons_pause_before_configured_automatic_recovery_runs() {
+    restart_with_acknowledged_pause(true);
+}
+
+#[test]
+fn unreadable_pause_state_keeps_recovery_gated_until_the_owner_record_is_read() {
+    let base = make_base("pause-record-read", 0);
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    let id = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+    let m = json!({"id":id, "state":"discovering", "config":config(&base, "replace", "direct", 1), "items":[]});
+    c.store.create(m.as_object().unwrap()).unwrap();
+    let dir = base.join("data/converter-auto");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("state.json"), b"{").unwrap();
+    assert!(c.start().is_err());
+    assert_eq!(c.store.load(id).unwrap().unwrap().state().as_str(), "discovering");
+    fs::write(dir.join("state.json"), json!({"ownerPausedJobIds":[id]}).to_string()).unwrap();
+    c.start().unwrap();
+    c.service.wait_for_recovery(id).unwrap();
+    assert_eq!(c.service.get(id).unwrap()["state"], "paused");
+    c.shutdown();
+    fs::remove_dir_all(base).unwrap();
 }

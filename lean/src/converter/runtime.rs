@@ -278,6 +278,7 @@ impl Converter {
         if let Some(r) = &*started {
             return Ok(r.clone());
         }
+        let state = self.auto.startup_state()?;
         let (summaries, complete) = self.store.startup_summaries()?;
         if complete {
             self.sweep_unreferenced_snapshot_folders(&summaries);
@@ -308,15 +309,16 @@ impl Converter {
         }
         // automatic conversion's settings and index before any automatic job resumes discovering,
         // and the pause of a job whose folder was taken out before its recovery relaunches it
-        self.auto.start();
+        self.auto.start_with_state(&state);
+        let auto = self.auto.clone();
         let service = self.service.clone();
         let ids: Vec<String> = recovered.iter().filter_map(|s| s["id"].as_str().map(str::to_string)).collect();
         std::thread::spawn(move || {
             for id in ids {
-                let _ = service.continue_recovery(&id);
+                let _ = service.continue_recovery(&id, auto.owner_mark(&id).is_some());
                 let _ = service.wait_for_recovery(&id);
             }
-            retry_recoveries(&service, retry);
+            retry_recoveries(&service, &auto, retry);
         });
         if complete {
             sweep_empty_snapshot_folders(&self.service, &self.bench, &self.temp_path);
@@ -974,7 +976,7 @@ pub(crate) fn auto_devices(d: Arc<super::devices::Registry>) -> Arc<dyn Fn() -> 
 /// recovered and resumed, or the converter stops. Only a job whose paths cannot be inspected yet (a
 /// share still reconnecting) is tried again; any other refusal is final and the job waits for the
 /// user (Resume, Cancel or Discard), as it is.
-fn retry_recoveries(service: &Service, mut ids: Vec<(String, Option<i64>)>) {
+fn retry_recoveries(service: &Service, auto: &super::auto_convert::Auto, mut ids: Vec<(String, Option<i64>)>) {
     let mut delay = service.0.o.backoff_initial_ms.saturating_mul(5).max(1);
     let max = service.0.o.backoff_max_ms.saturating_mul(10).max(delay);
     while !ids.is_empty() {
@@ -1008,7 +1010,7 @@ fn retry_recoveries(service: &Service, mut ids: Vec<(String, Option<i64>)>) {
             match service.recover(&id, true) {
                 Ok(_) => {
                     eprintln!("[CONVERTER] The interrupted job {id} is recovered and carries on");
-                    let _ = service.continue_recovery(&id);
+                    let _ = service.continue_recovery(&id, auto.owner_mark(&id).is_some());
                     let _ = service.when_idle(&id);
                 }
                 Err(e) if e.code.as_deref() == Some("INSPECTION_FAILED") => still.push((id, revision)),

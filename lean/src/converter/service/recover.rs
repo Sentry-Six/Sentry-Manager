@@ -146,11 +146,14 @@ impl Service {
     }
 
     /// continueRecovery(id)
-    pub fn continue_recovery(&self, id: &str) -> SResult<()> {
+    pub fn continue_recovery(&self, id: &str, owner_paused: bool) -> SResult<()> {
         let rt = self.ensure_runtime(id)?;
         {
             let mut s = rt.lock();
             if s.release_recovery == Some(false) && !self.0.shutting_down.load(Ordering::SeqCst) {
+                // Restore a Pause that returned before the worker drained. Recovery can
+                // reconcile an interrupted replacement, then launch parks before new work.
+                s.pause_requested |= owner_paused;
                 s.release_recovery = Some(true);
             }
         }

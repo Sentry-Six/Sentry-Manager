@@ -8,6 +8,12 @@ use std::collections::HashMap;
 #[path = "speed_tests.rs"]
 mod speed_tests;
 
+impl Auto {
+    pub(crate) fn start(self: &Arc<Self>) -> Value {
+        self.start_with_state(&self.startup_state().unwrap())
+    }
+}
+
 #[test]
 fn folder_scope_startup_health_loads_both_active_and_saved_vehicle_selections() {
     let temp = tempdir().unwrap();
@@ -1686,13 +1692,13 @@ fn a_job_the_person_paused_is_never_resumed_by_an_automatic_hold() {
     assert_eq!(t.s.started().len(), 1);
     // a Pause that fails leaves no record, and the automatic holds as they were
     t.auto.set_entry("/cars/a", "pausedForWindow", true);
-    let failed: Result<(), &str> = t.auto.owner_pause("job-1", || Err("JOB_NOT_FOUND"));
+    let failed: SResult<()> = t.auto.owner_pause("job-1", || Err(Fail::code("JOB_NOT_FOUND")));
     assert!(failed.is_err());
     assert!(!t.auto.owner_paused("job-1"));
     assert_eq!(t.status("active")["/cars/a"]["pausedForWindow"], true, "a failed Pause ends no hold");
     t.auto.set_entry("/cars/a", "pausedForWindow", false);
     // the person presses Pause while the clips in progress still finish: recorded first
-    let seen = t.auto.owner_pause("job-1", || -> Result<bool, ()> { Ok(t.auto.owner_paused("job-1")) }).unwrap();
+    let seen = t.auto.owner_pause("job-1", || Ok(t.auto.owner_paused("job-1"))).unwrap();
     assert!(seen, "recorded before the pause itself");
     t.s.set("job-1", |j| j["state"] = json!("paused"));
     // holds the automatic side had, or takes, never resume it: window, devices, both
@@ -2130,4 +2136,18 @@ fn after_a_restart_a_job_whose_folder_was_taken_out_is_paused_again() {
     let again = Auto::new(opts(s.clone(), scanner_of(Default::default(), Default::default()), d.path()));
     again.start();
     assert_eq!(*s.paused.lock().unwrap(), vec!["gone".to_string(), "recovering".to_string()]);
+}
+
+#[test]
+fn a_pause_is_acknowledged_only_after_it_can_be_restored() {
+    let t = sched_with(tempdir().unwrap(), utc_ms(2026, 11, 21, 10), |_| {});
+    let dir = &t.auto.o.directory;
+    std::fs::create_dir_all(dir.join("state.json.tmp")).unwrap();
+    let failed: SResult<()> = t.auto.owner_pause("job-1", || Ok(()));
+    assert!(failed.is_err());
+    assert!(t.auto.owner_paused("job-1"), "the running service still holds the job");
+    std::fs::remove_dir(dir.join("state.json.tmp")).unwrap();
+    let retried: SResult<()> = t.auto.owner_pause("job-1", || Ok(()));
+    retried.unwrap();
+    assert_eq!(t.auto.read_json(STATE_FILE).unwrap()["ownerPausedJobIds"], json!(["job-1"]));
 }
