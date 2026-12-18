@@ -1,6 +1,8 @@
 //! Database snapshots (server/snapshots.js): once a day a consistent copy of
 //! manager.db goes to data/snapshots/manager-YYYY-MM-DD.db (VACUUM INTO, safe
-//! while the app runs); the newest 7 are kept. Restoring puts the chosen one
+//! while the app runs); the newest 7 are kept. A copy made by hand on a day
+//! that has one already gets a name of its own, manager-YYYY-MM-DD-HHMMSS.db
+//! (the newest 7 of those are kept apart). Restoring puts the chosen one
 //! next to the database as manager.db.restore and restarts; at the next
 //! start, before the database is opened, `apply_pending_restore` moves the
 //! current one aside (manager.db.before-restore) and puts the snapshot in
@@ -12,11 +14,19 @@ use std::path::{Path, PathBuf};
 
 pub const KEEP: usize = 7;
 
+/// A snapshot's name as (day, time): the time (HHMMSS, UTC) only for one made by hand
+/// beside the day's own, else "".
+fn snapshot_parts(name: &str) -> Option<(&str, &str)> {
+    let stamp = name.strip_prefix("manager-")?.strip_suffix(".db")?;
+    let b = stamp.as_bytes();
+    let dash = |i: usize| matches!(i, 4 | 7 | 10);
+    let ok = matches!(b.len(), 10 | 17) && b.iter().enumerate().all(|(i, c)| if dash(i) { *c == b'-' } else { c.is_ascii_digit() });
+    // (all ASCII by now, so the cuts are on characters)
+    ok.then(|| (&stamp[..10], stamp.get(11..).unwrap_or("")))
+}
+
 fn snapshot_day(name: &str) -> Option<&str> {
-    let day = name.strip_prefix("manager-")?.strip_suffix(".db")?;
-    let b = day.as_bytes();
-    let ok = b.len() == 10 && b[4] == b'-' && b[7] == b'-' && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
-    ok.then_some(day)
+    snapshot_parts(name).map(|(day, _)| day)
 }
 
 /// Before the database is opened: put a snapshot chosen for restoring in place.
@@ -72,8 +82,8 @@ impl Snapshots {
     pub fn list(&self) -> Vec<Value> {
         let Ok(rd) = fs::read_dir(&self.dir) else { return Vec::new() };
         let mut names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| snapshot_day(n).is_some()).collect();
-        names.sort();
-        names.reverse();
+        // (by day, then time: the day's own copy is older than one made by hand beside it)
+        names.sort_by(|a, b| snapshot_parts(b).cmp(&snapshot_parts(a)));
         names
             .into_iter()
             .map(|name| {
@@ -85,13 +95,19 @@ impl Snapshots {
             .collect()
     }
 
-    /// Today's snapshot (UTC day, as toISOString), unless there is one already (or `force`).
+    /// Today's snapshot (UTC day, as toISOString), unless there is one already; with `force` (made
+    /// by hand) it is then kept beside that one, never in its place.
     pub fn take(&self, vacuum_into: &dyn Fn(&str) -> Result<(), String>, today: &str, force: bool) -> Result<Option<String>, String> {
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        let name = format!("manager-{today}.db");
-        let file = self.dir.join(&name);
-        if file.exists() && !force {
-            return Ok(None);
+        let mut name = format!("manager-{today}.db");
+        let mut file = self.dir.join(&name);
+        if file.exists() {
+            if !force {
+                return Ok(None);
+            }
+            let time = super::js::iso(super::store::now_ms())[11..19].replace(':', "");
+            name = format!("manager-{today}-{time}.db");
+            file = self.dir.join(&name);
         }
         let pid = std::process::id();
         // Partial copies an earlier process left (a failed VACUUM before a restart).
@@ -113,8 +129,13 @@ impl Snapshots {
             let _ = fs::remove_file(&tmp);
             return Err(e.to_string());
         }
-        for old in self.list().iter().skip(self.keep) {
-            if let Some(n) = old["name"].as_str() {
+        // the daily ones and those made by hand are counted apart: neither pushes out the other
+        let (mut daily, mut by_hand) = (0, 0);
+        for old in self.list() {
+            let Some(n) = old["name"].as_str() else { continue };
+            let count = if snapshot_parts(n).is_some_and(|(_, time)| time.is_empty()) { &mut daily } else { &mut by_hand };
+            *count += 1;
+            if *count > self.keep {
                 let _ = fs::remove_file(self.dir.join(n));
             }
         }
@@ -187,6 +208,49 @@ mod tests {
         assert!(PathBuf::from(format!("{}.before-restore", db_file.display())).exists());
         assert!(!apply_pending_restore(&db_file).unwrap(), "nothing pending");
         drop(db);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_made_by_hand_never_replaces_the_days_own_and_never_pushes_out_daily_ones() {
+        let dir = std::env::temp_dir().join(format!("lean-snap-hand-{}-{}", std::process::id(), store::now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("manager.db");
+        let db = Connection::open(&db_file).unwrap();
+        store::ensure_schema(&db).unwrap();
+        let snaps = Snapshots { db_file: db_file.clone(), dir: dir.join("snapshots"), keep: KEEP };
+        for d in 1..=6 {
+            snaps.take(&vac(&db), &format!("2026-11-0{d}"), false).unwrap();
+        }
+        store::set(&db, "marker", &json!("good")).unwrap();
+        snaps.take(&vac(&db), "2026-11-07", false).unwrap();
+        store::set(&db, "marker", &json!("broken")).unwrap();
+        let by_hand = snaps.take(&vac(&db), "2026-11-07", true).unwrap().unwrap();
+        assert!(by_hand.starts_with("manager-2026-11-07-") && by_hand.len() == "manager-2026-11-07-101112.db".len(), "{by_hand}");
+        let list = snaps.list();
+        assert_eq!((list[0]["name"].as_str(), list[1]["name"].as_str()), (Some(by_hand.as_str()), Some("manager-2026-11-07.db")), "newest first");
+        assert_eq!(list[0]["day"], "2026-11-07");
+        snaps.prepare_restore(&by_hand).unwrap();
+        assert!(snaps.prepare_restore("manager-2026-11-07-../../x.db").is_err());
+        // more by hand than are kept (older ones, then one more taken now)
+        for s in 0..8 {
+            fs::write(snaps.dir.join(format!("manager-2026-11-06-10000{s}.db")), b"x").unwrap();
+        }
+        snaps.take(&vac(&db), "2026-11-07", true).unwrap();
+        let names: Vec<String> = snaps.list().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect();
+        let daily: Vec<&String> = names.iter().filter(|n| n.len() == "manager-2026-11-07.db".len()).collect();
+        assert_eq!(daily.len(), 7, "every daily one is still there: {names:?}");
+        assert_eq!(names.len() - daily.len(), 7, "the newest 7 by hand: {names:?}");
+        assert!(names.contains(&by_hand));
+        // the day's own brings back the state from before the mistake
+        snaps.prepare_restore("manager-2026-11-07.db").unwrap();
+        drop(db);
+        assert!(apply_pending_restore(&db_file).unwrap());
+        let db = Connection::open(&db_file).unwrap();
+        assert_eq!(store::get(&db, "marker").unwrap(), Some(json!("good")));
+        drop(db);
+        // a partial one is cleared as a daily one is
+        assert!(stale_tmp(".manager-2026-11-07-101112.db.1.tmp", 2));
         fs::remove_dir_all(&dir).unwrap();
     }
 

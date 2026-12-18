@@ -557,13 +557,17 @@ impl Service {
                 return false;
             }
             known.insert(key);
-            let converted = {
+            // (a separate folder gets its converted clips too, copied as they are: those are
+            // queued, and one that is there already from an earlier run is skipped)
+            let done = if !replace {
+                super::already_at_destination(&config, &d.value).then_some(super::ALREADY_IN_DESTINATION_RESULT)
+            } else {
                 let mut found = d.value.clone();
                 found["ino"] = json!(d.ino);
-                self.converted_codec_of(rt, &found)
+                self.converted_codec_of(rt, &found).map(|_| "already-converted")
             };
-            if converted.is_some() {
-                pending.push(Self::create_queue_item(rt, &d.value, vec![("state", ItemState::Skipped.into()), ("eligibleVideo", json!(false)), ("resultCode", json!("already-converted"))]));
+            if let Some(code) = done {
+                pending.push(Self::create_queue_item(rt, &d.value, vec![("state", ItemState::Skipped.into()), ("eligibleVideo", json!(false)), ("resultCode", json!(code))]));
             } else {
                 pending.push(Self::create_queue_item(rt, &d.value, vec![]));
                 pending_work += 1;
@@ -1101,6 +1105,48 @@ impl Service {
         Ok((staged.staged_source.clone(), if own.paths.is_empty() { None } else { Some(own) }, Some(authority)))
     }
 
+    /// A separate-folder run's file that an earlier run put at its destination: nothing to do.
+    fn skip_already_there(&self, rt: &Arc<Runtime>, id: &str) -> SResult<()> {
+        self.item_patch(rt, id, vec![("state", Some(ItemState::Skipped.into())), ("eligibleVideo", Some(json!(false))), ("resultCode", Some(json!(super::ALREADY_IN_DESTINATION_RESULT)))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
+        Ok(())
+    }
+
+    /// The share's error when `source` cannot be opened and read now (None: it can, or it
+    /// fails for another reason). What a program says of it ("cannot read the file") does not
+    /// tell a dropped share from a bad clip.
+    fn source_lost(&self, rt: &Runtime, source: &str) -> Option<Fail> {
+        use std::io::Read;
+        if rt.aborted() {
+            return None;
+        }
+        let e = std::fs::File::open(source).and_then(|mut f| f.read(&mut [0u8; 1])).err()?;
+        lost_source(&e, source)
+    }
+
+    /// `e`, or the share's error when the original cannot be read now: the job then waits for
+    /// the share instead of failing the clip.
+    fn or_source_lost(&self, rt: &Runtime, e: Fail, source: &str) -> Fail {
+        if ["VIDEO_INSPECTION_FAILED", "STAGING_FAILED", "SOURCE_CHANGED"].iter().any(|c| e.is(c)) {
+            if let Some(lost) = self.source_lost(rt, source) {
+                return lost;
+            }
+        }
+        e
+    }
+
+    /// Waits while the share of a file to copy does not answer.
+    fn wait_for_source(&self, rt: &Arc<Runtime>, id: &str, source: &str) -> SResult<()> {
+        while self.source_lost(rt, source).is_some() {
+            if !self.wait_for_network(rt, source, true, Some(id), Some("source"), None, None)? {
+                if !self.path_present(rt, source) {
+                    return Err(service_error("SOURCE_MISSING"));
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// processAsset (also a video kept because converting saves nothing)
     pub fn process_asset(&self, rt: &Arc<Runtime>, item_v: &Value, codes: (&str, &str)) -> SResult<()> {
         let item = Item_ { v: item_v.clone() };
@@ -1110,11 +1156,17 @@ impl Service {
             self.item_patch(rt, &id, vec![("state", Some(ItemState::Skipped.into())), ("resultCode", Some(json!(codes.0))), ("eligibleVideo", Some(json!(false)))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
             return Ok(());
         }
+        if super::already_at_destination(m.config(), item_v) {
+            return self.skip_already_there(rt, &id);
+        }
+        // (a share that stops answering is waited for, as a clip's conversion does)
+        self.wait_for_source(rt, &id, &item.s("sourcePath"))?;
         let destination = output_path(m.config(), item_v);
         self.acquire_commit(rt, &id)?;
         self.item_patch(rt, &id, vec![("state", Some(ItemState::Processing.into())), ("eligibleVideo", Some(json!(false)))], vec![("state", JobState::Copying.into()), ("activeItemId", json!(id))])?;
         let config = m.config().clone();
         let result = self.retry_transaction(rt, &id, &destination, config["destinationRoot"].as_str().unwrap_or(""), || {
+            self.wait_for_source(rt, &id, &item.s("sourcePath"))?;
             self.prepare_destination(&config, &destination)?;
             let signal = rt.signal();
             let persist = self.persistence(rt, &id, false);
@@ -1205,16 +1257,41 @@ impl Service {
 
     /// processVideoOnceChecked
     fn process_video_once(&self, rt: &Arc<Runtime>, item_v: &Value, lane: Option<&lanes::Lane>) -> SResult<()> {
-        let item = Item_ { v: item_v.clone() };
+        let mut item = Item_ { v: item_v.clone() };
         let id = item.s("id");
         let signal = rt.signal();
         let mut timing = Timing::new();
-        let inspected = self.0.o.tools.inspect_video(&item.s("sourcePath"), &signal).map_err(Fail::from)?;
+        let separate = rt.manifest().config()["outputMode"] != "replace";
+        if super::already_at_destination(rt.manifest().config(), &item.v) {
+            return self.skip_already_there(rt, &id);
+        }
+        let source_path = item.s("sourcePath");
+        match std::fs::metadata(&source_path) {
+            // a clip that was still being copied when the scan found it: its size is the one
+            // it has now (bitrates, space and savings are worked out from it)
+            Ok(st) if st.is_file() && st.len() != item.n("sourceBytes") => {
+                let (size, mtime) = (json!(st.len()), super::super::jobstore::normalize::num(super::super::jobstore::mtime_ms(&st)));
+                self.item_patch(rt, &id, vec![("sourceBytes", Some(size.clone())), ("mtimeMs", Some(mtime.clone()))], vec![])?;
+                item.v["sourceBytes"] = size;
+                item.v["mtimeMs"] = mtime;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if let Some(lost) = lost_source(&e, &source_path) {
+                    return Err(lost);
+                }
+            }
+        }
+        let inspected = self.0.o.tools.inspect_video(&source_path, &signal).map_err(|e| self.or_source_lost(rt, Fail::from(e), &source_path))?;
         timing.mark("inspect");
         if inspected.codec == "h265" || inspected.codec == "av1" {
             // its header could not tell: remembered now, the next run skips it
             if let Some(index) = &self.0.o.converted_index {
                 index.add(&item.v, &inspected.codec);
+            }
+            // (copied as it is, or the separate folder would miss it without a word)
+            if separate {
+                return self.process_asset(rt, &item.v, ("already-converted", "copied"));
             }
             self.item_patch(rt, &id, vec![("state", Some(ItemState::Skipped.into())), ("eligibleVideo", Some(json!(false))), ("resultCode", Some(json!("already-converted")))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
             return Ok(());
@@ -1227,10 +1304,14 @@ impl Service {
         self.item_patch(rt, &id, vec![("state", Some(ItemState::Processing.into())), ("eligibleVideo", Some(json!(true)))], vec![("state", step.into()), ("activeItemId", json!(id))])?;
         let (source, staged_own, expected) = {
             let _read = self.take_read_slot(rt)?;
-            self.video_source(rt, &item, &mode)?
+            self.video_source(rt, &item, &mode).map_err(|e| self.or_source_lost(rt, e, &source_path))?
         };
         timing.mark("source");
-        let r = self.convert(rt, &item, &source, staged_own.as_ref(), expected.as_ref(), &inspected, &mut timing, lane);
+        let taken = item.n("sourceBytes");
+        let r = match expected.as_ref().filter(|a| a.size != taken) {
+            Some(a) => Err(Fail { detail: Some(format!("source-size: {} bytes read != size {taken} (stat): still being copied", a.size)), ..Fail::code("SOURCE_CHANGED") }),
+            None => self.convert(rt, &item, &source, staged_own.as_ref(), expected.as_ref(), &inspected, &mut timing, lane),
+        };
         if let Err(e) = r {
             let cleanup = self.cleanup_ownership(rt, &id, staged_own.as_ref(), None, false);
             if !cleanup.cleaned {
@@ -1273,6 +1354,38 @@ impl Service {
         } else {
             Some(initial(target_bytes.unwrap_or(0.0))?)
         };
+        // a node that was offline when this worker got its lane has no encoder in it: looked up
+        // again for each clip, so the node is used once it is back
+        let mut lane_now = lane.cloned();
+        let mut node_delay = self.0.o.backoff_initial_ms;
+        if let Some(l) = lane_now.as_mut().filter(|l| !cpu_only && drop_frames.is_empty() && l.id.starts_with("node:")) {
+            let able = |d: &Value| d["encoders"][codec.as_str()].as_str().is_some_and(|e| !e.is_empty());
+            let mut unlisted = 0u32;
+            while !able(&l.device) {
+                match self.0.o.resolve_device.as_ref().and_then(|f| f(&l.id)) {
+                    Some(d) => {
+                        l.device = d;
+                        unlisted = 0;
+                        rt.lock().gone_nodes.remove(&l.id);
+                    }
+                    None => unlisted += 1,
+                }
+                if able(&l.device) || l.device["online"] != json!(false) || !rt.lock().own_lanes_off() {
+                    break;
+                }
+                // (a node that was removed never comes back; the nodes are also not listed for a
+                // moment while manager.db cannot be read)
+                if unlisted > 0 {
+                    let mut s = rt.lock();
+                    if unlisted > NODE_GONE_LOOKS || s.gone_nodes.contains(&l.id) {
+                        s.gone_nodes.insert(l.id.clone());
+                        break;
+                    }
+                }
+                self.wait_for_node(rt, l, &mut node_delay)?;
+            }
+        }
+        let lane = lane_now.as_ref();
         let mut selected: Selected = match lane {
             _ if cpu_only => self.0.o.tools.select_cpu_fallback(&codec),
             Some(l) => self.0.o.tools.select_for(&codec, &super::super::devices::device_of(&l.device)),
@@ -1283,13 +1396,18 @@ impl Service {
         if !drop_frames.is_empty() && selected.remote {
             selected = self.local_encoder(&codec, cpu_only)?;
         }
-        let mut used_cpu_fallback = !selected.hardware;
         // set once a node gave the clip back (or its lane landed here because
         // the node has no encoder for the codec): its encodes here wait their turn
         let mut from_node = lane.is_some_and(|l| l.id.starts_with("node:")) && !selected.remote;
         if from_node && rt.lock().own_lanes_off() {
             return Err(service_error("NODE_NO_ENCODER"));
         }
+        if from_node {
+            // (on this server's GPU when it has one, as a clip a node gave back)
+            selected = self.local_encoder(&codec, cpu_only)?;
+        }
+        let mut used_cpu_fallback = !selected.hardware;
+        let mut node_losses = 0u32;
         let mut check: Option<CheckSlot> = None;
         let zero_copy = hold_frames == 0 && drop_frames.is_empty();
         let mut tiers = self.encode_decode_tiers(&selected, zero_copy);
@@ -1377,6 +1495,22 @@ impl Service {
                     tier_retry = true;
                     continue;
                 }
+                // the share dropped under the encode: the job waits for it, no encoder is at fault
+                if let Some(lost) = self.source_lost(rt, source) {
+                    return Err(lost);
+                }
+                // only nodes convert this job, and this one cannot be reached: the clip waits
+                // for it, then goes there again (not a new attempt)
+                if let Some(l) = lane.filter(|_| selected.remote && (code == "node-unreachable" || code == "node-lost")) {
+                    if code == "node-lost" {
+                        node_losses += 1;
+                    }
+                    if node_losses <= NODE_LOST_RETRIES && rt.lock().own_lanes_off() {
+                        self.wait_for_node(rt, l, &mut node_delay)?;
+                        tier_retry = true;
+                        continue;
+                    }
+                }
                 // the same GPU encoder with a slower decode before giving up on it
                 if let Some(t) = used_tier {
                     failed_tiers.push(t.0);
@@ -1457,6 +1591,9 @@ impl Service {
                         Self::compose_into(rt, &id, &adopted_own);
                         return Err(service_error("OWNED_CLEANUP_FAILED"));
                     }
+                    if let Some(lost) = self.source_lost(rt, source) {
+                        return Err(lost);
+                    }
                     if !here {
                         return Err(service_error("NODE_PICTURE_MISMATCH"));
                     }
@@ -1517,6 +1654,9 @@ impl Service {
                     Self::compose_into(rt, &id, &adopted_own);
                     let detail = (verdict.reason == Some(super::super::verifier::reasons::SOURCE_CHANGED)).then(|| verify_source_detail(&details));
                     return Err(Fail { code: Some(verdict.reason.unwrap_or("VERIFICATION_FAILED").into()), retryable: verdict.retryable, detail, ..Default::default() });
+                }
+                if let Some(lost) = self.source_lost(rt, source) {
+                    return Err(lost);
                 }
                 if verify_oom && !rt.aborted() && !rt.lock().stopped() {
                     self.0.cpu_gate.note_oom(None, 0.0);
@@ -1934,17 +2074,52 @@ impl Service {
                 config["resumeAfter"] = json!(more);
                 config["part"] = json!(part + 1);
                 let me = self.clone();
+                let (job, created) = (m.id().to_string(), m.get("createdAt").and_then(Value::as_i64).unwrap_or(0));
                 std::thread::spawn(move || {
                     // (after this run has ended)
                     std::thread::sleep(Duration::from_millis(50));
-                    if let Err(e) = me.start(&config) {
-                        eprintln!("[CONVERTER] The next part of the conversion could not start: {e}");
+                    if !me.next_part_started(&config, created) {
+                        if let Err(e) = me.start(&config) {
+                            eprintln!("[CONVERTER] The next part of the conversion could not start: {e}");
+                            return;
+                        }
                     }
+                    me.forget_more_after(&job);
                 });
             }
         }
         Ok(())
     }
+
+    /// The part `config` starts has run already (a job that was retried after it: its record
+    /// may be from before forget_more_after).
+    fn next_part_started(&self, config: &Value, since: i64) -> bool {
+        let same = |c: &Value| ["sourceRoot", "destinationRoot", "resumeAfter", "part"].iter().all(|k| c[*k] == config[*k]);
+        self.0.o.store.summaries().is_ok_and(|l| l.iter().any(|s| same(&s["config"]) && s["createdAt"].as_i64().is_some_and(|at| at >= since)))
+    }
+
+    /// The next part runs (or ran): a later Retry failed of this job must not start it again.
+    /// Written without an update for the page, which shows the next part now.
+    fn forget_more_after(&self, id: &str) {
+        self.mutate(|| {
+            let Ok(rt) = self.ensure_runtime(id) else { return };
+            {
+                let _chain = rt.persist.lock().unwrap_or_else(|p| p.into_inner());
+                match self.0.o.store.transition(id, Patch::new().set("moreAfter", Value::Null)) {
+                    Ok(next) => rt.lock().manifest = next,
+                    Err(e) => eprintln!("[CONVERTER] Job {id} still names its next part: {e}"),
+                }
+            }
+            self.forget_finished(&rt);
+        });
+    }
+}
+
+/// The error of a source that cannot be read because its share does not answer, or that is
+/// gone (None: another error, the clip's own).
+fn lost_source(e: &std::io::Error, source: &str) -> Option<Fail> {
+    let code = super::super::owned::code_of(e);
+    tools::is_retryable(code).then(|| Fail { path: Some(source.into()), path_role: Some("source".into()), ..Fail::code(code) })
 }
 
 /// takeReadSlot: originals read in full at once, for the whole service
@@ -2067,8 +2242,63 @@ const MEMORY_WAIT: Duration = Duration::from_secs(10 * 60);
 pub const NODE_FALLBACK_AT_ONCE: usize = 2;
 /// NODE_CHECK_EXTRA: a node's clips checked here beyond its own number at once
 pub const NODE_CHECK_EXTRA: usize = 2;
+/// times a node that answered may be lost with the same clip before the clip fails
+const NODE_LOST_RETRIES: u32 = 3;
+/// look-ups in a row that do not list a node at all before it counts as removed
+const NODE_GONE_LOOKS: u32 = 5;
 
 impl Service {
+    /// Waits for a node that cannot be reached, while every device of this server is set to
+    /// Off: at least `delay` (doubled each time), then until the node is not listed offline.
+    /// A pause, its row set to Off or a device here turned on gives the clip back to the queue
+    /// (NODE_WITHDRAWN: not a failure, not an attempt); a Cancel or stop ends the wait.
+    fn wait_for_node(&self, rt: &Arc<Runtime>, lane: &lanes::Lane, delay: &mut u64) -> SResult<()> {
+        let first = {
+            let mut s = rt.lock();
+            s.node_waits += 1;
+            s.node_waits == 1
+        };
+        if first {
+            eprintln!("[CONVERTER] {} cannot be reached and this server is set to Off: the conversion waits for it", lane.device["name"].as_str().unwrap_or(&lane.id));
+        }
+        self.note_waiting(rt);
+        let lane_id = Some(lane.id.clone());
+        let given_up = || -> Option<Fail> {
+            let s = rt.lock();
+            if s.stopped() || s.recovery_required || rt.aborted() {
+                Some(service_error("CANCELLED"))
+            } else if s.pause_requested || !s.own_lanes_off() || s.lane_limit(&lane_id) == 0 {
+                Some(service_error("NODE_WITHDRAWN"))
+            } else {
+                None
+            }
+        };
+        let result = 'wait: loop {
+            let until = Instant::now() + Duration::from_millis(*delay);
+            *delay = (*delay * 2).min(self.0.o.backoff_max_ms).max(1);
+            loop {
+                if let Some(e) = given_up() {
+                    break 'wait Err(e);
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(50)));
+            }
+            let offline = self.0.o.resolve_device.as_ref().and_then(|f| f(&lane.id)).is_some_and(|d| d["online"] == json!(false));
+            if !offline {
+                break Ok(());
+            }
+        };
+        {
+            let mut s = rt.lock();
+            s.node_waits = s.node_waits.saturating_sub(1);
+        }
+        self.note_waiting(rt);
+        result
+    }
+
     /// localEncoder(codec, cpuOnly): this server's own encoder, never a node
     fn local_encoder(&self, codec: &str, cpu_only: bool) -> SResult<Selected> {
         if cpu_only {

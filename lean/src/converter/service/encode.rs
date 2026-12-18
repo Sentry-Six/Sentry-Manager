@@ -178,7 +178,36 @@ impl Service {
     fn live_counts(s: &RtState) -> (usize, usize) {
         let waiting = s.encodes.iter().filter(|(_, l)| l["waitingOnNode"] == true).count();
         let now = s.encodes.iter().filter(|(_, l)| l["waitingOnNode"] != true && (l["remote"] != true || l["started"] == true)).count();
-        (waiting, now)
+        (waiting + s.node_waits, now)
+    }
+
+    /// the job's speed now: every live encode's frames per second (None: none has said yet)
+    fn live_fps(s: &RtState) -> Option<Value> {
+        (!s.encode_fps.is_empty()).then(|| super::super::jobstore::normalize::num(round_to(s.encode_fps.values().sum(), 10.0)))
+    }
+
+    /// The progress event of clip `id`'s encode, when it sends one. The position is the
+    /// lead's only: another clip sends the speed alone.
+    fn speed_event(s: &mut RtState, id: &str, progress: &Map<String, Value>) -> Option<Value> {
+        if !s.sends_speed(id) {
+            return None;
+        }
+        let mut lp = progress.clone();
+        if let Some(fps) = Self::live_fps(s) {
+            lp.insert("fps".into(), fps);
+        } else {
+            lp.insert("fps".into(), json!(0));
+        }
+        if s.is_lead(id) {
+            s.last_progress = Some(Value::Object(lp.clone()));
+        } else {
+            lp.remove("outTimeUs");
+        }
+        let (w, e) = Self::live_counts(s);
+        lp.insert("waitingOnNode".into(), json!(w));
+        lp.insert("encodingNow".into(), json!(e));
+        Self::memory_waits_into(s, &mut lp);
+        Some(Value::Object(lp))
     }
 
     /// waitingForMemory: clips waiting for memory before their encode (only while there are)
@@ -200,6 +229,11 @@ impl Service {
                     p.insert(k.clone(), v.clone());
                 }
             }
+            // (the speed now, not the last one sent)
+            match Self::live_fps(&s) {
+                Some(fps) => p.insert("fps".into(), fps),
+                None => p.remove("fps"),
+            };
             let (w, e) = Self::live_counts(&s);
             p.insert("waitingOnNode".into(), json!(w));
             p.insert("encodingNow".into(), json!(e));
@@ -365,17 +399,7 @@ impl Service {
                             }
                             Progress::Phase(ph) => {
                                 progress.insert("phase".into(), json!(ph));
-                                if s.is_lead(&id2) {
-                                    let fps: f64 = s.encode_fps.values().sum();
-                                    let mut lp = progress.clone();
-                                    lp.insert("fps".into(), super::super::jobstore::normalize::num(round_to(fps, 10.0)));
-                                    s.last_progress = Some(Value::Object(lp.clone()));
-                                    let (w, e) = Self::live_counts(s);
-                                    lp.insert("waitingOnNode".into(), json!(w));
-                                    lp.insert("encodingNow".into(), json!(e));
-                                    Self::memory_waits_into(s, &mut lp);
-                                    emit_progress = Some(Value::Object(lp));
-                                }
+                                emit_progress = Self::speed_event(s, &id2, &progress);
                             }
                             Progress::Nothing => {}
                         }
@@ -518,6 +542,8 @@ impl Service {
         let mut last = Instant::now();
         let mut buffered = String::new();
         let mut progress = Map::new();
+        // the node said it cannot be reached, or was lost with the clip (nodes::main_side)
+        let mut gone: Option<&'static str> = None;
         let result = loop {
             match child.events.recv_timeout(Duration::from_millis(100)) {
                 Ok(crate::nodes::main_side::ChildEvent::Stdout(text)) => {
@@ -526,6 +552,11 @@ impl Service {
                     let mut lines: Vec<String> = buffered.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
                     buffered = lines.pop().unwrap_or_default();
                     for line in lines {
+                        match line.as_str() {
+                            crate::nodes::main_side::UNREACHABLE_LINE => gone = Some("node-unreachable"),
+                            crate::nodes::main_side::LOST_LINE => gone = Some("node-lost"),
+                            _ => {}
+                        }
                         self.remote_line(rt, item_id, &line, &mut progress);
                     }
                 }
@@ -545,7 +576,7 @@ impl Service {
                     } else if code == Some(0) {
                         Ok(())
                     } else {
-                        Err("encoder-failed")
+                        Err(gone.unwrap_or("encoder-failed"))
                     };
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -582,7 +613,6 @@ impl Service {
         {
             let mut s = rt.lock();
             let s = &mut *s;
-            let is_lead = s.is_lead(id);
             let live = s.encodes.iter_mut().find(|(i, _)| i == id).map(|(_, v)| v);
             let Some(l) = live else { return };
             match p {
@@ -610,17 +640,7 @@ impl Service {
                 Progress::Bitrate(v) => l["bitrateKbps"] = v,
                 Progress::Phase(ph) => {
                     progress.insert("phase".into(), json!(ph));
-                    if is_lead {
-                        let fps: f64 = s.encode_fps.values().sum();
-                        let mut lp = progress.clone();
-                        lp.insert("fps".into(), super::super::jobstore::normalize::num(round_to(fps, 10.0)));
-                        s.last_progress = Some(Value::Object(lp.clone()));
-                        let (w, e) = Self::live_counts(s);
-                        lp.insert("waitingOnNode".into(), json!(w));
-                        lp.insert("encodingNow".into(), json!(e));
-                        Self::memory_waits_into(s, &mut lp);
-                        emit_progress = Some(Value::Object(lp));
-                    }
+                    emit_progress = Self::speed_event(s, id, progress);
                 }
                 Progress::Nothing => {}
             }

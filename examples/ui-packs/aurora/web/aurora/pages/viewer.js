@@ -13,7 +13,7 @@ import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
 import { syncTo, readyTogether, clipAhead } from '/web/camSync.js';
-import { inOrder } from '/web/playlist.js';
+import { inOrder, indexOfKey } from '/web/playlist.js';
 import '/web/units.js';
 
 // mph or km/h: the one choice of every page (web/units.js); the car data under the
@@ -152,10 +152,10 @@ export default {
       clock: (hms) => wall(hms),
       speedUnit: () => (opts.unit === 'mph' ? 'mph' : 'kmh'),
       onPick: (m) => {
-        const i = clips.findIndex((c) => c.key === m.clip);
+        const i = indexOfKey(clips, m.clip);
         if (i >= 0) loadClip(i, Math.max(0, m.second - 3), playing);
       },
-      now: () => { const c = clips[index]; const m = vids[camsHere()[0]]; return c && m ? { clip: c.key, second: m.currentTime } : null; },
+      now: () => { const c = clips[index]; const m = vids[master || camsHere()[0]]; return c && m ? { clip: c.key, second: m.currentTime } : null; },
       openAt: (x) => go(`#/viewer/${encodeURIComponent(x.vehicle)}/day/${encodeURIComponent(x.day)}?at=${encodeURIComponent(`${x.clip}~${x.second}`)}`)
     });
     // pop out, resume, zoom a still, frame by frame on phones (web/viewerExtras.js)
@@ -474,6 +474,7 @@ export default {
       return true;
     }
     let clipSeq = 0;
+    let masterFailed = null; // what loadClip does when the master's file is damaged
     let pauses = 0; // a pause while a clip change waits for its cameras keeps it paused
     function loadClip(i, at = 0, autoplay = playing) {
       const mine = ++clipSeq;
@@ -501,8 +502,15 @@ export default {
       scrubber.warm([c, clips[index + 1], clips[index - 1]].flatMap((x) => (x ? Object.values(x.cams) : [])));
       // a picture at once: the preview of this second until the videos show theirs
       scrubber.show(CAMS.map((k) => ({ video: vids[k], src: c.cams[k] })), at);
+      masterFailed = null;
       if (!master && autoplay && skip('it has no video.')) return;
+      let started = false;
       const start = () => {
+        if (started || mine !== clipSeq || dead) return;
+        started = true;
+        const len = vids[master]?.duration;
+        if (fin(len) && len > 0) durations[index] = len;
+        if (autoplay) skipped = 0;
         // (a camera already there is not sent a seek: even one to where it is
         // throws its decoded frames away, about half a second for six)
         for (const k of camsHere()) {
@@ -525,8 +533,19 @@ export default {
           play();
         });
       };
-      if (master && vids[master].readyState >= 1) start();
-      else if (master) vids[master].addEventListener('loadedmetadata', start, { once: true });
+      // the master starts the clip; when its file is damaged the next camera
+      // does, or the previews would stay over the others
+      const whenOpen = () => {
+        if (!master) return;
+        if (vids[master].readyState >= 1) start();
+        else vids[master].addEventListener('loadedmetadata', start, { once: true });
+      };
+      masterFailed = () => {
+        pickMaster();
+        if (!started) whenOpen();
+        else if (master && playing) play();
+      };
+      whenOpen();
       title();
       loadTelemetry();
       paint();
@@ -706,11 +725,7 @@ export default {
         el.dataset.bad = '1';
         const codec = clips[index]?.codecs[k];
         note(k, `<b>This browser can’t play this video</b><span>${codec ? `${esc(CODEC[codec] || codec)} isn’t supported here.` : 'The format isn’t supported here.'} Try another browser, or convert it in the Encoder.</span><a class="btn sm" href="${esc(el.getAttribute('src'))}" download>${icon('download')} Download</a>`);
-        if (k === master) {
-          const was = master;
-          pickMaster();
-          if (master && master !== was && playing) play();
-        }
+        if (k === master) masterFailed?.();
         if (camsHere().every((c) => vids[c].dataset.bad)) {
           if (playing && skip('the files are damaged or this browser cannot play them.')) return;
           pause();
@@ -931,7 +946,7 @@ export default {
       const ev = events[0];
       // a link to a moment (search by place): ?at=<clip>~<second>; a drive (Drives) plays at once: &autoplay=1
       const [atClip, atSec] = String(query?.get('at') || '').split('~');
-      const atIdx = atClip ? clips.findIndex((c) => c.key === atClip) : -1;
+      const atIdx = atClip ? indexOfKey(clips, atClip) : -1;
       if (atIdx >= 0) loadClip(atIdx, Math.max(0, (Number(atSec) || 0) - 3), query?.get('autoplay') === '1');
       else if (ev && recId) loadClip(ev.clip, Math.max(0, ev.offset - 8), false);
       else loadClip(0, 0, false);

@@ -4,6 +4,7 @@ import { binNote, expiresIn } from '../bin.js';
 import { createSelection, longPress } from '../selection.js';
 import { plural, dayLabel, timeLabel, dayKey, size } from '../format.js';
 import { icon } from '../icons.js';
+import { KEPT_SAFE } from '/web/cleanupNotes.js';
 async function renderPage(el, ctx) {
   const { api, confirmDialog, toast } = ctx.scope;
   const { current, state, alive } = ctx;
@@ -62,6 +63,7 @@ async function renderPage(el, ctx) {
     progress = { action, total: ids.length, at: 0 };
     draw();
     let completed = 0;
+    let safe = '';
     const failures = [];
     try {
       for (const id of ids) {
@@ -74,6 +76,7 @@ async function renderPage(el, ctx) {
             signal: controller.signal,
           });
           if (!active()) break;
+          if (action === 'restore' && result.protected) safe = KEPT_SAFE;
           if (action === 'restore' && (result.conflicts || result.missing || result.failed)) {
             // (one entry per item: the count says how many items failed)
             failures.push([
@@ -103,7 +106,7 @@ async function renderPage(el, ctx) {
         }
         if (valid()) {
           busy = false;
-          outcome = `${action === 'restore' ? 'Restored' : 'Deleted'} ${completed.toLocaleString()}; ${failures.length.toLocaleString()} failed${failures.length ? ': ' + [...new Set(failures)].join('; ') : ''}`;
+          outcome = `${action === 'restore' ? 'Restored' : 'Deleted'} ${completed.toLocaleString()}; ${failures.length.toLocaleString()} failed${failures.length ? ': ' + [...new Set(failures)].join('; ') : ''}${safe && `.${safe}`}`;
           draw();
           toast(outcome, failures.length > 0);
         }

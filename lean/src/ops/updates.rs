@@ -362,7 +362,8 @@ impl ImageUpdates {
             return notes.resolve("image-update");
         }
         let on = l["created"].as_str().filter(|s| !s.is_empty()).map(|c| format!(" on {}", c.chars().take(10).collect::<String>())).unwrap_or_default();
-        notes.raise(&Note::new("update", "info", "An update is available").key("image-update").message(format!(
+        // (a still newer build is news: unread again)
+        notes.raise_anew(&Note::new("update", "info", "An update is available").key("image-update").message(format!(
             "A newer {} image{build} was published{on}. Open Settings → Updates to install it.",
             self.tag.as_deref().unwrap_or("")
         )))?;
@@ -815,6 +816,26 @@ mod tests {
         // (5) a second critical release is critical again
         let st = at(&mut after, &c);
         assert_eq!(st["critical"], json!({ "level": 2, "reason": "Closes a sign-in hole", "created": "2026-10-25T04:00:00Z" }));
+    }
+
+    #[test]
+    fn a_still_newer_build_makes_the_notice_unread_again() {
+        let ctx = FakeCtx::new();
+        let notes = Notes::new(ctx.clone());
+        let open = || store::list(&ctx.db(), true, 200, None).unwrap();
+        let newest = |v: &str| {
+            let u = ImageUpdates::new(ctx.clone(), Some(notes.clone()), reg(Release { version: Some(v.into()), ..Default::default() }), &build(json!({ "build": 128 })), true, 0);
+            u.forget_last_check();
+            u.check().unwrap();
+        };
+        newest("build-131");
+        let first = open()[0]["id"].as_i64().unwrap();
+        notes.mark_read(&[first as f64]).unwrap();
+        newest("build-131");
+        assert!(open()[0]["id"] == first && open()[0]["readAt"].is_i64(), "the same build is no news");
+        newest("build-132");
+        let now = open();
+        assert!(now.len() == 1 && now[0]["id"].as_i64().unwrap() > first && now[0]["readAt"].is_null());
     }
 
     #[test]

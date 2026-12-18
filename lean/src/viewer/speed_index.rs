@@ -99,6 +99,14 @@ pub struct Moment {
     pub value: f64,
 }
 
+/// One minute of a day as the index has it: its clip (one, however many copies), speeds and summary.
+#[derive(Debug, Clone)]
+pub struct Minute {
+    pub rel: String,
+    pub speeds: Value,
+    pub sum: Value,
+}
+
 #[derive(Debug, Clone)]
 pub struct Hit {
     pub vid: String,
@@ -178,6 +186,46 @@ fn key_of(vid: &str, day: &str) -> String {
 
 fn name_of(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
+}
+
+/// The car stamps the copies of a minute (Recent, Saved, Sentry) up to a second or two apart.
+const COPY_S: f64 = 2.0;
+
+/// The places in `clips` (rel, seconds with a speed) to keep so each minute is there once: of its
+/// copies the one with the most seconds read, then the one in RecentClips. A clip without a stamp
+/// in its name is kept.
+fn one_a_minute(clips: &[(&str, usize)]) -> HashSet<usize> {
+    let folder = |i: usize| clips[i].0.rsplit_once('/').map_or("", |x| x.0);
+    let recent = |i: usize| clips[i].0.split('/').any(|d| d.eq_ignore_ascii_case("RecentClips"));
+    let mut keep = HashSet::new();
+    let mut at: Vec<(f64, usize)> = Vec::new();
+    for (i, (rel, _)) in clips.iter().enumerate() {
+        match js::stamp_in(name_of(rel)) {
+            Some((_, t)) => at.push((t, i)),
+            None => {
+                keep.insert(i);
+            }
+        }
+    }
+    at.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut i = 0;
+    while i < at.len() {
+        let t0 = at[i].0;
+        let mut best = at[i].1;
+        let mut folders = vec![folder(best)];
+        i += 1;
+        // (clips of one folder a second apart are no copies: a short clip and the next)
+        while i < at.len() && at[i].0 - t0 <= COPY_S && (at[i].0 == t0 || !folders.contains(&folder(at[i].1))) {
+            let c = at[i].1;
+            folders.push(folder(c));
+            if (clips[c].1, recent(c)) > (clips[best].1, recent(best)) {
+                best = c;
+            }
+            i += 1;
+        }
+        keep.insert(best);
+    }
+    keep
 }
 
 /// The file of a clip as the scan saw it: (size, Math.round(mtimeMs))
@@ -763,11 +811,31 @@ impl SpeedIndex {
             .collect()
     }
 
-    /// A day's moments: hard braking, swerves, and the three fastest clips' top speed; strongest first.
+    /// The minutes of some days (clips as they are now that `keep` takes), each once: a saved
+    /// minute is in RecentClips and in its event's folder. What adds up or lists a day uses this.
+    pub fn minutes(&self, vid: &str, days: &[String], keep: &dyn Fn(&str) -> bool) -> Vec<Minute> {
+        let files = self.ctx.files(vid);
+        let mut all: Vec<Minute> = Vec::new();
+        for d in days.iter().filter(|d| is_day_shape(d)) {
+            let data = self.load(vid, d);
+            let data = data.lock().unwrap();
+            all.extend(data.iter().filter(|(rel, e)| keep(rel) && same(e, now_of(files.as_ref(), rel))).map(|(rel, e)| Minute { rel: rel.clone(), speeds: e.speeds(), sum: e.summary() }));
+        }
+        let read = |m: &Minute| m.speeds.as_array().map_or(0, |a| a.iter().filter(|x| x.is_number()).count());
+        let once = one_a_minute(&all.iter().map(|m| (m.rel.as_str(), read(m))).collect::<Vec<_>>());
+        all.into_iter().enumerate().filter(|(i, _)| once.contains(i)).map(|(_, m)| m).collect()
+    }
+
+    /// A day's moments, by the date in the clips' names.
     pub fn moments(&self, vid: &str, d: &str) -> Vec<Moment> {
+        Self::moments_of(&self.minutes(vid, &[d.to_string()], &|_| true))
+    }
+
+    /// The moments of some minutes: hard braking, swerves, and the three fastest clips' top speed; strongest first.
+    pub fn moments_of(minutes: &[Minute]) -> Vec<Moment> {
         let mut out = Vec::new();
         let mut fastest = Vec::new();
-        for (rel, sum) in self.summaries(vid, d) {
+        for Minute { rel, sum, .. } in minutes {
             let pair = |k: &str| sum.get(k).and_then(Value::as_array).filter(|a| !a.is_empty()).map(|a| (a.first().cloned().unwrap_or(Value::Null), js::number(a.get(1))));
             if let Some((s, v)) = pair("b") {
                 if v >= BRAKE {
@@ -886,18 +954,27 @@ impl SpeedIndex {
         Some((folder, names))
     }
 
-    /// Clips that passed within `radius` metres of a place, newest first, at most `limit`.
+    /// Clips that passed within `radius` metres of a place, newest first, at most `limit`: each
+    /// minute once, and only clips still in the file list. (`day` is the date in the clip's name.)
     pub fn near(&self, vids: &[String], lat: f64, lon: f64, radius: f64, limit: usize) -> Vec<Hit> {
         let mut hits: Vec<Hit> = Vec::new();
         let d_lat = (radius / 111320.0) * 1.05 + 1e-4;
         let d_lon = (radius / (111320.0 * (lat * std::f64::consts::PI / 180.0).cos().max(0.01))) * 1.05 + 1e-4;
         for vid in vids {
             let Some((folder, names)) = self.day_names(vid) else { continue };
+            let files = self.ctx.files(vid);
+            // (each car looks back until it has enough of its own)
+            let before = hits.len();
             for name in names {
                 let d = &name[..name.len() - 5];
+                let mut found: Vec<Hit> = Vec::new();
                 let Some(p) = self.geo_of(vid, d, &folder.join(&name)) else { continue };
                 for i in 0..p.rels.len() {
                     if p.bbox[4 * i + 1] < lat - d_lat || p.bbox[4 * i] > lat + d_lat || p.bbox[4 * i + 3] < lon - d_lon || p.bbox[4 * i + 2] > lon + d_lon {
+                        continue;
+                    }
+                    // (deleted clips stay in the index: they are no hits and take no place in the limit)
+                    if files.as_ref().is_some_and(|f| !f.contains_key(&p.rels[i])) {
                         continue;
                     }
                     let mut best: Option<(f64, f64)> = None;
@@ -913,10 +990,12 @@ impl SpeedIndex {
                         }
                     }
                     if let Some((second, m)) = best {
-                        hits.push(Hit { vid: vid.clone(), day: d.to_string(), rel: p.rels[i].clone(), second, metres: m });
+                        found.push(Hit { vid: vid.clone(), day: d.to_string(), rel: p.rels[i].clone(), second, metres: m });
                     }
                 }
-                if hits.len() >= limit * 2 {
+                let once = one_a_minute(&found.iter().map(|h| (h.rel.as_str(), 0)).collect::<Vec<_>>());
+                hits.extend(found.into_iter().enumerate().filter(|(i, _)| once.contains(i)).map(|(_, h)| h));
+                if hits.len() - before >= limit * 2 {
                     break;
                 }
             }

@@ -1,11 +1,12 @@
 //! The viewer area's routes, field for field as server/index.js answers them.
 
 use super::js::{self, num};
+use super::speed_index::{Minute, SpeedIndex, Stats};
 use super::{drive_data, drives, places, recording_place, studio, work_limits, Viewer};
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -65,6 +66,37 @@ fn is_day(s: &str) -> bool {
 
 fn clip_key_of(rel: &str) -> Value {
     js::stamp_in(rel).map_or(Value::Null, |(k, _)| json!(k))
+}
+
+/// Minutes added up: metres, seconds moving and the top speed.
+fn sums_of(minutes: &[Minute]) -> (f64, u64, f64) {
+    let (mut distance, mut driving, mut top) = (0.0, 0u64, 0.0);
+    for m in minutes {
+        for x in m.speeds.as_array().into_iter().flatten() {
+            let Some(x) = x.as_f64().filter(|x| x.is_finite()) else { continue };
+            distance += x;
+            if x > 0.5 {
+                driving += 1;
+            }
+            if x > top {
+                top = x;
+            }
+        }
+    }
+    (distance, driving, top)
+}
+
+/// The days from `first` to `last`, both included.
+fn days_to(first: &str, last: &str) -> Vec<String> {
+    let mut out = vec![first.to_string()];
+    while out[out.len() - 1].as_str() < last {
+        let next = js::add_days(&out[out.len() - 1], 1);
+        if next <= out[out.len() - 1] {
+            break;
+        }
+        out.push(next);
+    }
+    out
 }
 
 fn join(root: &Path, rel: &str) -> String {
@@ -246,7 +278,22 @@ impl Viewer {
             return error(400, "Give a place (lat, lon).");
         }
         let list = self.ctx.vehicles();
-        let hits = self.speed_index.near(&list.iter().map(|v| v.id.clone()).collect::<Vec<_>>(), lat, lon, radius, 300);
+        let mut hits = self.speed_index.near(&list.iter().map(|v| v.id.clone()).collect::<Vec<_>>(), lat, lon, radius, 300);
+        // a hit's day is its recording's, which the Viewer opens: a drive past midnight is filed
+        // under the day it began
+        for v in &list {
+            let Some(recs) = self.ctx.recordings(&v.id) else { continue };
+            let mut of: HashMap<&str, &str> = HashMap::new();
+            for r in recs.iter().filter(|r| r.last_day != r.day) {
+                of.extend(r.clip_rels().map(|rel| (rel, r.day.as_str())));
+            }
+            for h in hits.iter_mut().filter(|h| h.vid == v.id) {
+                if let Some(day) = of.get(h.rel.as_str()) {
+                    h.day = day.to_string();
+                }
+            }
+        }
+        hits.sort_by(|a, b| b.day.cmp(&a.day));
         let mut files: HashMap<String, Option<super::ctx::Files>> = HashMap::new();
         let results: Vec<Value> = hits
             .into_iter()
@@ -281,21 +328,19 @@ impl Viewer {
         if !is_day(&day) {
             return error(400, "Give a day (date=YYYY-MM-DD).");
         }
-        let list = self.speed_index.moments(&v.id, &day);
-        let (clips, indexed) = self.speed_index.progress(&v.id, std::slice::from_ref(&day)).get(&day).copied().unwrap_or((0, 0));
-        let (mut distance, mut driving, mut top) = (0.0, 0u64, 0.0);
-        for (_, sp) in self.speed_index.day(&v.id, &day) {
-            for x in sp.as_array().into_iter().flatten() {
-                let Some(x) = x.as_f64().filter(|x| x.is_finite()) else { continue };
-                distance += x;
-                if x > 0.5 {
-                    driving += 1;
-                }
-                if x > top {
-                    top = x;
-                }
-            }
-        }
+        // the clips of the recordings filed under the day, as the Viewer lists them: a drive past
+        // midnight whole under the day it began
+        let recs = self.ctx.recordings(&v.id).unwrap_or_default();
+        let files = self.ctx.files(&v.id);
+        let of_day: Vec<_> = recs.iter().filter(|r| r.day == day).collect();
+        let fronts: HashSet<&str> = of_day.iter().flat_map(|r| r.clip_rels()).filter(|rel| files.as_ref().and_then(|f| f.get(rel)).is_some_and(|f| f.camera.as_deref() == Some("front") && f.size > 0)).collect();
+        let days: BTreeSet<String> = fronts.iter().filter_map(|rel| files.as_ref().and_then(|f| f.get(rel)).map(|f| f.day.to_string())).collect();
+        let days: Vec<String> = days.into_iter().collect();
+        let minutes = self.speed_index.minutes(&v.id, &days, &|rel| fronts.contains(rel));
+        let list = SpeedIndex::moments_of(&minutes);
+        let clips = fronts.len();
+        let indexed: usize = days.iter().map(|d| self.speed_index.clips_read(&v.id, d).iter().filter(|rel| fronts.contains(rel.as_str())).count()).sum();
+        let (distance, driving, top) = sums_of(&minutes);
         ok(json!({
             "moments": list.iter().map(|m| json!({ "kind": m.kind, "path": join(&v.root, &m.rel), "clip": clip_key_of(&m.rel), "second": m.second, "value": num(m.value) })).collect::<Vec<_>>(),
             "clips": clips, "indexed": indexed,
@@ -320,27 +365,22 @@ impl Viewer {
             out.insert(key, (0.0, 0, 0.0, 0, 0, 0));
             i += 1.0;
         }
-        let days = self.ctx.recordings(&v.id).map(|r| crate::inventory::footage_days(&r)).unwrap_or_default();
+        // (to the last day of each: a drive past midnight goes on into a day that may have no recording of its own)
+        let recs = self.ctx.recordings(&v.id).unwrap_or_default();
+        let days: BTreeSet<String> = recs.iter().filter(|r| !r.day.is_empty() && r.last_day >= first).flat_map(|r| days_to(&r.day, &r.last_day)).collect();
         for d in days.into_iter().filter(|d| *d >= first) {
             let Some(w) = out.get_mut(&js::monday(&d)) else { continue };
-            let mut moved = false;
-            for (_, sp) in self.speed_index.day(&v.id, &d) {
-                for x in sp.as_array().into_iter().flatten() {
-                    let Some(x) = x.as_f64().filter(|x| x.is_finite()) else { continue };
-                    w.0 += x;
-                    if x > 0.5 {
-                        w.1 += 1;
-                        moved = true;
-                    }
-                    if x > w.2 {
-                        w.2 = x;
-                    }
-                }
+            let minutes = self.speed_index.minutes(&v.id, std::slice::from_ref(&d), &|_| true);
+            let (distance, driving, top) = sums_of(&minutes);
+            w.0 += distance;
+            w.1 += driving;
+            if top > w.2 {
+                w.2 = top;
             }
-            if moved {
+            if driving > 0 {
                 w.5 += 1;
             }
-            for m in self.speed_index.moments(&v.id, &d) {
+            for m in SpeedIndex::moments_of(&minutes) {
                 if m.kind == "brake" {
                     w.3 += 1;
                 } else if m.kind == "swerve" {
@@ -352,6 +392,45 @@ impl Viewer {
             let w = out[k];
             json!({ "week": k, "distance": num(js::js_round(w.0)), "driving": w.1, "top": num(js::r2(w.2)), "hardBrakes": w.3, "swerves": w.4, "days": w.5 })
         }).collect::<Vec<_>>() }))
+    }
+
+    /// Drives grouped from the clips, for the API.
+    fn clip_drives(&self, v: &super::ctx::VehicleRef, found: &[drives::Drive], stats_for: &dyn Fn(&drives::Clip) -> Option<Stats>, label: &drives::Label, has_can: Option<&super::ctx::CanCovers>) -> Vec<Map<String, Value>> {
+        let files = self.ctx.files(&v.id);
+        let mut read: HashMap<&str, HashSet<String>> = HashMap::new();
+        let mut list: Vec<Map<String, Value>> = Vec::new();
+        for d in found {
+            let mut m = drives::describe(d, stats_for, label);
+            // no distance, and every clip read (or without a front clip to read): there is none to come
+            if m.get("distance").is_some_and(Value::is_null) {
+                let empty = |c: &drives::Clip| !c.front || files.as_ref().and_then(|f| f.get(c.rel)).is_some_and(|f| f.size == 0);
+                if d.clips.iter().all(|c| empty(c) || read.entry(c.day).or_insert_with(|| self.speed_index.clips_read(&v.id, c.day)).contains(c.rel)) {
+                    m.insert("noData".into(), json!(true));
+                }
+            }
+            if let (Some(f), Some(first), Some(last)) = (has_can, d.clips.first(), d.clips.last()) {
+                m.insert("can".into(), json!(f(&mut [first.rel, last.rel].into_iter(), Some(first.key))));
+            }
+            list.push(m);
+        }
+        // where a drive with CAN Bridge data started and ended: its GPS (good fixes only) over the cameras'
+        if list.iter().any(|d| d.get("can") == Some(&json!(true))) {
+            let mut keys = self.ctx.can_keys(&v.id);
+            keys.sort();
+            let stamp = |w: &Value| w.as_str().unwrap_or("").replace(' ', "_").replace(':', "-");
+            for d in list.iter_mut().filter(|d| d.get("can") == Some(&json!(true))) {
+                let from = recording_place::utc_of(&stamp(&d["start"]), &v.timezone);
+                let to = recording_place::utc_of(&stamp(&d["end"]), &v.timezone);
+                let (a, z) = self.can_gps.ends(&keys, from, to);
+                if a.is_some() {
+                    d.insert("from".into(), drives::end_of(a, label));
+                }
+                if z.is_some() {
+                    d.insert("to".into(), drives::end_of(z, label));
+                }
+            }
+        }
+        list
     }
 
     fn drives(&self, id: &str, q: &HashMap<String, String>) -> Res {
@@ -375,7 +454,7 @@ impl Viewer {
         }
         let recs = self.ctx.recordings(&v.id).unwrap_or_default();
         let clips = drives::clips_of(&recs);
-        let by_day = std::cell::RefCell::new(HashMap::<String, HashMap<String, super::speed_index::Stats>>::new());
+        let by_day = std::cell::RefCell::new(HashMap::<String, HashMap<String, Stats>>::new());
         let read_day = |day: &str| {
             if !by_day.borrow().contains_key(day) {
                 let s = self.speed_index.clip_stats(&v.id, day);
@@ -403,8 +482,27 @@ impl Viewer {
                     i += 1;
                 }
             }
-            let page: Vec<&drive_data::UsbDrive> = usb.iter().skip(i).take(limit).collect();
-            let more = i + limit < usb.len();
+            // trips since the drive data was written, from the clips: those from the end of its last
+            // drive on (within the gap after it only the ones seen moving: it may have parked there)
+            let end = usb.iter().map(|d| d.end_ms).fold(f64::NEG_INFINITY, f64::max) / 1000.0;
+            let since = clips.partition_point(|c| c.t < end);
+            let newer: Vec<drives::Clip> = clips[since..]
+                .iter()
+                .copied()
+                .filter(|c| {
+                    c.t > end + gap_min * 60.0 || {
+                        read_day(c.day);
+                        stats_for(c).is_some_and(|s| s.m > 0)
+                    }
+                })
+                .collect();
+            let (found, more_newer) = drives::group(&newer, &mut |c| {
+                read_day(c.day);
+                stats_for(c)
+            }, gap_min * 60.0, limit, before.as_deref());
+            let room = limit.saturating_sub(found.len());
+            let page: Vec<&drive_data::UsbDrive> = usb.iter().skip(i).take(room).collect();
+            let more = more_newer || i + room < usb.len();
             let by_key: HashMap<&str, &drives::Clip> = clips.iter().map(|c| (c.key, c)).collect();
             for d in &page {
                 for k in &d.keys {
@@ -413,13 +511,21 @@ impl Viewer {
                     }
                 }
             }
-            let label = label_for(page.iter().any(|d| d.from.is_some() || d.to.is_some()));
+            let label = label_for(page.iter().any(|d| d.from.is_some() || d.to.is_some()) || found.iter().any(|d| d.clips.iter().any(|c| stats_for(c).is_some_and(|s| s.a.is_some()))));
             let tags = self.drive_data.tags(&v.id);
             let has_can = match self.ctx.has_can(&v.id) {
                 Ok(h) => h,
                 Err(e) => return refused(super::ctx::failed(e)),
             };
-            let list: Vec<Value> = page
+            let mut list: Vec<Value> = self
+                .clip_drives(&v, &found, &|c| stats_for(c), &label, has_can.as_ref())
+                .into_iter()
+                .map(|mut d| {
+                    d.insert("source".into(), json!("clips"));
+                    Value::Object(d)
+                })
+                .collect();
+            list.extend(page
                 .iter()
                 .map(|d| {
                     let mut out = drive_data::describe_drive(d, tags.as_ref(), &|k| by_key.get(k).map(|c| **c), &|c| stats_for(c), &label);
@@ -429,8 +535,7 @@ impl Viewer {
                         out["can"] = json!(f(&mut rels.iter().map(String::as_str), Some(first)));
                     }
                     out
-                })
-                .collect();
+                }));
             let next = if more { list.last().map(|d| d["id"].clone()).unwrap_or(Value::Null) } else { Value::Null };
             return ok(json!({ "drives": list, "more": more, "next": next, "gap": num(gap_min), "source": "sentry-usb", "driveData": dd.meta, "reading": dd.reading, "scanning": scanning, "indexing": indexing }));
         }
@@ -443,34 +548,7 @@ impl Viewer {
             Ok(h) => h,
             Err(e) => return refused(super::ctx::failed(e)),
         };
-        let mut list: Vec<Map<String, Value>> = found
-            .iter()
-            .map(|d| {
-                let mut m = drives::describe(d, &|c| stats_for(c), &label);
-                if let (Some(f), Some(first), Some(last)) = (has_can.as_ref(), d.clips.first(), d.clips.last()) {
-                    m.insert("can".into(), json!(f(&mut [first.rel, last.rel].into_iter(), Some(first.key))));
-                }
-                m
-            })
-            .collect();
-        // where a drive with CAN Bridge data started and ended: its GPS (good fixes only) over the cameras'
-        if list.iter().any(|d| d.get("can") == Some(&json!(true))) {
-            let mut keys = self.ctx.can_keys(&v.id);
-            keys.sort();
-            let stamp = |w: &Value| w.as_str().unwrap_or("").replace(' ', "_").replace(':', "-");
-            for d in list.iter_mut().filter(|d| d.get("can") == Some(&json!(true))) {
-                let from = recording_place::utc_of(&stamp(&d["start"]), &v.timezone);
-                let to = recording_place::utc_of(&stamp(&d["end"]), &v.timezone);
-                let (a, z) = self.can_gps.ends(&keys, from, to);
-                if a.is_some() {
-                    d.insert("from".into(), drives::end_of(a, &label));
-                }
-                if z.is_some() {
-                    d.insert("to".into(), drives::end_of(z, &label));
-                }
-            }
-        }
-        let list: Vec<Value> = list.into_iter().map(Value::Object).collect();
+        let list: Vec<Value> = self.clip_drives(&v, &found, &|c| stats_for(c), &label, has_can.as_ref()).into_iter().map(Value::Object).collect();
         let next = if more { list.last().map(|d| d["id"].clone()).unwrap_or(Value::Null) } else { Value::Null };
         ok(json!({ "drives": list, "more": more, "next": next, "gap": num(gap_min), "source": "clips", "driveData": dd.meta, "reading": dd.reading, "scanning": scanning, "indexing": indexing }))
     }
@@ -609,6 +687,135 @@ mod tests {
         assert_eq!(call(&v, Method::GET, "/api/vehicles/v1/drives", none, &[]).status(), StatusCode::OK);
         car.ctx.can_fails.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(call(&v, Method::GET, "/api/vehicles/v1/drives", none, &[]).status(), StatusCode::INTERNAL_SERVER_ERROR, "not drives without their CAN tags");
+    }
+
+    /// The route's answer (JSON) with a query.
+    fn get(v: &Arc<Viewer>, path: &str, query: &[(&str, &str)]) -> Value {
+        let q: HashMap<String, String> = query.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect();
+        let r = v.route(&Req { method: &Method::GET, path, query: &q, headers: &HeaderMap::new(), body: &[] }).expect("a viewer route");
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        serde_json::from_slice(&bytes(r)).unwrap()
+    }
+
+    /// Clips in the footage, with what the speed index read of each (speeds, summary); None: not read yet.
+    fn filmed(car: &Car, clips: &[(&str, Option<(Value, Value)>)]) {
+        for (rel, _) in clips {
+            let file = car.root.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"x").unwrap();
+        }
+        car.scan();
+        let files = car.ctx.files.lock().unwrap().get("v1").cloned().unwrap();
+        let mut days: HashMap<String, Map<String, Value>> = HashMap::new();
+        for (rel, read) in clips {
+            let Some((speeds, sum)) = read else { continue };
+            let f = files.get(rel).unwrap();
+            days.entry(f.day.to_string()).or_default().insert(rel.to_string(), json!([f.size, num(js::js_round(f.mtime_ms)), speeds, sum]));
+        }
+        let dir = car.data.join("speeds/v1");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (day, entries) in days {
+            std::fs::write(dir.join(format!("{day}.json")), Value::Object(entries).to_string()).unwrap();
+        }
+    }
+
+    fn summary(brake: f64, top: f64, lat: f64) -> Value {
+        json!({ "b": [1, brake], "t": null, "v": [0, top], "g": [[0, lat, -97.7]], "k": 2 })
+    }
+
+    #[test]
+    fn a_saved_minute_counts_once_in_moments_and_driving() {
+        let car = Car::new("once");
+        let day = js::day_in_zone(js::now_ms(), "UTC");
+        let minute = || Some((json!(vec![10; 60]), summary(5.0, 10.0, 30.0)));
+        let recent = format!("RecentClips/{day}_10-00-00-front.mp4");
+        let saved = format!("SavedClips/{day}_10-00-30/{day}_10-00-00-front.mp4");
+        // (the car may stamp a copy a second later; this one was read without speeds)
+        let sentry = format!("SentryClips/{day}_10-00-40/{day}_10-00-01-front.mp4");
+        filmed(&car, &[(&recent, minute()), (&saved, minute()), (&sentry, Some((Value::Null, Value::Null)))]);
+        let v = Viewer::new(car.ctx.clone());
+        let m = get(&v, "/api/vehicles/v1/moments", &[("date", &day)]);
+        assert_eq!(m["summary"], json!({ "distance": 600, "driving": 60, "top": 10 }));
+        assert_eq!(m["moments"].as_array().unwrap().iter().map(|x| x["kind"].clone()).collect::<Vec<_>>(), vec![json!("brake"), json!("speed")]);
+        assert_eq!((m["clips"].clone(), m["indexed"].clone()), (json!(3), json!(3)));
+        // (two weeks, should a new one begin while this runs)
+        let d = get(&v, "/api/vehicles/v1/driving", &[("weeks", "2")]);
+        let sum = |k: &str| d["weeks"].as_array().unwrap().iter().map(|w| w[k].as_f64().unwrap()).sum::<f64>();
+        assert_eq!((sum("distance"), sum("driving"), sum("hardBrakes"), sum("days")), (600.0, 60.0, 1.0, 1.0));
+        let s = get(&v, "/api/vehicles/v1/speeds", &[("date", &day)]);
+        assert_eq!(s["speeds"].as_object().unwrap().len(), 3, "the Viewer's speeds are there for every copy");
+    }
+
+    #[test]
+    fn a_moment_after_midnight_is_on_the_day_its_recording_began() {
+        let car = Car::new("midnight");
+        let quiet = || Some((json!([10, 10]), summary(1.0, 10.0, 30.0)));
+        filmed(&car, &[
+            ("RecentClips/2026-03-01_23-58-00-front.mp4", quiet()),
+            ("RecentClips/2026-03-01_23-59-00-front.mp4", quiet()),
+            ("RecentClips/2026-03-02_00-00-00-front.mp4", quiet()),
+            ("RecentClips/2026-03-02_00-01-00-front.mp4", Some((json!([10, 10]), summary(6.0, 10.0, 41.0)))),
+        ]);
+        let v = Viewer::new(car.ctx.clone());
+        let first = get(&v, "/api/vehicles/v1/moments", &[("date", "2026-03-01")]);
+        assert_eq!((first["moments"][0]["kind"].clone(), first["moments"][0]["clip"].clone()), (json!("brake"), json!("2026-03-02_00-01-00")));
+        assert_eq!((first["clips"].clone(), first["indexed"].clone(), first["summary"]["distance"].clone()), (json!(4), json!(4), json!(80)));
+        let next = get(&v, "/api/vehicles/v1/moments", &[("date", "2026-03-02")]);
+        assert_eq!((next["moments"].clone(), next["clips"].clone(), next["summary"]["distance"].clone()), (json!([]), json!(0), json!(0)));
+        let near = get(&v, "/api/places/near", &[("lat", "41"), ("lon", "-97.7")]);
+        assert_eq!(near["results"].as_array().unwrap().len(), 1);
+        assert_eq!((near["results"][0]["day"].clone(), near["results"][0]["clip"].clone()), (json!("2026-03-01"), json!("2026-03-02_00-01-00")));
+    }
+
+    #[test]
+    fn drives_tell_clips_without_driving_data_from_clips_not_read_yet() {
+        let car = Car::new("no-data");
+        filmed(&car, &[("RecentClips/2026-03-01_08-00-00-front.mp4", Some((Value::Null, Value::Null))), ("RecentClips/2026-03-01_10-00-00-front.mp4", None)]);
+        let v = Viewer::new(car.ctx.clone());
+        let d = get(&v, "/api/vehicles/v1/drives", &[]);
+        assert_eq!((d["drives"][0]["id"].clone(), d["drives"][0]["distance"].clone()), (json!("2026-03-01_10-00-00"), Value::Null));
+        assert!(d["drives"][0].get("noData").is_none(), "not read yet");
+        assert_eq!((d["drives"][1]["distance"].clone(), d["drives"][1]["noData"].clone()), (Value::Null, json!(true)));
+    }
+
+    #[test]
+    fn trips_newer_than_sentry_usb_s_drive_data_are_listed_from_the_clips() {
+        use std::os::unix::fs::MetadataExt;
+        let car = Car::new("usb-newer");
+        let moving = || Some((json!([10, 10]), summary(1.0, 10.0, 30.0)));
+        filmed(&car, &[
+            ("RecentClips/2026-03-01_09-00-00-front.mp4", moving()),
+            // (parked after that drive, not read yet: no trip)
+            ("RecentClips/2026-03-01_09-01-00-front.mp4", None),
+            ("RecentClips/2026-03-03_10-00-00-front.mp4", moving()),
+            ("RecentClips/2026-03-03_12-00-00-front.mp4", moving()),
+        ]);
+        // the drive data as it was read before: it ends on the first day
+        let file = car.root.join(drive_data::FILE);
+        std::fs::write(&file, b"{}").unwrap();
+        let md = std::fs::metadata(&file).unwrap();
+        let stamp = format!("{}/{}", md.len(), num(js::js_round(crate::scanner::ms_of(md.mtime(), md.mtime_nsec()))));
+        let route = json!({ "file": "RecentClips/2026-03-01_09-00-00-front.mp4", "points": [[30.0, -97.7], [30.005, -97.7]], "speeds": [10, 10] });
+        let clips = drive_data::finish_clips(vec![drive_data::reduce_route(&route).unwrap()]);
+        std::fs::create_dir_all(car.data.join("drive-data")).unwrap();
+        std::fs::write(car.data.join("drive-data/v1.json"), json!({ "v": 1, "stamp": stamp, "routes": 1, "used": 1, "clips": clips, "tags": {} }).to_string()).unwrap();
+
+        let v = Viewer::new(car.ctx.clone());
+        let ids = |d: &Value| d["drives"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let all = get(&v, "/api/vehicles/v1/drives", &[]);
+        assert_eq!(all["source"], json!("sentry-usb"));
+        assert_eq!(ids(&all), vec!["2026-03-03_12-00-00", "2026-03-03_10-00-00", "2026-03-01_09-00-00"]);
+        assert_eq!((all["drives"][0]["source"].clone(), all["drives"][2].get("source")), (json!("clips"), None));
+        // a page at a time, across both
+        let mut got = Vec::new();
+        let mut before = String::new();
+        for left in [true, true, false] {
+            let page = get(&v, "/api/vehicles/v1/drives", &[("limit", "1"), ("before", &before)]);
+            assert_eq!(page["more"], json!(left));
+            got.extend(ids(&page));
+            before = page["next"].as_str().unwrap_or("").to_string();
+        }
+        assert_eq!(got, ids(&all));
     }
 
     #[test]

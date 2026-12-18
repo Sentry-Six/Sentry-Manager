@@ -29,12 +29,14 @@
         </svg>
         <p class="err" id="err" role="alert"></p>
       </div>
-      <form id="form">
+      <form id="form" method="post">
         <label class="field"
           >Username<input
             class="input"
             name="username"
             autocomplete="username"
+            autocapitalize="none"
+            spellcheck="false"
             required
             placeholder="Username"
         /></label>
@@ -98,7 +100,10 @@
         </button>
       </form>
       <p class="muted small" id="fingerprint" hidden style="margin-top: 18px">
-        This server's certificate (SHA-256): <span class="mono"></span><br />The same as in
+        This server's certificate (SHA-256): <span class="mono"></span
+        ><span id="pq-fingerprint" hidden
+          ><br />Or, in Chrome 150 and newer, its post-quantum certificate: <span class="mono"></span></span
+        ><br />The same as in
         <code>docker logs sentry-manager</code> and in your browser's certificate details.
       </p>
     </main>

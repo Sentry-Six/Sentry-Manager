@@ -117,9 +117,16 @@ impl Answer {
 pub trait BenchmarkApi: Send + Sync {
     fn run(&self, req: &super::runtime::BenchRequest, on_progress: &(dyn Fn(Value) + Sync)) -> Result<Value, String>;
     fn cancel(&self);
+    /// a benchmark runs now
+    fn running(&self) -> bool {
+        false
+    }
 }
 
 impl BenchmarkApi for super::runtime::Converter {
+    fn running(&self) -> bool {
+        self.benchmark_running()
+    }
     fn run(&self, req: &super::runtime::BenchRequest, on_progress: &(dyn Fn(Value) + Sync)) -> Result<Value, String> {
         self.run_benchmark(req, on_progress)
     }
@@ -895,6 +902,7 @@ impl Bridge {
             }
             "start" => {
                 let config = validate_start_config(p, &replacement)?;
+                self.not_during_a_benchmark()?;
                 self.check_lane_encoders(&config)?;
                 Ok(json!({ "jobId": safe_job_id(Some(&json!(self.service.start(&config)?)))? }))
             }
@@ -902,7 +910,15 @@ impl Bridge {
                 no_payload(p)?;
                 self.current_job()
             }
-            "pause" => self.answer("pause", &job_id(p)?, &Value::Null, |s, id| s.pause(id))?.sanitized(),
+            "pause" => {
+                let id = job_id(p)?;
+                let snap = self.answer("pause", &id, &Value::Null, |s, id| s.pause(id))?;
+                // paused by the owner: automatic conversion does not resume it when its devices are back
+                if let Some(auto) = self.extras().auto {
+                    auto.owner_paused(&id);
+                }
+                snap.sanitized()
+            }
             "setConcurrency" => {
                 let m = p.and_then(Value::as_object);
                 if !m.is_some_and(|m| m.len() == 2 && m.get("concurrency").is_some_and(contracts::is_valid_concurrency)) {
@@ -954,6 +970,7 @@ impl Bridge {
             }
             "resume" => {
                 let id = job_id(p)?;
+                self.not_during_a_benchmark()?;
                 let snap = self.answer("resume", &id, &Value::Null, |s, id| s.resume(id))?;
                 // resumed by the owner: "pause my own conversions" leaves it alone now
                 if let Some(auto) = self.extras().auto {
@@ -966,7 +983,11 @@ impl Bridge {
                 self.service.discard(&job_id(p)?)?;
                 self.current_job()
             }
-            "retryFailed" => self.answer("retryFailed", &job_id(p)?, &Value::Null, |s, id| s.retry_failed(id))?.sanitized(),
+            "retryFailed" => {
+                let id = job_id(p)?;
+                self.not_during_a_benchmark()?;
+                self.answer("retryFailed", &id, &Value::Null, |s, id| s.retry_failed(id))?.sanitized()
+            }
             "dismissSummary" => self.answer("dismissSummary", &job_id(p)?, &Value::Null, |s, id| s.dismiss_summary(id))?.sanitized(),
             "getCapabilities" => {
                 no_payload(p)?;
@@ -1038,6 +1059,15 @@ impl Bridge {
 }
 
 impl Bridge {
+    /// Nothing starts converting while a benchmark measures this server: both would be slower
+    /// and its suggestion wrong.
+    fn not_during_a_benchmark(&self) -> R<()> {
+        if self.extras().benchmark.is_some_and(|b| b.running()) {
+            return fail("BENCHMARK_ACTIVE");
+        }
+        Ok(())
+    }
+
     /// checkLaneEncoders(config, devices): a lane on a GPU that cannot encode the codec is refused
     fn check_lane_encoders(&self, config: &Value) -> R<()> {
         let Some(lanes) = config["lanes"].as_array() else { return Ok(()) };
@@ -1363,6 +1393,44 @@ mod tests {
         }
         assert!(differences.is_empty(), "{} of {} differ:\n{}", differences.len(), requests.as_array().unwrap().len(), differences.join("\n"));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A benchmark that runs, or not.
+    struct Bench(std::sync::atomic::AtomicBool);
+
+    impl BenchmarkApi for Bench {
+        fn run(&self, _r: &super::super::runtime::BenchRequest, _p: &(dyn Fn(Value) + Sync)) -> Result<Value, String> {
+            Err("BENCHMARK_ACTIVE".into())
+        }
+        fn cancel(&self) {}
+        fn running(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn no_conversion_starts_while_a_benchmark_runs() {
+        let base = std::env::temp_dir().join(format!("lean-bench-active-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("allowed/src")).unwrap();
+        let caps = capabilities(&json!({ "separatePublication": "native-atomic", "ownershipCleanup": "atomic-expected-ownership", "replacement": "available" }));
+        let bridge = Bridge::new(Arc::new(Fake::default()), Arc::new(Guard(base.clone())), caps);
+        let bench = Arc::new(Bench(std::sync::atomic::AtomicBool::new(true)));
+        bridge.set_extras(Extras { devices: None, auto: None, benchmark: Some(bench.clone()) });
+        let config = json!({
+            "sourceRoot": base.join("allowed/src"), "destinationRoot": null, "codec": "h265", "profileId": "balanced", "networkMode": "direct",
+            "outputMode": "replace", "includedGroups": ["RecentClips"], "replacementConfirmed": true, "concurrency": 1
+        });
+        let refused = json!({ "ok": false, "error": { "code": "BENCHMARK_ACTIVE", "retryable": false } });
+        let job = Some(json!({ "jobId": "job-1" }));
+        assert_eq!(bridge.invoke("start", Some(config.clone()), None), refused);
+        assert_eq!(bridge.invoke("resume", job.clone(), None), refused);
+        assert_eq!(bridge.invoke("retryFailed", job.clone(), None), refused);
+        // it ended: the same requests are taken
+        bench.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(bridge.invoke("start", Some(config), None)["ok"], true);
+        assert_eq!(bridge.invoke("resume", job.clone(), None)["ok"], true);
+        assert_eq!(bridge.invoke("retryFailed", job, None)["ok"], true);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -183,10 +183,10 @@ impl Ops {
             return checked(self.notes.mark_read(&ids).map(|_| json!({ "ok": true })));
         }
         if route("GET", "/api/health").is_some() {
-            return Some(Reply::ok(self.health.last().unwrap_or_else(|| self.health.run(ctx, Some(&self.snapshots), false))));
+            return Some(Reply::ok(self.health.last().unwrap_or_else(|| self.run_health())));
         }
         if route("POST", "/api/health/run").is_some() {
-            return Some(Reply::ok(self.health.run(ctx, Some(&self.snapshots), false)));
+            return Some(Reply::ok(self.run_health()));
         }
         if route("GET", "/api/health/banner").is_some() {
             return Some(Reply::ok(self.health.banner()));
@@ -466,7 +466,7 @@ impl Ops {
         let swap = bundle_swaps(swaps);
         let scrub = |text: &str| -> String { bundle_patterns(&swap(text)) };
         let lines = ctx.log_search(now_ms() - 7 * 86_400_000, Level::Info, 50_000);
-        let results = self.health.last().unwrap_or_else(|| self.health.run(ctx, Some(&self.snapshots), false));
+        let results = self.health.last().unwrap_or_else(|| self.run_health());
         let system = ctx.system_summary(true);
         let pretty = |v: &Value| super::js_pretty(v);
         let logs = lines.iter().map(|l| format!("{} {:<5} [{}] {}", super::js::iso(l.at), l.level.name().to_uppercase(), l.scope, l.message)).collect::<Vec<_>>().join("\n");

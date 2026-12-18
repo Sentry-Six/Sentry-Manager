@@ -120,6 +120,18 @@ export function renderClipList() {
 }
 
 /**
+ * The day to send along with a collection's delete: RecentClips written flat
+ * (no folder per day), and other folders of loose clips, hold every day's
+ * files in one folder, so the folder alone would take them all. null for an
+ * event's own folder and for a folder named after the day.
+ */
+export function deletionDay(coll, folderPath) {
+    if (!folderPath || coll?.deletion || coll?.eventId) return null;
+    const name = String(folderPath).replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop();
+    return coll?.day && coll.day !== name ? coll.day : null;
+}
+
+/**
  * Create a clip item element for the list.
  */
 export function createClipItem(coll, title, typeClass) {
@@ -211,7 +223,7 @@ export function createClipItem(coll, title, typeClass) {
             e.stopPropagation();
             const path = deleteBtnEl.dataset.folderpath;
             if (path) {
-                showDeleteConfirmModal(path, coll.id);
+                showDeleteConfirmModal(path, coll.id, deletionDay(coll, path));
             }
         };
     }
@@ -339,8 +351,9 @@ export function parseTimestampKeyToEpochMs(timestampKey) {
 
 /**
  * Show delete confirmation modal (Step 1)
+ * day: only that day's recordings of the folder are deleted (see deletionDay)
  */
-function showDeleteConfirmModal(folderPath, collectionId) {
+function showDeleteConfirmModal(folderPath, collectionId, day = null) {
     // Remove existing modal if any
     const existingModal = document.getElementById('deleteConfirmModal');
     if (existingModal) existingModal.remove();
@@ -356,7 +369,7 @@ function showDeleteConfirmModal(folderPath, collectionId) {
                 <button id="closeDeleteModal" class="modal-close">&times;</button>
             </div>
             <div class="modal-body modal-body-padded">
-                <p class="delete-confirm-message">${escapeHtml(t('ui.clipBrowser.deleteConfirmMessage'))}</p>
+                <p class="delete-confirm-message">${escapeHtml(day ? t('ui.clipBrowser.deleteConfirmDay', { day }) : t('ui.clipBrowser.deleteConfirmMessage'))}</p>
                 <div class="delete-confirm-path">
                     <span class="delete-path-label">${escapeHtml(t('ui.clipBrowser.deleteConfirmPath'))}</span>
                     <code class="delete-path-value">${escapeHtml(folderPath)}</code>
@@ -388,14 +401,14 @@ function showDeleteConfirmModal(folderPath, collectionId) {
     // First confirmation - show second confirmation modal
     document.getElementById('confirmDeleteBtn').onclick = () => {
         closeModal();
-        showFinalDeleteConfirmModal(folderPath, collectionId);
+        showFinalDeleteConfirmModal(folderPath, collectionId, day);
     };
 }
 
 /**
  * Show final delete confirmation modal (Step 2 - "Are you sure?")
  */
-function showFinalDeleteConfirmModal(folderPath, collectionId) {
+function showFinalDeleteConfirmModal(folderPath, collectionId, day = null) {
     const modal = document.createElement('div');
     modal.id = 'deleteConfirmModal';
     modal.className = 'modal';
@@ -407,7 +420,7 @@ function showFinalDeleteConfirmModal(folderPath, collectionId) {
                 <button id="closeDeleteModal" class="modal-close">&times;</button>
             </div>
             <div class="modal-body modal-body-padded">
-                <p class="delete-confirm-message delete-final-message">${escapeHtml(t('ui.clipBrowser.deleteFinalConfirmMessage'))}</p>
+                <p class="delete-confirm-message delete-final-message">${escapeHtml(day ? t('ui.clipBrowser.deleteFinalConfirmDay', { day }) : t('ui.clipBrowser.deleteFinalConfirmMessage'))}</p>
                 <div class="delete-confirm-path">
                     <code class="delete-path-value">${escapeHtml(folderPath)}</code>
                 </div>
@@ -455,7 +468,7 @@ function showFinalDeleteConfirmModal(folderPath, collectionId) {
                 // Get base folder path for re-scanning after reload
                 const basePath = getBaseFolderPath?.() || '';
                 
-                const result = await window.electronAPI.deleteFolderWithReload(folderPath, basePath);
+                const result = await window.electronAPI.deleteFolderWithReload(folderPath, basePath, day);
                 if (result.success && result.reloading) {
                     // Window will reload - deletion will happen after reload
                     return;
@@ -466,7 +479,7 @@ function showFinalDeleteConfirmModal(folderPath, collectionId) {
             
             // For non-playing clips, delete directly
             if (window.electronAPI?.deleteFolder) {
-                const result = await window.electronAPI.deleteFolder(folderPath);
+                const result = await window.electronAPI.deleteFolder(folderPath, day);
                 
                 if (result.success) {
                     closeModal();

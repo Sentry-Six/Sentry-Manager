@@ -61,15 +61,28 @@ pub fn spans(rows: &[Row]) -> Vec<Span> {
     out
 }
 
-/// A clip name's start in UTC ms in the car's zone (canStartOf), or None.
-pub fn start_of(v: &Car, name: &str) -> Option<f64> {
+/// A clip name's wall clock and its car's zone.
+fn wall_of<'a>(v: &'a Car, name: &str) -> Option<([i64; 6], &'a str)> {
     let ts = super::search::ts_from(name)?;
     let num = |a: usize, z: usize| ts[a..z].parse::<i64>().unwrap();
     let zone = if v.timezone.is_empty() { "UTC" } else { v.timezone.as_str() };
-    Some(tz::zoned_to_utc(num(0, 4), num(5, 7), num(8, 10), num(11, 13), num(14, 16), num(17, 19), zone) as f64)
+    Some(([num(0, 4), num(5, 7), num(8, 10), num(11, 13), num(14, 16), num(17, 19)], zone))
+}
+/// A clip name's start in UTC ms in the car's zone (canStartOf), or None.
+pub fn start_of(v: &Car, name: &str) -> Option<f64> {
+    let ([y, mo, d, h, mi, s], zone) = wall_of(v, name)?;
+    Some(tz::zoned_to_utc(y, mo, d, h, mi, s, zone) as f64)
 }
 fn clip_start(v: &Car, rel: &str) -> Option<f64> {
     start_of(v, rel.rsplit('/').next().unwrap_or(rel))
+}
+/// Every start a clip that stays may have: both times of the hour that comes twice when the
+/// clocks go back, so the logs of neither are taken for logs with no footage. (What is asked to
+/// be deleted goes by `clip_start` alone.)
+fn stay_starts(v: &Car, rel: &str) -> std::iter::Flatten<std::array::IntoIter<Option<f64>, 2>> {
+    let both = wall_of(v, rel.rsplit('/').next().unwrap_or(rel)).map(|([y, mo, d, h, mi, s], zone)| tz::zoned_to_utc_both(y, mo, d, h, mi, s, zone));
+    let (one, other) = both.map_or((None, None), |(a, b)| (Some(a as f64), b.map(|t| t as f64)));
+    [one, other].into_iter().flatten()
 }
 fn is_mp4(rel: &str) -> bool {
     rel.to_ascii_lowercase().ends_with(".mp4")
@@ -176,11 +189,7 @@ impl CanPrune {
 
     fn footage_of(&self, v: &Car) -> Result<Vec<f64>, String> {
         let mut set: HashSet<i64> = HashSet::new();
-        let mut add = |rel: &str| {
-            if let Some(t) = clip_start(v, rel) {
-                set.insert(t as i64);
-            }
-        };
+        let mut add = |rel: &str| set.extend(stay_starts(v, rel).map(|t| t as i64));
         if let Some(s) = self.ctx.scan_of(&v.id) {
             for f in s.files.iter().filter(|f| f.kind == "clip") {
                 add(&f.rel);
@@ -262,13 +271,13 @@ impl CanPrune {
             Some(o) => o,
             None => {
                 let Some(s) = self.ctx.scan_of(&v.id) else { return Kept::Unknown };
-                let o = s.files.iter().filter(|f| f.kind == "clip").filter_map(|f| clip_start(v, &f.rel)).fold(None, |o: Option<f64>, t| Some(o.map_or(t, |o| o.min(t))));
+                let o = s.files.iter().filter(|f| f.kind == "clip").flat_map(|f| stay_starts(v, &f.rel)).fold(None, |o: Option<f64>, t| Some(o.map_or(t, |o| o.min(t))));
                 // (keyed by the generation of the scan read, not the one asked before it)
                 self.oldest.lock().unwrap().insert(v.id.clone(), ((s.generation, v.timezone.clone()), o));
                 o
             }
         };
-        let own = protected.iter().filter(|r| is_mp4(r)).filter_map(|rel| clip_start(v, rel)).fold(share, |o, t| Some(o.map_or(t, |o| o.min(t))));
+        let own = protected.iter().filter(|r| is_mp4(r)).flat_map(|rel| stay_starts(v, rel)).fold(share, |o, t| Some(o.map_or(t, |o| o.min(t))));
         own.map_or(Kept::Nothing, Kept::Since)
     }
 
@@ -294,8 +303,8 @@ impl CanPrune {
             }
         }
         let s = self.ctx.scan_of(&v.id)?;
-        let mut set: HashSet<i64> = s.files.iter().filter(|f| f.kind == "clip").filter_map(|f| clip_start(v, &f.rel)).map(|t| t as i64).collect();
-        set.extend(sig.2.iter().chain(sig.3.iter()).filter_map(|rel| clip_start(v, rel)).map(|t| t as i64));
+        let mut set: HashSet<i64> = s.files.iter().filter(|f| f.kind == "clip").flat_map(|f| stay_starts(v, &f.rel)).map(|t| t as i64).collect();
+        set.extend(sig.2.iter().chain(sig.3.iter()).flat_map(|rel| stay_starts(v, rel)).map(|t| t as i64));
         let mut out: Vec<f64> = set.into_iter().map(|x| x as f64).collect();
         out.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let out = Arc::new(out);
@@ -367,9 +376,7 @@ impl CanPrune {
             let mut stay: HashSet<i64> = HashSet::new();
             if let Some(s) = self.ctx.scan_of(vid) {
                 for f in s.files.iter().filter(|f| f.kind == "clip" && !going.contains(&f.rel)) {
-                    if let Some(t) = clip_start(v, &f.rel) {
-                        stay.insert(t as i64);
-                    }
+                    stay.extend(stay_starts(v, &f.rel).map(|t| t as i64));
                 }
             }
             let protected = match self.ctx.protected_rels(vid) {
@@ -380,9 +387,7 @@ impl CanPrune {
                 }
             };
             for rel in protected.iter().filter(|r| is_mp4(r)) {
-                if let Some(t) = clip_start(v, rel) {
-                    stay.insert(t as i64);
-                }
+                stay.extend(stay_starts(v, rel).map(|t| t as i64));
             }
             let mut stays: Vec<f64> = stay.into_iter().map(|x| x as f64).collect();
             stays.sort_by(|a, b| a.partial_cmp(b).unwrap());

@@ -251,6 +251,19 @@ impl Auth {
         Ok(())
     }
 
+    /// The account a typed name means: that very name first, else the one account that differs
+    /// only by case (phones capitalise the first letter). Blanks around it do not count. From
+    /// here on only the stored name may be used: the account's role and two-step sign-in are
+    /// kept under it. (The whole list is read either way, so timing tells nothing.)
+    pub fn account_name(&self, typed: &str) -> Result<Option<String>, DbError> {
+        let name = typed.trim();
+        let mut like: Vec<String> = self.db.list_users()?.into_iter().map(|(u, _)| u).filter(|u| u.eq_ignore_ascii_case(name)).collect();
+        if like.iter().any(|u| u == name) {
+            return Ok(Some(name.to_string()));
+        }
+        Ok(if like.len() == 1 { like.pop() } else { None })
+    }
+
     /// Whether this is the password (None: not a string, as a JSON body may send).
     /// Hashes anyway so timing does not reveal whether the user exists. An error when the
     /// account cannot be read (not a wrong password: it must not count toward a ban).
@@ -465,6 +478,20 @@ mod tests {
         assert!(!a.check("ok", Some("wrong horse")).unwrap());
         assert!(!a.check("nobody", Some("correct horse")).unwrap());
         assert!(!a.check("ok", None).unwrap());
+    }
+
+    #[test]
+    fn a_typed_name_finds_its_account_whatever_its_case() {
+        let (_db, a) = auth();
+        a.set_password("kyle", "correct horse").unwrap();
+        assert_eq!(a.account_name(" Kyle ").unwrap().as_deref(), Some("kyle"));
+        assert_eq!(a.account_name("kyl").unwrap(), None);
+        assert_eq!(a.account_name("").unwrap(), None);
+        // two that differ only by case (made before this was refused): each by its exact name only
+        a.set_password("Kyle", "another horse").unwrap();
+        assert_eq!(a.account_name("Kyle").unwrap().as_deref(), Some("Kyle"));
+        assert_eq!(a.account_name("kyle").unwrap().as_deref(), Some("kyle"));
+        assert_eq!(a.account_name("KYLE").unwrap(), None);
     }
 
     #[test]

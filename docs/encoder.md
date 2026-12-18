@@ -44,8 +44,8 @@ with *Load these*, which fills the form only when you click it.
   clip it converted (name, size and date in the data folder), and checks
   other clips' MP4 header while it scans the folders, so clips that are
   already H.265 or AV1 are skipped right away and never wait for a
-  conversion slot. Waiting and time remaining count only clips that will be
-  converted.
+  conversion slot (with a separate destination they are copied there as they
+  are). Waiting and time remaining count only clips that will be converted.
 - **Hardware panel.** While a conversion runs, Live run shows the encoder
   and GPU in use, video-engine and CPU load, watts and temperatures, and the
   energy used so far (Wh or kWh, clips and GB saved per kWh, cost), beside
@@ -81,7 +81,8 @@ with *Load these*, which fills the form only when you click it.
 - **Separate destination**, if you pick it: the originals stay and the
   converted copies go to a folder you choose (under `/data/converted` or a
   vehicle's share). If the share cannot guarantee a safe replacement, this
-  is the only option offered.
+  is the only option offered. Run it again and the clips already at the
+  destination are skipped; nothing there is ever overwritten.
 - **Time remaining covers every clip.** The scan finds the whole archive
   (up to 50,000 clips per job) while the first clips convert; until it
   reaches the end, Discovered shows a `+` and the time remaining reads
@@ -300,7 +301,8 @@ lends the node a few sample clips from your footage and converts them at 1,
 2, 4, 6 and 8 at once, timing each level. The node needs no footage of its
 own; the encoded files are deleted and the footage is only read. It lends
 original (H.264) clips, newest first, from anywhere in your footage; when the
-Encoder has converted them all, it lends converted ones and says so. **Use N
+Encoder has converted them all, it lends converted ones and says so. It is
+refused while the node converts clips for this server. **Use N
 at once** then sets the node to the lightest setting within 5% of the
 fastest, and its row under Parallel conversions too.
 
@@ -321,7 +323,9 @@ server while they wait. If a node stops converting for 30 minutes, the clips
 waiting on it are encoded here instead. If a node is offline or fails
 a clip, that clip is encoded here instead (two at a time, so a node's whole
 queue failing over never swamps this server), on this server's GPU when it has
-one (the CPU otherwise).
+one (the CPU otherwise). With every one of this server's own rows set to
+**Off**, clips wait for an offline node instead, until it is back or you turn
+a row on here, pause or cancel.
 
 Security:
 

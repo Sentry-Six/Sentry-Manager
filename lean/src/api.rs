@@ -132,6 +132,9 @@ fn filtered<'a>(recs: &'a [Recording], q: &HashMap<String, String>) -> Vec<&'a R
             list.retain(|r| r.day.as_str() <= t);
         }
     }
+    if q.get("protected").is_some_and(|p| p == "1") {
+        list.retain(|r| r.protected);
+    }
     list
 }
 
@@ -237,10 +240,7 @@ fn recordings(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
     let empty = Arc::new(Vec::new());
     let recs = st.as_ref().map_or(empty, |s| s.recordings.clone());
     let codecs = st.as_ref().map(|s| s.codecs.clone()).unwrap_or_default();
-    let mut list = filtered(&recs, q);
-    if q.get("protected").is_some_and(|p| p == "1") {
-        list.retain(|r| r.protected);
-    }
+    let list = filtered(&recs, q);
     let (offset, limit) = paging(q, 500.0, 100.0);
     let page = slice(&list, offset, offset + limit);
     let mut out = Map::new();
@@ -624,6 +624,14 @@ mod tests {
             assert_eq!(total, all.len());
             assert_eq!(recordings as u64, all.iter().map(|d| d["recordings"].as_u64().unwrap()).sum::<u64>());
         }
+        // protected=1: only the days with a protected recording, counting only those
+        let at = recs.iter().position(|r| r.day == "2026-11-03").unwrap();
+        recs[at].protected = true;
+        let ask = |p: &str| filtered(&recs, &HashMap::from([("protected".to_string(), p.to_string())]));
+        assert_eq!((ask("0").len(), ask("").len()), (recs.len(), recs.len()));
+        let (shown, total, recordings) = day_page(&ask("1"), &codecs, 0.0, 30.0);
+        assert_eq!((total, recordings), (1, 1));
+        assert_eq!((&shown[0]["day"], &shown[0]["recordings"]), (&json!("2026-11-03"), &json!(1)));
     }
 
     #[test]

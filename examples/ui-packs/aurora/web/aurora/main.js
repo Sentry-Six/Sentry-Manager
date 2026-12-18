@@ -18,7 +18,7 @@ const PAGES = {
   encoder: { title: 'Encoder', kicker: 'Orbit', icon: 'orbit', load: () => import('./pages/encoder.js') },
   policies: { title: 'Policies', kicker: 'Retention', icon: 'shield', load: () => import('./pages/policies.js') },
   jobs: { title: 'Jobs', kicker: 'Timeline', icon: 'jobs', load: () => import('./pages/jobs.js') },
-  bin: { title: 'Recycle Bin', kicker: 'Nothing is lost', icon: 'trash', load: () => import('./pages/bin.js') },
+  bin: { title: 'Recycle Bin', kicker: 'Moved out of the way', icon: 'trash', load: () => import('./pages/bin.js') },
   alerts: { title: 'Notifications', kicker: 'Signals', icon: 'bell', load: () => import('./pages/alerts.js') },
   health: { title: 'Health', kicker: 'Vital signs', icon: 'check', load: () => import('./pages/health.js') },
   account: { title: 'Account', kicker: 'Keys', icon: 'key', load: () => import('./pages/account.js') },
@@ -136,6 +136,7 @@ async function refreshJobsBadge() {
 // ---------- windows ----------
 const stage = $('#stage');
 let active = null; // { route, ctl, win }
+let opening = null; // the page still loading its content (active is null until it is done)
 let pending = new Set();
 let seq = 0;
 
@@ -182,6 +183,7 @@ async function render() {
     } else old.remove();
   }
   pending = new Set();
+  opening = null;
   state.route = route;
   document.body.dataset.route = route;
   document.title = `${page.title} · Sentry Manager`;
@@ -221,6 +223,7 @@ async function render() {
   }
   let ctl = null;
   if (mod && my === seq) {
+    opening = mod;
     try {
       ctl = await mod.mount(ctx);
     } catch (err) {
@@ -233,6 +236,7 @@ async function render() {
     win.remove();
     return;
   }
+  opening = null;
   active = { route, ctl, win, page: mod || page };
 }
 
@@ -248,7 +252,8 @@ document.addEventListener('change', (e) => {
   }
 });
 on('vehicle', () => {
-  if (!active?.page?.vehicle) return;
+  // (a page still loading the other vehicle's footage starts again too)
+  if (!(active?.page || opening)?.vehicle) return;
   // a day or a recording of the other vehicle means nothing for this one
   if (parseHash().params.length) go(`#/${state.route}`);
   else render();

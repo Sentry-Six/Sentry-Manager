@@ -156,6 +156,26 @@ fn overlap(list: &[Vehicle], root: &Path, ignore: Option<&str>) -> Res<()> {
     Ok(())
 }
 
+/// The setting with where each removed vehicle's footage was: { id: where_of }.
+const REMOVED: &str = "removed-vehicles";
+
+/// Which footage a source is: its folder, or its share and port (never its password).
+fn where_of(source: &Value) -> String {
+    let s = |k: &str| source.get(k).filter(|v| !v.is_null()).map(js::string).unwrap_or_default();
+    if source.get("type").and_then(Value::as_str) == Some("path") {
+        s("path")
+    } else {
+        format!("{} port {}", s("share").to_lowercase(), s("port"))
+    }
+}
+
+/// Forget what is kept of a vehicle that must not come back with its id: its cleanup rule, and
+/// the drives its footage was on (app.rs drive_gone).
+pub fn forget_kept(db: &super::mdb::ManagerDb, id: &str) -> DbResult<()> {
+    db.del(&format!("policy:{id}"))?;
+    db.del(&format!("footageMount:{id}"))
+}
+
 fn of_raw(raw: &Value, footage_root: &Path) -> Option<Vehicle> {
     let id = raw.get("id")?.as_str()?.to_string();
     let source = raw.get("source").cloned().unwrap_or(json!({}));
@@ -341,6 +361,10 @@ impl Vehicles {
             id = format!("{}-{n}", crate::app::slug(&name).chars().take(36).collect::<String>());
             n += 1;
         }
+        // (a removed vehicle had this id: its cleanup rule never runs on the new one's footage,
+        // nor do its scans wait for a drive the old one had)
+        forget_kept(self.ctx.db(), &id)?;
+        self.take_protection(&id, &where_of(&vehicle["source"]))?;
         let mut full = Map::new();
         full.insert("id".into(), json!(id));
         full.extend(vehicle);
@@ -352,6 +376,18 @@ impl Vehicles {
         self.start_share(&v);
         self.emit(VehicleEvent::Changed);
         Ok(v)
+    }
+
+    /// The clips protected under removed vehicles with this same folder or share stay protected
+    /// under the new vehicle `id` (the same footage added again under another name).
+    fn take_protection(&self, id: &str, footage: &str) -> DbResult<()> {
+        let db = self.ctx.db();
+        let Some(Value::Object(removed)) = db.get(REMOVED)? else { return Ok(()) };
+        for (old, _) in removed.iter().filter(|(old, at)| old.as_str() != id && at.as_str() == Some(footage)) {
+            let kept: Vec<String> = db.protected_set(old)?.into_iter().collect();
+            db.set_protected(id, &kept, true)?;
+        }
+        Ok(())
     }
 
     /// The mount table this server reads (/proc/self/mountinfo).
@@ -388,9 +424,16 @@ impl Vehicles {
         let _e = self.edit.lock().unwrap();
         // (a list that could not be read is never written over)
         let list = self.raw_list()?;
-        if !self.of_list(&list).iter().any(|v| v.id == id) {
+        let Some(gone) = self.of_list(&list).into_iter().find(|v| v.id == id) else {
             return Err(Fail::new(404, "No such vehicle."));
-        }
+        };
+        // (whose footage its protected clips are: for take_protection)
+        let mut removed = match self.ctx.db().get(REMOVED)? {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        removed.insert(id.into(), json!(where_of(&gone.source)));
+        self.ctx.db().set(REMOVED, &Value::Object(removed))?;
         let list: Vec<Value> = list.into_iter().filter(|v| v.get("id").and_then(Value::as_str) != Some(id)).collect();
         // (the share stops only once the list without it is kept)
         self.save(&list)?;
@@ -831,6 +874,46 @@ mod tests {
         assert_eq!(m.remove("nas").unwrap_err().message, "No such vehicle.");
         m.stop_all();
         assert_eq!(describe_source(&s.source), "SMB //nas/cam as u (SMB 3.1.1, encrypted)");
+    }
+
+    #[test]
+    fn the_same_footage_added_under_another_name_keeps_its_protected_clips_and_its_recycle_bin() {
+        use crate::footage::bin;
+        let f = crate::footage::testing::on_core("vehicles-readd");
+        let clips = f.dir.join("footage/car/TeslaCam/RecentClips");
+        std::fs::create_dir_all(&clips).unwrap();
+        for c in ["2020-01-01_08-00-00-front.mp4", "2020-01-01_09-00-00-front.mp4"] {
+            std::fs::write(clips.join(c), b"clip").unwrap();
+        }
+        f.app.scan_now("car", false).unwrap();
+        let ids: Vec<String> = f.app.state_of("car").unwrap().recordings.iter().filter(|r| r.start_key.as_deref().is_some_and(|k| k.contains("09-00-00"))).map(|r| r.id.clone()).collect();
+        assert_eq!(bin::trash(&f.app, "car", &ids, "manual").unwrap().moved.len(), 1);
+        let kept = "TeslaCam/RecentClips/2020-01-01_08-00-00-front.mp4".to_string();
+        bin::set_protected(&f.app, "car", &[kept.clone()], true).unwrap();
+        let item = f.app.core.db().bin_items(Some("car")).unwrap()[0].id.clone();
+        // a second folder the database does not know, after the first
+        let orphan = f.dir.join(format!("footage/car/{}/zzzz-0a1b2c3d/TeslaCam/RecentClips/2020-01-01_10-00-00-front.mp4.binned", bin::BIN_DIR));
+        std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        std::fs::write(&orphan, b"clip").unwrap();
+        f.app.vehicles.remove("car").unwrap();
+        let t = f.app.vehicles.add(&json!({ "name": "Tesla", "source": { "type": "path", "path": f.dir.join("footage/car").to_string_lossy() } })).unwrap();
+        assert_eq!(t.id, "tesla");
+        assert!(f.app.core.db().protected_set("tesla").unwrap().contains(&kept));
+        for _ in 0..400 {
+            if f.app.vehicles.share("tesla").is_some_and(|s| s.is_writable()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(bin::reconcile(&f.app, "tesla").unwrap(), (0, 2));
+        assert_eq!(f.app.core.db().bin_items(Some("car")).unwrap().len(), 0);
+        assert_eq!(bin::restore(&f.app, &item).unwrap()["restored"], 1);
+        assert!(clips.join("2020-01-01_09-00-00-front.mp4").exists());
+        // another folder takes none of it
+        std::fs::create_dir_all(f.dir.join("footage/other")).unwrap();
+        f.app.vehicles.add(&json!({ "name": "Other", "source": { "type": "path", "path": f.dir.join("footage/other").to_string_lossy() } })).unwrap();
+        assert!(f.app.core.db().protected_set("other").unwrap().is_empty());
+        assert_eq!(where_of(&json!({ "type": "smb", "share": "//NAS/Cam", "port": null, "password": "secret" })), "//nas/cam port ");
     }
 
     #[test]

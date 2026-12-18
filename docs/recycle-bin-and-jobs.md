@@ -33,7 +33,11 @@ waiting for their check. Watch-only accounts cannot delete footage at all.
 
 A **policy** keeps a number of days per category (Recent, Sentry, Saved,
 Other) and moves older recordings to the Recycle Bin once a day. It previews
-what the next run would move. Protected recordings are always skipped.
+what the next run would move. Protected recordings are always skipped. A
+policy turned on, or whose rule or time you change, after its time today first
+runs the next day. A recording a policy moved comes back from the Recycle Bin
+protected, so the next run doesn't move it again (so does anything you restore
+while a policy moves this vehicle's recordings).
 
 **Empty the Recycle Bin after (days)**, on the same page, is off by default:
 then nothing is deleted for good until you empty the bin. With a number,
@@ -46,7 +50,8 @@ that, and the policy's last result says how much it freed.
 vehicle: inventory scans, conversions (with the energy they used), moves to
 and from the Recycle Bin and policy runs, newest first, with how long each
 took. A job that a restart stopped (a scan, a move) shows as *interrupted*;
-a conversion carries on where it was.
+a conversion carries on where it was. A finished video export has its download
+here while the server keeps it ([Export a video](export.md)).
 
 **Clear jobs** takes the finished ones (done, failed, cancelled and
 interrupted) off the list after you confirm how many, so what shows up next

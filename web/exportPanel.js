@@ -70,6 +70,8 @@ const CSS = `
 .xp-files{display:grid;gap:6px}
 .xp .xp-files a.xp-btn{justify-content:space-between}
 .xp-files a span{color:var(--xp-muted,#9aa4b2);font-variant-numeric:tabular-nums}
+.xp-others{display:grid;gap:8px;border-top:1px solid var(--xp-line,rgba(255,255,255,.14));padding-top:10px}
+.xp-other{display:grid;gap:6px;font-size:12.5px}
 .xp .xp-again{background:var(--xp-field,rgba(255,255,255,.06));color:inherit;border-color:var(--xp-line,rgba(255,255,255,.18));font-weight:400}
 `;
 
@@ -92,6 +94,28 @@ function wall(key, sec, h24) {
 const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const len = (s) => (s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${Math.round(s)} s`);
 const lenOf = (c) => (fin(c?.len) && c.len > 0 ? c.len : 60);
+
+const ACTIVE = ['waiting', 'running'];
+const READY = 'Your export is ready to download.';
+
+/** The download links of a finished export (one per camera for separate files); '' for any other. */
+export function exportLinks(x, cls = 'btn') {
+  if (x?.state !== 'done') return '';
+  const link = (query, name, text, size) => `<a class="${cls}" href="/api/exports/${encodeURIComponent(x.id)}/file${query}" download="${esc(name)}">Download ${esc(text)} <span>${(size / 1e6).toFixed(1)} MB</span></a>`;
+  if (Array.isArray(x.files) && x.files.length) return x.files.map((f) => link(`?camera=${encodeURIComponent(f.camera)}`, f.name, f.label || CAM_NAME[f.camera] || f.camera, f.bytes)).join(' ');
+  return link('', x.name || 'export.mp4', 'video', x.bytes);
+}
+
+/** For the Jobs pages: the download links of the export jobs whose video is still on the server, by job id. */
+export async function jobDownloads(jobs, cls = 'btn') {
+  const made = jobs.filter((j) => j.type === 'export' && j.status === 'done' && j.result?.export);
+  if (!made.length) return {};
+  try {
+    const { exports } = await call('GET', '/api/exports');
+    const links = new Map(exports.map((x) => [x.id, exportLinks(x, cls)]));
+    return Object.fromEntries(made.map((j) => [j.id, links.get(j.result.export) || '']));
+  } catch { return {}; /* the list shows without them */ }
+}
 
 function addCss() {
   if (document.getElementById('xp-css')) return;
@@ -172,6 +196,23 @@ export function moved(clips, p, d) {
   return { index, t: Math.min(Math.max(0, t), lenOf(clips[index])) };
 }
 
+/** Whether two entries are the same clip: its time, and (where files are known) a file of it. */
+function sameClip(a, b) {
+  if (!a || !b || a.key !== b.key) return false;
+  const had = Object.values(a.files || {});
+  const has = Object.values(b.files || {});
+  return !had.length || !has.length || had.some((p) => has.includes(p));
+}
+/**
+ * A mark { index, t, clip } in this playlist: the same one while its clip is
+ * still there, moved when the clip is elsewhere in the list, null when it is gone.
+ */
+export function placed(clips, mark) {
+  if (sameClip(mark.clip, clips[mark.index])) return mark;
+  const index = clips.findIndex((c) => sameClip(mark.clip, c));
+  return index < 0 ? null : { ...mark, index };
+}
+
 export function createExportPanel({ vehicleId, clips, position, units = () => 'mph', toast = null, seek = null, onRange = null }) {
   addCss();
   function nudges(which) {
@@ -213,6 +254,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       </div>
       <div class="xp-files" data-x="files" hidden></div>
       <p class="xp-err" data-x="err" role="alert" hidden></p>
+      <div class="xp-others" data-x="others" hidden></div>
     </div>
     <div class="xp-f">
       <button type="button" data-x="cancel" hidden>Cancel export</button>
@@ -225,6 +267,12 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
   let end = null;
   let job = null;
   let poll = 0;
+  let turn = 0;
+  // the other exports on the server (made before this page was opened, or in another tab)
+  let others = [];
+  let othersPoll = 0;
+  let othersTurn = 0;
+  let othersHtml = '';
   let h24 = false;
 
   const list = () => (clips() || []).map((c) => ({ ...c, key: keyOf(c.key) })).filter((c) => c.key);
@@ -232,6 +280,19 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     const p = position() || {};
     return { index: Math.max(0, p.index | 0), t: fin(p.t) ? p.t : 0 };
   };
+  // a mark keeps the clip it was made on: the playlist under it can change
+  const mark = (all, p) => ({ index: p.index, t: p.t, clip: all[p.index] });
+  /** Marks whose clips moved in the list move along; when one is gone both are cleared. Whether they changed. */
+  function settle(all) {
+    if (!all.length || (!start && !end)) return false;
+    const a = start && placed(all, start);
+    const b = end && placed(all, end);
+    if (a === start && b === end) return false;
+    const lost = (start && !a) || (end && !b);
+    start = lost ? null : a;
+    end = lost ? null : b;
+    return true;
+  }
   function label(p, all) {
     const c = all[p.index];
     if (!c) return '—';
@@ -247,6 +308,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
   }
   function draw() {
     const all = list();
+    settle(all);
     $('start').textContent = start ? label(start, all) : '—';
     $('end').textContent = end ? label(end, all) : '—';
     drawNow();
@@ -287,7 +349,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       const whole = p.from < 0.5 && p.to >= lenOf(p.clip) - 0.5;
       return `<li><span class="n">${k + 1}</span><span><span class="t">${esc(w.clock)}</span> ${p.clip.cat ? `· ${esc(p.clip.cat)} ` : ''}· ${cams} camera${cams === 1 ? '' : 's'}</span><span class="p">${whole ? 'whole clip' : `${mmss(p.from)}–${mmss(p.to)}`}</span></li>`;
     }).join('');
-    const busy = job && ['waiting', 'running'].includes(job.state);
+    const busy = job && ACTIVE.includes(job.state);
     $('go').disabled = busy || !parts.length || secs > MAX_SECONDS || eachTooLong;
     // once a video is ready, Download is the main button
     const ready = job?.state === 'done';
@@ -313,7 +375,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       expired: 'This export was removed after a day.'
     };
     $('state').textContent = words[job.state] || job.state;
-    $('cancel').hidden = !['waiting', 'running'].includes(job.state);
+    $('cancel').hidden = !ACTIVE.includes(job.state);
     const dl = $('download');
     const each = job.state === 'done' && Array.isArray(job.files) && job.files.length > 0;
     dl.hidden = job.state !== 'done' || each;
@@ -324,25 +386,60 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     // one download per camera
     const files = $('files');
     files.hidden = !each;
-    files.innerHTML = each
-      ? job.files.map((f) => `<a class="xp-btn" href="/api/exports/${encodeURIComponent(job.id)}/file?camera=${encodeURIComponent(f.camera)}" download="${esc(f.name)}">Download ${esc(f.label || CAM_NAME[f.camera] || f.camera)}<span>${(f.bytes / 1e6).toFixed(1)} MB</span></a>`).join('')
-      : '';
+    files.innerHTML = each ? exportLinks(job, 'xp-btn') : '';
     draw();
   }
   let dead = false;
   async function follow() {
     clearTimeout(poll);
-    if (dead || !job || !['waiting', 'running'].includes(job.state)) return;
+    if (dead || !job || !ACTIVE.includes(job.state)) return;
+    const mine = ++turn;
     try {
-      job = await call('GET', `/api/exports/${encodeURIComponent(job.id)}`);
+      const now = await call('GET', `/api/exports/${encodeURIComponent(job.id)}`);
+      if (mine !== turn) return; // asked again meanwhile: that answer counts
+      job = now;
     } catch (e) {
-      // the server restarted (exports live in its memory): this one is gone
+      if (mine !== turn) return;
+      // the server restarted (only finished exports are kept over that): this one is gone
       if (e.status === 404) job = { ...job, state: 'failed', error: 'the server restarted while it was being made. Start it again.' };
     }
     if (dead) return;
     showJob();
-    if (job.state === 'done') toast?.('Your export is ready to download.');
+    if (job.state === 'done') toast?.(READY);
     poll = setTimeout(follow, 1500);
+  }
+  // what else is on the server: an export goes on when its page is left, so its video is offered here
+  function showOthers() {
+    const rows = others.filter((x) => x.id !== job?.id && (x.state === 'done' || ACTIVE.includes(x.state)));
+    const html = rows.length ? `<span class="xp-k">Other exports on the server</span>${rows.map((x) => `<div class="xp-other"><span>${esc(String(x.title || 'Export').replace(/^Export (?=.)/, ''))}${x.state === 'done' ? '' : ` · ${x.state === 'waiting' ? 'waiting' : `rendering ${Math.round((x.progress || 0) * 100)}%`}`}</span>${x.state === 'done'
+      ? `<div class="xp-files">${exportLinks(x, 'xp-btn')}</div>`
+      : `<button type="button" data-x="cancel-other" data-id="${esc(x.id)}">Cancel this export</button>`}</div>`).join('')}` : '';
+    $('others').hidden = !rows.length;
+    // (drawn again only when it changed: a link in use stays)
+    if (html !== othersHtml) $('others').innerHTML = html;
+    othersHtml = html;
+  }
+  async function loadOthers() {
+    clearTimeout(othersPoll);
+    if (dead) return;
+    const mine = ++othersTurn;
+    const vid = vehicleId();
+    try {
+      const got = (await call('GET', `/api/exports${vid ? `?vehicle=${encodeURIComponent(vid)}` : ''}`)).exports || [];
+      if (dead || mine !== othersTurn) return;
+      if (got.some((x) => x.id !== job?.id && x.state === 'done' && others.some((o) => o.id === x.id && ACTIVE.includes(o.state)))) toast?.(READY);
+      others = got;
+      // this panel's own video, removed since: no dead link
+      // (a list asked for before it finished still says running: that is no removal)
+      const own = got.find((x) => x.id === job?.id);
+      if (job?.state === 'done' && (!own || own.state === 'expired')) {
+        job = { ...job, state: 'expired' };
+        showJob();
+      }
+    } catch { /* asked again below, or when the panel is opened again */ }
+    if (dead || mine !== othersTurn) return;
+    showOthers();
+    if (others.some((x) => x.id !== job?.id && ACTIVE.includes(x.state))) othersPoll = setTimeout(loadOthers, 3000);
   }
   function err(text) {
     $('err').textContent = text || '';
@@ -351,33 +448,39 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
 
   el.addEventListener('click', async (e) => {
     const k = e.target.closest('[data-x]')?.dataset.x;
+    const all = list();
+    const changed = settle(all);
     if (k === 'close') close();
     else if (k === 'set-start') {
-      start = here();
-      if (!end || partsBetween(list(), start, end).length === 0) {
+      start = mark(all, here());
+      if (!end || partsBetween(all, start, end).length === 0) {
         // a first start: end 30 seconds on (not past a gap in the footage), so the list shows at once
-        end = moved(list(), start, 30);
+        end = mark(all, moved(all, start, 30));
       }
       err('');
       draw();
     } else if (k === 'nudge') {
       const b = e.target.closest('[data-x]');
       const d = Number(b.dataset.d) || 0;
-      if (b.dataset.which === 'start' && start) start = moved(list(), start, d);
-      else if (b.dataset.which === 'end' && end) end = moved(list(), end, d);
+      if (b.dataset.which === 'start' && start) start = mark(all, moved(all, start, d));
+      else if (b.dataset.which === 'end' && end) end = mark(all, moved(all, end, d));
       err('');
       draw();
     } else if (k === 'goto' && seek) {
       const p = e.target.closest('[data-x]').dataset.which === 'start' ? start : end;
-      if (p) { seek({ ...p }); setTimeout(drawNow, 300); }
+      if (p) { seek({ index: p.index, t: p.t }); setTimeout(drawNow, 300); }
     } else if (k === 'set-end') {
-      end = here();
-      if (!start) start = moved(list(), end, -30);
+      end = mark(all, here());
+      if (!start) start = mark(all, moved(all, end, -30));
       err('');
       draw();
     } else if (k === 'go') {
-      const all = list();
-      const parts = partsBetween(all, start, end);
+      const parts = start && end ? partsBetween(all, start, end) : [];
+      if (!parts.length) {
+        err(changed ? 'The footage on screen changed: set the start and the end again.' : 'Set a start and an end first.');
+        draw();
+        return;
+      }
       err('');
       $('go').disabled = true;
       try {
@@ -388,14 +491,25 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
         });
         showJob();
         follow();
+        loadOthers(); // (the export before this one is still there to download)
       } catch (ex) {
         err(ex.message);
         draw();
       }
     } else if (k === 'cancel' && job) {
+      $('cancel').disabled = true;
+      err('');
       try { await call('DELETE', `/api/exports/${encodeURIComponent(job.id)}`); } catch (ex) { err(ex.message); }
-      job = { ...job, state: 'cancelled' };
-      showJob();
+      $('cancel').disabled = false;
+      // the server says how it ended: it may have been finished already, or not be reachable
+      await follow();
+    } else if (k === 'cancel-other') {
+      const b = e.target.closest('[data-x]');
+      b.disabled = true;
+      err('');
+      try { await call('DELETE', `/api/exports/${encodeURIComponent(b.dataset.id)}`); } catch (ex) { err(ex.message); }
+      b.disabled = false;
+      await loadOthers();
     }
   });
   el.addEventListener('change', (e) => {
@@ -414,6 +528,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     // the privacy choice is remembered in this browser (off at first)
     try { $('privacy').checked = localStorage.getItem('sentry-export-privacy') === '1'; } catch { /* off */ }
     el.hidden = false;
+    settle(list());
     if (!start) {
       // a first look: from here, 30 seconds on
       el.querySelector('[data-x="set-start"]').click();
@@ -421,7 +536,9 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     draw();
     showJob();
     clearInterval(nowTimer);
-    nowTimer = setInterval(drawNow, 250);
+    // (the playlist can change while the panel is open: the marks and the list follow)
+    nowTimer = setInterval(() => { if (settle(list())) draw(); else drawNow(); }, 250);
+    loadOthers();
   }
   function close() {
     el.hidden = true;
@@ -433,8 +550,8 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     close,
     toggle() { return el.hidden ? open() : close(); },
     isOpen: () => !el.hidden,
-    /** The playlist changed (another day or recording): start over. */
-    reset() { start = null; end = null; if (!job || !['waiting', 'running'].includes(job.state)) job = null; draw(); showJob(); },
-    destroy() { dead = true; clearTimeout(poll); clearInterval(nowTimer); el.remove(); }
+    /** The playlist changed (another day or recording): start over. An export being made or ready to download stays. */
+    reset() { start = null; end = null; if (job && job.state !== 'done' && !ACTIVE.includes(job.state)) job = null; draw(); showJob(); },
+    destroy() { dead = true; clearTimeout(poll); clearTimeout(othersPoll); clearInterval(nowTimer); el.remove(); }
   };
 }

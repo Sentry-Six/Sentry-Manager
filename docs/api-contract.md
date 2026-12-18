@@ -57,6 +57,14 @@ does not.
 | `PUT /api/mqtt` | admins | Saves the Home Assistant settings, any subset of the fields above plus `password` (a password left out is kept, `""` clears it), then connects or disconnects. Answers as `GET`; 400 with what is wrong. |
 | `POST /api/changelog/seen` | signed in (viewers too) | `{ build }`: records, in the account's record, the newest build whose changes the account has seen (it never goes back). 400 for a build that is not one. |
 
+Two routes of the Node server answer more than it did:
+
+- `GET /api/vehicles/:id/days` takes `protected=1`, as `/recordings` does: only
+  the days with a protected recording, counting only those. Without it the
+  answer is the same as before.
+- `POST /api/snapshots` keeps a copy made by hand beside the day's own
+  (`manager-YYYY-MM-DD-HHMMSS.db`), so its list can hold two of one day.
+
 ## Live updates
 
 ### `/api/events`

@@ -2,7 +2,7 @@
 //! certificates; logs; jobs. `/api/events` is answered by the request
 //! handler itself (server.rs), as in Node.
 
-use super::access::validate as validate_access;
+use super::access::{home_under, validate as validate_access};
 use super::accounts::{js_string, truthy};
 use super::client_addr::ban_key;
 use super::http::{number_or, Access, Ctx, HttpError, Reply, Router};
@@ -126,7 +126,7 @@ fn me(c: &mut Ctx) -> Result<Reply, HttpError> {
 fn login(c: &mut Ctx) -> Result<Reply, HttpError> {
     refuse_banned(c)?;
     let st = c.state.clone();
-    let name = c.field_str("username");
+    let name = c.field_str("username").trim().to_string();
     let keys = vec![c.client.clone(), format!("user:{}@{}", cut(&name.to_lowercase(), 64), c.client)];
     let wait = keys.iter().map(|k| st.auth.throttled(k)).max().unwrap_or(0);
     if wait > 0 {
@@ -134,7 +134,10 @@ fn login(c: &mut Ctx) -> Result<Reply, HttpError> {
     }
     let password = c.field("password").and_then(Value::as_str).map(String::from);
     // (an account that cannot be read is a 500, never a wrong password toward a ban)
-    let ok = guarded(c, &keys, || st.auth.check(&name, password.as_deref()))??;
+    // the stored name from here on, never the typed spelling: the role and two-step sign-in are kept
+    // under it. A name nobody has is checked like any other, so the answer tells nothing.
+    let username = st.auth.account_name(&name)?.unwrap_or_else(|| name.clone());
+    let ok = guarded(c, &keys, || st.auth.check(&username, password.as_deref()))??;
     if !ok {
         for k in &keys {
             st.auth.note_failure(k);
@@ -148,7 +151,6 @@ fn login(c: &mut Ctx) -> Result<Reply, HttpError> {
     for k in &keys {
         st.auth.note_success(k);
     }
-    let username = js_string(c.field("username"));
     let rule = st.two_factor_state(&username, st.from_home(&c.client))?;
     if rule == "out" {
         st.audit.warn(format!("Sign-in refused (no two-step sign-in, outside the home network): {}", c.by(Some(&username))));
@@ -225,7 +227,8 @@ fn setup(c: &mut Ctx) -> Result<Reply, HttpError> {
     }
     let opt_in = setup_reports(c.field("reports"))?;
     let code = c.field_str("code");
-    if let Err(e) = st.auth.setup(&c.field_str("username"), &c.field_str("password"), &code) {
+    let username = c.field_str("username").trim().to_string();
+    if let Err(e) = st.auth.setup(&username, &c.field_str("password"), &code) {
         if e.status == 403 {
             st.auth.note_failure(&key);
             st.audit.warn(format!("Account setup with a wrong setup code from {}", c.client));
@@ -235,7 +238,6 @@ fn setup(c: &mut Ctx) -> Result<Reply, HttpError> {
         }
         return Err(e.into());
     }
-    let username = js_string(c.field("username"));
     let cookie = st.auth.login(&c.view(), &username, Some(&c.client))?;
     st.audit.info(format!("Account \"{username}\" created with the setup code: {}", c.by(Some(&username))));
     if let (Some((share, anonymous)), Some(f)) = (opt_in, st.hooks.reports_setup.get()) {
@@ -314,6 +316,19 @@ fn change_password(c: &mut Ctx) -> Result<Reply, HttpError> {
     let cookie = st.auth.login(&c.view(), &user, Some(&c.client))?;
     st.audit.info(format!("Password changed (all other sessions signed out): {}", c.by(Some(&user))));
     Ok(Reply::json(json!({ "ok": true })).cookie(&cookie))
+}
+
+/// Two-step sign-in off for this account; refused where the rules would sign it out on the next request.
+fn two_factor_off(c: &mut Ctx) -> Result<Reply, HttpError> {
+    c.require_confirmed()?;
+    let st = c.state.clone();
+    let rules = st.access.part("twoFactor");
+    if (truthy(&rules["outside"]) || truthy(&rules["everyone"])) && !st.from_home(&c.client) {
+        return Err(HttpError::new(409, "You are outside the home network, and the security rules need two-step sign-in here: turning it off would sign you out. Do it at home."));
+    }
+    st.accounts.disable_totp(c.user())?;
+    st.audit.warn(format!("Two-step sign-in turned off: {}", c.by(c.user.as_deref())));
+    Ok(Reply::json(json!({ "ok": true })))
 }
 
 fn access_view(c: &Ctx) -> Result<Value, HttpError> {
@@ -429,12 +444,24 @@ fn put_access(c: &mut Ctx) -> Result<Reply, HttpError> {
     };
     let next = validate_access(&input, &before)?;
     let mine = st.accounts.two_factor_on(&user)?;
+    // (home as it is now, and as it will be once these settings hold)
     let home = st.access.is_home(&c.client);
+    let home_next = home_under(&next, &c.client);
     if truthy(&next["twoFactor"]["everyone"]) && !truthy(&before["twoFactor"]["everyone"]) && !mine {
         return Err(HttpError::new(409, "Turn on two-step sign-in for your own account first (Account), then every account can be made to need it."));
     }
-    if truthy(&next["twoFactor"]["outside"]) && !truthy(&before["twoFactor"]["outside"]) && !mine && !home {
-        return Err(HttpError::new(409, "You are outside the home network without two-step sign-in: this would sign you out. Turn it on for your account first (Account)."));
+    if (truthy(&next["twoFactor"]["outside"]) || truthy(&next["twoFactor"]["everyone"])) && !mine && !home_next {
+        return Err(HttpError::new(
+            409,
+            if home {
+                "With these settings this device is outside the home network, and your account has no two-step sign-in: this would sign you out. Turn it on for your account first (Account)."
+            } else {
+                "You are outside the home network without two-step sign-in: this would sign you out. Turn it on for your account first (Account)."
+            },
+        ));
+    }
+    if (truthy(&next["homeOnly"]["adminChanges"]) || truthy(&next["homeOnly"]["adminPages"])) && home && !home_next {
+        return Err(HttpError::new(409, "With these settings this device is outside the home network, where admin changes are not allowed: you could not undo this from here. Do it from another address at home."));
     }
     st.access.set(&next)?;
     let mut changes = Vec::new();
@@ -509,8 +536,9 @@ fn end_others(c: &mut Ctx) -> Result<Reply, HttpError> {
 fn add_account(c: &mut Ctx) -> Result<Reply, HttpError> {
     c.require_confirmed()?;
     let st = c.state.clone();
-    let name = c.field_str("username");
-    if st.db.get_user(&name)?.is_some() {
+    let name = c.field_str("username").trim().to_string();
+    // (one that differs only by case is the same name: signing in finds it either way)
+    if st.db.list_users()?.iter().any(|(u, _)| u.eq_ignore_ascii_case(&name)) {
         return Err(HttpError::new(409, "There is an account with that name already."));
     }
     let role = if c.field("role") == Some(&json!("admin")) { "admin" } else { "viewer" };
@@ -666,12 +694,7 @@ pub fn register(r: &mut Router) {
         c.state.audit.warn(format!("Two-step sign-in turned on: {}", c.by(c.user.as_deref())));
         Ok(Reply::json(json!({ "recovery": recovery })))
     });
-    r.post("/api/auth/2fa/disable", |c| {
-        c.require_confirmed()?;
-        c.state.accounts.disable_totp(c.user())?;
-        c.state.audit.warn(format!("Two-step sign-in turned off: {}", c.by(c.user.as_deref())));
-        Ok(Reply::json(json!({ "ok": true })))
-    });
+    r.post("/api/auth/2fa/disable", two_factor_off);
     r.get("/api/auth/sessions", sessions);
     r.post("/api/auth/sessions/:id/end", end_session);
     r.post("/api/auth/sessions-end-others", end_others);
@@ -770,6 +793,88 @@ mod tests {
         assert_eq!(st.db.get(super::super::access::KEY_SETTINGS).unwrap(), None, "nothing was written");
         assert!(put_access(&mut c).is_ok());
         assert_eq!(st.access.get()["bans"]["maxFailures"], 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two-step sign-in on (or off) for an account, as its record keeps it.
+    fn two_step(st: &Arc<AppState>, name: &str, on: bool) {
+        let totp = if on { json!({ "secret": "JBSWY3DPEHPK3PXP", "enabled": true }) } else { Value::Null };
+        st.db.set(&format!("account:{name}"), &json!({ "role": "admin", "totp": totp })).unwrap();
+    }
+
+    fn rules(st: &Arc<AppState>, change: Value) {
+        st.access.set(&super::super::access::validate(&change, &st.access.get()).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn two_step_sign_in_is_not_turned_off_where_that_would_sign_you_out() {
+        let (st, cookie, dir) = server("2fa-off");
+        let off = |client: &str| two_factor_off(&mut from(&st, Some(&cookie), Method::POST, "/api/auth/2fa/disable", json!({}), client));
+        for rule in ["outside", "everyone"] {
+            two_step(&st, "admin", true);
+            rules(&st, json!({ "twoFactor": { "outside": rule == "outside", "everyone": rule == "everyone" } }));
+            assert_eq!(off("203.0.113.5").err().expect("refused").status, 409, "{rule}");
+            assert!(st.accounts.two_factor_on("admin").unwrap());
+            assert!(off("192.168.1.5").is_ok(), "{rule}: at home it goes off");
+            assert!(!st.accounts.two_factor_on("admin").unwrap());
+        }
+        two_step(&st, "admin", true);
+        rules(&st, json!({ "twoFactor": { "outside": false, "everyone": false } }));
+        assert!(off("203.0.113.5").is_ok(), "no rule needs it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn removing_the_home_range_you_come_through_is_refused_when_it_would_lock_you_out() {
+        let (st, cookie, dir) = server("home-range");
+        let save = |body: Value, client: &str| put_access(&mut from(&st, Some(&cookie), Method::PUT, "/api/security/access", body, client));
+        let refused = |body: Value| {
+            let before = st.access.get();
+            assert_eq!(save(body.clone(), "100.64.0.5").err().expect("refused").status, 409, "{body}");
+            assert_eq!(st.access.get(), before, "nothing changed");
+        };
+        rules(&st, json!({ "home": { "tailscale": true }, "twoFactor": { "outside": true } }));
+        refused(json!({ "home": { "tailscale": false } }));
+        // both in one save
+        rules(&st, json!({ "twoFactor": { "outside": false } }));
+        refused(json!({ "home": { "tailscale": false }, "twoFactor": { "outside": true } }));
+        // admin changes only from home: it could not be undone from there
+        refused(json!({ "home": { "tailscale": false }, "homeOnly": { "adminChanges": true } }));
+        // from an address that stays at home it is saved
+        assert!(save(json!({ "home": { "tailscale": false }, "twoFactor": { "outside": true } }), "192.168.1.5").is_ok());
+        // with two-step sign-in the range may go
+        rules(&st, json!({ "home": { "tailscale": true } }));
+        two_step(&st, "admin", true);
+        assert!(save(json!({ "home": { "tailscale": false } }), "100.64.0.5").is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_name_typed_with_another_case_or_a_blank_signs_in_to_its_account_and_keeps_its_two_step_code() {
+        let (st, cookie, dir) = server("name-case");
+        let add = |name: &str| add_account(&mut from(&st, Some(&cookie), Method::POST, "/api/accounts", json!({ "username": name, "password": "correct horse", "role": "viewer" }), "127.0.0.1"));
+        let sign_in = |name: &str, password: &str| login(&mut from(&st, None, Method::POST, "/api/auth/login", json!({ "username": name, "password": password }), "192.168.1.5"));
+        let body = |r: Result<Reply, HttpError>| match r {
+            Ok(Reply::Json(v, _)) => v,
+            Ok(_) => panic!("not JSON"),
+            Err(e) => panic!("{} {}", e.status, e.message),
+        };
+        add("kyle").unwrap();
+        assert_eq!(add("KYLE").err().expect("refused").status, 409);
+        assert_eq!(body(sign_in(" Kyle ", "correct horse")), json!({ "ok": true }));
+        assert_eq!(st.db.sessions_for("kyle").unwrap().len(), 1, "the session is the stored account's");
+        assert!(st.db.sessions_for("Kyle").unwrap().is_empty());
+        two_step(&st, "kyle", true);
+        assert_eq!(body(sign_in(" Kyle ", "correct horse"))["twoFactor"], true, "the code is still asked for");
+        assert_eq!(st.db.sessions_for("kyle").unwrap().len(), 1, "no session before the code");
+        two_step(&st, "kyle", false);
+        // two such accounts from before: each signs in by its exact name
+        st.auth.set_password("Kyle", "another horse").unwrap();
+        assert_eq!(body(sign_in("Kyle", "another horse")), json!({ "ok": true }));
+        assert_eq!(body(sign_in("kyle", "correct horse")), json!({ "ok": true }));
+        // a wrong password and a name nobody has answer the same
+        let (a, b) = (sign_in("kyle", "wrong horse").err().unwrap(), sign_in("nobody", "wrong horse").err().unwrap());
+        assert_eq!((a.status, a.message), (b.status, b.message));
         let _ = std::fs::remove_dir_all(dir);
     }
 

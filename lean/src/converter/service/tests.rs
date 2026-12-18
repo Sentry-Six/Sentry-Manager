@@ -1204,3 +1204,47 @@ fn a_retry_failed_as_the_run_ends_runs_where_the_commands_reach_it() {
     c.shutdown();
     fs::remove_dir_all(&base).unwrap();
 }
+
+/// Two cars' automatic jobs stopped by a restart: both carry on at once, the second does not wait
+/// for the first to end.
+#[test]
+fn after_a_restart_every_interrupted_job_carries_on_at_once() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("two-cars", 1);
+    let event = EVENT.trim_start_matches("TeslaCam/");
+    let second = base.join("second/TeslaCam");
+    fs::create_dir_all(second.join(event)).unwrap();
+    fs::copy(&fixtures().clip, second.join(event).join(clip_name(0))).unwrap();
+    fs::create_dir_all(base.join("out2")).unwrap();
+    let released = base.join("released");
+    let ffmpeg = wrapper(&base, "ffmpeg", &format!("case \"$*\" in *-progress*) while [ ! -f \"{}\" ]; do sleep 0.05; done;; esac", released.to_string_lossy()));
+    let auto = |root: &Path, out: &Path, device: &str| {
+        let mut c = config(&base, "separate", "direct", 1);
+        c["sourceRoot"] = json!(fs::canonicalize(root).unwrap());
+        c["destinationRoot"] = json!(fs::canonicalize(out).unwrap());
+        c["autoConvert"] = json!(true);
+        c["lanes"] = json!([{ "device": device, "concurrency": 1 }]);
+        c
+    };
+    let c = open(&base, &ffmpeg, "ffprobe", None);
+    c.start().unwrap();
+    let ids = [
+        c.service.start(&auto(&base.join("footage/TeslaCam"), &base.join("out"), "pci:0000:08:00.0")).unwrap(),
+        c.service.start(&auto(&second, &base.join("out2"), "pci:0000:09:00.0")).unwrap(),
+    ];
+    let encoding = |c: &Converter| ids.iter().all(|id| c.service.get(id).unwrap()["state"] == "encoding");
+    assert!(until(|| encoding(&c), 60_000), "both encode");
+    c.shutdown();
+    let c = open(&base, &ffmpeg, "ffprobe", None);
+    c.start().unwrap();
+    assert!(until(|| encoding(&c), 60_000), "both encode again: {:?}", ids.iter().map(|id| c.service.get(id).unwrap()["state"].clone()).collect::<Vec<_>>());
+    fs::write(&released, b"").unwrap();
+    for id in &ids {
+        assert_eq!(c.service.when_idle(id).unwrap()["state"], "completed");
+    }
+    c.shutdown();
+    fs::remove_dir_all(&base).unwrap();
+}

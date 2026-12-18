@@ -447,6 +447,28 @@ async fn never_runs_a_program_from_data_and_a_signal_while_waiting_exits_at_once
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn a_bad_tls_hostname_is_left_out_before_the_certificates_are_set_up() {
+    let dir = tmp("tls-names");
+    let mut cfg = base_cfg(&dir);
+    cfg.is_root = true;
+    cfg.tls_hostnames = "https://nas.local, 203.0.113.5, nas.lan".into();
+    cfg.tls_cert_file = None;
+    cfg.tls_key_file = None;
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let s2 = seen.clone();
+    let factory: ctx::TlsFactory = Arc::new(move |setup: &TlsSetup, _log: Log| {
+        s2.lock().unwrap().push(setup.hostnames.clone());
+        Err("only the names are looked at".to_string())
+    });
+    let sup = Supervisor::new(cfg, Some(factory));
+    sup.setup_tls().await;
+    assert_eq!(*seen.lock().unwrap(), ["nas.lan"]);
+    let lines = serde_json::to_string(&sup.state.lock().unwrap().early).unwrap();
+    assert!(lines.contains("https://nas.local") && lines.contains("203.0.113.5"), "{lines}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 struct FakeTls {
     exports: AtomicUsize,
     names: Mutex<Vec<String>>,

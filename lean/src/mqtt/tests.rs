@@ -8,6 +8,8 @@ struct Fake {
     commands: Mutex<Vec<(String, String, String)>>,
     logs: Mutex<Vec<String>>,
     published: Mutex<Vec<String>>,
+    /// how often the newest alert was asked for (once as each run starts)
+    starts: Mutex<usize>,
 }
 
 impl Fake {
@@ -17,6 +19,7 @@ impl Fake {
             commands: Mutex::new(vec![]),
             logs: Mutex::new(vec![]),
             published: Mutex::new(vec!["homeassistant/sensor/sm_t1/server_old/config".into(), "elsewhere/sensor/x/config".into()]),
+            starts: Mutex::new(0),
         })
     }
 }
@@ -38,6 +41,11 @@ impl Source for Fake {
             }],
             alerts: self.alerts.lock().unwrap().clone(),
         }
+    }
+    fn newest_alert(&self) -> Option<i64> {
+        let newest = self.alerts.lock().unwrap().iter().map(|a| a.id).max().or(Some(0));
+        *self.starts.lock().unwrap() += 1;
+        newest
     }
     fn command(&self, d: &str, e: &str, p: &str) -> Result<String, String> {
         self.commands.lock().unwrap().push((d.into(), e.into(), p.into()));
@@ -170,18 +178,28 @@ async fn home_assistant_sees_the_server_and_its_commands_reach_it() {
 }
 
 /// A broker that takes any number of connections and keeps every PUBLISH, in the order it came.
-async fn broker_many() -> (u16, Got) {
+/// The Notify cuts the connections it has.
+async fn broker_many() -> (u16, Got, Arc<Notify>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
+    let (got, cut) = serve_many(l);
+    (port, got, cut)
+}
+
+fn serve_many(l: TcpListener) -> (Got, Arc<Notify>) {
     let got: Got = Arc::new(Mutex::new(vec![]));
-    let g = got.clone();
+    let cut = Arc::new(Notify::new());
+    let (g, c) = (got.clone(), cut.clone());
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = l.accept().await {
-            let g = g.clone();
+            let (g, c) = (g.clone(), c.clone());
             tokio::spawn(async move {
                 let (mut buf, mut chunk) = (vec![], vec![0u8; 65536]);
                 loop {
-                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    let n = tokio::select! {
+                        n = sock.read(&mut chunk) => n.unwrap_or(0),
+                        _ = c.notified() => 0,
+                    };
                     if n == 0 {
                         return;
                     }
@@ -198,12 +216,57 @@ async fn broker_many() -> (u16, Got) {
             });
         }
     });
-    (port, got)
+    (got, cut)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alert_raised_before_the_first_connection_is_sent_once_it_is_there() {
+    // (the broker answers nothing until it is served)
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let src = Fake::new();
+    let m = Mqtt::new(src.clone(), tokio::runtime::Handle::current());
+    m.apply(settings(l.local_addr().unwrap().port()));
+    until("the start", || *src.starts.lock().unwrap() == 1).await;
+    src.alerts.lock().unwrap().push(Alert { id: 4, level: "critical".into(), kind: "share".into(), title: "Share down".into(), message: "gone".into(), vehicle: None });
+    let (got, _cut) = serve_many(l);
+    until("the first read", || m.status()["entities"].is_number()).await;
+    until("the alert", || !sent(&got, "sentry-manager/server/alert/state").is_empty()).await;
+    let events = sent(&got, "sentry-manager/server/alert/state");
+    assert_eq!(events.len(), 1, "alert 3 was open at the start");
+    let ev: Value = serde_json::from_slice(&events[0].0).unwrap();
+    assert_eq!(ev["title"], "Share down");
+    let _ = m.halt();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alert_raised_while_disconnected_is_sent_once_it_is_back() {
+    let (port, got, cut) = broker_many().await;
+    let src = Fake::new();
+    let m = Mqtt::new(src.clone(), tokio::runtime::Handle::current());
+    m.apply(settings(port));
+    let shown = || sent(&got, "sentry-manager/server/free/state").len();
+    let events = || sent(&got, "sentry-manager/server/alert/state");
+    // (the entity count is said once the first read is over)
+    until("the first read", || m.status()["entities"].is_number()).await;
+    assert!(events().is_empty(), "alert 3 was open at the start");
+    cut.notify_one();
+    until("the connection lost", || m.status()["state"] == "error").await;
+    src.alerts.lock().unwrap().push(Alert { id: 4, level: "critical".into(), kind: "share".into(), title: "Share down".into(), message: "gone".into(), vehicle: None });
+    until("the alert", || !events().is_empty()).await;
+    let ev: Value = serde_json::from_slice(&events()[0].0).unwrap();
+    assert_eq!(ev["title"], "Share down");
+    until("the second read", || m.status()["entities"].is_number()).await;
+    // and not again with the next connection
+    let before = shown();
+    cut.notify_one();
+    until("the third connection", || shown() > before && m.status()["entities"].is_number()).await;
+    assert_eq!(events().len(), 1);
+    let _ = m.halt();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saving_again_never_leaves_home_assistant_thinking_it_is_offline() {
-    let (port, got) = broker_many().await;
+    let (port, got, _cut) = broker_many().await;
     let m = Mqtt::new(Fake::new(), tokio::runtime::Handle::current());
     m.apply(settings(port));
     until("connected", || m.status()["state"] == "connected").await;

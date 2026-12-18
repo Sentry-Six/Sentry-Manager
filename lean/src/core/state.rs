@@ -134,7 +134,10 @@ impl AppState {
         } else if config.supervised && config.sentry_tls_dir.is_some() {
             Some(TlsSource::Supervised(super::tls::Supervised::new(config.sentry_tls_dir.clone().unwrap())))
         } else {
-            let hostnames = super::tls::parse_hostnames(&config.tls_hostnames).map_err(|e| e.message)?;
+            let (hostnames, left_out) = super::tls::usable_hostnames(&config.tls_hostnames, config.tls_cert_file.is_some() && config.tls_key_file.is_some());
+            for line in left_out {
+                logger.scope("tls").warn(line);
+            }
             let acme = match super::acme::config_from_env(&config.env) {
                 Ok(a) => a,
                 Err(e) => {

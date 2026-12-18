@@ -174,7 +174,22 @@ pub fn set_protected(app: &App, vid: &str, rels: &[String], on: bool) -> Res<()>
 /// recycleBin.js rootOf: the vehicle and its folder, refused while its share is not writable.
 fn root_of(app: &App, vid: &str) -> Res<(Vehicle, PathBuf)> {
     let v = app.vehicles.try_get(vid)?.ok_or_else(|| Fail::new(404, "No such vehicle."))?;
-    if app.vehicles.share(vid).is_some_and(|s| !s.is_writable()) {
+    if let Some(s) = app.vehicles.share(vid).filter(|s| !s.is_writable()) {
+        // (full only: what is in the bin can still be deleted)
+        return Err(Fail::new(503, if s.can_delete() {
+            format!("{}: the disk or share is full. Empty the Recycle Bin or free some space on it first.", v.name)
+        } else {
+            format!("{}: the share is not writable right now.", v.name)
+        }));
+    }
+    let root = v.root.clone();
+    Ok((v, root))
+}
+
+/// root_of for deleting from the bin: a full disk does not refuse it, it needs no free space.
+fn root_to_delete(app: &App, vid: &str) -> Res<(Vehicle, PathBuf)> {
+    let v = app.vehicles.try_get(vid)?.ok_or_else(|| Fail::new(404, "No such vehicle."))?;
+    if app.vehicles.share(vid).is_some_and(|s| !s.can_delete()) {
         return Err(Fail::new(503, format!("{}: the share is not writable right now.", v.name)));
     }
     let root = v.root.clone();
@@ -519,24 +534,43 @@ pub fn bin_bytes(app: &App, vid: &str) -> DbResult<u64> {
     Ok(app.core.db().bin_items(Some(vid))?.iter().map(|i| i.bytes).sum())
 }
 
-fn walk_binned(root: &Path, rel_dir: &str, item_prefix: &str, out: &mut Vec<BinFile>) {
-    let Ok(abs) = safe_join(root, rel_dir) else { return };
-    let Ok(list) = std::fs::read_dir(abs) else { return };
-    let mut entries: Vec<_> = list.flatten().collect();
+/// The binned files below an item's folder, and its folders (each after the ones in it). An error
+/// when any part could not be read: what it holds is not known then, never "nothing".
+fn walk_binned(root: &Path, rel_dir: &str, item_prefix: &str, out: &mut Vec<BinFile>, dirs: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let abs = safe_join(root, rel_dir)?;
+    let mut entries = std::fs::read_dir(&abs)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let name = e.file_name().to_string_lossy().into_owned();
         let rel = format!("{rel_dir}/{name}");
-        let Ok(t) = e.file_type() else { continue };
+        let t = e.file_type()?;
         if t.is_dir() {
-            walk_binned(root, &rel, item_prefix, out);
+            walk_binned(root, &rel, item_prefix, out, dirs)?;
         } else if t.is_file() && name.ends_with(".binned") {
-            if let Some(st) = safe_join(root, &rel).ok().and_then(|p| std::fs::symlink_metadata(p).ok()) {
-                let orig = rel[item_prefix.len()..rel.len() - ".binned".len()].to_string();
-                out.push(BinFile { rel: orig, bin_rel: rel.clone(), size: st.len(), pending: false, conflict: false });
-            }
+            let st = std::fs::symlink_metadata(safe_join(root, &rel)?)?;
+            let orig = rel[item_prefix.len()..rel.len() - ".binned".len()].to_string();
+            out.push(BinFile { rel: orig, bin_rel: rel.clone(), size: st.len(), pending: false, conflict: false });
         }
     }
+    dirs.push(abs);
+    Ok(())
+}
+
+/// A bin folder listed under a vehicle that was removed since (the same folder or share added
+/// again under another name): its item and the clips that were protected there are this
+/// vehicle's now. Whether it was; false when its vehicle is still there.
+fn take_over(app: &App, vid: &str, item: &BinItem) -> DbResult<bool> {
+    let db = app.core.db();
+    if app.vehicles.try_list()?.iter().any(|v| v.id == item.vehicle_id) {
+        return Ok(false);
+    }
+    // (protected first: a failure after it leaves more protected, never less)
+    let kept: Vec<String> = db.protected_set(&item.vehicle_id)?.into_iter().collect();
+    db.set_protected(vid, &kept, true)?;
+    // (its folder is not listed between these two: if the second fails, the next settling lists it)
+    db.remove_bin_item(&item.id)?;
+    db.add_bin_item(&BinItem { vehicle_id: vid.to_string(), ..item.clone() })?;
+    Ok(true)
 }
 
 fn adoptable(name: &str) -> bool {
@@ -554,6 +588,13 @@ pub fn reconcile(app: &App, vid: &str) -> Res<(usize, usize)> {
         let mut adopted = 0;
         for item in db.bin_items(Some(vid))? {
             if !item.files.iter().any(|f| f.pending) {
+                continue;
+            }
+            // (a file that cannot be looked at now is not taken for one that did not move: later then)
+            let unknown = item.files.iter().any(|f| safe_join(&root, &f.bin_rel).is_ok_and(|p| {
+                std::fs::symlink_metadata(p).is_err_and(|e| !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
+            }));
+            if unknown {
                 continue;
             }
             let moved: Vec<BinFile> = item.files.iter().filter_map(|f| {
@@ -577,22 +618,46 @@ pub fn reconcile(app: &App, vid: &str) -> Res<(usize, usize)> {
             if !ent.file_type().is_ok_and(|t| t.is_dir()) || known.contains(&name) || !adoptable(&name) {
                 continue;
             }
-            let mut files = Vec::new();
+            // (one folder that fails never stops the others: it is tried again at the next settling)
+            let listed = match db.bin_item(&name) {
+                Ok(None) => Ok(None),
+                Ok(Some(item)) => take_over(app, vid, &item).map(Some),
+                Err(e) => Err(e),
+            };
+            match listed {
+                Ok(None) => {}
+                Ok(Some(taken)) => {
+                    adopted += usize::from(taken);
+                    continue;
+                }
+                Err(e) => {
+                    log(app, Level::Warn, &format!("Recycle Bin: the item {name} of a removed vehicle was not listed here: {e}"));
+                    continue;
+                }
+            }
+            let (mut files, mut inner) = (Vec::new(), Vec::new());
             let prefix = format!("{BIN_DIR}/{name}/");
-            walk_binned(&root, &format!("{BIN_DIR}/{name}"), &prefix, &mut files);
+            if let Err(e) = walk_binned(&root, &format!("{BIN_DIR}/{name}"), &prefix, &mut files, &mut inner) {
+                log(app, Level::Warn, &format!("Recycle Bin: the unlisted folder {name} could not be read and stays as it is: {e}"));
+                continue;
+            }
             if files.is_empty() {
-                if let Ok(d) = safe_join(&root, &format!("{BIN_DIR}/{name}")) {
-                    let _ = safe_fs::rmrf_inside(&root, &d);
+                // (only empty folders go: rmdir refuses one with anything in it)
+                for d in &inner {
+                    let _ = safe_fs::rmdir_inside(&root, d);
                 }
                 continue;
             }
             let first = files[0].rel.to_lowercase();
             let category = if first.contains("sentryclips") { "Sentry" } else if first.contains("savedclips") { "Saved" } else if first.contains("recentclips") { "Recent" } else { "Other" };
-            db.add_bin_item(&BinItem {
+            let added = db.add_bin_item(&BinItem {
                 id: name.clone(), vehicle_id: vid.to_string(), label: format!("{category} (recovered after a restart)"), category: category.into(), start_at: None,
                 bytes: files.iter().map(|f| f.size).sum(), files, trashed_at: super::js::now().trunc(), reason: "recovered".into(),
-            })?;
-            adopted += 1;
+            });
+            match added {
+                Ok(()) => adopted += 1,
+                Err(e) => log(app, Level::Warn, &format!("Recycle Bin: the unlisted folder {name} was not listed: {e}")),
+            }
         }
         if fixed > 0 || adopted > 0 {
             log(app, Level::Warn, &format!("Recycle Bin: settled {fixed} interrupted move(s), recovered {adopted} unlisted item(s)"));
@@ -672,6 +737,11 @@ pub fn restore(app: &Arc<App>, item_id: &str) -> Res<Value> {
             restored += 1;
             back.push(f.rel.clone());
         }
+        // what cleanup moved (or would move again) is protected, still under the bin lock: else the
+        // next cleanup takes it straight back, and later deletes it for good
+        // (a policy that cannot be read may be one)
+        let protect = !back.is_empty() && (item.reason == "policy" || super::policies::get(app, &item.vehicle_id).map_or(true, |p| super::policies::moves(&p)));
+        let protected = if protect { app.core.db().set_protected(&item.vehicle_id, &back, true) } else { Ok(()) };
         // (the files are back either way: a list that was not updated is the answer once the rest is done)
         let kept = if left.is_empty() { app.core.db().remove_bin_item(item_id) } else { app.core.db().update_bin_files(item_id, &left, left.iter().map(|f| f.size).sum()) };
         let bin_rels: Vec<String> = item.files.iter().map(|f| f.bin_rel.clone()).collect();
@@ -701,7 +771,10 @@ pub fn restore(app: &Arc<App>, item_id: &str) -> Res<Value> {
         if let Some(e) = error {
             out["error"] = json!(e);
         }
-        Ok((out, kept))
+        if protect && protected.is_ok() {
+            out["protected"] = json!(true);
+        }
+        Ok((out, kept.and(protected)))
     })?;
     // the files are back: a full scan (as inventory.scan(id)), in the background, that walks after
     // they are (not one that began before)
@@ -732,7 +805,7 @@ pub fn delete_files(app: &App, item_id: &str) -> Res<(u64, DbResult<()>)> {
         if item.files.iter().any(|f| f.pending) {
             return Err(still_moving());
         }
-        let (vehicle, root) = root_of(app, &item.vehicle_id)?;
+        let (vehicle, root) = root_to_delete(app, &item.vehicle_id)?;
         // (nothing of it here: its files are elsewhere, and are not forgotten as deleted)
         if !item.files.is_empty() && none_here(&root, &item) {
             return Err(not_here(&vehicle.name));

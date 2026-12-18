@@ -48,9 +48,12 @@ const iso = (t) => { const d = new Date(t); return `${d.getFullYear()}-${String(
 
 export function createHealthPage(el, { h24 = null } = {}) {
   let clock24 = false;
-  if (typeof h24 !== 'function') api('/api/settings').then((st) => { clock24 = Boolean(st?.appearance?.clock24); if (alive && lastChecks) drawChecks(lastChecks); }).catch(() => {});
+  if (typeof h24 !== 'function') api('/api/settings').then((st) => { clock24 = Boolean(st?.appearance?.clock24); if (alive && lastChecks) drawChecks(lastChecks); if (alive && lastSnaps && $('[data-confirm]')?.hidden) drawSnaps(lastSnaps); }).catch(() => {});
   const stamp = (t) => new Date(t).toLocaleString(undefined, { hour12: !(typeof h24 === 'function' ? h24() : clock24) });
   let lastChecks = null;
+  let lastSnaps = null;
+  // when a copy was made: two of one day are told apart by their time (its day when that is not known)
+  const madeAt = (x) => (Number.isFinite(x.at) ? new Date(x.at).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: !(typeof h24 === 'function' ? h24() : clock24) }) : day(x.day));
   if (!document.getElementById('sentry-health-css')) {
     const style = document.createElement('style');
     style.id = 'sentry-health-css';
@@ -112,7 +115,8 @@ export function createHealthPage(el, { h24 = null } = {}) {
 
   function drawSnaps(list) {
     if (!alive) return;
-    $('[data-snaps]').innerHTML = list.length ? `<table>${list.map((x) => `<tr><td>${esc(day(x.day))}</td><td class="sh-muted">${esc(size(x.bytes))}</td>
+    lastSnaps = list;
+    $('[data-snaps]').innerHTML = list.length ? `<table>${list.map((x) => `<tr><td>${esc(madeAt(x))}</td><td class="sh-muted">${esc(size(x.bytes))}</td>
       <td style="text-align:right"><button type="button" class="sh-btn" data-restore="${esc(x.name)}">Restore…</button></td></tr>`).join('')}</table>
       <form class="sh-row" data-confirm hidden><span data-what></span><input type="password" name="password" autocomplete="current-password" placeholder="Your password" aria-label="Your password" required>
         <button type="submit" class="sh-btn">Restore and restart</button><button type="button" class="sh-btn" data-cancel>Cancel</button></form>`
@@ -148,7 +152,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
       const form = $('[data-confirm]');
       form.hidden = false;
       form.dataset.name = r.dataset.restore;
-      form.querySelector('[data-what]').textContent = `Restore ${r.dataset.restore.slice(8, 18)}? Changes since then (accounts, settings, stars) are lost.`;
+      form.querySelector('[data-what]').textContent = `Restore ${r.closest('tr').cells[0].textContent}? Changes since then (accounts, settings, stars) are lost.`;
       form.querySelector('input').focus();
       return;
     }

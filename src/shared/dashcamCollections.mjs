@@ -72,10 +72,12 @@ function buildCollection(id, day, clipType, groups, options) {
 // wider than one missing minute and at most 30 minutes is filled with the
 // event clips of those minutes: one per minute, SavedClips before
 // SentryClips. An event clip at most 30 s after a clip already there is the
-// same footage under another path (Tesla stamps such twins 0-1 s apart).
+// same footage under another path (Tesla stamps such twins 0-1 s apart), and
+// so is one stamped up to 2 s before the next RecentClips clip.
 const GAP_FILL_MIN_MS = 90 * 1000;
 const GAP_FILL_MAX_MS = 30 * 60 * 1000;
 const GAP_FILL_DUP_MS = 30 * 1000;
+const GAP_FILL_TWIN_MS = 2 * 1000;
 
 // a clip's wall-clock stamp counted as SentryUSB does, without a time zone:
 // the gaps are the same on every server and across a daylight saving change;
@@ -95,10 +97,51 @@ function clipStampMs(timestampKey) {
   return same ? date.getTime() : null;
 }
 
+// The day a clip is listed under: its own, but a Sentry or Saved event stays
+// whole under the date of its folder (the day the Viewer reads the folder
+// for), also when its first clips are from before midnight.
+function dayOfGroup(group) {
+  const type = String(group.tag || '').toLowerCase();
+  if (group.eventId && (type === 'sentryclips' || type === 'savedclips')) {
+    const match = String(group.eventId).match(/^(\d{4}-\d{2}-\d{2})_/);
+    if (match && clipStampMs(`${match[1]}_00-00-00`) != null) return match[1];
+  }
+  return String(group.timestampKey || '').split('_')[0] || 'Unknown';
+}
+
+// Where a moment (epoch ms) is in a list of clips: the last clip that starts
+// at or before it and the second into that clip. A moment in a gap between
+// clips is the start of the next clip; one after the last clip's end is just
+// before that end (a video at its very end starts over when played). null when
+// no clip has a time.
+export function segmentAtTime(groups, timeMs, durationsSec = [], fallbackSec = 60) {
+  if (!Number.isFinite(timeMs)) return null;
+  let segIdx = -1;
+  let startMs = 0;
+  let timed = false;
+  for (let i = 0; i < (groups?.length || 0); i++) {
+    const ms = timestampKeyToEpochMs(groups[i]?.timestampKey);
+    if (ms == null) continue;
+    timed = true;
+    if (ms > timeMs) break;
+    segIdx = i;
+    startMs = ms;
+  }
+  if (!timed) return null;
+  if (segIdx < 0) return { segIdx: 0, localSec: 0 };
+  const known = Number(durationsSec?.[segIdx]);
+  const length = known > 0 ? known : fallbackSec;
+  const localSec = (timeMs - startMs) / 1000;
+  if (localSec < length) return { segIdx, localSec };
+  if (segIdx + 1 < groups.length) return { segIdx: segIdx + 1, localSec: 0 };
+  return { segIdx, localSec: Math.max(0, length - 1) };
+}
+
 const byTimestampKey = (a, b) =>
   String(a.timestampKey || '').localeCompare(String(b.timestampKey || ''));
 
-function fillRecentHoles(recent, dayData) {
+// events: the event clips of the same day by their own stamps, { saved, sentry }
+function fillRecentHoles(recent, events) {
   const recentMs = [...new Set(recent
     .map(group => clipStampMs(group.timestampKey))
     .filter(ms => ms != null))].sort((a, b) => a - b);
@@ -114,9 +157,10 @@ function fillRecentHoles(recent, dayData) {
   // the first event clip of each minute stamp: SavedClips, then SentryClips,
   // each by event folder
   const picked = new Map();
-  for (const events of [dayData.saved, dayData.sentry]) {
-    for (const eventId of [...events.keys()].sort()) {
-      for (const group of [...events.get(eventId)].sort(byTimestampKey)) {
+  for (const byEvent of [events?.saved, events?.sentry]) {
+    if (!byEvent) continue;
+    for (const eventId of [...byEvent.keys()].sort()) {
+      for (const group of [...byEvent.get(eventId)].sort(byTimestampKey)) {
         const ms = clipStampMs(group.timestampKey);
         if (ms != null && !picked.has(ms)) picked.set(ms, group);
       }
@@ -136,7 +180,7 @@ function fillRecentHoles(recent, dayData) {
   const fills = [];
   let lastFilled = -Infinity;
   for (const ms of [...picked.keys()].sort((a, b) => a - b)) {
-    if (!holes.some(([start, end]) => ms > start && ms < end)) continue;
+    if (!holes.some(([start, end]) => ms > start && ms < end - GAP_FILL_TWIN_MS)) continue;
     if (ms - lastRecentAtOrBefore(ms) <= GAP_FILL_DUP_MS) continue;
     if (ms - lastFilled <= GAP_FILL_DUP_MS) continue;
     // in the day these minutes are footage like the rest, not an event the
@@ -174,9 +218,20 @@ export function buildDashcamCollections(groups, options = {}) {
   };
   const byDay = new Map();
   const allDates = new Set();
+  // event clips by the day of their own stamps, for the holes in that day
+  const eventClips = new Map();
+  const addEventClip = (kind, group) => {
+    const clipDay = String(group.timestampKey || '').split('_')[0];
+    if (!eventClips.has(clipDay)) {
+      eventClips.set(clipDay, { saved: new Map(), sentry: new Map() });
+    }
+    const byEvent = eventClips.get(clipDay)[kind];
+    if (!byEvent.has(group.eventId)) byEvent.set(group.eventId, []);
+    byEvent.get(group.eventId).push(group);
+  };
 
   for (const group of groups || []) {
-    const day = String(group.timestampKey || '').split('_')[0] || 'Unknown';
+    const day = dayOfGroup(group);
     const type = String(group.tag || '').toLowerCase();
     allDates.add(day);
 
@@ -197,11 +252,13 @@ export function buildDashcamCollections(groups, options = {}) {
         dayData.sentry.set(group.eventId, []);
       }
       dayData.sentry.get(group.eventId).push(group);
+      addEventClip('sentry', group);
     } else if (type === 'savedclips' && group.eventId) {
       if (!dayData.saved.has(group.eventId)) {
         dayData.saved.set(group.eventId, []);
       }
       dayData.saved.get(group.eventId).push(group);
+      addEventClip('saved', group);
     } else {
       dayData.custom.push(group);
     }
@@ -219,7 +276,7 @@ export function buildDashcamCollections(groups, options = {}) {
         id,
         day,
         'RecentClips',
-        fillRecentHoles(sortGroups(dayData.recent), dayData),
+        fillRecentHoles(sortGroups(dayData.recent), eventClips.get(day)),
         normalizedOptions
       ));
     }

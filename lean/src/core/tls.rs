@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const LEAF_DAYS: u32 = 825;
@@ -71,6 +72,31 @@ pub fn parse_hostnames(value: &str) -> Result<Vec<String>, super::auth::Refusal>
         }
     }
     Ok(out)
+}
+
+/// TLS_HOSTNAMES at start: the names the built-in certificate can cover, and a
+/// line for each one left out (one bad name must not keep the server from
+/// starting; names typed in Settings are refused instead). With an own
+/// certificate (`own`) a public address is normal, so it gets no line.
+pub fn usable_hostnames(value: &str, own: bool) -> (Vec<String>, Vec<String>) {
+    let (mut names, mut left_out): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for raw in value.split(|c: char| c.is_whitespace() || c == ',') {
+        match parse_hostnames(raw) {
+            Ok(list) => {
+                for h in list {
+                    if is_ip(&h) && !ip_permitted(&canonical_name(&h)) {
+                        if !own {
+                            left_out.push(format!("TLS_HOSTNAMES: {h} is a public IP address and is left out: use TLS_CERT_FILE/TLS_KEY_FILE with a real certificate for it."));
+                        }
+                    } else if !names.contains(&h) {
+                        names.push(h);
+                    }
+                }
+            }
+            Err(e) => left_out.push(format!("TLS_HOSTNAMES: {} It is left out.", e.message)),
+        }
+    }
+    (names, left_out)
 }
 
 pub fn ip_permitted(ip: &str) -> bool {
@@ -271,8 +297,20 @@ pub struct TlsManager {
     log: Option<Scope>,
     pub extra_hostnames: Vec<String>,
     own_cert: Option<(PathBuf, PathBuf)>,
+    /// the own certificate was read and in use at least once
+    own_read: AtomicBool,
+    /// the own certificate could not be used: the built-in one stands in for it
+    own_failed: AtomicBool,
     pub acme: Option<Arc<AcmeManager>>,
     last_served: Mutex<Option<String>>,
+}
+
+/// Your own key and certificate, checked to load and to belong together.
+fn read_own(cert: &Path, key: &Path) -> Result<Material, String> {
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let m = Material { key: read(key)?, cert: read(cert)?, own: true, acme: false, pq: None };
+    server_config(&m, true).map_err(|e| format!("{}: {e}", cert.display()))?;
+    Ok(m)
 }
 
 struct Files {
@@ -297,7 +335,12 @@ impl TlsManager {
             }
         }
         let acme = acme.filter(|_| own_cert.is_none()).map(|a| Arc::new(AcmeManager::new(a, dir.clone(), log.clone())));
-        TlsManager { dir, log, extra_hostnames: hostnames, own_cert, acme, last_served: Mutex::new(None) }
+        TlsManager { dir, log, extra_hostnames: hostnames, own_cert, own_read: AtomicBool::new(false), own_failed: AtomicBool::new(false), acme, last_served: Mutex::new(None) }
+    }
+
+    /// The own certificate, unless the built-in one stands in for it.
+    fn own(&self) -> Option<&(PathBuf, PathBuf)> {
+        self.own_cert.as_ref().filter(|_| !self.own_failed.load(Ordering::SeqCst))
     }
 
     fn files(&self) -> Files {
@@ -350,7 +393,21 @@ impl TlsManager {
     /// Make sure CA and server certificate exist and fit.
     pub fn ensure(&self) -> Result<Material, String> {
         if let Some((cert, key)) = &self.own_cert {
-            return Ok(Material { key: std::fs::read(key).map_err(|e| e.to_string())?, cert: std::fs::read(cert).map_err(|e| e.to_string())?, own: true, acme: false, pq: None });
+            match read_own(cert, key) {
+                Ok(m) => {
+                    self.own_read.store(true, Ordering::SeqCst);
+                    if self.own_failed.swap(false, Ordering::SeqCst) {
+                        self.info("Your own certificate (TLS_CERT_FILE) can be used now and replaces the built-in one.");
+                    }
+                    return Ok(m);
+                }
+                // (it was in use before: the caller goes on with the copy it has)
+                Err(e) if self.own_read.load(Ordering::SeqCst) => return Err(e),
+                Err(e) => {
+                    self.own_failed.store(true, Ordering::SeqCst);
+                    self.warn(&format!("Your own certificate (TLS_CERT_FILE/TLS_KEY_FILE) could not be used, so the built-in one is served for now. It is tried again at the next start and once a day. The reason: {e}"));
+                }
+            }
         }
         if let Some(a) = &self.acme {
             if let Some(issued) = a.current() {
@@ -623,7 +680,7 @@ impl TlsManager {
 
     pub fn status(&self) -> Result<Value, String> {
         let read = |p: &Path| std::fs::read_to_string(p).map(|t| cert_info(&t)).unwrap_or(Value::Null);
-        if let Some((cert, _)) = &self.own_cert {
+        if let Some((cert, _)) = self.own() {
             let c = cert_info(&std::fs::read_to_string(cert).map_err(|e| e.to_string())?);
             let names = if c.is_null() { json!([]) } else { c["names"].clone() };
             return Ok(json!({ "mode": "own", "certificate": c, "ca": null, "hostnames": names }));
@@ -677,7 +734,7 @@ impl TlsManager {
     }
 
     pub fn ca_pem(&self) -> Option<Vec<u8>> {
-        if self.own_cert.is_some() {
+        if self.own().is_some() {
             return None;
         }
         std::fs::read(self.files().ca_crt).ok()
@@ -685,7 +742,7 @@ impl TlsManager {
 
     /// The post-quantum CA's certificate (None with an own certificate or Let's Encrypt, or before it is made).
     pub fn pq_ca_pem(&self) -> Option<Vec<u8>> {
-        if self.own_cert.is_some() || self.acme.is_some() {
+        if self.own().is_some() || self.acme.is_some() {
             return None;
         }
         std::fs::read(self.files_of(Kind::PostQuantum).ca_crt).ok()
@@ -822,6 +879,9 @@ pub fn export_for_app(m: &TlsManager, out: &Path) -> Result<Material, String> {
     let mut files: Vec<(&str, Vec<u8>, u32)> = vec![("server.key", material.key.clone(), 0o600), ("server.crt", material.cert.clone(), 0o644), ("status.json", status.into_bytes(), 0o644)];
     if let Some(ca) = m.ca_pem() {
         files.push(("ca.crt", ca, 0o644));
+    } else {
+        // (an own certificate took over from the built-in one: its CA is not offered any more)
+        let _ = std::fs::remove_file(out.join("ca.crt"));
     }
     // the post-quantum twin (its CA's key stays here too); when there is none
     // (any more), none of an earlier export is left for the app to serve
@@ -1018,6 +1078,59 @@ mod tests {
         assert!(!replaced);
         assert_ne!(renamed.pq, material.pq);
         assert!(m.status().unwrap()["postQuantum"]["certificate"]["names"].as_array().unwrap().iter().any(|n| n == "nas.lan"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bad_names_from_the_environment_are_left_out_not_fatal() {
+        let (names, left_out) = usable_hostnames("https://nas.local, 203.0.113.5, NAS.lan nas.lan,192.168.1.4", false);
+        assert_eq!(names, ["nas.lan", "192.168.1.4"]);
+        assert_eq!(left_out.len(), 2, "{left_out:?}");
+        assert!(left_out[0].contains("\"https://nas.local\"") && left_out[1].contains("203.0.113.5 is a public IP address"), "{left_out:?}");
+        let (names, left_out) = usable_hostnames("203.0.113.5,nas.lan", true);
+        assert_eq!((names, left_out.len()), (vec!["nas.lan".to_string()], 0), "with an own certificate a public address is normal");
+        assert_eq!(usable_hostnames("", false), (vec![], vec![]));
+        // the server opens with them
+        let dir = std::env::temp_dir().join(format!("lean-tls-envnames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let env = [("DATA_PATH", dir.to_string_lossy().into_owned()), ("TLS_HOSTNAMES", "https://nas.local,203.0.113.5,nas.lan".into())];
+        let config = crate::core::Config::from_map(env.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+        let st = crate::core::AppState::open_with(config, crate::core::log::Logger::with("error", 100, true, None, 1)).map_err(|e| format!("did not open: {e}")).unwrap();
+        match &st.tls {
+            Some(TlsSource::Local(m)) => assert_eq!(m.extra_hostnames, ["nas.lan"]),
+            _ => panic!("its own certificate authority"),
+        }
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_own_certificate_that_cannot_be_read_is_stood_in_for_until_it_can() {
+        let dir = std::env::temp_dir().join(format!("lean-tls-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("my.crt"), dir.join("my.key"));
+        let m = TlsManager::new(dir.join("tls"), None, vec!["nas.lan".into()], Some(cert.display().to_string()), Some(key.display().to_string()), None);
+        let out = dir.join("app");
+        let built_in = export_for_app(&m, &out).expect("the built-in certificate stands in");
+        assert!(!built_in.own);
+        assert!(server_config(&built_in, true).is_ok());
+        assert_eq!(m.status().unwrap()["mode"], "local-ca");
+        assert!(out.join("ca.crt").exists());
+        // a file that is there but no certificate is no better
+        std::fs::write(&cert, b"not a certificate").unwrap();
+        std::fs::write(&key, b"not a key").unwrap();
+        assert!(!m.ensure().unwrap().own);
+        // readable at last: it is used, and the built-in CA is not offered any more
+        std::fs::write(&cert, &built_in.cert).unwrap();
+        std::fs::write(&key, &built_in.key).unwrap();
+        assert!(export_for_app(&m, &out).unwrap().own);
+        assert_eq!(m.status().unwrap()["mode"], "own");
+        assert!(m.ca_pem().is_none() && !out.join("ca.crt").exists());
+        // one that was in use is never swapped for the built-in one
+        std::fs::remove_file(&key).unwrap();
+        assert!(export_for_app(&m, &out).is_err());
+        assert_eq!(std::fs::read(out.join("server.crt")).unwrap(), built_in.cert, "the copy in use stays");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

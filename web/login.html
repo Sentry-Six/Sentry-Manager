@@ -32,8 +32,8 @@
     </div>
     <h2 id="title">Sign in</h2>
     <p class="muted small" id="lead" style="margin:6px 0 20px">Use the account for this Sentry Manager.</p>
-    <form id="form">
-      <label class="field">User name<input class="input" name="username" autocomplete="username" required value="admin"></label>
+    <form id="form" method="post">
+      <label class="field">User name<input class="input" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required value="admin"></label>
       <label class="field">Password<input class="input" name="password" type="password" autocomplete="current-password" required minlength="1"></label>
       <label class="field" id="confirm-row" hidden>Confirm password<input class="input" name="confirm" type="password" autocomplete="new-password"></label>
       <label class="field" id="code-row" hidden>Setup code<input class="input" name="code" autocomplete="one-time-code" spellcheck="false" placeholder="XXXXX-XXXXX-XXXXX"><span class="muted small">Printed in the container log: <code>docker logs sentry-manager</code></span></label>

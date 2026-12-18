@@ -14,16 +14,40 @@
       return '/';
     }
   })();
-  const me = await fetch('/api/auth/me').then((r) => r.json()).catch(() => ({}));
+  const ready = fetch('/api/auth/me').then((r) => r.json()).catch(() => ({}));
+  const optIn = () => ($('reports-row').hidden ? {} : { reports: { share: $('form').share.checked, anonymous: $('form').share.checked && $('form').anonymous.checked } });
+  // first of all: nothing that goes wrong below may leave the form without its handler
+  $('form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    $('submit').disabled = true;
+    const setup = (await ready).needsSetup;
+    if (setup && f.get('password') !== f.get('confirm')) {
+      $('submit').disabled = false;
+      $('err').textContent = 'The passwords do not match.';
+      return;
+    }
+    const res = await fetch(setup ? '/api/auth/setup' : '/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'sentry-six-manager' },
+      body: JSON.stringify({ username: f.get('username'), password: f.get('password'), ...(setup ? { code: f.get('code'), ...optIn() } : {}) })
+    }).catch(() => null);
+    $('submit').disabled = false;
+    if (res && res.ok) return location.replace(safeNext);
+    const data = res ? await res.json().catch(() => ({})) : {};
+    $('err').textContent = data.error || 'Could not reach Sentry Manager.';
+  });
+  const me = await ready;
   if (me.user) return location.replace(safeNext);
   if (location.protocol !== 'https:') $('insecure').hidden = false;
   if (me.fingerprint) {
     // a line may break after each colon, never inside a byte
     const wrap = (fp) => fp.split(':').flatMap((part, n) => (n ? [':', document.createElement('wbr'), part] : [part]));
     $('fingerprint').querySelector('.mono').replaceChildren(...wrap(me.fingerprint));
-    if (me.pqFingerprint) {
-      $('pq-fingerprint').querySelector('.mono').replaceChildren(...wrap(me.pqFingerprint));
-      $('pq-fingerprint').hidden = false;
+    const pq = $('pq-fingerprint'); // (an interface's own sign-in page may not have it)
+    if (me.pqFingerprint && pq) {
+      pq.querySelector('.mono').replaceChildren(...wrap(me.pqFingerprint));
+      pq.hidden = false;
     }
     $('fingerprint').hidden = false;
   }
@@ -48,23 +72,4 @@
       });
     }
   }
-  const optIn = () => ($('reports-row').hidden ? {} : { reports: { share: $('form').share.checked, anonymous: $('form').share.checked && $('form').anonymous.checked } });
-  $('form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const f = new FormData(e.target);
-    if (setup && f.get('password') !== f.get('confirm')) {
-      $('err').textContent = 'The passwords do not match.';
-      return;
-    }
-    $('submit').disabled = true;
-    const res = await fetch(setup ? '/api/auth/setup' : '/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'sentry-six-manager' },
-      body: JSON.stringify({ username: f.get('username'), password: f.get('password'), ...(setup ? { code: f.get('code'), ...optIn() } : {}) })
-    }).catch(() => null);
-    $('submit').disabled = false;
-    if (res && res.ok) return location.replace(safeNext);
-    const data = res ? await res.json().catch(() => ({})) : {};
-    $('err').textContent = data.error || 'Could not reach Sentry Manager.';
-  });
 })();

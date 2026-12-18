@@ -4,9 +4,9 @@
 // where it started and ended; picking one plays it from its start in the
 // interface's own Viewer. Where the car's share has Sentry USB's drive data
 // (drive-data.json), the drives are Sentry USB's, with their Autopilot / FSD
-// share, drive tags and the shape of the route; else they are grouped from
-// the clips. The page says which. Plain markup (sentry-drives-*), colours inherited
-// from the page; a pack can style it.
+// share, drive tags and the shape of the route, and the trips since it was
+// written are grouped from the clips; else all are. The page says which. Plain
+// markup (sentry-drives-*), colours inherited from the page; a pack can style it.
 //
 //   const page = createDrivesPage(el, {
 //     vehicleId, vehicleName,
@@ -136,7 +136,8 @@ export function createDrivesPage(el, { vehicleId, vehicleName = '', open = () =>
     if (d.can) chips.push('<span class="sv-chip can" title="CAN Bridge car data for this drive">CAN</span>');
     for (const t of d.tags || []) chips.push(`<span class="sv-chip tag" title="Drive tag from Sentry USB">${esc(t)}</span>`);
     if (!d.open) chips.push('<span class="sv-chip" title="The clips of this drive are not in the footage here (deleted, or not copied yet)">no footage here</span>');
-    if (d.distance === null) chips.push('<span class="sv-chip" title="The speeds of these clips have not been read yet (Footage → Index speeds)">distance not read yet</span>');
+    if (d.distance === null && d.noData) chips.push('<span class="sv-chip" title="These clips were read: the car wrote no speeds or GPS into them, as older car software did not">no driving data</span>');
+    else if (d.distance === null) chips.push('<span class="sv-chip" title="The speeds of these clips have not been read yet (Footage → Index speeds)">distance not read yet</span>');
     const from = where(d.from);
     const to = where(d.to);
     const inner = `<span class="sv-times"><span>${esc(clock(d.start))}</span><span>${esc(clock(d.end))}</span></span>
@@ -158,7 +159,7 @@ export function createDrivesPage(el, { vehicleId, vehicleName = '', open = () =>
     const dd = info.driveData;
     if (info.source === 'sentry-usb') {
       const extra = dd?.reading ? ' A newer copy is being read.' : '';
-      return `<div class="sv-source" data-source="sentry-usb">From Sentry USB's drive data${dd?.updatedAt ? `, updated ${esc(when(dd.readOf || dd.updatedAt))}` : ''}.${extra}</div>`;
+      return `<div class="sv-source" data-source="sentry-usb">From Sentry USB's drive data${dd?.updatedAt ? `, updated ${esc(when(dd.readOf || dd.updatedAt))}` : ''}.${extra}${drives.some((d) => d.source === 'clips') ? ' Trips since its last drive are from your clips.' : ''}</div>`;
     }
     let text = 'From your clips: the car\'s own recording (Recent clips) grouped into trips.';
     if (dd?.reading) text += ` Reading Sentry USB's drive data${dd.progress ? ` (${dd.progress}%)` : ''}; its drives show here when it is done.`;
@@ -175,7 +176,7 @@ export function createDrivesPage(el, { vehicleId, vehicleName = '', open = () =>
       if (!days.has(d.date)) days.set(d.date, []);
       days.get(d.date).push([d, i]);
     });
-    const head = `<div class="sv-row"><span class="sv-grow sv-muted">${esc(vehicleName)}${vehicleName ? ' · ' : ''}trips, newest first${info?.source !== 'sentry-usb' && info?.indexing ? ' (distances fill in as the footage is read)' : ''}</span>
+    const head = `<div class="sv-row"><span class="sv-grow sv-muted">${esc(vehicleName)}${vehicleName ? ' · ' : ''}trips, newest first${info?.indexing && (info.source !== 'sentry-usb' || drives.some((d) => d.source === 'clips')) ? ' (distances fill in as the footage is read)' : ''}</span>
       <label class="sv-row" style="gap:6px"><span class="sv-muted">New drive after a stop of</span><select data-gap aria-label="New drive after a stop of">${GAPS.map((x) => `<option value="${x}"${x === g ? ' selected' : ''}>${x} min</option>`).join('')}</select></label>
       <span class="sv-row" role="group" aria-label="Distance in" style="gap:6px"><button type="button" class="sv-btn" data-u="mi" aria-pressed="${u === 'mi'}">Miles</button><button type="button" class="sv-btn" data-u="km" aria-pressed="${u === 'km'}">Kilometres</button></span></div>${sourceHtml()}`;
     let body = '';

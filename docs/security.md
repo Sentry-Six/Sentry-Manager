@@ -35,8 +35,9 @@ Sentry Manager makes its own certificate, so browsers don't know it:
 
 The certificate authority can only vouch for local names (`.local`, `.lan`,
 ...), private IP addresses and names you add, so even a stolen key could not
-be used against other websites. Its key never leaves the root-only folder
-`data/tls`. Behind your own reverse proxy, set `TLS_MODE=off` and
+be used against other websites. It never covers a **public IP address**: one
+in `TLS_HOSTNAMES` is left out (the log says so) and needs your own
+certificate. Its key never leaves the root-only folder `data/tls`. Behind your own reverse proxy, set `TLS_MODE=off` and
 `TRUST_PROXY=true`, or bring your own certificate with `TLS_CERT_FILE` and
 `TLS_KEY_FILE`.
 
@@ -128,7 +129,9 @@ is reachable from the internet. If you do open it:
      `TLS_CERT_FILE` and `TLS_KEY_FILE`. Then forward port 9000 (or 443 to
      9000) straight to Sentry Manager. The files are read again once a
      day, so a renewal is picked up within a day (or at once by restarting
-     the container).
+     the container). Files that can't be used at the start (missing,
+     unreadable, or a key that is not its own) don't stop the server: the
+     built-in certificate is served until they can, and the log says why.
 2. **Turn on the rules in Settings → Security** (they are off until you do;
    see below): two-step sign-in for every account that signs in from
    outside, "Admin changes only from the home network" (or the stricter

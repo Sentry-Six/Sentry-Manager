@@ -166,6 +166,11 @@ fn home_of(settings: &Value) -> Matcher {
     home_matcher(super::accounts::truthy(&settings["home"]["tailscale"]), &extra)
 }
 
+/// Whether this address would be on the home network with these settings (before they are saved).
+pub fn home_under(settings: &Value, ip: &str) -> bool {
+    home_of(settings).check(ip)
+}
+
 fn f(v: &Value) -> f64 {
     js_num(v)
 }

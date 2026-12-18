@@ -9,7 +9,7 @@ import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
 import { syncTo, readyTogether, clipAhead } from '/web/camSync.js';
-import { inOrder, eventsOf } from '/web/playlist.js';
+import { inOrder, indexOfKey, eventsOf } from '/web/playlist.js';
 import { TimeChart, C } from '../charts.js';
 import { split, seg, wireSeg, empty } from '../ui.js';
 import '/web/units.js';
@@ -172,7 +172,7 @@ export default {
       clock: (hms) => wall(hms),
       speedUnit: () => (st.units === 'mph' ? 'mph' : 'kmh'),
       onPick: (m) => {
-        const i = st.segs.findIndex((s) => s.key === m.clip);
+        const i = indexOfKey(st.segs, m.clip);
         if (i >= 0) seekGlobal(offsetOf(i) + Math.max(0, m.second - 3));
       },
       now: () => { const s = st.segs[st.idx]; const m = master(); return s && m ? { clip: s.key, second: m.currentTime } : null; },
@@ -379,10 +379,13 @@ export default {
 
     // ---------- videos ----------
     const camsIn = (s) => GRID_ORDER.filter((c) => s?.files[c]);
+    // the camera the others follow: the front, else any; a damaged file only
+    // when every camera's is
     function master() {
-      const s = st.segs[st.idx];
-      if (!s) return null;
-      const c = s.files.front ? 'front' : camsIn(s)[0];
+      const cams = camsIn(st.segs[st.idx]);
+      const good = cams.filter((x) => !tiles[x].video.error);
+      const from = good.length ? good : cams;
+      const c = from.includes('front') ? 'front' : from[0];
       return c ? tiles[c].video : null;
     }
     const activeVideos = () => {
@@ -438,20 +441,25 @@ export default {
       // a picture at once: the preview of this second until the videos show theirs
       scrubber.show(GRID_ORDER.map((c) => ({ video: tiles[c].video, src: s.files[c] })), offset);
       msg('loading…');
-      const m = master();
+      let m = master();
       if (!m) {
         if (autoplay && skip(s, 'it has no video.')) return;
         msg('This clip has no video.');
         return;
       }
-      await new Promise((res) => {
-        if (m.readyState >= 1) return res();
-        const done = () => { m.removeEventListener('loadedmetadata', done); m.removeEventListener('error', done); res(); };
-        m.addEventListener('loadedmetadata', done);
-        m.addEventListener('error', done);
+      const opened = (x) => new Promise((res) => {
+        if (x.readyState >= 1 || x.error) { res(); return; }
+        const done = () => { x.removeEventListener('loadedmetadata', done); x.removeEventListener('error', done); res(); };
+        x.addEventListener('loadedmetadata', done);
+        x.addEventListener('error', done);
         setTimeout(done, 8000);
       });
-      if (seq !== loadSeq || !alive) return;
+      // (a damaged file leaves the clip to the next camera: master() is then another one)
+      for (let tried = null; tried !== m; m = master()) {
+        tried = m;
+        await opened(m);
+        if (seq !== loadSeq || !alive) return;
+      }
       if (m.error) {
         if (autoplay && skip(s, 'the file is damaged or this browser cannot play it.')) return;
         setPlaying(false);
@@ -542,7 +550,7 @@ export default {
       if (m && st.playing) {
         // keep the other cameras within a frame or two of the master
         for (const x of activeVideos()) {
-          if (x === m || x.seeking || x.readyState < 2) continue;
+          if (x === m || x.seeking || x.readyState < 2 || x.error) continue;
           syncTo(m, x, st.speed);
           if (x.paused && !m.paused) x.play().catch(() => {});
         }
@@ -730,7 +738,7 @@ export default {
       }
       // a link to a moment (search by place): at=<clip>~<second>
       const [atClip, atSec] = String(params.get('at') || '').split('~');
-      const atIdx = atClip ? st.segs.findIndex((s) => s.key === atClip) : -1;
+      const atIdx = atClip ? indexOfKey(st.segs, atClip) : -1;
       if (atIdx >= 0) { start = atIdx; off = Math.max(0, (Number(atSec) || 0) - 3); }
       await loadSeg(start, off, !reducedMotion() && params.get('autoplay') !== '0');
       moments.load(current()?.id, st.segs[0].key.slice(0, 10));

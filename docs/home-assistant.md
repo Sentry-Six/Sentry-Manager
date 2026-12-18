@@ -43,7 +43,9 @@ port 8883). Leave it off for the Mosquitto add-on on your own network.
 - *Critical update*;
 - an **Alert** event, each time Sentry Manager raises an alert, with its level
   (`critical`, `warning`, `info`), title, message and vehicle. Use it in
-  automations, for example to notify your phone when a share goes down.
+  automations, for example to notify your phone when a share goes down. Alerts
+  raised while the broker can't be reached, also right after a start, are sent
+  once it can, if they are still open.
 
 **Each vehicle**:
 
@@ -55,6 +57,8 @@ port 8883). Leave it off for the Mosquitto add-on on your own network.
   any: speed, battery, range, charging and charging power, temperatures,
   tires, 12 V system, odometer, and the car's **location** on the map (when the
   GPS is heard). Untick *Send the car's data* to keep it out of Home Assistant.
+  While the car doesn't send a value, battery, range, energy, odometer, tires
+  and location keep their last one; the others show *unknown*.
 
 Values are sent when they change, and read again every 30 seconds (sooner after
 a change in the app). When the server stops, Home Assistant marks every entity
@@ -70,6 +74,12 @@ it:
 | Conversions | *Conversion paused* (pause and resume the running conversion), *Automatic conversion* on or off, *Clips at once* for the running conversion, *Check for new footage to convert* |
 | Vehicles | *Scan now*, *Reconnect share* |
 | Maintenance | *Run health check*, *Check for updates*, *Clear finished jobs* |
+
+*Automatic conversion* off stops it for every vehicle; on brings back the
+vehicles it turned off, with their settings. Once you have turned automatic
+conversion on yourself in the Encoder page, that choice counts and the earlier
+one is forgotten. With nothing to bring back, on works only when exactly one
+vehicle has saved settings: otherwise turn it on once in the Encoder page.
 
 Nothing that deletes footage, empties the Recycle Bin or changes the cleanup
 policies is ever a control. Every command is in the server log; the ones that

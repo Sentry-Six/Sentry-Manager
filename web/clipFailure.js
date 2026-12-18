@@ -50,6 +50,11 @@ const NO_DETAIL = {
     'encoder-killed': 'Something outside the app stopped the encode (it was killed). It was tried again 3 times. Retry failed runs it again.',
 };
 
+const RESULT = { 'already-in-destination': 'already at the destination', 'already-converted': 'already converted' };
+
+/** A clip's result code (why it was skipped) in plain words. */
+export const resultText = (code) => (Object.hasOwn(RESULT, code) ? RESULT[code] : String(code || '').replace(/[_-]+/g, ' '));
+
 /**
  * The plain words for a failed clip, or null when its failure carries no
  * detail (but for out-of-memory and encoder-killed, which need none). `detail` is the check's own words (empty for a reason not known).

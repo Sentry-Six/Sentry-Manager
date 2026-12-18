@@ -187,7 +187,7 @@ async function overview(ctx) {
         ${active && power?.all ? `<div class="stat" title="${esc(power.split)}"><span>Power, all servers</span><b>${fin(power.all.totalW) ? `${Math.round(power.all.totalW)} W` : '—'}</b><small class="muted">${esc(power.split)}</small></div>` : ''}
         ${waiting ? `<div class="stat"><span>Waiting on helpers</span><b>${waiting}</b></div>` : ''}
         ${c.failed ? `<div class="stat"><span>Couldn’t convert</span><b style="color:var(--bad)">${c.failed}</b></div>` : ''}
-        ${c.skipped ? `<div class="stat"><span>Skipped (already converted)</span><b>${c.skipped}</b></div>` : ''}
+        ${c.skipped ? `<div class="stat"><span>Skipped (already converted, or already at the destination)</span><b>${c.skipped}</b></div>` : ''}
       </div>
       ${snap.state === 'paused_network' ? `<div class="note note-warn">${icon('network')}<span>The footage share dropped off the network. Converting carries on by itself once it’s back.</span></div>` : ''}
       ${snap.cleanupPendingCount ? `<div class="note note-warn">${icon('info')}<span>${plural(snap.cleanupPendingCount, 'file')} still need a cleanup step. They are safe; the space comes back once it’s done.</span></div>` : ''}

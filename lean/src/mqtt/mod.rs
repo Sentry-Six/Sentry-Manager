@@ -230,6 +230,8 @@ impl Settings {
 pub trait Source: Send + Sync + 'static {
     /// what Home Assistant is shown now
     fn snapshot(&self, s: &Settings) -> Snapshot;
+    /// the newest open alert's id (0: none), None when they cannot be read
+    fn newest_alert(&self) -> Option<i64>;
     /// run a command; Ok says what was done (logged)
     fn command(&self, device: &str, entity: &str, payload: &str) -> Result<String, String>;
     fn log(&self, level: &str, message: &str);
@@ -334,9 +336,13 @@ async fn open(s: &Settings) -> Result<Box<dyn Io>, String> {
 async fn keep_connected(s: Settings, src: Arc<dyn Source>, poke: Arc<Notify>, status: Arc<Mutex<Value>>, stop: Arc<Notify>) {
     let mut wait = RETRY_FIRST;
     let mut said: Option<String> = None;
+    // the newest alert Home Assistant was told of, at first the newest open now (kept until it is
+    // connected and over a lost connection, so those raised meanwhile are sent once it is there)
+    let s2 = src.clone();
+    let mut alerts_seen: Option<i64> = tokio::task::spawn_blocking(move || s2.newest_alert()).await.ok().flatten();
     loop {
         *status.lock().unwrap() = status_of("connecting", None);
-        let ran = session(&s, &src, &poke, &status, &stop).await;
+        let ran = session(&s, &src, &poke, &status, &stop, &mut alerts_seen).await;
         match ran {
             Ok(()) => {
                 *status.lock().unwrap() = status_of("off", None);
@@ -367,7 +373,7 @@ async fn keep_connected(s: Settings, src: Arc<dyn Source>, poke: Arc<Notify>, st
 }
 
 /// One connection, until it fails (Err with whether it was ever up) or is stopped (Ok).
-async fn session(s: &Settings, src: &Arc<dyn Source>, poke: &Notify, status: &Mutex<Value>, stop: &Notify) -> Result<(), (String, bool)> {
+async fn session(s: &Settings, src: &Arc<dyn Source>, poke: &Notify, status: &Mutex<Value>, stop: &Notify, alerts_seen: &mut Option<i64>) -> Result<(), (String, bool)> {
     let t = s.topics();
     let down = |e: String| (e, false);
     let io = tokio::select! {
@@ -421,7 +427,6 @@ async fn session(s: &Settings, src: &Arc<dyn Source>, poke: &Notify, status: &Mu
     let mut sent: BTreeMap<String, String> = BTreeMap::new();
     let mut configs: HashSet<String> = HashSet::new();
     let mut snap = Snapshot::default();
-    let mut alerts_seen: Option<i64> = None;
     let mut first = true;
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
@@ -516,17 +521,18 @@ async fn session(s: &Settings, src: &Arc<dyn Source>, poke: &Notify, status: &Mu
                     let _ = tokio::task::spawn_blocking(move || src2.set_published(&list)).await;
                 }
                 configs = now;
-                // new alerts as events (those open at the first read are not news)
+                // new alerts as events (those open at the start are not news)
                 let newest = snap.alerts.iter().map(|a| a.id).max();
-                if let Some(seen) = alerts_seen {
+                if let Some(seen) = *alerts_seen {
                     let mut fresh: Vec<_> = snap.alerts.iter().filter(|a| a.id > seen).collect();
                     fresh.sort_by_key(|a| a.id);
                     for a in fresh {
                         let ev = json!({ "event_type": a.level, "kind": a.kind, "title": a.title, "message": a.message, "vehicle": a.vehicle });
                         wr.write_all(&proto::publish(&t.alert_topic(), ev.to_string().as_bytes(), false)).await.map_err(|e| up(e.to_string()))?;
+                        *alerts_seen = Some(a.id);
                     }
                 }
-                alerts_seen = alerts_seen.max(newest).or(Some(0));
+                *alerts_seen = (*alerts_seen).max(newest).or(Some(0));
                 wr.flush().await.map_err(|e| up(e.to_string()))?;
                 if first {
                     first = false;

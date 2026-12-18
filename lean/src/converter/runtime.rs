@@ -2,7 +2,7 @@
 //! `<data>/converter-jobs`, the private temp folder `<temp>/sentry-six-converter`
 //! (its real path), the verified-snapshot registry, the staging area and
 //! the job service; start() recovers every unfinished job (deferred, then
-//! one after the other, as Node does) and shutdown() stops them so a
+//! all of them, none waiting for another to end) and shutdown() stops them so a
 //! restart carries on.
 
 use super::error::{CError, CResult};
@@ -260,8 +260,8 @@ impl Converter {
         Ok(Converter { service, store, staging, registry, temp_path, started: Mutex::new(None), converted_index, devices, auto, template, ffprobe: o.ffprobe.clone(), power_meter: o.power_meter.clone(), bench, shut: AtomicBool::new(false), encoder_stats: Default::default() })
     }
 
-    /// start(): every unfinished job reconciled, then recovered one after the other; the jobs
-    /// recovered, each as its snapshot without "items"
+    /// start(): every unfinished job reconciled, then recovered, each on its own thread; the
+    /// jobs recovered, each as its snapshot without "items"
     pub fn start(&self) -> CResult<Vec<Value>> {
         let mut started = self.started.lock().unwrap();
         if let Some(r) = &*started {
@@ -292,17 +292,19 @@ impl Converter {
                 }
             }
         }
+        // automatic conversion's settings and index before any automatic job resumes discovering
+        // (the recovered jobs are held until continue_recovery)
+        self.auto.start();
         let service = self.service.clone();
         let ids: Vec<String> = recovered.iter().filter_map(|s| s["id"].as_str().map(str::to_string)).collect();
         std::thread::spawn(move || {
+            // (none waits for another to end: that can take days, or never come while it is paused
+            // or its share is offline)
             for id in ids {
                 let _ = service.continue_recovery(&id);
-                let _ = service.when_idle(&id);
             }
             retry_recoveries(&service, retry);
         });
-        // automatic conversion's settings and index before any automatic job resumes discovering
-        self.auto.start();
         sweep_empty_snapshot_folders(&self.service, &self.bench, &self.temp_path);
         self.sweep_leftover_snapshot_folders(&summaries);
         self.sweep_leftover_encodes(&summaries);
@@ -442,6 +444,11 @@ impl Converter {
     /// something converts here right now (a GPU test encode then waits)
     pub fn encoding_now(&self) -> bool {
         self.bench.active() || !self.service.active_encodes().is_empty()
+    }
+
+    /// a benchmark runs now
+    pub fn benchmark_running(&self) -> bool {
+        self.bench.active()
     }
 
     pub fn cancel_benchmark(&self) {
@@ -825,7 +832,6 @@ fn retry_recoveries(service: &Service, mut ids: Vec<(String, Option<i64>)>) {
                 Ok(_) => {
                     eprintln!("[CONVERTER] The interrupted job {id} is recovered and carries on");
                     let _ = service.continue_recovery(&id);
-                    let _ = service.when_idle(&id);
                 }
                 Err(e) if e.code.as_deref() == Some("INSPECTION_FAILED") => still.push((id, revision)),
                 Err(e) => eprintln!("[CONVERTER] The interrupted job {id} could not be recovered ({}); it waits for Resume, Cancel or Discard", e.code.as_deref().unwrap_or("RECOVERY_FAILED")),

@@ -66,7 +66,7 @@ export function createAccountPage(el, { scope } = {}) {
     <section aria-labelledby="sa-a" data-accounts-box hidden><h2 id="sa-a">Accounts</h2>
       <p class="sa-muted" style="margin:0"><b>Admin</b>: everything. <b>Watch only</b>: footage, the Viewer, maps, exports and starred moments; no deleting, converting or settings.</p>
       <div data-accounts></div>
-      <form class="sa-row" data-add><input name="username" placeholder="New account name" aria-label="New account name" required pattern="[A-Za-z0-9._@-]{1,64}">
+      <form class="sa-row" data-add><input name="username" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="New account name" aria-label="New account name" required pattern="[A-Za-z0-9._@-]{1,64}">
         <input name="password" type="password" placeholder="Its password (8+ characters)" aria-label="Its password" minlength="8" required autocomplete="new-password">
         <select name="role" aria-label="Role"><option value="viewer">Watch only</option><option value="admin">Admin</option></select>
         <button type="submit" class="sa-btn">Add account</button></form></section>

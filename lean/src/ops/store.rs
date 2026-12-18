@@ -6,7 +6,7 @@
 //! and a write that was not kept is an error.
 
 pub use crate::core::db::{DbError, DbResult};
-use crate::core::db::{all, one};
+use crate::core::db::{all, level_rank, one};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
@@ -82,12 +82,20 @@ impl Note {
 }
 
 /// Opens (or refreshes) a notification, one open entry per dedupe key. An open
-/// one raised again unchanged is left as it is: (id, changed).
+/// one raised again unchanged is left as it is: (id, changed). One that turned worse
+/// (a warning now critical) is news: the old entry is closed and a new, unread one opened.
 pub fn notify(db: &Connection, n: &Note) -> DbResult<(i64, bool)> {
     let now = now_ms();
     if let Some(key) = &n.dedupe_key {
-        let open: Option<i64> = one(db.query_row("SELECT id FROM notifications WHERE dedupe_key = ? AND resolved_at IS NULL", [key], |r| r.get(0)))?;
-        if let Some(id) = open {
+        let open: Option<(i64, String)> = one(db.query_row("SELECT id, level FROM notifications WHERE dedupe_key = ? AND resolved_at IS NULL", [key], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        if let Some((id, level)) = open {
+            if level_rank(&n.level) > level_rank(&level) {
+                let tx = db.unchecked_transaction()?;
+                tx.execute("UPDATE notifications SET resolved_at = ? WHERE id = ?", params![now, id])?;
+                let id = insert(&tx, n, now)?;
+                tx.commit()?;
+                return Ok((id, true));
+            }
             let changes = db.execute(
                 "UPDATE notifications SET level = ?, title = ?, message = ?, updated_at = ? WHERE id = ? AND (level IS NOT ? OR title IS NOT ? OR message IS NOT ?)",
                 params![n.level, n.title, n.message, now, id, n.level, n.title, n.message],
@@ -95,11 +103,15 @@ pub fn notify(db: &Connection, n: &Note) -> DbResult<(i64, bool)> {
             return Ok((id, changes > 0));
         }
     }
+    Ok((insert(db, n, now)?, true))
+}
+
+fn insert(db: &Connection, n: &Note, now: i64) -> rusqlite::Result<i64> {
     db.execute(
         "INSERT INTO notifications (kind, level, vehicle_id, title, message, created_at, updated_at, dedupe_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         params![n.kind, n.level, n.vehicle_id, n.title, n.message, now, now, n.dedupe_key],
     )?;
-    Ok((db.last_insert_rowid(), true))
+    Ok(db.last_insert_rowid())
 }
 
 /// How many open ones were resolved (0: none was open).
@@ -110,6 +122,26 @@ pub fn resolve(db: &Connection, key: &str) -> DbResult<usize> {
 /// The level of the open notification under `key`, if one is open.
 pub fn open_level(db: &Connection, key: &str) -> DbResult<Option<String>> {
     Ok(one(db.query_row("SELECT level FROM notifications WHERE dedupe_key = ? AND resolved_at IS NULL", [key], |r| r.get(0)))?)
+}
+
+/// The message of the open notification under `key`, if one is open.
+pub fn open_message(db: &Connection, key: &str) -> DbResult<Option<String>> {
+    let row: Option<Option<String>> = one(db.query_row("SELECT message FROM notifications WHERE dedupe_key = ? AND resolved_at IS NULL", [key], |r| r.get(0)))?;
+    Ok(row.flatten())
+}
+
+/// The key and level of notification `id` while it is open (None: closed, or it has no key).
+pub fn open_key(db: &Connection, id: f64) -> DbResult<Option<(String, String)>> {
+    let id: Option<f64> = if id.is_finite() { Some(id) } else { None };
+    let row: Option<(Option<String>, String)> = one(db.query_row("SELECT dedupe_key, level FROM notifications WHERE id = ? AND resolved_at IS NULL", [id], |r| Ok((r.get(0)?, r.get(1)?))))?;
+    Ok(row.and_then(|(k, l)| k.map(|k| (k, l))))
+}
+
+/// The keys of the open notifications that start with `prefix`.
+pub fn open_keys(db: &Connection, prefix: &str) -> DbResult<Vec<String>> {
+    let mut st = db.prepare("SELECT dedupe_key FROM notifications WHERE resolved_at IS NULL AND substr(dedupe_key, 1, length(?1)) = ?1")?;
+    let rows = st.query_map([prefix], |r| r.get::<_, String>(0))?;
+    Ok(all(rows)?)
 }
 
 pub fn resolve_prefix(db: &Connection, prefix: &str) -> DbResult<()> {
@@ -211,6 +243,27 @@ mod tests {
         let now = &list(&db, true, 200, None).unwrap()[0];
         assert_eq!(now["message"], "About 4 minutes ...");
         assert!(now["updatedAt"].as_i64() > first["updatedAt"].as_i64());
+    }
+
+    #[test]
+    fn one_that_turns_worse_is_a_new_unread_entry() {
+        let db = mem();
+        let n = |level: &str, m: &str| Note::new("storage", level, "Space").key("space:car").message(m);
+        let (a, _) = notify(&db, &n("warning", "8%")).unwrap();
+        mark_read(&db, &[a as f64]).unwrap();
+        let (b, changed) = notify(&db, &n("critical", "4%")).unwrap();
+        assert!(b > a && changed);
+        let open = list(&db, true, 200, None).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!((&open[0]["level"], &open[0]["readAt"]), (&json!("critical"), &Value::Null));
+        // a new message, and a better level, stay in the same entry, read as it was
+        mark_read(&db, &[b as f64]).unwrap();
+        assert_eq!(notify(&db, &n("critical", "4.1%")).unwrap(), (b, true));
+        assert_eq!(notify(&db, &n("warning", "7%")).unwrap(), (b, true));
+        let open = list(&db, true, 200, None).unwrap();
+        assert!(open.len() == 1 && open[0]["readAt"].is_i64());
+        assert_eq!(open_keys(&db, "space:").unwrap(), ["space:car"]);
+        assert!(open_keys(&db, "share:").unwrap().is_empty());
     }
 
     #[test]

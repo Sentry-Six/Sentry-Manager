@@ -5,6 +5,7 @@ import { api, esc, enc, icon, bytes, plural, dayTitle, dayShort, niceTime, CATEG
 import { state, vehicle, setVehicle, vehiclePicker, loadVehicles } from '../state.js';
 import { go } from '../app.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
+import { missingText, KEPT_SAFE } from '/web/cleanupNotes.js';
 
 /** A recording's place tag: at the saved place it started and ended at, else from one and/or to one. */
 const placeText = (r) => (r.place ? `at ${r.place}` : r.from && r.to ? `${r.from} → ${r.to}` : r.from ? `from ${r.from}` : r.to ? `to ${r.to}` : '');
@@ -67,7 +68,7 @@ export async function moveToBin(v, recs, { ask = true } = {}) {
   const can = ask ? await api(`/api/vehicles/${enc(v.id)}/trash-preview`, { body: { ids: recs.map((r) => r.id) } }).then((x) => x.can, () => null) : null;
   if (ask && !(await confirmDialog({
     title: recs.length === 1 ? 'Move this to the Recycle Bin?' : `Move ${plural(recs.length, 'recording')} to the Recycle Bin?`,
-    body: `<p>${bytes(total)} goes to the Recycle Bin on the same storage. Nothing is deleted: you can put it back any time.</p>${recs.some((r) => r.protected) ? '<p class="muted">Protected recordings stay where they are.</p>' : ''}${canWithHtml(can, false)}`,
+    body: `<p>${bytes(total)} goes to the Recycle Bin on the same storage. It stays there until you empty it, or until your cleanup rule does if it is set to. You can put it back until then.</p>${recs.some((r) => r.protected) ? '<p class="muted">Protected recordings stay where they are.</p>' : ''}${canWithHtml(can, false)}`,
     ok: 'Move to Recycle Bin'
   }))) return false;
   const withCan = ask && withCanChecked();
@@ -95,7 +96,7 @@ export async function moveToBin(v, recs, { ask = true } = {}) {
               if (!had || (i.trashedAt || 0) > (had.trashedAt || 0)) newest.set(i.label, i);
             }
             const mine = [...newest.values()];
-            let restored = 0, conflicts = 0, missing = 0, failed = 0, error = '', errs = 0, errError = '';
+            let restored = 0, conflicts = 0, missing = 0, failed = 0, error = '', errs = 0, errError = '', safe = '';
             for (const i of mine) {
               // each item on its own, so one refused restore doesn't hide the ones that worked
               try {
@@ -105,6 +106,7 @@ export async function moveToBin(v, recs, { ask = true } = {}) {
                 missing += Number(r?.missing) || 0;
                 failed += Number(r?.failed) || 0;
                 if (r?.failed && !error) error = r.error || '';
+                if (r?.protected) safe = KEPT_SAFE;
               } catch (err) {
                 if (err?.status === 401) return;
                 errs += 1;
@@ -118,8 +120,8 @@ export async function moveToBin(v, recs, { ask = true } = {}) {
               errs ? `${plural(errs, 'recording')} couldn’t be restored: ${errError || 'unknown error'}` : ''
             ].filter(Boolean).join('. ');
             if (!mine.length) toast('Couldn’t find it in the Recycle Bin any more.', { kind: 'bad' });
-            else if (why) toast(`Put back ${plural(restored, 'file')}. ${why}. The rest is still in the Recycle Bin.`, { kind: 'bad' });
-            else toast('Put back where it was.', { kind: 'good' });
+            else if (why) toast(`Put back ${plural(restored, 'file')}. ${why}. The rest is still in the Recycle Bin.${safe}`, { kind: 'bad' });
+            else toast(`Put back where it was.${safe}`, { kind: 'good' });
             loadVehicles().catch(() => {});
           } catch (err) { fail(err); }
         }
@@ -135,8 +137,8 @@ export async function moveToBin(v, recs, { ask = true } = {}) {
 
 export async function setProtected(v, ids, on) {
   try {
-    await api(`/api/vehicles/${enc(v.id)}/protect`, { body: { ids, protected: on } });
-    toast(on ? 'Protected. Cleanup rules and the Recycle Bin will leave it alone.' : 'Protection removed.', { kind: 'good' });
+    const out = await api(`/api/vehicles/${enc(v.id)}/protect`, { body: { ids, protected: on } });
+    toast(`${on ? 'Protected. Cleanup rules and the Recycle Bin will leave it alone.' : 'Protection removed.'}${missingText(out.missing)}`, { kind: out.missing ? 'bad' : 'good' });
     return true;
   } catch (err) {
     fail(err);
@@ -151,14 +153,14 @@ async function trashDays(v, day, through) {
     preview = await api(`/api/vehicles/${enc(v.id)}/trash-days`, { body: { ...body, preview: true } });
   } catch (err) { return fail(err); }
   if (!preview.recordings) {
-    toast(preview.protected ? 'Everything there is protected, so nothing needs moving.' : 'There’s nothing to move.');
+    toast(preview.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : preview.protected ? 'Everything there is protected, so nothing needs moving.' : 'There’s nothing to move.');
     return false;
   }
   const what = through ? `${esc(dayTitle(day))} and every day before it` : esc(dayTitle(day));
   const ok = await confirmDialog({
     title: through ? 'Clear out this day and older?' : 'Move this whole day to the Recycle Bin?',
     body: `<p>${plural(preview.recordings, 'recording')} from ${what}${view$.category !== 'all' ? ` (${esc(CATS.find((c) => c[0] === view$.category)?.[1] || '')} only)` : ''}, ${bytes(preview.bytes)}${through && preview.days > 1 ? ` across ${plural(preview.days, 'day')}` : ''}, will move to the Recycle Bin.</p>
-      <p class="muted">You can restore it from there until you empty the Recycle Bin.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} will stay.` : ''}</p>${canWithHtml(preview.can, through)}`,
+      <p class="muted">You can restore it from there until you empty the Recycle Bin, or until your cleanup rule does if it is set to.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} will stay.` : ''}${preview.continuing ? ` ${plural(preview.continuing, 'recording')} that run${preview.continuing === 1 ? 's' : ''} on into the next day stay${preview.continuing === 1 ? 's' : ''}.` : ''}</p>${canWithHtml(preview.can, through)}`,
     ok: 'Move to Recycle Bin', danger: through
   });
   if (!ok) return false;
@@ -268,8 +270,10 @@ async function renderDays(ctx, v) {
   let shown = DAYS_PAGE;
   const load = async () => {
     const q = new URLSearchParams({ category: view$.category, offset: '0', limit: String(Math.min(100, shown)) });
+    // "protected only": the days that hold a protected recording, older ones than the newest 100 too
+    if (view$.onlyProtected) q.set('protected', '1');
     const data = await api(`/api/vehicles/${enc(v.id)}/days?${q}`);
-    // "protected only": the days that hold a protected recording
+    // (a server from before protected=1 sends every day)
     if (view$.onlyProtected) data.days = data.days.filter((d) => d.protected > 0);
     return data;
   };
@@ -302,7 +306,7 @@ async function renderDays(ctx, v) {
         <div>${data.dates.length ? calendar(data.dates, month, null) : ''}
           <div class="card" style="margin-top:16px"><h3>Save space</h3><p class="muted small" style="margin:6px 0 12px">Convert this car’s footage to a smaller format. Every clip stays watchable.</p><a class="btn btn-soft btn-block" href="#/encoder?vehicle=${enc(v.id)}">Review conversion</a></div></div>
         <div>${data.days.length ? lists : empty}
-          ${data.total > data.days.length && !view$.onlyProtected && shown < 100 ? '<div class="row" style="justify-content:center"><button class="btn" type="button" id="older">Show older days</button></div>' : ''}
+          ${data.total > data.days.length && shown < 100 ? '<div class="row" style="justify-content:center"><button class="btn" type="button" id="older">Show older days</button></div>' : ''}
           ${data.total > 100 && shown >= 100 ? `<p class="muted small" style="text-align:center">Showing the newest 100 days. Use the calendar to jump to an older one.</p>` : ''}
         </div>
       </div></div>`;
@@ -310,8 +314,13 @@ async function renderDays(ctx, v) {
     usb?.destroy();
     usb = mountSentryUsb(view.querySelector('#dl-usb'), v, { tagClass: (tone) => USB_TAG[tone], h24: () => hourOpts().hour12 === false });
   };
+  let asked = 0; // (a filter pressed while an older list loads: the newest answer counts)
   const refresh = async () => {
-    try { data = await load(); } catch (err) { return fail(err); }
+    const mine = ++asked;
+    let got;
+    try { got = await load(); } catch (err) { return mine === asked ? fail(err) : undefined; }
+    if (mine !== asked) return undefined;
+    data = got;
     if (ctx.alive()) draw();
     return undefined;
   };

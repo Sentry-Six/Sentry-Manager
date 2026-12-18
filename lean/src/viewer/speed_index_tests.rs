@@ -278,6 +278,64 @@ fn moments_and_places_near() {
 }
 
 #[test]
+fn copies_of_a_minute_are_one() {
+    // the copy with more read, then the one in RecentClips; a second apart in one folder is two clips
+    let keep = |list: &[(&str, usize)]| {
+        let mut k: Vec<usize> = one_a_minute(list).into_iter().collect();
+        k.sort();
+        k
+    };
+    let saved = "SavedClips/2026-10-11_10-05-00/2026-10-11_10-00-00-front.mp4";
+    let sentry = "SentryClips/2026-10-11_10-06-00/2026-10-11_10-00-01-front.mp4";
+    let recent = "RecentClips/2026-10-11_10-00-00-front.mp4";
+    assert_eq!(keep(&[(saved, 60), (recent, 60), (sentry, 60)]), vec![1]);
+    assert_eq!(keep(&[(recent, 0), (saved, 60)]), vec![1]);
+    assert_eq!(keep(&[(recent, 60), ("RecentClips/2026-10-11_10-00-01-front.mp4", 60), ("a-front.mp4", 1), ("b-front.mp4", 1)]), vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn the_place_search_lists_a_minute_once_and_no_deleted_clip_and_looks_back_for_each_car() {
+    let car = Car::new("si-near");
+    let sum = json!({ "b": null, "t": null, "v": [0, 10], "g": [[0, 37.7749, -122.4194]], "k": 2 });
+    let e = |n: u64| json!([n, 1000, [10], sum]);
+    let near = |idx: &SpeedIndex, vids: &[&str]| idx.near(&vids.iter().map(|v| v.to_string()).collect::<Vec<_>>(), 37.7749, -122.4194, 150.0, 5);
+    let rels = |hits: &[Hit]| hits.iter().map(|h| h.rel.clone()).collect::<Vec<_>>();
+
+    // a minute in Recent and in an event is one hit, the event's once the Recent copy is deleted
+    let recent = "RecentClips/2026-10-11_10-00-00-front.mp4";
+    let saved = "SavedClips/2026-10-11_10-05-00/2026-10-11_10-00-00-front.mp4";
+    write_day(&car, "2026-10-11", json!({ saved: e(1), recent: e(1) }));
+    set_files(&car, vec![entry(saved, "2026-10-11", 1, 1000.0), entry(recent, "2026-10-11", 1, 1000.0)]);
+    let idx = index(&car);
+    assert_eq!(rels(&near(&idx, &["v1"])), vec![recent.to_string()]);
+    set_files(&car, vec![entry(saved, "2026-10-11", 1, 1000.0)]);
+    assert_eq!(rels(&near(&idx, &["v1"])), vec![saved.to_string()]);
+
+    // newer clips that are deleted take no place in the limit
+    let gone: Map<String, Value> = (0..20).map(|n| (format!("RecentClips/2026-10-12_10-{n:02}-00-front.mp4"), e(1))).collect();
+    write_day(&car, "2026-10-12", Value::Object(gone));
+    assert_eq!(rels(&near(&index(&car), &["v1"])), vec![saved.to_string()]);
+
+    // another car with many older hits does not end the search of this one
+    let dir = car.data.join("speeds/v2");
+    std::fs::create_dir_all(&dir).unwrap();
+    let many: Map<String, Value> = (0..20).map(|n| (format!("RecentClips/2026-01-01_10-{n:02}-00-front.mp4"), e(1))).collect();
+    std::fs::write(dir.join("2026-01-01.json"), Value::Object(many).to_string()).unwrap();
+    let mut files = Vec::new();
+    for d in 1..=5 {
+        let day = format!("2026-11-0{d}");
+        let rel = format!("RecentClips/{day}_10-00-00-front.mp4");
+        write_day(&car, &day, json!({ rel.as_str(): e(1) }));
+        files.push(entry(&rel, &day, 1, 1000.0));
+    }
+    set_files(&car, files);
+    let idx = index(&car);
+    let want: Vec<String> = (1..=5).rev().map(|d| format!("RecentClips/2026-11-0{d}_10-00-00-front.mp4")).collect();
+    assert_eq!(rels(&near(&idx, &["v2", "v1"])), want);
+    assert_eq!(rels(&near(&idx, &["v1", "v2"])), want);
+}
+
+#[test]
 fn the_place_search_cache_is_filled_ahead() {
     let car = Car::new("si-warm");
     for day in ["2026-11-01", "2026-11-02"] {

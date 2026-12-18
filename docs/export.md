@@ -34,7 +34,8 @@ or press **e** in any of them.
    files**, or one camera, and mph or km/h, then press **Export video**.
 6. The bar shows the progress (**Jobs** shows it too). When it is done,
    press **Download video** (or, for separate files, the download for each
-   camera).
+   camera). **Jobs** has the same downloads on the finished export, for as
+   long as the server keeps it.
 
 ## What you get
 
@@ -52,6 +53,11 @@ or press **e** in any of them.
   Settings) and the speed, from Tesla's telemetry, each second.
 - A camera a clip doesn't have, or whose file is damaged, is a black tile;
   a clip that can't be read at all is left out. The job says which.
+- A camera whose file ends before the others is black from there on, and the
+  clip ends where its longest camera does, so a video can come out a little
+  shorter than the stretch you chose.
+- Footage deleted after the Viewer listed it is black or left out the same
+  way. When none of it is left, the export is refused: reload the Viewer.
 - In **separate files**, a camera a clip doesn't have is black for that
   clip, so every camera's video is the same length and they line up. The
   speed comes from the front camera in every file. Separate files can be up
@@ -77,7 +83,9 @@ original clips, and the exported video is made new.
   footage. A GPU that fails on an export renders it again on the CPU, and
   `EXPORT_ENCODER=cpu` always uses the CPU. The job says when the GPU made it.
 - The finished file is kept on the server for **a day** (the 10 newest at
-  most), in `data/exports`, then removed. Download it before then.
+  most), in `data/exports`, then removed. Download it before then. A restart
+  or an update doesn't lose it; an export still waiting or being made stops
+  with the restart, so start it again.
 - A video takes about twice its own size on the disk with the server's data
   folder while it is made: its clips, then the joined video beside them (a
   half-hour grid is about 600 MB, so 1.2 GB). Separate files per camera take

@@ -3,6 +3,7 @@
 // Per car (Encoding per vehicle) is its sub-tab (Policies | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
+import { emptyLine, ranText } from '/web/cleanupNotes.js';
 import perCar from './vehicles.js';
 import { h, ico, api, app, car, size, count, stamp, toast, ask, act, pill, panelHead, blank, liveDraw } from '../core.js';
 
@@ -52,10 +53,13 @@ const retention = {
         form.querySelector('[data-run]').onclick = (e) => act(e.currentTarget, async () => {
           await api(`/api/vehicles/${encodeURIComponent(id)}/policy`, { method: 'PUT', body: read() });
           const d = await api(`/api/vehicles/${encodeURIComponent(id)}/policy`);
-          if (!d.preview?.recordings) { toast('Nothing to move right now.'); await draw(); return; }
-          if (!(await ask({ title: 'Run the policy now?', body: `<p>${count(d.preview.recordings, 'recording')} (<b>${size(d.preview.bytes)}</b>) move to the Recycle Bin. You can restore them from there.</p>`, yes: 'Run now' }))) return;
+          // (a run with nothing to move still empties the Recycle Bin of old items, when set to)
+          const n = d.preview?.recordings || 0;
+          const bin = Number(d.policy?.binDays) || 0;
+          if (!n && !bin) { toast('Nothing to move right now.'); await draw(); return; }
+          if (!(await ask({ title: 'Run the policy now?', body: `${n ? `<p>${count(n, 'recording')} (<b>${size(d.preview.bytes)}</b>) move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}`, yes: 'Run now', danger: bin > 0 }))) return;
           const out = await api(`/api/vehicles/${encodeURIComponent(id)}/policy/run`, { body: {} });
-          toast(`${count(out.moved?.length ?? 0, 'recording')} moved to the Recycle Bin.`);
+          toast(ranText(out.moved?.length, bin));
           await draw();
         });
       });

@@ -3,6 +3,7 @@
 // Per car (Encoding per vehicle) is its sub-tab (Cleanup rules | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
+import { emptyLine, ranText } from '/web/cleanupNotes.js';
 import * as perCar from './vehicles.js';
 import { api, esc, enc, icon, bytes, plural, when, emptyState, confirmDialog, toast, fail, busy, CATEGORY } from '../core.js';
 import { vehicle, setVehicle, vehiclePicker } from '../state.js';
@@ -80,10 +81,12 @@ async function renderRetention(ctx) {
       try {
         await save();
         draw();
-        if (!preview.recordings) return toast('Nothing needs moving right now.');
-        if (!(await confirmDialog({ title: 'Run the rules now?', body: `<p>${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>`, ok: 'Run now' }))) return undefined;
+        // (a run with nothing to move still empties the Recycle Bin of old items, when set to)
+        const bin = Number(policy.binDays) || 0;
+        if (!preview.recordings && !bin) return toast('Nothing needs moving right now.');
+        if (!(await confirmDialog({ title: 'Run the rules now?', body: `${preview.recordings ? `<p>${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}`, ok: 'Run now', danger: bin > 0 }))) return undefined;
         const out = await api(`/api/vehicles/${enc(v.id)}/policy/run`, { body: {} });
-        toast(`${plural(out.moved?.length ?? 0, 'recording')} moved to the Recycle Bin.`, { kind: 'good' });
+        toast(ranText(out.moved?.length, bin), { kind: 'good' });
         ({ policy, preview } = await api(`/api/vehicles/${enc(v.id)}/policy`));
         draw();
       } catch (err) { fail(err); }

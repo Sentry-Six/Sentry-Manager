@@ -314,6 +314,12 @@ impl App {
         lock.moved.lock().unwrap().clear();
         lock.walking_from.store(lock.restores.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
         let mut res = scanner::scan(&v.root, previous.as_ref(), SCAN_THREADS);
+        // (the share Settings > Test connection has mounted for a moment is no footage of a
+        // vehicle whose folder holds its mount point)
+        if let Some(test) = self.test_mount(&v.root) {
+            let below = format!("{test}/");
+            res.files.retain(|f| !f.rel.starts_with(&below));
+        }
         // a footage folder that cannot be listed says nothing about the footage: what was known stays
         if res.unread.root {
             return self.unseen(vid, &v.name, &key, &lock, &prev, format!("The footage folder could not be read ({}).", res.first_error()));
@@ -345,7 +351,7 @@ impl App {
             Ok(None) => {}
             Ok(Some(at)) => {
                 let which = if at.is_empty() { "The drive the footage folder is on".to_string() } else { format!("The drive mounted at {at}") };
-                let msg = format!("{which} is not mounted. If it is unplugged or not mounted yet, plug it in: what it held is kept until it is back.");
+                let msg = format!("{which} is not mounted. If it is unplugged or not mounted yet, plug it in: what it held is kept until it is back. If it is gone for good, say so on the Footage page of the built-in interface.");
                 return self.unseen(vid, &v.name, &key, &lock, &prev, msg);
             }
             Err(e) => {
@@ -472,8 +478,10 @@ impl App {
             let saw = found.is_empty() && kept.is_empty() && self.catalog.saw_footage(vid, key).map_err(|e| e.to_string())?;
             return Ok(saw.then(String::new));
         };
+        // (a connection test's mount, noted by an older server, is never waited for)
+        let test = self.test_mount(root);
         let pairs = |key: &str| -> Vec<(String, String)> {
-            noted[key].as_array().into_iter().flatten().filter_map(|m| Some((m["at"].as_str()?.to_string(), m["mount"].as_str()?.to_string()))).collect()
+            noted[key].as_array().into_iter().flatten().filter_map(|m| Some((m["at"].as_str()?.to_string(), m["mount"].as_str()?.to_string()))).filter(|(at, _)| test.as_deref() != Some(at.as_str())).collect()
         };
         let below = |at: &str, f: &FileEntry| at.is_empty() || f.rel.starts_with(&format!("{at}/"));
         let Some(now) = now else {
@@ -496,6 +504,32 @@ impl App {
             }
         }
         Ok(None)
+    }
+
+    /// Where Settings > Test connection mounts a share, as a folder below `root` (None: not below it).
+    fn test_mount(&self, root: &Path) -> Option<String> {
+        let at = self.vehicles.footage_root().join(footage::vehicles::TEST_ID);
+        at.strip_prefix(root).ok().and_then(Path::to_str).filter(|r| !r.is_empty()).map(String::from)
+    }
+
+    /// "This drive is gone for good": the drives noted for this vehicle's footage that are not
+    /// mounted at their folder now are not waited for any more (drive_gone), and the next scan
+    /// shows what is there. Nothing on a disk changes; one plugged in again is read again.
+    pub fn forget_gone_drives(&self, vid: &str) -> Res<()> {
+        let v = self.vehicles.try_get(vid)?.ok_or_else(|| Fail::new(404, "No such vehicle."))?;
+        let k = format!("footageMount:{vid}");
+        let key = v.source_key();
+        let db = self.core.db();
+        let noted = db.get(&k)?.filter(|n| n["source"].as_str() == Some(key.as_str()));
+        let now = std::fs::read_to_string(self.vehicles.mountinfo()).ok().and_then(|t| Mounts::of(&t, &v.root));
+        let mounts: Vec<Value> = noted.as_ref().and_then(|n| n["mounts"].as_array().cloned()).unwrap_or_default();
+        let here = |m: &Value| m["at"].as_str().is_some_and(|at| now.as_ref().and_then(|n| n.at(at)) == m["mount"].as_str());
+        let keep: Vec<Value> = mounts.into_iter().filter(here).collect();
+        // (a note with none: an empty footage folder is then taken as it is)
+        let mut note = noted.unwrap_or_else(|| serde_json::json!({ "source": key }));
+        note["mounts"] = Value::Array(keep);
+        db.set(&k, &note)?;
+        Ok(())
     }
 
     /// The mounts the files are on, and all the mounts here, as (the folder of its mount point

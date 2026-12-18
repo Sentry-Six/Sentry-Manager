@@ -123,7 +123,7 @@ async function renderPage(el, ctx) {
         (d.snapshots
           .map(
             (s) =>
-              `<div class="row health-check"><div class="grow"><b>${dayLabel(s.day)}</b><p>${size(s.bytes)}</p></div><button data-restore="${esc(s.name)}">Restore…</button></div>`,
+              `<div class="row health-check"><div class="grow"><b>${esc(s.at ? stamp(s.at) : dayLabel(s.day))}</b><p>${size(s.bytes)}</p></div><button data-restore="${esc(s.name)}">Restore…</button></div>`,
           )
           .join('') || '<p>No snapshots yet.</p>') +
         '</section>';

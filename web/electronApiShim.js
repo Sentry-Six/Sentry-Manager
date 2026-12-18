@@ -191,6 +191,21 @@
     });
   }
 
+  // The days that may hold what a link asks for, best first. The Viewer lists
+  // a RecentClips clip under its own date and an event under its folder's, so
+  // a drive past midnight goes on under the next day, and an event just after
+  // midnight is there too, while the link names the day each one started.
+  function daysToTry(wantDay, atClip, listed, startsWithEvent) {
+    const clipDay = /^\d{4}-\d{2}-\d{2}/.exec(atClip || '')?.[0];
+    const from = clipDay || wantDay;
+    if (!from) return [];
+    const after = new Date(`${from}T12:00:00Z`);
+    if (Number.isNaN(after.getTime())) return listed.includes(wantDay) ? [wantDay] : [];
+    after.setUTCDate(after.getUTCDate() + 1);
+    const next = after.toISOString().slice(0, 10);
+    return [...new Set([clipDay, wantDay, next])].filter((d) => listed.includes(d) && (d !== next || d === wantDay || startsWithEvent(d)));
+  }
+
   const notAvailable = (what) => ({ success: false, error: `${what} is not available in the web version.` });
   const toShell = (msg) => {
     try {
@@ -227,9 +242,10 @@
       toShell({ type: 'showInFolder', path: filePath });
       return Promise.resolve();
     },
-    deleteFolder: (folderPath) => post('/api/studio/trashFolder', { path: folderPath }).catch((err) => ({ success: false, error: err.message })),
-    deleteFolderWithReload: async (folderPath, baseFolderPath) => {
-      const result = await post('/api/studio/trashFolder', { path: folderPath }).catch((err) => ({ success: false, error: err.message }));
+    // day: only that day's recordings, for a folder that holds several days
+    deleteFolder: (folderPath, day = null) => post('/api/studio/trashFolder', { path: folderPath, day: day || undefined }).catch((err) => ({ success: false, error: err.message })),
+    deleteFolderWithReload: async (folderPath, baseFolderPath, day = null) => {
+      const result = await post('/api/studio/trashFolder', { path: folderPath, day: day || undefined }).catch((err) => ({ success: false, error: err.message }));
       // A failed move keeps the page as it is, so the caller can say why.
       if (!result?.success) return result || { success: false };
       try {
@@ -535,21 +551,27 @@
         list.style.cssText = 'padding:0 6px 8px;max-height:220px;overflow:auto';
         box.append(list);
         browser.append(box);
+        // a moment of another day: this page again, on that day
+        const openAt = (x) => {
+          const q = new URLSearchParams(location.search);
+          q.set('date', x.day);
+          q.set('at', `${x.clip}~${x.second}`);
+          location.search = q.toString();
+        };
+        let shown = null;
         const moments = createMoments(list, {
           speedUnit: () => (window.sentryViewer?.metric?.() ? 'kmh' : 'mph'),
-          onPick: (m) => window.sentryViewer?.seekTo(m.clip, Math.max(0, m.second - 3)),
+          onPick: (m) => {
+            if (window.sentryViewer?.seekTo(m.clip, Math.max(0, m.second - 3))) return;
+            // a drive past midnight: its later clips are under the next day here
+            if (window.sentryViewer?.lacks?.(m.clip)) openAt({ day: shown, clip: m.clip, second: m.second });
+          },
           now: () => window.sentryViewer?.now?.() || null,
-          // a starred moment of another day: this page again, on that day
-          openAt: (x) => {
-            const q = new URLSearchParams(location.search);
-            q.set('date', x.day);
-            q.set('at', `${x.clip}~${x.second}`);
-            location.search = q.toString();
-          }
+          openAt
         });
-        let shown = null;
         const follow = () => {
-          const day = window.sentryViewer?.day?.() || document.getElementById('dayFilter')?.value;
+          // (the server lists moments under the day a recording began)
+          const day = window.sentryViewer?.firstDay?.() || document.getElementById('dayFilter')?.value;
           if (day && /^\d{4}-\d{2}-\d{2}$/.test(day) && day !== shown) { shown = day; moments.load(vehicleId, day); }
         };
         document.getElementById('dayFilter')?.addEventListener('change', () => setTimeout(follow, 1500));
@@ -566,7 +588,7 @@
           main: () => window.sentryViewer?.main?.(),
           buttons: document.getElementById('settingsBtn')?.parentElement || null,
           step: (dir) => window.sentryViewer?.step?.(dir),
-          where: () => { const n = window.sentryViewer?.now?.(); return n ? { vehicle: vehicleId, day: n.clip.slice(0, 10), ...n } : null; },
+          where: () => { const n = window.sentryViewer?.now?.(); return n ? { vehicle: vehicleId, day: window.sentryViewer?.day?.() || n.clip.slice(0, 10), ...n } : null; },
           resumeTo: (pos) => {
             const q = new URLSearchParams(location.search);
             q.set('date', pos.day);
@@ -578,29 +600,36 @@
           stepsFixed: true
         });
       }).catch(() => { /* without them */ });
-      // a link to a moment: at=<clip>~<second>, once that day has loaded
+      const openDay = (day) => {
+        const days = document.getElementById('dayFilter');
+        if (days.value === day) return;
+        days.value = day;
+        days.dispatchEvent(new Event('change'));
+      };
       const wantAt = String(params.get('at') || '').split('~');
+      const wantDay = params.get('date');
+      // the days still to try, once Studio has listed them
+      let tries = [];
+      // a link to a moment: at=<clip>~<second>, once that day has loaded
       if (wantAt[0]) {
         const since = Date.now();
         const seekAt = setInterval(() => {
           if (window.sentryViewer?.seekTo(wantAt[0], Math.max(0, (Number(wantAt[1]) || 0) - 3)) || Date.now() - since > 180000) clearInterval(seekAt);
+          // that day is loaded and does not have the clip: the next one that may
+          else if (tries.length > 1 && window.sentryViewer?.lacks?.(wantAt[0], tries[0])) {
+            tries.shift();
+            openDay(tries[0]);
+          }
         }, 500);
       }
       // Footage > Play day: pick that day once Studio has listed the days
-      const wantDay = params.get('date');
-      if (wantDay) {
+      if (wantDay || wantAt[0]) {
         const since = Date.now();
         const pickDay = setInterval(() => {
-          const days = document.getElementById('dayFilter');
-          if (!days || ![...days.options].some((o) => o.value === wantDay)) {
-            if (Date.now() - since > 180000) clearInterval(pickDay);
-            return;
-          }
-          clearInterval(pickDay);
-          if (days.value !== wantDay) {
-            days.value = wantDay;
-            days.dispatchEvent(new Event('change'));
-          }
+          const listed = [...(document.getElementById('dayFilter')?.options || [])].map((o) => o.value).filter(Boolean);
+          tries = daysToTry(wantDay, wantAt[0], listed, (day) => Boolean(window.sentryViewer?.startsWithEvent?.(day)));
+          if (tries.length) openDay(tries[0]);
+          if (tries.length || Date.now() - since > 180000) clearInterval(pickDay);
         }, 300);
       }
       // Studio reads the folders in the background; once that has gone

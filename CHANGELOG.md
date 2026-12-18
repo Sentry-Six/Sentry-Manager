@@ -6,13 +6,94 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
-## Next build (waiting): Sturdier saves
+## Next build (waiting): Many bugs found and fixed
 
 _On `release/next-update`, not published yet. It gets its build number when it is._
 
 ### Fixed
 
 - A power cut can no longer empty the files automatic conversion keeps its settings and paused jobs in: each is safely on the disk before it replaces the old one. A file damaged that way before is put aside and said in the log, and settings that have not changed are not written again. Thanks to chufleco.
+- Driving and the day's numbers in Moments no longer count a minute twice when it is also in a Saved or Sentry event.
+- Moments and the place search on the map list each minute once, not once per copy.
+- The place search now looks through every car's footage, and deleted clips no longer push out clips that are still there.
+- Moments and place results from a drive past midnight now open the right recording.
+- Driving now includes the part of a drive after midnight when that day has no other footage.
+- Drives whose clips have no driving data now say so, instead of "distance not read yet" for ever.
+- Drives now also shows trips newer than Sentry USB's drive data, taken from your clips.
+- Daylight: playing a whole day now plays each minute once, instead of jumping back to repeat the minutes saved with an event.
+- Daylight: tapping a moment, a drive or a saved place now opens the recording that has it, at that moment, instead of an event from earlier that day.
+- Daylight: when only the front camera's file is damaged, the minute now plays with the other cameras instead of being skipped.
+- Playing or exporting a whole day in Horizon, Flux and Aurora no longer repeats a minute when its saved copy is named a second or two apart from the Recent one.
+- Footage in Flux, Horizon and Aurora no longer shows recordings of another day or filter when you switch while a list is still loading, so Select all only takes the day you see.
+- A slow Footage page in the built-in interface no longer appears over the page or vehicle you opened after it.
+- One damaged camera file no longer skips the whole minute in Horizon and Flux, or leaves the other cameras looking frozen in Aurora: the working cameras play on.
+- Viewer: the trash icon on one day's Recent Clips now deletes only that day, not every day in a RecentClips folder without date folders; a drive that runs past midnight is kept.
+- Viewer: Play day, and switching days quickly, now always shows the day you picked last.
+- Viewer: a Sentry or Saved event just after midnight now keeps its minutes from before midnight.
+- Viewer: events now open 15 seconds before the event, and their marker sits in the right place, even when minutes are missing or clips are short.
+- Viewer: a damaged or empty front clip no longer loses the whole minute; the other cameras play on.
+- Viewer: a day no longer plays a minute twice when an event's copy is stamped a second before the Recent clip.
+- A finished export can be downloaded from the Export panel and from Jobs after you leave the Viewer, open another day or reload the page.
+- Finished exports stay downloadable for their day after the server restarts or updates, including ones made before this update.
+- In the built-in Viewer, the start and end of an export no longer carry over to another day or event.
+- An export of all cameras no longer loses a clip when one camera's file ends before the chosen start: that camera is black and the others are shown.
+- Exports with a separate file for each camera stay in step when one camera's clip is shorter than the others.
+- A camera file that was deleted while the day was open no longer stops the whole export: it is left out with a note.
+- Cancelling an export just as it finishes shows the finished video instead of 'Cancelled'.
+- "Delete this day" and "Delete through this date" no longer move a recording that runs past midnight into the next day; it stays until you delete through the day it ends on.
+- CAN logs recorded in the hour that repeats when the clocks go back are no longer deleted as "not linked to footage".
+- Changing a vehicle's NAS share or password now always switches to the new one, even while a clip is playing; the old NAS could stay connected and be used as if it were the new one.
+- A completely full disk or NAS no longer stops you, or the cleanup, from emptying the Recycle Bin.
+- If a drive inside a vehicle's footage folder is gone for good, you can now say so on the Footage page and new clips show up again.
+- Testing an SMB connection can no longer make later scans wait for the test share.
+- A removed vehicle's cleanup rule no longer comes back on a new vehicle with the same name.
+- Adding the same footage again under another vehicle name keeps its protected recordings and its Recycle Bin.
+- Days until full now counts every car that records to the same disk.
+- Recordings you restore are protected when a cleanup policy would otherwise move them straight back to the Recycle Bin.
+- Turning a cleanup policy off or changing it while it runs now sticks, and the run stops.
+- A Recycle Bin folder that cannot be read for a moment is never removed.
+- Protect now says so when the recordings on the page have changed, instead of claiming they are protected.
+- A cleanup policy you turn on or change now first runs at its set time, not within a minute.
+- A clip that was still being copied when the Encoder found it is now converted using its real size.
+- When a vehicle's share drops during a conversion, the job pauses and carries on when the share is back, instead of failing the clips in the queue.
+- Converting to a separate folder a second time skips the clips that are already there instead of encoding them again and failing.
+- Converting to a separate folder now also copies clips that are already H.265 or AV1, so none are missing from it.
+- After a restart, every vehicle's interrupted conversion carries on at once instead of one waiting for another to finish.
+- Retry failed no longer runs the next part of a large conversion a second time.
+- When only nodes convert and a node cannot be reached, clips wait for it instead of all failing.
+- A node that was offline when a conversion started or the server restarted is used again once it is back.
+- A node can no longer be benchmarked while it is converting clips for this server, and the page says why.
+- The live speed keeps showing while the first clip is being checked or saved.
+- A conversion can no longer be started, resumed or retried while an Encoder benchmark is running.
+- A conversion you started that was paused outside the chosen hours now resumes when the hours start again, however long its last clips took to finish.
+- An automatic conversion you paused by hand no longer starts again by itself when devices move between vehicles or a helper server comes back.
+- After a power cut just as the hours end, an automatic conversion no longer runs on outside its hours, and one you resume yourself outside the hours keeps running.
+- Moving footage to the Recycle Bin or deleting it no longer marks the day as only partly archived.
+- Minutes that have all their cameras in either Recent clips or a Saved or Sentry event are no longer reported as missing a camera.
+- Signing in works again on the Sentry interface when the post-quantum certificate is turned on.
+- A wrong name in TLS_HOSTNAMES, or your own certificate file that cannot be read, no longer keeps the server restarting: it starts with the built-in certificate and says why in the logs.
+- Turning off two-step sign-in away from home is now refused when the security rules would sign you out at once.
+- Saving security rules that would put your own connection outside the home network and lock you out is now refused with an explanation.
+- User names can be typed with a capital first letter or a stray space, as phone keyboards do, and still sign in.
+- "Make one now" keeps a separate database copy instead of replacing today's automatic one.
+- Pressing Unban no longer discards security settings you have not saved yet.
+- The Automatic conversion switch in Home Assistant now really turns automatic conversion off, and on again for the same vehicles.
+- Dismissed alerts about an offline, read-only or nearly full share no longer come back every 30 seconds; they return only when the problem gets worse or happens again.
+- The startup health alert and the amber bar clear by themselves once the problem is gone, for example when the NAS comes back after a power cut.
+- A warning you already read shows as unread again when it turns critical, and Home Assistant is told about it.
+- A newer update shows as unread again even if you had read the notice about the one before.
+- Alerts raised while Home Assistant's MQTT broker was unreachable are sent once it is back.
+- Car sensors in Home Assistant no longer disappear when a value is missing for a few minutes.
+- Server alerts such as a hot CPU clear by themselves after a conversion, without the Server page open.
+- Removing a vehicle also removes its open alerts, and alerts left by vehicles removed earlier are cleaned up.
+- The Recycle Bin page now says when your cleanup policy deletes items for good, instead of always saying nothing is deleted by itself.
+- Run now on the Policies page tells you when it will also delete old Recycle Bin items for good, and it now runs even when that is all there is to do.
+- Recycle Bin: after switching vehicle, Empty can no longer show one car's list and delete the other car's.
+- Switching vehicle while a page is still loading is no longer ignored in Horizon, Flux and Aurora.
+- Original interface: a slow page no longer draws itself over the page you moved on to.
+- Aurora Footage: an older day stays selected after a reload or a live update, instead of jumping to the newest day.
+- Aurora Footage: pressing Older days twice no longer repeats days or skips the next ones.
+- Horizon and Flux Footage: an Older days button now reaches days past the newest 100.
 
 ## Build 186: A changelog per build
 

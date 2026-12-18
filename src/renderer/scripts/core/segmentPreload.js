@@ -89,12 +89,13 @@ export function preloadNeedsWait(video) {
  * The file each shown video element plays for one segment: in the
  * multi-camera grid one per slot of the layout (custom camera order applied),
  * else the selected camera. The master is the master camera's slot, or the
- * first slot with a file when that camera has none in this segment.
+ * first slot with a file when that camera has none in this segment, or only
+ * one that did not load (isBad: a damaged or empty file).
  * @param {{filesByCamera: Map}} group - The segment's clip group
- * @param {{multiEnabled: boolean, slots: {slot: string, camera: string}[], masterCamera?: string, selectedCamera?: string}} view
+ * @param {{multiEnabled: boolean, slots: {slot: string, camera: string}[], masterCamera?: string, selectedCamera?: string, isBad?: (entry: object) => boolean}} view
  * @returns {{multi: boolean, targets: {slot: string, camera: string, entry: object|null}[], masterSlot: string|null}|null}
  */
-export function planSegment(group, { multiEnabled, slots = [], masterCamera = 'front', selectedCamera = 'front' } = {}) {
+export function planSegment(group, { multiEnabled, slots = [], masterCamera = 'front', selectedCamera = 'front', isBad = () => false } = {}) {
     const files = group?.filesByCamera;
     if (!files) return null;
     if (multiEnabled) {
@@ -106,6 +107,9 @@ export function planSegment(group, { multiEnabled, slots = [], masterCamera = 'f
         let masterDef = slots.find(s => s.camera === masterCamera);
         if (!files.has(masterDef?.camera)) {
             masterDef = slots.find(s => files.has(s.camera)) || masterDef;
+        }
+        if (files.has(masterDef?.camera) && isBad(files.get(masterDef.camera))) {
+            masterDef = slots.find(s => files.has(s.camera) && !isBad(files.get(s.camera))) || masterDef;
         }
         return { multi: true, targets, masterSlot: masterDef?.slot || null };
     }

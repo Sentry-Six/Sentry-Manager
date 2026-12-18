@@ -6,7 +6,9 @@
 
 use super::ctx::{Level, OpsCtx, ShareStatus, VehicleInfo};
 use super::store::{self, DbResult, Note};
-use serde_json::{json, Value};
+use crate::core::db::level_rank;
+use rusqlite::Connection;
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +24,39 @@ pub const SHARE_GRACE_MS: i64 = 10 * 60 * 1000;
 /// only above these marks.
 const SPACE_CLEAR_LOW: f64 = 0.11;
 const SPACE_CLEAR_CRITICAL: f64 = 0.06;
+
+/// The alerts raised again at every check while their condition holds (the vehicle's id follows
+/// the colon): one dismissed stays away until the condition clears or turns worse.
+const CONDITIONS: [&str; 3] = ["share:", "readonly:", "space:"];
+
+/// A vehicle's other alerts: what the self-check found on its share.
+const VEHICLE_CHECKS: [&str; 4] = ["health:share-", "health:write-", "health:space-", "health:warning-"];
+
+/// { key: level } of the dismissed alerts whose condition still holds (the settings table).
+const DISMISSED: &str = "notify-dismissed";
+
+fn is_condition(key: &str) -> bool {
+    CONDITIONS.iter().any(|p| key.starts_with(p))
+}
+
+fn dismissed(db: &Connection) -> DbResult<Map<String, Value>> {
+    Ok(match store::get(db, DISMISSED)? {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    })
+}
+
+/// The condition of `key` is over (or worse than what was dismissed): it may be raised again.
+fn forget_dismissed(db: &Connection, key: &str) -> DbResult<()> {
+    if !is_condition(key) {
+        return Ok(());
+    }
+    let mut m = dismissed(db)?;
+    if m.shift_remove(key).is_some() {
+        store::set(db, DISMISSED, &Value::Object(m))?;
+    }
+    Ok(())
+}
 
 struct Down {
     since: i64,
@@ -52,29 +87,107 @@ impl Notes {
         Arc::new(Notes { ctx, share_grace_ms, share_down: Mutex::new(HashMap::new()), generation: Mutex::new(0) })
     }
 
-    /// A notification, unless its kind is muted (then None; it is still logged by the caller).
+    /// A notification, unless its kind is muted, or it was dismissed and nothing got worse since
+    /// (then None; it is still logged by the caller).
     pub fn raise(&self, n: &Note) -> DbResult<Option<i64>> {
         if muted(&*self.ctx)?.iter().any(|k| *k == n.kind) {
             return Ok(None);
         }
-        let (id, changed) = store::notify(&self.ctx.db(), n)?;
+        let (id, changed) = {
+            let db = self.ctx.db();
+            if let Some(key) = n.dedupe_key.as_deref().filter(|k| is_condition(k)) {
+                let was = dismissed(&db)?.get(key).and_then(Value::as_str).map(String::from);
+                if was.as_deref().is_some_and(|l| level_rank(l) >= level_rank(&n.level)) {
+                    return Ok(None);
+                }
+                if was.is_some() {
+                    forget_dismissed(&db, key)?;
+                }
+            }
+            store::notify(&db, n)?
+        };
         if changed {
             self.ctx.announce("notifications");
         }
         Ok(Some(id))
     }
 
+    /// As raise, but an open one that says something else (a newer build) is closed first, so the
+    /// new one is unread again.
+    pub fn raise_anew(&self, n: &Note) -> DbResult<Option<i64>> {
+        if let Some(key) = &n.dedupe_key {
+            let db = self.ctx.db();
+            if store::open_message(&db, key)?.is_some_and(|m| Some(&m) != n.message.as_ref()) {
+                store::resolve(&db, key)?;
+            }
+        }
+        self.raise(n)
+    }
+
     /// (announced even when nothing was open, as the live-update contract has it)
     pub fn resolve(&self, key: &str) -> DbResult<()> {
-        store::resolve(&self.ctx.db(), key)?;
+        {
+            let db = self.ctx.db();
+            store::resolve(&db, key)?;
+            forget_dismissed(&db, key)?;
+        }
         self.ctx.announce("notifications");
         Ok(())
     }
 
+    /// Closes the open ones under `prefix` whose key is not in `keep`.
+    pub fn resolve_others(&self, prefix: &str, keep: &[String]) -> DbResult<()> {
+        let open = store::open_keys(&self.ctx.read_db(), prefix)?;
+        open.iter().filter(|k| !keep.contains(k)).try_for_each(|k| self.resolve(k))
+    }
+
     pub fn dismiss(&self, id: f64) -> DbResult<()> {
-        store::resolve_id(&self.ctx.db(), id)?;
+        {
+            let db = self.ctx.db();
+            let open = store::open_key(&db, id)?;
+            store::resolve_id(&db, id)?;
+            if let Some((key, level)) = open.filter(|(k, _)| is_condition(k)) {
+                let mut m = dismissed(&db)?;
+                m.insert(key, json!(level));
+                store::set(&db, DISMISSED, &Value::Object(m))?;
+            }
+        }
         self.ctx.announce("notifications");
         Ok(())
+    }
+
+    /// A vehicle was removed: its alerts go, and an offline alert still waiting for its grace
+    /// time is never raised.
+    pub fn forget_vehicle(&self, id: &str) -> DbResult<()> {
+        self.share_down.lock().unwrap().remove(id);
+        {
+            let db = self.ctx.db();
+            for prefix in CONDITIONS.iter().chain(&VEHICLE_CHECKS) {
+                let key = format!("{prefix}{id}");
+                store::resolve(&db, &key)?;
+                forget_dismissed(&db, &key)?;
+            }
+        }
+        self.ctx.announce("notifications");
+        Ok(())
+    }
+
+    /// The alerts left open by vehicles that are not among `ids` any more (removed before
+    /// forget_vehicle was there).
+    pub fn forget_missing(&self, ids: &[String]) -> DbResult<()> {
+        let mut gone: Vec<String> = Vec::new();
+        {
+            let db = self.ctx.read_db();
+            for prefix in CONDITIONS {
+                for key in store::open_keys(&db, prefix)? {
+                    let id = key[prefix.len()..].to_string();
+                    if !ids.contains(&id) && !gone.contains(&id) {
+                        gone.push(id);
+                    }
+                }
+            }
+        }
+        gone.iter().try_for_each(|id| self.forget_vehicle(id))
     }
 
     pub fn mark_read(&self, ids: &[f64]) -> DbResult<()> {
@@ -185,7 +298,15 @@ impl Notes {
             let pct = super::js::to_fixed(ratio * 100.0, 1);
             // (an alert open stays open until there is clearly more room again: free space that
             // hovers around a mark never opens a new unread alert on every crossing)
-            let open = store::open_level(&self.ctx.read_db(), &space_key)?;
+            // (one dismissed counts as open: its marks stay the same)
+            let open = {
+                let db = self.ctx.read_db();
+                let mut level = store::open_level(&db, &space_key)?;
+                if level.is_none() {
+                    level = dismissed(&db)?.get(&space_key).and_then(Value::as_str).map(String::from);
+                }
+                level
+            };
             let critical = ratio < 0.05 || (open.as_deref() == Some("critical") && ratio < SPACE_CLEAR_CRITICAL);
             let low = ratio < 0.1 || (open.is_some() && ratio < SPACE_CLEAR_LOW);
             if critical {
@@ -267,6 +388,108 @@ mod tests {
         assert!(open(&notes).is_empty(), "cleared above 11%");
         notes.sync_share(&v, Some(&at(105.0))).unwrap();
         assert!(open(&notes).is_empty(), "between the marks nothing opens");
+    }
+
+    fn car() -> VehicleInfo {
+        VehicleInfo { id: "car".into(), name: "Car".into(), ..Default::default() }
+    }
+
+    fn free(pct: f64) -> ShareStatus {
+        ShareStatus { healthy: true, writable: Some(true), free_bytes: Some(pct), total_bytes: Some(100.0), ..Default::default() }
+    }
+
+    fn rows(notes: &Notes, open: bool) -> usize {
+        notes.list(open, None).unwrap().len()
+    }
+
+    fn dismiss_all(notes: &Notes) {
+        for n in notes.list(true, None).unwrap() {
+            notes.dismiss(n["id"].as_f64().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_dismissed_share_alert_stays_away_until_its_condition_clears_or_worsens() {
+        let ctx = FakeCtx::new();
+        let notes = Notes::with_grace(ctx.clone(), 0);
+        let v = car();
+        // mounted read-only
+        let ro = ShareStatus { healthy: true, read_only: true, writable: Some(false), ..Default::default() };
+        notes.sync_share(&v, Some(&ro)).unwrap();
+        dismiss_all(&notes);
+        for _ in 0..3 {
+            notes.sync_share(&v, Some(&ro)).unwrap();
+        }
+        assert_eq!((rows(&notes, true), rows(&notes, false)), (0, 1), "not raised again at each check");
+        // (a restart keeps it)
+        let notes = Notes::with_grace(ctx.clone(), 0);
+        notes.sync_share(&v, Some(&ro)).unwrap();
+        assert_eq!(rows(&notes, false), 1);
+        // low on space: dismissed, then almost full is news
+        notes.sync_share(&v, Some(&free(8.0))).unwrap();
+        dismiss_all(&notes);
+        for pct in [8.0, 10.5, 9.0] {
+            notes.sync_share(&v, Some(&free(pct))).unwrap();
+        }
+        assert_eq!((rows(&notes, true), rows(&notes, false)), (0, 2));
+        notes.sync_share(&v, Some(&free(4.0))).unwrap();
+        assert_eq!(notes.list(true, None).unwrap()[0]["level"], "critical");
+        dismiss_all(&notes);
+        notes.sync_share(&v, Some(&free(4.0))).unwrap();
+        assert_eq!((rows(&notes, true), rows(&notes, false)), (0, 3));
+        // cleared, then low again: a new one
+        notes.sync_share(&v, Some(&free(50.0))).unwrap();
+        notes.sync_share(&v, Some(&free(8.0))).unwrap();
+        assert_eq!((rows(&notes, true), rows(&notes, false)), (1, 4));
+        // offline: dismissed, back up, down again
+        let down = ShareStatus::default();
+        notes.sync_share(&v, Some(&down)).unwrap();
+        dismiss_all(&notes);
+        notes.sync_share(&v, Some(&down)).unwrap();
+        assert_eq!(rows(&notes, true), 0);
+        notes.sync_share(&v, Some(&ShareStatus { healthy: true, ..Default::default() })).unwrap();
+        notes.sync_share(&v, Some(&down)).unwrap();
+        assert_eq!(rows(&notes, true), 1);
+    }
+
+    #[test]
+    fn a_read_warning_that_turns_critical_is_unread_again() {
+        let notes = Notes::with_grace(FakeCtx::new(), 0);
+        let one = || notes.list(true, None).unwrap()[0].clone();
+        notes.sync_share(&car(), Some(&free(8.0))).unwrap();
+        let first = one()["id"].as_i64().unwrap();
+        notes.mark_read(&[first as f64]).unwrap();
+        notes.sync_share(&car(), Some(&free(4.0))).unwrap();
+        let worse = one();
+        assert_eq!((rows(&notes, true), &worse["level"], &worse["readAt"]), (1, &json!("critical"), &Value::Null));
+        assert!(worse["id"].as_i64().unwrap() > first);
+        notes.mark_read(&[worse["id"].as_f64().unwrap()]).unwrap();
+        notes.sync_share(&car(), Some(&free(4.1))).unwrap();
+        assert!(one()["id"] == worse["id"] && one()["readAt"].is_i64(), "only its text changed");
+        notes.sync_share(&car(), Some(&free(7.0))).unwrap();
+        assert!(one()["level"] == "warning" && one()["readAt"].is_i64(), "better is no news");
+    }
+
+    #[test]
+    fn a_removed_vehicle_takes_its_alerts_with_it() {
+        let notes = Notes::with_grace(FakeCtx::new(), 150);
+        notes.sync_share(&car(), Some(&ShareStatus::default())).unwrap();
+        notes.forget_vehicle("car").unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(rows(&notes, false), 0, "the offline alert waiting for its time never comes");
+        for id in ["car", "two"] {
+            for p in CONDITIONS.iter().chain(&VEHICLE_CHECKS) {
+                notes.raise(&Note::new("share", "warning", "x").key(format!("{p}{id}"))).unwrap();
+            }
+        }
+        let open = || notes.list(true, None).unwrap().iter().map(|n| n["dedupeKey"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        notes.forget_vehicle("car").unwrap();
+        let left = open();
+        assert!(left.len() == 7 && left.iter().all(|k| k.ends_with("two")), "{left:?}");
+        // left over from before: closed at the start
+        notes.raise(&Note::new("storage", "warning", "Gone").key("space:gone")).unwrap();
+        notes.forget_missing(&["two".to_string()]).unwrap();
+        assert_eq!(open().len(), 7);
     }
 
     #[test]

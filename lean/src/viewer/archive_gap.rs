@@ -395,6 +395,11 @@ pub fn analyze(files: &Files, inp: &Input) -> Analysis {
     let mut starts: Vec<f64> = clips.iter().map(|c| c.s).collect();
     starts.sort_by(|a, b| a.partial_cmp(b).unwrap());
     starts.dedup();
+    // and with the clips the owner moved to the Recycle Bin or deleted: those minutes were archived
+    let mut archived = starts.clone();
+    archived.extend(inp.binned.iter().chain(&inp.deleted).flatten().filter_map(|rel| stamp_sec(basename(rel))));
+    archived.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    archived.dedup();
     let newest_recent = clips.iter().filter(|c| c.recent).map(|c| c.s).reduce(f64::max);
     let newest_other = clips.iter().filter(|c| !c.recent).map(|c| c.s).reduce(f64::max);
     let ever_recent = match newest_recent {
@@ -454,7 +459,7 @@ pub fn analyze(files: &Files, inp: &Input) -> Analysis {
         let mut per_day: Vec<(String, Vec<i64>)> = Vec::new();
         for m in sorted(what.keys().copied()) {
             let mf = m as f64;
-            if !in_window(mf) || covered(&starts, mf + 30.0) {
+            if !in_window(mf) || covered(&archived, mf + 30.0) {
                 continue;
             }
             let drive = what[&m];
@@ -541,7 +546,7 @@ pub fn analyze(files: &Files, inp: &Input) -> Analysis {
                 continue;
             }
             let end = c.s + MIN;
-            let next = next_after(&starts, c.s).map(|i| starts[i]);
+            let next = next_after(&archived, c.s).map(|i| archived[i]);
             let end_u = utc_of_wall(c.s, tz, &mut offsets) + MIN;
             let gap = next.map(|n| utc_of_wall(n, tz, &mut offsets) - end_u);
             if gap.is_some_and(|g| g < GAP_S) || now - end < GRACE_S {
@@ -568,7 +573,7 @@ pub fn analyze(files: &Files, inp: &Input) -> Analysis {
             while i < lost {
                 let m = wall_sec((end_u + i * MIN) * 1000.0, tz);
                 i += 1.0;
-                if day_of_sec(m) != day || covered(&starts, m + 30.0) {
+                if day_of_sec(m) != day || covered(&archived, m + 30.0) {
                     continue;
                 }
                 d.missing.insert(m as i64);
@@ -589,6 +594,14 @@ pub fn analyze(files: &Files, inp: &Input) -> Analysis {
         }
         e.2 = e.2.max(c.arrival.unwrap_or(0.0));
     }
+    // (a camera missing from one folder may be on the share in another: the same minute is kept in
+    // RecentClips and in an event)
+    let mut cams_at: HashMap<i64, HashSet<&str>> = HashMap::new();
+    for c in &clips {
+        if let Some(cam) = c.camera {
+            cams_at.entry(c.s as i64).or_default().insert(cam);
+        }
+    }
     for m in by_dir.values() {
         let list: Vec<&(f64, Vec<String>, f64)> = m.values().collect();
         for i in 0..list.len() {
@@ -606,7 +619,7 @@ pub fn analyze(files: &Files, inp: &Input) -> Analysis {
             if refs.is_empty() {
                 continue;
             }
-            let mut lacking: Vec<String> = refs[0].1.iter().filter(|cam| !e.1.contains(cam) && refs.iter().all(|r| r.1.contains(cam))).cloned().collect();
+            let mut lacking: Vec<String> = refs[0].1.iter().filter(|cam| !e.1.contains(cam) && refs.iter().all(|r| r.1.contains(cam)) && !cams_at.get(&(e.0 as i64)).is_some_and(|at| at.contains(cam.as_str()))).cloned().collect();
             if lacking.is_empty() {
                 continue;
             }
@@ -1664,6 +1677,75 @@ mod tests {
         assert_eq!(res.signals["speed"], json!(true));
         assert_eq!(res.signals["recent"], json!(true));
         assert!(res.stalled.is_null());
+    }
+
+    #[test]
+    fn footage_the_owner_deleted_is_not_missing_from_the_archive() {
+        let now = js::utc_seconds(2026, 11, 10, 12, 0, 0) * 1000.0;
+        let day = "2026-11-10";
+        let rel = |h: i64, m: i64| format!("TeslaCam/RecentClips/{day}_{h:02}-{m:02}-00-front.mp4");
+        let newer = rel(8, 0);
+        let fs = files(&[(newer.as_str(), "front", js::utc_seconds(2026, 11, 10, 8, 2, 0) * 1000.0)]);
+        let driving: Vec<f64> = (0..30).map(|m| js::utc_seconds(2026, 11, 10, 5, m, 0)).collect();
+        let gone: Vec<String> = (0..30).map(|m| rel(5, m)).collect();
+        let list = || {
+            let t = |h: i64| js::utc_seconds(2026, 11, 10, h, 0, 0);
+            let mut cf = crate::can::sentry_usb::CarFiles { first_seen_unix: Some(t(0)), last_seen_unix: Some(t(11)), ..Default::default() };
+            for r in &gone {
+                let clip = crate::can::sentry_usb::CarClip { path: r.clone(), kind: "RecentClips", event: None, name: basename(r).to_string(), size: 100.0, mtime_unix: t(5), first_seen_unix: t(5), last_seen_unix: t(6) };
+                cf.clips.insert(r.clone(), clip);
+            }
+            CarFilesIn { list: Some(Arc::new(cf)), error: None, file_unix: t(11), archived_unix: Some(t(11)) }
+        };
+        let run = |binned: Option<Vec<String>>, deleted: Option<Vec<String>>, car_files: Option<CarFilesIn>| {
+            analyze(&fs, &Input { now_ms: now, tz: "UTC", can_driving: Some(driving.clone()), binned, deleted, car_files, ..Default::default() })
+        };
+        assert_eq!(run(None, None, None).days[day]["missingMinutes"], json!(30), "never archived: missing");
+        for car_files in [None, Some(list())] {
+            let binned = run(Some(gone.clone()), None, car_files.clone());
+            assert!(binned.days.get(day).is_none(), "{:?}", binned.days.get(day));
+            let deleted = run(None, Some(gone.clone()), car_files);
+            assert!(deleted.days.get(day).is_none(), "{:?}", deleted.days.get(day));
+        }
+        // a drive that goes on in the Recycle Bin was not cut off
+        let (first, last) = (rel(6, 0), rel(6, 30));
+        let at = js::utc_seconds(2026, 11, 10, 6, 2, 0) * 1000.0;
+        let fs = files(&[(first.as_str(), "front", at), (last.as_str(), "front", at + 1_800_000.0)]);
+        let speeds = HashMap::from([(first.clone(), vec![json!(20); 60]), (last.clone(), vec![json!(20); 60])]);
+        let binned: Vec<String> = (1..30).map(|m| rel(6, m)).collect();
+        let cut = analyze(&fs, &Input { now_ms: now, tz: "UTC", speeds: speeds.clone(), ..Default::default() });
+        assert_eq!(cut.days[day]["missingMinutes"], json!(29));
+        let kept = analyze(&fs, &Input { now_ms: now, tz: "UTC", speeds, binned: Some(binned), ..Default::default() });
+        assert!(kept.days.get(day).is_none(), "{:?}", kept.days.get(day));
+    }
+
+    #[test]
+    fn a_camera_that_is_in_another_folder_is_not_missing() {
+        let now = js::utc_seconds(2026, 11, 10, 12, 0, 0) * 1000.0;
+        let day = "2026-11-10";
+        let run = |recent_lacks_too: bool| {
+            let mut list: Vec<(String, &str, f64)> = Vec::new();
+            for m in 0..4 {
+                for cam in ["front", "back", "left_repeater", "right_repeater"] {
+                    let name = format!("{day}_05-{m:02}-00-{cam}.mp4");
+                    let arrival = js::utc_seconds(2026, 11, 10, 5, m, 0) * 1000.0 + 120_000.0;
+                    let lacks = cam == "back" && (m == 1 || m == 3);
+                    if !(lacks && recent_lacks_too) {
+                        list.push((format!("TeslaCam/RecentClips/{name}"), cam, arrival));
+                    }
+                    if !lacks {
+                        list.push((format!("TeslaCam/SavedClips/{day}_05-04-00/{name}"), cam, arrival));
+                    }
+                }
+            }
+            let refs: Vec<(&str, &str, f64)> = list.iter().map(|(a, b, c)| (a.as_str(), *b, *c)).collect();
+            analyze(&files(&refs), &Input { now_ms: now, tz: "UTC", ..Default::default() })
+        };
+        let whole = run(false);
+        assert!(whole.days.get(day).is_none(), "{:?}", whole.days.get(day));
+        let partial = run(true);
+        assert_eq!(partial.days[day]["state"], json!("partial"));
+        assert_eq!(partial.days[day]["partial"][0]["lacking"], json!(["back"]));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 // Per car (Encoding per vehicle) is its sub-tab (Policies | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
+import { emptyLine, ranText } from '/web/cleanupNotes.js';
 import perCar from './vehicles.js';
 import { $, esc, icon, api, current, vehiclePicker, bytes, plural, whenFull, toast, confirmDialog, empty } from '../core.js';
 
@@ -70,10 +71,13 @@ const retention = {
       try {
         const saved = await api(url, { method: 'PUT', body: read() });
         note(saved);
-        if (!saved.preview.recordings) { toast('Nothing to move right now.'); return; }
-        if (!(await confirmDialog({ title: 'Run the policy now?', body: `<p>${plural(saved.preview.recordings, 'recording')} (${bytes(saved.preview.bytes)}) move to the Recycle Bin. You can restore them from there.</p>`, ok: 'Run now' }))) return;
+        // (a run with nothing to move still empties the Recycle Bin of old items, when set to)
+        const n = saved.preview.recordings;
+        const bin = Number(saved.policy.binDays) || 0;
+        if (!n && !bin) { toast('Nothing to move right now.'); return; }
+        if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (${bytes(saved.preview.bytes)}) move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}`, ok: 'Run now', danger: bin > 0 }))) return;
         const out = await api(`${url}/run`, { body: {} });
-        toast(`${plural(out.moved?.length ?? out.moved ?? 0, 'recording')} moved to the Recycle Bin.`);
+        toast(ranText(out.moved?.length ?? out.moved, bin));
         await load(false);
       } catch (err) { toast(err.message, 'bad'); }
     });

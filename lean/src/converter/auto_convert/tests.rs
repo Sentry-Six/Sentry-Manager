@@ -556,3 +556,195 @@ fn damaged_saved_files_are_put_aside_and_the_start_goes_on() {
     auto.configure(&json!({ "enabled": true, "intervalMinutes": 60, "window": null, "config": give_up_config(d.path()) })).unwrap();
     assert_eq!(auto.read_json(SETTINGS_FILE).unwrap()["enabled"], json!(true), "saved again as usual");
 }
+
+/// Automatic conversion with an hour window (22 to 6), and the hour it is now.
+fn with_hours(dir: &Path) -> (Arc<Auto>, Arc<FakeService>, Arc<std::sync::atomic::AtomicI64>) {
+    let hour = Arc::new(std::sync::atomic::AtomicI64::new(12));
+    let h = hour.clone();
+    let (auto, s) = in_place(dir, vec![], Default::default(), |o| o.hour_of = Arc::new(move |_| h.load(Ordering::SeqCst)));
+    (auto, s, hour)
+}
+
+fn hours(extra: Value) -> Value {
+    let mut v = shared(extra);
+    v["window"] = json!({ "startHour": 22, "endHour": 6 });
+    v["holdManual"] = json!(true);
+    v
+}
+
+fn add_job(s: &FakeService, id: &str, state: &str, config: Value) {
+    s.jobs.lock().unwrap().insert(id.into(), json!({ "id": id, "state": state, "config": config, "items": [] }));
+}
+
+#[test]
+fn a_job_of_the_owners_held_outside_the_hours_resumes_however_long_its_pause_takes() {
+    let d = tempdir().unwrap();
+    let (auto, s, hour) = with_hours(d.path());
+    add_job(&s, "m1", "encoding", json!({ "sourceRoot": "/manual" }));
+    auto.configure(&hours(json!({ "enabled": false }))).unwrap();
+    wait_ticks(&auto);
+    // its clips in hand take longer than a tick: still encoding, the pause pending
+    auto.tick();
+    assert_eq!(auto.get_state()["status"]["heldManual"], json!(["m1"]));
+    s.set("m1", |j| j["state"] = json!("paused"));
+    auto.tick();
+    assert_eq!(*s.paused.lock().unwrap(), vec!["m1"]);
+    assert!(s.resumed.lock().unwrap().is_empty());
+    hour.store(23, Ordering::SeqCst);
+    auto.tick();
+    auto.tick();
+    assert_eq!(*s.resumed.lock().unwrap(), vec!["m1"]);
+    // one the owner resumes meanwhile is neither paused again nor resumed
+    hour.store(12, Ordering::SeqCst);
+    add_job(&s, "m2", "encoding", json!({ "sourceRoot": "/manual" }));
+    auto.tick();
+    auto.owner_resumed("m2");
+    auto.tick();
+    hour.store(23, Ordering::SeqCst);
+    auto.tick();
+    assert_eq!(*s.paused.lock().unwrap(), vec!["m1", "m2"]);
+    assert_eq!(*s.resumed.lock().unwrap(), vec!["m1"]);
+}
+
+#[test]
+fn a_held_job_an_earlier_version_lost_is_held_again_at_the_start() {
+    let d = tempdir().unwrap();
+    let (auto, s, hour) = with_hours(d.path());
+    std::fs::write(d.path().join(SETTINGS_FILE), hours(json!({ "configs": [] })).to_string()).unwrap();
+    std::fs::write(d.path().join(STATE_FILE), json!({ "heldManual": [], "handledManual": ["m1", "m2", "m3"], "ownerResumedJobIds": ["m2"] }).to_string()).unwrap();
+    for (id, state) in [("m1", "paused"), ("m2", "paused"), ("m3", "encoding")] {
+        add_job(&s, id, state, json!({ "sourceRoot": "/manual" }));
+    }
+    auto.start();
+    assert_eq!(auto.get_state()["status"]["heldManual"], json!(["m1"]), "not the one the owner resumed and then paused");
+    hour.store(23, Ordering::SeqCst);
+    auto.tick();
+    assert_eq!(*s.resumed.lock().unwrap(), vec!["m1"]);
+    assert!(s.paused.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_pause_for_the_hours_lost_to_a_power_cut_is_asked_again_and_the_owners_resume_stands() {
+    let d = tempdir().unwrap();
+    let (auto, s, hour) = with_hours(d.path());
+    let c = give_up_config(d.path());
+    std::fs::write(d.path().join(SETTINGS_FILE), hours(json!({ "configs": [c] })).to_string()).unwrap();
+    std::fs::write(d.path().join(STATE_FILE), json!({ "pausedForWindowJobIds": ["job-1"] }).to_string()).unwrap();
+    add_job(&s, "job-1", "paused", c);
+    s.set("job-1", |j| j["recovery"] = json!({ "fromState": "encoding", "action": "retry" }));
+    auto.start();
+    assert!(s.paused.lock().unwrap().is_empty());
+    // recovery went on with the job
+    s.set("job-1", |j| j["state"] = json!("encoding"));
+    auto.tick();
+    assert_eq!(s.paused.lock().unwrap().len(), 1);
+    assert_eq!(auto.get_state()["status"]["pausedForWindow"], true);
+    hour.store(23, Ordering::SeqCst);
+    auto.tick();
+    auto.tick();
+    assert_eq!(s.resumed.lock().unwrap().len(), 1);
+    // the hours end again, and the owner resumes it: it runs until the hours start
+    hour.store(12, Ordering::SeqCst);
+    auto.tick();
+    assert_eq!(s.paused.lock().unwrap().len(), 2);
+    auto.owner_resumed("job-1");
+    auto.tick();
+    assert_eq!(s.paused.lock().unwrap().len(), 2, "not paused again");
+    assert_eq!(auto.get_state()["status"]["pausedForWindow"], false);
+    assert_eq!(auto.read_json(STATE_FILE).unwrap()["ownerResumedJobIds"], json!(["job-1"]));
+    hour.store(23, Ordering::SeqCst);
+    auto.tick();
+    assert_eq!(auto.read_json(STATE_FILE).unwrap().get("ownerResumedJobIds"), None);
+    hour.store(12, Ordering::SeqCst);
+    auto.tick();
+    assert_eq!(s.paused.lock().unwrap().len(), 3, "paused as usual the next time the hours end");
+}
+
+#[test]
+fn an_automatic_job_the_owner_paused_stays_paused_when_its_devices_come_back() {
+    const NODE: &str = "node:abcdefabcdef@cpu";
+    for by_owner in [true, false] {
+        let d = tempdir().unwrap();
+        let s = Arc::new(FakeService::default());
+        let clips = Arc::new(Mutex::new(HashMap::from([("/cars/a".to_string(), 2)])));
+        let online = Arc::new(AtomicBool::new(true));
+        let on = online.clone();
+        let mut o = opts(s.clone(), scanner_of(clips, Default::default()), d.path());
+        o.devices = Some(Arc::new(move || Ok(vec![json!({ "id": NODE, "kind": "node", "online": on.load(Ordering::SeqCst), "slots": 3, "isDefault": true })])));
+        let auto = Auto::new(o);
+        auto.configure(&shared(json!({ "enabled": true, "config": pcar("a", json!([{ "device": NODE, "concurrency": 2 }])) }))).unwrap();
+        wait_ticks(&auto);
+        auto.tick();
+        assert_eq!(s.started().len(), 1);
+        if by_owner {
+            s.set("job-1", |j| j["state"] = json!("paused"));
+        }
+        online.store(false, Ordering::SeqCst);
+        auto.tick();
+        online.store(true, Ordering::SeqCst);
+        auto.tick();
+        let want: Vec<String> = if by_owner { vec![] } else { vec!["job-1".into()] };
+        assert_eq!(*s.paused.lock().unwrap(), want);
+        assert_eq!(*s.resumed.lock().unwrap(), want);
+    }
+}
+
+#[test]
+fn an_owners_pause_still_pending_or_pressed_while_the_devices_are_away_is_kept() {
+    const NODE: &str = "node:abcdefabcdef@cpu";
+    for while_away in [false, true] {
+        let d = tempdir().unwrap();
+        let s = Arc::new(FakeService::default());
+        let clips = Arc::new(Mutex::new(HashMap::from([("/cars/a".to_string(), 2)])));
+        let online = Arc::new(AtomicBool::new(true));
+        let on = online.clone();
+        let mut o = opts(s.clone(), scanner_of(clips, Default::default()), d.path());
+        o.devices = Some(Arc::new(move || Ok(vec![json!({ "id": NODE, "kind": "node", "online": on.load(Ordering::SeqCst), "slots": 3, "isDefault": true })])));
+        let auto = Auto::new(o);
+        auto.configure(&shared(json!({ "enabled": true, "config": pcar("a", json!([{ "device": NODE, "concurrency": 2 }])) }))).unwrap();
+        wait_ticks(&auto);
+        auto.tick();
+        assert_eq!(s.started().len(), 1);
+        // (the clips in hand go on: the job never says "paused" here)
+        if !while_away {
+            auto.owner_paused("job-1");
+        }
+        online.store(false, Ordering::SeqCst);
+        auto.tick();
+        if while_away {
+            auto.owner_paused("job-1");
+            assert_eq!(auto.read_json(STATE_FILE).unwrap()["pausedForDevicesJobIds"], json!([]));
+            auto.tick();
+        }
+        online.store(true, Ordering::SeqCst);
+        auto.tick();
+        assert_eq!(s.paused.lock().unwrap().len(), usize::from(while_away));
+        assert!(s.resumed.lock().unwrap().is_empty(), "only the owner resumes it");
+        // once the owner resumed it, its devices going away pause it, and coming back resume it
+        auto.owner_resumed("job-1");
+        online.store(false, Ordering::SeqCst);
+        auto.tick();
+        online.store(true, Ordering::SeqCst);
+        auto.tick();
+        assert_eq!(*s.resumed.lock().unwrap(), vec!["job-1"]);
+    }
+}
+
+#[test]
+fn an_owners_pause_still_pending_when_the_hours_end_is_not_resumed_when_they_start() {
+    let d = tempdir().unwrap();
+    let (auto, s, hour) = with_hours(d.path());
+    let c = give_up_config(d.path());
+    std::fs::write(d.path().join(SETTINGS_FILE), hours(json!({ "configs": [c] })).to_string()).unwrap();
+    add_job(&s, "job-1", "encoding", c);
+    hour.store(23, Ordering::SeqCst);
+    auto.start();
+    auto.owner_paused("job-1");
+    hour.store(12, Ordering::SeqCst);
+    auto.tick();
+    s.set("job-1", |j| j["state"] = json!("paused"));
+    auto.tick();
+    hour.store(23, Ordering::SeqCst);
+    auto.tick();
+    assert!(s.paused.lock().unwrap().is_empty() && s.resumed.lock().unwrap().is_empty());
+}

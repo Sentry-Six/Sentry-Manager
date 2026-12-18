@@ -1,6 +1,7 @@
 // Jobs: scans, conversions, Recycle Bin moves and policy runs.
 import { esc, api, state, current, dur, isoish, energy, watts, money, plural, icon, toast, confirmDialog, busy, fin, debounce, liveDraw } from '../core.js';
 import { seg, wireSeg, chip, empty } from '../ui.js';
+import { jobDownloads } from '/web/exportPanel.js';
 
 const TONE = { done: 'green', failed: 'red', running: 'cyan', cancelled: '', interrupted: 'amber' };
 
@@ -10,6 +11,8 @@ export default {
     let text = '';
     let scope = 'vehicle';
     let list = [];
+    let downloads = {}; // finished exports' videos, while they are still on the server
+    let asked = 0; // (a newer load is under way: its answer counts)
     el.innerHTML = `<div class="phead"><div><h1>Jobs</h1><p class="muted small" id="jobs-sub"></p></div>
       <div class="phead-actions"><button class="btn" type="button" id="jobs-clear">Clear finished…</button></div></div>
       <div class="toolbar wrap">${seg('jst', [['all', 'All'], ['running', 'Running'], ['done', 'Done'], ['failed', 'Failed'], ['other', 'Cancelled / interrupted']], 'all', 'Status')}
@@ -18,9 +21,14 @@ export default {
       <div class="card flush"><div class="tscroll"><table class="dtable stack" id="jobs-table"></table></div></div>`;
     const $ = (s) => el.querySelector(s);
     async function load() {
+      const mine = ++asked;
       const v = current();
       const q = scope === 'vehicle' && v ? `?vehicle=${encodeURIComponent(v.id)}` : '';
-      ({ jobs: list } = await api(`/api/jobs${q}`));
+      const { jobs } = await api(`/api/jobs${q}`);
+      const links = await jobDownloads(jobs);
+      if (mine !== asked) return;
+      downloads = links;
+      list = jobs;
       liveDraw(el, draw);
     }
     function draw() {
@@ -34,7 +42,7 @@ export default {
       $('#jobs-table').innerHTML = `<thead><tr><th>job</th><th>status</th><th>details</th><th>started</th><th class="r">took</th>${withEnergy ? '<th class="r">energy</th>' : ''}</tr></thead><tbody>
         ${rows.map((j) => `<tr><td><b>${esc(j.title)}</b><div class="faint small mono">${esc(j.type)} · #${esc(j.id)}</div></td>
           <td>${j.status === 'running' ? `<span class="chip cyan"><i class="spin" aria-hidden="true"></i>running</span>` : chip(j.status, TONE[j.status] || '')}</td>
-          <td class="small wrap">${esc(j.detail || '')}</td><td class="num small nowrap">${esc(isoish(j.startedAt))}</td>
+          <td class="small wrap">${esc(j.detail || '')}${downloads[j.id] ? `<div>${downloads[j.id]}</div>` : ''}</td><td class="num small nowrap">${esc(isoish(j.startedAt))}</td>
           <td class="r num">${j.status === 'interrupted' ? '—' : j.finishedAt ? dur(j.finishedAt - j.startedAt) : dur(Date.now() - j.startedAt)}</td>
           ${withEnergy ? `<td class="r num small">${fin(j.energy?.wh) ? `${energy(j.energy.wh)}${fin(j.energy.avgW) ? ` · ${watts(j.energy.avgW)}` : ''}${fin(j.energy.cost) ? ` · ${money(j.energy.cost, cur)}` : ''}` : ''}</td>` : ''}</tr>`).join('') || `<tr><td colspan="6">${empty(list.length ? 'No job matches.' : 'No jobs yet. Scans, conversions, Recycle Bin moves and policy runs show up here.')}</td></tr>`}</tbody>`;
       $('#jobs-clear').disabled = !list.some((j) => j.status !== 'running');

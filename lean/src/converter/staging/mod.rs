@@ -102,6 +102,9 @@ impl TxError {
     }
 }
 
+/// The check that names the first full read of an original (capture_source).
+const CAPTURE_CHECK: &str = "capture-source";
+
 /// The longest refusal detail kept (in bytes, cut at a character boundary).
 pub const MAX_DETAIL: usize = 600;
 
@@ -1103,7 +1106,15 @@ impl Tx {
             }
             Ok(Inspected::Stable(observed))
         })()
-        .map_err(|e| if e.tx { e } else { refuse(code, check, target, format!("io {}", e.code)) })
+        .map_err(|e| {
+            // (a share that drops while the original is first read: the job waits for it, the clip
+            // did not change)
+            if e.tx || (check == CAPTURE_CHECK && crate::converter::service::tools::is_retryable(&e.code)) {
+                e
+            } else {
+                refuse(code, check, target, format!("io {}", e.code))
+            }
+        })
     }
 
     /// copyExclusive(source, target, { expected, signal, collisionCode, failureCode, hooks..., resume })
@@ -1328,7 +1339,7 @@ impl Tx {
     /// is SOURCE_CHANGED. The swap proves the bytes against this hash again
     /// before the original is touched, and still wants one link.
     pub fn capture_source(&self, source: &str, cancel: Option<&AtomicBool>) -> R<SourceAuthority> {
-        const CHECK: &str = "capture-source";
+        const CHECK: &str = CAPTURE_CHECK;
         let src = valid_abs(Some(source))?;
         let o = match self.inspect_once(&src, cancel, "SOURCE_CHANGED", CHECK)? {
             Inspected::Stable(o) => o,

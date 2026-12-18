@@ -54,6 +54,7 @@ import {
     getDashcamProfile,
     parseDashcamFilename
 } from '../shared/dashcamProfiles.mjs';
+import { segmentAtTime } from '../shared/dashcamCollections.mjs';
 import { discoverGmcSource } from '../shared/dashcamSourceDiscovery.mjs';
 import {
     createInitialSegmentDurations,
@@ -82,6 +83,16 @@ let enumFields = null;
 // Keyed by `${tag}/${eventId}` (e.g. `SentryClips/2025-12-11_17-58-00`)
 const eventMetaByKey = new Map(); // key -> parsed JSON object
 let libraryGeneration = 0;
+// Each day load's number: only the newest one fills the library. Play day
+// picks its day while the newest day still loads, and the slower of the two
+// must not win.
+let dayLoadSeq = 0;
+let dayLoading = 0; // the day load (its dayLoadSeq) that has the loading cover up, 0 for none
+// the day the library holds (one day at a time)
+let loadedDay = null;
+// Files that did not load (damaged, or 0 bytes): another camera leads their
+// minute (planSegment)
+const badFiles = new Set();
 const telemetryDirty = createDirtyValueTracker();
 const durationProbeLimiter = createAsyncLimiter(4);
 const durationCache = createBoundedLru(256);
@@ -106,6 +117,8 @@ function resetLibraryScopedResources() {
     libraryGeneration++;
     cancelDayScrub();
     eventMetaByKey.clear();
+    badFiles.clear();
+    loadedDay = null;
     clearThumbnailCache();
     cancelDurationProbes();
 }
@@ -712,6 +725,9 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
                 // Lazy load: fetch files for this date from NAS
                 await loadDateContent(selectedDate);
             } else {
+                // (a day still loading no longer applies)
+                dayLoadSeq++;
+                hideLoading();
                 renderClipList();
             }
             dayFilter.blur();
@@ -2327,7 +2343,7 @@ function traverseDirectoryElectron(dirPath, { fresh = false } = {}) {
     }, { fresh }).finally(() => {
         // a caller that shared a read, or waited for one, may have put the overlay
         // back up after the read took it down: once nothing is reading, take it down
-        if (!folderReads.busy) hideLoading();
+        if (!folderReads.busy && !(dayLoading && dayLoading === dayLoadSeq)) hideLoading();
     });
 }
 
@@ -2737,18 +2753,26 @@ async function gatherFilesForDateElectron(date) {
 
 // Load date content using Electron fs
 async function loadDateContentElectron(date) {
+    const mine = ++dayLoadSeq;
     if (!folderStructure?.dateHandles?.has(date)) {
         notify(t('ui.notifications.noDataForDate', { date: date }), { type: 'warn' });
         return;
     }
 
+    dayLoading = mine;
     showLoading('Loading clips...', `Loading ${date}...`);
 
     // a folder read that starts meanwhile swaps in its own structure: the day
     // shown is then that read's to load
     const structure = folderStructure;
-    const files = await gatherFilesForDateElectron(date);
-    if (folderStructure !== structure) return;
+    let files;
+    try {
+        files = await gatherFilesForDateElectron(date);
+    } finally {
+        if (dayLoading === mine) dayLoading = 0;
+    }
+    // (nor does a day picked before another one; that one's load takes the cover down)
+    if (folderStructure !== structure || mine !== dayLoadSeq) return;
 
     hideLoading();
 
@@ -2759,7 +2783,7 @@ async function loadDateContentElectron(date) {
 
     // Build index with path information
     const built = await buildTeslaCamIndex(files, folderStructure?.root?.name);
-    if (folderStructure !== structure) return;
+    if (folderStructure !== structure || mine !== dayLoadSeq) return;
     if (!mergeIntoLibrary(built, date)) return;
     reportIgnoredDashcamFiles(built);
 
@@ -3010,7 +3034,9 @@ async function scanLooseClipsForDates(dirHandle) {
 
 // Load content for a specific date (called when user selects a date)
 async function loadDateContent(date) {
+    const mine = ++dayLoadSeq;
     if (!folderStructure?.dateHandles?.has(date)) {
+        hideLoading();
         renderClipList();
         return;
     }
@@ -3115,6 +3141,8 @@ async function loadDateContent(date) {
         }
     }
 
+    // another day was picked meanwhile: that one is shown
+    if (mine !== dayLoadSeq) return;
     hideLoading();
 
     if (!files.length) {
@@ -3124,7 +3152,7 @@ async function loadDateContent(date) {
     }
 
     // Build index for just this date's files
-    await handleFolderFilesForDate(files, date);
+    await handleFolderFilesForDate(files, date, mine);
 }
 
 // Load files from a single event folder (browser File System Access API)
@@ -3174,9 +3202,11 @@ function mergeIntoLibrary(built, date) {
     library.dayCollections = dayResult.collections;
     library.allDates = dayResult.allDates;
     library.dayData = dayResult.dayData;
+    loadedDay = date;
 
     selection.selectedGroupId = null;
     state.collection.active = null;
+    webExport?.reset();
     previews.cache.clear();
     previews.queue.length = 0;
     previews.inFlight = 0;
@@ -3210,13 +3240,14 @@ function mergeIntoLibrary(built, date) {
 }
 
 // Process files for a single date
-async function handleFolderFilesForDate(files, date) {
+async function handleFolderFilesForDate(files, date, mine) {
     if (library.capabilities?.telemetry !== false && !seiType) {
         notify(t('ui.notifications.metadataParserNotReady'), { type: 'warn' });
         return;
     }
 
     const built = await buildTeslaCamIndex(files, folderStructure?.root?.name);
+    if (mine !== dayLoadSeq) return;
     if (mergeIntoLibrary(built, date)) reportIgnoredDashcamFiles(built);
 }
 
@@ -3403,6 +3434,7 @@ async function handleFolderFiles(fileList, directoryName = null) {
     // Reset selection + previews
     selection.selectedGroupId = null;
     state.collection.active = null;
+    webExport?.reset();
     previews.cache.clear();
     previews.queue.length = 0;
     previews.inFlight = 0;
@@ -3517,7 +3549,9 @@ function selectSentryCollection(collectionId) {
     }).catch(() => { /* ignore */ });
 }
 
-function selectDayCollection(dayKey) {
+// startAt: { segIdx, localSec }, where to open it (a moment asked for) instead
+// of at its event or its start
+function selectDayCollection(dayKey, startAt = null) {
     try {
         console.log('%c[SELECT] selectDayCollection called with:', 'color: lime; font-weight: bold', dayKey);
         console.log('Available day collections:', library.dayCollections ? Array.from(library.dayCollections.keys()) : 'none');
@@ -3548,12 +3582,15 @@ function selectDayCollection(dayKey) {
     nativeVideo.currentSegmentIdx = -1;
     nativeVideo.isTransitioning = false;
 
+    // the Export panel's marks are places in the clips shown: other clips, no marks
+    const otherClips = state.collection.active?.groups !== coll.groups;
     state.collection.active = {
         ...coll,
         currentSegmentIdx: -1,
         currentGroupId: null,
         currentLocalFrameIdx: 0,
-        loadToken: 0
+        loadToken: 0,
+        openedAtMoment: Boolean(startAt)
     };
     highlightSelectedClip();
 
@@ -3591,6 +3628,7 @@ function selectDayCollection(dayKey) {
         nativeVideo.cumulativeStarts.push(cum);
         if (i < numSegs) cum += nativeVideo.segmentDurations[i];
     }
+    if (otherClips) webExport?.reset();
     
     // Configure progress bar as percentage (0-100) for entire day with smooth stepping
     progressBar.min = 0;
@@ -3602,8 +3640,7 @@ function selectDayCollection(dayKey) {
     updateEventTimelineMarker();
     updateEventCameraHighlight();
 
-    // Calculate anchorMs from event metadata for Sentry/Saved clips
-    let anchorMs = 0;
+    // Find the event's metadata for Sentry/Saved clips
     let eventMeta = null;
     for (const g of groups) {
         if (g.eventMeta) {
@@ -3616,17 +3653,8 @@ function selectDayCollection(dayKey) {
         const key = `${coll.tag}/${coll.eventId}`;
         eventMeta = eventMetaByKey.get(key);
     }
-    if (eventMeta?.timestamp) {
-        const eventEpoch = Date.parse(eventMeta.timestamp);
-        const startEpochMs = parseTimestampKeyToEpochMs(groups[0]?.timestampKey) ?? 0;
-        if (Number.isFinite(eventEpoch) && startEpochMs > 0) {
-            anchorMs = Math.max(0, eventEpoch - startEpochMs);
-        }
-    }
-    
-    // Calculate start position: 15 seconds before event time, or 0 if no anchor
-    const startOffsetMs = Math.max(0, anchorMs - 15000); // 15 seconds before event
-    const startOffsetSec = startOffsetMs / 1000;
+    // Start position: the moment asked for, else 15 seconds before the event, else the start
+    const start = startAt || beforeEvent(eventMeta, groups, segmentFallback);
 
     // Probe actual segment durations in the background for accurate seek positioning
     // This runs concurrently with loading the first segment
@@ -3676,31 +3704,30 @@ function selectDayCollection(dayKey) {
     });
 
     // Load the correct segment directly (avoids loading segment 0 then seeking, which caused camera desync)
-    if (startOffsetSec > 0) {
-        // Calculate which segment contains the event using the active profile's
-        // estimate. Tesla remains 60 seconds; non-event GMC collections start at 0.
-        const targetSegIdx = Math.min(Math.floor(startOffsetSec / segmentFallback), numSegs - 1);
-        const localOffset = startOffsetSec - (targetSegIdx * segmentFallback);
+    if (start && (start.segIdx > 0 || start.localSec > 0)) {
+        const targetSegIdx = start.segIdx;
+        const localOffset = start.localSec;
         
         console.log('Loading directly at event segment', targetSegIdx, 'localOffset:', localOffset.toFixed(1) + 's');
         
         loadNativeSegment(targetSegIdx).then(() => {
             const totalSec = nativeVideo.cumulativeStarts[numSegs] || segmentFallback;
-            updateTimeDisplayNew(Math.floor(startOffsetSec), Math.floor(totalSec));
             
             playBtn.disabled = false;
             progressBar.disabled = false;
             
-            // Seek within the segment to the correct local offset
+            // Seek within the segment to the correct local offset (not to the
+            // very end of a short clip, which would start over when played)
             const vid = nativeVideo.master;
             if (vid) {
-                const seekTo = Math.min(localOffset, vid.duration || segmentFallback);
+                const seekTo = Math.min(localOffset, Math.max(0, (vid.duration || segmentFallback) - 1));
                 vid.currentTime = seekTo;
                 syncMultiVideos(seekTo);
                 
                 // Update progress bar position
-                const pct = (startOffsetSec / totalSec) * 100;
-                progressBar.value = Math.min(100, pct);
+                const atSec = (nativeVideo.cumulativeStarts[targetSegIdx] || 0) + seekTo;
+                updateTimeDisplayNew(Math.floor(atSec), Math.floor(totalSec));
+                progressBar.value = Math.min(100, (atSec / totalSec) * 100);
             }
             
             if (autoplayToggle?.checked) {
@@ -3713,6 +3740,9 @@ function selectDayCollection(dayKey) {
                 playBtn.disabled = false;
                 progressBar.disabled = false;
             }).catch(e => {
+                // (the clips after it can still be reached on the timeline)
+                playBtn.disabled = false;
+                progressBar.disabled = false;
                 notify(t('ui.notifications.failedToLoadVideo', { error: formatError(e) }), { type: 'error' });
             });
         });
@@ -3730,6 +3760,9 @@ function selectDayCollection(dayKey) {
             }
         }).catch(err => {
             console.error('Failed to load native segment:', err);
+            // (the clips after it can still be reached on the timeline)
+            playBtn.disabled = false;
+            progressBar.disabled = false;
             notify(t('ui.notifications.failedToLoadVideo', { error: formatError(err) }), { type: 'error' });
         });
     }
@@ -3762,6 +3795,13 @@ function updateCameraSelect(group) {
     }
     cameraSelect.disabled = cameraSelect.options.length === 0;
     cameraSelect.value = selection.selectedCamera;
+}
+
+// Where an event opens: 15 seconds before it, as { segIdx, localSec } in its
+// clips; null when its time is not known
+function beforeEvent(meta, groups, fallbackSec) {
+    const eventEpoch = Date.parse(meta?.timestamp || '');
+    return segmentAtTime(groups, eventEpoch - 15000, nativeVideo.segmentDurations, fallbackSec);
 }
 
 async function ingestSentryEventJson(eventAssetsByKey) {
@@ -3806,19 +3846,11 @@ async function ingestSentryEventJson(eventAssetsByKey) {
                 updateEventCameraHighlight();
                 
                 // Seek to 15 seconds before event time now that we have the metadata
-                if (meta?.timestamp) {
-                    const eventEpoch = Date.parse(meta.timestamp);
-                    const groups = state.collection.active.groups || [];
-                    const startEpochMs = parseTimestampKeyToEpochMs(groups[0]?.timestampKey) ?? 0;
-                    if (Number.isFinite(eventEpoch) && startEpochMs > 0) {
-                        const anchorMs = Math.max(0, eventEpoch - startEpochMs);
-                        const startOffsetMs = Math.max(0, anchorMs - 15000);
-                        const startOffsetSec = startOffsetMs / 1000;
-                        if (startOffsetSec > 0) {
-                            seekNativeDayCollectionBySec(startOffsetSec);
-                        }
-                    }
-                }
+                // (not away from a moment the page was asked to open)
+                const start = state.collection.active.openedAtMoment ? null
+                    : beforeEvent(meta, state.collection.active.groups || []);
+                const startSec = start ? (nativeVideo.cumulativeStarts[start.segIdx] || 0) + start.localSec : 0;
+                if (startSec > 0) seekNativeDayCollectionBySec(startSec);
             }
         } catch (err) {
             console.warn(`Error parsing event.json for ${key}:`, err);
@@ -3923,11 +3955,35 @@ window.sentryViewer = {
     seekTo(clipKey, sec) {
         const groups = state.collection.active?.groups || [];
         const i = groups.findIndex(g => g.timestampKey === clipKey);
+        if (i < 0) {
+            // in another item of the day shown (an event, or the day itself)
+            for (const [key, coll] of library.dayCollections || []) {
+                const segIdx = coll.groups.findIndex(g => g.timestampKey === clipKey);
+                if (segIdx < 0) continue;
+                selectDayCollection(key, { segIdx, localSec: Math.max(0, sec) });
+                return true;
+            }
+        }
         if (i < 0 || !state.ui.nativeVideoMode || !nativeVideo.cumulativeStarts?.length) return false;
+        state.collection.active.openedAtMoment = true;
         seekNativeDayCollectionBySec((nativeVideo.cumulativeStarts[i] || 0) + Math.max(0, sec));
         return true;
     },
-    day: () => state.collection.active?.groups?.[0]?.timestampKey?.slice(0, 10) || null,
+    // whether the day picked (or that day) is loaded and does not have this clip
+    lacks: (clipKey, day = dayFilter?.value) => Boolean(day) && loadedDay === day && dayFilter?.value === day
+        && !library.clipGroups.some(g => g.timestampKey === clipKey),
+    // whether a day has an event so soon after midnight that it began the day before
+    startsWithEvent(day) {
+        const of = folderStructure?.dateHandles?.get(day);
+        return [...(of?.sentry?.keys() || []), ...(of?.saved?.keys() || [])].some(id => id.slice(11) < '00-15-00');
+    },
+    // the day the server files the active item under: the date of its first clip
+    firstDay: () => state.collection.active?.groups?.[0]?.timestampKey?.slice(0, 10) || null,
+    // the day an item is listed under (an event just after midnight starts the day before)
+    day() {
+        const coll = state.collection.active;
+        return /^\d{4}-\d{2}-\d{2}$/.test(coll?.day || '') ? coll.day : coll?.groups?.[0]?.timestampKey?.slice(0, 10) || null;
+    },
     now() {
         const g = state.collection.active?.groups?.[nativeVideo.currentSegmentIdx];
         const m = nativeVideo.master;
@@ -4836,8 +4892,26 @@ function getSegmentPlan(segIdx) {
         multiEnabled: multi.enabled,
         slots: multi.enabled ? getEffectiveSlots() : [],
         masterCamera: multi.masterCamera || 'front',
-        selectedCamera: selection.selectedCamera || 'front'
+        selectedCamera: selection.selectedCamera || 'front',
+        isBad: entry => badFiles.has(mediaSourceKey(entry))
     });
+}
+
+// The shown segment's master did not load (a damaged or empty file): another
+// camera that has not failed leads the minute. false when none is left, or
+// when the page went on to something else meanwhile.
+function leadWithAnotherCamera(segIdx, plan, failed) {
+    if (!plan?.multi || failed !== nativeVideo.master || segIdx !== nativeVideo.currentSegmentIdx) return false;
+    for (const { slot, entry } of plan.targets) {
+        if (entry && (videoBySlot[slot] === failed || videoBySlot[slot]?.error)) badFiles.add(mediaSourceKey(entry));
+    }
+    const next = getSegmentPlan(segIdx);
+    const vid = next?.masterSlot ? videoBySlot[next.masterSlot] : null;
+    if (!vid?.src || vid === failed || vid.error) return false;
+    console.warn('Master camera did not load, going on with', next.masterSlot);
+    nativeVideo.master = vid;
+    if (vid.readyState >= 1) onMasterLoaded();
+    return true;
 }
 
 // A preload only counts for the day, library and profile it was made for.
@@ -5569,17 +5643,11 @@ async function loadNativeSegment(segIdx) {
     
     console.log('Waiting for master video to load, current readyState:', nativeVideo.master.readyState, 'src:', nativeVideo.master.src?.substring(0, 60));
     
-    // A preloaded master that failed to load fails the segment as an error event would
-    if (preloaded && nativeVideo.master.error) {
-        throw new Error(describeMediaError(nativeVideo.master));
-    }
-    
     // Wait for video to be ready (a preloaded master waits only while it is
     // still loading: its readyState is its own source's, never a stale one,
     // and one the browser loads no further until it plays, as iOS does ahead
     // of a tap, would only hold the minute back; see preloadNeedsWait)
-    if (!preloaded || preloadNeedsWait(nativeVideo.master)) await new Promise((resolve, reject) => {
-        const vid = nativeVideo.master;
+    const masterReady = (vid) => new Promise((resolve, reject) => {
         let resolved = false;
         
         const cleanup = () => {
@@ -5625,6 +5693,20 @@ async function loadNativeSegment(segIdx) {
         vid.addEventListener('canplay', onLoaded, { once: true });
         vid.addEventListener('error', onError, { once: true });
     });
+    // A master that does not load hands over to the next camera: the minute is
+    // lost only when no camera of it plays.
+    for (let first = true; ; first = false) {
+        const master = nativeVideo.master;
+        try {
+            // A preloaded master (or the next camera) that failed already fails
+            // as an error event would
+            if ((preloaded || !first) && master.error) throw new Error(describeMediaError(master));
+            if (preloaded ? preloadNeedsWait(master) : (first || master.readyState < 3)) await masterReady(master);
+            break;
+        } catch (err) {
+            if (!leadWithAnotherCamera(segIdx, plan, master)) throw err;
+        }
+    }
     
     // Wait for ALL non-master multi-cam videos to also reach canplay
     // This prevents desync where master is ready but other cameras are still loading
@@ -5637,20 +5719,24 @@ async function loadNativeSegment(segIdx) {
             console.log('Waiting for', otherVids.length, 'non-master cameras to load...');
             await Promise.all(otherVids.map(({ slot, vid }) => 
                 new Promise(resolve => {
-                    if (vid.readyState >= 3 || (preloaded && !preloadNeedsWait(vid))) {
+                    if (vid.readyState >= 3 || vid.error || (preloaded && !preloadNeedsWait(vid))) {
                         resolve();
                         return;
                     }
                     const timer = setTimeout(() => {
                         vid.removeEventListener('canplay', onReady);
+                        vid.removeEventListener('error', onReady);
                         console.warn('Timeout waiting for', slot, 'readyState:', vid.readyState);
                         resolve();
                     }, 3000);
                     const onReady = () => {
                         clearTimeout(timer);
+                        vid.removeEventListener('canplay', onReady);
+                        vid.removeEventListener('error', onReady);
                         resolve();
                     };
                     vid.addEventListener('canplay', onReady, { once: true });
+                    vid.addEventListener('error', onReady, { once: true });
                 })
             ));
             console.log('All cameras ready');

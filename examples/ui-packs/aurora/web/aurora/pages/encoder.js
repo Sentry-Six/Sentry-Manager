@@ -4,6 +4,7 @@
 
 import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
+import { resultText } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
 import { autoWhy, checkedNow, keepWhy } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
@@ -210,7 +211,7 @@ export default {
       const order = { processing: 0, failed: 1, queued: 2, completed: 3, skipped: 4 };
       const shown = [...items].sort((a, b) => (order[a.state] ?? 5) - (order[b.state] ?? 5)).slice(0, 200);
       box.innerHTML = shown.length ? `<table class="tbl stack-sm"><thead><tr><th>Clip</th><th>State</th><th>Size</th></tr></thead><tbody>${shown.map((i) => `<tr><td data-label="Clip">${esc(i.relativePath || i.id)}${i.kind === 'asset' ? ' <span class="muted tiny">(event file)</span>' : ''}</td>
-        <td data-label="State"><span class="chip ${i.state === 'completed' ? 'green' : i.state === 'failed' ? 'red' : i.state === 'processing' ? 'teal' : ''}">${esc(ITEM_TEXT[i.state] || i.state)}</span>${i.resultCode && i.state !== 'completed' ? ` <span class="muted tiny">${esc(String(i.resultCode).replace(/[_-]+/g, ' '))}</span>` : ''}${i.state === 'completed' && i.offTarget ? ` <span class="muted tiny">kept: ${esc(i.offTarget.savedPercent)}% smaller (target ${esc(i.offTarget.targetPercent)}%)</span>` : ''}${whyBox(i)}</td>
+        <td data-label="State"><span class="chip ${i.state === 'completed' ? 'green' : i.state === 'failed' ? 'red' : i.state === 'processing' ? 'teal' : ''}">${esc(ITEM_TEXT[i.state] || i.state)}</span>${i.resultCode && i.state !== 'completed' ? ` <span class="muted tiny">${esc(resultText(i.resultCode))}</span>` : ''}${i.state === 'completed' && i.offTarget ? ` <span class="muted tiny">kept: ${esc(i.offTarget.savedPercent)}% smaller (target ${esc(i.offTarget.targetPercent)}%)</span>` : ''}${whyBox(i)}</td>
         <td data-label="Size" class="mono small">${bytes(i.sourceBytes)}${fin(i.outputBytes) ? ` → ${bytes(i.outputBytes)}` : ''}</td></tr>`).join('')}</tbody></table>${snap.itemsTruncated ? `<p class="muted tiny" style="padding:8px 12px">Showing ${shown.length} of ${snap.itemCount} clips.</p>` : ''}` : '<p class="muted" style="padding:12px">Finding clips…</p>';
       box.scrollTop = top;
       const t = snap.timings?.totalMs;
@@ -568,7 +569,20 @@ export default {
         await setAuto(autoPayload({ enabled: true, config }), `${veh().name} is converted automatically.`);
         return;
       }
-      if (t.closest('#a-off')) { await setAuto(autoPayload({ enabled: false }), 'Automatic conversion is off.'); return; }
+      const offBtn = t.closest('#a-off');
+      if (offBtn) {
+        // (off is no vehicle left in it: enabled false alone changes nothing. Their settings stay saved)
+        offBtn.disabled = true;
+        const off = autoPayload({ enabled: false });
+        for (const c of auto.settings.configs || []) {
+          const r = await invoke('setAuto', { ...off, removeSource: c.sourceRoot });
+          if (!r.ok) { toast(explain(r.error), 'bad'); drawAuto(); return; }
+          auto = r.value;
+        }
+        toast('Automatic conversion is off.');
+        drawAuto();
+        return;
+      }
       if (t.closest('#a-check')) {
         const r = await invoke('checkAutoNow');
         if (r.ok) { auto = r.value; drawAuto(); toast(checkedNow(auto, footageRoot(veh()), nameOfRoot)); } else toast(explain(r.error), 'bad');

@@ -87,15 +87,18 @@ export function createAccessSettings(el, { cls = {}, h24 = null } = {}) {
   const check = (path, label, help, on) => `<label class="sx-check"><input type="checkbox" data-k="${path}"${on ? ' checked' : ''}><span>${label}${help ? `<small>${help}</small>` : ''}</span></label>`;
   const num = (path, label, value, min, max) => `<label class="sx-f">${label}<input class="${input}" type="number" inputmode="numeric" data-k="${path}" value="${esc(value)}" min="${min}" max="${max}" step="1" required></label>`;
 
+  const bansHtml = (v) => (v.bans.length
+    ? `<ul class="sx-bans">${v.bans.map((b) => `<li><div class="sx-grow"><b class="sx-mono">${esc(b.key)}</b><br>
+          <span class="sx-muted">banned ${esc(when(b.at, h24Now()))} for ${esc(left(b.until))} more (until ${esc(when(b.until, h24Now()))}) · ${esc(b.failures)} failed attempts, last: ${esc(b.reason)}${b.offences > 1 ? ` · ban ${esc(b.offences)} this week` : ''}</span></div>
+          <button type="button" class="${btn}" data-unban="${esc(b.key)}">Unban</button></li>`).join('')}</ul>`
+    : `<p class="sx-muted">No address is banned.${v.watching ? ` Failed attempts are being counted for ${v.watching} address${v.watching === 1 ? '' : 'es'}.` : ''}</p>`);
+  // only the ban list: the form around it may hold edits not saved yet
+  const drawBans = () => { $('[data-bans]').innerHTML = bansHtml(view); };
+
   function draw() {
     const v = view;
     const s = v.settings;
     const you = v.you;
-    const bans = v.bans.length
-      ? `<ul class="sx-bans">${v.bans.map((b) => `<li><div class="sx-grow"><b class="sx-mono">${esc(b.key)}</b><br>
-          <span class="sx-muted">banned ${esc(when(b.at, h24Now()))} for ${esc(left(b.until))} more (until ${esc(when(b.until, h24Now()))}) · ${esc(b.failures)} failed attempts, last: ${esc(b.reason)}${b.offences > 1 ? ` · ban ${esc(b.offences)} this week` : ''}</span></div>
-          <button type="button" class="${btn}" data-unban="${esc(b.key)}">Unban</button></li>`).join('')}</ul>`
-      : `<p class="sx-muted">No address is banned.${v.watching ? ` Failed attempts are being counted for ${v.watching} address${v.watching === 1 ? '' : 'es'}.` : ''}</p>`;
     el.innerHTML = `<div class="sentry-acc">
       <section aria-label="This device">
         <div class="sx-where">This device reaches the server from <b class="sx-mono">${esc(you.address)}</b> <span class="sx-tag ${you.home ? 'sx-home' : 'sx-out'}">${you.home ? 'home network' : 'outside the home network'}</span>
@@ -111,7 +114,7 @@ export function createAccessSettings(el, { cls = {}, h24 = null } = {}) {
         </div>
         ${check('bans.exemptHome', 'Never ban addresses on the home network', 'So you cannot lock yourself out at home. Turn it off only if the home network itself is not to be trusted.', s.bans.exemptHome)}
         <h3 style="margin-top:6px">Banned now</h3>
-        ${bans}
+        <div data-bans>${bansHtml(v)}</div>
       </section>
       <section aria-labelledby="sx-t"><h3 id="sx-t">Two-step sign-in rules</h3>
         ${check('twoFactor.outside', 'Require two-step sign-in for sign-ins from outside the home network', 'An account without two-step sign-in can then only sign in at home (it is told to set it up there, under Account); devices of such accounts already signed in from outside are signed out. Accounts with it use their code (or a recovery code) as always.', s.twoFactor.outside)}
@@ -184,7 +187,7 @@ export function createAccessSettings(el, { cls = {}, h24 = null } = {}) {
     if (un) {
       un.disabled = true;
       const out = await run(() => api('/api/security/unban', { method: 'POST', body: JSON.stringify({ address: un.dataset.unban }) }));
-      if (out && alive) { view = { ...view, bans: out.bans, watching: out.watching }; draw(); say(`${un.dataset.unban} can sign in again.`); }
+      if (out && alive) { view = { ...view, bans: out.bans, watching: out.watching }; drawBans(); say(`${un.dataset.unban} can sign in again.`); } else un.disabled = false;
     }
     if (t.closest('[data-cancel]')) { $('[data-confirm]').hidden = true; retry = null; }
   });

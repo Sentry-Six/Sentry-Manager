@@ -240,9 +240,15 @@ impl Supervisor {
             self.warn("HTTPS setup failed: the certificate authority is not part of this build yet");
             return;
         };
+        // a bad name is left out with a warning: without certificates the app could not start at all
+        let own = self.cfg.tls_cert_file.is_some() && self.cfg.tls_key_file.is_some();
+        let (names, left_out) = crate::core::tls::usable_hostnames(&self.cfg.tls_hostnames, own);
+        for line in left_out {
+            self.warn(&line);
+        }
         let setup = TlsSetup {
             dir: self.cfg.data.join("tls"),
-            hostnames: self.cfg.tls_hostnames.clone(),
+            hostnames: names.join(","),
             cert_file: self.cfg.tls_cert_file.clone(),
             key_file: self.cfg.tls_key_file.clone(),
             host: self.cfg.host.clone(),

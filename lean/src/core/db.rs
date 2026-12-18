@@ -232,6 +232,16 @@ fn misfit(e: &rusqlite::Error) -> bool {
     matches!(e, FromSqlConversionFailure(..) | IntegralValueOutOfRange(..) | Utf8Error(_) | InvalidColumnIndex(_) | InvalidColumnName(_) | InvalidColumnType(..))
 }
 
+/// How bad a notification's level is: an open one raised at a higher rank is a new entry.
+pub(crate) fn level_rank(level: &str) -> u8 {
+    match level {
+        "critical" => 3,
+        "warning" => 2,
+        "info" => 1,
+        _ => 0,
+    }
+}
+
 /// query_row's answer: None for no row (or one that does not fit), an error when the database failed.
 pub(crate) fn one<T>(r: rusqlite::Result<T>) -> rusqlite::Result<Option<T>> {
     match r {
@@ -753,26 +763,38 @@ impl Db {
         let level = n.level.clone().unwrap_or_else(|| "warning".into());
         let c = self.conn();
         let mut changed = true;
+        let mut worse = None;
         let mut out = None;
         if let Some(key) = n.dedupe_key.as_deref().filter(|k| !k.is_empty()) {
-            if let Some(id) = one(c.query_row("SELECT id FROM notifications WHERE dedupe_key = ? AND resolved_at IS NULL", [key], |r| r.get::<_, i64>(0)))? {
-                let ch = c.execute(
-                    "UPDATE notifications SET level = ?, title = ?, message = ?, updated_at = ? WHERE id = ? AND (level IS NOT ? OR title IS NOT ? OR message IS NOT ?)",
-                    params![level, n.title, n.message, now, id, level, n.title, n.message],
-                )?;
-                changed = ch > 0;
-                out = Some(id);
+            if let Some((id, was)) = one(c.query_row("SELECT id, level FROM notifications WHERE dedupe_key = ? AND resolved_at IS NULL", [key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))))? {
+                if level_rank(&level) > level_rank(&was) {
+                    worse = Some(id);
+                } else {
+                    let ch = c.execute(
+                        "UPDATE notifications SET level = ?, title = ?, message = ?, updated_at = ? WHERE id = ? AND (level IS NOT ? OR title IS NOT ? OR message IS NOT ?)",
+                        params![level, n.title, n.message, now, id, level, n.title, n.message],
+                    )?;
+                    changed = ch > 0;
+                    out = Some(id);
+                }
             }
         }
         let id = match out {
             Some(id) => id,
             None => {
-                c.execute(
+                // (one that turned worse is news: closed, and a new, unread entry opened, both or neither)
+                let tx = c.unchecked_transaction()?;
+                if let Some(id) = worse {
+                    tx.execute("UPDATE notifications SET resolved_at = ? WHERE id = ?", params![now, id])?;
+                }
+                tx.execute(
                     "INSERT INTO notifications (kind, level, vehicle_id, title, message, created_at, updated_at, dedupe_key)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     params![n.kind, level, n.vehicle_id, n.title, n.message, now, now, n.dedupe_key],
                 )?;
-                c.last_insert_rowid()
+                let id = tx.last_insert_rowid();
+                tx.commit()?;
+                id
             }
         };
         *self.last_notify_changed.lock().unwrap() = changed;
@@ -1069,6 +1091,13 @@ mod tests {
         assert!(!db.last_notify_changed());
         assert_eq!(db.notify(&NewNotification { message: Some("more".into()), ..n.clone() }).unwrap(), id);
         assert!(db.last_notify_changed());
+        // one that turned worse is a new, unread entry; a better one keeps its entry
+        db.mark_read(&[id]).unwrap();
+        let worse = db.notify(&NewNotification { level: Some("critical".into()), ..n.clone() }).unwrap();
+        assert!(worse > id && db.last_notify_changed());
+        let open = db.notifications(true, 200, None).unwrap();
+        assert!(open.len() == 1 && open[0]["level"] == "critical" && open[0]["readAt"].is_null());
+        assert_eq!(db.notify(&n).unwrap(), worse);
         db.resolve_prefix("share:").unwrap();
         assert!(db.notifications(true, 200, None).unwrap().is_empty());
         let all = db.notifications(false, 200, None).unwrap();

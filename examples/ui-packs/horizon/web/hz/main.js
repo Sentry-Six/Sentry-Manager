@@ -219,6 +219,9 @@ qs('#seek-prev').onclick = () => seek(-1);
 qs('#seek-next').onclick = () => seek(1);
 bus.on('car', () => {
   if (mounted?.onCar) mounted.onCar();
+  // the Viewer still opening the other car's footage: start again with this one
+  // (its day or recording means nothing here)
+  else if (!mounted && mountedId === 'viewer') go('#/viewer');
   else if (['footage', 'policies', 'jobs', 'bin', 'dashboard'].includes(mountedId)) render();
 });
 

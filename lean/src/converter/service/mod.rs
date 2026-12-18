@@ -427,6 +427,26 @@ pub fn output_path(config: &Value, item: &Value) -> String {
     super::owned::resolve(&p).to_string_lossy().to_string()
 }
 
+/// The result of a clip or event file a separate-folder run finds at its destination already.
+pub const ALREADY_IN_DESTINATION_RESULT: &str = "already-in-destination";
+
+/// A separate-folder run's file that is at its destination already, from an earlier run
+/// (outputs are put there whole, by a rename that never replaces). An event file is copied as
+/// it is, so one of another size is not the same file.
+pub fn already_at_destination(config: &Value, item: &Value) -> bool {
+    if config["outputMode"] != "separate" || config["destinationRoot"].as_str().map_or(true, str::is_empty) {
+        return false;
+    }
+    let Ok(st) = std::fs::symlink_metadata(output_path(config, item)) else { return false };
+    if !st.is_file() {
+        return false;
+    }
+    if item["kind"] == "asset" {
+        return item["sourceBytes"].as_u64() == Some(st.len());
+    }
+    st.len() > 0
+}
+
 // ---- the service -------------------------------------------------------------
 
 #[derive(Clone)]
@@ -706,6 +726,10 @@ pub struct RtState {
     pub node_checks: HashMap<String, usize>,
     /// clips waiting for memory before their encode (live progress waitingForMemory)
     pub memory_waits: usize,
+    /// clips waiting for a node that cannot be reached (only nodes convert this job)
+    pub node_waits: usize,
+    /// nodes that count as removed: their other clips do not wait for them again
+    pub gone_nodes: std::collections::HashSet<String>,
 }
 
 pub struct Runtime {
@@ -760,6 +784,8 @@ impl Runtime {
                 consuming: false,
                 node_checks: HashMap::new(),
                 memory_waits: 0,
+                node_waits: 0,
+                gone_nodes: Default::default(),
             }),
             cv: Condvar::new(),
             persist: Mutex::new(()),
@@ -800,6 +826,11 @@ impl RtState {
     }
     pub fn lead_item_id(&self) -> Option<String> {
         self.commit_holder.clone().or_else(|| self.lead_item_id.clone())
+    }
+    /// Whether this clip's encode sends the live speed: the lead's, or any while the lead is
+    /// not encoding (it is checked, verified or saved).
+    pub fn sends_speed(&self, item: &str) -> bool {
+        self.is_lead(item) || self.lead_item_id().map_or(true, |l| !self.encodes.iter().any(|(i, _)| *i == l))
     }
     pub fn item(&self, id: &str) -> Option<Value> {
         self.manifest.item(id).map(|i| i.value())

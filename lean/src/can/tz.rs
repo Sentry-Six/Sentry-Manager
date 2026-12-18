@@ -350,6 +350,20 @@ pub fn zoned_to_utc(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64, name: &str
     guess - offset_at(first)
 }
 
+/// Both UTC times of a wall-clock time: zoned_to_utc's, and the other one when the clocks went
+/// back over it (that hour comes twice, and a clip's name does not say which one it is of).
+pub fn zoned_to_utc_both(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64, name: &str) -> (i64, Option<i64>) {
+    const DAY: i64 = 86_400_000;
+    let one = zoned_to_utc(y, mo, d, h, mi, s, name);
+    let (before, after) = (offset_ms(name, one - DAY), offset_ms(name, one + DAY));
+    if before == after {
+        return (one, None);
+    }
+    let wall = utc_ms(y, mo, d, h, mi, s);
+    let other = [before, after].into_iter().map(|off| wall - off).find(|&t| t != one && t + offset_ms(name, t) == wall);
+    (one, other)
+}
+
 /// new Date(ms).toISOString().
 pub fn iso(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
@@ -424,5 +438,20 @@ mod tests {
         assert_eq!(iso(utc_ms(2026, 11, 8, 14, 30, 0) + 5), "2026-11-08T14:30:00.005Z");
         assert_eq!(parse_iso("2026-11-08T14:30:00+01:00"), Some(utc_ms(2026, 11, 8, 13, 30, 0)));
         assert_eq!(parse_iso("2026-11-08T14:30Z"), Some(utc_ms(2026, 11, 8, 14, 30, 0)));
+    }
+
+    #[test]
+    fn an_hour_the_clocks_go_back_over_has_two_utc_times() {
+        let chicago = |h, mi| zoned_to_utc_both(2026, 11, 1, h, mi, 0, "America/Chicago");
+        assert_eq!(chicago(1, 30), (utc_ms(2026, 11, 1, 6, 30, 0), Some(utc_ms(2026, 11, 1, 7, 30, 0))));
+        assert_eq!(chicago(1, 0).1, Some(utc_ms(2026, 11, 1, 7, 0, 0)));
+        assert_eq!(chicago(0, 59), (utc_ms(2026, 11, 1, 5, 59, 0), None));
+        assert_eq!(chicago(2, 0), (utc_ms(2026, 11, 1, 8, 0, 0), None));
+        // Berlin: zoned_to_utc gives the second pass
+        assert_eq!(zoned_to_utc_both(2026, 10, 25, 2, 30, 0, "Europe/Berlin"), (utc_ms(2026, 10, 25, 1, 30, 0), Some(utc_ms(2026, 10, 25, 0, 30, 0))));
+        // the hour skipped in spring, an ordinary day, and an unknown zone: one time, as before
+        assert_eq!(zoned_to_utc_both(2026, 3, 8, 2, 30, 0, "America/Chicago"), (zoned_to_utc(2026, 3, 8, 2, 30, 0, "America/Chicago"), None));
+        assert_eq!(zoned_to_utc_both(2026, 7, 15, 12, 0, 0, "Europe/Berlin"), (utc_ms(2026, 7, 15, 10, 0, 0), None));
+        assert_eq!(zoned_to_utc_both(2026, 11, 1, 1, 30, 0, "Nope/Zone"), (utc_ms(2026, 11, 1, 1, 30, 0), None));
     }
 }

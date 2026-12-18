@@ -74,3 +74,14 @@ test('a move that worked reloads once, leaves the note and says it is reloading'
     { hasPending: true, success: true, folderPath: '/footage/car/TeslaCam/SavedClips/E1', baseFolderPath: '/footage/car' });
   assert.deepEqual(plain(await api.checkPendingDelete()), { hasPending: false });
 });
+
+test('the delete of one day in a folder of many sends that day', async () => {
+  const flat = '/footage/car/TeslaCam/RecentClips';
+  const { api, moves } = load({ body: { success: true } });
+  await api.deleteFolder(flat, '2025-03-01');
+  await api.deleteFolderWithReload(flat, '/footage/car', '2025-03-02');
+  await api.deleteFolder('/footage/car/TeslaCam/SavedClips/E1', null);
+  assert.deepEqual(moves, [
+    { path: flat, day: '2025-03-01' }, { path: flat, day: '2025-03-02' }, { path: '/footage/car/TeslaCam/SavedClips/E1' }
+  ]);
+});

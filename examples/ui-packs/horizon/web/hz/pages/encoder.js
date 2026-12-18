@@ -3,6 +3,7 @@
 // Everything goes through /api/converter/invoke/* and /api/converter/events.
 import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
+import { resultText } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
 import { autoWhy, checkedNow, keepWhy } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
@@ -155,7 +156,7 @@ export default {
       if (i.state === 'completed' && i.offTarget) return [`kept off target · ${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`, 'org'];
       if (i.state === 'completed') return [i.kind === 'asset' || i.eligibleVideo === false ? 'copied' : 'done', 'grn'];
       if (i.state === 'failed') return [`failed ${i.resultCode || i.failure?.code || ''}`, 'red'];
-      if (i.state === 'skipped') return [`skipped${i.resultCode ? ` ${i.resultCode}` : ''}`, ''];
+      if (i.state === 'skipped') return [`skipped${i.resultCode ? `: ${resultText(i.resultCode)}` : ''}`, ''];
       return [i.state, ''];
     }
 

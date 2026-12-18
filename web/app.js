@@ -1237,10 +1237,13 @@
     if (f.vehicleId !== v.id) Object.assign(f, { vehicleId: v.id, open: new Set(), offset: 0 });
     const q = new URLSearchParams({ category: f.category, offset: String(f.offset), limit: String(DAYS_PER_PAGE) });
     if (f.date) q.set('date', f.date);
+    const seq = renderSeq;
     let data;
     try {
       data = await api(`/api/vehicles/${v.id}/days?${q}`);
+      if (seq !== renderSeq) return; // another page or vehicle was opened meanwhile
     } catch (err) {
+      if (seq !== renderSeq) return;
       page.innerHTML = `${html}<div class="empty">${esc(err.message)}</div>`;
       return;
     }
@@ -1248,6 +1251,7 @@
     const recQ = (day) => new URLSearchParams({ category: f.category, date: day, limit: '500' });
     const loaded = await Promise.all(data.days.filter((d) => f.open.has(d.day))
       .map((d) => api(`/api/vehicles/${v.id}/recordings?${recQ(d.day)}`).then((x) => [d.day, x.recordings], () => [d.day, []])));
+    if (seq !== renderSeq) return;
     f.dayRecs = new Map(loaded);
     f.data = { recordings: loaded.flatMap(([, list]) => list) };
     const sel = [...f.selected];
@@ -1269,6 +1273,10 @@
         <button class="btn green" id="sel-review" type="button">Review conversion</button>
         <button class="btn" id="speed-index" type="button" title="Read every clip's speed now, for the Viewer's speed graph">Index speeds</button>
       </div></div>`;
+    // scans wait for a drive the footage was on: someone can say it is not coming back
+    if (/^The drive .* is not mounted\./.test(data.error || '')) {
+      html += `<div class="note amber" style="margin:0 0 20px">${data.days.length ? `${esc(data.error)} ` : ''}<button class="btn" id="drive-gone" type="button">This drive is gone for good</button></div>`;
+    }
     if (!data.days.length) {
       html += `<div class="empty">${data.error ? esc(data.error) : data.scanning ? 'Scanning the share…' : 'No recordings match. Try another category or date, or refresh the inventory.'}</div>`;
     } else {
@@ -1288,6 +1296,12 @@
     if ($('f-clear')) $('f-clear').onclick = () => { f.date = ''; f.offset = 0; render(); };
     if ($('pg-prev')) $('pg-prev').onclick = () => { f.offset = Math.max(0, f.offset - DAYS_PER_PAGE); render(); };
     if ($('pg-next')) $('pg-next').onclick = () => { f.offset += DAYS_PER_PAGE; render(); };
+    if ($('drive-gone')) {
+      $('drive-gone').onclick = async () => {
+        if (!(await confirmDialog({ title: 'Is this drive gone for good?', body: '<p>The footage list stops waiting for it: its recordings leave the list and new ones show again. Nothing is deleted from any drive, and if it is plugged in again its recordings come back.</p>', ok: 'It is gone for good' }))) return;
+        api(`/api/vehicles/${v.id}/scan`, { body: { driveGone: true } }).then(() => toast('Refreshing the inventory…'), (err) => toast(err.message, true));
+      };
+    }
     $('sel-clear').onclick = () => { f.selected.clear(); render(); };
     $('sel-trash').onclick = () => trash(v, [...f.selected]);
     $('sel-protect').onclick = () => protect(v, [...f.selected], true);
@@ -1502,13 +1516,13 @@
     const what = through ? `${esc(dayTitle(day))} and every older day` : esc(dayTitle(day));
     const scope = f.category === 'all' ? '' : ` (${esc(f.category)} only, as filtered)`;
     if (!preview.recordings) {
-      toast(preview.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.');
+      toast(preview.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : preview.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.');
       return;
     }
     const ok = await confirmDialog({
       title: through ? 'Delete through this date?' : 'Delete this day?',
       body: `<p>${plural(preview.recordings, 'recording')} from ${what}${scope}, ${bytes(preview.bytes)}${through && preview.days > 1 ? ` over ${plural(preview.days, 'day')}` : ''}, move to the Recycle Bin.</p>
-        <p>Nothing is deleted for good until you empty the Recycle Bin; you can restore it until then.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay${preview.protected === 1 ? 's' : ''}.` : ''}</p>${canWithHtml(preview.can, through)}`,
+        <p>They stay in the Bin until you empty it, or until your cleanup policy does if it is set to. You can restore them until then.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay${preview.protected === 1 ? 's' : ''}.` : ''}${preview.continuing ? ` ${plural(preview.continuing, 'recording')} that run${preview.continuing === 1 ? 's' : ''} on into the next day stay${preview.continuing === 1 ? 's' : ''}.` : ''}</p>${canWithHtml(preview.can, through)}`,
       ok: through ? 'Delete through this date' : 'Delete this day',
       danger: true
     });
@@ -1589,7 +1603,11 @@
 
   async function protect(v, ids, on) {
     if (!ids.length) return;
-    await api(`/api/vehicles/${v.id}/protect`, { body: { ids, protected: on } }).then(() => toast(on ? 'Protected: policies and Move to trash will skip it.' : 'Protection removed.'), (err) => toast(err.message, true));
+    await api(`/api/vehicles/${v.id}/protect`, { body: { ids, protected: on } }).then((out) => {
+      // (missing: recordings that changed since the page was loaded, so their ids are gone)
+      const gone = Number(out.missing) || 0;
+      toast(`${on ? 'Protected: policies and Move to trash will skip it.' : 'Protection removed.'}${gone ? ` ${gone.toLocaleString()} changed since the page was loaded and ${gone === 1 ? 'stays as it was' : 'stay as they were'}: refresh and try again.` : ''}`, gone > 0);
+    }, (err) => toast(err.message, true));
     render();
   }
 
@@ -1601,7 +1619,7 @@
     const can = await api(`/api/vehicles/${v.id}/trash-preview`, { body: { ids } }).then((x) => x.can, () => null);
     const ok = await confirmDialog({
       title: `Move ${plural(ids.length, 'recording')} to the Recycle Bin?`,
-      body: `<p>${bytes(total)} moves to the Recycle Bin on the same share. Nothing is deleted: restore it any time, or delete it forever from the Recycle Bin.</p>${recs.some((r) => r.protected) ? '<p>Protected recordings are skipped.</p>' : ''}${canWithHtml(can, false)}`,
+      body: `<p>${bytes(total)} moves to the Recycle Bin on the same share. It stays there until you empty it, or until your cleanup policy does if it is set to. You can restore it until then.</p>${recs.some((r) => r.protected) ? '<p>Protected recordings are skipped.</p>' : ''}${canWithHtml(can, false)}`,
       ok: 'Move to trash'
     });
     if (!ok) return;
@@ -1801,6 +1819,7 @@
       return;
     }
     const { policy, preview } = await api(`/api/vehicles/${v.id}/policy`);
+    if (seq !== renderSeq) return; // the user moved on while this loaded
     html += `<div class="card"><h2>Retention for ${esc(v.name)}</h2>
       <p>Recordings older than the number of days below are moved to the Recycle Bin once a day. Protected recordings are always skipped, and nothing is deleted for good unless you set the Recycle Bin to empty itself after some days. Leave a field empty to keep that category forever.</p>
       <form id="pol" style="margin-top:22px">
@@ -1833,10 +1852,14 @@
       try {
         await api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body: read() });
         const p = await api(`/api/vehicles/${v.id}/policy`);
-        if (!p.preview.recordings) return toast('Nothing to move right now.');
-        if (!(await confirmDialog({ title: 'Run the policy now?', body: `<p>${plural(p.preview.recordings, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>`, ok: 'Run now' }))) return;
+        // (a run with nothing to move still empties the Recycle Bin of old items, when set to)
+        const n = p.preview.recordings;
+        const bin = Number(p.policy.binDays) || 0;
+        if (!n && !bin) return toast('Nothing to move right now.');
+        const { emptyLine, ranText } = await import('/web/cleanupNotes.js');
+        if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}`, ok: 'Run now', danger: bin > 0 }))) return;
         const out = await api(`/api/vehicles/${v.id}/policy/run`, { body: {} });
-        toast(`${plural(out.moved.length, 'recording')} moved to the Recycle Bin.`);
+        toast(ranText(out.moved.length, bin));
         render();
       } catch (err) {
         toast(err.message, true);
@@ -1845,8 +1868,16 @@
   };
 
   pages.jobs = async () => {
+    const seq = renderSeq;
     const v = current();
     const { jobs } = await api(`/api/jobs${v ? `?vehicle=${encodeURIComponent(v.id)}` : ''}`);
+    if (seq !== renderSeq) return; // another page or vehicle was opened meanwhile
+    // a finished export's video, while it is still on the server
+    let downloads = {};
+    if (jobs.some((j) => j.type === 'export' && j.status === 'done')) {
+      try { downloads = await (await import('/web/exportPanel.js')).jobDownloads(jobs, 'btn sm'); } catch { /* the list shows without them */ }
+      if (seq !== renderSeq) return;
+    }
     const running = jobs.filter((j) => j.status === 'running').length;
     setBadge('badge-jobs', running ? String(running) : '', 'busy');
     // (cancelled and interrupted: grey)
@@ -1859,7 +1890,7 @@
     const clear = `<button class="btn" id="jobs-clear" type="button"${finished ? '' : ' disabled title="No finished jobs to clear"'}>Clear jobs</button>`;
     page.innerHTML = head('Your archive workspace', 'Jobs', clear) + pills() + `<div class="card">
       ${jobs.length ? `<table class="table"><thead><tr><th>Job</th><th>Status</th><th>Details</th><th>Started</th><th>Took</th>${withEnergy ? '<th>Energy</th>' : ''}</tr></thead><tbody>
-        ${jobs.map((j) => `<tr><td><b>${esc(j.title)}</b><br><span class="muted small">${esc(j.type)}</span></td><td>${chip(j.status)}</td><td class="small">${esc(j.detail || '')}</td><td class="small">${when(j.startedAt)}</td>
+        ${jobs.map((j) => `<tr><td><b>${esc(j.title)}</b><br><span class="muted small">${esc(j.type)}</span></td><td>${chip(j.status)}</td><td class="small">${esc(j.detail || '')}${downloads[j.id] ? `<div>${downloads[j.id]}</div>` : ''}</td><td class="small">${when(j.startedAt)}</td>
           <td class="small mono">${j.status === 'interrupted' ? '—' : j.finishedAt ? took(j.finishedAt - j.startedAt) : '…'}</td>${withEnergy ? `<td class="small mono energy">${esc(energy(j.energy))}</td>` : ''}</tr>`).join('')}</tbody></table>`
         : '<p>No jobs yet. Scans, conversions, Recycle Bin actions and policy runs show up here.</p>'}</div>`;
     $('jobs-clear').onclick = () => clearJobs(v);
@@ -1899,11 +1930,16 @@
   }
 
   pages.bin = async () => {
+    const seq = renderSeq;
     const v = current();
-    const { items } = await api(`/api/bin${v ? `?vehicle=${encodeURIComponent(v.id)}` : ''}`);
+    const [{ items }, note] = await Promise.all([
+      api(`/api/bin${v ? `?vehicle=${encodeURIComponent(v.id)}` : ''}`),
+      import('/web/cleanupNotes.js').then((m) => m.readBinNote(v ? [v] : [], api))
+    ]);
+    if (seq !== renderSeq) return; // another page or vehicle was opened meanwhile
     const total = items.reduce((n, i) => n + i.bytes, 0);
     page.innerHTML = head('Your archive workspace', 'Recycle Bin', items.length ? '<button class="btn danger" id="bin-empty">Empty Recycle Bin</button>' : '') + pills() + `
-      <div class="note green" style="margin:0 0 20px">Nothing in the Recycle Bin is deleted automatically. Restore puts recordings back exactly where they were; only "Delete forever" and "Empty Recycle Bin" free the space.</div>
+      <div class="note ${note.auto ? 'amber' : 'green'}" style="margin:0 0 20px">${esc(note.text)}</div>
       <div class="card">${items.length ? `<p class="muted" style="margin-bottom:12px">${plural(items.length, 'item')} · ${bytes(total)}</p>
         <table class="table"><thead><tr><th>Recording</th><th>Size</th><th>Moved</th><th>Why</th><th></th></tr></thead><tbody>
         ${items.map((i) => `<tr data-item="${esc(i.id)}"><td><b>${esc(i.label)}</b><br><span class="muted small">${plural(i.files.length, 'file')}${i.files.some((f) => f.conflict) ? ' · some files could not be restored (name taken)' : ''}</span></td>
@@ -1917,7 +1953,7 @@
         try {
           const out = await api(`/api/bin/${encodeURIComponent(id)}/restore`, { body: {} });
           const why = [out.conflicts ? `${out.conflicts} could not be (a file with that name exists)` : '', out.missing ? `${out.missing} not found in the Recycle Bin` : '', out.failed ? `${out.failed} could not be moved back: ${out.error || 'unknown error'}` : ''].filter(Boolean).join('; ');
-          toast(why ? `Restored ${out.restored} file(s); ${why}.` : 'Restored.', Boolean(why));
+          toast(`${why ? `Restored ${out.restored} file(s); ${why}.` : 'Restored.'}${out.protected ? ' What came back is protected now, so cleanup leaves it alone.' : ''}`, Boolean(why));
         } catch (err) {
           toast(err.message, true);
         }
@@ -2205,7 +2241,9 @@
   };
 
   pages.notifications = async () => {
+    const seq = renderSeq;
     const { notifications } = await api('/api/notifications');
+    if (seq !== renderSeq) return; // another page was opened meanwhile
     page.innerHTML = head('Your archive workspace', 'Notifications') + `<div class="card">
       ${notifications.length ? `<ul class="alerts" style="margin:0">${notifications.map((n) => `<li class="alert-item" style="${n.resolvedAt ? 'opacity:.6' : ''}"><span class="dot ${n.resolvedAt ? '' : n.level === 'critical' ? 'bad' : n.level === 'info' ? 'ok' : 'warn'}"></span>
         <div><b>${esc(unitText(n.title))}</b><span>${esc(unitText(n.message || ''))}</span><br><span class="muted small">${when(n.createdAt)}${n.resolvedAt ? ` · resolved ${when(n.resolvedAt)}` : ''}</span></div>

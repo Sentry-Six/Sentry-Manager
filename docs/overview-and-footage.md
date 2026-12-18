@@ -212,9 +212,13 @@ Also a page in every interface:
   test encode; not while converting) and HTTPS. They also run by themselves
   a minute after every start (after an update, say): what fails there is a
   notification and an amber bar at the top of every page, with a link here.
+  While something fails they run again every half hour (within about a minute
+  of a share coming back), and both clear once it passes.
 - **Database snapshots**: once a day the database (accounts, vehicles,
   settings, policies, starred moments, job history) is copied to
-  `data/snapshots`, keeping the newest 7. *Restore…* asks for your password,
+  `data/snapshots`, keeping the newest 7. One you make yourself is kept beside
+  that day's own, never in its place (the newest 7 of those are kept too).
+  *Restore…* asks for your password,
   then the app restarts on that copy; the one it replaced stays as
   `data/manager.db.before-restore`. Footage is never touched.
 - **Logs**: search between two dates (archived logs too), for some text and

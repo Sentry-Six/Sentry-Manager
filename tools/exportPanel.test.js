@@ -62,3 +62,169 @@ test('the panel says where the player is and offers the nudges; Horizon draws th
   assert.match(hz, /id="vw-xr"/);
   assert.match(read('examples/ui-packs/horizon/web/hz/app.css'), /\.tl-xr \{/);
 });
+
+// ---------- the panel itself, on a pretend page ----------
+
+/** An element that remembers what it is given; its parts are made as they are asked for. */
+function node() {
+  const parts = new Map();
+  const n = {
+    hidden: false, disabled: false, dataset: {}, style: {}, options: [], value: '', innerHTML: '', textContent: '', on: {},
+    classList: { toggle() {} }, setAttribute() {}, appendChild() {}, remove() {}, addEventListener(type, fn) { n.on[type] = fn; },
+    querySelectorAll: () => [],
+    querySelector(sel) {
+      if (!parts.has(sel)) {
+        const part = node();
+        const x = /^\[data-x="([\w-]+)"\]$/.exec(sel)?.[1];
+        part.click = (data = {}) => n.on.click({ target: { closest: () => ({ dataset: { x, ...data } }) } });
+        parts.set(sel, part);
+      }
+      return parts.get(sel);
+    }
+  };
+  return n;
+}
+
+/**
+ * A page with one panel: answers(method, url, body) is the server (a throw is
+ * a lost connection), later() runs the timers waiting now, and view holds the
+ * playlist and the player's place.
+ */
+async function panelOn(t, answers, view = {}) {
+  const { createExportPanel } = await load('web/exportPanel.js');
+  const was = { document: globalThis.document, fetch: globalThis.fetch, setTimeout, clearTimeout, setInterval, clearInterval };
+  let timers = new Map();
+  const ticks = new Map();
+  let ids = 0;
+  const made = [];
+  const asked = [];
+  const toasts = [];
+  globalThis.document = { getElementById: () => ({}), createElement: () => { const n = node(); made.push(n); return n; }, head: node(), body: node() };
+  globalThis.setTimeout = (fn) => { timers.set(++ids, fn); return ids; };
+  globalThis.clearTimeout = (id) => timers.delete(id);
+  globalThis.setInterval = (fn) => { ticks.set(++ids, fn); return ids; };
+  globalThis.clearInterval = (id) => ticks.delete(id);
+  globalThis.fetch = async (url, { method, body }) => {
+    if (url === '/api/settings') return { ok: true, status: 200, json: async () => ({}) };
+    asked.push([method, url, body ? JSON.parse(body) : undefined]);
+    const data = await answers(method, url);
+    return { ok: !data.error, status: data.status || 200, json: async () => data };
+  };
+  const settled = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+  t.after(() => Object.assign(globalThis, was));
+  Object.assign(view, { clips: view.clips || [], at: view.at || { index: 0, t: 0 } });
+  const open = async () => {
+    const panel = createExportPanel({ vehicleId: () => 'car', clips: () => view.clips, position: () => view.at, toast: (x) => toasts.push(x) });
+    const el = made.at(-1);
+    await panel.open();
+    await settled();
+    return { panel, $: (k) => el.querySelector(`[data-x="${k}"]`), click: async (k, data) => { await el.querySelector(`[data-x="${k}"]`).click(data); await settled(); } };
+  };
+  return {
+    open, asked, toasts, settled,
+    async later() { const now = timers; timers = new Map(); for (const fn of now.values()) fn(); await settled(); },
+    async tick() { for (const fn of [...ticks.values()]) fn(); await settled(); }
+  };
+}
+
+const at = (key, folder = 'RecentClips') => ({ key, len: 60, files: { front: `/cars/${folder}/${key}-front.mp4` } });
+const DAY_A = [0, 1, 2, 3, 4].map((m) => at(`2026-11-03_10-0${m}-00`));
+const DAY_B = [0, 1, 2, 3, 4].map((m) => at(`2026-11-04_15-0${m}-00`));
+const exported = (state, more = {}) => ({ id: 'aa', state, seconds: 30, done: 0, progress: 0, bytes: 5e6, name: 'Sentry Car.mp4', title: 'Export Car: 10:00 to 10:30', notes: [], ...more });
+
+test('an export goes on when its page is left: the next panel shows it, then its download', async (t) => {
+  let state = 'running';
+  const page = await panelOn(t, (method, url) => {
+    if (method === 'POST') return exported('running');
+    if (url === '/api/exports?vehicle=car') return { exports: [exported(state)] };
+    return exported(state);
+  }, { clips: DAY_A });
+  const first = await page.open();
+  await first.click('go');
+  first.panel.destroy();
+  const next = await page.open();
+  assert.equal(next.$('others').hidden, false);
+  assert.match(next.$('others').innerHTML, /Car: 10:00 to 10:30 · rendering 0%/);
+  assert.equal(next.$('go').disabled, false, 'another export can still be asked for');
+  state = 'done';
+  await page.later();
+  assert.match(next.$('others').innerHTML, /href="\/api\/exports\/aa\/file" download="Sentry Car\.mp4"/);
+  assert.deepEqual(page.toasts, ['Your export is ready to download.']);
+  next.panel.destroy();
+});
+
+test('a finished export of separate files has a link per camera; on the Jobs pages only while it is on the server', async (t) => {
+  const { exportLinks, jobDownloads } = await load('web/exportPanel.js');
+  const files = [{ camera: 'front', label: 'Front', name: 'a Front.mp4', bytes: 1e6 }, { camera: 'back', label: 'Rear', name: 'a "Rear".mp4', bytes: 2e6 }];
+  const links = exportLinks(exported('done', { files }));
+  assert.match(links, /file\?camera=front" download="a Front\.mp4"/);
+  assert.match(links, /file\?camera=back" download="a &quot;Rear&quot;\.mp4">Download Rear <span>2\.0 MB/);
+  assert.equal(exportLinks(exported('expired')), '');
+  const page = await panelOn(t, () => ({ exports: [exported('done'), exported('expired', { id: 'bb' })] }));
+  const job = (id, ex, more) => ({ id, type: 'export', status: 'done', result: { export: ex }, ...more });
+  const downloads = await jobDownloads([job(1, 'aa'), job(2, 'bb'), job(3, 'gone'), job(4, 'aa', { status: 'failed' }), { id: 5, type: 'scan', status: 'done', result: null }]);
+  assert.match(downloads[1], /exports\/aa\/file/);
+  assert.deepEqual([2, 3, 4, 5].map((id) => downloads[id] || ''), ['', '', '', '']);
+  page.asked.length = 0;
+  assert.deepEqual(await jobDownloads([{ id: 5, type: 'scan', status: 'done', result: null }]), {});
+  assert.equal(page.asked.length, 0, 'nothing is asked without a finished export');
+  for (const rel of ['aurora/web/aurora', 'daylight/web/dl', 'flux/web/flux', 'horizon/web/hz']) assert.match(read(`examples/ui-packs/${rel}/pages/jobs.js`), /jobDownloads\(/);
+  assert.match(read('web/app.js'), /jobDownloads\(jobs/);
+});
+
+test('marks stay on the footage they were made on, and never carry over to another day', async (t) => {
+  const { placed } = await load('web/exportPanel.js');
+  const mark = { index: 2, t: 5, clip: DAY_A[2] };
+  assert.equal(placed(DAY_A, mark), mark);
+  assert.equal(placed([at('2026-11-03_09-59-00'), ...DAY_A], mark).index, 3, 'a clip was added before it');
+  assert.equal(placed(DAY_B, mark), null);
+  assert.equal(placed(DAY_A.map((c) => at(c.key, 'SentryClips')), mark), null, "an event's copy is other footage");
+
+  const view = { clips: DAY_A, at: { index: 2, t: 10 } };
+  const page = await panelOn(t, (method) => (method === 'POST' ? exported('done') : { exports: [exported('done')] }), view);
+  const { panel, $, click } = await page.open();
+  await click('set-start');
+  view.at = { index: 3, t: 20 };
+  await click('set-end');
+  view.clips = [at('2026-11-03_09-59-00'), ...DAY_A];
+  await click('go');
+  const sent = () => page.asked.filter(([method]) => method === 'POST').at(-1)[2].clips.map((c) => [c.key, c.from, c.to]);
+  assert.deepEqual(sent(), [['2026-11-03_10-02-00', 10, 60], ['2026-11-03_10-03-00', 0, 20]]);
+  // another day while the panel is open: the old marks go, the download stays
+  view.clips = DAY_B;
+  view.at = { index: 1, t: 0 };
+  await page.tick();
+  assert.equal($('start').textContent, '—');
+  assert.equal($('go').disabled, true);
+  assert.equal($('download').hidden, false);
+  panel.reset();
+  assert.equal($('download').hidden, false, 'nor does starting over drop it');
+  panel.close();
+  await panel.open();
+  await click('go');
+  assert.deepEqual(sent(), [['2026-11-04_15-01-00', 0, 30]], "the player's moment on the new day");
+  panel.destroy();
+});
+
+test('a cancel that comes too late shows the finished video, and one that fails keeps following', async (t) => {
+  let late = false;
+  const page = await panelOn(t, (method, url) => {
+    if (method === 'DELETE') {
+      if (late) return { ok: false };
+      throw new Error('Failed to fetch');
+    }
+    if (url === '/api/exports?vehicle=car') return { exports: [] };
+    return exported(late ? 'done' : 'running');
+  }, { clips: DAY_A });
+  const { panel, $, click } = await page.open();
+  await click('go');
+  await click('cancel');
+  assert.equal($('err').textContent, 'Failed to fetch');
+  assert.match($('state').textContent, /^Rendering/);
+  assert.equal($('cancel').hidden, false);
+  late = true;
+  await click('cancel');
+  assert.match($('state').textContent, /^Ready/);
+  assert.equal($('download').hidden, false);
+  panel.destroy();
+});

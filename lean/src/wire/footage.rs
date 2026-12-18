@@ -159,6 +159,11 @@ impl Ctx for FootageCtx {
         if let Err(e) = crate::ops::power::forget(&s.state.db.conn(), vehicle_id) {
             scope_log(&s.state, "server", Level::Warn, &format!("Vehicle {vehicle_id} removed, its space saved stays: {e}"));
         }
+        if let Some(ops) = s.ops() {
+            if let Err(e) = ops.notes.forget_vehicle(vehicle_id) {
+                scope_log(&s.state, "server", Level::Warn, &format!("Vehicle {vehicle_id} removed, its alerts stay: {e}"));
+            }
+        }
         // archiveGapRef.forget, driveData.forget
         if let Some(v) = s.viewer() {
             v.archive.forget(vehicle_id);

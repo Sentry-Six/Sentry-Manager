@@ -13,6 +13,14 @@ import {
 } from '../format.js';
 import { createSelection, longPress, changeScope } from '../selection.js';
 import { open as datepicker } from './datepicker.js';
+import { missingText } from '/web/cleanupNotes.js';
+const RUNS_ON =
+  'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.';
+/** The day a recording's last clip is of (its own day when the end is not known). */
+export function lastDay(r) {
+  const end = String(r.end || '').slice(0, 10);
+  return end > r.day ? end : r.day;
+}
 const memories = new Map();
 let lastVehicle;
 export function clearFootageSelections() {
@@ -111,15 +119,19 @@ async function renderPage(el, ctx) {
   const unsubscribeSelection = f.selection.subscribe(cancelAction);
   const scopeToken = () =>
     JSON.stringify([current()?.id, f.category, f.from, f.to, f.selection.generation()]);
-  async function targets(ids, day, through, explicit) {
+  // moving: to the Recycle Bin, where a recording that runs past midnight goes by its last day
+  // (as the server's trash-days); how many stay for that is `continuing`
+  async function targets(ids, day, through, explicit, moving = false) {
     if (!admin) return null;
     cancelAction();
     const token = scopeToken();
     const rows = await allRecords();
     if (!valid() || token !== scopeToken()) return null;
-    const wanted = rows.filter((r) =>
+    const asked = rows.filter((r) =>
       day ? (through ? r.day <= day : r.day === day) : ids.includes(r.id),
     );
+    const wanted = day && moving ? asked.filter((r) => lastDay(r) <= day) : asked;
+    const continuing = asked.filter((r) => !r.protected && !wanted.includes(r)).length;
     if (explicit) {
       f.selection.clear();
       f.selection.add(wanted.map((r) => r.id));
@@ -134,6 +146,7 @@ async function renderPage(el, ctx) {
     const active = () => valid() && !controller.signal.aborted && stamp === scopeToken();
     return {
       ids: selected.map((r) => r.id),
+      continuing,
       active,
       signal: controller.signal,
     };
@@ -148,17 +161,23 @@ async function renderPage(el, ctx) {
       signal: flow.signal,
     });
     if (!flow.active() || !yes) return;
-    await api(base + '/protect', {
+    const out = await api(base + '/protect', {
       body: { ids: flow.ids, protected: on },
       signal: flow.signal,
     });
     if (!flow.active()) return;
+    if (out.missing)
+      toast((on ? 'Protected.' : 'Protection removed.') + missingText(out.missing), true);
     f.dayRecs.clear();
     await draw();
   }
   async function move(ids, day, through = false, explicit = false) {
-    const flow = await targets(ids, day, through, explicit || !!day);
-    if (!flow?.active() || !flow.ids.length) return;
+    const flow = await targets(ids, day, through, explicit || !!day, true);
+    if (!flow?.active()) return;
+    if (!flow.ids.length) {
+      if (flow.continuing) toast(RUNS_ON);
+      return;
+    }
     const body = { ids: flow.ids };
     const preview = await api(base + '/trash-preview', {
       body,
@@ -168,12 +187,12 @@ async function renderPage(el, ctx) {
     let withCan = false;
     const can = preview.can;
     if (!preview.recordings) {
-      toast('Nothing to move. Protected recordings stay.');
+      toast(flow.continuing ? RUNS_ON : 'Nothing to move. Protected recordings stay.');
       return;
     }
     const yes = await confirmDialog({
       title: through ? 'Move this day and older?' : 'Move to Recycle Bin?',
-      body: `<p>${plural(flow.ids.length, 'selected recording')} submitted; ${plural(preview.recordings, 'recording')} move to the Recycle Bin. Protected recordings stay. You can restore the footage until the bin is emptied.</p>${can ? `<label><input type="checkbox" name="withCan" ${can.skip ? 'disabled' : ''}> Also delete its CAN data (${Number(can.logs || 0).toLocaleString()} logs)</label><p class="danger">${can.skip ? esc(can.skip) : 'CAN data is permanently deleted now. It does not come back if you restore the footage.'}</p>` : ''}`,
+      body: `<p>${plural(flow.ids.length, 'selected recording')} submitted; ${plural(preview.recordings, 'recording')} move to the Recycle Bin. Protected recordings stay.${flow.continuing ? ` ${plural(flow.continuing, 'recording')} that run${flow.continuing === 1 ? 's' : ''} on into the next day stay${flow.continuing === 1 ? 's' : ''}.` : ''} You can restore the footage until you empty the bin, or until your cleanup rule does if it is set to.</p>${can ? `<label><input type="checkbox" name="withCan" ${can.skip ? 'disabled' : ''}> Also delete its CAN data (${Number(can.logs || 0).toLocaleString()} logs)</label><p class="danger">${can.skip ? esc(can.skip) : 'CAN data is permanently deleted now. It does not come back if you restore the footage.'}</p>` : ''}`,
       ok: 'Move to Recycle Bin',
       danger: true,
       signal: flow.signal,

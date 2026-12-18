@@ -42,6 +42,47 @@ function segmentsOf(files) {
   return [...map.values()].sort((a, b) => a.ts.localeCompare(b.ts));
 }
 
+// ---------- which recording, and where in it (tools/daylightPlaylist.test.js) ----------
+// Recordings of a day overlap: the car copies the minutes before an event into
+// Saved or Sentry while Recent keeps them too.
+
+/** A stamp ('2026-11-06_09-01-00' or '2026-11-06 09:01:00') in seconds, to compare; NaN without one. */
+function stampSeconds(k) {
+  const m = /(\d{4})-(\d{2})-(\d{2})[_ ](\d{2})[-:](\d{2})[-:](\d{2})/.exec(String(k || ''));
+  return m ? Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) / 1000 : NaN;
+}
+// two copies of one clip can be named a second or two apart
+const TWIN_S = 3;
+
+/** The recordings to look for a clip in, best first: those it falls in (the car's own before an event's copy), else the last one started before it. */
+function recordingsAt(playlist, clip) {
+  const t = stampSeconds(clip);
+  const before = playlist.filter((r) => stampSeconds(r.startKey) <= t).reverse();
+  const within = before.filter((r) => stampSeconds(r.end) >= t);
+  if (!within.length) return before.slice(0, 1);
+  return [...within.filter((r) => !r.eventId), ...within.filter((r) => r.eventId)];
+}
+
+/** The recording to play on with after playlist[pos], played up to the clip `last`: one with nothing later in it is skipped. */
+function nextToPlay(playlist, pos, last) {
+  const t = stampSeconds(last);
+  return playlist.slice(pos + 1).find((r) => stampSeconds(r.end) > t + TWIN_S) || null;
+}
+
+/** The first clip later than `last`, the one already played (the last clip when none is). */
+function segAfter(segs, last) {
+  const t = stampSeconds(last);
+  const i = segs.findIndex((s) => stampSeconds(s.ts) > t + TWIN_S);
+  return i < 0 ? Math.max(0, segs.length - 1) : i;
+}
+
+/** The camera that leads: front, else the first with video in this clip; one that can't be played never does. */
+function leadCam(cams, present, failed) {
+  const ok = (c) => present.includes(c) && cams?.[c] && !failed.has(c);
+  return ok('front') ? 'front' : present.find(ok);
+}
+// ---------- (end of the part the test reads) ----------
+
 function clockAt(ts, seconds) {
   const [d, t] = ts.split(' ');
   const [h, m, s] = t.split(':').map(Number);
@@ -113,14 +154,23 @@ async function player(ctx, v, day, recId) {
   // a link to a moment (search by place, Find moments): at=<clip>~<second>
   const [atClip, atSec] = String(ctx.query.get('at') || '').split('~');
   const digits = (k) => String(k || '').replace(/\D/g, '');
-  const recOf = (clip) => [...playlist].reverse().find((r) => digits(r.startKey) <= digits(clip));
-  let rid = recId || (atClip && recOf(atClip)?.id) || playlist[0]?.id;
+  const rid = recId || (atClip && recordingsAt(playlist, atClip)[0]?.id) || playlist[0]?.id;
   if (!rid) {
     view.innerHTML = `<div class="page">${emptyState({ art: 'film', title: 'Nothing recorded that day', action: `<a class="btn btn-soft" href="#/viewer/${enc(v.id)}">Choose something else</a>` })}</div>`;
     return;
   }
-  const rec = await api(`/api/vehicles/${enc(v.id)}/recordings/${enc(rid)}`);
+  let rec = await api(`/api/vehicles/${enc(v.id)}/recordings/${enc(rid)}`);
   if (!ctx.alive()) return;
+  // the moment's clip is not in it (deleted there): another recording of that time may have it
+  const holds = (r) => segmentsOf(r.files).some((s) => digits(s.ts) === digits(atClip));
+  if (atClip && !holds(rec)) {
+    for (const other of recordingsAt(playlist, atClip)) {
+      if (other.id === rid) continue;
+      const r = await api(`/api/vehicles/${enc(v.id)}/recordings/${enc(other.id)}`).catch(() => null);
+      if (!ctx.alive()) return;
+      if (r && holds(r)) { rec = r; break; }
+    }
+  }
   if (!playlist.length) playlist = [rec];
   const pos = playlist.findIndex((r) => r.id === rec.id);
   store.set('lastWatched', { vehicle: v.id, rec: rec.id });
@@ -134,6 +184,9 @@ async function player(ctx, v, day, recId) {
   if (!SPEEDS.includes(st.rate)) st.rate = 1;
   const startAt = Number(new URLSearchParams(location.hash.split('?')[1] || '').get('seg'));
   if (Number.isInteger(startAt) && startAt > 0 && startAt < segs.length) st.seg = startAt;
+  // playing on from another recording: past the minutes already seen there
+  const after = ctx.query.get('after');
+  if (after) st.seg = segAfter(segs, after);
 
   const prevRec = playlist[pos - 1];
   const nextRec = playlist[pos + 1];
@@ -214,8 +267,8 @@ async function player(ctx, v, day, recId) {
     onPick: (m) => {
       const i = segOf(m.clip);
       if (i >= 0) { pendingSeek = Math.max(0, m.second - 3); load(i, st.playing); seekWhenReady(); return; }
-      const r = recOf(m.clip);
-      if (r) go(`#/viewer/${enc(v.id)}/${enc(r.id)}?day=${enc(rec.day)}&at=${enc(`${m.clip}~${m.second}`)}`);
+      // (opened without its day, the day's other recordings are found there)
+      if (!day || recordingsAt(playlist, m.clip).length) go(`#/viewer/${enc(v.id)}?day=${enc(rec.day)}&at=${enc(`${m.clip}~${m.second}`)}`);
     },
     // the clip's key from its start (2026-11-06 09:01:00 -> 2026-11-06_09-01-00)
     now: () => { const s = seg(); const m = master(); return s && m ? { clip: s.ts.replace(' ', '_').replace(/:/g, '-'), second: m.currentTime } : null; },
@@ -267,10 +320,12 @@ async function player(ctx, v, day, recId) {
   // dragging the slider: previews of the second at once, one seek at a time
   const scrubber = createScrubber();
   const seg = () => segs[st.seg];
-  const masterCam = () => (seg()?.cams.front && videos.has('front') ? 'front' : present.find((c) => seg()?.cams[c]));
+  // cameras whose file of this clip can't be played
+  const failed = new Set();
+  const masterCam = () => leadCam(seg()?.cams, present, failed);
   const master = () => videos.get(masterCam());
 
-  // A clip that can't be opened while playing is skipped (a damaged file:
+  // A clip no camera of which can be opened is skipped while playing (damaged files:
   // Tesla leaves one when the car powers down mid-clip), so a recording or
   // the whole day plays on. Three in a row stop it: then it's the browser
   // that can't play the format, and the note on the camera says so.
@@ -279,10 +334,19 @@ async function player(ctx, v, day, recId) {
   // the next clip, or the next recording of the day, or the end
   function advance() {
     if (st.seg < segs.length - 1) load(st.seg + 1, true);
-    else if (nextRec) {
+    else {
+      // an event's copy of minutes just played is passed over, or joined where it goes on
+      const last = seg()?.ts;
+      const next = last ? nextToPlay(playlist, pos, last) : nextRec;
+      if (!next) { pauseAll(); return; }
       toast('Playing the next recording of the day.');
-      go(`#/viewer/${enc(v.id)}/${enc(nextRec.id)}?day=${enc(rec.day)}&autoplay=1`);
-    } else pauseAll();
+      go(`#/viewer/${enc(v.id)}/${enc(next.id)}?day=${enc(rec.day)}&autoplay=1${last ? `&after=${enc(last)}` : ''}`);
+    }
+  }
+  // the next clip's cameras load in the leading camera's last seconds
+  function followAhead() {
+    const next = segs[st.seg + 1];
+    ahead.follow(master(), () => (next ? [...videos.keys()].map((c) => next.cams[c] && mediaUrl(next.cams[c])) : []));
   }
   function load(index, autoplay) {
     const mine = ++loadSeq;
@@ -298,11 +362,13 @@ async function player(ctx, v, day, recId) {
       if (p) {
         vid.hidden = false;
         if (vid.dataset.path !== p) {
+          failed.delete(c);
           vid.dataset.path = p;
           vid.src = mediaUrl(p);
         }
         vid.playbackRate = st.rate;
       } else {
+        failed.delete(c);
         vid.pause();
         vid.removeAttribute('src');
         vid.dataset.path = '';
@@ -317,9 +383,7 @@ async function player(ctx, v, day, recId) {
     // a picture at once: the first second's preview until the videos show theirs
     scrubber.show([...videos].map(([c, video]) => ({ video, src: seg().cams[c] })), 0);
     scrubber.release([...videos.values()]);
-    const m = master();
-    const next = segs[st.seg + 1];
-    ahead.follow(m, () => (next ? [...videos.keys()].map((c) => next.cams[c] && mediaUrl(next.cams[c])) : []));
+    followAhead();
     // every camera ready first, so they start as one
     const shown = [...videos.values()].filter((vid) => !vid.hidden && vid.getAttribute('src'));
     const pausedBefore = pauses;
@@ -327,6 +391,8 @@ async function player(ctx, v, day, recId) {
       if (mine !== loadSeq) return;
       ahead.clear();
       if (pauses !== pausedBefore) return;
+      // (asked now: the front camera may have failed meanwhile, and another leads)
+      const m = master();
       if (m && autoplay && !m.error) playAll();
     });
     updateTime();
@@ -484,8 +550,21 @@ async function player(ctx, v, day, recId) {
       const note = tiles.get(c).querySelector('.cam-note');
       note.textContent = 'This video can’t be played. The file may be damaged, or this browser can’t play it: try another browser, or convert it to H.265.';
       note.hidden = false;
-      // while playing, a clip that can't be opened is skipped (see advance)
-      if (c === masterCam() && (st.playing || st.wantPlay) && skipped < MAX_SKIPS) {
+      const led = c === masterCam();
+      failed.add(c);
+      if (!led) return;
+      const m = master();
+      if (m) {
+        // another camera has this minute: it leads from here
+        if (m.readyState >= 2) skipped = 0;
+        followAhead();
+        seekWhenReady();
+        if (st.playing && m.ended) advance();
+        else if (st.playing) m.play().catch(() => {});
+        return;
+      }
+      // while playing, a clip no camera can play is skipped (see advance)
+      if ((st.playing || st.wantPlay) && skipped < MAX_SKIPS) {
         skipped++;
         toast(`Skipped the clip at ${niceTime(seg().ts)}: it can’t be played.`);
         advance();

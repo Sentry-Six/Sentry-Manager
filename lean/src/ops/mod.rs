@@ -275,6 +275,13 @@ impl Ops {
                 }
                 if first {
                     first = false;
+                    // (none listed: maybe only unreadable now, so nothing is cleared)
+                    let ids: Vec<String> = me.ctx.vehicles().into_iter().map(|v| v.id).collect();
+                    if !ids.is_empty() {
+                        if let Err(e) = me.notes.forget_missing(&ids) {
+                            me.ctx.log("server", Level::Warn, &format!("Alerts of removed vehicles were not cleared: {e}"));
+                        }
+                    }
                     health::startup_check(&*me.ctx, &me.health, &me.notes, Some(&me.snapshots));
                 }
                 std::thread::sleep(Duration::from_secs(3600));
@@ -289,6 +296,12 @@ impl Ops {
             me.updates.tick();
             // data used: the network counters once a day, with no page open too
             me.stats.tick();
+            // (on a thread of its own: a check can take a while)
+            if me.health.recheck_due(&*me.ctx, store::now_ms()) {
+                std::thread::spawn(move || {
+                    me.run_health();
+                });
+            }
         });
         // CPU power: the root supervisor reads the energy counters while asked
         let me: Weak<Ops> = Arc::downgrade(self);
@@ -298,6 +311,11 @@ impl Ops {
             me.rapl_keepalive();
         });
         self.reports.start();
+    }
+
+    /// Every health check now; what is in order clears its old notification.
+    pub fn run_health(&self) -> Value {
+        health::run_and_clear(&*self.ctx, &self.health, &self.notes, Some(&self.snapshots))
     }
 
     /// The keep-alive's step: ask for RAPL while sampling or a page asked lately.

@@ -6,11 +6,11 @@
 //! A check: { detail, hint, id, group, label, status: ok | warn | bad | skip }
 //! (that key order: health.js spreads the check over { detail: '', hint: '' }).
 
-use super::ctx::{Level, OpsCtx};
+use super::ctx::{Level, OpsCtx, ShareStatus};
 use super::js::to_fixed;
 use super::notes::Notes;
 use super::snapshots::Snapshots;
-use super::store::{now_ms, Note};
+use super::store::{now_ms, DbResult, Note};
 use super::sys;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -39,6 +39,15 @@ fn writable(dir: &Path) -> Option<String> {
 
 fn check(id: &str, group: &str, label: &str, status: &str, detail: &str, hint: &str) -> Value {
     json!({ "detail": detail, "hint": hint, "id": id, "group": group, "label": label, "status": status })
+}
+
+/// How much of a share is free (0 to 1), when its size is known.
+fn free_ratio(st: &ShareStatus) -> Option<f64> {
+    match (st.total_bytes.filter(|t| *t != 0.0), st.free_bytes) {
+        (Some(t), Some(f)) => Some(f / t),
+        (Some(_), None) => Some(0.0),
+        _ => None,
+    }
 }
 
 /// Every check, in the order health.js runs them.
@@ -140,11 +149,7 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
                 ""
             };
             out.push(check(&format!("write-{}", v.id), &group, "Footage share can be written", status, &detail, hint));
-            let ratio = match (st.total_bytes.filter(|t| *t != 0.0), st.free_bytes) {
-                (Some(t), Some(f)) => Some(f / t),
-                (Some(_), None) => Some(0.0),
-                _ => None,
-            };
+            let ratio = free_ratio(st);
             out.push(check(
                 &format!("space-{}", v.id),
                 &group,
@@ -223,6 +228,9 @@ pub struct Health {
     done: Condvar,
 }
 
+/// How often what is still broken is checked again by itself.
+const RECHECK_MS: i64 = 30 * 60 * 1000;
+
 /// The longest a caller waits for a run already going before it takes the last result.
 const RUN_WAIT: Duration = Duration::from_secs(120);
 
@@ -263,6 +271,26 @@ impl Health {
         res
     }
 
+    /// Whether what the last run found broken is worth checking again now: a vehicle's check at
+    /// once when its share is fine again (or the vehicle is gone), anything else every half hour.
+    pub fn recheck_due(&self, ctx: &dyn OpsCtx, now: i64) -> bool {
+        let Some(last) = self.last() else { return false };
+        let bad: Vec<String> = last["checks"].as_array().into_iter().flatten().filter(|c| c["status"] == "bad").filter_map(|c| c["id"].as_str().map(String::from)).collect();
+        if bad.is_empty() {
+            return false;
+        }
+        if now - last["at"].as_i64().unwrap_or(0) >= RECHECK_MS {
+            return true;
+        }
+        let (share, space): (Vec<&str>, Vec<&str>) = (bad.iter().filter_map(|b| b.strip_prefix("share-")).collect(), bad.iter().filter_map(|b| b.strip_prefix("space-")).collect());
+        if share.is_empty() && space.is_empty() {
+            return false;
+        }
+        let vehicles = ctx.vehicles();
+        let of = |id: &str| vehicles.iter().find(|v| v.id == id).map(|v| v.status.clone().unwrap_or_default());
+        share.iter().any(|&id| of(id).is_none_or(|s| s.healthy)) || space.iter().any(|&id| of(id).is_none_or(|s| s.healthy && free_ratio(&s).is_some_and(|r| r >= 0.05)))
+    }
+
     /// GET /api/health/banner: what the last run found broken (a vehicle's check names its vehicle).
     pub fn banner(&self) -> Value {
         let problems: Vec<Value> = self
@@ -289,6 +317,23 @@ impl Health {
     }
 }
 
+/// A run asked for (or made again by itself): what it finds in order clears its old notification.
+pub fn run_and_clear(ctx: &dyn OpsCtx, health: &Health, notes: &Notes, snapshots: Option<&Snapshots>) -> Value {
+    let res = health.run(ctx, snapshots, false);
+    if let Err(e) = clear_passed(&res, notes) {
+        ctx.log("health", Level::Error, &format!("Health check: its notifications were not cleared: {e}"));
+    }
+    res
+}
+
+/// Closes the notifications of every check that is not broken in `res` (one that is no longer
+/// among the checks too, as a cache folder that can be written again).
+fn clear_passed(res: &Value, notes: &Notes) -> DbResult<()> {
+    let Some(checks) = res["checks"].as_array() else { return Ok(()) };
+    let bad: Vec<String> = checks.iter().filter(|c| c["status"] == "bad").map(|c| format!("health:{}", c["id"].as_str().unwrap_or(""))).collect();
+    notes.resolve_others("health:", &bad)
+}
+
 /// The startup self-check (index.js, a minute after the start): what fails is a
 /// critical notification, what passes clears its old one, and one log line.
 pub fn startup_check(ctx: &dyn OpsCtx, health: &Health, notes: &Notes, snapshots: Option<&Snapshots>) {
@@ -298,23 +343,23 @@ pub fn startup_check(ctx: &dyn OpsCtx, health: &Health, notes: &Notes, snapshots
     let mut bad = Vec::new();
     // (the check's result is logged either way; a notification not kept is logged once for the run)
     let mut unkept = None;
+    if let Err(e) = clear_passed(&res, notes) {
+        unkept.get_or_insert(e);
+    }
     for c in &checks {
-        let kept = if c["status"] == "bad" {
+        if c["status"] == "bad" {
             let detail = s(c, "detail");
             let hint = s(c, "hint");
             bad.push(c.clone());
-            notes
+            let kept = notes
                 .raise(
                     &Note::new("health", "critical", format!("Startup check: {}{}", s(c, "label"), if detail.is_empty() { String::new() } else { format!(": {detail}") }))
                         .key(format!("health:{}", s(c, "id")))
                         .message(if hint.is_empty() { "Settings → Health has the details.".to_string() } else { hint }),
-                )
-                .map(|_| ())
-        } else {
-            notes.resolve(&format!("health:{}", s(c, "id")))
-        };
-        if let Err(e) = kept {
-            unkept.get_or_insert(e);
+                );
+            if let Err(e) = kept {
+                unkept.get_or_insert(e);
+            }
         }
     }
     if let Some(e) = unkept {
@@ -389,6 +434,33 @@ mod tests {
         let labels: Vec<&str> = banner["problems"].as_array().unwrap().iter().map(|p| p["label"].as_str().unwrap()).collect();
         assert_eq!(labels, ["Car: Footage can be read", "Two: Free space on the share", "ffmpeg runs", "ffprobe runs"]);
         assert_eq!(banner["problems"][0]["detail"], "Host is down");
+    }
+
+    #[test]
+    fn a_share_that_comes_back_after_the_start_clears_the_bar_and_its_alert() {
+        let ctx = FakeCtx::new();
+        *ctx.ffmpeg.lock().unwrap() = "true".into();
+        *ctx.encoder.lock().unwrap() = Some(Encoder { codec: "libx265".into(), hardware: false });
+        *ctx.converter.lock().unwrap() = ConverterInfo { ready: true, ..Default::default() };
+        let car = |healthy: bool| vec![VehicleInfo { id: "car".into(), name: "Car".into(), status: Some(ShareStatus { healthy, ..Default::default() }), ..Default::default() }];
+        let open = || store::list(&ctx.db(), true, 200, None).unwrap().iter().map(|n| n["dedupeKey"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let notes = Notes::new(ctx.clone());
+        let h = Health::default();
+        assert!(!h.recheck_due(&*ctx, now_ms()), "nothing to check again before a first run");
+        *ctx.vehicles.lock().unwrap() = car(false);
+        startup_check(&*ctx, &h, &notes, None);
+        // (data-space depends on this machine's disk)
+        assert!(open().contains(&"health:share-car".to_string()));
+        assert!(h.banner()["problems"].as_array().unwrap().iter().any(|p| p["label"] == "Car: Footage can be read"));
+        assert!(!h.recheck_due(&*ctx, now_ms()), "still down: not yet");
+        assert!(h.recheck_due(&*ctx, now_ms() + RECHECK_MS), "but now and then");
+        *ctx.vehicles.lock().unwrap() = car(true);
+        assert!(h.recheck_due(&*ctx, now_ms()), "back: at once");
+        notes.raise(&Note::new("health", "critical", "x").key("health:cache-scrub")).unwrap();
+        run_and_clear(&*ctx, &h, &notes, None);
+        assert!(!open().iter().any(|k| k == "health:share-car" || k == "health:cache-scrub"), "{:?}", open());
+        assert!(!h.banner()["problems"].as_array().unwrap().iter().any(|p| p["label"] == "Car: Footage can be read"));
+        assert!(!h.recheck_due(&*ctx, now_ms()));
     }
 
     #[test]

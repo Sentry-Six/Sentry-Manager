@@ -183,6 +183,10 @@ impl Alerts {
         self.list()
     }
 
+    pub fn any_raised(&self) -> bool {
+        self.state.iter().any(|s| s.raised)
+    }
+
     pub fn list(&self) -> Vec<Value> {
         let mut out: Vec<(&State, Value)> = self.state.iter().filter(|s| s.raised).map(|s| (s, json!({ "key": s.key, "level": s.level, "message": s.message }))).collect();
         out.sort_by(|a, b| {

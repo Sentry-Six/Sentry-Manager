@@ -52,7 +52,8 @@ const ACCEPTED = [
   ['GET /api/system', /^body\.nativeHelper$/, 'nativeHelper is true: renameat2 is called directly'],
   ['POST /api/nodes/worker/pair', /^body\.pairing\.code$/, 'a new random pairing code each time'],
   // accepted 2026-11-22: the owner asked for maxParallel (PORT_PLAN.md "Known differences")
-  ['GET /api/can/logs/ping', /^body\.maxParallel$/, 'maxParallel is new (the CAN Bridge asked for it): Node never answered it']
+  ['GET /api/can/logs/ping', /^body\.maxParallel$/, 'maxParallel is new (the CAN Bridge asked for it): Node never answered it'],
+  ['POST /api/snapshots', /^body\.snapshots\.length$/, 'a copy made by hand is kept beside the daily one instead of replacing it']
 ];
 // Routes added after the Node server: the Node answers cannot hold them, so each is checked here
 // against what it must answer, with the reason it was added (docs/api-contract.md "Routes added

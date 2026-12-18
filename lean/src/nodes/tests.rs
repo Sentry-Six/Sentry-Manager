@@ -1304,6 +1304,21 @@ fn an_older_node_is_one_lane_and_gets_the_old_single_number() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A benchmark of a node this server converts on would slow both and suggest too little.
+#[test]
+fn a_node_that_converts_clips_now_is_not_benchmarked() {
+    let dir = tmp("bench-converting");
+    let (nodes, ctx) = main_nodes(&dir);
+    let bench = NodeBenchmark::new(nodes.clone(), ctx, dir.join("bench"), Some(1024), Some(vec![1]));
+    nodes.note_converting("abcdefabcdef", 1);
+    let refused = bench.start("abcdefabcdef", "h265").unwrap_err();
+    assert_eq!(refused.0, 409);
+    assert!(refused.1.contains("converting clips now"), "{}", refused.1);
+    nodes.note_converting("abcdefabcdef", -1);
+    assert!(bench.start("abcdefabcdef", "h265").is_ok());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn benchmark_real_clips_lent_to_a_real_node_encodes_deleted_footage_untouched() {
     if !has_tools() {

@@ -655,6 +655,52 @@ fn tick_reads_the_counters_once_a_day() {
     assert!(r.stats.traffic()["week"].is_object());
 }
 
+// an alert raised during a conversion clears once its cause is gone, with no page open
+#[test]
+fn a_raised_alert_is_looked_at_again_until_it_clears() {
+    let phases = machine("amd");
+    let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let b = busy.clone();
+    let timers = Arc::new(HeldTimers::default());
+    let r = rig(&phases[0]["files"], RigOptions { app_pid: 8, timers: Some(timers.clone()), is_busy: Some(Arc::new(move || b.load(Ordering::SeqCst))), ..Default::default() });
+    let memory = |free: u64| r.tree.write(&json!({ "proc/meminfo": format!("MemTotal: 1000000 kB\nMemAvailable: {free} kB\n") }));
+    let low = || r.stats.snapshot()["alerts"].as_array().unwrap().iter().any(|a| a["key"] == "memory-low");
+    // (the timers are held: each sample is made here)
+    let run = |seconds: i64| {
+        for _ in 0..seconds / 2 {
+            r.clock.advance(2000);
+            r.stats.tick_sample();
+        }
+    };
+    memory(500_000);
+    r.stats.tick();
+    assert!(!r.stats.sampling(), "nothing raised: nothing sampled");
+    memory(20_000);
+    r.stats.touch(None);
+    run(40);
+    assert!(low());
+    // the conversion ends: sampling stops with the alert still raised
+    busy.store(false, Ordering::SeqCst);
+    run(4);
+    assert!(!r.stats.sampling() && low());
+    // still low at the first look: raised, and looked at again only later
+    r.stats.tick();
+    assert!(r.stats.sampling());
+    run(60);
+    assert!(!r.stats.sampling() && low());
+    memory(500_000);
+    r.stats.tick();
+    assert!(!r.stats.sampling(), "not every minute");
+    r.clock.advance(5 * 60_000);
+    r.stats.tick();
+    run(60);
+    assert!(!low() && !r.stats.sampling(), "cleared, and idle again");
+    r.clock.advance(3_600_000);
+    r.stats.tick();
+    assert!(!r.stats.sampling());
+    r.stats.stop();
+}
+
 // the engine's own energy: a job's energy counted while marked, its baseline from job progress
 #[test]
 fn energy_per_job_from_the_engine() {

@@ -201,6 +201,9 @@ new MutationObserver(() => {
 bus.on('vehicle', () => {
   // pages showing one vehicle redraw for the new one
   if (mounted?.onVehicle) mounted.onVehicle();
+  // the Viewer still opening the other vehicle's footage: start again with this one
+  // (its day or recording means nothing here)
+  else if (!mounted && mountedId === 'viewer') go('#/viewer');
   else if (['footage', 'policies', 'jobs', 'bin', 'overview', 'drives'].includes(mountedId)) render();
 });
 

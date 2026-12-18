@@ -60,6 +60,13 @@ impl NodeLanes for Arc<FakeNode> {
                 return;
             }
             let b = me.behaviour.lock().unwrap().clone();
+            if b == "unreachable" || b == "lost" {
+                // (as nodes' encode ends when the node does not answer)
+                let line = if b == "lost" { crate::nodes::main_side::LOST_LINE } else { crate::nodes::main_side::UNREACHABLE_LINE };
+                let _ = tx.send(ChildEvent::Stdout(format!("{line}\n")));
+                let _ = tx.send(ChildEvent::Close { code: Some(1), signal: None });
+                return;
+            }
             let _ = tx.send(ChildEvent::Stdout("out_time_us=1000\nfps=50\nprogress=end\n".into()));
             if b == "fail" {
                 let _ = tx.send(ChildEvent::Close { code: Some(1), signal: None });
@@ -233,4 +240,80 @@ fn a_node_lane_is_sent_15_clips_ahead_and_a_lower_row_takes_the_waiting_ones_bac
     assert_eq!(job["state"], "completed");
     assert!(states(&job).iter().all(|s| s == "completed:converted"), "{:?}", states(&job));
     assert!(job["items"].as_array().unwrap().iter().all(|i| i["attempts"].as_i64().unwrap_or(0) <= 1), "a try taken back is not counted");
+}
+
+/// Only nodes convert (this server set to Off): a node that cannot be reached is waited for. Every
+/// clip of a large run failed in seconds before.
+#[test]
+fn this_server_set_to_off_the_clips_wait_for_a_node_that_cannot_be_reached() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let r = rig(3, vec![node_device(8), uhd(), cpu()], true);
+    *r.node.behaviour.lock().unwrap() = "unreachable".into();
+    let config = r.h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 1 }] }));
+    let id = r.h.service().start(&config).unwrap();
+    assert!(until(|| r.node.sent.lock().unwrap().len() >= 8), "tried again and again");
+    let now = r.h.service().get(&id).unwrap();
+    assert!(states(&now).iter().all(|s| !s.starts_with("failed")), "{:?}", states(&now));
+    r.node.behaviour.lock().unwrap().clear();
+    let job = r.h.finish_job(&id);
+    assert!(states(&job).iter().all(|s| s == "completed:converted"), "{:?}", states(&job));
+    assert!(job["items"].as_array().unwrap().iter().all(|i| i["attempts"].as_i64().unwrap_or(0) <= 1), "the wait is not an attempt");
+    assert!(r.h.spawned().is_empty(), "nothing encoded here");
+    // a node that answers and is then lost with the same clip again and again: the clip fails
+    let r = rig(1, vec![node_device(8), uhd(), cpu()], true);
+    *r.node.behaviour.lock().unwrap() = "lost".into();
+    let id = r.h.service().start(&r.h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 1 }] }))).unwrap();
+    assert_eq!(states(&r.h.finish_job(&id)), vec!["failed:node-encode-failed"]);
+    // a Cancel ends the wait
+    let r = rig(1, vec![node_device(8), uhd(), cpu()], true);
+    *r.node.behaviour.lock().unwrap() = "unreachable".into();
+    let id = r.h.service().start(&r.h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 1 }] }))).unwrap();
+    assert!(until(|| !r.node.sent.lock().unwrap().is_empty()));
+    assert_eq!(r.h.service().cancel(&id).unwrap()["state"], "cancelled");
+}
+
+/// A node offline when the job starts (or this server does) has no encoder in the device list: it is
+/// looked up again, and converts once it is back.
+#[test]
+fn a_node_offline_at_the_start_converts_once_it_is_back() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let node = Arc::new(FakeNode::default());
+    node.trusted.store(true, Ordering::SeqCst);
+    let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+    let away = Arc::new(AtomicBool::new(true));
+    let h = Harness::new(HarnessOptions { clips: 2, devices: vec![node_device(8), uhd(), cpu()], hold: false, verify_ok: true, nodes: Some(nodes), nodes_away: Some(away.clone()), ..Default::default() });
+    let id = h.service().start(&h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 1 }] }))).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(node.sent.lock().unwrap().is_empty());
+    let now = h.service().get(&id).unwrap();
+    assert!(states(&now).iter().all(|s| !s.starts_with("failed")), "{:?}", states(&now));
+    away.store(false, Ordering::SeqCst);
+    let job = h.finish_job(&id);
+    assert!(states(&job).iter().all(|s| s == "completed:converted"), "{:?}", states(&job));
+    assert_eq!(node.sent.lock().unwrap().len(), 2, "both on the node");
+    assert!(h.spawned().is_empty(), "nothing encoded here");
+}
+
+/// That node is then removed on the Nodes page: its clips fail instead of waiting for ever.
+#[test]
+fn the_clips_waiting_for_a_node_that_is_removed_fail() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let node = Arc::new(FakeNode::default());
+    let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+    let removed = Arc::new(AtomicBool::new(false));
+    let h = Harness::new(HarnessOptions { clips: 3, devices: vec![node_device(8), uhd(), cpu()], hold: false, verify_ok: true, nodes: Some(nodes), nodes_away: Some(Arc::new(AtomicBool::new(true))), nodes_removed: Some(removed.clone()), ..Default::default() });
+    let id = h.service().start(&h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 1 }] }))).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let now = h.service().get(&id).unwrap();
+    assert!(states(&now).iter().all(|s| !s.starts_with("failed")), "{:?}", states(&now));
+    removed.store(true, Ordering::SeqCst);
+    let job = h.finish_job(&id);
+    assert!(states(&job).iter().all(|s| s == "failed:node-no-encoder"), "{:?}", states(&job));
+    assert!(node.sent.lock().unwrap().is_empty() && h.spawned().is_empty());
 }

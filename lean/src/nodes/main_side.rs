@@ -34,6 +34,16 @@ const UPLOADS_AT_ONCE: usize = 2;
 const QUEUE_WAIT_MS: i64 = 30 * 60_000;
 const MAX_NODE_DEVICES: usize = 16;
 const MAX_SLOTS: i64 = 8;
+/// how long a benchmark waits for a node that is busy with other clips
+const BENCHMARK_BUSY_WAIT_MS: i64 = 30_000;
+
+/// Why a failed encode ended, as a line before its close (none: the node could not encode the
+/// clip): the node cannot be reached,
+pub const UNREACHABLE_LINE: &str = "unreachable=1";
+/// it answered and was then lost with the clip,
+pub const LOST_LINE: &str = "lost=1";
+/// or it stayed busy with other clips.
+pub const BUSY_LINE: &str = "busy=1";
 
 // ---- upload slots: clips uploaded to one node at once (for every Nodes of this process, as Node's module map)
 
@@ -323,6 +333,8 @@ pub enum ChildEvent {
 
 struct EncodeShared {
     closed: AtomicBool,
+    /// the node answered for this clip
+    reached: AtomicBool,
     tx: Mutex<Option<mpsc::Sender<ChildEvent>>>,
     controller: Cancel,
     upload: Mutex<Option<(Cancel, Arc<AtomicBool>)>>,
@@ -507,6 +519,16 @@ impl Nodes {
         let mut w = self.0.working.lock().unwrap();
         let n = w.get(id).copied().unwrap_or(if by < 0 { 1 } else { 0 });
         w.insert(id.into(), (n + by).max(0));
+    }
+
+    #[cfg(test)]
+    pub fn note_converting(&self, id: &str, by: i64) {
+        self.work(id, by);
+    }
+
+    /// This server's conversions have clips on the node now (a benchmark's are not counted).
+    pub fn converting_on(&self, id: &str) -> bool {
+        self.0.working.lock().unwrap().get(id).copied().unwrap_or(0) > 0
     }
 
     /// manager.db failing: logged here (once), a 500 to whoever asked.
@@ -1025,6 +1047,7 @@ impl Nodes {
         }
         let shared = Arc::new(EncodeShared {
             closed: AtomicBool::new(false),
+            reached: AtomicBool::new(false),
             tx: Mutex::new(Some(tx)),
             controller: Cancel::new(),
             upload: Mutex::new(None),
@@ -1058,6 +1081,14 @@ impl Nodes {
                     }
                     let f = s.clone();
                     std::thread::spawn(move || f.forget());
+                    let why = match e.code {
+                        "NODE_BUSY" => Some(BUSY_LINE),
+                        "NODE_UNREACHABLE" | "NODE_TIMEOUT" => Some(if s.reached.load(Ordering::SeqCst) { LOST_LINE } else { UNREACHABLE_LINE }),
+                        _ => None,
+                    };
+                    if let Some(line) = why {
+                        s.emit(format!("{line}\n"));
+                    }
                     s.close(Some(1), None);
                 }
             }
@@ -1091,7 +1122,7 @@ impl Nodes {
         }
         let settings = Value::Object(settings).to_string();
         let target = &s.target;
-        let wait_until = self.now() + BUSY_WAIT_MS;
+        let wait_until = self.now() + if req.benchmark { BENCHMARK_BUSY_WAIT_MS } else { BUSY_WAIT_MS };
         let mut beat = Beat::new(s);
         let sent: Answer;
         loop {
@@ -1101,6 +1132,9 @@ impl Nodes {
                 Err(_) => None,
             };
             // unreachable: fail over at once (only a node that answers "busy" is waited for)
+            if free.is_some() {
+                s.reached.store(true, Ordering::SeqCst);
+            }
             let free = match free {
                 Some(f) if f.status == 200 => f,
                 other => {
