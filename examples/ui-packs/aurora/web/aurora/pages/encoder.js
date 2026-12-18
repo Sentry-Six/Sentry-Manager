@@ -42,6 +42,7 @@ export default {
     // (the Nodes page may have set a lane since this page was last open)
     form.lanes = store.get('enc-form', null)?.lanes || form.lanes;
     let snap = null;
+    let problem = ''; // why what converts cannot be shown
     let caps = null;
     let devices = [];
     let devAnswer = null; // the devices answer (cpuLimits: CPU encodes at once here)
@@ -85,7 +86,7 @@ export default {
       $('#orbit', body).innerHTML = `<div class="orbit-path"></div><div class="orbit-path p2"></div>
         ${ring(frac, { size: 300, stroke: 14, cls: snap?.state === 'failed' ? 'bad' : PAUSED.has(snap?.state) ? 'warn' : '', label: `${pct(frac * 100)} converted` })}
         <div class="lanes${PAUSED.has(snap?.state) ? ' paused-orbit' : ''}">${lanesHtml}</div>
-        <div class="orbit-core"><span class="orbit-pct">${snap ? pct(frac * 100) : '—'}</span><span class="orbit-state">${snap ? esc(STATE_TEXT[snap.state] || snap.state) : 'Ready'}</span>${snap ? `<span class="muted small">${c.done} of ${c.total} clips</span>` : ''}</div>`;
+        <div class="orbit-core"><span class="orbit-pct">${snap ? pct(frac * 100) : '—'}</span><span class="orbit-state">${snap ? esc(STATE_TEXT[snap.state] || snap.state) : problem ? 'Not shown' : 'Ready'}</span>${snap ? `<span class="muted small">${c.done} of ${c.total} clips</span>` : ''}</div>`;
       $('#orbit', body).setAttribute('aria-hidden', 'true');
     }
 
@@ -93,6 +94,11 @@ export default {
     let liveShape = '';
     function drawLive() {
       const el = $('#live', body);
+      if (!snap && problem) {
+        liveShape = '';
+        el.innerHTML = `<h2 style="font-size:30px;font-weight:250">What converts can’t be shown</h2><p class="lead" style="margin-top:8px">${esc(problem)}</p>`;
+        return;
+      }
       if (!snap) {
         liveShape = '';
         el.innerHTML = `<h2 style="font-size:30px;font-weight:250">Nothing converting</h2>
@@ -116,7 +122,7 @@ export default {
           <div class="stat"><span class="stat-label">Clips</span><span class="stat-val">${c.done} / ${c.total}</span>${meter(c.total ? (c.done / c.total) * 100 : 0)}</div>
           <div class="stat"><span class="stat-label">Speed</span><span class="stat-val">${p.perMin ? `${num(p.perMin, 1)}/min` : '—'}</span><span class="muted tiny">${fin(prog.fps) ? `${num(prog.fps, 1)} fps now` : ''}</span></div>
           <div class="stat"><span class="stat-label">Time left</span><span class="stat-val">${active && !paused ? dur(p.leftMs) : '—'}</span><span class="muted tiny">started ${esc(when(snap.createdAt))}</span></div>
-          <div class="stat"><span class="stat-label">Saved</span><span class="stat-val">${bytes(saved)}</span><span class="muted tiny">${src ? `${pct((saved / src) * 100)} of ${bytes(src)}` : ''}</span></div>
+          <div class="stat"><span class="stat-label">${cfg.outputMode === 'separate' ? 'Copies smaller by' : 'Saved'}</span><span class="stat-val">${bytes(saved)}</span><span class="muted tiny">${src ? `${pct((saved / src) * 100)} of ${bytes(src)}` : ''}</span></div>
           <div class="stat"><span class="stat-label">Working now</span><span class="stat-val">${prog.encodingNow ?? c.working}</span><span class="muted tiny">${prog.waitingOnNode ? `${plural(prog.waitingOnNode, 'clip')} waiting on nodes` : enc?.run?.wh ? `${num(enc.run.wh, 1)} Wh so far${enc.run.nodeWh > 0 ? ` (${num(enc.run.nodeWh, 1)} on nodes)` : ''}` : ''}</span></div>
           ${power?.combined && power.nodes?.length ? `<div class="stat"><span class="stat-label">All servers</span><span class="stat-val">${watts(power.combined.totalW)}</span><span class="muted tiny">${esc([`this ${fin(power.totalW) ? Math.round(power.totalW) : '—'}`, ...power.nodes.map((n) => `${n.name} ${n.online && fin(n.totalW) ? Math.round(n.totalW) : n.online ? '?' : 'off'}`)].join(' · '))}</span></div>` : ''}
           <div class="stat"><span class="stat-label">Problems</span><span class="stat-val" style="${c.failed ? 'color:var(--bad)' : ''}">${c.failed}</span><span class="muted tiny">${c.skipped ? `${c.skipped} skipped` : ''}</span></div>
@@ -366,7 +372,7 @@ export default {
           <label class="check full"><input type="checkbox" id="a-hold"${s.holdManual ? ' checked' : ''}> Also pause conversions I start by hand outside these hours</label>
           <label class="check full"><input type="checkbox" id="a-keep"${s.keepRunning ? ' checked' : ''}> Let a running conversion finish when the hours end</label>
         </div>
-        <p class="muted small">${st.lastCheckAt ? `Last checked ${esc(ago(st.lastCheckAt))}${fin(st.lastNewFiles) ? `, ${plural(st.lastNewFiles, 'new clip')}` : ''}. ` : ''}${s.enabled && st.nextCheckAt ? `Next check ${esc(when(st.nextCheckAt))}.` : ''}${st.pausedForWindow ? ' Paused outside the hours.' : ''}${st.error ? ` <span style="color:var(--bad)">${esc(typeof st.error === 'string' ? st.error : explain(st.error))}</span>` : ''}</p>
+        <p class="muted small">${st.lastCheckAt ? `Last checked ${esc(ago(st.lastCheckAt))}${fin(st.lastNewFiles) ? `, ${plural(st.lastNewFiles, 'new clip')}` : ''}. ` : ''}${s.enabled && st.nextCheckAt ? `Next check ${esc(when(st.nextCheckAt))}.` : ''}${st.pausedForWindow ? ' Paused outside the hours.' : ''}${st.error ? ` <span style="color:var(--bad)">${esc(explain(typeof st.error === 'string' ? { code: st.error } : st.error))}</span>` : ''}</p>
         <p class="small" data-auto-why${autoNow ? '' : ' hidden'}>${autoNow ? `${esc(autoNow)}.` : ''}</p>
         <div class="actions">
           <button class="btn" type="button" id="a-check"${s.enabled ? '' : ' disabled'}>${icon('refresh')} Check now</button>
@@ -439,8 +445,9 @@ export default {
     };
 
     let lastState = null;
-    const stop = follow((s) => {
+    const stop = follow((s, why) => {
       snap = s;
+      problem = why;
       if (dead) return;
       // (each part waits while text in it is highlighted)
       liveDraw(ORBIT(), drawOrbit);

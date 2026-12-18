@@ -41,6 +41,10 @@ pub trait Ctx: Send + Sync + 'static {
     fn vehicle(&self, id: &str) -> Option<VehicleRef> {
         self.vehicles().into_iter().find(|v| v.id == id)
     }
+    /// the vehicle's share is reachable (vehicles.share(v).isHealthy(); true without a share)
+    fn share_healthy(&self, _id: &str) -> bool {
+        true
+    }
     /// vehicles.studioRoot(v): the TeslaCam folder inside the share
     fn studio_root(&self, id: &str) -> Option<PathBuf>;
     /// the last scan's files (None before the first scan)

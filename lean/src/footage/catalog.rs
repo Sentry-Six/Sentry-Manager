@@ -139,6 +139,38 @@ impl Catalog {
         Ok(self.last_scan(vehicle)?.is_some_and(|l| l.root == root && l.files > 0))
     }
 
+    /// A removed vehicle's rows, BATCH at a time (the scan's row first: without it a scan never
+    /// resumes from what is left of them).
+    pub fn forget(&self, vehicle: &str) -> rusqlite::Result<()> {
+        self.invalidate(vehicle)?;
+        for table in ["catalog_files", "catalog_dirs", "clip_codecs"] {
+            let sql = format!("DELETE FROM {table} WHERE vehicle_id = ?1 AND rel IN (SELECT rel FROM {table} WHERE vehicle_id = ?1 LIMIT {BATCH})");
+            loop {
+                let gone = self.conn().execute(&sql, [vehicle])?;
+                if gone < BATCH {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every vehicle that has rows (each found by the index, not by reading all rows).
+    pub fn vehicle_ids(&self) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+        let mut ids = std::collections::BTreeSet::new();
+        for table in ["catalog_scans", "catalog_files", "catalog_dirs", "clip_codecs"] {
+            let sql = format!("SELECT MIN(vehicle_id) FROM {table} WHERE vehicle_id > ?1");
+            let mut last = String::new();
+            loop {
+                let next: Option<String> = self.conn().query_row(&sql, [&last], |r| r.get(0))?;
+                let Some(id) = next else { break };
+                ids.insert(id.clone());
+                last = id;
+            }
+        }
+        Ok(ids)
+    }
+
     fn last_scan(&self, vehicle: &str) -> rusqlite::Result<Option<LastScan>> {
         self.conn()
             .query_row("SELECT format, root, started_ms, scanned_at, files, bytes FROM catalog_scans WHERE vehicle_id = ?1", [vehicle], |r| {

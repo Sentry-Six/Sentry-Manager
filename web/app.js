@@ -313,7 +313,7 @@
     }
     if (held.page && !selecting(page)) {
       held.page = false;
-      render();
+      if (!policyEdited()) render();
     }
   }
   document.addEventListener('pointerdown', (e) => { pressing = e.button === 0 ? e.target : null; }, true);
@@ -1640,8 +1640,9 @@
   async function play(v, id) {
     try {
       const d = await api(`/api/vehicles/${v.id}/recordings/${id}`);
-      // events open their own folder; drives open the clip folder they are in
-      openStudio('viewer', { folder: d.folderPath });
+      // events open their own folder; drives open the clip folder they are in, at
+      // their day and first clip (that folder can hold every day there is)
+      openStudio('viewer', { folder: d.folderPath, ...(!d.eventId && d.startKey ? { date: d.day, at: `${d.startKey}~0` } : {}) });
     } catch (err) {
       toast(err.message, true);
     }
@@ -1802,6 +1803,9 @@
   // Policies | Per car (web/subTabs.js): #/policies/<tab>, #/policies the one used last
   const POLICY_TABS = [['retention', 'Policies'], ['per-car', 'Per car']];
   let policiesTab = 'retention';
+  // something was typed in the policy's form and is not saved: a live update does not redraw it
+  let policyTyped = false;
+  function policyEdited() { return state.route === 'policies' && policiesTab === 'retention' && policyTyped; }
   pages.policies = async (sub) => {
     const seq = renderSeq;
     const { pickSubTab, subTabsHtml } = await import('/web/subTabs.js');
@@ -1828,12 +1832,14 @@
         <div class="form" style="margin-top:16px"><label class="field">Run at (server time)<input class="input" type="time" name="runAt" value="${esc(policy.runAt)}"></label>
           <label class="field">Empty the Recycle Bin after (days)<input class="input" type="number" min="1" max="365" name="binDays" value="${policy.binDays ?? ''}" placeholder="never: you empty it"></label>
           <label class="field">Keep the footage under (GB)<input class="input" type="number" min="1" step="any" name="maxGB" value="${policy.maxGB ?? ''}" placeholder="no limit"></label></div>
-        <div class="note${preview.recordings ? ' amber' : ''}">${preview.recordings ? `With these settings, the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : 'With these settings, nothing would be moved right now.'}
-          ${policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.` : ''}</div>
+        <div class="note${preview.recordings ? ' amber' : ''}">${preview.recordings ? `With these settings, the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage could not be read yet, so what would move is not known.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these settings, nothing would be moved right now.'}
+          ${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${when(policy.lastTryAt)}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : ''}</div>
         <div class="form-actions"><button class="btn" type="button" id="pol-run">Run now</button><button class="btn solid" type="submit">Save policy</button></div>
       </form></div>`;
     page.innerHTML = html;
+    policyTyped = false;
     const form = $('pol');
+    form.oninput = form.onchange = () => { policyTyped = true; };
     const read = () => {
       const fd = new FormData(form);
       return { enabled: fd.get('enabled') === 'on', runAt: fd.get('runAt'), keepDays: Object.fromEntries(['Recent', 'Sentry', 'Saved', 'Other'].map((c) => [c, fd.get(`keep-${c}`) || null])), binDays: fd.get('binDays') || null, maxGB: fd.get('maxGB') || null };
@@ -1850,15 +1856,18 @@
     };
     $('pol-run').onclick = async () => {
       try {
-        await api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body: read() });
-        const p = await api(`/api/vehicles/${v.id}/policy`);
+        // (counted for the form as it is; nothing is saved before the yes)
+        const body = read();
+        const p = await api(`/api/vehicles/${v.id}/policy/preview`, { body });
         // (a run with nothing to move still empties the Recycle Bin of old items, when set to)
         const n = p.preview.recordings;
         const bin = Number(p.policy.binDays) || 0;
+        if (p.preview.known === false) return toast('The footage could not be read yet, so nothing can be moved.', true);
         if (!n && !bin) return toast('Nothing to move right now.');
         const { emptyLine, ranText } = await import('/web/cleanupNotes.js');
-        if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}`, ok: 'Run now', danger: bin > 0 }))) return;
-        const out = await api(`/api/vehicles/${v.id}/policy/run`, { body: {} });
+        if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>The policy is also saved as it is on the page.</p>`, ok: 'Run now', danger: bin > 0 }))) return;
+        const { policy: saved } = await api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body });
+        const out = await api(`/api/vehicles/${v.id}/policy/run`, { body: { expect: saved } });
         toast(ranText(out.moved.length, bin));
         render();
       } catch (err) {
@@ -1891,7 +1900,7 @@
     page.innerHTML = head('Your archive workspace', 'Jobs', clear) + pills() + `<div class="card">
       ${jobs.length ? `<table class="table"><thead><tr><th>Job</th><th>Status</th><th>Details</th><th>Started</th><th>Took</th>${withEnergy ? '<th>Energy</th>' : ''}</tr></thead><tbody>
         ${jobs.map((j) => `<tr><td><b>${esc(j.title)}</b><br><span class="muted small">${esc(j.type)}</span></td><td>${chip(j.status)}</td><td class="small">${esc(j.detail || '')}${downloads[j.id] ? `<div>${downloads[j.id]}</div>` : ''}</td><td class="small">${when(j.startedAt)}</td>
-          <td class="small mono">${j.status === 'interrupted' ? '—' : j.finishedAt ? took(j.finishedAt - j.startedAt) : '…'}</td>${withEnergy ? `<td class="small mono energy">${esc(energy(j.energy))}</td>` : ''}</tr>`).join('')}</tbody></table>`
+          <td class="small mono">${j.status === 'interrupted' ? '—' : j.finishedAt ? took(j.tookMs ?? j.finishedAt - j.startedAt) : '…'}</td>${withEnergy ? `<td class="small mono energy">${esc(energy(j.energy))}</td>` : ''}</tr>`).join('')}</tbody></table>`
         : '<p>No jobs yet. Scans, conversions, Recycle Bin actions and policy runs show up here.</p>'}</div>`;
     $('jobs-clear').onclick = () => clearJobs(v);
   };
@@ -2242,12 +2251,13 @@
 
   pages.notifications = async () => {
     const seq = renderSeq;
-    const { notifications } = await api('/api/notifications');
+    // (dismissed for everyone, so by an admin only)
+    const [{ notifications }, admin] = await Promise.all([api('/api/notifications'), api('/api/auth/me').then((me) => me.role === 'admin', () => true)]);
     if (seq !== renderSeq) return; // another page was opened meanwhile
     page.innerHTML = head('Your archive workspace', 'Notifications') + `<div class="card">
       ${notifications.length ? `<ul class="alerts" style="margin:0">${notifications.map((n) => `<li class="alert-item" style="${n.resolvedAt ? 'opacity:.6' : ''}"><span class="dot ${n.resolvedAt ? '' : n.level === 'critical' ? 'bad' : n.level === 'info' ? 'ok' : 'warn'}"></span>
         <div><b>${esc(unitText(n.title))}</b><span>${esc(unitText(n.message || ''))}</span><br><span class="muted small">${when(n.createdAt)}${n.resolvedAt ? ` · resolved ${when(n.resolvedAt)}` : ''}</span></div>
-        ${n.resolvedAt ? '<span></span>' : `<button class="btn sm" data-dismiss="${n.id}">Dismiss</button>`}</li>`).join('')}</ul>` : '<p>No notifications.</p>'}</div>`;
+        ${n.resolvedAt || !admin ? '<span></span>' : `<button class="btn sm" data-dismiss="${n.id}">Dismiss</button>`}</li>`).join('')}</ul>` : '<p>No notifications.</p>'}</div>`;
     page.querySelectorAll('[data-dismiss]').forEach((b) => {
       b.onclick = async () => {
         await api(`/api/notifications/${encodeURIComponent(b.dataset.dismiss)}/dismiss`, { body: {} }).catch((err) => toast(err.message, true));
@@ -3077,7 +3087,7 @@
     }[state.route] || [];
     // (not while the reader fills in a field: the redraw would take it
     // away; a switch the page keeps itself, data-kept, is redrawn as it is)
-    if (topics.some((t) => affects.includes(t)) && !document.querySelector('dialog[open]') && !document.activeElement?.matches('input:not([data-kept]), select, textarea')) {
+    if (topics.some((t) => affects.includes(t)) && !policyEdited() && !document.querySelector('dialog[open]') && !document.activeElement?.matches('input:not([data-kept]), select, textarea')) {
       // a highlight on the page: the update waits until it is gone
       if (selecting(page)) held.page = true;
       else render();

@@ -408,6 +408,35 @@ fn data_is_root_pgid_sticky_and_root_folders_stay_roots() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn data_copied_by_root_is_given_back_to_the_app() {
+    if !is_root() {
+        return eprintln!("skipped: needs root");
+    }
+    let dir = tmp("copied");
+    let cfg = base_cfg(&dir);
+    std::fs::create_dir_all(cfg.data.join("thumbs/a")).unwrap();
+    std::fs::write(cfg.data.join("manager.db"), "db").unwrap();
+    let lines = Mutex::new(Vec::new());
+    let log = |m: String| lines.lock().unwrap().push(m);
+    dirs::prepare_dirs(&cfg, &log, &log).unwrap();
+    // a root copy to another disk: every file is root's, the note of the owner says otherwise
+    for p in ["manager.db", "thumbs", "thumbs/a"] {
+        dirs::chown(&cfg.data.join(p), 0, 0).unwrap();
+    }
+    lines.lock().unwrap().clear();
+    dirs::prepare_dirs(&cfg, &log, &log).unwrap();
+    let uid = |p: &str| std::fs::symlink_metadata(cfg.data.join(p)).unwrap().uid();
+    assert_eq!(["manager.db", "thumbs", "thumbs/a"].map(uid), [1000, 1000, 1000]);
+    assert_eq!(["tls", ".supervisor", ".supervisor/owner"].map(uid), [0, 0, 0]);
+    assert_eq!(lines.lock().unwrap().len(), 1);
+    // nothing wrong: nothing is walked again
+    lines.lock().unwrap().clear();
+    dirs::prepare_dirs(&cfg, &log, &log).unwrap();
+    assert!(lines.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn signals_stop_the_app_and_its_code_is_the_supervisors() {
     let dir = tmp("signal");

@@ -448,6 +448,50 @@ impl Ui {
         error(&req.headers, StatusCode::BAD_REQUEST, &msg)
     }
 
+    /// PUT /api/dashboards: the account's dashboards, or with { active } alone only which one is
+    /// shown. Each save of the list counts one up (`version`); a page that says which version it
+    /// started from and is behind gets a 409 with the dashboards kept now, and nothing is changed.
+    fn put_dashboards(&self, req: &Req, user: &str, body: Option<&Value>) -> Res {
+        let h = &req.headers;
+        let key = format!("dash:{user}");
+        let _edit = crate::setting_edit();
+        let saved = match self.ctx.setting(&key) {
+            Ok(s) => s,
+            Err(e) => return self.internal(req, &e),
+        };
+        let version = saved.as_ref().and_then(|s| s.get("version")).and_then(Value::as_u64).unwrap_or(0);
+        if let Some(active) = body.filter(|b| b.get("boards").is_none()).and_then(|b| b.get("active")).and_then(Value::as_str) {
+            let Some(Value::Object(mut now)) = saved else { return error(h, StatusCode::BAD_REQUEST, "Send at least one dashboard.") };
+            let there = now.get("boards").and_then(Value::as_array).is_some_and(|l| l.iter().any(|b| b["id"].as_str() == Some(active)));
+            // (one deleted on another page meanwhile: the choice stays as it was)
+            if there {
+                now.insert("active".into(), json!(active));
+                if let Err(e) = self.ctx.set_setting(&key, &Value::Object(now.clone())) {
+                    return self.internal(req, &e);
+                }
+            }
+            return send_json(h, StatusCode::OK, &json!({ "active": now.get("active") }));
+        }
+        let mut clean = match settings::clean_boards(body) {
+            Ok(c) => c,
+            Err(e) => return error(h, StatusCode::BAD_REQUEST, &e),
+        };
+        // (a page from before versions sends none: kept as before)
+        if body.and_then(|b| b.get("version")).and_then(Value::as_u64).is_some_and(|v| v != version) {
+            let mut out = Map::new();
+            out.insert("error".into(), json!("Your dashboards were changed on another page."));
+            if let Some(Value::Object(now)) = settings::upgrade_boards(saved) {
+                out.extend(now);
+            }
+            return send_json(h, StatusCode::CONFLICT, &Value::Object(out));
+        }
+        clean["version"] = json!(version + 1);
+        match self.ctx.set_setting(&key, &clean) {
+            Ok(()) => send_json(h, StatusCode::OK, &clean),
+            Err(e) => self.internal(req, &e),
+        }
+    }
+
     /// The options of one serveFile call, with versionedScript applied.
     fn opts(&self, u: &Unversioned, p: &str, parts: &ServeParts) -> ServeOpts {
         let script_version = u.version.as_ref().filter(|_| is_script(p));
@@ -677,13 +721,7 @@ impl Ui {
                 (Ok(boards), Ok(car_data)) => ok(settings::dashboards(boards, car_data)),
                 (Err(e), _) | (_, Err(e)) => self.internal(req, &e),
             },
-            ("PUT", ["dashboards"]) => match settings::clean_boards(body.as_ref()) {
-                Ok(clean) => match self.ctx.set_setting(&format!("dash:{user}"), &clean) {
-                    Ok(()) => ok(clean),
-                    Err(e) => self.internal(req, &e),
-                },
-                Err(e) => bad(&e),
-            },
+            ("PUT", ["dashboards"]) => self.put_dashboards(req, &user, body.as_ref()),
             _ => not_found(h),
         })
     }
@@ -810,6 +848,37 @@ mod tests {
         t.join().unwrap();
         assert_eq!(*saved.lock().unwrap(), 1);
         assert_eq!(ctx.0.lock().unwrap()["prefetch"]["u|v"]["last"], json!(["/api/a"]));
+    }
+
+    #[test]
+    fn a_page_behind_on_the_dashboards_is_refused_and_a_choice_alone_changes_no_board() {
+        let dir = std::env::temp_dir().join(format!("lean-ui-dash-{}", std::process::id()));
+        let cfg = UiConfig { app_root: dir.join("app"), data: dir.join("data"), default_ui: None, app_version: String::new(), ffmpeg: "ffmpeg".into(), ffprobe: None, export_gpu: false, build_sha: None };
+        let ctx = Arc::new(MemCtx::default());
+        let ui = Ui::new(cfg, ctx.clone());
+        let put = |body: Value| {
+            let req = Req { method: Method::PUT, raw_path: "/api/dashboards".into(), search: String::new(), query: HashMap::new(), headers: HeaderMap::new(), body: Bytes::from(body.to_string()), peer: None, shown: Default::default() };
+            ui.api(&req, "/api/dashboards").expect("a route of this area").status().as_u16()
+        };
+        let kept = || ctx.0.lock().unwrap()["dash:admin"].clone();
+        let ids = || kept()["boards"].as_array().unwrap().iter().map(|b| b["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let board = |id: &str| json!({ "id": id, "name": id, "blocks": [] });
+        assert_eq!(put(json!({ "active": "a" })), 400, "none saved yet");
+        // saved before versions: it counts as 0
+        ctx.0.lock().unwrap().insert("dash:admin".into(), json!({ "boards": [board("a"), board("b")], "active": "a", "rev": 2 }));
+        assert_eq!(put(json!({ "boards": [board("a"), board("b"), board("track")], "active": "track", "version": 0 })), 200);
+        assert_eq!(kept()["version"], 1);
+        assert_eq!(put(json!({ "boards": [board("a"), board("b")], "active": "b", "version": 0 })), 409);
+        assert_eq!(ids(), ["a", "b", "track"], "the dashboard made on the other page stays");
+        assert_eq!(put(json!({ "active": "b" })), 200);
+        assert_eq!((kept()["active"].clone(), kept()["version"].clone()), (json!("b"), json!(1)));
+        assert_eq!(ids().len(), 3);
+        assert_eq!(put(json!({ "active": "gone" })), 200);
+        assert_eq!(kept()["active"], "b");
+        // a page from before versions still saves
+        assert_eq!(put(json!({ "boards": [board("a")], "active": "a" })), 200);
+        assert_eq!((ids(), kept()["version"].clone()), (vec!["a".to_string()], json!(2)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

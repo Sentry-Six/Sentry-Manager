@@ -9,6 +9,14 @@ Each vehicle has one footage source:
 - a **folder** you mount into the container yourself, below `/footage` (for
   example `- /volume1/TeslaCam:/footage/car`).
 
+Two vehicles can't use the same folder or share, or one inside the other: each
+would count the other's footage and clean it up by its own policy. If two of
+yours already do (older versions let you add a share twice), what is protected
+in one is kept in both. Remove one of them; its footage is not touched.
+
+You can point a vehicle one folder higher or lower (for example from
+`//nas/cam` to `//nas/cam/TeslaCam`): its protected recordings stay protected.
+
 Shares are protected against anyone on your network, with no settings that
 can weaken it:
 
@@ -74,12 +82,15 @@ Two things to check:
 - **Permissions.** The web app runs as user `1000:1000`. If the footage
   belongs to another user on the server, set `PUID` and `PGID` in `.env` to
   that user's numbers (`id <user>` shows them). Otherwise the vehicle shows
-  as read-only and nothing can be converted or moved to the Recycle Bin.
+  as read-only and nothing can be converted or moved to the Recycle Bin. The
+  folder you mount must itself be writable for that user, not only the folders
+  in it: check it with `ls -ldn /mnt/tesla`.
 - **Replacing originals** needs a filesystem that can rename a file without
   ever overwriting another one. Local disks with ext4, XFS or Btrfs can.
-  Sentry Manager tests this when it opens the folder; where it can't
-  (for example Unraid's pooled `/mnt/user` shares), *Replace originals* is
-  greyed out and only a separate destination is offered. On Unraid, use the
-  disk or cache path (`/mnt/disk1/...`, `/mnt/cache/...`) instead.
+  Where it can't (Unraid's pooled `/mnt/user` shares may be one), the clip
+  fails and its original is kept: on Unraid, use the disk or cache path
+  (`/mnt/disk1/...`, `/mnt/cache/...`) instead. In a folder the app can't
+  write to, *Replace originals* is refused when you start it; convert to a
+  separate destination there.
 
 Keep `/data` in its own folder, not inside the footage folder.

@@ -94,6 +94,91 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 - Aurora Footage: an older day stays selected after a reload or a live update, instead of jumping to the newest day.
 - Aurora Footage: pressing Older days twice no longer repeats days or skips the next ones.
 - Horizon and Flux Footage: an Older days button now reaches days past the newest 100.
+- CAN logs of a trip into another time zone are no longer deleted as "not linked to footage".
+- CAN logs sent while the car is away are kept until the trip's footage has had time to arrive, and while the Sentry USB still has footage to copy.
+- A power cut right after a CAN log arrives no longer leaves an empty log that cannot be sent again; logs already damaged this way can be sent again.
+- A CAN log that could not be read in because the disk was full or the folder was not writable is tried again later, and most logs skipped this way before are read in again after the update.
+- Minutes of car data left blank by a power cut are filled in again from the stored CAN log.
+- A CAN log with a date in the future no longer freezes the car values on the Stream Deck and in Home Assistant.
+- Cleaning up many CAN logs writes far less to the disk.
+- The same network share, or a folder inside it, can no longer be added as two vehicles; if you already have it twice, what you protected in one is now kept in both.
+- Protected and starred recordings stay protected when you point a vehicle one folder higher or lower.
+- After you restore a database snapshot, cleanup policies stay off until you check them and turn them on again.
+- A wrong date on the server no longer makes cleanup empty the Recycle Bin too early.
+- Recordings the car made before its clock was set (named 1970, for example) are cleaned up by the day they arrived, not first as the oldest.
+- Pressing Run now and then Cancel on the Policies page no longer saves the rule.
+- Cleanup no longer says nothing would be moved when the footage has not been read yet.
+- A read-only folder vehicle now tells you which folder's owner to change, and the guide's permission steps cover the top folder.
+- A new folder the server is not allowed to read is now named in an error instead of being left out silently.
+- Removing a vehicle also clears its file list and other leftovers from the data folder, so the database and its snapshots stop carrying them.
+- 'Full in' no longer gives a false alarm on the first days after the car has been parked for a while.
+- Recycle Bin items whose files were already deleted or restored no longer stay stuck in the list: they go at the next start, or when you delete them or empty the bin.
+- Removing the last star of a recording now unprotects it, whichever star you remove first.
+- Two stars saved, changed or removed at the same time no longer overwrite each other.
+- A Sentry or Saved event folder you renamed by adding words after its date keeps its event details and picture, and moving it to the Recycle Bin takes all its files.
+- Card pictures left empty by a power cut are made again by themselves.
+- A recording with an empty thumb.png or a bad first clip now gets its picture from another of its clips.
+- The support bundle now lists every clip the footage check found that will not play.
+- The footage check no longer ends at one slow read: it tries that file again at the end, and a check the share stopped goes on by itself later.
+- A folder the server may not open, such as lost+found, no longer stops automatic conversion or the Encoder benchmark for that vehicle.
+- The Encoder no longer converts deleted clips in a NAS recycle bin or clips inside NAS snapshots.
+- Replacing originals on a read-only vehicle is now refused at the start with the reason, instead of converting every clip and failing at the save.
+- Automatic conversion tries clips again that it had given up on while their folder could not be written.
+- Converting to a separate folder now says in Jobs how much smaller the copies are, instead of calling it space saved.
+- When a vehicle gets a new footage folder, its encoding settings and automatic conversion now go with it.
+- Encoding per vehicle now lists settings left behind by a folder no vehicle uses, with a Remove button.
+- Records of finished conversions older than 90 days are now cleaned up; the newest 50, and any with failed clips or files still to settle, are kept.
+- Clips whose file time is ahead of the server's clock now get their checksum line and timeline previews like any other clip.
+- The Map page says when a car has more than 1,000 events, and Show older loads the rest.
+- One clip dated in the future no longer turns off the "footage stopped arriving" alert and the missing-drive check.
+- Finding clips at a saved place now searches that place's own radius instead of always 150 m.
+- Drives made in another time zone keep the start and end place the cameras recorded.
+- Settings > Places counts each car's events on its own, so a busy car no longer hides the others, and it says when not all 90 days are counted.
+- An empty clip the car left behind is no longer reported as footage the Sentry USB didn't keep or upload.
+- Timeline previews and clip filmstrips work again at once after their cache folder is deleted, without a restart.
+- A NAS that goes offline no longer causes false "looks only partly archived" warnings.
+- Removing a car while its share is not answering no longer breaks the Drives page for the other cars.
+- The map now draws the route of the whole day in Horizon, Flux and Aurora, not only about 40 minutes of it.
+- A camera whose file is shorter than the others now holds its last picture instead of jumping back to the start of the minute.
+- Driving data is no longer shown for moments when the car was parked and recorded none.
+- When reading a clip's driving data fails, the Viewer asks again the next time you open the clip; Horizon, Flux and Daylight also say it could not be read.
+- Pressing the left arrow quickly, or holding it, now goes back 5 seconds per press, also across the start of a clip.
+- Frame by frame now goes on into the next and the previous clip in Horizon, Flux and Daylight.
+- When the connection is lost as a clip opens, the Viewer says so, waits on that clip and opens it again by itself, instead of calling good footage damaged.
+- Daylight keeps full screen and the enlarged camera when the day's next recording starts.
+- In every Viewer, the accelerator no longer jumps to nearly 100% at a light touch on cars that record it as 0 to 100.
+- Play on an older drive in Footage opens that drive, not the newest day, also when RecentClips is one flat folder (Sentry and Original interfaces).
+- Star this moment saves the moment you pressed the star, not where the video is when you press Save.
+- Dragging a zoomed still with the mouse no longer also clicks the camera, so the zoom stays.
+- The offer to pick up where you left off also comes when the Viewer is slow to load, and the saved spot is no longer overwritten before you answer it.
+- The built-in Viewer tries again when a folder could not be read, and says so when footage may be missing instead of saying everything loaded.
+- Turning the phone while a paused picture is zoomed in no longer leaves the camera black.
+- When the connection or the sign-in is lost while a day plays, the built-in Viewer says so, waits at that clip and plays on once it is back, instead of racing to the end of the day.
+- Export lengths are no longer written as '1 h 60 min' or '59 min 60 s'.
+- Viewer dashboards made on another device or tab are no longer erased by a page that was left open.
+- A new account with a removed person's name no longer opens with that person's Viewer dashboards.
+- The cleanup policy page says why the last cleanup did not run, and says so when the footage has not been read yet.
+- What you typed in a cleanup policy no longer disappears when the page refreshes.
+- Space and Enter on a focused button or tick box no longer pause a conversion or act on another row in Flux and Horizon.
+- Select all in Flux's Recycle Bin selects only the items shown.
+- A failed update check is shown as failed, not as up to date.
+- Emptying the Recycle Bin in the Sentry interface finishes even if you leave the page, and the page follows changes made elsewhere.
+- Where the Encoder may not be seen, the pages say so instead of showing that nothing is converting.
+- Changing one notification rule no longer undoes a change made in another window.
+- Saving the security rules from an older page no longer undoes another admin's change.
+- Database snapshots no longer fill a nearly full disk: old daily ones make room, or the health check says how much space is missing.
+- Energy used by a helper server stays in today's and this week's totals while it is asleep or off.
+- A data folder copied by root to another disk works again without fixing the file owners by hand.
+- The Sentry Overview and Daylight Home say when a vehicle's footage can't be read, for example when its drive is not mounted.
+- Protected and starred recordings stay protected when their folder is missing for a while and a copy of them is still there.
+- A new account no longer gets the read notifications of a removed account with the same name.
+- The Sentry USB page keeps showing the last known status while the share is offline.
+- The Viewer says that a folder could not be read when the share is offline, instead of showing it as empty.
+- Jobs: Took no longer counts the time a conversion was paused or waiting for a retry, in every interface.
+- A watch-only account can no longer dismiss alerts for everyone, and no longer sees the button.
+- Footage check: a check that did not finish, or could not read some files, says so and no longer says all fine. With more than 100 broken clips there is a link to the full list.
+- Encoder: a read-only footage folder and clips skipped in a system folder are explained in plain words.
+- Viewer: the car data bar shows no old values where the car recorded none, and tries again when the data could not be read.
 
 ## Build 186: A changelog per build
 

@@ -1,5 +1,5 @@
 import { ownedRender, scope } from '../core.js';
-import { esc, act, sheet } from '../core.js';
+import { esc, act, sheet, api as send, toast as say } from '../core.js';
 import { binNote, expiresIn } from '../bin.js';
 import { createSelection, longPress } from '../selection.js';
 import { plural, dayLabel, timeLabel, dayKey, size } from '../format.js';
@@ -26,16 +26,81 @@ async function renderPage(el, ctx) {
     policy = {},
     busy = false,
     progress = null,
-    outcome = '';
+    outcome = '',
+    asked = 0,
+    stale = false;
   async function load() {
+    const mine = ++asked;
     const [b, p] = await Promise.all([
       api('/api/bin?vehicle=' + encodeURIComponent(v.id)),
       api('/api/vehicles/' + encodeURIComponent(v.id) + '/policy'),
     ]);
-    if (!valid()) return;
+    if (!valid() || mine !== asked) return;
     items = b.items || [];
     policy = p.policy || p;
+    // (what is still there stays selected)
+    const gone = selection.ids().filter((id) => !items.some((i) => i.id === id));
+    if (gone.length) selection.remove(gone);
     draw();
+  }
+  // the bin changed elsewhere (another page, a cleanup rule): read again, after a deletion or a
+  // question that is open now
+  const refresh = () => {
+    if (!valid()) return;
+    if (busy || pending?.alive()) {
+      stale = true;
+      return;
+    }
+    stale = false;
+    load().catch(() => {});
+  };
+  const changed = (e) => {
+    if (e.detail?.includes('bin')) refresh();
+  };
+  // Empty is one request the server finishes by itself, also when this page is left
+  async function empty() {
+    if (!admin || busy || !valid()) return;
+    cancel();
+    const total = items.reduce((n, i) => n + i.bytes, 0);
+    const question = scope(() => [current()?.id], { signal: ctx.scope.signal, alive: valid });
+    pending = question;
+    const yes = await confirmDialog({
+      signal: question.signal,
+      title: 'Empty the Recycle Bin?',
+      body: `<p>${plural(items.length, 'item')} (${size(total)}) will be permanently deleted. This cannot be undone.</p>`,
+      ok: 'Empty Recycle Bin',
+      danger: true,
+    });
+    question.abort();
+    if (!yes || !valid()) {
+      if (stale) refresh();
+      return;
+    }
+    if (stale) {
+      // (something arrived or went while the question was open: it named another list)
+      say('The Recycle Bin changed meanwhile. Check the list, then empty it again.', true);
+      refresh();
+      return;
+    }
+    busy = true;
+    outcome = 'Deleting… The server finishes this by itself, also when you leave this page.';
+    draw();
+    try {
+      const out = await send('/api/bin/empty', { body: { confirm: true, vehicle: v.id } });
+      outcome = `Deleted ${plural(out.deleted, 'item')} (${size(out.bytes)})${out.failed ? `; ${Number(out.failed).toLocaleString()} could not be deleted` : ''}.`;
+      say(outcome, out.failed > 0);
+    } catch (e) {
+      outcome = '';
+      if (e.name !== 'AbortError') say(e.message, true);
+    } finally {
+      busy = false;
+      stale = false;
+      if (valid()) {
+        selection.clear();
+        draw();
+        await load().catch((e) => valid() && say('Could not refresh: ' + e.message, true));
+      }
+    }
   }
   async function run(ids, action) {
     if (!admin || busy || !valid()) return;
@@ -55,8 +120,11 @@ async function renderPage(el, ctx) {
         ok: 'Delete forever',
         danger: true,
       }))
-    )
+    ) {
+      controller.abort();
+      if (stale) refresh();
       return;
+    }
     if (!active()) return;
     busy = true;
     outcome = '';
@@ -110,7 +178,11 @@ async function renderPage(el, ctx) {
           draw();
           toast(outcome, failures.length > 0);
         }
+      } else if (completed < ids.length) {
+        // (the page was left: what was not reached stays in the Recycle Bin)
+        say(`Stopped when the Recycle Bin page was left: ${completed.toLocaleString()} of ${ids.length.toLocaleString()} ${action === 'restore' ? 'restored' : 'deleted'}.`, true);
       }
+      if (stale && valid()) refresh();
     }
   }
 
@@ -192,12 +264,8 @@ async function renderPage(el, ctx) {
         );
       else if (has('restore-selected')) await run(selection.ids(), 'restore');
       else if (has('delete-selected')) await run(selection.ids(), 'delete');
-      else if (has('empty')) {
-        await run(
-          items.map((i) => i.id),
-          'delete',
-        );
-      } else if (has('more')) {
+      else if (has('empty')) await empty();
+      else if (has('more')) {
         const box = document.createElement('section'),
           button = document.createElement('button');
         button.textContent = 'Delete forever';
@@ -222,9 +290,11 @@ async function renderPage(el, ctx) {
     cancel();
     unsubscribe();
     stopPress();
+    window.removeEventListener('s6:changed', changed);
     if (el.isConnected) document.body.classList.remove('selecting');
     el.onclick = el.onchange = null;
   };
+  window.addEventListener('s6:changed', changed);
   ctx.scope.signal.addEventListener('abort', teardown, { once: true });
   await load();
   return teardown;

@@ -286,7 +286,11 @@ const SOURCE_CHANGED_REASONS = [
 const NO_DETAIL_REASONS = {
     'out-of-memory': ['failedOutOfMemory', 'The server ran out of memory while encoding this clip, so Linux stopped the encode. It was tried again 3 times, and fewer clips now encode at once on the CPU. Retry failed runs it again; if it keeps happening, lower Clips at once or give the server more memory.'],
     'encoder-killed': ['failedEncoderKilled', 'Something outside the app stopped the encode (it was killed). It was tried again 3 times. Retry failed runs it again.'],
+    'source-read-only': ['failedSourceReadOnly', 'This server cannot write to the clip\'s folder, so its original could not be replaced and was kept as it is. Give the server write access to the folder, then use Retry failed, or convert to a separate folder.'],
 };
+
+// replacing originals in a folder this server cannot write to
+const SOURCE_READ_ONLY_WORDS = ['errorSourceReadOnly', 'This folder is read-only for this server, so its originals can\'t be replaced. Give the server write access to it, or choose a separate folder.'];
 
 function refusalWhy(failure, message = (_key, fallback) => fallback) {
     const detail = typeof failure?.detail === 'string' ? failure.detail.trim() : '';
@@ -2162,7 +2166,7 @@ function createFootageConverterController(options = {}) {
             const last = status.sources?.[source] || {};
             const why = autoBlocked(status, source, last);
             if (why) parts.push(why);
-            if (last.error) parts.push(message('autoError', 'Last check failed: {code}', { code: last.error }));
+            if (last.error) parts.push(message('autoError', 'Last check failed: {code}', { code: last.error === 'SOURCE_READ_ONLY' ? message(...SOURCE_READ_ONLY_WORDS) : last.error }));
             else if (Number.isSafeInteger(last.lastNewFiles)) {
                 parts.push(last.lastNewFiles === 0
                     ? message('autoNoneNew', 'No new clips at {time}', { time: clockTime(last.lastCheckAt) })
@@ -2305,6 +2309,7 @@ function createFootageConverterController(options = {}) {
             GROUP_REQUIRED: ['errorGroupRequired', 'Select at least one Tesla clip group.'],
             REPLACEMENT_CONFIRMATION_REQUIRED: ['errorReplacementConfirmation', 'Acknowledge and confirm replacement before starting.'],
             REPLACEMENT_UNAVAILABLE: ['errorReplacementUnavailable', 'Replace originals is not available on this system.'],
+            SOURCE_READ_ONLY: SOURCE_READ_ONLY_WORDS,
             AUTO_WINDOW_INVALID: ['errorAutoWindow', 'Choose different start and end hours for the time window.'],
             RECOVERY_REQUIRED: ['errorRecoveryRequired', 'This job stopped in the middle of replacing an original. Resume it to finish safely.'],
             INVALID_MANIFEST: ['errorInvalidManifest', "This job's saved record couldn't be updated. Use Cancel to set it aside."],

@@ -367,6 +367,24 @@ fn a_re_upload_gets_a_new_line_the_later_one_wins() {
 }
 
 #[test]
+fn a_clip_with_a_file_time_in_the_future_gets_its_line_once_it_settled() {
+    for (changed_ago, lines) in [(600_000.0, 1), (5_000.0, 0)] {
+        let s = setup(Setup {
+            tune: Some(Box::new(move |o: &mut Options| {
+                o.settle_ms = 60_000.0;
+                o.now = Box::new(start_now);
+                o.ctime_of = Box::new(move |_, _| start_now() - changed_ago);
+            })),
+            ..Default::default()
+        });
+        let abs = s.write(&s.clip_rel(&name(0.0, "front")), &random(1000));
+        set_mtime(&abs, start_now() + 365.0 * DAY);
+        s.run();
+        assert_eq!(s.lines().len(), lines, "changed {changed_ago} ms ago");
+    }
+}
+
+#[test]
 fn clips_sentry_usb_is_still_copying_wait_and_a_busy_clip_waits_too() {
     let s = setup(Setup::default());
     let a = name(0.0, "front");

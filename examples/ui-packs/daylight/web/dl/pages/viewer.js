@@ -13,7 +13,8 @@ import { createScrubber, attachTimelineTip } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras, savedPosition } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, readyTogether, clipAhead } from '/web/camSync.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, whenBack } from '/web/camSync.js';
+import { pedalScale } from '/web/pedalScale.js';
 import '/web/units.js';
 
 // mph or km/h: the one choice of every page (web/units.js); the car data under the
@@ -140,6 +141,17 @@ async function chooser(ctx, v) {
 }
 
 // ---------- the player ----------
+// the camera made big, kept from one recording of the day to the next
+let bigCam = null; // { vehicle, day, cam }
+// Full screen is of the page's view, which stays when the day's next recording
+// opens (the player in it is a new one each time); only the player shows in it.
+const FULL_CSS = `#view:fullscreen{overflow:auto;padding:0;background:#0b0d0e}
+#view:fullscreen .viewer-page{max-width:none;padding:0}
+#view:fullscreen .viewer-page>:not(.player){display:none}
+#view:fullscreen .player{border-radius:0;min-height:100vh}`;
+/** Whether an address opens a recording in the Viewer (its links all name the day). */
+const opensPlayer = (hash) => /^#\/?viewer\/[^?]*\?(.*&)?day=/.test(hash);
+
 async function player(ctx, v, day, recId) {
   const { view } = ctx;
   // the playlist: the day's recordings, in time order
@@ -241,6 +253,7 @@ async function player(ctx, v, day, recId) {
       <span><span class="kbd">F</span> full screen</span>
       <span><span class="kbd">E</span> export a video</span></div>`)}
     ${details('More details', `<p class="small muted">Folder <span class="mono">${esc(rec.folder)}</span> · ${plural(rec.fileCount, 'file')} · ${bytes(rec.bytes)}${rec.event ? ` · ${esc([rec.event.reason, rec.event.street, rec.event.city].filter(Boolean).join(' · '))}` : ''}</p>`)}
+    <style>${FULL_CSS}</style>
   </div>`;
 
   const $ = (sel) => view.querySelector(sel);
@@ -266,7 +279,7 @@ async function player(ctx, v, day, recId) {
     speedUnit: () => (st.units === 'mph' ? 'mph' : 'kmh'),
     onPick: (m) => {
       const i = segOf(m.clip);
-      if (i >= 0) { pendingSeek = Math.max(0, m.second - 3); load(i, st.playing); seekWhenReady(); return; }
+      if (i >= 0) { load(i, st.playing, Math.max(0, m.second - 3)); return; }
       // (opened without its day, the day's other recordings are found there)
       if (!day || recordingsAt(playlist, m.clip).length) go(`#/viewer/${enc(v.id)}?day=${enc(rec.day)}&at=${enc(`${m.clip}~${m.second}`)}`);
     },
@@ -276,12 +289,19 @@ async function player(ctx, v, day, recId) {
   });
   ctx.cleanup(() => moments.destroy());
 
-  // a seek asked for before the clip has loaded
+  // a seek asked for before the clip has loaded (a negative one counts from the clip's end)
   function seekWhenReady() {
     const m = master();
     if (pendingSeek === null || !m) return;
-    if (m.readyState >= 1) { const t = pendingSeek; pendingSeek = null; seek(t); return; }
-    m.addEventListener('loadedmetadata', () => { if (pendingSeek !== null) { const t = pendingSeek; pendingSeek = null; seek(t); } }, { once: true });
+    if (m.readyState < 1) { m.addEventListener('loadedmetadata', seekWhenReady, { once: true }); return; }
+    let t = pendingSeek;
+    pendingSeek = null;
+    if (t < 0) {
+      t += Number.isFinite(m.duration) ? m.duration : 0;
+      // (a clip shorter than the way back: on into the one before)
+      if (t < 0 && st.seg > 0) { load(st.seg - 1, st.playing || st.wantPlay, t); return; }
+    }
+    seek(t);
   }
   if (map) {
     const follow = () => map.setDark(darkLook());
@@ -348,8 +368,14 @@ async function player(ctx, v, day, recId) {
     const next = segs[st.seg + 1];
     ahead.follow(master(), () => (next ? [...videos.keys()].map((c) => next.cams[c] && mediaUrl(next.cams[c])) : []));
   }
-  function load(index, autoplay) {
+  let waitBack = null; // waiting for a clip the server could not send
+  ctx.cleanup(() => waitBack?.());
+  // `to`: the second to open at (see seekWhenReady); the start without one
+  function load(index, autoplay, to = null) {
     const mine = ++loadSeq;
+    waitBack?.();
+    waitBack = null;
+    pendingSeek = to;
     st.seg = Math.max(0, Math.min(segs.length - 1, index));
     st.wantPlay = autoplay;
     // scrub previews of this clip and its neighbours, ready before a drag
@@ -361,7 +387,8 @@ async function player(ctx, v, day, recId) {
       note.textContent = p ? '' : 'No video from this camera here';
       if (p) {
         vid.hidden = false;
-        if (vid.dataset.path !== p) {
+        // (a video that failed is loaded again, or it would stay failed)
+        if (vid.dataset.path !== p || vid.error) {
           failed.delete(c);
           vid.dataset.path = p;
           vid.src = mediaUrl(p);
@@ -395,6 +422,7 @@ async function player(ctx, v, day, recId) {
       const m = master();
       if (m && autoplay && !m.error) playAll();
     });
+    seekWhenReady();
     updateTime();
   }
 
@@ -410,10 +438,11 @@ async function player(ctx, v, day, recId) {
       const data = decodeTelemetry(await res.json());
       if (st.teleFor !== p || !ctx.alive()) return undefined;
       st.tele = data;
+      st.pedal = pedalScale(data.map((r) => r.accelerator), p);
       map?.addRoute(seg().ts, data);
       drawDash(at(data, (master()?.currentTime || 0) * 1000), data.length ? '' : 'none');
     } catch {
-      if (st.teleFor === p) drawDash(null, 'none');
+      if (st.teleFor === p) drawDash(null, 'failed');
     }
     return undefined;
   }
@@ -422,27 +451,38 @@ async function player(ctx, v, day, recId) {
     const el = $('#dash');
     if (!el) return;
     if (mode === 'loading') { el.innerHTML = '<div class="gauge"><span>Driving data</span><b class="muted" style="font-size:16px">Loading…</b></div>'; return; }
-    if (mode === 'none' || !r) { el.innerHTML = '<div class="gauge" style="grid-column:1/-1"><span>Driving data</span><b style="font-size:16px;font-weight:500" class="muted">This clip has no driving data (speed, gear, Autopilot).</b></div>'; return; }
+    if (mode || !r) {
+      const why = mode === 'failed' ? 'The driving data could not be read. Open the clip again to try once more.'
+        : mode === 'none' ? 'This clip has no driving data (speed, gear, Autopilot).'
+          : 'No driving data at this moment: the car records none while it is parked.';
+      el.innerHTML = `<div class="gauge" style="grid-column:1/-1"><span>Driving data</span><b style="font-size:16px;font-weight:500" class="muted">${why}</b></div>`;
+      return;
+    }
     const speed = st.units === 'mph' ? r.speedMps * 2.23694 : r.speedMps * 3.6;
     el.innerHTML = `
       <div class="gauge"><span>Speed</span><b>${Math.round(Math.abs(speed))}</b><small>${st.units === 'mph' ? 'mph' : 'km/h'}</small></div>
       <div class="gauge"><span>Gear</span><b class="gear">${['P', 'R', 'N', 'D'].map((g) => `<i class="${r.gear === g ? 'on' : ''}">${g}</i>`).join('')}</b></div>
       <div class="gauge${r.autopilot ? ' on' : ''}"><span>Autopilot</span><b style="font-size:18px">${esc(r.autopilot || 'Off')}</b></div>
       <div class="gauge${r.brake ? ' on' : ''}"><span>Brake</span><b style="font-size:18px">${r.brake ? 'Pressed' : '—'}</b></div>
-      <div class="gauge"><span>Accelerator</span><b>${Math.round((r.accelerator || 0) * (r.accelerator > 1 ? 1 : 100))}</b><small>%</small></div>
+      <div class="gauge"><span>Accelerator</span><b>${Math.round(st.pedal(r.accelerator))}</b><small>%</small></div>
       <div class="gauge"><span>Steering</span><b>${Math.round(r.steering || 0)}</b><small>°</small></div>
       <div class="gauge${r.blinkLeft || r.blinkRight ? ' on' : ''}"><span>Turn signal</span><b style="font-size:18px">${r.blinkLeft ? '← Left' : r.blinkRight ? 'Right →' : '—'}</b></div>`;
   }
 
   function playAll() {
     const m = master();
-    if (!m) return;
+    if (!m) {
+      // (no camera could be opened: loaded again, the connection may be back)
+      if (failed.size) load(st.seg, true, pendingSeek);
+      return;
+    }
     st.playing = true;
     for (const vid of videos.values()) {
       if (vid.hidden || !vid.src) continue;
       if (vid !== m) vid.currentTime = m.currentTime;
       vid.playbackRate = st.rate;
-      vid.play().catch(() => {});
+      // (a shorter file holds its last picture: played, it would start again)
+      if (!pastEnd(m, vid)) vid.play().catch(() => {});
     }
     drawPlay();
   }
@@ -450,6 +490,7 @@ async function player(ctx, v, day, recId) {
   function pauseAll() {
     pauses++;
     st.playing = false;
+    st.wantPlay = false;
     for (const vid of videos.values()) vid.pause();
     drawPlay();
   }
@@ -463,8 +504,9 @@ async function player(ctx, v, day, recId) {
   function seek(t) {
     const m = master();
     if (!m) return;
+    if (m.readyState < 1) { pendingSeek = Math.max(0, t); seekWhenReady(); return; }
     const d = Number.isFinite(m.duration) ? m.duration : 0;
-    const to = Math.max(0, Math.min(d ? d - 0.05 : t, t));
+    const to = Math.max(0, Math.min(d ? d - 0.01 : t, t));
     for (const vid of videos.values()) if (!vid.hidden && vid.src) vid.currentTime = to;
     updateTime();
   }
@@ -472,13 +514,21 @@ async function player(ctx, v, day, recId) {
     // across clips: past the end goes to the next one, before the start to the previous
     const m = master();
     if (!m) return;
+    if (pendingSeek !== null) {
+      // the clip is still loading: counted from the second it will open at
+      const t = pendingSeek + dir;
+      if (pendingSeek < 0 && t >= 0 && st.seg < segs.length - 1) load(st.seg + 1, st.playing, t);
+      else if (pendingSeek >= 0 && t < 0 && st.seg > 0) load(st.seg - 1, st.playing, t);
+      else pendingSeek = pendingSeek < 0 ? Math.min(t, -0.01) : Math.max(0, t);
+      updateTime();
+      return;
+    }
     const t = m.currentTime + dir;
-    if (t < 0 && st.seg > 0) {
-      load(st.seg - 1, st.playing);
-      const prev = master();
-      const jump = () => seek(Math.max(0, prev.duration + t));
-      if (prev.readyState >= 1) jump(); else prev.addEventListener('loadedmetadata', jump, { once: true });
-    } else if (Number.isFinite(m.duration) && t > m.duration && st.seg < segs.length - 1) load(st.seg + 1, st.playing);
+    const d = Number.isFinite(m.duration) ? m.duration : 0;
+    // (one frame on from the last frame, which never passes the end)
+    const last = dir > 0 && dir < 1 && m.currentTime >= d - Math.min(dir, 1 / 36) - 0.002;
+    if (t < 0 && st.seg > 0) load(st.seg - 1, st.playing, t);
+    else if (d && (t > d || last) && st.seg < segs.length - 1) load(st.seg + 1, st.playing, 0);
     else seek(t);
   }
   function changeSeg(dir) {
@@ -495,6 +545,7 @@ async function player(ctx, v, day, recId) {
   }
   function setFocus(cam) {
     st.focus = cam && st.focus !== cam ? cam : null;
+    bigCam = st.focus && { vehicle: v.id, day: rec.day, cam: st.focus };
     $('#cams').classList.toggle('focus', Boolean(st.focus));
     for (const [c, t] of tiles) {
       const big = c === st.focus;
@@ -505,7 +556,7 @@ async function player(ctx, v, day, recId) {
   }
   function updateTime() {
     const m = master();
-    const t = m?.currentTime || 0;
+    const t = pendingSeek > 0 ? pendingSeek : m?.currentTime || 0;
     const d = m && Number.isFinite(m.duration) ? m.duration : 0;
     const scrub = $('#scrub');
     if (!scrub) return;
@@ -545,11 +596,20 @@ async function player(ctx, v, day, recId) {
       if (c !== masterCam()) return;
       advance();
     });
-    vid.addEventListener('error', () => {
-      if (!vid.getAttribute('src')) return;
-      const note = tiles.get(c).querySelector('.cam-note');
-      note.textContent = 'This video can’t be played. The file may be damaged, or this browser can’t play it: try another browser, or convert it to H.265.';
-      note.hidden = false;
+    vid.addEventListener('error', async () => {
+      const src = vid.getAttribute('src');
+      if (!src) return;
+      const mine = loadSeq;
+      const stoppedAt = pendingSeek ?? vid.currentTime;
+      // what the camera's tile says: a lost connection is not a damaged file
+      const asked = fileAnswers(src).then((readable) => {
+        if (!ctx.alive() || mine !== loadSeq || vid.getAttribute('src') !== src) return null;
+        const note = tiles.get(c).querySelector('.cam-note');
+        note.textContent = readable ? 'This video can’t be played. The file may be damaged, or this browser can’t play it: try another browser, or convert it to H.265.'
+          : 'The connection was lost: the server could not send this video.';
+        note.hidden = false;
+        return readable;
+      });
       const led = c === masterCam();
       failed.add(c);
       if (!led) return;
@@ -563,6 +623,19 @@ async function player(ctx, v, day, recId) {
         else if (st.playing) m.play().catch(() => {});
         return;
       }
+      const readable = await asked;
+      if (readable === null || waitBack) return;
+      if (!readable) {
+        // the clip waits here, and opens again by itself
+        const resume = st.playing || st.wantPlay;
+        pauseAll();
+        const paused = pauses;
+        pendingSeek = stoppedAt;
+        waitBack = whenBack(src, () => { if (ctx.alive() && mine === loadSeq) load(st.seg, resume && pauses === paused, pendingSeek); });
+        toast('The connection was lost. The clip opens again by itself when it is back.');
+        return;
+      }
+      pendingSeek = null;
       // while playing, a clip no camera can play is skipped (see advance)
       if ((st.playing || st.wantPlay) && skipped < MAX_SKIPS) {
         skipped++;
@@ -611,7 +684,7 @@ async function player(ctx, v, day, recId) {
   view.querySelectorAll('.clip-dot').forEach((b) => { b.onclick = () => load(Number(b.dataset.seg), st.playing); });
   for (const [c, t] of tiles) t.addEventListener('click', () => setFocus(c));
   $('#full').onclick = () => {
-    const p = $('#player');
+    const p = view;
     if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
     else if (p.requestFullscreen) p.requestFullscreen().catch(() => toast('Full screen isn’t available here.'));
     else {
@@ -675,6 +748,9 @@ async function player(ctx, v, day, recId) {
   ctx.cleanup(() => {
     document.removeEventListener('keydown', onKey);
     for (const vid of videos.values()) { vid.pause(); vid.removeAttribute('src'); vid.load(); }
+    // (the day's next recording opens in the same full screen)
+    if (opensPlayer(location.hash)) return;
+    bigCam = null;
     if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
   });
   // a hidden tab stops playing (battery on phones)
@@ -701,9 +777,9 @@ async function player(ctx, v, day, recId) {
   });
   ctx.cleanup(() => slots.destroy());
   const atSeg = atClip ? segOf(atClip) : -1;
-  if (atSeg >= 0) { st.seg = atSeg; pendingSeek = Math.max(0, (Number(atSec) || 0) - 3); }
-  load(st.seg, new URLSearchParams(location.hash.split('?')[1] || '').get('autoplay') === '1');
-  seekWhenReady();
+  if (atSeg >= 0) st.seg = atSeg;
+  if (bigCam?.vehicle === v.id && bigCam.day === rec.day && tiles.has(bigCam.cam)) setFocus(bigCam.cam);
+  load(st.seg, new URLSearchParams(location.hash.split('?')[1] || '').get('autoplay') === '1', atSeg >= 0 ? Math.max(0, (Number(atSec) || 0) - 3) : null);
   moments.load(v.id, rec.day || day);
   if (!present.length) drawDash(null, 'none');
   if (map) loadRoute();

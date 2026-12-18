@@ -200,6 +200,69 @@ fn log(app: &App, level: Level, line: &str) {
     app.core.log("bin", level, line);
 }
 
+/// The setting that says in which Recycle Bin an item's files were last seen (`bin_place`).
+fn seen_key(item_id: &str) -> String {
+    format!("bin-seen:{item_id}")
+}
+
+/// Which Recycle Bin folder this is: the vehicle's footage source and the folder's own number.
+/// None while there is none (a share not mounted, another folder).
+fn bin_place(vehicle: &Vehicle, root: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = safe_join(root, BIN_DIR).ok()?;
+    let st = std::fs::symlink_metadata(dir).ok().filter(|m| m.is_dir())?;
+    Some(format!("{}|{}", vehicle.source_key(), st.ino()))
+}
+
+/// The item's files are in the Recycle Bin `place` (not kept: noted at the next start).
+fn note_seen(app: &App, item_id: &str, place: Option<&str>) {
+    let Some(place) = place else { return };
+    let (key, now) = (seen_key(item_id), json!(place));
+    if app.core.db().get(&key).is_ok_and(|had| had.as_ref() != Some(&now)) {
+        let _ = app.core.db().set(&key, &now);
+    }
+}
+
+/// Take an item off the list, with the note of where its files were.
+fn unlist(app: &App, item_id: &str) -> DbResult<()> {
+    app.core.db().remove_bin_item(item_id)?;
+    let _ = app.core.db().del(&seen_key(item_id));
+    Ok(())
+}
+
+/// Whether there is no file at `p` for sure (one that cannot be looked at now may be there).
+fn surely_gone(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
+}
+
+/// The file is at its own name again, whole.
+fn is_back(root: &Path, f: &BinFile) -> bool {
+    safe_join(root, &f.rel).is_ok_and(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() == f.size))
+}
+
+/// Why none of an item's files is in the Recycle Bin, when that is known for sure.
+#[derive(PartialEq)]
+enum Gone {
+    /// every file is back at its own name: it was restored
+    Back,
+    /// they were in this very Recycle Bin and are not now: they were deleted from it
+    Deleted,
+}
+
+/// An item whose files are gone while the list still has it (the server was stopped, or its
+/// database put back, between the two). None: a file is there, or it cannot be told from a
+/// folder or share that changed, where the files still are in the old one's bin.
+fn gone(app: &App, vehicle: &Vehicle, root: &Path, item: &BinItem) -> Option<Gone> {
+    if item.files.is_empty() || !item.files.iter().all(|f| safe_join(root, &f.bin_rel).is_ok_and(|p| surely_gone(&p))) {
+        return None;
+    }
+    if item.files.iter().all(|f| is_back(root, f)) {
+        return Some(Gone::Back);
+    }
+    let here = json!(bin_place(vehicle, root)?);
+    (app.core.db().get(&seen_key(&item.id)).ok().flatten() == Some(here)).then_some(Gone::Deleted)
+}
+
 fn item_id() -> String {
     format!("{}-{}", crate::media::base36(super::js::now() as u64), super::random_hex(4))
 }
@@ -362,6 +425,7 @@ pub fn trash_then(app: &Arc<App>, vid: &str, ids: &[String], reason: &str, after
             if let Err(e) = app.core.db().update_bin_files(&id, &moved, bytes) {
                 db_failed = Some(e);
             }
+            note_seen(app, &id, bin_place(&vehicle, &root).as_deref());
             gone.extend(moved.iter().map(|m| m.rel.clone()));
             // (a scan of this source walking now does not put them back)
             app.footage.scan_lock(vid).moved.lock().unwrap().extend(moved.iter().map(|m| (inv.root.clone(), m.rel.clone())));
@@ -486,6 +550,7 @@ pub fn adopt_original(app: &App, backup: &Path, original: &Path, dev: u64, ino: 
             // (moved either way: a restart's settling lists it)
             log(app, Level::Warn, &format!("{}: the Encoder's original of {rel} is in the Recycle Bin (item {id}), its listing was not updated: {e}", vehicle.name));
         }
+        note_seen(app, &id, bin_place(&vehicle, &real_root).as_deref());
         log(app, Level::Info, &format!("{}: the Encoder's original of {rel} moved to the Recycle Bin (item {id}); the clip itself is the converted copy", vehicle.name));
         Ok(id)
     })
@@ -518,7 +583,8 @@ fn thumbnail_of(app: &App, item: &BinItem) -> Option<(&'static str, PathBuf)> {
         if !abs.starts_with(&real_item) || abs == real_item {
             continue;
         }
-        if !std::fs::metadata(&abs).is_ok_and(|m| m.is_file()) {
+        // (an empty one, cut short by a power loss, shows nothing: the next is tried)
+        if !std::fs::metadata(&abs).is_ok_and(|m| m.is_file() && m.len() > 0) {
             continue;
         }
         return Some((if lower(f).ends_with("thumb.png") { "image" } else { "clip" }, abs));
@@ -578,16 +644,25 @@ fn adoptable(name: &str) -> bool {
     !a.is_empty() && a.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) && b.len() == 8 && b.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-/// After a restart: finish items a crash interrupted (keep what moved, drop what did not)
-/// and list bin folders the database does not know. (fixed, adopted)
+/// After a restart: finish items a crash interrupted (keep what moved, drop what did not),
+/// drop those whose files were deleted or restored already, and list bin folders the database
+/// does not know. (fixed, adopted)
 pub fn reconcile(app: &App, vid: &str) -> Res<(usize, usize)> {
-    let (_, root) = root_of(app, vid)?;
+    let (vehicle, root) = root_of(app, vid)?;
     let db = app.core.db();
     with_lock(app, vid, || {
         let mut fixed = 0;
         let mut adopted = 0;
+        let place = bin_place(&vehicle, &root);
         for item in db.bin_items(Some(vid))? {
             if !item.files.iter().any(|f| f.pending) {
+                if let Some(why) = gone(app, &vehicle, &root, &item) {
+                    unlist(app, &item.id)?;
+                    log(app, Level::Info, &format!("Recycle Bin: {} taken off the list, its files were {} already", item.label, if why == Gone::Back { "restored" } else { "deleted" }));
+                    fixed += 1;
+                } else if item.files.iter().any(|f| safe_join(&root, &f.bin_rel).is_ok_and(|p| exists(&p))) {
+                    note_seen(app, &item.id, place.as_deref());
+                }
                 continue;
             }
             // (a file that cannot be looked at now is not taken for one that did not move: later then)
@@ -605,6 +680,7 @@ pub fn reconcile(app: &App, vid: &str) -> Res<(usize, usize)> {
                 db.remove_bin_item(&item.id)?;
             } else {
                 db.update_bin_files(&item.id, &moved, moved.iter().map(|m| m.size).sum())?;
+                note_seen(app, &item.id, place.as_deref());
             }
             fixed += 1;
         }
@@ -655,7 +731,10 @@ pub fn reconcile(app: &App, vid: &str) -> Res<(usize, usize)> {
                 bytes: files.iter().map(|f| f.size).sum(), files, trashed_at: super::js::now().trunc(), reason: "recovered".into(),
             });
             match added {
-                Ok(()) => adopted += 1,
+                Ok(()) => {
+                    adopted += 1;
+                    note_seen(app, &name, place.as_deref());
+                }
                 Err(e) => log(app, Level::Warn, &format!("Recycle Bin: the unlisted folder {name} was not listed: {e}")),
             }
         }
@@ -685,6 +764,10 @@ fn not_here(vehicle: &str) -> Fail {
     Fail::new(409, format!("This item's files are not in the Recycle Bin of {vehicle}'s current folder (was its folder or share changed?). It stays listed; set the folder back to reach them."))
 }
 
+fn deleted_already(vehicle: &str) -> Fail {
+    Fail::new(409, format!("This item's files are no longer in the Recycle Bin of {vehicle}: they were deleted already, so they cannot be restored. Delete the item to take it off the list."))
+}
+
 /// Put an item back where it was; files whose spot is taken stay in the bin.
 /// { restored, conflicts }; a full scan follows in the background.
 pub fn restore(app: &Arc<App>, item_id: &str) -> Res<Value> {
@@ -697,7 +780,12 @@ pub fn restore(app: &Arc<App>, item_id: &str) -> Res<Value> {
         }
         let (vehicle, root) = root_of(app, &item.vehicle_id)?;
         if !item.files.is_empty() && none_here(&root, &item) {
-            return Err(not_here(&vehicle.name));
+            match gone(app, &vehicle, &root, &item) {
+                // (taken off the list below)
+                Some(Gone::Back) => {}
+                Some(Gone::Deleted) => return Err(deleted_already(&vehicle.name)),
+                None => return Err(not_here(&vehicle.name)),
+            }
         }
         let mut left: Vec<BinFile> = Vec::new();
         let mut missing = 0;
@@ -715,6 +803,12 @@ pub fn restore(app: &Arc<App>, item_id: &str) -> Res<Value> {
             };
             // (a bin copy that is not there stays listed: it is not restored, nor forgotten)
             if !exists(&from) {
+                // (a restore cut short put it back already)
+                if surely_gone(&from) && is_back(&root, f) {
+                    restored += 1;
+                    back.push(f.rel.clone());
+                    continue;
+                }
                 missing += 1;
                 left.push(f.clone());
                 continue;
@@ -743,7 +837,7 @@ pub fn restore(app: &Arc<App>, item_id: &str) -> Res<Value> {
         let protect = !back.is_empty() && (item.reason == "policy" || super::policies::get(app, &item.vehicle_id).map_or(true, |p| super::policies::moves(&p)));
         let protected = if protect { app.core.db().set_protected(&item.vehicle_id, &back, true) } else { Ok(()) };
         // (the files are back either way: a list that was not updated is the answer once the rest is done)
-        let kept = if left.is_empty() { app.core.db().remove_bin_item(item_id) } else { app.core.db().update_bin_files(item_id, &left, left.iter().map(|f| f.size).sum()) };
+        let kept = if left.is_empty() { unlist(app, item_id) } else { app.core.db().update_bin_files(item_id, &left, left.iter().map(|f| f.size).sum()) };
         let bin_rels: Vec<String> = item.files.iter().map(|f| f.bin_rel.clone()).collect();
         remove_empty_dirs(&root, &bin_rels, &|d| d == BIN_DIR || is_kept_dir(d));
         // (under the bin lock: a scan walking now does not leave them out as moved, and a scan that
@@ -806,8 +900,15 @@ pub fn delete_files(app: &App, item_id: &str) -> Res<(u64, DbResult<()>)> {
             return Err(still_moving());
         }
         let (vehicle, root) = root_to_delete(app, &item.vehicle_id)?;
+        let why = gone(app, &vehicle, &root, &item);
+        // (restored already: only the list goes, never the files back at their names)
+        if why == Some(Gone::Back) {
+            let bin_rels: Vec<String> = item.files.iter().map(|f| f.bin_rel.clone()).collect();
+            remove_empty_dirs(&root, &bin_rels, &|d| d == BIN_DIR || is_kept_dir(d));
+            return Ok((0, unlist(app, item_id)));
+        }
         // (nothing of it here: its files are elsewhere, and are not forgotten as deleted)
-        if !item.files.is_empty() && none_here(&root, &item) {
+        if why.is_none() && !item.files.is_empty() && none_here(&root, &item) {
             return Err(not_here(&vehicle.name));
         }
         let mut bytes = 0;
@@ -822,7 +923,7 @@ pub fn delete_files(app: &App, item_id: &str) -> Res<(u64, DbResult<()>)> {
         }
         let dir = safe_join(&root, &format!("{BIN_DIR}/{item_id}")).map_err(|e| Fail::internal(e.to_string()))?;
         safe_fs::rmrf_inside(&root, &dir).map_err(|e| Fail::internal(e.to_string()))?;
-        let kept = app.core.db().remove_bin_item(item_id);
+        let kept = unlist(app, item_id);
         let rels: Vec<String> = item.files.iter().map(|f| f.rel.clone()).collect();
         // (a note not kept: the footage check may count these clips as missing from the archive)
         if let Err(e) = super::deleted_clips::add(app.core.db(), &item.vehicle_id, &rels, super::js::now()) {
@@ -956,6 +1057,78 @@ mod tests {
         assert_eq!(std::fs::read(&x).unwrap(), b"original", "the clip is untouched");
     }
 
+    /// An item of one clip in the Recycle Bin: (its id, the clip's rel).
+    fn binned(c: &crate::footage::testing::OnCore, clip: &str) -> (String, String) {
+        let rel = format!("TeslaCam/RecentClips/{clip}-front.mp4");
+        let file = c.dir.join("footage/car").join(&rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"clip").unwrap();
+        c.app.scan_now("car", false).unwrap();
+        let ids: Vec<String> = c.app.state_of("car").unwrap().recordings.iter().map(|r| r.id.clone()).collect();
+        trash(&c.app, "car", &ids, "manual").unwrap();
+        let id = c.app.core.db().bin_items(Some("car")).unwrap().into_iter().find(|i| i.files.iter().any(|f| f.rel == rel)).unwrap().id;
+        (id, rel)
+    }
+
+    #[test]
+    fn an_item_whose_files_were_deleted_or_restored_already_comes_off_the_list() {
+        let c = crate::footage::testing::on_core("bin-gone");
+        let car = c.dir.join("footage/car");
+        let listed = |id: &str| c.app.core.db().bin_item(id).unwrap().is_some();
+        let rm = |id: &str| std::fs::remove_dir_all(car.join(BIN_DIR).join(id)).unwrap();
+        // deleted, its row left: a restart drops it, or Delete does
+        let (one, _) = binned(&c, "2020-01-01_08-00-00");
+        rm(&one);
+        assert_eq!(restore(&c.app, &one).unwrap_err().status, 409);
+        assert!(listed(&one));
+        assert_eq!(reconcile(&c.app, "car").unwrap(), (1, 0));
+        assert!(!listed(&one) && bin_bytes(&c.app, "car").unwrap() == 0);
+        assert_eq!(c.kept(&seen_key(&one)), None);
+        let (two, _) = binned(&c, "2020-01-01_09-00-00");
+        rm(&two);
+        assert_eq!(delete_forever(&c.app, &two).unwrap(), 0);
+        assert!(!listed(&two));
+        // an item from before it was noted where its files are: kept, as it cannot be told
+        let (old, rel) = binned(&c, "2020-01-01_10-00-00");
+        c.app.core.db().del(&seen_key(&old)).unwrap();
+        let held = c.dir.join("held");
+        std::fs::rename(car.join(BIN_DIR).join(&old), &held).unwrap();
+        assert_eq!(reconcile(&c.app, "car").unwrap(), (0, 0));
+        assert_eq!(delete_forever(&c.app, &old).unwrap_err().status, 409);
+        // its clip back at its name: restored, so off the list, and the clip stays
+        std::fs::create_dir_all(car.join(&rel).parent().unwrap()).unwrap();
+        std::fs::copy(held.join(format!("{rel}.binned")), car.join(&rel)).unwrap();
+        assert_eq!(delete_forever(&c.app, &old).unwrap(), 0);
+        assert!(!listed(&old));
+        assert_eq!(std::fs::read(car.join(&rel)).unwrap(), b"clip");
+        // a start notes where an older item's files are
+        std::fs::remove_file(car.join(&rel)).unwrap();
+        let (kept, _) = binned(&c, "2020-01-01_11-00-00");
+        c.app.core.db().del(&seen_key(&kept)).unwrap();
+        assert_eq!(reconcile(&c.app, "car").unwrap(), (0, 0));
+        assert!(c.kept(&seen_key(&kept)).is_some());
+        // a restore cut short after the files were back, before the list: restored
+        let (cut, rel) = binned(&c, "2020-01-01_12-00-00");
+        std::fs::rename(car.join(format!("{BIN_DIR}/{cut}/{rel}.binned")), car.join(&rel)).unwrap();
+        assert_eq!(restore(&c.app, &cut).unwrap(), json!({ "restored": 1, "conflicts": 0, "missing": 0, "failed": 0 }));
+        assert!(!listed(&cut) && car.join(&rel).exists());
+    }
+
+    #[test]
+    fn an_empty_thumb_png_in_the_bin_gives_the_clip_instead() {
+        let c = crate::footage::testing::on_core("bin-thumb");
+        let ev = c.dir.join("footage/car/TeslaCam/SentryClips/2020-01-01_08-00-00");
+        std::fs::create_dir_all(&ev).unwrap();
+        std::fs::write(ev.join("thumb.png"), b"").unwrap();
+        std::fs::write(ev.join("2020-01-01_07-59-00-front.mp4"), b"clip").unwrap();
+        c.app.scan_now("car", false).unwrap();
+        let id = c.app.state_of("car").unwrap().recordings[0].id.clone();
+        trash(&c.app, "car", &[id], "manual").unwrap();
+        let item = c.app.core.db().bin_items(Some("car")).unwrap()[0].id.clone();
+        let (kind, file) = thumbnail_source(&c.app, &item).unwrap().unwrap();
+        assert!(kind == "clip" && file.to_string_lossy().ends_with("-front.mp4.binned"));
+    }
+
     #[test]
     fn an_item_whose_files_are_not_in_this_folder_stays_listed_and_is_not_noted_deleted() {
         use std::os::unix::fs::MetadataExt;
@@ -976,6 +1149,12 @@ mod tests {
         assert_eq!(delete_forever(&c.app, &id).unwrap_err().status, 409);
         assert!(c.app.core.db().bin_item(&id).unwrap().is_some(), "still listed");
         assert!(super::super::deleted_clips::list(c.app.core.db(), "car", super::super::js::now()).unwrap().is_empty(), "not noted as deleted for good");
+        // (nor when another Recycle Bin is in this folder by now)
+        std::fs::create_dir_all(car.join(BIN_DIR)).unwrap();
+        assert_eq!(delete_forever(&c.app, &id).unwrap_err().status, 409);
+        assert_eq!(reconcile(&c.app, "car").unwrap(), (0, 0));
+        assert!(c.app.core.db().bin_item(&id).unwrap().is_some(), "still listed");
+        std::fs::remove_dir(car.join(BIN_DIR)).unwrap();
         // back where it was: restored
         std::fs::rename(c.dir.join("old-bin"), car.join(BIN_DIR)).unwrap();
         assert_eq!(restore(&c.app, &id).unwrap(), json!({ "restored": 1, "conflicts": 0, "missing": 0, "failed": 0 }));

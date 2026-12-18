@@ -38,6 +38,9 @@ impl Ctx for CoreViewer {
         let v = self.srv()?.app().vehicle(id)?;
         Some(VehicleRef { id: v.id, name: v.name, timezone: v.timezone, root: v.root })
     }
+    fn share_healthy(&self, id: &str) -> bool {
+        self.srv().is_none_or(|s| s.app().vehicles.share(id).is_none_or(|sh| sh.is_healthy()))
+    }
     fn studio_root(&self, id: &str) -> Option<PathBuf> {
         let s = self.srv()?;
         let app = s.app();

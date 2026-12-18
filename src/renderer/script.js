@@ -2372,6 +2372,7 @@ async function readFolderElectron(dirPath) {
     
     // Check if the selected folder itself is a clip folder
     const isClipFolder = ['recentclips', 'sentryclips', 'savedclips'].includes(folderNameLower);
+    const failedBefore = readsFailed();
     
     try {
         const rootNode = { name: folderName, path: dirPath, kind: 'directory' };
@@ -2440,8 +2441,9 @@ async function readFolderElectron(dirPath) {
 
     hideLoading();
     
+    const missed = readsFailed() > failedBefore;
     if (!folderStructure.dates.size) {
-        notify(t('ui.notifications.noDashcamClipsFound'), { type: 'warn' });
+        notify(missed ? SOME_NOT_READ : t('ui.notifications.noDashcamClipsFound'), { type: 'warn' });
         return;
     }
     
@@ -2478,7 +2480,8 @@ async function readFolderElectron(dirPath) {
         if (folderStructure !== structure) return;
     }
     
-    notify(t('ui.notifications.foundDatesWithClips', { count: sortedDates.length }), { type: 'success' });
+    if (missed) notify(SOME_NOT_READ, { type: 'warn' });
+    else notify(t('ui.notifications.foundDatesWithClips', { count: sortedDates.length }), { type: 'success' });
 }
 
 // Scan RecentClips using Electron fs (into the structure of the read it is part of)
@@ -2751,9 +2754,16 @@ async function gatherFilesForDateElectron(date) {
     return files;
 }
 
+// How many folders the server could not list so far (the shim answers those as empty)
+function readsFailed() {
+    return window.electronAPI?.readsFailed?.() || 0;
+}
+const SOME_NOT_READ = 'Some folders could not be read, so footage may be missing here. Reload the page to try again.';
+
 // Load date content using Electron fs
 async function loadDateContentElectron(date) {
     const mine = ++dayLoadSeq;
+    const failedBefore = readsFailed();
     if (!folderStructure?.dateHandles?.has(date)) {
         notify(t('ui.notifications.noDataForDate', { date: date }), { type: 'warn' });
         return;
@@ -2776,8 +2786,10 @@ async function loadDateContentElectron(date) {
 
     hideLoading();
 
+    const missed = readsFailed() > failedBefore;
     if (files.length === 0) {
-        notify(t('ui.notifications.noClipsFoundForDate', { date: date }), { type: 'info' });
+        if (missed) notify(SOME_NOT_READ, { type: 'warn' });
+        else notify(t('ui.notifications.noClipsFoundForDate', { date: date }), { type: 'info' });
         return;
     }
 
@@ -2790,7 +2802,8 @@ async function loadDateContentElectron(date) {
     // Update export button state after collection loads
     setTimeout(updateExportButtonState, 100);
 
-    notify(t('ui.notifications.loadedFilesForDate', { count: files.length, date: formatDateDisplay(date) }), { type: 'success' });
+    if (missed) notify(SOME_NOT_READ, { type: 'warn' });
+    else notify(t('ui.notifications.loadedFilesForDate', { count: files.length, date: formatDateDisplay(date) }), { type: 'success' });
 }
 
 function formatDateDisplay(dateStr) {
@@ -5335,7 +5348,59 @@ function onMasterLoaded() {
     playBtn.disabled = false;
 }
 
-function onMasterEnded() {
+// What a clip that does not load is down to: 'ok' (the server answers, so it is the clip),
+// 'signed-out', or 'offline'
+async function serverAnswer() {
+    const c = new AbortController();
+    const timer = setTimeout(() => c.abort(), 8000);
+    try {
+        const res = await fetch('/api/auth/me', { credentials: 'same-origin', cache: 'no-store', signal: c.signal });
+        return res.status === 401 ? 'signed-out' : res.status >= 500 ? 'offline' : 'ok';
+    } catch {
+        return 'offline';
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+// The next clip did not load while playing on. A damaged one is skipped, up to 3 in a row
+// (as in the interface packs); with the connection or the sign-in gone nothing is skipped:
+// it waits at that clip, and plays on once the server answers again.
+const MAX_SKIPPED = 3;
+async function skipOrWait(segIdx, failed) {
+    const coll = state.collection.active;
+    const here = () => state.collection.active === coll && nativeVideo.currentSegmentIdx === segIdx && !nativeVideo.playing;
+    nativeVideo.playing = false;
+    updatePlayButton();
+    let told = null;
+    for (;;) {
+        const answer = await serverAnswer();
+        // another day or clip was picked meanwhile
+        if (!here()) return;
+        if (answer === 'ok') break;
+        if (answer !== told) {
+            told = answer;
+            notify(answer === 'offline' ? 'The connection to the server was lost. The footage plays on once it is back.' : 'You are signed out. Sign in again (another tab will do) and the footage plays on.', { type: 'error' });
+        }
+        await new Promise(resolve => setTimeout(resolve, 5000));
+        if (!here()) return;
+    }
+    if (told) {
+        // back: the same clip again (the cameras did not fail, the connection did)
+        badFiles.clear();
+        nativeVideo.currentSegmentIdx = segIdx - 1;
+        onMasterEnded(failed - 1);
+    } else if (failed >= MAX_SKIPPED && segIdx + 1 < coll.groups.length) {
+        notify(`${failed} clips in a row could not be played, so it stopped here. Pick a later time on the timeline to go on.`, { type: 'error' });
+    } else if (segIdx + 1 < coll.groups.length) {
+        onMasterEnded(failed);
+    } else {
+        console.log('No more segments to try');
+    }
+}
+
+// failed: how many clips in a row did not load just before this
+function onMasterEnded(failed = 0) {
     console.log('onMasterEnded called, isTransitioning:', nativeVideo.isTransitioning, 'segIdx:', nativeVideo.currentSegmentIdx);
     
     // Guard against double-triggering during segment transitions
@@ -5355,6 +5420,7 @@ function onMasterEnded() {
         if (nextSegIdx < state.collection.active.groups.length) {
             // Set transition guard to prevent re-triggering
             nativeVideo.isTransitioning = true;
+            const coll = state.collection.active;
             
             // NOTE: If the video ended naturally, it was playing - so we should continue playing
             // The pause event fires before ended, so nativeVideo.playing is already false here
@@ -5367,17 +5433,10 @@ function onMasterEnded() {
                 playNative();
             }).catch(err => {
                 nativeVideo.isTransitioning = false;
-                console.error('Failed to load segment', nextSegIdx, '- skipping to next:', err);
-                // Skip to the next segment instead of stopping playback entirely
-                const skipIdx = nextSegIdx + 1;
-                if (skipIdx < state.collection.active.groups.length) {
-                    nativeVideo.currentSegmentIdx = nextSegIdx;
-                    onMasterEnded();
-                } else {
-                    console.log('No more segments to try');
-                    nativeVideo.playing = false;
-                    updatePlayButton();
-                }
+                console.error('Failed to load segment', nextSegIdx, err);
+                // (another day or clip picked meanwhile: that one's load failed this one)
+                if (state.collection.active !== coll || nativeVideo.currentSegmentIdx !== nextSegIdx) return;
+                skipOrWait(nextSegIdx, failed + 1);
             });
             return;
         } else {

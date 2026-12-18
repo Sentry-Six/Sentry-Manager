@@ -113,6 +113,30 @@ pub fn chown_tree(dir: &Path, uid: u32, gid: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether `name` in /data is the app's: not root's own folders, nor one set aside.
+fn is_apps(cfg: &Config, name: &std::ffi::OsStr) -> bool {
+    let p = cfg.data.join(name);
+    p != cfg.data.join("tls") && p != cfg.root_state() && !name.as_bytes().windows(11).any(|w| w == b".untrusted-")
+}
+
+/// Something of the app's directly in /data that is not the app user's: copied here by root
+/// (a move to another disk, a manager.db put back), the note of the owner with it. Links are not followed.
+fn owned_by_others(cfg: &Config) -> io::Result<bool> {
+    let dev = fs::symlink_metadata(&cfg.data)?.dev();
+    for e in fs::read_dir(&cfg.data)? {
+        let name = e?.file_name();
+        if !is_apps(cfg, &name) {
+            continue;
+        }
+        // (what chown_tree leaves alone, a link or another mount, never counts)
+        let Ok(st) = fs::symlink_metadata(cfg.data.join(&name)) else { continue };
+        if !st.file_type().is_symlink() && st.dev() == dev && (st.uid() != cfg.puid || st.gid() != cfg.pgid) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `prepareDirs`.
 pub fn prepare_dirs(cfg: &Config, log: &dyn Fn(String), warn: &dyn Fn(String)) -> io::Result<()> {
     fs::create_dir_all(&cfg.data)?;
@@ -143,16 +167,17 @@ pub fn prepare_dirs(cfg: &Config, log: &dyn Fn(String), warn: &dyn Fn(String)) -
     let want = format!("{puid}:{pgid}");
     // None: first start, or data from a version that ran as root
     let have = read_no_follow(&root_state.join("owner"), 64 * 1024).ok().map(|s| super::js::js_trim(&s).to_string());
-    if have.as_deref() != Some(want.as_str()) {
-        log(format!("giving the files in {} to {want} (one time)", cfg.data.display()));
+    let copied = have.as_deref() == Some(want.as_str()) && owned_by_others(cfg)?;
+    if copied || have.as_deref() != Some(want.as_str()) {
+        let why = if copied { "some belong to another user, as after a copy made by root" } else { "one time" };
+        log(format!("giving the files in {} to {want} ({why})", cfg.data.display()));
         let mut names: Vec<_> = fs::read_dir(&cfg.data)?.collect::<Result<Vec<_>, _>>()?.into_iter().map(|e| e.file_name()).collect();
         names.sort();
         for name in names {
-            let p = cfg.data.join(&name);
-            if p == tls_dir || p == root_state || name.as_bytes().windows(11).any(|w| w == b".untrusted-") {
+            if !is_apps(cfg, &name) {
                 continue;
             }
-            chown_tree(&p, puid, pgid)?;
+            chown_tree(&cfg.data.join(&name), puid, pgid)?;
         }
         safe_write(&root_state, "owner", format!("{want}\n").as_bytes(), 0o600)?;
     }

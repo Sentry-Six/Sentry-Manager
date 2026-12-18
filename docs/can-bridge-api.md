@@ -761,7 +761,12 @@ logs with their footage" (Nerd settings, *Keeping logs*; on by default):
 log that no footage of its car covers (on the share, in the Recycle Bin or
 protected) is deleted once it is that many days old, counted from its minute
 or from when it arrived when that was later (a bridge that uploads late gets
-the full time). The archive had a week to bring the clips. Every rule above
+the full time). It also waits until footage from at least a day after the log
+has been here that many days: until then the car may still be away with its
+clips. Nothing goes by this rule while the car's Sentry USB reports footage it
+has not copied yet, nor a log whose clips look a few hours off (a trip into
+another time zone: most logs around it have no clip either, and moving the
+clip times by some half hours would cover them). Every rule above
 about what is never touched applies to it too (unmapped keys, pending logs,
 an unhealthy share, an incomplete scan, a car with no footage at all). The
 audit line counts them ("… not linked to footage after 7 days").

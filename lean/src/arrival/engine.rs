@@ -681,9 +681,11 @@ impl Inner {
             return Outcome::Busy;
         }
         // (renamed into place just now: ctime; still being written: mtime; in
-        // whole milliseconds, as now(): a file time has a fraction of one)
+        // whole milliseconds, as now(): a file time has a fraction of one; either side of now,
+        // as a car whose clock was ahead leaves file times in the future)
         let ctime = (self.o.ctime_of)(Path::new(&c.abs), &md);
-        if self.now() - id.1.max(ctime).floor() < self.o.settle_ms {
+        let now = self.now();
+        if [id.1, ctime].iter().any(|at| (now - at.floor()).abs() < self.o.settle_ms) {
             return Outcome::Settling;
         }
         // encoded: our own conversion's output is noted by converted(); any other is not the Pi's bytes

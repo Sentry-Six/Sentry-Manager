@@ -104,14 +104,21 @@ pub struct Job {
     pub finished_at: Option<i64>,
     pub result: Value,
     pub external_id: Option<String>,
+    /// of its time from start to end, what it was paused or over (a conversion retried days later)
+    pub idle_ms: i64,
 }
 
 impl Job {
-    /// jobRow's JSON (the key order of the Node answer).
+    /// jobRow's JSON (the key order of the Node answer), with tookMs, the time it ran, where
+    /// that is not simply finishedAt - startedAt.
     pub fn to_json(&self) -> Value {
-        json!({ "id": self.id, "type": self.kind, "vehicleId": self.vehicle_id, "status": self.status, "title": self.title,
+        let mut v = json!({ "id": self.id, "type": self.kind, "vehicleId": self.vehicle_id, "status": self.status, "title": self.title,
             "detail": self.detail, "startedAt": self.started_at, "finishedAt": self.finished_at, "result": self.result,
-            "externalId": self.external_id })
+            "externalId": self.external_id });
+        if let (Some(end), true) = (self.finished_at, self.idle_ms > 0) {
+            v["tookMs"] = json!((end - self.started_at - self.idle_ms).max(0));
+        }
+        v
     }
 }
 
@@ -280,6 +287,7 @@ fn job_row(r: &Row) -> rusqlite::Result<Job> {
         // `r.result ? parse(r.result, null) : null`
         result: result.filter(|s| !s.is_empty()).and_then(|s| parse(&s)).unwrap_or(Value::Null),
         external_id: r.get("external_id")?,
+        idle_ms: r.get("idle_ms")?,
     })
 }
 
@@ -343,6 +351,8 @@ impl Db {
         for col in ["agent TEXT", "ip TEXT", "seen_at INTEGER"] {
             let _ = conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {col}"));
         }
+        // (what a job's "Took" leaves out; also added to databases from before)
+        let _ = conn.execute_batch("ALTER TABLE jobs ADD COLUMN idle_ms INTEGER NOT NULL DEFAULT 0");
         conn.execute_batch(CATALOG_SCHEMA)?;
         Ok(Db { conn: Mutex::new(conn), read: None, file: None, identity: None, last_notify_changed: Mutex::new(true) })
     }
@@ -683,6 +693,12 @@ impl Db {
                 id
             ],
         )?;
+        Ok(())
+    }
+
+    /// What a job's "Took" leaves out: the time it was paused or over before it ran again.
+    pub fn set_job_idle(&self, id: i64, idle_ms: i64) -> DbResult<()> {
+        self.conn().execute("UPDATE jobs SET idle_ms = ? WHERE id = ?", params![idle_ms.max(0), id])?;
         Ok(())
     }
 
@@ -1079,6 +1095,21 @@ mod tests {
         let j = db.job_by_external("converter:7").unwrap().unwrap();
         assert_eq!(j.status, "done");
         assert!(j.finished_at.is_some());
+    }
+
+    #[test]
+    fn took_leaves_out_the_days_between_a_conversion_and_its_retry() {
+        let db = Db::memory().unwrap();
+        let id = db.start_job(&NewJob { kind: "conversion".into(), title: "Convert".into(), external_id: Some("converter:9".into()), ..Default::default() }).unwrap();
+        let hour = 3_600_000;
+        let at = |from: i64, to: i64| db.conn().execute("UPDATE jobs SET started_at = ?, finished_at = ? WHERE id = ?", params![from, to, id]).unwrap();
+        at(hour, 4 * hour);
+        assert!(db.job_by_external("converter:9").unwrap().unwrap().to_json().get("tookMs").is_none(), "only where it differs");
+        // (retried 69 h after its end, for 5 minutes)
+        at(hour, 73 * hour + 300_000);
+        db.set_job_idle(id, 69 * hour).unwrap();
+        let j = db.job_by_external("converter:9").unwrap().unwrap().to_json();
+        assert_eq!((j["startedAt"].as_i64(), j["tookMs"].as_i64()), (Some(hour), Some(3 * hour + 300_000)));
     }
 
     #[test]

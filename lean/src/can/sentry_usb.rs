@@ -474,6 +474,19 @@ pub fn archived_since(s: Option<&Status>) -> Option<i64> {
     }
 }
 
+/// The Pi still holds footage it has not copied: an archive is running, was cut off, or failed
+/// with files left.
+pub fn archive_unfinished(s: Option<&Status>) -> bool {
+    s.is_some_and(|s| {
+        s.state == "transferring"
+            || match s.archive.result.as_deref() {
+                Some("in_progress") => true,
+                Some("failed") => s.archive.files_not_archived != Some(0),
+                _ => false,
+            }
+    })
+}
+
 // ---- the info file (sentryUsbDevice.js, sentryUsbCar.js)
 pub const DEVICE_FILE: &str = "device-status.json";
 pub const DEVICE_MAX: u64 = 16 * 1024;
@@ -854,16 +867,32 @@ impl SentryUsb {
             return None;
         };
         let before = self.cache.lock().unwrap().get(vid).cloned();
+        let now = (self.now)();
         let mut found: Option<(PathBuf, std::fs::Metadata)> = None;
+        let away = before.is_some() && !self.ctx.share_healthy(vid);
+        let mut no_answer = false;
         for f in Self::files_of(&v) {
-            if let Ok(st) = std::fs::metadata(&f) {
-                if st.is_file() {
+            if away {
+                break;
+            }
+            match std::fs::metadata(&f) {
+                Ok(st) if st.is_file() => {
                     found = Some((f, st));
                     break;
                 }
+                Ok(_) => {}
+                // (no answer is not the same as no file)
+                Err(e) => no_answer |= !matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR) | Some(libc::EACCES)),
             }
         }
-        let now = (self.now)();
+        let down = away || (no_answer && found.is_none());
+        // (the share is down: what was read last stays, the car files and the info file too)
+        if let Some(b) = before.as_ref().filter(|_| down) {
+            if let Some(c) = self.cache.lock().unwrap().get_mut(vid) {
+                c.read_at = now;
+            }
+            return b.status.clone();
+        }
         let next = match &found {
             None => Read { file: None, size: None, mtime: None, status: None, error: None, read_at: now },
             Some((f, st)) => match before.as_ref().filter(|b| b.file.as_ref() == Some(f) && b.size == Some(st.len()) && b.mtime == Some(mtime_ms(st))) {
@@ -963,6 +992,7 @@ impl SentryUsb {
         let (Some(range), Some(file)) = (nw.range.clone().filter(|_| nw.transferring), c.as_ref().and_then(|c| c.file.clone())) else { return Value::Null };
         let root = file.parent().and_then(|p| p.parent()).unwrap().to_path_buf();
         let key = format!("{}|{}|{}", root.display(), range.0, range.1);
+        let healthy = self.ctx.share_healthy(vid);
         let mut all = self.arrived.lock().unwrap();
         let a = all.entry(vid.to_string()).or_insert_with(|| (key.clone(), 0.0, None, HashMap::new()));
         if a.0 != key {
@@ -970,6 +1000,10 @@ impl SentryUsb {
         }
         if a.2.is_some() && (self.now)() - a.1 < ARRIVED_MS {
             return a.2.clone().unwrap();
+        }
+        // (the share is down: the last count, never none arrived)
+        if !healthy {
+            return a.2.clone().unwrap_or(Value::Null);
         }
         let stamp = |s: &str| s.chars().take(19).collect::<String>();
         let (first, last) = (stamp(&range.0), stamp(&range.1));
@@ -1071,9 +1105,9 @@ mod poll_tests {
     use super::*;
     use std::path::Path;
 
-    struct OneCar {
-        root: PathBuf,
-        healthy: std::sync::atomic::AtomicBool,
+    pub(super) struct OneCar {
+        pub root: PathBuf,
+        pub healthy: std::sync::atomic::AtomicBool,
     }
     impl CanCtx for OneCar {
         fn data_dir(&self) -> PathBuf {
@@ -1101,7 +1135,7 @@ mod poll_tests {
         fn audit(&self, _: &str, _: &str) {}
     }
 
-    fn write_state(root: &Path, state: &str) {
+    pub(super) fn write_state(root: &Path, state: &str) {
         std::fs::create_dir_all(root.join(DIR)).unwrap();
         // a different length each time, so the change is seen whatever the clock's resolution
         let pad = if state == "idle" { "" } else { "     " };
@@ -1169,6 +1203,36 @@ mod poll_tests {
         ctx.healthy.store(true, std::sync::atomic::Ordering::SeqCst);
         usb.poll();
         assert_eq!(usb.get("car1").map(|s| s.state), Some("transferring"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod down_tests {
+    use super::poll_tests::{write_state, OneCar};
+    use super::*;
+
+    #[test]
+    fn what_was_read_last_stays_while_the_share_is_down() {
+        let root = std::env::temp_dir().join(format!("sentry-usb-down-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        write_state(&root, "idle");
+        std::fs::write(root.join(DIR).join(DEVICE_FILE), "{}").unwrap();
+        std::fs::write(root.join(DIR).join(CAR_FILES), "# first_seen_unix\tpath\tsize\tmtime_unix\n").unwrap();
+        let ctx = Arc::new(OneCar { root: root.clone(), healthy: true.into() });
+        let usb = SentryUsb::new(ctx.clone());
+        usb.refresh("car1");
+        let there = || (usb.get("car1").is_some(), usb.device("car1").is_some(), usb.car_files("car1").is_some());
+        assert_eq!(there(), (true, true, true));
+        // unmounted: an empty folder is there instead
+        std::fs::remove_dir_all(root.join(DIR)).unwrap();
+        ctx.healthy.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(usb.refresh("car1").is_some());
+        assert_eq!(there(), (true, true, true));
+        // back, and the files are really gone
+        ctx.healthy.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(usb.refresh("car1").is_none());
+        assert_eq!(there(), (false, false, false));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

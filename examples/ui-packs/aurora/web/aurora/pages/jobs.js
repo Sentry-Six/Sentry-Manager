@@ -33,7 +33,7 @@ export default {
       const cur = state.power?.currency || '$';
       body.innerHTML = jobs.length ? `<ol class="timeline">${jobs.map((j) => {
         const [chip, word] = STATUS[j.status] || ['', j.status];
-        const took = j.status === 'interrupted' ? '' : j.finishedAt ? dur(j.finishedAt - j.startedAt) : 'running…';
+        const took = j.status === 'interrupted' ? '' : j.finishedAt ? dur(j.tookMs ?? j.finishedAt - j.startedAt) : 'running…';
         const e = j.energy;
         return `<li class="${esc(j.status)}"><div class="tl-top"><b>${esc(j.title)}</b><span class="chip ${chip}">${esc(word)}</span></div>
           ${j.detail ? `<p class="small" style="color:var(--ink-2)">${esc(j.detail)}</p>` : ''}${downloads[j.id] ? `<div class="row">${downloads[j.id]}</div>` : ''}

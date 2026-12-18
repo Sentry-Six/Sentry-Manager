@@ -89,7 +89,7 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
   root.innerHTML = `<div class="sentry-moments-sum" hidden></div><div class="sentry-moments-list"></div>
     ${now ? `<div class="sentry-moments-star"><button type="button" class="sentry-moments-starbtn">★ Star this moment</button>
       <form class="sentry-moments-form" hidden><input type="text" maxlength="200" placeholder="A note (optional): pothole, near miss…" aria-label="Note for this moment">
-      <button type="submit">Save</button><button type="button" data-cancel>Cancel</button></form></div>` : ''}
+      <span class="sentry-moments-note" data-star-at></span><button type="submit">Save</button><button type="button" data-cancel>Cancel</button></form></div>` : ''}
     <p class="sentry-moments-h" hidden>Starred</p><div class="sentry-moments-starlist"></div>
     <p class="sentry-moments-note sentry-moments-status" role="status" hidden></p>`;
   container.appendChild(root);
@@ -114,6 +114,13 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
   let seq = 0;
   let vehicle = null;
   let shownDay = null;
+  let starAt = null; // where the star was pressed (typing a note takes a while, and the video plays on)
+  function closeStar() {
+    starAt = null;
+    if (!form) return;
+    form.hidden = true;
+    starBtn.hidden = false;
+  }
 
   const speed = (mps) => (speedUnit() === 'kmh' ? `${Math.round(mps * 3.6)} km/h` : `${Math.round(mps * 2.23694)} mph`);
   const value = (m) => (m.kind === 'speed' ? speed(m.value) : `${(m.value / 9.81).toFixed(2)} g`);
@@ -215,10 +222,13 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
       un.disabled = false;
       return;
     }
-    if (e.target.closest('[data-cancel]')) { form.hidden = true; starBtn.hidden = false; }
+    if (e.target.closest('[data-cancel]')) closeStar();
   });
   starBtn?.addEventListener('click', () => {
-    if (!now?.()) return;
+    const at = now?.();
+    if (!at || !vehicle) return;
+    starAt = { vehicle, clip: at.clip, second: at.second };
+    form.querySelector('[data-star-at]').textContent = timeOf(starAt);
     starBtn.hidden = true;
     form.hidden = false;
     form.querySelector('input').value = '';
@@ -248,14 +258,13 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
   });
   form?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const at = now?.();
-    if (!at || !vehicle) return;
+    const at = starAt;
+    if (!at) return;
     const save = form.querySelector('[type=submit]');
     save.disabled = true;
     try {
-      const res = await send('POST', '/api/stars', { vehicle, clip: at.clip, second: Math.floor(at.second), note: form.querySelector('input').value });
-      form.hidden = true;
-      starBtn.hidden = false;
+      const res = await send('POST', '/api/stars', { vehicle: at.vehicle, clip: at.clip, second: Math.floor(at.second), note: form.querySelector('input').value });
+      closeStar();
       // (only say the recording is protected when the server protected it)
       if (res && res.protected) {
         starBtn.textContent = '★ Starred: its recording is protected';
@@ -278,6 +287,7 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
   return {
     async load(vehicleId, day) {
       const mine = ++seq;
+      if ((vehicleId || null) !== vehicle) closeStar();
       vehicle = vehicleId || null;
       shownDay = day || null;
       if (!vehicleId || !day) { list.innerHTML = ''; loadStars(); return; }

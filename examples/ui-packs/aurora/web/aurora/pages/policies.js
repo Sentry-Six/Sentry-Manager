@@ -31,7 +31,7 @@ const retention = {
       const el = $('#pol-note', body);
       if (!el) return;
       el.className = `note ${preview.recordings ? 'warn' : 'ok'}`;
-      el.innerHTML = `${preview.recordings ? `With these settings the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : 'With these settings nothing would move right now.'}${policy.lastRunAt ? `<br>Last run ${esc(whenFull(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.` : ''}`;
+      el.innerHTML = `${preview.recordings ? `With these settings the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage could not be read yet, so what would move is not known.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these settings nothing would move right now.'}${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${esc(whenFull(policy.lastTryAt))}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${esc(whenFull(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : ''}`;
     }
     function draw({ policy, preview }) {
       body.innerHTML = `<form id="pol" class="stack" novalidate>
@@ -69,14 +69,18 @@ const retention = {
     body.addEventListener('click', async (e) => {
       if (!e.target.closest('#run')) return;
       try {
-        const saved = await api(url, { method: 'PUT', body: read() });
-        note(saved);
+        // (counted for the form as it is; nothing is saved before the yes)
+        const wanted = read();
+        const would = await api(`${url}/preview`, { body: wanted });
         // (a run with nothing to move still empties the Recycle Bin of old items, when set to)
-        const n = saved.preview.recordings;
-        const bin = Number(saved.policy.binDays) || 0;
+        const n = would.preview.recordings;
+        const bin = Number(would.policy.binDays) || 0;
+        if (would.preview.known === false) { toast('The footage could not be read yet, so nothing can be moved.', 'bad'); return; }
         if (!n && !bin) { toast('Nothing to move right now.'); return; }
-        if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (${bytes(saved.preview.bytes)}) move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}`, ok: 'Run now', danger: bin > 0 }))) return;
-        const out = await api(`${url}/run`, { body: {} });
+        if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (${bytes(would.preview.bytes)}) move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>The policy is also saved as it is on the page.</p>`, ok: 'Run now', danger: bin > 0 }))) return;
+        const saved = await api(url, { method: 'PUT', body: wanted });
+        note(saved);
+        const out = await api(`${url}/run`, { body: { expect: saved.policy } });
         toast(ranText(out.moved?.length ?? out.moved, bin));
         await load(false);
       } catch (err) { toast(err.message, 'bad'); }

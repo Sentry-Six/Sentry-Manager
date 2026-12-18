@@ -37,6 +37,9 @@ export function autoWhy(auto, root, nameOf = () => '') {
   return '';
 }
 
+// a check's error codes that need words
+const ERRORS = { SOURCE_READ_ONLY: 'this vehicle’s folder is read-only for this server, so its originals can’t be replaced. Give the server write access to it, or choose a separate folder.' };
+
 /** What a press of Check now came to. */
 export function checkedNow(auto, root, nameOf) {
   const st = auto?.status || {};
@@ -46,7 +49,7 @@ export function checkedNow(auto, root, nameOf) {
   const mine = st.sources?.[root];
   // (a check that failed for another vehicle is not this one's)
   const error = mine ? mine.error : st.error;
-  if (error) return `The check did not work: ${error}`;
+  if (error) return `The check did not work: ${Object.hasOwn(ERRORS, error) ? ERRORS[error] : error}`;
   if (st.checking) return 'Checking for new clips…';
   if (st.pending?.[root] > 0) return `${n(st.pending[root], 'new clip')} waiting for the conversion that is running.`;
   return 'Checked: no new clips to convert.';

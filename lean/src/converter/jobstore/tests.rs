@@ -113,6 +113,54 @@ fn a_damaged_journal_line_that_adds_clips_is_refused() {
 
 /// Every poll lists the jobs: a damaged job is copied aside once, not once per poll.
 #[test]
+fn only_an_old_finished_job_nothing_needs_is_removed() {
+    let root = tmp("remove");
+    let store = quiet(&root);
+    let day = 86_400_000i64;
+    let now = 200 * day;
+    let make = |id: &str, state: &str, at: i64, clip_state: &str, extra: Value| {
+        let mut c = clip(0);
+        c["state"] = json!(clip_state);
+        match clip_state {
+            "completed" => (c["outputPath"], c["outputBytes"]) = (c["sourcePath"].clone(), json!(1)),
+            "failed" => c["failure"] = json!({ "code": "encode-failed", "retryable": false }),
+            _ => {}
+        }
+        let mut j = initial(id, vec![c]);
+        j.insert("state".into(), json!(state));
+        j.insert("updatedAt".into(), json!(at));
+        if state == "completed" {
+            j.insert("summaryDismissed".into(), json!(true));
+        }
+        for (k, v) in extra.as_object().unwrap() {
+            j.insert(k.clone(), v.clone());
+        }
+        store.create(&j).unwrap();
+    };
+    make("old", "completed", 100 * day, "completed", json!({}));
+    make("cancelled", "cancelled", 100 * day, "cancelled", json!({}));
+    make("recent", "completed", 190 * day, "completed", json!({}));
+    make("failed-clip", "completed", 100 * day, "failed", json!({}));
+    make("next-part", "completed", 100 * day, "completed", json!({ "moreAfter": "SentryClips/a" }));
+    make("paused", "paused", 100 * day, "queued", json!({}));
+    make("set-aside", "completed", 100 * day, "completed", json!({}));
+    fs::write(root.join("set-aside/job.json.set-aside-x"), b"{}").unwrap();
+    store.summaries().unwrap();
+    let gone: Vec<String> = store.job_folders().unwrap().into_iter().filter(|id| store.remove_finished(id, now - 90 * day).unwrap()).collect();
+    assert_eq!(gone, ["cancelled", "old"]);
+    assert!(!root.join("old").exists() && store.load("old").unwrap().is_none());
+    assert_eq!(store.summaries().unwrap().len(), 5);
+    assert!(store.load("set-aside").unwrap().is_some() && store.load("failed-clip").unwrap().is_some());
+    // what a stop left of a removal is no job, and goes
+    fs::create_dir_all(root.join(".removed-x")).unwrap();
+    fs::write(root.join(".removed-x/job.json"), b"{}").unwrap();
+    assert!(store.job_folders().unwrap().iter().all(|n| !n.contains("removed")));
+    store.clear_removed();
+    assert!(!root.join(".removed-x").exists());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn a_damaged_job_is_copied_aside_once_however_often_it_is_read() {
     let root = tmp("corrupt-once");
     let store = quiet(&root);

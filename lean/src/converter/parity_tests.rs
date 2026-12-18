@@ -390,6 +390,12 @@ fn automatic_conversion_decides_as_node_decides() {
             panic!("{e}");
         }
     }
+    // (that refused writes are told apart in an index is noted by this server only)
+    for (name, text) in mine["files"].as_object_mut().unwrap() {
+        if name.starts_with("index-") {
+            *text = json!(text.as_str().unwrap().replacen("\"refusals\":1,", "", 1));
+        }
+    }
     assert_eq!(mine["files"], theirs["files"], "the files written");
     assert!(theirs["steps"].as_array().unwrap().iter().any(|s| s["calls"].as_array().unwrap().iter().any(|c| c[0] == "setLanes")), "the scenario reaches the lanes");
 }

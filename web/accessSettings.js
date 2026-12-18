@@ -122,7 +122,7 @@ export function createAccessSettings(el, { cls = {}, h24 = null } = {}) {
         <p class="sx-muted sx-small">${v.twoFactor.without.length ? `Accounts without two-step sign-in now: <b>${v.twoFactor.without.map(esc).join(', ')}</b>.` : 'Every account has two-step sign-in.'}</p>
       </section>
       <section aria-labelledby="sx-h"><h3 id="sx-h">Admin work only from the home network</h3>
-        ${check('homeOnly.adminChanges', 'Admin changes only from the home network', 'From outside, admins can still look at everything, but every change that needs an admin (settings, vehicles and shares, accounts, deleting, the CAN Bridge\'s tokens, interfaces, updates) is refused with a message saying so. Turning this off again also needs the home network.', s.homeOnly.adminChanges)}
+        ${check('homeOnly.adminChanges', 'Admin changes only from the home network', 'From outside, admins can still look at everything except what the Encoder is doing, but every change that needs an admin (settings, vehicles and shares, accounts, deleting, the CAN Bridge\'s tokens, interfaces, updates) is refused with a message saying so. Turning this off again also needs the home network.', s.homeOnly.adminChanges)}
         ${check('homeOnly.adminPages', 'Settings and the other admin pages only from the home network', 'From outside, admin accounts are watch-only: footage, the Viewer, maps, exports and starred moments, no Settings, logs or accounts.', s.homeOnly.adminPages)}
       </section>
       <section aria-labelledby="sx-n"><h3 id="sx-n">The home network</h3>
@@ -144,13 +144,13 @@ export function createAccessSettings(el, { cls = {}, h24 = null } = {}) {
     }
   }
 
+  // only what was changed here: another admin's (or tab's) change since is never undone
   function collect() {
-    const out = { bans: {}, twoFactor: {}, homeOnly: {}, home: {} };
+    const out = {};
     for (const x of el.querySelectorAll('[data-k]')) {
       const [part, k] = x.dataset.k.split('.');
-      if (x.type === 'checkbox') out[part][k] = x.checked;
-      else if (x.type === 'number') out[part][k] = Number(x.value);
-      else out[part][k] = x.value.split(/[\s,]+/).filter(Boolean);
+      const value = x.type === 'checkbox' ? x.checked : x.type === 'number' ? Number(x.value) : x.value.split(/[\s,]+/).filter(Boolean);
+      if (JSON.stringify(value) !== JSON.stringify(view.settings[part]?.[k])) out[part] = { ...out[part], [k]: value };
     }
     return out;
   }
@@ -172,7 +172,9 @@ export function createAccessSettings(el, { cls = {}, h24 = null } = {}) {
 
   async function save() {
     const settings = collect();
-    const out = await run(() => api('/api/security/access', { method: 'PUT', body: JSON.stringify({ settings }) }));
+    // (the list is sent whole: refused when it is not the one this page started from any more)
+    const was = settings.home?.extra ? { homeExtra: view.settings.home.extra } : undefined;
+    const out = await run(() => api('/api/security/access', { method: 'PUT', body: JSON.stringify({ settings, was }) }));
     if (out && alive) {
       view = out;
       draw();

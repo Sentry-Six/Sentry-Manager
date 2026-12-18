@@ -30,6 +30,7 @@ export const ERROR_WORDS = {
   GROUP_REQUIRED: 'Pick at least one kind of footage.',
   REPLACEMENT_CONFIRMATION_REQUIRED: 'Tick the box to confirm that the originals may be replaced.',
   REPLACEMENT_UNAVAILABLE: 'Replacing originals isn’t possible on this storage. Make copies instead.',
+  SOURCE_READ_ONLY: 'This car’s folder is read-only for this server, so its originals can’t be replaced. Give the server write access to it, or make copies instead.',
   PATH_NOT_ALLOWED: 'That folder is outside the vehicle footage and the output folders.',
   PATH_OVERLAP: 'The copies can’t go inside the footage folder itself. Pick another folder.',
   PATH_UNAVAILABLE: 'That folder can’t be reached right now.',
@@ -94,17 +95,20 @@ export class Pace {
 }
 
 // ---------- the shared live stream ----------
-const live = { known: false, source: null, snap: null, revision: -1, nodeWaiting: null, listeners: new Set(), bench: new Set(), subscribed: false, retry: 1000 };
+// why what converts cannot be shown ('' when it can): never drawn as "nothing converts"
+export const NOT_SHOWN = 'Only an admin can see the Encoder, and from outside only when the rules in Settings → Security allow it.';
+const live = { known: false, problem: '', again: null, source: null, snap: null, revision: -1, nodeWaiting: null, listeners: new Set(), bench: new Set(), subscribed: false, retry: 1000 };
 
 function deliver() {
   for (const fn of [...live.listeners]) {
-    try { fn(live.snap, live.nodeWaiting); } catch (err) { console.warn(err); }
+    try { fn(live.snap, live.nodeWaiting, live.problem); } catch (err) { console.warn(err); }
   }
 }
 
 /** Take a snapshot (full or progress-only) into the shared state. */
 export function applySnapshot(next) {
   live.known = true;
+  live.problem = '';
   if (!next) {
     // no job (or the last one was put away)
     live.snap = null;
@@ -123,6 +127,19 @@ export function applySnapshot(next) {
     live.snap = { ...next, progress: next.progress ?? (live.snap?.id === next.id ? live.snap.progress : undefined) };
   }
   deliver();
+}
+
+async function readCurrent() {
+  try {
+    applySnapshot(await invoke('getCurrent'));
+  } catch (err) {
+    if (live.known) return;
+    live.problem = err?.status === 403 ? NOT_SHOWN : describe(err);
+    deliver();
+    // (a server that was starting or away: asked again; a refusal stays one)
+    clearTimeout(live.again);
+    if (err?.status !== 403) live.again = setTimeout(() => { if (!live.known && live.listeners.size) readCurrent(); }, 5000);
+  }
 }
 
 function openStream() {
@@ -163,12 +180,13 @@ function closeStreamIfIdle() {
   live.subscribed = false;
 }
 
-/** Follow the converter; fn(snapshot, nodeWaiting) on every change. Returns stop(). */
+/** Follow the converter; fn(snapshot, nodeWaiting, problem) on every change (problem: why there is
+ *  no job to show). Returns stop(). */
 export function follow(fn) {
   live.listeners.add(fn);
   openStream();
-  if (live.known) fn(live.snap, live.nodeWaiting);
-  else invoke('getCurrent').then(applySnapshot).catch(() => fn(null, null));
+  if (live.known) fn(live.snap, live.nodeWaiting, '');
+  else readCurrent();
   return () => {
     live.listeners.delete(fn);
     setTimeout(closeStreamIfIdle, 0);

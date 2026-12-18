@@ -2,11 +2,15 @@
 //! paired with the footage of its car that covers its minute; logs whose
 //! footage was deleted for good, logs older than all of the car's footage,
 //! and logs no footage covers after N days are deleted, never while the
-//! car's footage cannot be trusted. "Also delete its CAN data" deletes the
-//! logs of footage moved to the Recycle Bin at once.
+//! car's footage cannot be trusted. "No footage covers it" counts only once
+//! footage from after the log has been here that long too (`Reached`: before,
+//! the car may still be away with its clips), and never while the log fits a
+//! clip some hours off (`zone_doubt`: a trip into another time zone).
+//! "Also delete its CAN data" deletes the logs of footage moved to the
+//! Recycle Bin at once.
 //!
 //!   db 'can-keep'         { withFootage, deleteUnlinked, unlinkedDays }
-//!   db 'can-prune:<vid>'  { gone: [[from, to, at], ...], last: { at, removed, ... } }
+//!   db 'can-prune:<vid>'  { gone: [[from, to, at], ...], reached: [[start, at], ...], last: { at, removed, ... } }
 
 use super::ctx::{Car, CanCtx};
 use super::json::{self, n};
@@ -24,6 +28,8 @@ pub const MARGIN_MS: f64 = 3_600_000.0;
 pub const BATCH: usize = 500;
 pub const UNLINKED_DAYS: f64 = 7.0;
 const DAY_MS: f64 = 86_400_000.0;
+/// trust.json is written once in so many deletes of a run
+const SAVE_EVERY: usize = 50;
 const FRESH_MS: f64 = 30.0 * 60_000.0;
 const GONE_KEEP_MS: f64 = 7.0 * 86_400_000.0;
 
@@ -34,6 +40,49 @@ fn lower_bound(arr: &[f64], x: f64) -> usize {
 pub fn overlaps(starts: &[f64], from: f64, to: f64) -> bool {
     let i = lower_bound(starts, from - CLIP_MS + 1.0);
     i < starts.len() && starts[i] < to
+}
+
+/// The newest clip start a car kept, and when that was first seen here.
+type Reached = (f64, f64);
+
+/// `had` with the newest clip of `starts` noted at `now`, the ones no longer needed left out; and
+/// the time the footage had reached `days` days ago (-inf: not known yet). A clip dated after
+/// today (a car clock set wrong) does not count.
+fn reached_of(had: &[Reached], starts: &[f64], now: f64, days: f64) -> (Vec<Reached>, f64) {
+    let wait = days * DAY_MS;
+    let mut all: Vec<Reached> = had.iter().copied().filter(|r| r.1 <= now).collect();
+    let newest = starts.iter().rev().copied().find(|t| *t <= now + DAY_MS);
+    if let Some(t) = newest {
+        // (a few notes per wait are enough: one left out only makes it wait a little longer)
+        if all.last().is_none_or(|l| t > l.0 && now - l.1 >= wait / 28.0) {
+            all.push((t, now));
+        }
+    }
+    let past = all.iter().filter(|r| r.1 <= now - wait).map(|r| r.0).fold(f64::NEG_INFINITY, f64::max);
+    all.retain(|r| r.1 > now - wait || r.0 == past);
+    (all, past)
+}
+
+/// Logs looked at on each side of one, and how far away at most, by `zone_doubt`.
+const NEAR_LOGS: usize = 10;
+const NEAR_MS: f64 = DAY_MS;
+const HALF_HOUR_MS: f64 = 1_800_000.0;
+
+/// Whether log `i`, which no clip covers, may have its footage under another time zone: clip names
+/// are read in the car's one zone, and on a trip into another all of them are hours off. So when
+/// most logs around it have no clip either, and moving the clips by some half hours (up to 14
+/// hours) covers it and more of the logs around it than now. `linked`: the logs a clip covers.
+fn zone_doubt(all: &[Span], linked: &[bool], i: usize, starts: &[f64]) -> bool {
+    let s = &all[i];
+    let near: Vec<usize> = (i.saturating_sub(NEAR_LOGS)..all.len().min(i + NEAR_LOGS + 1)).filter(|&k| (all[k].from - s.from).abs() <= NEAR_MS).collect();
+    let now = near.iter().filter(|&&k| linked[k]).count();
+    if now * 2 >= near.len() {
+        return false;
+    }
+    (-28i32..=28).filter(|k| *k != 0).map(|k| k as f64 * HALF_HOUR_MS).any(|by| {
+        let fits = |x: &Span| overlaps(starts, x.from - by, x.to - by);
+        fits(s) && near.iter().filter(|&&k| fits(&all[k])).count() > now
+    })
 }
 
 pub struct Span {
@@ -100,6 +149,7 @@ pub struct Plan {
     pending: usize,
     held: Vec<(f64, f64)>,
     oldest: f64,
+    reached: Vec<Reached>,
 }
 
 pub struct CanPrune {
@@ -109,6 +159,8 @@ pub struct CanPrune {
     /// the log's data taken out of the index (and the sync told)
     pub drop: Box<dyn Fn(&str, &str) + Send + Sync>,
     pub on_change: Box<dyn Fn(&str) + Send + Sync>,
+    /// the car's Sentry USB still holds footage it has not copied (its status file)
+    pub usb_waits: Box<dyn Fn(&str) -> bool + Send + Sync>,
     pub now: Box<dyn Fn() -> f64 + Send + Sync>,
     pub batch: usize,
     pub fresh_ms: f64,
@@ -128,7 +180,7 @@ type KeptSig = (u64, String, Vec<String>, Vec<String>);
 
 impl CanPrune {
     pub fn new(ctx: Arc<dyn CanCtx>, logs: Arc<CanLogs>, trust: Arc<CanTrust>, drop: Box<dyn Fn(&str, &str) + Send + Sync>, on_change: Box<dyn Fn(&str) + Send + Sync>) -> CanPrune {
-        CanPrune { ctx, logs, trust, drop, on_change, now: Box::new(super::util::now_ms), batch: BATCH, fresh_ms: FRESH_MS, soon_ms: 30_000.0, running: Mutex::new(HashMap::new()), timers: Mutex::new(HashMap::new()), covers: Mutex::new(HashMap::new()), oldest: Mutex::new(HashMap::new()), kept: Mutex::new(HashMap::new()) }
+        CanPrune { ctx, logs, trust, drop, on_change, usb_waits: Box::new(|_| false), now: Box::new(super::util::now_ms), batch: BATCH, fresh_ms: FRESH_MS, soon_ms: 30_000.0, running: Mutex::new(HashMap::new()), timers: Mutex::new(HashMap::new()), covers: Mutex::new(HashMap::new()), oldest: Mutex::new(HashMap::new()), kept: Mutex::new(HashMap::new()) }
     }
 
     // (a setting that cannot be read is an error here: nothing is deleted, nor written over, on a guess)
@@ -182,6 +234,9 @@ impl CanPrune {
     }
     fn gone_of(st: &Map<String, Value>) -> Vec<(f64, f64, f64)> {
         st.get("gone").and_then(|g| g.as_array()).map(|a| a.iter().filter_map(|g| g.as_array().map(|x| (x.first().and_then(|v| v.as_f64()).unwrap_or(f64::NAN), x.get(1).and_then(|v| v.as_f64()).unwrap_or(f64::NAN), x.get(2).and_then(|v| v.as_f64()).unwrap_or(f64::NAN)))).collect()).unwrap_or_default()
+    }
+    fn reached_in(st: &Map<String, Value>) -> Vec<Reached> {
+        st.get("reached").and_then(|g| g.as_array()).map(|a| a.iter().filter_map(|r| Some((r.get(0)?.as_f64()?, r.get(1)?.as_f64()?))).collect()).unwrap_or_default()
     }
     fn gone_value(g: &[(f64, f64, f64)]) -> Value {
         Value::Array(g.iter().map(|x| json!([n(x.0), n(x.1), n(x.2)])).collect())
@@ -393,6 +448,7 @@ impl CanPrune {
             stays.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let (mut removed, mut kept, mut pending, mut logs) = (0, 0, 0, 0);
             let mut names: Vec<String> = Vec::new();
+            let burying = self.trust.burying();
             for key in &keys {
                 for s in spans(&self.logs.rows_of(key)) {
                     let wanted = limit.is_some_and(|l| s.to <= l) || overlaps(&asked, s.from, s.to);
@@ -422,9 +478,13 @@ impl CanPrune {
                     }
                     (self.drop)(key, &s.row.name);
                     removed += 1;
+                    if removed % SAVE_EVERY == 0 {
+                        burying.save();
+                    }
                     names.push(s.row.name.clone());
                 }
             }
+            drop(burying);
             if dry_run {
                 result = Ok(json!({ "logs": logs, "kept": kept }));
                 return;
@@ -502,7 +562,7 @@ impl CanPrune {
         }
     }
 
-    fn plan(&self, v: &Car, gone_in: &[(f64, f64, f64)], cfg: &Keep) -> Result<Plan, String> {
+    fn plan(&self, v: &Car, gone_in: &[(f64, f64, f64)], reached_in: &[Reached], cfg: &Keep) -> Result<Plan, String> {
         let keys = self.keys_of(&v.id).map_err(|e| format!("the CAN settings could not be read ({e})"))?;
         if keys.is_empty() {
             return Err("no CAN Bridge key is mapped to this car".into());
@@ -550,17 +610,24 @@ impl CanPrune {
                 let i = lower_bound(&gone_starts, to);
                 i > 0 && max_end[i - 1] > from
             };
-            let unlinked_before = (self.now)() - cfg.unlinked_days * DAY_MS;
+            let now = (self.now)();
+            let unlinked_before = now - cfg.unlinked_days * DAY_MS;
+            let (reached, reached_to) = reached_of(reached_in, &starts, now, cfg.unlinked_days);
+            let usb_waits = cfg.delete_unlinked && (self.usb_waits)(&v.id);
             let mut todo = Vec::new();
             for key in &keys {
-                for s in spans(&self.logs.rows_of(key)) {
-                    if overlaps(&starts, s.from, s.to) {
+                let all = spans(&self.logs.rows_of(key));
+                let linked: Vec<bool> = all.iter().map(|s| overlaps(&starts, s.from, s.to)).collect();
+                for (i, s) in all.iter().enumerate() {
+                    if linked[i] {
                         continue;
                     }
                     let gone_here = cfg.with_footage && in_gone(s.from, s.to);
                     let old = cfg.with_footage && s.to < oldest - MARGIN_MS;
-                    let unlinked = cfg.delete_unlinked && s.to.max(s.row.mtime_ms) < unlinked_before;
-                    if !gone_here && !old && !unlinked {
+                    // (its clips may still come while the car is away, or only old footage is here:
+                    // footage of a day or more after it must have been here that long too)
+                    let waited = || cfg.delete_unlinked && !usb_waits && s.to.max(s.row.mtime_ms) < unlinked_before && s.to + DAY_MS < reached_to;
+                    if !gone_here && !old && !(waited() && !zone_doubt(&all, &linked, i, &starts)) {
                         continue;
                     }
                     todo.push((key.clone(), s.row.name.clone(), s.from, s.to, if gone_here { "footage" } else if old { "old" } else { "unlinked" }));
@@ -579,7 +646,7 @@ impl CanPrune {
                 }
                 keep.push(t);
             }
-            out = Some(Ok(Plan { todo: keep, pending, held, oldest }));
+            out = Some(Ok(Plan { todo: keep, pending, held, oldest, reached }));
         });
         out.unwrap_or_else(|| Err("locked".into()))
     }
@@ -622,7 +689,7 @@ impl CanPrune {
             return Some(self.done(vid, skip("turned off")));
         }
         let gone = Self::gone_of(&st);
-        let p = match self.plan(&v, &gone, &cfg) {
+        let p = match self.plan(&v, &gone, &Self::reached_in(&st), &cfg) {
             Ok(p) => p,
             Err(why) => {
                 if !gone.is_empty() {
@@ -635,7 +702,11 @@ impl CanPrune {
         let mut removed = 0usize;
         let mut names = Vec::new();
         let mut by_why: HashMap<&str, usize> = HashMap::new();
+        let burying = self.trust.burying();
         for (i, t) in take.iter().enumerate() {
+            if i > 0 && i % SAVE_EVERY == 0 {
+                burying.save();
+            }
             if i > 0 && i % 50 == 0 && self.untrusted(&v).is_some() {
                 break;
             }
@@ -657,6 +728,7 @@ impl CanPrune {
             names.push(t.1.clone());
             *by_why.entry(t.4).or_default() += 1;
         }
+        drop(burying);
         let more = p.todo.len() as i64 - removed as i64;
         let at = (self.now)();
         let seen: HashSet<String> = gone.iter().map(|g| format!("{},{},{}", json::num_str(g.0), json::num_str(g.1), json::num_str(g.2))).collect();
@@ -670,6 +742,7 @@ impl CanPrune {
                     .collect();
                 s.insert("gone".into(), Self::gone_value(&kept));
             }
+            s.insert("reached".into(), Value::Array(p.reached.iter().map(|r| json!([n(r.0), n(r.1)])).collect()));
             self.ctx.set_setting(&format!("can-prune:{}", vid), Value::Object(s))
         });
         if let Err(e) = tidied {
@@ -769,5 +842,164 @@ impl CanPrune {
         }
         o.insert("cars".into(), Value::Object(cars));
         Ok(Value::Object(o))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ctx::{FootFile, Scan};
+    use super::*;
+    use std::path::PathBuf;
+
+    const KEY: &str = "abcdef123456";
+    const MIN: f64 = 60_000.0;
+
+    struct Ctx {
+        data: PathBuf,
+        zone: &'static str,
+        settings: Mutex<HashMap<String, Value>>,
+        clips: Mutex<Vec<String>>,
+    }
+    impl CanCtx for Ctx {
+        fn data_dir(&self) -> PathBuf {
+            self.data.clone()
+        }
+        fn setting(&self, key: &str) -> Result<Option<Value>, String> {
+            Ok(self.settings.lock().unwrap().get(key).cloned())
+        }
+        fn set_setting(&self, key: &str, value: Value) -> Result<(), String> {
+            self.settings.lock().unwrap().insert(key.into(), value);
+            Ok(())
+        }
+        fn vehicles(&self) -> Vec<Car> {
+            vec![Car { id: "car1".into(), name: "Car".into(), timezone: self.zone.into(), root: None, studio_root: None, car: None }]
+        }
+        fn scan_of(&self, _: &str) -> Option<Scan> {
+            let files = self.clips.lock().unwrap().iter().map(|c| FootFile { rel: format!("RecentClips/{c}"), kind: "clip".into(), camera: Some("front".into()) }).collect();
+            Some(Scan { scanned: true, scanned_at: Some(0.0), files, ..Default::default() })
+        }
+        fn rescan(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn announce(&self, _: &str) {}
+        fn audit(&self, _: &str, _: &str) {}
+        fn log(&self, _: &str, _: &str) {}
+    }
+
+    /// A car with a fake clock, its logs judged (not signed) as they arrive.
+    struct Bench {
+        prune: CanPrune,
+        ctx: Arc<Ctx>,
+        clock: Arc<Mutex<f64>>,
+        dir: PathBuf,
+    }
+    impl Bench {
+        fn new(tag: &str, zone: &'static str) -> Bench {
+            let data = std::env::temp_dir().join(format!("can-prune-{}-{}", std::process::id(), tag));
+            let _ = std::fs::remove_dir_all(&data);
+            let dir = data.join("can");
+            std::fs::create_dir_all(dir.join(KEY)).unwrap();
+            let ctx = Arc::new(Ctx { data, zone, settings: Mutex::new(HashMap::new()), clips: Mutex::new(Vec::new()) });
+            ctx.settings.lock().unwrap().insert("can-vehicles".into(), json!({ KEY: "car1" }));
+            let logs = CanLogs::new(dir.clone(), Box::new(|| f64::INFINITY), Box::new(super::super::util::now_ms));
+            let trust = CanTrust::new(dir.clone(), Box::new(super::super::util::now_ms));
+            logs.set_trust(trust.clone());
+            let clock = Arc::new(Mutex::new(0.0));
+            let mut prune = CanPrune::new(ctx.clone(), logs, trust, Box::new(|_, _| {}), Box::new(|_| {}));
+            let c = clock.clone();
+            prune.now = Box::new(move || *c.lock().unwrap());
+            Bench { prune, ctx, clock, dir }
+        }
+        /// A log of this minute, here since then.
+        fn log(&self, t: f64) -> String {
+            let s: String = tz::iso(t as i64)[..19].chars().filter(|c| *c != '-' && *c != ':').collect();
+            let name = format!("{KEY}_{s}Z_1.log.xz");
+            let file = self.dir.join(KEY).join(&name);
+            std::fs::write(&file, &name).unwrap();
+            std::fs::write(self.dir.join(KEY).join(format!("{name}.json")), "{}").unwrap();
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(t as u64)).unwrap();
+            self.prune.trust.check(KEY, &name);
+            name
+        }
+        /// A clip of this minute, named by the clock of `zone`.
+        fn clip(&self, t: f64, zone: &str) {
+            let (y, mo, d, h, mi, s) = tz::parts(zone, t as i64);
+            self.ctx.clips.lock().unwrap().push(format!("{y:04}-{mo:02}-{d:02}_{h:02}-{mi:02}-{s:02}-front.mp4"));
+        }
+        fn check_at(&self, now: f64) -> i64 {
+            *self.clock.lock().unwrap() = now;
+            let out = self.prune.check("car1").unwrap();
+            assert!(out.get("skip").is_none(), "{out}");
+            out["unlinked"].as_i64().unwrap()
+        }
+        fn here(&self, name: &str) -> bool {
+            self.dir.join(KEY).join(name).exists()
+        }
+    }
+    fn day(d: f64) -> f64 {
+        tz::utc_ms(2026, 9, 1, 17, 0, 0) as f64 + d * DAY_MS
+    }
+
+    #[test]
+    fn the_logs_of_a_car_away_for_more_than_a_week_wait_for_its_footage() {
+        let b = Bench::new("away", "UTC");
+        (0..20).for_each(|m| b.clip(day(0.0) + m as f64 * MIN, "UTC"));
+        let mut names = Vec::new();
+        for d in 1..=3 {
+            names.extend((0..20).map(|m| b.log(day(d as f64) + m as f64 * MIN)));
+        }
+        // days later, only footage from before the trip is here
+        assert_eq!((b.check_at(day(4.0)), b.check_at(day(12.0)), b.check_at(day(20.0))), (0, 0, 0));
+        // home: every minute of it but one (a clip runs a little into the next minute)
+        for d in 1..=3 {
+            (0..20).filter(|m| d != 2 || ![6, 7].contains(m)).for_each(|m| b.clip(day(d as f64) + m as f64 * MIN, "UTC"));
+        }
+        assert_eq!((b.check_at(day(21.0)), b.check_at(day(27.0))), (0, 0), "that footage is here for less than a week");
+        assert_eq!(b.check_at(day(28.5)), 1);
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(b.here(name), i != 27, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&b.ctx.data);
+    }
+
+    #[test]
+    fn a_trip_into_another_time_zone_keeps_its_logs() {
+        // the car's zone is Chicago, the trip's clips are named in Pacific time
+        let b = Bench::new("zone", "America/Chicago");
+        let trip: Vec<String> = (0..40).map(|m| b.log(day(1.0) + m as f64 * MIN)).collect();
+        (0..40).for_each(|m| b.clip(day(1.0) + m as f64 * MIN, "America/Los_Angeles"));
+        // a day with logs and no clips at all, and footage after it
+        let none: Vec<String> = (0..5).map(|m| b.log(day(4.0) + m as f64 * MIN)).collect();
+        b.clip(day(8.0), "America/Chicago");
+        assert_eq!(b.check_at(day(9.0)), 0);
+        assert_eq!(b.check_at(day(17.0)), 5);
+        assert!(trip.iter().all(|n| b.here(n)), "the trip's logs stay");
+        assert!(none.iter().all(|n| !b.here(n)));
+        let _ = std::fs::remove_dir_all(&b.ctx.data);
+    }
+
+    #[test]
+    fn nothing_is_not_linked_while_the_sentry_usb_still_holds_footage() {
+        let mut b = Bench::new("usb", "UTC");
+        b.clip(day(0.0), "UTC");
+        let name = b.log(day(2.0));
+        b.clip(day(5.0), "UTC");
+        assert_eq!(b.check_at(day(6.0)), 0);
+        b.prune.usb_waits = Box::new(|_| true);
+        assert_eq!(b.check_at(day(14.0)), 0);
+        assert!(b.here(&name));
+        b.prune.usb_waits = Box::new(|_| false);
+        assert_eq!(b.check_at(day(15.0)), 1);
+        let _ = std::fs::remove_dir_all(&b.ctx.data);
+    }
+
+    #[test]
+    fn a_clip_dated_in_the_future_does_not_say_the_footage_came() {
+        let (r, past) = reached_of(&[], &[day(0.0), day(300.0)], day(1.0), 7.0);
+        assert_eq!((r.clone(), past), (vec![(day(0.0), day(1.0))], f64::NEG_INFINITY));
+        let (r, past) = reached_of(&r, &[day(0.0), day(9.0), day(300.0)], day(10.0), 7.0);
+        assert_eq!((r.clone(), past), (vec![(day(0.0), day(1.0)), (day(9.0), day(10.0))], day(0.0)));
+        // the older note goes once it is no longer needed
+        assert_eq!(reached_of(&r, &[day(9.0)], day(18.0), 7.0), (vec![(day(9.0), day(10.0))], day(9.0)));
     }
 }

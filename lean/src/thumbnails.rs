@@ -179,6 +179,11 @@ fn run(cmd: &str, args: &[&str]) -> i32 {
     }
 }
 
+/// A picture with something in it (a power cut can leave one just made empty).
+fn has_bytes(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
 impl Thumbnails {
     pub fn new(dir: PathBuf, ffmpeg: String, concurrency: usize) -> Thumbnails {
         Thumbnails::with_slots(dir, ffmpeg, Slots::new(move || concurrency))
@@ -197,13 +202,13 @@ impl Thumbnails {
         h.digest().to_string()
     }
 
-    /// A JPEG of this clip (made if needed); Ok(None) when ffmpeg cannot make one (or is not
-    /// there); Err when ffmpeg ended well but wrote nothing (thumbnails.js: its rename
-    /// throws, an internal error). `real`: the clip's checked real path.
+    /// A JPEG of this clip (made if needed, again when a power cut left it empty); Ok(None) when
+    /// ffmpeg cannot make one (or is not there); Err when the cache could not be written.
+    /// `real`: the clip's checked real path.
     pub fn for_clip(&self, real: &Path) -> Result<Option<PathBuf>, String> {
         let Ok(md) = std::fs::metadata(real) else { return Ok(None) };
         let out = self.dir.join(format!("{}.jpg", Self::key(real, &md)));
-        if out.exists() {
+        if has_bytes(&out) {
             return Ok(Some(out));
         }
         // one run per clip, in a place of `slots`
@@ -219,7 +224,7 @@ impl Thumbnails {
                     }
                     b = self.changed.wait_timeout(b, until - now).unwrap().0;
                 }
-                return Ok(out.exists().then_some(out));
+                return Ok(has_bytes(&out).then_some(out));
             }
             b.insert(out.clone());
         }
@@ -238,14 +243,16 @@ impl Thumbnails {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let tmp = PathBuf::from(format!("{}.{}.tmp.jpg", out.to_string_lossy(), std::process::id()));
         let (clip, to) = (real.to_string_lossy(), tmp.to_string_lossy());
-        if run(&self.ffmpeg, &picture_args(&clip, &to, true)) != 0 {
-            // very short clip: the first frame instead
-            if run(&self.ffmpeg, &picture_args(&clip, &to, false)) != 0 {
-                let _ = std::fs::remove_file(&tmp);
-                return Ok(false);
-            }
-        }
         // (ffmpeg can end well and write nothing: a seek past the end of a clip under a second)
+        let picture = |seek: bool| {
+            let _ = std::fs::remove_file(&tmp);
+            run(&self.ffmpeg, &picture_args(&clip, &to, seek)) == 0 && has_bytes(&tmp)
+        };
+        // very short clip: the first frame instead
+        if !picture(true) && !picture(false) {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(false);
+        }
         std::fs::rename(&tmp, out).map_err(|e| e.to_string())?;
         if self.written.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % PRUNE_EVERY == 0 {
             prune(&self.dir, self.keep);
@@ -286,6 +293,12 @@ pub(crate) mod fake {
         script(&dir.join("ffmpeg"), &format!("for a; do last=$a; done\necho start >> '{0}'\nsleep 0.3\necho x > \"$last\"\necho end >> '{0}'\n", log.display()))
     }
 
+    /// An ffmpeg that ends well and writes nothing when asked for the frame at one second, or of
+    /// the clip bad.mp4; else it writes a byte.
+    pub fn ffmpeg_first_frame_only(dir: &Path) -> String {
+        script(&dir.join("ffmpeg"), "for a; do last=$a; done\ncase \" $* \" in *' -ss '*|*/bad.mp4*) exit 0;; esac\necho x > \"$last\"\n")
+    }
+
     /// An ffprobe that reports a ten-second clip.
     pub fn ffprobe(dir: &Path) -> String {
         script(&dir.join("ffprobe"), "echo 10.0\n")
@@ -317,6 +330,27 @@ mod tests {
         let first = picture_args("/c/a.mp4", "/t/x.jpg", false);
         assert!(!first.contains(&"-ss"));
         assert_eq!(first.len(), a.len() - 2);
+    }
+
+    #[test]
+    fn an_empty_picture_is_made_again_and_a_very_short_clip_gets_its_first_frame() {
+        let dir = std::env::temp_dir().join(format!("lean-thumb-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        let clip = dir.join("a.mp4");
+        std::fs::write(&clip, b"clip").unwrap();
+        let t = Thumbnails::new(dir.join("cache"), fake::ffmpeg_first_frame_only(&dir), 1);
+        // (as a power cut leaves it)
+        let out = t.dir.join(format!("{}.jpg", Thumbnails::key(&clip, &std::fs::metadata(&clip).unwrap())));
+        std::fs::write(&out, b"").unwrap();
+        assert_eq!(t.for_clip(&clip).unwrap(), Some(out.clone()));
+        assert!(std::fs::metadata(&out).unwrap().len() > 0);
+        // a clip that gives no picture at all: none, and nothing left behind
+        let bad = dir.join("bad.mp4");
+        std::fs::write(&bad, b"clip").unwrap();
+        assert_eq!(t.for_clip(&bad).unwrap(), None);
+        assert_eq!(std::fs::read_dir(&t.dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

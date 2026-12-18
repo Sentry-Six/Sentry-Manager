@@ -241,6 +241,10 @@ pub struct TestCtx {
     pub notes_fail: std::sync::atomic::AtomicBool,
     /// the CAN area's tags cannot be worked out (its key-to-car map cannot be read)
     pub can_fails: std::sync::atomic::AtomicBool,
+    /// the vehicle's share does not answer
+    pub share_down: std::sync::atomic::AtomicBool,
+    /// the car's CAN Bridge keys: with one, CAN data covers every recording
+    pub can: Mutex<Vec<String>>,
 }
 
 pub fn tmp(name: &str) -> PathBuf {
@@ -258,7 +262,7 @@ impl Car {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&data).unwrap();
         let v = VehicleRef { id: "v1".into(), name: "Car".into(), timezone: "UTC".into(), root: root.clone() };
-        let ctx = Arc::new(TestCtx { data: data.clone(), vehicles: vec![v], files: Mutex::new(HashMap::new()), recs: Mutex::new(HashMap::new()), settings: Mutex::new(Map::new()), reads_fail: Default::default(), writes_fail: Default::default(), stamp: Mutex::new(1.0), announced: Mutex::new(Vec::new()), logged: Mutex::new(Vec::new()), notes: Mutex::new(Vec::new()), notes_fail: Default::default(), can_fails: Default::default() });
+        let ctx = Arc::new(TestCtx { data: data.clone(), vehicles: vec![v], files: Mutex::new(HashMap::new()), recs: Mutex::new(HashMap::new()), settings: Mutex::new(Map::new()), reads_fail: Default::default(), writes_fail: Default::default(), stamp: Mutex::new(1.0), announced: Mutex::new(Vec::new()), logged: Mutex::new(Vec::new()), notes: Mutex::new(Vec::new()), notes_fail: Default::default(), can_fails: Default::default(), share_down: Default::default(), can: Mutex::new(Vec::new()) });
         Car { ctx, root, data }
     }
 
@@ -300,6 +304,9 @@ impl Ctx for TestCtx {
     }
     fn vehicles(&self) -> Vec<VehicleRef> {
         self.vehicles.clone()
+    }
+    fn share_healthy(&self, _id: &str) -> bool {
+        !self.share_down.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn studio_root(&self, id: &str) -> Option<PathBuf> {
         self.vehicle(id).map(|v| v.root)
@@ -357,7 +364,13 @@ impl Ctx for TestCtx {
         if self.can_fails.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("the CAN settings could not be read".into());
         }
-        Ok(None)
+        if self.can.lock().unwrap().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(|_: &mut dyn Iterator<Item = &str>, _: Option<&str>| true)))
+    }
+    fn can_keys(&self, _id: &str) -> Vec<String> {
+        self.can.lock().unwrap().clone()
     }
     fn resolve_note(&self, dedupe_key: &str) -> Result<(), String> {
         if self.notes_fail.load(std::sync::atomic::Ordering::SeqCst) {

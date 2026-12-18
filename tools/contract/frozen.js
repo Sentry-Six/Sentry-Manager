@@ -63,6 +63,7 @@ const ADDED = [
   ['POST /api/changelog/seen', "What's new (2026-11): records, in the account's record, the newest build whose changes the account has seen"],
   ['GET /api/mqtt', 'Home Assistant (2026-12): the MQTT settings (the password only as passwordSet) and the connection state, admins only'],
   ['PUT /api/mqtt', 'Home Assistant (2026-12): saves the MQTT settings and connects or disconnects; a password left out is kept, admins only'],
+  ['POST /api/vehicles/:id/policy/preview', 'Run now (2026-12): what the cleanup rule as the page shows it would move, nothing saved, admins only'],
 ];
 
 /** The added routes' checks: { route: [problem...] }, empty lists when they answer as they must. */
@@ -111,6 +112,21 @@ async function checkAdded(server, password) {
     if (m3.status !== 400) fail('PUT /api/mqtt', `port 0: ${m3.status}, not 400`);
     const m4 = json(await c.request('PUT', '/api/mqtt', { body: { password: '', host: '', controls: { vehicles: false } } }));
     if (m4?.settings?.passwordSet !== false) fail('PUT /api/mqtt', 'an empty password did not clear it');
+    // Run now's preview of a cleanup rule: answered, never saved
+    const P = 'POST /api/vehicles/:id/policy/preview';
+    const id = json(await c.request('GET', '/api/vehicles'))?.vehicles?.[0]?.id;
+    const policy = `/api/vehicles/${id}/policy`;
+    const before = json(await c.request('GET', policy))?.policy;
+    const p0 = await anon.request('POST', `${policy}/preview`, { body: {} });
+    if (p0.status !== 401) fail(P, `signed out: ${p0.status}, not 401`);
+    const p1 = await c.request('POST', '/api/vehicles/no-such-car/policy/preview', { body: {} });
+    if (p1.status !== 404) fail(P, `no such car: ${p1.status}, not 404`);
+    const days = before?.keepDays?.Recent === 11 ? 12 : 11;
+    const p2 = await c.request('POST', `${policy}/preview`, { body: { keepDays: { Recent: days } } });
+    const v2 = json(p2);
+    if (p2.status !== 200 || v2?.policy?.keepDays?.Recent !== days || typeof v2?.preview?.recordings !== 'number') fail(P, `asked: ${p2.status} ${p2.body}`);
+    const after = json(await c.request('GET', policy))?.policy;
+    if (!before || JSON.stringify(after) !== JSON.stringify(before)) fail(P, `the saved rule changed: ${JSON.stringify(after)}`);
   } catch (e) {
     for (const [k] of ADDED) if (!out[k].length) fail(k, `could not be asked: ${e.message}`);
   } finally {

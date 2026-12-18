@@ -132,6 +132,9 @@ impl ConverterCtx for CoreConverter {
         let guard = crate::viewer::studio::Guard { roots, deny };
         guard.resolve_with(path, must_exist).map(|p| p.to_string_lossy().into_owned())
     }
+    fn source_read_only(&self, source_root: &str) -> bool {
+        self.srv.upgrade().is_some_and(|s| source_read_only(&s, source_root))
+    }
     fn clip_converted(&self, output_path: &str) {
         // our in-place output is never hashed as an arrival (arrivalChecksums.converted); the
         // viewer's previews and filmstrips of that clip are made again when asked
@@ -223,6 +226,87 @@ pub fn try_vehicle_of(srv: &Server, src: &str) -> Result<Option<crate::footage::
 
 fn vehicle_of(srv: &Server, src: &str) -> Option<crate::footage::vehicles::Vehicle> {
     try_vehicle_of(srv, src).ok().flatten()
+}
+
+/// Whether the originals in a vehicle's folder cannot be replaced: its share answers, its write
+/// check was refused (a full disk is not that), and so are its clip folders now.
+fn source_read_only(srv: &Server, src: &str) -> bool {
+    let Some(share) = vehicle_of(srv, src).and_then(|v| srv.app().vehicles.share(&v.id)) else { return false };
+    let st = share.state();
+    st.healthy && st.writable == Some(false) && !st.full && clip_folders_refuse(std::path::Path::new(src))
+}
+
+/// Every clip folder of a source folder (or the folder itself, without any) refuses a write.
+/// Only they count: a share's top folder is often read-only while the clips below it are not.
+fn clip_folders_refuse(src: &std::path::Path) -> bool {
+    let base = crate::footage::vehicles::find_clip_root(src).unwrap_or_else(|| src.to_path_buf());
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && crate::converter::scanner::canonical_group(&e.file_name().to_string_lossy()).is_some())
+        .map(|e| e.path())
+        .collect();
+    if dirs.is_empty() {
+        dirs.push(src.to_path_buf());
+    }
+    dirs.iter().all(|d| crate::converter::staging::refuses_a_write_test(d))
+}
+
+/// The clip folder each vehicle had when last looked at: { <id>: { key, folder } }
+const FOLDERS_KEY: &str = "converterFolders";
+
+/// Hand on the folder of each vehicle that moved since it was last looked at, so its encoding
+/// settings (kept by folder) go with it. A vehicle whose new folder cannot be read yet, or has
+/// no clips yet, is looked at again later.
+fn follow_moved_folders(srv: &Server, go: &dyn Fn(&str, &str) -> bool) {
+    let vehicles = &srv.app().vehicles;
+    let (Ok(list), Ok(had)) = (vehicles.try_list(), srv.state.db.get(FOLDERS_KEY)) else { return };
+    let had = had.filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let now: Vec<FolderNow> = list
+        .iter()
+        .map(|v| {
+            let key = v.source_key();
+            let folder = if had[&v.id]["key"] == key.as_str() || !vehicles.share(&v.id).is_some_and(|s| s.is_healthy()) {
+                None
+            } else {
+                crate::footage::vehicles::find_clip_root(&v.root).and_then(|p| std::fs::canonicalize(p).ok()).map(|p| p.to_string_lossy().into_owned())
+            };
+            FolderNow { id: v.id.clone(), key, root: v.root.clone(), folder }
+        })
+        .collect();
+    let next = moved_folders(&had, &now, go);
+    if next != had {
+        // (not kept: looked at again, and a move made already finds nothing left to move)
+        let _ = srv.state.db.set(FOLDERS_KEY, &next);
+    }
+}
+
+struct FolderNow {
+    id: String,
+    key: String,
+    root: PathBuf,
+    /// its clip folder; None: the same source as before, or not known yet
+    folder: Option<String>,
+}
+
+/// The folders to remember, each moved one handed on to `go` (false: kept as it was, for later).
+fn moved_folders(had: &Value, now: &[FolderNow], go: &dyn Fn(&str, &str) -> bool) -> Value {
+    let mut next = Map::new();
+    for v in now {
+        let was = &had[&v.id];
+        let Some(folder) = &v.folder else {
+            if was.is_object() {
+                next.insert(v.id.clone(), was.clone());
+            }
+            continue;
+        };
+        // (a folder another vehicle uses now keeps its settings for that one)
+        let old = was["folder"].as_str().filter(|o| o != folder && !now.iter().any(|x| x.id != v.id && std::path::Path::new(o).starts_with(&x.root)));
+        let done = old.is_none_or(|o| go(o, folder));
+        next.insert(v.id.clone(), if done { json!({ "key": v.key, "folder": folder }) } else { was.clone() });
+    }
+    Value::Object(next)
 }
 
 /// index.js slimJob: a job as kept, its counts without its clip list
@@ -373,8 +457,7 @@ fn mirror(srv: &Server, conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v
     let state = &srv.state;
     let external = format!("converter:{id}");
     let (ok, skipped, failed) = counts(s);
-    let saved = s["counters"]["savedBytes"].as_f64().unwrap_or(0.0);
-    let detail = format!("{ok} converted, {skipped} skipped, {failed} failed{}", if saved > 0.0 { format!(" · {} saved", crate::footage::bin::format_bytes(saved)) } else { String::new() });
+    let detail = format!("{ok} converted, {skipped} skipped, {failed} failed{}", saved_words(s));
     let terminal = !ACTIVE.contains(&st);
     // (the Activity row is kept on the next snapshot when the database fails now; never a second row)
     let failed_row = |what: &str, e: crate::core::db::DbError| state.logger.scope("converter").warn(format!("The Activity row of conversion {id} was not {what}: {e}"));
@@ -410,6 +493,10 @@ fn mirror(srv: &Server, conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v
     if terminal && job.status == "running" {
         let status = if failed > 0 || st == "failed" { "failed" } else if st == "cancelled" { "cancelled" } else { "done" };
         let energy = srv.ops().map(|o| o.job_energy(id)).filter(|e| !e.is_null());
+        // (kept first: the row is told to the pages once, with its end)
+        if let Err(e) = state.db.set_job_idle(job.id, idle_ms(s, job.started_at, crate::core::db::now_ms())) {
+            return failed_row("finished", e);
+        }
         if let Err(e) = state.jobs.finish(job.id, Some(status), Some(detail), energy.map(|e| json!({ "energy": e }))) {
             return failed_row("finished", e);
         }
@@ -457,6 +544,59 @@ fn mirror(srv: &Server, conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v
     }
     if terminal {
         conv.lines.lock().unwrap().remove(&job.id);
+    }
+}
+
+/// " · 1.2 GB saved" of a job's Activity line. Copies in another folder free nothing, so a
+/// separate job says how much smaller they are.
+fn saved_words(s: &Value) -> String {
+    let saved = s["counters"]["savedBytes"].as_f64().unwrap_or(0.0);
+    if saved <= 0.0 {
+        return String::new();
+    }
+    let size = crate::footage::bin::format_bytes(saved);
+    if s["config"]["outputMode"] == "separate" {
+        format!(" · copies {size} smaller")
+    } else {
+        format!(" · {size} saved")
+    }
+}
+
+/// How long a job was paused, or over before a Retry failed (the Encoder's elapsed time leaves
+/// out the same), for a row of this start and end: 0 when that is longer than the row, made
+/// after the idle time (the row before it was cleared).
+fn idle_ms(s: &Value, started: i64, ended: i64) -> i64 {
+    s["pausedMs"].as_i64().filter(|i| (0..ended - started).contains(i)).unwrap_or(0)
+}
+
+/// What a finished conversion's Activity row from an earlier version says wrong, from its job:
+/// (the detail in the words of now, its idle time), each None when it is right.
+fn row_corrections(row: &crate::core::db::Job, s: &Value) -> (Option<String>, Option<i64>) {
+    let saved = format!(" · {} saved", crate::footage::bin::format_bytes(s["counters"]["savedBytes"].as_f64().unwrap_or(0.0)));
+    let detail = row.detail.as_deref().filter(|d| s["config"]["outputMode"] == "separate" && d.contains(&saved)).map(|d| d.replacen(&saved, &saved_words(s), 1));
+    let idle = row.finished_at.map(|end| idle_ms(s, row.started_at, end)).filter(|i| *i != row.idle_ms);
+    (detail, idle)
+}
+
+/// At the start: the finished conversion rows an earlier version wrote, put right.
+fn correct_rows(srv: &Server, conv: &Conv) {
+    let Ok(rows) = srv.state.db.jobs(2000, None) else { return };
+    let mut n = 0;
+    for row in rows.iter().filter(|r| r.kind == "conversion" && r.status != "running") {
+        let Some(id) = row.external_id.as_deref().and_then(|e| e.strip_prefix("converter:")) else { continue };
+        let Some(s) = conv.snaps.lock().unwrap().get(id).filter(|s| !ACTIVE.contains(&s["state"].as_str().unwrap_or(""))).cloned() else { continue };
+        let (detail, idle) = row_corrections(row, &s);
+        if detail.is_none() && idle.is_none() {
+            continue;
+        }
+        let kept = idle.map_or(Ok(()), |i| srv.state.db.set_job_idle(row.id, i)).and_then(|()| match detail {
+            Some(d) => srv.state.db.update_job(row.id, &JobUpdate { detail: Some(d), ..Default::default() }),
+            None => Ok(()),
+        });
+        n += usize::from(kept.is_ok());
+    }
+    if n > 0 {
+        srv.state.announce("jobs");
     }
 }
 
@@ -515,6 +655,22 @@ pub fn spawn(srv: &Arc<Server>) {
                 o.power_meter = Some(meter.clone());
                 o.originals_bin = Some(Arc::new(OriginalsBin { srv: Arc::downgrade(&s) }));
                 o.is_cheap_now = Some(cheap_now(st.db.clone(), st.logger.scope("converter")));
+                let w = Arc::downgrade(&s);
+                o.read_only = Some(Arc::new(move |root: &str| w.upgrade().is_some_and(|srv| source_read_only(&srv, root))));
+                // (looked at every 5 minutes, not at every tick)
+                let (w, last) = (Arc::downgrade(&s), Mutex::new(None::<std::time::Instant>));
+                o.moved_folders = Some(Arc::new(move |go: &dyn Fn(&str, &str) -> bool| {
+                    {
+                        let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
+                        if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(300)) {
+                            return;
+                        }
+                        *last = Some(std::time::Instant::now());
+                    }
+                    if let Some(srv) = w.upgrade() {
+                        follow_moved_folders(&srv, go);
+                    }
+                }));
                 o.nodes = s.nodes().map(|n| {
                     let remote: Arc<dyn crate::nodes::lanes::RemoteNodes> = Arc::new(n.nodes.clone());
                     Arc::new(crate::converter::service::lanes::FromNodes(remote)) as Arc<dyn crate::converter::service::lanes::NodeLanes>
@@ -587,6 +743,9 @@ pub fn spawn(srv: &Arc<Server>) {
                 }
                 conv.listed.store(true, std::sync::atomic::Ordering::SeqCst);
                 settle(&s, &conv);
+                correct_rows(&s, &conv);
+                // (after they were listed: what they saved is counted, their rows are right)
+                conv.runtime.service.tidy_old_jobs();
             }
         })
         .ok();
@@ -742,6 +901,55 @@ mod cheap_now_tests {
         let job = |mode: &str| json!({ "config": { "outputMode": mode }, "progressClips": 3, "counters": { "savedBytes": 900 } });
         assert_eq!(freed(&job("replace")), (3.0, 900.0));
         assert_eq!(freed(&job("separate")), (0.0, 0.0), "the originals stay on the share");
+        assert!(saved_words(&job("replace")).ends_with(" saved"));
+        assert!(saved_words(&job("separate")).starts_with(" · copies ") && !saved_words(&job("separate")).contains("saved"));
+        assert_eq!(saved_words(&json!({ "counters": { "savedBytes": 0 } })), "");
+    }
+
+    #[test]
+    fn a_finished_row_of_an_earlier_version_is_put_right() {
+        let db = crate::core::db::Db::memory().unwrap();
+        let id = db.start_job(&NewJob { kind: "conversion".into(), title: "Convert".into(), external_id: Some("converter:1".into()), ..Default::default() }).unwrap();
+        let mut job = json!({ "config": { "outputMode": "replace" }, "counters": { "savedBytes": 900 }, "pausedMs": 5000 });
+        let was = format!("3 converted, 0 skipped, 0 failed{}", saved_words(&job));
+        db.update_job(id, &JobUpdate { status: Some("done".into()), detail: Some(was), finished: true, ..Default::default() }).unwrap();
+        // (a run of a minute)
+        let row = || {
+            let r = db.job_by_external("converter:1").unwrap().unwrap();
+            crate::core::db::Job { started_at: r.finished_at.unwrap() - 60_000, ..r }
+        };
+        assert_eq!(row_corrections(&row(), &job), (None, Some(5000)), "its words are right");
+        job["config"]["outputMode"] = json!("separate");
+        let (detail, _) = row_corrections(&row(), &job);
+        assert_eq!(detail.clone().unwrap(), format!("3 converted, 0 skipped, 0 failed{}", saved_words(&job)));
+        db.update_job(id, &JobUpdate { detail, ..Default::default() }).unwrap();
+        db.set_job_idle(id, 5000).unwrap();
+        assert_eq!(row_corrections(&row(), &job), (None, None), "once");
+        // a row made for a retry days later: none of the days before it are its own
+        job["pausedMs"] = json!(3 * 86_400_000i64);
+        assert_eq!(row_corrections(&row(), &job), (None, Some(0)));
+    }
+
+    #[test]
+    fn a_vehicles_moved_folder_is_handed_on_once_and_never_one_another_vehicle_uses() {
+        let car = |id: &str, root: &str, folder: Option<&str>| FolderNow { id: id.into(), key: root.into(), root: root.into(), folder: folder.map(String::from) };
+        let said = std::cell::RefCell::new(Vec::new());
+        let go = |a: &str, b: &str| {
+            said.borrow_mut().push(format!("{a} > {b}"));
+            true
+        };
+        let first = moved_folders(&json!({}), &[car("a", "/footage/car", Some("/footage/car/TeslaCam"))], &go);
+        assert_eq!(first, json!({ "a": { "key": "/footage/car", "folder": "/footage/car/TeslaCam" } }));
+        assert!(said.borrow().is_empty(), "nothing is known of an earlier folder");
+        // not readable yet: kept for later
+        assert_eq!(moved_folders(&first, &[car("a", "/footage/tesla", None)], &go), first);
+        let to = car("a", "/footage/tesla", Some("/footage/tesla"));
+        assert_eq!(moved_folders(&first, std::slice::from_ref(&to), &|_: &str, _: &str| false), first, "not dealt with: again later");
+        let next = moved_folders(&first, std::slice::from_ref(&to), &go);
+        assert_eq!(said.borrow().as_slice(), ["/footage/car/TeslaCam > /footage/tesla"]);
+        assert_eq!(next["a"]["folder"], "/footage/tesla");
+        moved_folders(&first, &[to, car("b", "/footage/car", None)], &go);
+        assert_eq!(said.borrow().len(), 1, "the old folder is another vehicle's now");
     }
 
     #[test]

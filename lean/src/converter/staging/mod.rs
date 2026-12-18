@@ -54,6 +54,7 @@ pub fn message_of(code: &str) -> &'static str {
         "SOURCE_AUTHORITY_REQUIRED" => "The original input version is unknown. Preserve recovery files and restart safely.",
         "REPLACEMENT_COLLISION" => "An unrelated replacement artifact already exists.",
         "REPLACEMENT_FAILED" => "The original file could not be replaced safely.",
+        READ_ONLY => "The original's folder is read-only for this server, so its converted copy could not be saved beside it.",
         "CHECKSUM_RECORD_FAILED" => "The original's checksum could not be recorded on the share before replacing it; the original was kept.",
         "INSUFFICIENT_REPLACEMENT_SPACE" => "There is not enough free space beside the original for its verified replacement.",
         "REPLACEMENT_SPACE_UNAVAILABLE" => "Free space on the original volume could not be checked safely.",
@@ -247,6 +248,28 @@ impl std::fmt::Display for TxError {
 }
 
 pub type R<T> = Result<T, TxError>;
+
+/// The code of a save refused because the original's folder cannot be written.
+pub const READ_ONLY: &str = "SOURCE_READ_ONLY";
+/// What a write without permission answers.
+const REFUSED: [&str; 3] = ["EACCES", "EPERM", "EROFS"];
+
+/// Whether this server may not make files in `dir` (asked, nothing is written).
+pub fn refuses_writes(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+    if unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } == 0 {
+        return false;
+    }
+    REFUSED.contains(&errno_code(&io::Error::last_os_error()))
+}
+
+/// Whether a real save's steps, tried on two small files in `dir`, are refused for lack of
+/// permission (a share can refuse what it seems to allow). Any other failure is not that.
+pub fn refuses_a_write_test(dir: &Path) -> bool {
+    let w = crate::footage::share::check_writable(dir);
+    !w.ok && w.error.as_deref().is_some_and(|e| REFUSED.iter().any(|c| e.starts_with(c)))
+}
 
 pub fn txe(code: &str) -> TxError {
     TxError::new(code)

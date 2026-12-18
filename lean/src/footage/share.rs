@@ -294,6 +294,15 @@ fn write_hint(step: &str) -> Option<&'static str> {
     }
 }
 
+/// The hint when a folder vehicle's own folder refuses a new file: whose it is, and who the app is.
+/// (The write test, like the Recycle Bin, writes in that folder itself, not only in TeslaCam.)
+fn folder_hint(root: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let owner = std::fs::metadata(root).map(|m| format!(" belongs to {}:{} and", m.uid(), m.gid())).unwrap_or_default();
+    format!("The vehicle's top folder{owner} does not let the app ({uid}:{gid}) write in it, whoever owns the folders inside. On the server, change the owner of that folder itself (sudo chown {uid}:{gid} and the folder's path there), or mount the TeslaCam folder inside it instead.")
+}
+
 fn step_words(step: &str) -> &'static str {
     WRITE_STEPS.iter().find(|(k, _)| *k == step).map_or("", |(_, w)| w)
 }
@@ -923,7 +932,9 @@ impl Share {
             self.fail("Share is not writable: the disk or share is full", Some("Empty the Recycle Bin, or free some space on it.".into()));
             return;
         }
-        self.fail(&format!("Share is not writable: {} failed ({})", r.step.unwrap_or_default(), r.error.unwrap_or_default()), r.hint);
+        // (a folder vehicle: no NAS account to speak of)
+        let hint = if self.smb.is_none() && r.hint.is_some() && r.step.as_deref() == Some(step_words("write")) { Some(folder_hint(&self.root)) } else { r.hint };
+        self.fail(&format!("Share is not writable: {} failed ({})", r.step.unwrap_or_default(), r.error.unwrap_or_default()), hint);
     }
 
     fn read_only(&self, why: &str) {
@@ -1250,6 +1261,30 @@ mod tests {
         assert_eq!(r.step.as_deref(), Some("writing a file"));
         assert!(r.error.unwrap().starts_with("ENOENT: no such file or directory, open"));
         assert_eq!(r.hint, None);
+    }
+
+    #[test]
+    fn a_folder_vehicle_whose_top_folder_is_not_the_app_s_says_so() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = std::env::temp_dir().join(format!("lean-share-top-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let root = d.join("car");
+        std::fs::create_dir_all(root.join("TeslaCam")).unwrap();
+        std::fs::write(d.join("mountinfo"), "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+        let m = std::fs::metadata(&root).unwrap();
+        assert!(folder_hint(&root).contains(&format!("belongs to {}:{} and", m.uid(), m.gid())));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // (permissions do not stop root)
+        if unsafe { libc::geteuid() } != 0 {
+            let share = Share::new("car", root.clone(), None, Arc::new(crate::footage::ctx::LocalCore::memory()), d.join("mountinfo"), Box::new(|_, _| {}));
+            share.ensure(true);
+            let st = share.state();
+            assert_eq!(st.writable, Some(false));
+            let hint = st.hint.unwrap_or_default();
+            assert!(hint.contains("top folder") && !hint.contains("NAS"), "{hint}");
+        }
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

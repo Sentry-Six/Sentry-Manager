@@ -32,7 +32,12 @@ export function clearFootageSelections() {
 export async function playParams(base, day, rec) {
   if (!rec) return { day };
   const detail = await api(base + '/recordings/' + encodeURIComponent(rec.id));
-  return { folder: detail.folderPath };
+  // a drive's folder can hold every day there is: its day and first clip go along
+  // (an event has a folder of its own, and opens at the event)
+  return {
+    folder: detail.folderPath,
+    ...(!detail.eventId && detail.startKey ? { day: detail.day, at: `${detail.startKey}~0` } : {}),
+  };
 }
 async function renderPage(el, ctx) {
   const { api, confirmDialog, toast } = ctx.scope;

@@ -46,6 +46,16 @@ const day = (d) => { try { return new Date(`${d}T12:00:00`).toLocaleDateString(u
 // a day on this device's calendar (the server reads From and To as local days too)
 const iso = (t) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 
+/** What a vehicle's footage check came to. Only a finished one that read every file says "all fine". */
+export function footageCheckText(r) {
+  const bad = (r.problems?.length || 0) + (r.more || 0);
+  if (!r.checked && !r.stopped && !r.unreadable) return 'Not checked yet.';
+  const left = r.stopped ? ' (not finished: the share stopped answering; it goes on by itself after a later scan)'
+    : r.unreadable ? ` (${r.unreadable} could not be read: check again)`
+      : r.checked < r.files ? ' (not finished, or new files since: check again)' : '';
+  return `${r.checked} of ${r.files} files checked${left}: ${bad ? `${bad} will not play` : left ? 'nothing wrong found so far' : 'all fine'}`;
+}
+
 export function createHealthPage(el, { h24 = null } = {}) {
   let clock24 = false;
   if (typeof h24 !== 'function') api('/api/settings').then((st) => { clock24 = Boolean(st?.appearance?.clock24); if (alive && lastChecks) drawChecks(lastChecks); if (alive && lastSnaps && $('[data-confirm]')?.hidden) drawSnaps(lastSnaps); }).catch(() => {});
@@ -76,7 +86,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
       <p class="sh-muted" style="margin:0">For Prometheus, Grafana or Home Assistant on your network: free space, footage size, shares up or down, conversions, open alerts. <b>Off unless you turn it on</b>; then <code>/metrics</code> on this same address answers only with the token made here (read-only numbers, no paths or names). No new port is opened.</p>
       <div data-metrics></div></section>
     <section aria-labelledby="sh-s"><div class="sh-row"><h2 id="sh-s">Database snapshots</h2><button type="button" class="sh-btn" data-snap>Make one now</button></div>
-      <p class="sh-muted" style="margin:0">A copy of the accounts, vehicles, settings, policies and starred moments, made every day; the newest 7 are kept in data/snapshots. Restoring one restarts the app; footage is not touched.</p>
+      <p class="sh-muted" style="margin:0">A copy of the accounts, vehicles, settings, policies and starred moments, made every day; the newest 7 are kept in data/snapshots. Restoring one restarts the app and turns the cleanup policies off until you turn them on again; footage is not touched.</p>
       <div data-snaps></div></section>
     <section aria-labelledby="sh-l"><h2 id="sh-l">Logs</h2>
       <form class="sh-row" data-logform>
@@ -152,7 +162,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
       const form = $('[data-confirm]');
       form.hidden = false;
       form.dataset.name = r.dataset.restore;
-      form.querySelector('[data-what]').textContent = `Restore ${r.closest('tr').cells[0].textContent}? Changes since then (accounts, settings, stars) are lost.`;
+      form.querySelector('[data-what]').textContent = `Restore ${r.closest('tr').cells[0].textContent}? Changes since then (accounts, settings, stars) are lost. Cleanup policies are turned off: check them afterwards, then turn them on again.`;
       form.querySelector('input').focus();
       return;
     }
@@ -191,8 +201,8 @@ export function createHealthPage(el, { h24 = null } = {}) {
     $('[data-integrity]').innerHTML = rows.map(({ v, r }) => {
       const busy = r?.running;
       const state = !r ? 'Could not be read.' : busy ? `Checking: ${r.done} of ${r.total} files…`
-        : r.checked ? `${r.checked} of ${r.files} files checked${r.checked < r.files ? ' (new files since: check again)' : ''}: ${r.problems.length + (r.more || 0) ? `<b>${r.problems.length + (r.more || 0)} will not play</b>` : 'all fine'}` : 'Not checked yet.';
-      const list = r?.problems?.length ? `<table>${r.problems.slice(0, 100).map((p) => `<tr><td>${esc(p.day || '')}</td><td>${esc(p.rel.split('/').pop())}</td><td class="sh-muted">${esc(p.problem)}</td></tr>`).join('')}</table>${r.problems.length > 100 || r.more ? '<p class="sh-muted">… and more: download the logs or the support bundle for the full list.</p>' : ''}` : '';
+        : r.problems?.length ? `<b>${esc(footageCheckText(r))}</b>` : esc(footageCheckText(r));
+      const list = r?.problems?.length ? `<table>${r.problems.slice(0, 100).map((p) => `<tr><td>${esc(p.day || '')}</td><td>${esc(p.rel.split('/').pop())}</td><td class="sh-muted">${esc(p.problem)}</td></tr>`).join('')}</table>${r.problems.length + (r.more || 0) > 100 ? '<p class="sh-muted">… and more: <a href="/api/support-bundle" download>download a support bundle</a> for the full list (broken-clips.txt).</p>' : ''}` : '';
       if (busy && !polls.has(v.id)) polls.set(v.id, setTimeout(() => { polls.delete(v.id); drawIntegrity(); }, 2000));
       return `<div class="sh-group">${esc(v.name)}</div><div class="sh-row"><span>${state}</span><button type="button" class="sh-btn" data-check="${esc(v.id)}"${busy ? ' disabled' : ''}>${r?.checked ? 'Check again' : 'Check now'}</button></div>${list}`;
     }).join('') || '<p class="sh-muted">No vehicles yet.</p>';
@@ -216,8 +226,15 @@ export function createHealthPage(el, { h24 = null } = {}) {
   }
   el.addEventListener('change', async (e) => {
     if (!e.target.matches('[data-rule]')) return;
-    const rules = Object.fromEntries([...el.querySelectorAll('[data-rule]')].map((x) => [x.dataset.rule, x.checked]));
-    try { await api('/api/notification-rules', { method: 'PUT', body: JSON.stringify({ rules }) }); } catch (err) { alert(err.message); drawRules(); }
+    // only the one changed: this page may be older than another one's changes
+    const rules = { [e.target.dataset.rule]: e.target.checked };
+    try {
+      const now = await api('/api/notification-rules', { method: 'PUT', body: JSON.stringify({ rules }) });
+      for (const r of now.rules || []) {
+        const tick = el.querySelector(`[data-rule="${r.kind}"]`);
+        if (tick) tick.checked = r.on;
+      }
+    } catch (err) { alert(err.message); drawRules(); }
   });
 
   // ---- metrics (opt-in)

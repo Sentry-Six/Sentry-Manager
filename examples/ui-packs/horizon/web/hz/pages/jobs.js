@@ -40,7 +40,7 @@ export default {
       status(`${running} running · ${count(list.length, 'job')}`);
       const cur = app.power?.currency || '$';
       paint($('#j-list'), rows.map((j) => {
-        const took = j.status === 'interrupted' ? '—' : j.finishedAt ? span(j.finishedAt - j.startedAt) : span(Date.now() - j.startedAt);
+        const took = j.status === 'interrupted' ? '—' : j.finishedAt ? span(j.tookMs ?? j.finishedAt - j.startedAt) : span(Date.now() - j.startedAt);
         return `<li class="pit ${LAMP[j.status] || ''}"><span class="pit-lamp" aria-hidden="true"></span>
           <div class="pit-main"><b>${h(j.title)}</b><span class="small dim wrap-any">${h(j.detail || '')}</span>${downloads[j.id] ? `<span>${downloads[j.id]}</span>` : ''}<span class="tiny faint mono">${h(j.type)} · #${h(j.id)}</span></div>
           <div class="pit-meta"><span class="pill ${LAMP[j.status] || ''}">${j.status === 'running' ? '<span class="spin sm" aria-hidden="true"></span>' : ''}${h(j.status)}</span>

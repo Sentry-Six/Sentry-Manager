@@ -7,7 +7,7 @@
 //! A folder vehicle must live under one of the folder roots (/footage, and
 //! FOLDER_ROOTS and FOOTAGE_PATH) and can never be, contain or sit inside
 //! the manager's own data, the app or system folders; no two vehicles may
-//! share or nest inside each other's folders.
+//! share or nest inside each other's folders, or each other's SMB shares.
 
 use super::ctx::{Ctx, Fail, Level, Res};
 use super::mdb::DbResult;
@@ -156,6 +156,40 @@ fn overlap(list: &[Vehicle], root: &Path, ignore: Option<&str>) -> Res<()> {
     Ok(())
 }
 
+/// Where a share's files are: its server, its port and the folders of its path, all in lower
+/// case (neither a server's name nor SMB's folders tell the cases apart). None: not a share.
+fn share_place(source: &Value) -> Option<(String, i64, Vec<String>)> {
+    if source.get("type").and_then(Value::as_str) == Some("path") {
+        return None;
+    }
+    let share = source.get("share")?.as_str()?.to_lowercase();
+    let mut parts = share.split(['/', '\\']).filter(|p| !p.is_empty()).map(String::from);
+    let host = parts.next()?;
+    Some((host, source.get("port").and_then(Value::as_i64).unwrap_or(445), parts.collect()))
+}
+
+/// When two shares are the same folder, or one is inside the other: what a file's path in
+/// `theirs` starts with that its path in `mine` does not, and what it starts with there instead
+/// (each "" or folders ending with "/", in lower case). None: they have no file in common.
+fn shares_meet(mine: &Value, theirs: &Value) -> Option<(String, String)> {
+    let (a, b) = (share_place(mine)?, share_place(theirs)?);
+    let n = a.2.len().min(b.2.len());
+    if (&a.0, a.1) != (&b.0, b.1) || a.2[..n] != b.2[..n] {
+        return None;
+    }
+    let below = |rest: &[String]| rest.iter().map(|p| format!("{p}/")).collect::<String>();
+    Some((below(&a.2[n..]), below(&b.2[n..])))
+}
+
+/// Refused when the share `source` is, holds or is inside the share of one of `list` (other than
+/// `ignore`). (By its address: the same server under another name is not seen.)
+fn share_overlap(list: &[Vehicle], source: &Value, ignore: Option<&str>) -> Res<()> {
+    match list.iter().find(|v| Some(v.id.as_str()) != ignore && shares_meet(source, &v.source).is_some()) {
+        Some(v) => Err(bad(format!("That share overlaps the footage of {} ({}).", v.name, v.source.get("share").map(js::string).unwrap_or_default()))),
+        None => Ok(()),
+    }
+}
+
 /// The setting with where each removed vehicle's footage was: { id: where_of }.
 const REMOVED: &str = "removed-vehicles";
 
@@ -169,10 +203,18 @@ fn where_of(source: &Value) -> String {
     }
 }
 
-/// Forget what is kept of a vehicle that must not come back with its id: its cleanup rule, and
-/// the drives its footage was on (app.rs drive_gone).
+/// The setting with the protected clips found a folder up or down: [[old path, new path], ...]
+/// (app.rs follow_protection).
+pub fn followed_key(id: &str) -> String {
+    format!("protection-followed:{id}")
+}
+
+/// Forget what is kept of a vehicle that must not come back with its id: its cleanup rule, the
+/// drives its footage was on (app.rs drive_gone), and which protected clips were followed.
 pub fn forget_kept(db: &super::mdb::ManagerDb, id: &str) -> DbResult<()> {
     db.del(&format!("policy:{id}"))?;
+    db.del(&super::policies::undated_key(id))?;
+    db.del(&followed_key(id))?;
     db.del(&format!("footageMount:{id}"))
 }
 
@@ -340,6 +382,7 @@ impl Vehicles {
         // (a list that could not be read is never written over)
         let mut list = self.raw_list()?;
         let known = self.of_list(&list);
+        share_overlap(&known, &vehicle["source"], None)?;
         let mut taken: Vec<String> = known.iter().map(|v| v.id.clone()).collect();
         taken.push(TEST_ID.into());
         let free = |id: &str| !taken.iter().any(|t| t == id) && (is_path || overlap(&known, &self.footage_root.join(id), None).is_ok());
@@ -399,13 +442,19 @@ impl Vehicles {
         let _e = self.edit.lock().unwrap();
         // (a list that could not be read is never written over)
         let list = self.raw_list()?;
-        let existing = self.of_list(&list).into_iter().find(|v| v.id == id).ok_or_else(|| Fail::new(404, "No such vehicle."))?;
+        let known = self.of_list(&list);
+        let existing = known.iter().find(|v| v.id == id).cloned().ok_or_else(|| Fail::new(404, "No such vehicle."))?;
         let mut next = existing.raw.as_object().cloned().unwrap_or_default();
         next.extend(self.normalize(input, Some(&existing.raw))?);
         if next["source"]["type"] == "path" {
             self.check_folder(next["source"]["path"].as_str().unwrap_or(""), Some(id))?;
         } else {
             self.check_overlap(&self.footage_root.join(id), Some(id))?;
+            // (only a share that is set or changed: two that overlap already can still get a new
+            // name or password)
+            if share_place(&next["source"]) != share_place(&existing.source) {
+                share_overlap(&known, &next["source"], Some(id))?;
+            }
         }
         let next = Value::Object(next);
         let list: Vec<Value> = list.into_iter().map(|v| if v.get("id").and_then(Value::as_str) == Some(id) { next.clone() } else { v }).collect();
@@ -464,8 +513,35 @@ impl Vehicles {
         }
     }
 
+    /// The vehicles whose share is, holds or is inside vehicle `id`'s: added before that was
+    /// refused. The same files are then in both, so each keeps what the other protects.
+    pub fn sharing(&self, id: &str) -> DbResult<Vec<(Vehicle, String, String)>> {
+        let list = self.try_list()?;
+        let Some(source) = list.iter().find(|v| v.id == id).map(|v| v.source.clone()) else { return Ok(Vec::new()) };
+        Ok(list.into_iter().filter(|o| o.id != id).filter_map(|o| shares_meet(&source, &o.source).map(|(off, on)| (o, off, on))).collect())
+    }
+
+    /// The clips protected in the vehicles `sharing` finds, as paths in vehicle `id`, in lower case.
+    pub fn protected_beside(&self, id: &str) -> DbResult<std::collections::HashSet<String>> {
+        let mut out = std::collections::HashSet::new();
+        for (other, off, on) in self.sharing(id)? {
+            for rel in self.ctx.db().protected_set(&other.id)? {
+                if let Some(rest) = rel.to_lowercase().strip_prefix(&off) {
+                    out.insert(format!("{on}{rest}"));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn start_all(self: &Arc<Self>) {
-        for v in self.list() {
+        let list = self.list();
+        for (i, v) in list.iter().enumerate() {
+            for o in list[i + 1..].iter().filter(|o| shares_meet(&v.source, &o.source).is_some()) {
+                self.ctx.log("vehicles", Level::Warn, &format!("{} and {} read the same SMB share, so its footage is counted twice and each one's cleanup works on it. What is protected in one is kept in both. Remove one of them in Settings (its footage is not touched).", v.name, o.name));
+            }
+        }
+        for v in list {
             if !self.shares.read().unwrap().contains_key(&v.id) {
                 self.start_share(&v);
             }
@@ -874,6 +950,39 @@ mod tests {
         assert_eq!(m.remove("nas").unwrap_err().message, "No such vehicle.");
         m.stop_all();
         assert_eq!(describe_source(&s.source), "SMB //nas/cam as u (SMB 3.1.1, encrypted)");
+    }
+
+    #[test]
+    fn a_share_another_vehicle_has_or_one_inside_it_is_refused() {
+        let dir = std::env::temp_dir().join(format!("lean-vehicles-share-{}", std::process::id()));
+        let m = manager(&dir);
+        let smb = |share: &str| json!({ "share": share, "username": "u", "password": "p" });
+        let add = |name: &str, share: &str| m.add(&json!({ "name": name, "source": smb(share) }));
+        add("Daily Driver", "//nas/cam").unwrap();
+        for share in ["//nas/cam", "//NAS/Cam/", "//nas/cam/car2"] {
+            let e = add("Second", share).unwrap_err();
+            assert_eq!((e.status, e.message.as_str()), (400, "That share overlaps the footage of Daily Driver (//nas/cam)."), "{share}");
+        }
+        add("Second", "//nas/cam2").unwrap();
+        add("Third", "//nas2/cam").unwrap();
+        assert_eq!(m.update("second", &json!({ "source": smb("//nas/cam/car2") })).unwrap_err().status, 400);
+        m.update("daily-driver", &json!({ "source": { "share": "//nas/cam", "username": "u", "password": "new" } })).unwrap();
+        m.update("daily-driver", &json!({ "source": smb("//nas/cam/car1") })).unwrap();
+        add("Fourth", "//nas/cam/car2").unwrap();
+        assert!(add("Holds two", "//nas/cam").is_err());
+        // two from before this was refused: still edited, and each knows what the other protects
+        let mut kept = m.raw_list().unwrap();
+        kept[1]["source"]["share"] = json!("//nas/Cam");
+        m.save(&kept).unwrap();
+        m.update("second", &json!({ "name": "Second car", "source": { "share": "//nas/cam", "username": "u", "password": "new" } })).unwrap();
+        let db = m.ctx.db();
+        db.set_protected("daily-driver", &["TeslaCam/a.mp4".to_string()], true).unwrap();
+        db.set_protected("second", &["Car1/TeslaCam/b.mp4".to_string(), "car9/c.mp4".to_string()], true).unwrap();
+        assert_eq!(m.protected_beside("second").unwrap(), std::collections::HashSet::from(["car1/teslacam/a.mp4".to_string()]));
+        assert_eq!(m.protected_beside("daily-driver").unwrap(), std::collections::HashSet::from(["teslacam/b.mp4".to_string()]));
+        assert!(m.protected_beside("third").unwrap().is_empty());
+        m.stop_all();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

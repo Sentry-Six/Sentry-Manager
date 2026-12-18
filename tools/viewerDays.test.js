@@ -31,6 +31,7 @@ test('the day picked last is the one loaded, however slow the one before it is',
     gatherFilesForDateElectron: (date) => new Promise((resolve) => waiting.set(date, () => resolve([{ date }]))),
     buildTeslaCamIndex: async (files) => files[0].date,
     mergeIntoLibrary: (built, date) => { merged.push([built, date]); return true; },
+    readsFailed: () => 0, SOME_NOT_READ: 'not all read',
     setTimeout: () => {}
   });
   const newest = loadDay('2026-12-18');

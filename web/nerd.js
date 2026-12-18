@@ -496,13 +496,13 @@ export function openNerdPanel() {
       <label class="nd-lab nd-check"><input type="checkbox" data-keep${k.withFootage !== false ? ' checked' : ''}> Delete CAN logs with their footage</label>
       <p class="nd-muted">A log is <b>paired</b> with the footage of its car that covers its minute (Recent, Sentry and Saved clips). When that footage is deleted for good (the Recycle Bin emptied, by hand or after N days), its logs go too; while it is only in the Recycle Bin they stay, and a restore keeps them. Protected footage keeps its logs. A log from a minute with no footage (an archive gap, Sentry off) stays while it is newer than the car's oldest footage, and goes once all footage before it is gone. Only keys chosen for a car below are touched, never a log still arriving or waiting for its check, and nothing while a car's share is unreachable or its scan incomplete. ${k.withFootage !== false ? '' : 'Off: deleting footage leaves its logs.'}</p>
       <label class="nd-lab nd-check"><input type="checkbox" data-unlinked${k.deleteUnlinked !== false ? ' checked' : ''}> Delete logs not linked to footage after <input type="number" min="1" max="365" step="1" value="${days}" data-unlinked-days aria-label="Days" style="width:4.5em"> days</label>
-      <p class="nd-muted">A log is <b>not linked</b> when no footage of its car covers its minute. One still not linked ${days} days after it was recorded (or after it arrived, when the bridge sent it late) is deleted: the archive had that long to bring its clips. Footage in the Recycle Bin and protected footage still link. ${k.deleteUnlinked !== false ? '' : 'Off: logs with no footage are kept'}${k.deleteUnlinked !== false ? '' : k.withFootage !== false ? ' while newer than the car\'s oldest footage.' : ' until you delete them (at most 200,000 per car).'}</p>
+      <p class="nd-muted">A log is <b>not linked</b> when no footage of its car covers its minute. One still not linked ${days} days after it was recorded (or after it arrived, when the bridge sent it late) is deleted, once footage from a day or more after it has been here that long too: until then its clips may still be on their way. Logs stay while the car's Sentry USB still has clips to copy, and when the time zone looks wrong (the log fits footage some hours off). Footage in the Recycle Bin and protected footage still link. ${k.deleteUnlinked !== false ? '' : 'Off: logs with no footage are kept'}${k.deleteUnlinked !== false ? '' : k.withFootage !== false ? ' while newer than the car\'s oldest footage.' : ' until you delete them (at most 200,000 per car).'}</p>
       ${lines ? `<ul class="nd-muted">${lines}</ul>` : ''}`;
   }
   // the Received logs footage column: paired, no footage, or no car chosen for the key
   const FOOTAGE = {
     paired: ['paired', 'nd-ok', 'Footage of this car covers this log\'s minute: they are kept and deleted together.'],
-    none: ['no footage', 'nd-muted', 'Not linked: no footage of this car covers this minute (an archive gap, Sentry off, or deleted). Deleted once it is still not linked the set number of days after it was recorded (Keeping logs).']
+    none: ['no footage', 'nd-muted', 'Not linked: no footage of this car covers this minute (an archive gap, Sentry off, or deleted). Deleted once it is still not linked the set number of days after it was recorded and later footage has been here that long too; kept when the time zone looks wrong (Keeping logs).']
   };
 
   // the Received logs: a box of its own height (the header row stays), filtered here
@@ -790,7 +790,7 @@ export function openNerdPanel() {
       const box = body.querySelector('[data-unlinked]');
       const n = Number(body.querySelector('[data-unlinked-days]')?.value);
       if (!Number.isInteger(n) || n < 1 || n > 365) { alert('Days: a whole number from 1 to 365.'); await draw(); return; }
-      if (box.checked && !confirm(`Delete CAN logs that are still not linked to footage ${n} days after they were recorded? Logs older than that with no footage go at the next look; they cannot be brought back.`)) { await draw(); return; }
+      if (box.checked && !confirm(`Delete CAN logs that are still not linked to footage ${n} days after they were recorded? Logs older than that with no footage go once later footage has been here that long too; they cannot be brought back.`)) { await draw(); return; }
       await confirmThen('/api/can/keep', post('', { deleteUnlinked: box.checked, unlinkedDays: n }));
       await draw();
       return;

@@ -35,6 +35,8 @@ pub const MANIFEST_NAME: &str = "job.json";
 pub const TEMPORARY_MANIFEST_NAME: &str = "job.json.tmp";
 pub const JOURNAL_NAME: &str = "job.journal";
 pub const SUMMARY_NAME: &str = "summary.json";
+/// a finished job's folder on its way out (no job id starts with a dot)
+const REMOVED_PREFIX: &str = ".removed-";
 pub const JOURNAL_LIMIT_RECORDS: u64 = 1000;
 pub const JOURNAL_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 const DIRECTORY_SYNC_UNSUPPORTED: [&str; 6] = ["EISDIR", "EINVAL", "EPERM", "EACCES", "ENOSYS", "ENOTSUP"];
@@ -1531,6 +1533,56 @@ impl JobStore {
         }
         self.summary_cache.lock().unwrap().retain(|k, _| names.contains(k));
         Ok(out)
+    }
+
+    /// Whether nothing needs this job's record any more: it ended before `before_ms`, owns no
+    /// file, and has no clip to retry or recover and no next part.
+    fn done_with(m: &Manifest, before_ms: i64) -> bool {
+        let set = |k: &str| m.get(k).is_some_and(|v| !v.is_null());
+        let next_part = set("moreAfter") && m.config().get("autoConvert") != Some(&Value::Bool(true));
+        matches!(m.state(), JobState::Completed | JobState::Cancelled)
+            && m.get("updatedAt").and_then(Value::as_i64).is_some_and(|at| at > 0 && at < before_ms)
+            && !next_part
+            && !["recovery", "replacementPhase", "activeItemId"].iter().any(|k| set(k))
+            && !owns_any(&m.top)
+            && m.items.iter().all(|i| i.state().is_terminal() && i.state() != ItemState::Failed && i.facts & (OWNED_PATHS | OWNS | CLEANUP_PENDING) == 0)
+    }
+
+    /// Delete the folder of a job nothing needs any more (done_with); false: it is kept. A
+    /// folder with anything but the job's own three files (a record set aside or damaged) stays.
+    pub fn remove_finished(&self, id: &str, before_ms: i64) -> R<bool> {
+        self.exclusive(id, || {
+            let Some(paths) = self.open_existing_job_directory(id)? else { return Ok(false) };
+            for e in fs::read_dir(&paths.directory)? {
+                let e = e?;
+                let name = e.file_name();
+                if !e.file_type()?.is_file() || ![MANIFEST_NAME, JOURNAL_NAME, SUMMARY_NAME].iter().any(|n| name == *n) {
+                    return Ok(false);
+                }
+            }
+            if !self.read_manifest(id)?.is_some_and(|m| Self::done_with(&m, before_ms)) {
+                return Ok(false);
+            }
+            // (out of the list in one step: a stop halfway never leaves a job file without its
+            // journal, which would read as an earlier state of the job)
+            let gone = self.root.join(format!("{REMOVED_PREFIX}{id}"));
+            fs::rename(&paths.directory, &gone)?;
+            let _ = Self::sync_directory(&self.root);
+            self.last_written.lock().unwrap().remove(id);
+            self.summary_cache.lock().unwrap().remove(id);
+            self.homes.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+            let _ = fs::remove_dir_all(&gone);
+            Ok(true)
+        })
+    }
+
+    /// The folders remove_finished took off the list and could not delete to the end.
+    pub fn clear_removed(&self) {
+        for e in fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(REMOVED_PREFIX) && e.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
     }
 
     /// discard(id): the job file is set aside (renamed, never deleted).

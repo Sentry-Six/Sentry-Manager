@@ -143,6 +143,13 @@ fn db_failed(ctx: &dyn OpsCtx, r: &Request, e: store::DbError) -> Reply {
     Reply::error(500, "Internal error", None)
 }
 
+/// The account's name when a watch-only one asks.
+fn watcher<'a>(ctx: &dyn OpsCtx, r: &Request<'a>) -> store::DbResult<Option<&'a str>> {
+    let caller: &'a Caller = r.caller;
+    let Some(user) = caller.user.as_deref() else { return Ok(None) };
+    Ok(store::watch_only(&ctx.read_db(), user)?.then_some(user))
+}
+
 fn rss_bytes() -> Option<f64> {
     let s = std::fs::read_to_string("/proc/self/statm").ok()?;
     let pages: f64 = s.split_whitespace().nth(1)?.parse().ok()?;
@@ -173,14 +180,34 @@ impl Ops {
         if route("GET", "/api/notifications").is_some() {
             let open = r.query.get("open").is_some_and(|v| v == "1");
             let vehicle = r.query.get("vehicle").filter(|v| !v.is_empty()).map(String::as_str);
-            return checked(self.notes.list(open, vehicle).map(|n| json!({ "notifications": n })));
+            let list = watcher(ctx, r).and_then(|w| match w {
+                Some(user) => self.notes.list_for(user, open, vehicle),
+                None => self.notes.list(open, vehicle),
+            });
+            return checked(list.map(|n| json!({ "notifications": n })));
         }
         if let Some(params) = route("POST", "/api/notifications/:id/dismiss") {
-            return checked(self.notes.dismiss(super::js::number_str(&params["id"])).map(|_| json!({ "ok": true })));
+            // (dismissed for everyone, so by an admin)
+            match watcher(ctx, r) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Some(Reply::error(403, "This account can only watch footage. An admin account can do this.", None)),
+                Err(e) => return Some(db_failed(ctx, r, e)),
+            }
+            let id = super::js::number_str(&params["id"]);
+            let title = store::open_title(&ctx.read_db(), id);
+            let done = title.and_then(|t| self.notes.dismiss(id).map(|_| t));
+            if let Ok(Some(title)) = &done {
+                ctx.audit(Level::Info, &format!("Notification dismissed: {title}: {by}"));
+            }
+            return checked(done.map(|_| json!({ "ok": true })));
         }
         if route("POST", "/api/notifications/read").is_some() {
             let ids: Vec<f64> = r.body["ids"].as_array().map(|a| a.iter().map(super::js::number).filter(|x| x.is_finite()).collect()).unwrap_or_default();
-            return checked(self.notes.mark_read(&ids).map(|_| json!({ "ok": true })));
+            let done = watcher(ctx, r).and_then(|w| match w {
+                Some(user) => self.notes.mark_read_for(user, &ids),
+                None => self.notes.mark_read(&ids),
+            });
+            return checked(done.map(|_| json!({ "ok": true })));
         }
         if route("GET", "/api/health").is_some() {
             return Some(Reply::ok(self.health.last().unwrap_or_else(|| self.run_health())));
@@ -440,6 +467,22 @@ impl Ops {
         Reply::raw(200, &[("Content-Type", "text/plain; version=0.0.4; charset=utf-8"), ("Cache-Control", "no-store")], text.into_bytes())
     }
 
+    /// The support bundle's list of every clip that will not play, per vehicle (a page shows only
+    /// the first of them).
+    fn broken_clips(&self) -> String {
+        let dir = self.ctx.data_dir();
+        let mut out = String::new();
+        for (i, v) in self.ctx.vehicles().iter().enumerate() {
+            let list = crate::footage::integrity::kept_problems(&dir, &v.id);
+            out.push_str(&format!("<vehicle-{}>: {} clip(s) that will not play\n", i + 1, list.len()));
+            for (rel, size, problem) in list {
+                out.push_str(&format!("{}\t{size} bytes\t{problem}\n", bundle_clip(&rel)));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     /// GET /api/support-bundle: what someone helping needs, without passwords,
     /// footage paths, share names, IP addresses or e-mails.
     fn support_bundle(&self) -> Reply {
@@ -471,16 +514,31 @@ impl Ops {
         let pretty = |v: &Value| super::js_pretty(v);
         let logs = lines.iter().map(|l| format!("{} {:<5} [{}] {}", super::js::iso(l.at), l.level.name().to_uppercase(), l.scope, l.message)).collect::<Vec<_>>().join("\n");
         let files: Vec<(&str, Vec<u8>)> = vec![
-            ("README.txt", b"Sentry Manager support bundle.\nsystem.json: version, GPUs, converter, shares (no paths or names).\nhealth.json: Settings > Health checks.\nlogs.txt: the last 7 days of logs.\nPasswords are masked in logs; footage paths, share names, vehicle names, IP addresses and e-mail addresses are replaced with <placeholders>.\n".to_vec()),
+            ("README.txt", b"Sentry Manager support bundle.\nsystem.json: version, GPUs, converter, shares (no paths or names).\nhealth.json: Settings > Health checks.\nlogs.txt: the last 7 days of logs.\nbroken-clips.txt: every clip the footage check found that will not play.\nPasswords are masked in logs; footage paths, share names, vehicle names, IP addresses and e-mail addresses are replaced with <placeholders>.\n".to_vec()),
             ("system.json", scrub(&pretty(&system)).into_bytes()),
             ("health.json", scrub(&pretty(&results)).into_bytes()),
             ("logs.txt", scrub(&logs).into_bytes()),
+            ("broken-clips.txt", scrub(&self.broken_clips()).into_bytes()),
         ];
         let zip = super::zip::write_zip(&files);
         let disp = format!("attachment; filename=\"sentry-manager-support-{}.zip\"", &super::js::iso(now_ms())[..10]);
         let len = zip.len().to_string();
         Reply::raw(200, &[("Content-Type", "application/zip"), ("Content-Length", &len), ("Cache-Control", "no-store"), ("Content-Disposition", &disp)], zip)
     }
+}
+
+/// A clip's path for the support bundle: the car's own folder names, days and event stamps stay,
+/// a folder someone named is "<folder>".
+fn bundle_clip(rel: &str) -> String {
+    use crate::footage::{event_stamp, folder_type, is_day_shape};
+    let (dirs, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let mut out: Vec<&str> = dirs
+        .split('/')
+        .filter(|d| !d.is_empty())
+        .map(|d| if folder_type(&[d]) != "Other" || d.eq_ignore_ascii_case("teslacam") || is_day_shape(d) { d } else { event_stamp(d, true).unwrap_or("<folder>") })
+        .collect();
+    out.push(name);
+    out.join("/")
 }
 
 /// (text, placeholder, whole words only)
@@ -610,6 +668,25 @@ mod tests {
     }
 
     #[test]
+    fn a_watch_only_account_never_hides_an_alert_from_the_admins() {
+        let (ctx, o) = ops();
+        store::set(&ctx.db(), "account:kid", &json!({ "role": "viewer" })).unwrap();
+        o.notes.raise(&store::Note::new("conversion", "critical", "A conversion failed").key("k1")).unwrap();
+        let q = HashMap::new();
+        let kid = Caller { user: Some("kid".into()), client: "10.0.0.2".into(), confirmed: true, https: true };
+        let as_kid = |m: &str, p: &str, body: Value| o.handle(&Request { method: m, path: p, query: &q, body: &body, caller: &kid, authorization: None }).unwrap();
+        let first = |r: Reply| r.body_json()["notifications"][0].clone();
+        let id = first(as_kid("GET", "/api/notifications", Value::Null))["id"].as_i64().unwrap();
+        assert_eq!(as_kid("POST", "/api/notifications/read", json!({ "ids": [id, 999] })).body_json(), json!({ "ok": true }));
+        assert!(first(as_kid("GET", "/api/notifications", Value::Null))["readAt"].is_i64(), "read for this account");
+        assert!(first(call(&o, "GET", "/api/notifications", &[], Value::Null, false))["readAt"].is_null(), "still new for an admin");
+        assert_eq!(as_kid("POST", &format!("/api/notifications/{id}/dismiss"), Value::Null).status, 403);
+        assert!(first(call(&o, "GET", "/api/notifications", &[], Value::Null, false))["resolvedAt"].is_null());
+        assert_eq!(call(&o, "POST", &format!("/api/notifications/{id}/dismiss"), &[], Value::Null, false).status, 200);
+        assert_eq!(ctx.audit_lines(), ["Notification dismissed: A conversion failed: admin from 127.0.0.1"]);
+    }
+
+    #[test]
     fn confirmed_routes_ask_for_the_password_first() {
         let (_c, o) = ops();
         for (m, p) in [("POST", "/api/metrics/enable"), ("POST", "/api/metrics/disable"), ("POST", "/api/reports/send"), ("POST", "/api/snapshots/x/restore")] {
@@ -689,6 +766,25 @@ mod tests {
         assert_eq!(out.matches("<share-user-1>").count(), 30_000);
         assert!(out.ends_with("seen at <ip>") && out.contains("timeout memory"));
         assert_eq!(bundle_patterns("from 10.0.0.2 by a@b.co at fe80::1:2 and 2001:db8:0:0:1:2:3:4"), "from <ip> by <email> at fe80::1:2 and <ip6>");
+    }
+
+    #[test]
+    fn the_support_bundle_lists_every_clip_that_will_not_play() {
+        let (ctx, o) = ops();
+        let mut kept = serde_json::Map::new();
+        for i in 0..600 {
+            let rel = format!("TeslaCam/RecentClips/2025-03-01_{:02}-{:02}-00-front.mp4", i / 60, i % 60);
+            kept.insert(rel, json!([10, 1, "empty file"]));
+        }
+        kept.insert("TeslaCam/RecentClips/2025-03-02_08-00-00-front.mp4".into(), json!([10, 1, null]));
+        std::fs::create_dir_all(ctx.data.join("integrity")).unwrap();
+        std::fs::write(ctx.data.join("integrity/car.json"), Value::Object(kept).to_string()).unwrap();
+        let text = o.broken_clips();
+        assert!(text.starts_with("<vehicle-1>: 600 clip(s) that will not play\nTeslaCam/RecentClips/2025-03-01_09-59-00-front.mp4\t10 bytes\tempty file\n"), "{}", &text[..200]);
+        assert_eq!(text.matches("\tempty file\n").count(), 600);
+        assert!(!text.contains("2025-03-02"), "a good clip is not in it");
+        assert_eq!(bundle_clip("TeslaCam/SavedClips/2025-03-04_12-30-00 at home/2025-03-04_12-29-00-front.mp4"), "TeslaCam/SavedClips/2025-03-04_12-30-00/2025-03-04_12-29-00-front.mp4");
+        assert_eq!(bundle_clip("My trip/2025-03-04_12-29-00-front.mp4"), "<folder>/2025-03-04_12-29-00-front.mp4");
     }
 
     #[test]

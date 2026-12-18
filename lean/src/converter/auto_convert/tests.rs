@@ -155,6 +155,31 @@ fn three_failed_runs_give_up_and_a_version_1_index_starts_over() {
     assert!(!auto.is_known(&c, &clip("RecentClips/repeater.mp4", 101)));
 }
 
+#[test]
+fn clips_given_up_before_write_refusals_were_told_apart_are_tried_again() {
+    let d = tempdir().unwrap();
+    let c = give_up_config(d.path());
+    let file = d.path().join(format!("index-{}.json", setup_key(&c)));
+    let index = |extra: Value| {
+        let mut v = json!({ "v": 2, "files": { "RecentClips/ok.mp4": [100, 5] }, "gaveUp": { "RecentClips/a.mp4": [100, 5, CONVERTER_REVISION], "RecentClips/big.mp4": [100, 5, CONVERTER_REVISION, "no-savings"] }, "failures": {} });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        std::fs::write(&file, v.to_string()).unwrap();
+        give_up_setup(d.path(), json!({ "id": "n", "state": "encoding", "config": c, "items": [] })).0
+    };
+    let auto = index(json!({}));
+    assert!(!auto.is_known(&c, &clip("RecentClips/a.mp4", 100)), "it may only have met a read-only folder");
+    assert!(auto.is_known(&c, &clip("RecentClips/ok.mp4", 100)) && auto.is_known(&c, &clip("RecentClips/big.mp4", 100)));
+    let auto = index(json!({ "refusals": 1 }));
+    assert!(auto.is_known(&c, &clip("RecentClips/a.mp4", 100)), "once only");
+    // given up for a folder that could not be written: known only while it still cannot
+    let auto = index(json!({ "refusals": 1, "gaveUp": { "RecentClips/ro.mp4": [100, 5, CONVERTER_REVISION, "source-read-only"] } }));
+    let mut ro = clip("RecentClips/ro.mp4", 100);
+    ro["sourcePath"] = json!(d.path().join("ro.mp4"));
+    assert!(!auto.is_known(&c, &ro));
+}
+
 struct Cars {
     _d: crate::converter::testutil::TempDir,
     auto: Arc<Auto>,
@@ -188,6 +213,54 @@ fn shared(extra: Value) -> Value {
 fn wait_ticks(a: &Auto) {
     // configure ticks on a thread of its own: wait for it
     drop(a.ticking.lock());
+}
+
+#[test]
+fn a_read_only_vehicle_is_not_converted_to_replace_its_originals() {
+    let d = tempdir().unwrap();
+    let s = Arc::new(FakeService::default());
+    let clips = Arc::new(Mutex::new(HashMap::from([("/cars/a".to_string(), 2)])));
+    let mut o = opts(s.clone(), scanner_of(clips, Default::default()), d.path());
+    let read_only = Arc::new(AtomicBool::new(true));
+    let r = read_only.clone();
+    o.read_only = Some(Arc::new(move |_| r.load(Ordering::SeqCst)));
+    let auto = Auto::new(o);
+    auto.configure(&shared(json!({ "enabled": true, "config": car("/cars/a", "h265") }))).unwrap();
+    wait_ticks(&auto);
+    assert!(s.started().is_empty());
+    assert_eq!(auto.get_state()["status"]["sources"]["/cars/a"]["error"], "SOURCE_READ_ONLY");
+    read_only.store(false, Ordering::SeqCst);
+    auto.check_now();
+    assert_eq!(s.started().len(), 1, "once it can be written");
+}
+
+#[test]
+fn a_vehicles_settings_go_with_its_new_folder() {
+    let d = tempdir().unwrap();
+    let s = Arc::new(FakeService::default());
+    let clips = Arc::new(Mutex::new(HashMap::from([("/cars/new".to_string(), 1)])));
+    let mut o = opts(s.clone(), scanner_of(clips, Default::default()), d.path());
+    let moves: Arc<Mutex<Vec<(String, String)>>> = Default::default();
+    let m = moves.clone();
+    o.moved_folders = Some(Arc::new(move |go: &dyn Fn(&str, &str) -> bool| m.lock().unwrap().retain(|(a, b)| !go(a, b))));
+    let auto = Auto::new(o);
+    auto.configure(&shared(json!({ "enabled": true, "config": car("/cars/old", "av1") }))).unwrap();
+    auto.save_vehicle(&car("/cars/two", "h265")).unwrap();
+    wait_ticks(&auto);
+    moves.lock().unwrap().extend([("/cars/old".to_string(), "/cars/new".to_string()), ("/cars/two".to_string(), "/cars/three".to_string()), ("/cars/none".to_string(), "/cars/new".to_string())]);
+    auto.check_now();
+    assert!(moves.lock().unwrap().is_empty());
+    let st = auto.get_state();
+    assert_eq!((st["settings"]["configs"].as_array().unwrap().len(), &st["settings"]["configs"][0]["sourceRoot"], &st["settings"]["configs"][0]["codec"]), (1, &json!("/cars/new"), &json!("av1")));
+    assert_eq!(st["saved"][0]["sourceRoot"], "/cars/three");
+    assert_eq!(s.started()[0]["sourceRoot"], "/cars/new", "the next check reads the new folder");
+    // a folder with a job on it, and one whose new folder has its own settings
+    moves.lock().unwrap().push(("/cars/new".into(), "/cars/later".into()));
+    auto.check_now();
+    assert_eq!(moves.lock().unwrap().len(), 1, "later, once its job has ended");
+    *moves.lock().unwrap() = vec![("/cars/three".into(), "/cars/new".into())];
+    auto.check_now();
+    assert_eq!(auto.get_state()["saved"][0]["sourceRoot"], "/cars/three", "never over the new folder's own");
 }
 
 #[test]

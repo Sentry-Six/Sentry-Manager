@@ -144,9 +144,9 @@ another way, then:
 
 Unraid notes:
 - For footage on the Unraid box itself, mount it from `/mnt/disk1/...` or
-  `/mnt/cache/...`, **not** `/mnt/user/...`. On `/mnt/user` the app can't
-  safely replace originals with converted copies, so it greys that option
-  out.
+  `/mnt/cache/...`, **not** `/mnt/user/...`. On the pooled `/mnt/user` the
+  app may not be able to replace originals with converted copies: such a
+  clip fails and its original is kept.
 
 ### TrueNAS SCALE
 
@@ -411,8 +411,9 @@ The app runs as user `1000`, group `1000`. If your footage belongs to a
 different user on the server, the vehicle is read-only (nothing can be
 converted or moved to the Recycle Bin). Fix it:
 
-1. Find the footage owner's numbers: `ls -ln /mnt/tesla` shows them (the
-   two numbers after the permissions), or `id <username>`.
+1. Find the footage owner's numbers: `ls -ldn /mnt/tesla /mnt/tesla/TeslaCam`
+   shows them for the folder itself and for the footage in it (the two
+   numbers after the permissions). `id <username>` shows a user's.
 2. In the install folder, create or edit a file named `.env` with those
    numbers:
 
@@ -422,6 +423,12 @@ converted or moved to the Recycle Bin). Fix it:
    ```
 
 3. `docker compose up -d`.
+
+**Still read-only?** The app also writes in the top folder itself (the
+Recycle Bin is made there). On a newly formatted drive that folder belongs
+to `0 0` (root) even when `TeslaCam` in it does not. Give it to the same user
+(`sudo chown 1026:100 /mnt/tesla`, with your numbers), or put
+`/mnt/tesla/TeslaCam` on the left side of the volume instead.
 
 (On TrueNAS the app uses `568`, the `apps` user. Give `apps` Modify on the
 dataset instead.)

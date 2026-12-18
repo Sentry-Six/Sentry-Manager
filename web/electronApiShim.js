@@ -38,7 +38,7 @@
     const res = await fetch(url, { method: 'POST', headers, body: body === undefined ? '' : JSON.stringify(body), credentials: 'same-origin', signal });
     if (res.status === 401) {
       top.location.href = '/login';
-      throw new Error('Signed out');
+      throw Object.assign(new Error('Signed out'), { status: 401 });
     }
     const data = await res.json().catch(() => null);
     if (!res.ok) throw Object.assign(new Error(data?.error || res.statusText), { status: res.status });
@@ -216,7 +216,22 @@
   };
 
   const listeners = new Map();
-  const reads = { active: 0, at: 0, error: null }; // folder reads, for the viewer's status line
+  // folder reads, for the viewer's status line (failed: how many could not be read at all)
+  const reads = { active: 0, at: 0, error: null, failed: 0, failedAt: 0 };
+  // no answer, or the server in trouble (a refusal, such as for a folder that is gone, is an answer)
+  const READ_WAITS = [400, 1500];
+  const passing = (err) => !err.status || err.status === 429 || err.status >= 500;
+  async function readFolder(dirPath) {
+    for (let i = 0; ; i += 1) {
+      try {
+        return await post('/api/studio/readDir', { path: dirPath });
+      } catch (err) {
+        // (one that just failed for good: the rest of a day's folders are not each waited for)
+        if (!passing(err) || i >= READ_WAITS.length || Date.now() - reads.failedAt < 10000) throw err;
+        await new Promise((resolve) => { setTimeout(resolve, READ_WAITS[i]); });
+      }
+    }
+  }
   window.electronAPI = {
     openFolder: (startPath) => picker({ title: 'Choose a folder', startPath }),
     openFile: (filters) => picker({ title: 'Choose a file', files: true, extensions: (filters || []).flatMap((f) => f.extensions || []) }),
@@ -226,14 +241,19 @@
     },
     readDir: (dirPath) => {
       reads.active++;
-      return post('/api/studio/readDir', { path: dirPath }).catch((err) => {
+      return readFolder(dirPath).catch((err) => {
         reads.error = err;
+        if (passing(err)) {
+          reads.failed += 1;
+          reads.failedAt = Date.now();
+        }
         return [];
       }).finally(() => {
         reads.active--;
         reads.at = Date.now();
       });
     },
+    readsFailed: () => reads.failed,
     readFile: async (filePath) => (await post('/api/studio/readFile', { path: filePath })).text,
     exists: (filePath) => post('/api/studio/exists', { path: filePath }).catch(() => false),
     stat: (filePath) => post('/api/studio/stat', { path: filePath }).catch(() => null),

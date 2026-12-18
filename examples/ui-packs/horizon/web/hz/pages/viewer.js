@@ -9,7 +9,7 @@ import { createScrubber, attachTimelineTip, timeAfter } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, readyTogether, clipAhead } from '/web/camSync.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, whenBack } from '/web/camSync.js';
 import { inOrder, indexOfKey, eventsOf } from '/web/playlist.js';
 import '/web/units.js';
 
@@ -345,7 +345,7 @@ export default {
     function drawTime() {
       const m = master();
       const i = scrubTo ? scrubTo.i : st.i;
-      const t = scrubTo ? scrubTo.off : m ? m.currentTime : 0;
+      const t = scrubTo ? scrubTo.off : m ? here() : 0;
       const T = total() || 1;
       const pos = offset(i) + t;
       $('#vw-tlh').style.transform = `translateX(${(Math.min(1, pos / T) * $('#vw-tl').clientWidth).toFixed(1)}px)`;
@@ -450,7 +450,7 @@ export default {
       if (!m || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
       e.preventDefault();
       e.stopPropagation();
-      seekAll(offset(st.i) + m.currentTime + (e.key === 'ArrowLeft' ? -5 : 5));
+      seekAll(offset(st.i) + here() + (e.key === 'ArrowLeft' ? -5 : 5));
     });
 
     // ---------- video ----------
@@ -485,12 +485,21 @@ export default {
     const cantPlay = (err) => `<b>This clip can't be played.</b><span>The file may be damaged, or it is H.264 or H.265 and this browser has no decoder for it<small class="tech"> (${h(err?.message || `code ${err?.code ?? '?'}`)})</small>. Convert it to AV1 on the Encoder page, or open it in Safari or Chrome on a device with that codec. Telemetry still shows.</span>`;
 
     let pauses = 0; // a pause while a clip change waits for its cameras keeps it paused
+    let pendingAt = null; // the second asked for while a clip loads (its videos still say 0)
+    const here = () => pendingAt ?? master()?.currentTime ?? 0;
+    let waitBack = null; // waiting for a clip the server could not send
+    // (a negative `at` counts from the clip's end)
     async function open(i, at = 0, autoplay = false) {
       if (i < 0 || i >= st.clips.length) return;
+      waitBack?.();
+      waitBack = null;
       const mine = ++loadSeq;
       const pausedBefore = pauses; // (a pause from here on keeps it paused)
       st.i = i;
       const c = st.clips[i];
+      const guess = at < 0 ? lenOf(c) : null; // its length until the video tells
+      if (at < 0) at = Math.max(0, guess + at);
+      pendingAt = at;
       for (const k of CAMS) {
         const { fig, video } = tiles[k];
         const path = c.files[k];
@@ -499,7 +508,8 @@ export default {
         fig.querySelector('.cam-none').hidden = Boolean(path);
         if (path) {
           const src = `/api/media?path=${encodeURIComponent(path)}`;
-          if (video.dataset.src !== src) { video.dataset.src = src; video.src = src; }
+          // (a video that failed is loaded again, or it would stay failed)
+          if (video.dataset.src !== src || video.error) { video.dataset.src = src; video.src = src; }
           video.playbackRate = st.speed;
         } else {
           video.removeAttribute('src');
@@ -515,6 +525,7 @@ export default {
       say('<span class="spin" aria-hidden="true"></span><span>Loading the clip…</span>');
       let m = master();
       if (!m) {
+        pendingAt = null;
         if (autoplay && skip(c, 'it has no video.')) return;
         say('<b>This clip has no video.</b>');
         return;
@@ -534,6 +545,17 @@ export default {
       }
       loadTelemetry(c);
       if (m.error) {
+        // a lost connection is not a damaged file: wait for it here
+        const src = m.dataset.src;
+        const readable = await fileAnswers(src);
+        if (mine !== loadSeq || !alive) return;
+        if (!readable) {
+          say('<b>The connection was lost.</b><span>The server could not send this clip. It opens by itself when the connection is back.</span>');
+          setPlaying(false);
+          waitBack = whenBack(src, () => { if (mine === loadSeq && alive) open(i, here(), autoplay && pauses === pausedBefore); });
+          return;
+        }
+        pendingAt = null;
         if (autoplay && skip(c, 'the file is damaged or this browser cannot play it.')) return;
         say(cantPlay(m.error));
         setPlaying(false);
@@ -541,7 +563,14 @@ export default {
       }
       if (autoplay) skipped = 0;
       say('');
-      if (ok(m.duration)) { c.len = m.duration; drawClips(); }
+      at = here(); // (moved on while it loaded: there)
+      pendingAt = null;
+      if (ok(m.duration)) {
+        if (guess !== null) at += m.duration - guess;
+        at = Math.max(0, Math.min(m.duration - 0.01, at));
+        c.len = m.duration;
+        drawClips();
+      }
       // (a camera already there is not sent a seek: even one to where it is
       // throws its decoded frames away, about half a second for six)
       for (const x of active()) {
@@ -578,13 +607,13 @@ export default {
       const vids = active();
       const m = master();
       if (!vids.length || !m) return;
-      if (m.error) { say(cantPlay(m.error)); return; }
+      if (m.error) { open(st.i, here(), true); return; } // (loaded again: the connection may be back)
       if (ok(m.duration) && m.currentTime >= m.duration - 0.05) {
         if (st.i < st.clips.length - 1) { open(st.i + 1, 0, true); return; }
         vids.forEach((x) => { x.currentTime = 0; });
       }
       setPlaying(true);
-      await Promise.all(vids.map((x) => x.play().catch(() => null)));
+      await Promise.all(vids.filter((x) => !pastEnd(m, x)).map((x) => x.play().catch(() => null)));
       const now = master(); // (another camera when that one failed)
       if (now?.paused && now.error) { setPlaying(false); say(cantPlay(now.error)); }
     }
@@ -601,6 +630,7 @@ export default {
       if (!m) return;
       const d = ok(m.duration) ? m.duration : lenOf(st.clips[st.i]);
       const target = Math.max(0, Math.min(d - 0.01, t));
+      if (pendingAt !== null) { pendingAt = target; frame(); return; } // (still loading: it opens there)
       for (const x of active()) {
         try { x.currentTime = target; } catch { /* not seekable */ }
       }
@@ -609,7 +639,14 @@ export default {
     function step(dir) {
       pause();
       const m = master();
-      if (m) seek(m.currentTime + dir / (st.fps || 30));
+      if (!m) return;
+      const one = 1 / (st.fps || 30);
+      const d = m.error ? 0 : ok(m.duration) ? m.duration : lenOf(st.clips[st.i]);
+      const t = here();
+      // past the last frame the next clip, before the first one the clip before
+      if (dir > 0 && t >= d - one - 0.002 && st.i < st.clips.length - 1) open(st.i + 1, 0);
+      else if (dir < 0 && t < one - 0.002 && st.i > 0) open(st.i - 1, -one / 2);
+      else seek(t + dir * one);
     }
     function setSpeed(s) {
       st.speed = s;
@@ -624,7 +661,8 @@ export default {
         for (const x of active()) {
           if (x === m || x.seeking || x.readyState < 2 || x.error) continue;
           syncTo(m, x, st.speed);
-          if (x.paused && !m.paused) x.play().catch(() => {});
+          // (an ended one would start again from its first picture)
+          if (x.paused && !m.paused && !x.ended) x.play().catch(() => {});
         }
         if (m.ended || (ok(m.duration) && m.currentTime >= m.duration - 0.03 && m.paused)) {
           if (st.i < st.clips.length - 1) { open(st.i + 1, 0, true); return; }
@@ -641,27 +679,44 @@ export default {
     }
 
     // ---------- the heads-up display ----------
+    const routed = new Set(); // the clips whose route the map has
     async function loadTelemetry(c) {
       const path = c.files.front || Object.values(c.files)[0];
       st.tel = null;
       $('#vw-tnote').textContent = 'Reading telemetry…';
-      const tel = await loadTel(path);
+      let failed = false;
+      const tel = await loadTel(path).catch(() => { failed = true; return null; });
       if (st.clips[st.i] !== c || !alive) return;
       st.tel = tel;
       st.fps = telRate(tel) || 36;
-      $('#vw-tnote').textContent = tel ? `${tel.r.length} telemetry records · ${st.fps.toFixed(1)} per second` : 'This clip carries no telemetry (older firmware, parked, or not a Tesla clip).';
+      $('#vw-tnote').textContent = tel ? `${tel.r.length} telemetry records · ${st.fps.toFixed(1)} per second` : failed ? 'The telemetry could not be read. Open the clip again to try once more.' : 'This clip carries no telemetry (older firmware, parked, or not a Tesla clip).';
       stage.classList.toggle('notel', !tel);
-      map.addRoute(c.key, tel?.r);
+      if (!failed) { routed.add(c); map.addRoute(c.key, tel?.r); }
       drawHud();
     }
-    // the rest of the playlist's route, a few clips at a time, nearest first
+    // the rest of the playlist's route, a few clips at a time, nearest to what plays first
     async function loadRoute() {
-      const order = st.clips.map((c, k) => [Math.abs(k - st.i), c]).sort((a, b) => a[0] - b[0]).map(([, c]) => c).slice(0, 40);
-      for (let k = 0; k < order.length && alive; k += 4) {
-        await Promise.all(order.slice(k, k + 4).map(async (c) => {
-          const tel = await loadTel(c.files.front || Object.values(c.files)[0]);
-          if (alive && tel) map.addRoute(c.key, tel.r);
+      const left = st.clips.map((_, k) => k);
+      const tries = new Map();
+      while (left.length && alive) {
+        left.sort((a, b) => Math.abs(a - st.i) - Math.abs(b - st.i));
+        let failed = false;
+        await Promise.all(left.splice(0, 4).map(async (k) => {
+          const c = st.clips[k];
+          if (routed.has(c)) return;
+          try {
+            const tel = await loadTel(c.files.front || Object.values(c.files)[0]);
+            if (!alive || routed.has(c)) return;
+            routed.add(c);
+            // (a whole day: a few points a second draw the same line)
+            if (tel) map.addRoute(c.key, tel.r.filter((_, n) => n % 8 === 0 || n === tel.r.length - 1));
+          } catch {
+            failed = true;
+            tries.set(k, (tries.get(k) || 0) + 1);
+            if (tries.get(k) < 3) left.push(k);
+          }
         }));
+        if (failed) await new Promise((res) => { setTimeout(res, 5000); });
       }
     }
     function drawHud() {
@@ -679,7 +734,7 @@ export default {
       const ang = r && ok(r.steer) ? r.steer : 0;
       $('#h-steer').querySelector('.i').style.transform = `rotate(${ang.toFixed(0)}deg)`;
       $('#h-steert').textContent = `${ang.toFixed(0)}°`;
-      const ped = r && ok(r.pedal) ? (r.pedal <= 1 ? r.pedal * 100 : r.pedal) : 0;
+      const ped = r && ok(r.pedal) ? st.tel.pedal(r.pedal) : 0;
       $('#h-pedal').style.transform = `scaleX(${Math.max(0, Math.min(100, ped)) / 100})`;
       map.setPosition(r);
       $('#h-gps').textContent = r && ok(r.lat) && (r.lat || r.lon) ? `${r.lat.toFixed(4)}, ${r.lon.toFixed(4)}${ok(r.heading) ? ` · ${Math.round(r.heading)}°` : ''}` : '';
@@ -814,6 +869,7 @@ export default {
     return {
       unmount() {
         alive = false;
+        waitBack?.();
         offUnits();
         tip.destroy();
         moments.destroy();
@@ -842,8 +898,8 @@ export default {
           case ' ': case 'k': toggle(); return true;
           case ',': step(-1); return true;
           case '.': step(1); return true;
-          case 'ArrowLeft': if (m) seekAll(offset(st.i) + m.currentTime - (e.shiftKey ? 1 : 5)); return true;
-          case 'ArrowRight': if (m) seekAll(offset(st.i) + m.currentTime + (e.shiftKey ? 1 : 5)); return true;
+          case 'ArrowLeft': if (m) seekAll(offset(st.i) + here() - (e.shiftKey ? 1 : 5)); return true;
+          case 'ArrowRight': if (m) seekAll(offset(st.i) + here() + (e.shiftKey ? 1 : 5)); return true;
           case 'n': $('#vw-next').click(); return true;
           case 'p': $('#vw-prev').click(); return true;
           case '0': setGrid(!st.grid); return true;

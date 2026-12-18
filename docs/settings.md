@@ -37,7 +37,8 @@ disk, not on a share. `data/scrub` holds the Viewer's timeline previews
 (about 1 MB per minute of footage, six cameras), made ahead for the newest
 two days in the background (not while converting) and otherwise when a clip
 is first opened; it keeps at most about 1 GB and drops the least recently used first.
-Deleting it is safe: previews are made again when needed.
+Deleting it is safe, also while the server runs: previews are made again
+when a clip is opened.
 
 ## Background work (Settings → System or Advanced)
 

@@ -230,6 +230,7 @@ test('aurora Viewer: with a damaged front clip the next camera starts the clip a
     const scrubber = { warm() {}, show() {}, release() { did.released++; } }; const ahead = { follow() {}, clear() {} };
     const readyTogether = () => Promise.resolve(); const title = () => {}; const loadTelemetry = () => {}; const paint = () => {}; const play = () => { did.played++; };
     ${part(pack('aurora/web/aurora/pages/viewer.js'), '    function pickMaster() {', '    function play() {')}
+    function now() { return pendingAt ?? (master ? vids[master].currentTime || 0 : 0); }
     return { loadClip, failed: () => masterFailed(), length: () => durations[0] };`)(vids, did);
   page.loadClip(0, 12, true);
   vids.front.dataset.bad = '1';

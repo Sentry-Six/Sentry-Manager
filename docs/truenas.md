@@ -26,8 +26,8 @@ else. For a GPU, uncomment its block in the file (*Apps → Installed →
 sentry-manager → Edit*): AMD and Intel pass `/dev/dri`; NVIDIA first
 needs *Apps → Configuration → Settings → Install NVIDIA Drivers*. Another
 app already on port 9000 (MinIO uses it): change the left number of
-`9000:9000`. *Replace originals* works on ZFS datasets (the app tests it when
-it opens the folder).
+`9000:9000`. *Replace originals* works on ZFS datasets, as long as `apps` can
+write to the footage (step 1); on a read-only folder it is refused.
 
 **The CAN Bridge.** Keep port `10000` in the file: the Screenmate CAN Bridge
 connects to TrueNAS on it. Nothing listens there until CAN uploads are on.

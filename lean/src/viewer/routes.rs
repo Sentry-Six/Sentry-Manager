@@ -99,6 +99,9 @@ fn days_to(first: &str, last: &str) -> Vec<String> {
     out
 }
 
+/// How far CAN Bridge's GPS may be from the cameras' at the same end of a drive.
+const CAN_NEAR_M: f64 = 1000.0;
+
 fn join(root: &Path, rel: &str) -> String {
     root.join(rel).to_string_lossy().into_owned()
 }
@@ -155,7 +158,7 @@ impl Viewer {
             ["vehicles", id, "moments"] if get => self.moments(&dec(id), req.query),
             ["vehicles", id, "driving"] if get => self.driving(&dec(id), req.query),
             ["vehicles", id, "event-map"] if get => match self.vehicle_or_404(&dec(id)) {
-                Ok(v) => answer(places::event_map(ctx, &self.spots, &v.id)),
+                Ok(v) => answer(places::event_map(ctx, &self.spots, &v.id, req.query.get("before").map(String::as_str).filter(|b| !b.is_empty()))),
                 Err(r) => r,
             },
             ["vehicles", id, "drives"] if get => self.drives(&dec(id), req.query),
@@ -413,7 +416,9 @@ impl Viewer {
             }
             list.push(m);
         }
-        // where a drive with CAN Bridge data started and ended: its GPS (good fixes only) over the cameras'
+        // where a drive with CAN Bridge data started and ended: its GPS (good fixes only) over the
+        // cameras', unless the two are far apart: on a trip in another time zone the CAN data found
+        // at the clips' times is another drive's
         if list.iter().any(|d| d.get("can") == Some(&json!(true))) {
             let mut keys = self.ctx.can_keys(&v.id);
             keys.sort();
@@ -422,11 +427,12 @@ impl Viewer {
                 let from = recording_place::utc_of(&stamp(&d["start"]), &v.timezone);
                 let to = recording_place::utc_of(&stamp(&d["end"]), &v.timezone);
                 let (a, z) = self.can_gps.ends(&keys, from, to);
-                if a.is_some() {
-                    d.insert("from".into(), drives::end_of(a, label));
-                }
-                if z.is_some() {
-                    d.insert("to".into(), drives::end_of(z, label));
+                for (end, can) in [("from", a), ("to", z)] {
+                    let Some(p) = can else { continue };
+                    let seen = d.get(end).and_then(|e| Some((e["lat"].as_f64()?, e["lon"].as_f64()?)));
+                    if seen.is_none_or(|c| places::metres(c, p) <= CAN_NEAR_M) {
+                        d.insert(end.into(), drives::end_of(can, label));
+                    }
                 }
             }
         }
@@ -744,6 +750,48 @@ mod tests {
         assert_eq!((sum("distance"), sum("driving"), sum("hardBrakes"), sum("days")), (600.0, 60.0, 1.0, 1.0));
         let s = get(&v, "/api/vehicles/v1/speeds", &[("date", &day)]);
         assert_eq!(s["speeds"].as_object().unwrap().len(), 3, "the Viewer's speeds are there for every copy");
+    }
+
+    #[test]
+    fn driving_after_midnight_counts_in_the_week_it_was_driven() {
+        let car = Car::new("driving-midnight");
+        let monday = js::monday(&js::day_in_zone(js::now_ms(), "UTC"));
+        let sunday = js::add_days(&monday, -1);
+        let minute = || Some((json!([10, 10]), summary(1.0, 10.0, 30.0)));
+        let clips: Vec<String> = [(&sunday, "23-58"), (&sunday, "23-59"), (&monday, "00-00"), (&monday, "00-01")].iter().map(|(d, t)| format!("RecentClips/{d}_{t}-00-front.mp4")).collect();
+        filmed(&car, &clips.iter().map(|c| (c.as_str(), minute())).collect::<Vec<_>>());
+        let v = Viewer::new(car.ctx.clone());
+        let d = get(&v, "/api/vehicles/v1/driving", &[("weeks", "3")]);
+        let week = d["weeks"].as_array().unwrap().iter().find(|w| w["week"] == json!(monday)).unwrap();
+        assert_eq!((week["distance"].clone(), week["driving"].clone(), week["days"].clone()), (json!(40), json!(4), json!(1)));
+    }
+
+    #[test]
+    fn a_drive_in_another_time_zone_keeps_the_cameras_start_and_end() {
+        let mut car = Car::new("drives-zone");
+        Arc::get_mut(&mut car.ctx).unwrap().vehicles[0].timezone = "America/Chicago".into();
+        *car.ctx.can.lock().unwrap() = vec!["k1".into()];
+        let at = |lat: f64| Some((json!([10, 10]), summary(1.0, 10.0, lat)));
+        let unseen = Some((json!([10, 10]), json!({ "b": null, "t": null, "v": [0, 10], "g": [], "k": 2 })));
+        filmed(&car, &[
+            // (the car's clock shows Mountain time: 14:30 there is 20:30 UTC, read as Central 19:30)
+            ("RecentClips/2026-07-01_14-30-00-front.mp4", at(40.0)),
+            // at home, CAN Bridge a few metres from the cameras; and one the cameras had no GPS on
+            ("RecentClips/2026-07-02_08-00-00-front.mp4", at(41.0)),
+            ("RecentClips/2026-07-03_08-00-00-front.mp4", unseen),
+        ]);
+        let dir = car.data.join("can-index/k1");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (minute, lat) in [("20260701T1930", 39.0), ("20260702T1300", 41.0005), ("20260703T1300", 42.0)] {
+            let m = json!({ "minute": minute, "signals": { "GPSLatitude04F": [[0, lat]], "GPSLongitude04F": [[0, -97.7]], "GPSAccuracy04F": [[0, 2]] } });
+            std::fs::write(dir.join(format!("{minute}.json.gz")), crate::can::format::gzip(&m.to_string())).unwrap();
+        }
+        let v = Viewer::new(car.ctx.clone());
+        let d = get(&v, "/api/vehicles/v1/drives", &[]);
+        for (i, lat, what) in [(2, 40.0, "another drive's CAN data"), (1, 41.0005, "CAN Bridge's own"), (0, 42.0, "the only one there is")] {
+            let x = &d["drives"][i];
+            assert_eq!((x["from"]["lat"].as_f64(), x["to"]["lat"].as_f64()), (Some(lat), Some(lat)), "{what}");
+        }
     }
 
     #[test]

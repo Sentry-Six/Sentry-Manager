@@ -169,6 +169,11 @@ export function overviewStatus({
     first = "Can't reach your footage share.";
     tone = 'bad';
     sub = share?.lastError || 'The share has not been checked yet.';
+  } else if (vehicle.scanError) {
+    // (the folder answers, but the footage is not there: its drive is not mounted)
+    first = "Your footage can't be read.";
+    tone = 'bad';
+    sub = vehicle.scanError;
   } else if (!share.writable) {
     first = 'Your footage is readable, but the share is read-only.';
     tone = 'warn';
@@ -180,7 +185,7 @@ export function overviewStatus({
   )
     first = 'Your footage is safe and up to date.';
   else first = 'Your footage is safe. The newest is from ' + label(inv.lastDay, now) + '.';
-  let second = 'Nothing needs you right now.';
+  let second = vehicle.scanError && share?.healthy ? 'Check the drive or folder it is on.' : 'Nothing needs you right now.';
   if (attention.length) {
     if (attention[0].kind === 'space-' + vehicle.id) {
       second =

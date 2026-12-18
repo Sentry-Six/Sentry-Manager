@@ -32,6 +32,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A keyframe sample larger than this is not read (a damaged sample table)
 const MAX_PICK_BYTES: u32 = 16 << 20;
 const SETTLE_MS: f64 = 2.0 * 60_000.0;
+/// How often a clip's preview is tried ahead before it is left to when the clip is opened.
+const TRIES: u32 = 3;
 /// What follows the filters in every grid's ffmpeg: one JPEG at -q:v 6, made with one encoder
 /// thread and one filter-graph thread. Left out, both counts follow every core the machine has
 /// (not the container's share), and each thread holds frames and tables of its own: about 3 MB
@@ -425,6 +427,8 @@ impl ScrubFrames {
 
     fn generate(&self, video: &Path, target: &Path, ahead: bool) -> Option<PathBuf> {
         let tmp = PathBuf::from(format!("{}.{}.{}.tmp.jpg", target.display(), std::process::id(), random_hex(4)));
+        // (each time: the folder may be deleted while the server runs)
+        let _ = std::fs::create_dir_all(&self.dir);
         let out = (|| {
             let plan = keyframe_plan(video);
             let gap = match &plan {
@@ -657,12 +661,14 @@ pub struct ScrubPrepare {
     idle: Box<dyn Fn() -> bool + Send + Sync>,
     run: Mutex<(bool, bool)>,
     done: Mutex<HashMap<PathBuf, String>>,
+    /// clips whose preview could not be made: as it was then, and how often
+    failed: Mutex<HashMap<PathBuf, (String, u32)>>,
     pub stopped: std::sync::atomic::AtomicBool,
 }
 
 impl ScrubPrepare {
     pub fn new(ctx: Arc<dyn Ctx>, frames: Arc<ScrubFrames>, days: usize, idle: impl Fn() -> bool + Send + Sync + 'static) -> Arc<ScrubPrepare> {
-        Arc::new(ScrubPrepare { ctx, frames, days, max: 5000, pause_ms: 50, idle: Box::new(idle), run: Mutex::new((false, false)), done: Mutex::new(HashMap::new()), stopped: Default::default() })
+        Arc::new(ScrubPrepare { ctx, frames, days, max: 5000, pause_ms: 50, idle: Box::new(idle), run: Mutex::new((false, false)), done: Mutex::new(HashMap::new()), failed: Mutex::new(HashMap::new()), stopped: Default::default() })
     }
 
     /// SCRUB_PREPARE_DAYS (2; 0 turns it off; at most 30)
@@ -690,7 +696,8 @@ impl ScrubPrepare {
             days.reverse();
             days.truncate(self.days);
             for f in clips {
-                if !days.contains(&f.day.as_str()) || now - f.mtime_ms < SETTLE_MS {
+                // (either side of now: a car whose clock was ahead leaves file times in the future)
+                if !days.contains(&f.day.as_str()) || (now - f.mtime_ms).abs() < SETTLE_MS {
                     continue;
                 }
                 all.push((v.root.join(&f.rel), format!("{}/{}", f.size, js::num(js::js_round(f.mtime_ms))), f.day.to_string(), f.rel.to_string()));
@@ -723,14 +730,27 @@ impl ScrubPrepare {
             }
             let started = Instant::now();
             let grid = self.frames.get(real, false, false, false);
-            let mut done = self.done.lock().unwrap();
-            done.insert(real.clone(), key.clone());
-            if done.len() > 50_000 {
-                if let Some(k) = done.keys().next().cloned() {
-                    done.remove(&k);
+            // (one that could not be made is tried again after a later scan, a few times)
+            let settled = {
+                let mut failed = self.failed.lock().unwrap();
+                let mut tries = failed.remove(real).filter(|f| f.0 == *key).map_or(0, |f| f.1);
+                if grid.is_none() {
+                    tries += 1;
+                    if tries < TRIES {
+                        failed.insert(real.clone(), (key.clone(), tries));
+                    }
+                }
+                grid.is_some() || tries >= TRIES
+            };
+            if settled {
+                let mut done = self.done.lock().unwrap();
+                done.insert(real.clone(), key.clone());
+                if done.len() > 50_000 {
+                    if let Some(k) = done.keys().next().cloned() {
+                        done.remove(&k);
+                    }
                 }
             }
-            drop(done);
             if grid.is_some() && started.elapsed() > Duration::from_millis(20) {
                 made.fetch_add(1, Ordering::SeqCst);
                 if self.pause_ms > 0 {
@@ -881,6 +901,43 @@ mod tests {
         assert_eq!(ahead.join().unwrap(), Some(grid.clone()));
         let at = std::fs::metadata(&grid).unwrap().modified().unwrap();
         assert!(at > SystemTime::now() - Duration::from_secs(600), "made ahead with the clip's time, then used now");
+    }
+
+    #[test]
+    fn the_previews_folder_deleted_while_the_server_runs_is_made_again() {
+        let dir = testkit::tmp("scrub-deleted");
+        let ffmpeg = crate::thumbnails::fake::ffmpeg(&dir, &dir.join("runs.log"));
+        let frames = ScrubFrames::new(dir.join("scrub"), ffmpeg, None, || 1);
+        for i in 0..2 {
+            let clip = dir.join(format!("2026-10-01_10-0{i}-00-front.mp4"));
+            std::fs::write(&clip, b"not parsed").unwrap();
+            assert!(frames.get(&clip, true, false, true).is_some(), "clip {i}");
+            std::fs::remove_dir_all(dir.join("scrub")).unwrap();
+        }
+    }
+
+    #[test]
+    fn clips_prepared_ahead_whatever_side_of_now_their_time_is_and_tried_again_when_it_failed() {
+        let car = testkit::Car::new("scrub-ahead");
+        let clip = |min: u32, at: SystemTime| {
+            let p = car.root.join(format!("RecentClips/2026-10-01_10-0{min}-00-front.mp4"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"not parsed").unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(at).unwrap();
+            p
+        };
+        let future = clip(0, SystemTime::now() + Duration::from_secs(3 * 3600));
+        clip(1, SystemTime::now());
+        car.scan();
+        let frames = ScrubFrames::new(car.data.join("scrub"), script(&car.data.join("ffmpeg"), "exit 1\n"), None, || 1);
+        let mut ahead = ScrubPrepare::new(car.ctx.clone(), frames, 2, || true);
+        Arc::get_mut(&mut ahead).unwrap().pause_ms = 0;
+        let todo = || ahead.todo().into_iter().map(|c| c.0).collect::<Vec<_>>();
+        for _ in 0..TRIES {
+            assert_eq!(todo(), vec![future.clone()], "the one still being written waits");
+            ahead.pass();
+        }
+        assert!(todo().is_empty(), "a damaged clip is not tried for ever");
     }
 
     #[test]

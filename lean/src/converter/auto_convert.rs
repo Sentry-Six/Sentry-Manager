@@ -24,6 +24,8 @@ const SETTINGS_FILE: &str = "settings.json";
 const STATE_FILE: &str = "state.json";
 const SAVED_FILE: &str = "vehicles.json";
 const MAX_FAILED_SWEEPS: i64 = 3;
+/// a clip's failure when its folder cannot be written (staging::READ_ONLY as the job keeps it)
+const READ_ONLY_RESULT: &str = "source-read-only";
 /// Raised whenever encoding or verification changes in a way that could let
 /// given-up clips convert now (see autoConvert.js).
 pub const CONVERTER_REVISION: i64 = 5;
@@ -297,7 +299,14 @@ pub struct AutoOptions {
     pub devices: Option<Arc<dyn Fn() -> Result<Vec<Value>, String> + Send + Sync>>,
     /// which vehicles each helper server takes first ({ 'node:<id>': [sourceRoot] })
     pub node_priorities: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+    /// whether a source folder is read-only for this server: its originals cannot be replaced
+    pub read_only: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    /// asked at each tick: the folders that moved since, each handed on as (old, new) and
+    /// answered whether it is dealt with (false: handed on again later)
+    pub moved_folders: Option<MovedFolders>,
 }
+
+pub type MovedFolders = Arc<dyn Fn(&dyn Fn(&str, &str) -> bool) + Send + Sync>;
 
 impl AutoOptions {
     pub fn new(service: Arc<dyn AutoService>, scanner: Arc<Scanner>, directory: PathBuf) -> AutoOptions {
@@ -319,6 +328,8 @@ impl AutoOptions {
             hold_discovered: None,
             devices: None,
             node_priorities: None,
+            read_only: None,
+            moved_folders: None,
         }
     }
 }
@@ -445,7 +456,10 @@ impl Auto {
         if fresh {
             stored = None;
         }
-        let mut ix = Index { dirty: fresh, ..Default::default() };
+        // (a list from before write refusals were told apart: the clips given up after failures
+        // may only have met a read-only folder, so they are tried again)
+        let old = stored.as_ref().is_some_and(|s| s.get("refusals").is_none());
+        let mut ix = Index { dirty: fresh || old, ..Default::default() };
         if let Some(s) = &stored {
             for (k, e) in s.get("files").and_then(Value::as_object).into_iter().flatten() {
                 if e.as_array().is_some_and(|a| a.len() == 2) {
@@ -453,7 +467,7 @@ impl Auto {
                 }
             }
             for (k, e) in s.get("gaveUp").and_then(Value::as_object).into_iter().flatten() {
-                if e.as_array().is_some_and(|a| a.len() == 3 || a.len() == 4) {
+                if e.as_array().is_some_and(|a| (a.len() == 3 && !old) || a.len() == 4) {
                     ix.gave_up.insert(k.clone(), e.clone());
                 }
             }
@@ -471,7 +485,7 @@ impl Auto {
             let mut s = self.lock();
             let Some(ix) = s.indexes.get_mut(key).filter(|i| i.dirty) else { return };
             ix.dirty = false;
-            json!({ "v": INDEX_VERSION, "files": Value::Object(ix.files.clone().into_iter().collect()), "gaveUp": Value::Object(ix.gave_up.clone().into_iter().collect()), "failures": Value::Object(ix.failures.clone().into_iter().collect()) })
+            json!({ "v": INDEX_VERSION, "refusals": 1, "files": Value::Object(ix.files.clone().into_iter().collect()), "gaveUp": Value::Object(ix.gave_up.clone().into_iter().collect()), "failures": Value::Object(ix.failures.clone().into_iter().collect()) })
         };
         if self.write_json(&format!("index-{key}.json"), &body).is_err() {
             if let Some(ix) = self.lock().indexes.get_mut(key) {
@@ -515,8 +529,29 @@ impl Auto {
         if config.get("autoConvert") != Some(&json!(true)) {
             return false;
         }
-        let s = self.lock();
-        s.indexes.get(&setup_key(config)).is_some_and(|ix| Self::known_in(ix, d, Some(config)))
+        self.known(&setup_key(config), d, config)
+    }
+
+    /// Whether the index of `key` settles this clip. One given up because its folder could not
+    /// be written is tried again once it can be.
+    fn known(&self, key: &str, d: &Value, config: &Value) -> bool {
+        let refused = {
+            let s = self.lock();
+            let Some(ix) = s.indexes.get(key) else { return false };
+            if !Self::known_in(ix, d, Some(config)) {
+                return false;
+            }
+            let rel = d["relativePath"].as_str().unwrap_or("");
+            let why = if ix.files.contains_key(rel) { None } else { ix.gave_up.get(rel).and_then(|g| g.get(3)).and_then(Value::as_str) };
+            why == Some(READ_ONLY_RESULT)
+        };
+        // (looked at outside the lock: it may be on a share)
+        !refused || Self::folder_refuses(d)
+    }
+
+    /// The clip's folder may not be written by this server now.
+    fn folder_refuses(d: &Value) -> bool {
+        d["sourcePath"].as_str().and_then(|p| Path::new(p).parent()).is_some_and(super::staging::refuses_writes)
     }
 
     fn destination_exists(config: &Value, d: &Value) -> bool {
@@ -540,8 +575,7 @@ impl Auto {
         let mut held = 0;
         let in_place = config["outputMode"] == "replace";
         let r = (self.o.scanner)(config, &abort, &mut |d: Value| {
-            let known = self.lock().indexes.get(&key).is_some_and(|ix| Self::known_in(ix, &d, Some(config)));
-            if known {
+            if self.known(&key, &d, config) {
                 return true;
             }
             if self.o.hold_discovered.as_ref().is_some_and(|h| h(config, &d)) {
@@ -591,6 +625,7 @@ impl Auto {
             } else {
                 None
             };
+            let refused = state == "failed" && item["failure"]["code"] == READ_ONLY_RESULT && Self::folder_refuses(item);
             let mut s = self.lock();
             let Some(ix) = s.indexes.get_mut(&key) else { continue };
             if state == "skipped" && code == "no-savings" {
@@ -604,7 +639,7 @@ impl Auto {
             } else if state == "failed" {
                 let count = ix.failures.get(&rel).and_then(Value::as_i64).unwrap_or(0) + 1;
                 if count >= MAX_FAILED_SWEEPS {
-                    Self::give_up(ix, &rel, item["sourceBytes"].clone(), item["mtimeMs"].clone(), None);
+                    Self::give_up(ix, &rel, item["sourceBytes"].clone(), item["mtimeMs"].clone(), refused.then_some(READ_ONLY_RESULT));
                 } else {
                     ix.failures.insert(rel.clone(), json!(count));
                     ix.dirty = true;
@@ -906,7 +941,10 @@ impl Auto {
             };
             self.lock().status["activeSource"] = json!(root);
             self.changed();
-            let (new_files, held, error) = match self.sweep(&config) {
+            // (originals that cannot be replaced are not converted first to find that out)
+            let read_only = config["outputMode"] == "replace" && self.o.read_only.as_ref().is_some_and(|f| f(&root));
+            let swept = if read_only { Err(super::staging::READ_ONLY.to_string()) } else { self.sweep(&config) };
+            let (new_files, held, error) = match swept {
                 Ok((n, h)) => (Some(n), h, None),
                 Err(e) => (None, 0, Some(e)),
             };
@@ -1070,7 +1108,64 @@ impl Auto {
         Ok(())
     }
 
+    /// A vehicle's folder moved from `old` to `new`: its settings go with it, unless the new
+    /// folder has its own. True: dealt with (also when there is nothing to move); false: later
+    /// (a job still runs on the old folder, or the settings could not be saved).
+    fn move_source(&self, old: &str, new: &str) -> bool {
+        let moved = |c: &Value| -> Value {
+            let mut c = c.clone();
+            if c["sourceRoot"] == old {
+                c["sourceRoot"] = json!(new);
+            }
+            c
+        };
+        let config = {
+            let mut s = self.lock();
+            let configs = s.settings["configs"].as_array().cloned().unwrap_or_default();
+            let of = |list: &[Value], r: &str| list.iter().find(|c| c["sourceRoot"] == r).cloned();
+            if of(&configs, new).is_some() || of(&s.saved, new).is_some() {
+                return true;
+            }
+            let Some(had) = of(&configs, old).or_else(|| of(&s.saved, old)) else { return true };
+            if s.status["active"].get(old).is_some() {
+                return false;
+            }
+            // (a separate folder may not overlap the footage: such settings stay for the owner)
+            if had["destinationRoot"].as_str().is_some_and(|d| Path::new(d).starts_with(new) || Path::new(new).starts_with(d)) {
+                return true;
+            }
+            if of(&configs, old).is_some() {
+                let mut settings = s.settings.clone();
+                settings["configs"] = Value::Array(configs.iter().map(moved).collect());
+                if self.write_json(SETTINGS_FILE, &settings).is_err() {
+                    return false;
+                }
+                s.settings = settings;
+            }
+            if of(&s.saved, old).is_some() {
+                let saved: Vec<Value> = s.saved.iter().map(moved).collect();
+                if self.write_json(SAVED_FILE, &Value::Array(saved.clone())).is_err() {
+                    return false;
+                }
+                s.saved = saved;
+            }
+            if let Some(m) = s.status["sources"].as_object_mut() {
+                m.shift_remove(old);
+            }
+            Self::config_for(&s, new)
+        };
+        if let Some(c) = &config {
+            self.load_index(c);
+        }
+        super::service::log_line(format!("[CONVERTER] The encoding settings of {old} now go with the vehicle's new folder {new}"));
+        self.changed();
+        true
+    }
+
     fn tick_once(&self) -> Result<(), String> {
+        if let Some(f) = &self.o.moved_folders {
+            f(&|old: &str, new: &str| self.move_source(old, new));
+        }
         let time = (self.o.now)();
         let inside = self.inside_window_at(time);
         if inside {

@@ -11,6 +11,14 @@ const CATS = [['Recent', 'cyan'], ['Sentry', 'org'], ['Saved', 'grn'], ['Other',
 
 const retention = {
   async mount(el, { status }) {
+    // what was typed and not saved yet, per vehicle: a redraw (another car saved, new footage) puts it back
+    const typed = new Map();
+    const fields = (form) => [...form.querySelectorAll('[name]')].map((i) => [i.name, i.type === 'checkbox' ? i.checked : i.value]);
+    const keepTyped = (e) => { const form = e.target.closest('form.pol'); if (form) typed.set(form.dataset.v, fields(form)); };
+    el.addEventListener('input', keepTyped);
+    el.addEventListener('change', keepTyped);
+    // a saved form's typed values are the saved ones now (unless more was typed meanwhile)
+    const savedNow = (id, was) => { if (typed.get(id) === was) typed.delete(id); };
     async function draw() {
       if (!app.vehicles.length) {
         el.innerHTML = `<section class="ptitle hud"><div><h1 class="chrome">Policies</h1></div></section><section class="panel hud">${blank('Add a vehicle first.', `<a class="btn go" href="#/settings/vehicles?add=1">${ico('plus')}Add a vehicle</a>`)}</section>`;
@@ -30,14 +38,19 @@ const retention = {
             <label class="fld" style="max-width:220px">Run at (server time)<input class="in num" type="time" name="runAt" value="${h(p.runAt || '03:30')}"></label>
             <label class="fld" style="max-width:320px">Empty the Recycle Bin after (days)<input class="in num" type="number" inputmode="numeric" min="1" max="365" name="binDays" value="${h(p.binDays ?? '')}" placeholder="never: you empty it"></label>
             <label class="fld" style="max-width:320px">Keep the footage under (GB)<input class="in num" type="number" inputmode="decimal" min="1" step="any" name="maxGB" value="${h(p.maxGB ?? '')}" placeholder="no limit"></label>
-            <div class="note ${pv.recordings ? 'org' : ''}">${pv.recordings ? `With the saved settings the next run moves <b>${count(pv.recordings, 'recording')}</b> (<b>${size(pv.bytes)}</b>) to the Recycle Bin.` : 'With the saved settings nothing would move right now.'}
-              ${p.lastRunAt ? `<br><span class="small">Last run ${h(stamp(p.lastRunAt))}: ${p.lastResult?.error ? h(p.lastResult.error) : h(`${p.lastResult?.moved ?? 0} moved, ${p.lastResult?.skipped ?? 0} skipped`)}.</span>` : ''}</div>
+            <div class="note ${pv.recordings ? 'org' : ''}">${pv.recordings ? `With the saved settings the next run moves <b>${count(pv.recordings, 'recording')}</b> (<b>${size(pv.bytes)}</b>) to the Recycle Bin.` : pv.known === false ? `The footage could not be read yet, so what would move is not known.${pv.reason ? ` ${h(pv.reason)}` : ''}` : 'With the saved settings nothing would move right now.'}
+              ${p.lastTryAt && p.lastResult?.error ? `<br><span class="small">The last try, ${h(stamp(p.lastTryAt))}, did not run: ${h(p.lastResult.error)}</span>` : p.lastRunAt ? `<br><span class="small">Last run ${h(stamp(p.lastRunAt))}: ${p.lastResult?.error ? h(p.lastResult.error) : h(`${p.lastResult?.moved ?? 0} moved, ${p.lastResult?.skipped ?? 0} skipped`)}.</span>` : p.lastResult?.error ? `<br><span class="small">The last try did not run: ${h(p.lastResult.error)}</span>` : ''}</div>
             <div class="row"><button class="btn go" type="submit">Save policy</button><button class="btn" type="button" data-run>${ico('play')}Run now…</button></div>
           </form>`;
         }).join('')}</div>`;
       status(`${all.filter(([, d]) => d.policy?.enabled).length} of ${count(all.length, 'vehicle')} on a schedule`);
       el.querySelectorAll('form.pol').forEach((form) => {
         const id = form.dataset.v;
+        const url = `/api/vehicles/${encodeURIComponent(id)}/policy`;
+        for (const [name, value] of typed.get(id) || []) {
+          const i = form.querySelector(`[name="${name}"]`);
+          if (i?.type === 'checkbox') i.checked = value; else if (i) i.value = value;
+        }
         const read = () => {
           const fd = new FormData(form);
           return { enabled: fd.get('enabled') === 'on', runAt: fd.get('runAt') || '03:30', keepDays: Object.fromEntries(CATS.map(([c]) => [c, fd.get(`keep-${c}`) ? Number(fd.get(`keep-${c}`)) : null])), binDays: fd.get('binDays') ? Number(fd.get('binDays')) : null, maxGB: fd.get('maxGB') ? Number(fd.get('maxGB')) : null };
@@ -45,20 +58,27 @@ const retention = {
         form.onsubmit = (e) => {
           e.preventDefault();
           act(form.querySelector('[type=submit]'), async () => {
-            await api(`/api/vehicles/${encodeURIComponent(id)}/policy`, { method: 'PUT', body: read() });
+            const was = typed.get(id);
+            await api(url, { method: 'PUT', body: read() });
+            savedNow(id, was);
             toast('Policy saved.');
             await draw();
           });
         };
         form.querySelector('[data-run]').onclick = (e) => act(e.currentTarget, async () => {
-          await api(`/api/vehicles/${encodeURIComponent(id)}/policy`, { method: 'PUT', body: read() });
-          const d = await api(`/api/vehicles/${encodeURIComponent(id)}/policy`);
+          // (counted for the form as it is; nothing is saved before the yes)
+          const body = read();
+          const was = typed.get(id);
+          const d = await api(`${url}/preview`, { body });
           // (a run with nothing to move still empties the Recycle Bin of old items, when set to)
           const n = d.preview?.recordings || 0;
           const bin = Number(d.policy?.binDays) || 0;
-          if (!n && !bin) { toast('Nothing to move right now.'); await draw(); return; }
-          if (!(await ask({ title: 'Run the policy now?', body: `${n ? `<p>${count(n, 'recording')} (<b>${size(d.preview.bytes)}</b>) move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}`, yes: 'Run now', danger: bin > 0 }))) return;
-          const out = await api(`/api/vehicles/${encodeURIComponent(id)}/policy/run`, { body: {} });
+          if (d.preview?.known === false) { toast('The footage could not be read yet, so nothing can be moved.', 'bad'); return; }
+          if (!n && !bin) { toast('Nothing to move right now.'); return; }
+          if (!(await ask({ title: 'Run the policy now?', body: `${n ? `<p>${count(n, 'recording')} (<b>${size(d.preview.bytes)}</b>) move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>The policy is also saved as it is on the page.</p>`, yes: 'Run now', danger: bin > 0 }))) return;
+          const { policy } = await api(url, { method: 'PUT', body });
+          savedNow(id, was);
+          const out = await api(`${url}/run`, { body: { expect: policy } });
           toast(ranText(out.moved?.length, bin));
           await draw();
         });

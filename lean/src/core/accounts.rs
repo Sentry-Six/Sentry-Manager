@@ -115,6 +115,16 @@ fn meta_key(u: &str) -> String {
     format!("account:{u}")
 }
 
+/// Where an account's Viewer dashboards are kept (ui/mod.rs).
+fn dash_key(u: &str) -> String {
+    format!("dash:{u}")
+}
+
+/// Which notifications a watch-only account read (ops/notes.rs read_key).
+fn read_key(u: &str) -> String {
+    format!("notify-read:{u}")
+}
+
 /// The JSON an /api/accounts answer lists.
 pub fn account_json(username: &str, created_at: i64, role: &str, two_factor: bool) -> Value {
     json!({ "username": username, "createdAt": created_at, "role": role, "twoFactor": two_factor })
@@ -197,6 +207,10 @@ impl Accounts {
         }
         // (its record goes with it: a later account of that name never takes its role or two-step secret)
         self.db.delete_user_with(username, &[(&meta_key(username), &Value::Null)])?;
+        // (and its Viewer dashboards and read notifications; what could not be cleared goes when
+        // the name is used again)
+        let _ = self.db.del(&dash_key(username));
+        let _ = self.db.del(&read_key(username));
         Ok(())
     }
 
@@ -206,6 +220,9 @@ impl Accounts {
         if !ROLES.contains(&role) {
             return Err(refuse(400, "The role is admin or viewer."));
         }
+        // (what a removed account of that name left, also one removed before it went with it)
+        self.db.del(&dash_key(username))?;
+        self.db.del(&read_key(username))?;
         Ok((meta_key(username), json!({ "role": role })))
     }
 
@@ -475,6 +492,25 @@ mod tests {
         a.remove("two").unwrap();
         assert_eq!(db.get("account:two").unwrap(), Some(Value::Null));
         assert_eq!(a.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_new_account_never_gets_a_removed_one_s_dashboards() {
+        let (db, a) = accounts_at(Arc::new(AtomicI64::new(0)));
+        db.put_user("boss", "s", "h").unwrap();
+        db.put_user("guest", "s", "h").unwrap();
+        a.set_role("guest", "viewer").unwrap();
+        db.set("dash:guest", &json!({ "boards": [{ "id": "b1" }] })).unwrap();
+        db.set("dash:boss", &json!({ "boards": [{ "id": "b2" }] })).unwrap();
+        db.set("notify-read:guest", &json!({ "1": 1 })).unwrap();
+        a.remove("guest").unwrap();
+        assert_eq!((db.get("dash:guest").unwrap(), db.get("notify-read:guest").unwrap()), (None, None));
+        // left by an account removed before this
+        db.set("dash:guest", &json!({ "boards": [{ "id": "b1" }] })).unwrap();
+        db.set("notify-read:guest", &json!({ "1": 1 })).unwrap();
+        assert_eq!(a.first_record("guest", "viewer").unwrap().0, "account:guest");
+        assert_eq!((db.get("dash:guest").unwrap(), db.get("notify-read:guest").unwrap()), (None, None));
+        assert!(db.get("dash:boss").unwrap().is_some(), "nobody else's");
     }
 
     #[test]

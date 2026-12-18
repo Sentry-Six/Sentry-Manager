@@ -6,6 +6,7 @@
 // skip; now they stay within a few milliseconds.
 // Call it for each camera every frame while playing.
 export function syncTo(master, x, speed = 1) {
+  if (x.ended && pastEnd(master, x)) return; // a shorter file holds its last picture
   const d = x.currentTime - master.currentTime;
   if (Math.abs(d) > 0.25) {
     // a camera still loading or seeking is left to finish: jumping it again
@@ -18,6 +19,59 @@ export function syncTo(master, x, speed = 1) {
   }
   const want = Math.abs(d) < 0.005 ? speed : speed * Math.max(0.9, Math.min(1.1, 1 - d * 2));
   if (Math.abs(x.playbackRate - want) > 0.004) x.playbackRate = want;
+}
+
+/**
+ * Whether the main camera is past the end of this one's file (a shorter one:
+ * the car lost power, or the copy was cut). It is then not to be played: an
+ * ended video that is played starts again from its first picture.
+ */
+export function pastEnd(master, x) {
+  return x !== master && x.duration > 0 && master.currentTime >= x.duration - 0.05;
+}
+
+/**
+ * Whether the server can send this file now: asked when a video could not be
+ * opened, before the file is called damaged. False with the connection lost,
+ * the server restarting, the share not answering or the sign-in ended.
+ */
+export async function fileAnswers(url, ms = 8000) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), ms);
+  try {
+    const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store', headers: { Range: 'bytes=0-1' }, signal: stop.signal });
+    if (res.status === 206) await res.arrayBuffer();
+    return res.status < 500 && res.status !== 401;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+    stop.abort(); // (a server that sends the whole file is not waited for)
+  }
+}
+
+/** Calls back once the server can send the file again; returns a function that stops waiting. */
+export function whenBack(url, back, every = 5000) {
+  let over = false;
+  let asking = false;
+  let timer = 0;
+  const stop = () => {
+    over = true;
+    clearTimeout(timer);
+    window.removeEventListener('online', look);
+  };
+  async function look() {
+    if (over || asking) return;
+    asking = true;
+    clearTimeout(timer);
+    const ok = await fileAnswers(url);
+    asking = false;
+    if (over) return;
+    if (ok) { stop(); back(); } else timer = setTimeout(look, every);
+  }
+  window.addEventListener('online', look);
+  timer = setTimeout(look, every);
+  return stop;
 }
 
 /**

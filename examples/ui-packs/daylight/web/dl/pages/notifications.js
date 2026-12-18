@@ -14,6 +14,8 @@ export async function render(ctx) {
   const { view } = ctx;
   let list = [];
   let showOld = false;
+  // (dismissed for everyone, so by an admin only)
+  const admin = await api('/api/auth/me').then((me) => me.role === 'admin', () => true);
   const load = async () => { list = (await api('/api/notifications')).notifications; };
   await load();
   if (!ctx.alive()) return;
@@ -33,11 +35,11 @@ export async function render(ctx) {
         <div class="grow" style="flex:1;min-width:0"><b>${esc(unitText(n.title))}</b>${!n.readAt && !n.resolvedAt ? ' <span class="chip chip-teal">New</span>' : ''}
           ${n.message ? `<p style="margin-top:4px">${esc(unitText(n.message))}</p>` : ''}
           <p class="muted small" style="margin-top:4px">${esc(vname ? `${vname} · ` : '')}${esc(when(n.createdAt))}${n.resolvedAt ? ` · sorted itself out ${esc(when(n.resolvedAt))}` : ''}</p></div>
-        ${n.resolvedAt ? '' : `<button class="btn btn-sm" type="button" data-dismiss="${n.id}">Dismiss</button>`}</div></li>`;
+        ${n.resolvedAt || !admin ? '' : `<button class="btn btn-sm" type="button" data-dismiss="${n.id}">Dismiss</button>`}</div></li>`;
     };
     view.innerHTML = `<div class="page">
       <div class="page-head"><div><h1>Alerts</h1><p class="lede">Things that may need you. Most sort themselves out; you’ll see that here too.</p></div>
-        <div class="head-actions">${open.length > 1 ? '<button class="btn" type="button" id="dismiss-all">Dismiss all</button>' : ''}</div></div>
+        <div class="head-actions">${open.length > 1 && admin ? '<button class="btn" type="button" id="dismiss-all">Dismiss all</button>' : ''}</div></div>
       ${open.length ? `<div class="card"><ul class="list">${open.map(item).join('')}</ul></div>` : emptyState({ art: 'checkCircle', title: 'All clear', text: 'Nothing needs you right now. If something ever does, it shows up here and on the bell.' })}
       ${old.length ? `<div class="section"><button class="btn btn-ghost" type="button" id="toggle-old" aria-expanded="${showOld}">${showOld ? 'Hide' : 'Show'} ${old.length} earlier</button>
         ${showOld ? `<div class="card" style="margin-top:12px"><ul class="list">${old.map(item).join('')}</ul></div>` : ''}</div>` : ''}

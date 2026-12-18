@@ -80,6 +80,10 @@ test('every interface says the same as the Studio page', async () => {
   for (const [code, details] of [['source-changed', CHANGED.map(([d]) => d).concat('not known: x')], ['unsafe-owned-path', unsafe]]) {
     for (const detail of details) assert.deepEqual(clipFailureWhy({ code, detail }), refusalWhy({ code, detail }), `${code} ${detail}`);
   }
+  for (const code of ['out-of-memory', 'encoder-killed', 'source-read-only']) {
+    assert.ok(clipFailureWhy({ code }).plain, code);
+    assert.deepEqual(clipFailureWhy({ code }), refusalWhy({ code }), code);
+  }
   assert.equal(clipFailureWhy({ code: 'source-changed' }), null);
   assert.equal(clipFailureWhy(undefined), null);
 });

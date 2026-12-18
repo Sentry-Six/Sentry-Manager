@@ -8,7 +8,7 @@ import { createScrubber, attachTimelineTip, timeAfter } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, readyTogether, clipAhead } from '/web/camSync.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, whenBack } from '/web/camSync.js';
 import { inOrder, indexOfKey, eventsOf } from '/web/playlist.js';
 import { TimeChart, C } from '../charts.js';
 import { split, seg, wireSeg, empty } from '../ui.js';
@@ -289,7 +289,7 @@ export default {
     function drawHead() {
       const m = master();
       const idx = scrubTo ? scrubTo.i : st.idx;
-      const t = scrubTo ? scrubTo.off : m ? m.currentTime : 0;
+      const t = scrubTo ? scrubTo.off : m ? here() : 0;
       const T = total() || 1;
       const pos = offsetOf(idx) + t;
       $('#vw-tl-head').style.left = `${Math.min(100, (pos / T) * 100).toFixed(3)}%`;
@@ -373,7 +373,7 @@ export default {
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.preventDefault();
         e.stopPropagation();
-        seekGlobal(offsetOf(st.idx) + m.currentTime + (e.key === 'ArrowLeft' ? -5 : 5));
+        seekGlobal(offsetOf(st.idx) + here() + (e.key === 'ArrowLeft' ? -5 : 5));
       }
     });
 
@@ -411,12 +411,21 @@ export default {
       return true;
     }
     let pauses = 0; // a pause while a clip change waits for its cameras keeps it paused
+    let pendingAt = null; // the second asked for while a clip loads (its videos still say 0)
+    const here = () => pendingAt ?? master()?.currentTime ?? 0;
+    let waitBack = null; // waiting for a clip the server could not send
+    // (a negative `offset` counts from the clip's end)
     async function loadSeg(i, offset = 0, autoplay = false) {
       if (i < 0 || i >= st.segs.length) return;
+      waitBack?.();
+      waitBack = null;
       const seq = ++loadSeq;
       const pausedBefore = pauses; // (a pause from here on keeps it paused)
       st.idx = i;
       const s = st.segs[i];
+      const guess = offset < 0 ? durOf(s) : null; // its length until the video tells
+      if (offset < 0) offset = Math.max(0, guess + offset);
+      pendingAt = offset;
       for (const c of GRID_ORDER) {
         const { fig, video } = tiles[c];
         const path = s.files[c];
@@ -424,7 +433,8 @@ export default {
         fig.querySelector('.cam-none').hidden = Boolean(path);
         if (path) {
           const src = `/api/media?path=${encodeURIComponent(path)}`;
-          if (video.dataset.src !== src) {
+          // (a video that failed is loaded again, or it would stay failed)
+          if (video.dataset.src !== src || video.error) {
             video.dataset.src = src;
             video.src = src;
           }
@@ -443,6 +453,7 @@ export default {
       msg('loading…');
       let m = master();
       if (!m) {
+        pendingAt = null;
         if (autoplay && skip(s, 'it has no video.')) return;
         msg('This clip has no video.');
         return;
@@ -461,6 +472,18 @@ export default {
         if (seq !== loadSeq || !alive) return;
       }
       if (m.error) {
+        // a lost connection is not a damaged file: wait for it here
+        const src = m.dataset.src;
+        const readable = await fileAnswers(src);
+        if (seq !== loadSeq || !alive) return;
+        if (!readable) {
+          setPlaying(false);
+          loadTelemetry(s);
+          msg('The connection was lost: the server could not send this clip. It opens by itself when the connection is back.');
+          waitBack = whenBack(src, () => { if (seq === loadSeq && alive) loadSeg(i, here(), autoplay && pauses === pausedBefore); });
+          return;
+        }
+        pendingAt = null;
         if (autoplay && skip(s, 'the file is damaged or this browser cannot play it.')) return;
         setPlaying(false);
         msg(`This clip can't be played: the file may be damaged, or this browser has no decoder for it (${m.error.message || m.error.code}). Telemetry still shows.`);
@@ -469,7 +492,14 @@ export default {
       }
       if (autoplay) skipped = 0;
       msg('');
-      if (fin(m.duration)) { s.dur = m.duration; drawTimeline(); }
+      offset = here(); // (moved on while it loaded: there)
+      pendingAt = null;
+      if (fin(m.duration)) {
+        if (guess !== null) offset += m.duration - guess;
+        offset = Math.max(0, Math.min(m.duration - 0.01, offset));
+        s.dur = m.duration;
+        drawTimeline();
+      }
       // (a camera already there is not sent a seek: even one to where it is
       // throws its decoded frames away, about half a second for six)
       for (const vid of activeVideos()) {
@@ -506,12 +536,13 @@ export default {
       const vids = activeVideos();
       if (!vids.length) return;
       const m = master();
+      if (m?.error) { loadSeg(st.idx, here(), true); return; } // (loaded again: the connection may be back)
       if (m && fin(m.duration) && m.currentTime >= m.duration - 0.05) {
         if (st.idx < st.segs.length - 1) { loadSeg(st.idx + 1, 0, true); return; }
         vids.forEach((x) => { x.currentTime = 0; });
       }
       setPlaying(true);
-      await Promise.all(vids.map((x) => x.play().catch(() => null)));
+      await Promise.all(vids.filter((x) => !pastEnd(m, x)).map((x) => x.play().catch(() => null)));
     }
     function pause() {
       pauses++;
@@ -527,6 +558,7 @@ export default {
       if (!m) return;
       const d = fin(m.duration) ? m.duration : durOf(st.segs[st.idx]);
       const target = Math.max(0, Math.min(d - 0.01, t));
+      if (pendingAt !== null) { pendingAt = target; drawFrame(); return; } // (still loading: it opens there)
       for (const x of activeVideos()) {
         try { x.currentTime = target; } catch { /* not seekable */ }
       }
@@ -536,7 +568,13 @@ export default {
       pause();
       const m = master();
       if (!m) return;
-      seekLocal(m.currentTime + dir / (st.fps || 30));
+      const one = 1 / (st.fps || 30);
+      const d = m.error ? 0 : fin(m.duration) ? m.duration : durOf(st.segs[st.idx]);
+      const t = here();
+      // past the last frame the next clip, before the first one the clip before
+      if (dir > 0 && t >= d - one - 0.002 && st.idx < st.segs.length - 1) loadSeg(st.idx + 1, 0);
+      else if (dir < 0 && t < one - 0.002 && st.idx > 0) loadSeg(st.idx - 1, -one / 2);
+      else seekLocal(t + dir * one);
     }
     function setSpeed(s) {
       st.speed = s;
@@ -552,7 +590,8 @@ export default {
         for (const x of activeVideos()) {
           if (x === m || x.seeking || x.readyState < 2 || x.error) continue;
           syncTo(m, x, st.speed);
-          if (x.paused && !m.paused) x.play().catch(() => {});
+          // (an ended one would start again from its first picture)
+          if (x.paused && !m.paused && !x.ended) x.play().catch(() => {});
         }
         if (m.ended || (fin(m.duration) && m.currentTime >= m.duration - 0.03 && m.paused)) {
           if (st.idx < st.segs.length - 1) { loadSeg(st.idx + 1, 0, true); return; }
@@ -568,17 +607,19 @@ export default {
     }
 
     // ---------- telemetry ----------
+    const routed = new Set(); // the clips whose route the map has
     async function loadTelemetry(s) {
       const path = s.files.front || Object.values(s.files)[0];
       st.tel = null;
       $('#t-note').textContent = 'reading telemetry…';
-      const tel = await telemetryFor(path);
-      if (st.segs[st.idx] !== s) return;
+      let failed = false;
+      const tel = await telemetryFor(path).catch(() => { failed = true; return null; });
+      if (st.segs[st.idx] !== s || !alive) return;
       st.tel = tel;
       st.fps = fpsOf(tel) || 36;
-      map.addRoute(s.key, tel?.recs);
+      if (!failed) { routed.add(s); map.addRoute(s.key, tel?.recs); }
       if (!tel) {
-        $('#t-note').textContent = 'This clip has no telemetry (older firmware, parked, or not a Tesla clip).';
+        $('#t-note').textContent = failed ? 'The telemetry could not be read. Open the clip again to try once more.' : 'This clip has no telemetry (older firmware, parked, or not a Tesla clip).';
         chart.set([], {});
       } else {
         $('#t-note').textContent = `${tel.recs.length} telemetry records · ${st.fps.toFixed(1)} fps · tap or drag the chart for a readout`;
@@ -599,7 +640,7 @@ export default {
       $('#t-steer').textContent = r && fin(r.steering) ? `${ang.toFixed(0)}°` : '—';
       $('#t-apv').textContent = r ? r.autopilot : '—';
       $('#t-ap').classList.toggle('on', Boolean(r) && r.autopilot !== 'Off');
-      const acc = r && fin(r.accel) ? (r.accel <= 1 ? r.accel * 100 : r.accel) : 0;
+      const acc = r && fin(r.accel) ? st.tel.pedal(r.accel) : 0;
       $('#t-acc').style.width = `${Math.max(0, Math.min(100, acc)).toFixed(0)}%`;
       $('#t-brake').classList.toggle('on', Boolean(r?.brake));
       $('#t-blinkL').classList.toggle('on', Boolean(r?.blinkL));
@@ -763,20 +804,36 @@ export default {
       drawHead();
     }
 
-    // the rest of the playlist's route, a few clips at a time, nearest first
+    // the rest of the playlist's route, a few clips at a time, nearest to what plays first
     async function loadRoute() {
-      const order = st.segs.map((s, k) => [Math.abs(k - st.idx), s]).sort((a, b) => a[0] - b[0]).map(([, s]) => s).slice(0, 40);
-      for (let k = 0; k < order.length && alive; k += 4) {
-        await Promise.all(order.slice(k, k + 4).map(async (s) => {
-          const tel = await telemetryFor(s.files.front || Object.values(s.files)[0]);
-          if (alive && tel) map.addRoute(s.key, tel.recs);
+      const left = st.segs.map((_, k) => k);
+      const tries = new Map();
+      while (left.length && alive) {
+        left.sort((a, b) => Math.abs(a - st.idx) - Math.abs(b - st.idx));
+        let failed = false;
+        await Promise.all(left.splice(0, 4).map(async (k) => {
+          const s = st.segs[k];
+          if (routed.has(s)) return;
+          try {
+            const tel = await telemetryFor(s.files.front || Object.values(s.files)[0]);
+            if (!alive || routed.has(s)) return;
+            routed.add(s);
+            // (a whole day: a few points a second draw the same line)
+            if (tel) map.addRoute(s.key, tel.recs.filter((_, n) => n % 8 === 0 || n === tel.recs.length - 1));
+          } catch {
+            failed = true;
+            tries.set(k, (tries.get(k) || 0) + 1);
+            if (tries.get(k) < 3) left.push(k);
+          }
         }));
+        if (failed) await new Promise((res) => { setTimeout(res, 5000); });
       }
     }
 
     return {
       unmount() {
         alive = false;
+        waitBack?.();
         offUnits();
         tip.destroy();
         moments.destroy();
@@ -802,8 +859,8 @@ export default {
           case ' ': case 'k': toggle(); return true;
           case ',': step(-1); return true;
           case '.': step(1); return true;
-          case 'ArrowLeft': if (m) seekGlobal(offsetOf(st.idx) + m.currentTime - (e.shiftKey ? 1 : 5)); return true;
-          case 'ArrowRight': if (m) seekGlobal(offsetOf(st.idx) + m.currentTime + (e.shiftKey ? 1 : 5)); return true;
+          case 'ArrowLeft': if (m) seekGlobal(offsetOf(st.idx) + here() - (e.shiftKey ? 1 : 5)); return true;
+          case 'ArrowRight': if (m) seekGlobal(offsetOf(st.idx) + here() + (e.shiftKey ? 1 : 5)); return true;
           case '[': setSpeed(SPEEDS[Math.max(0, SPEEDS.indexOf(st.speed) - 1)] ?? 1); toast(`Speed ${st.speed}×`); return true;
           case ']': setSpeed(SPEEDS[Math.min(SPEEDS.length - 1, SPEEDS.indexOf(st.speed) + 1)] ?? 1); toast(`Speed ${st.speed}×`); return true;
           case 'n': $('#vw-next').click(); return true;

@@ -46,6 +46,9 @@ pub const MAX_RECORDED_ATTEMPTS: i64 = 3;
 pub const UNDER_SOURCE_SHARES: [f64; 2] = [0.85, 0.6];
 pub const QUICK_RETRY_LIMIT: u32 = 2;
 pub const SOURCE_READS_AT_ONCE: usize = 2;
+/// tidy_old_jobs: how long a finished job's record is kept, and how many are kept whatever their age
+pub const KEEP_JOBS_MS: i64 = 90 * 86_400_000;
+pub const KEEP_JOBS: usize = 50;
 
 /// An error as the service sees it: a code, and what Node attaches to one.
 #[derive(Debug, Clone, Default)]
@@ -429,6 +432,8 @@ pub fn output_path(config: &Value, item: &Value) -> String {
 
 /// The result of a clip or event file a separate-folder run finds at its destination already.
 pub const ALREADY_IN_DESTINATION_RESULT: &str = "already-in-destination";
+/// the result of a clip queued from a folder the scans leave out (a NAS recycle bin)
+pub const SYSTEM_FOLDER_RESULT: &str = "system-folder";
 
 /// A separate-folder run's file that is at its destination already, from an earlier run
 /// (outputs are put there whole, by a rename that never replaces). An event file is copied as
@@ -730,6 +735,8 @@ pub struct RtState {
     pub node_waits: usize,
     /// nodes that count as removed: their other clips do not wait for them again
     pub gone_nodes: std::collections::HashSet<String>,
+    /// a save beside an original was refused (no write access) in this run
+    pub writes_refused: bool,
 }
 
 pub struct Runtime {
@@ -786,6 +793,7 @@ impl Runtime {
                 memory_waits: 0,
                 node_waits: 0,
                 gone_nodes: Default::default(),
+                writes_refused: false,
             }),
             cv: Condvar::new(),
             persist: Mutex::new(()),
@@ -1335,6 +1343,36 @@ impl Service {
         }
         out.extend(live.into_iter().map(|(_, v)| v));
         Ok(out)
+    }
+
+    /// Delete the records of old finished jobs nothing needs any more (JobStore::remove_finished):
+    /// older than KEEP_JOBS_MS, the newest KEEP_JOBS always kept. Returns how many went.
+    pub fn tidy_old_jobs(&self) -> usize {
+        let store = &self.0.o.store;
+        store.clear_removed();
+        let before = (self.0.o.now)() - KEEP_JOBS_MS;
+        let Ok(mut list) = self.list_summaries() else { return 0 };
+        let at = |s: &Value| s["updatedAt"].as_i64().unwrap_or(i64::MAX);
+        list.sort_by_key(|s| std::cmp::Reverse(at(s)));
+        // (a job that still names its next part looks for that part's record before it starts it)
+        let waits = list.iter().any(|s| s["moreAfter"].is_string() && s["config"]["autoConvert"] != true);
+        let mut n = 0;
+        for s in list.iter().skip(KEEP_JOBS) {
+            if self.0.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+            let Some(id) = s["id"].as_str() else { continue };
+            if at(s) >= before || !["completed", "cancelled"].contains(&s["state"].as_str().unwrap_or("")) || (waits && s["config"]["resumeAfter"].is_string()) {
+                continue;
+            }
+            // (one at a time with the commands, so no Retry failed takes a job on its way out)
+            let removed = self.mutate(|| self.runtime_of(id).is_none() && store.remove_finished(id, before).unwrap_or(false));
+            n += usize::from(removed);
+        }
+        if n > 0 {
+            log_line(format!("[CONVERTER] Deleted the records of {n} finished conversion(s) older than {} days", KEEP_JOBS_MS / 86_400_000));
+        }
+        n
     }
 
     /// liveJobs()

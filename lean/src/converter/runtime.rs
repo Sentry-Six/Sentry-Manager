@@ -52,11 +52,15 @@ pub struct RuntimeOptions {
     /// the Recycle Bin, for an original a replace left beside its converted copy
     /// (leftovers.rs case c); None: such an original is kept and reported
     pub originals_bin: Option<Arc<dyn super::leftovers::OriginalsBin>>,
+    /// whether a source folder is read-only for this server (AutoOptions::read_only)
+    pub read_only: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    /// the vehicles' folders that moved (AutoOptions::moved_folders)
+    pub moved_folders: Option<super::auto_convert::MovedFolders>,
 }
 
 impl RuntimeOptions {
     pub fn new(data_path: PathBuf, temp_path: PathBuf, ffmpeg: &str, ffprobe: &str) -> RuntimeOptions {
-        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, power_meter: None, is_cheap_now: None, auto_timer: true, nodes: None, originals_bin: None }
+        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, power_meter: None, is_cheap_now: None, auto_timer: true, nodes: None, originals_bin: None, read_only: None, moved_folders: None }
     }
 }
 
@@ -235,24 +239,33 @@ impl Converter {
             ao.node_priorities = Some(Arc::new(move || n.priorities()));
         }
         ao.is_cheap_now = o.is_cheap_now.clone();
+        ao.read_only = o.read_only.clone();
+        ao.moved_folders = o.moved_folders.clone();
         ao.timer = o.auto_timer;
         let auto = super::auto_convert::Auto::new(ao);
         let _ = auto_cell.set(auto.clone());
         // each verified clip leaves its empty snapshot folder: removed once a job ends
         let (s4, b4, t4) = (service.clone(), bench.clone(), temp_path.clone());
         let a4 = Arc::downgrade(&auto);
+        // (at the start it is done once the jobs were listed, wire/converter.rs)
+        let tidied = Arc::new(std::sync::atomic::AtomicU64::new(super::jobstore::now_ms()));
         service.subscribe(Arc::new(move |e: &super::service::Event| {
             if e["type"] == "snapshot" && ["completed", "failed", "cancelled"].contains(&e["snapshot"]["state"].as_str().unwrap_or("")) {
                 // an automatic job that ended: the next one starts now, not at the next tick
                 if let (Some(a), Some(id)) = (a4.upgrade(), e["jobId"].as_str()) {
                     a.job_ended(id);
                 }
-                let (s, b, t) = (s4.clone(), b4.clone(), t4.clone());
+                let (s, b, t, last) = (s4.clone(), b4.clone(), t4.clone(), tidied.clone());
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     // (not once the converter has stopped)
                     if !s.0.shutting_down.load(Ordering::SeqCst) {
                         sweep_empty_snapshot_folders(&s, &b, &t);
+                        // once a day: the records of old finished jobs
+                        let now = super::jobstore::now_ms();
+                        if last.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |at| (now.saturating_sub(at) >= 86_400_000).then_some(now)).is_ok() {
+                            s.tidy_old_jobs();
+                        }
                     }
                 });
             }

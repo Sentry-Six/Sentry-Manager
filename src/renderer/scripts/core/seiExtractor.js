@@ -79,7 +79,7 @@ async function extractSeiFromServer(filePath, signal) {
     const response = await fetch(`/api/telemetry?path=${encodeURIComponent(filePath)}`, { credentials: 'same-origin', signal });
     if (!response.ok) throw new Error(`telemetry request failed (${response.status})`);
     const { frames } = await response.json();
-    return collectSei((frames || []).map(([timestamp, record]) => {
+    const out = collectSei((frames || []).map(([timestamp, record]) => {
         const bytes = Uint8Array.from(atob(record), (c) => c.charCodeAt(0));
         let sei = null;
         try {
@@ -89,6 +89,23 @@ async function extractSeiFromServer(filePath, signal) {
         }
         return { timestamp, sei };
     }));
+    await onePedalScale(out.seiData, filePath);
+    return out;
+}
+
+/** The accelerator as 0-1 in every record: some cars record 0-100, which one reading cannot tell (web/pedalScale.js). */
+async function onePedalScale(seiData, filePath) {
+    const keyOf = (sei) => ['acceleratorPedalPosition', 'accelerator_pedal_position'].find((k) => sei?.[k]);
+    try {
+        const { pedalScale } = await import('/web/pedalScale.js');
+        const percent = pedalScale(seiData.map(({ sei }) => Number(sei?.[keyOf(sei)]) || 0), filePath);
+        for (const { sei } of seiData) {
+            const key = keyOf(sei);
+            if (key) sei[key] = percent(sei[key]) / 100;
+        }
+    } catch {
+        // not loaded: the readings stay as recorded
+    }
 }
 
 /**

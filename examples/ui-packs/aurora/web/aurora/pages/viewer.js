@@ -12,7 +12,7 @@ import { createScrubber, attachTimelineTip, timeAfter } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, readyTogether, clipAhead } from '/web/camSync.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, whenBack } from '/web/camSync.js';
 import { inOrder, indexOfKey } from '/web/playlist.js';
 import '/web/units.js';
 
@@ -476,9 +476,16 @@ export default {
     let clipSeq = 0;
     let masterFailed = null; // what loadClip does when the master's file is damaged
     let pauses = 0; // a pause while a clip change waits for its cameras keeps it paused
+    let pendingAt = null; // the second asked for while a clip loads (its videos still say 0)
+    let waitBack = null; // waiting for a clip the server could not send
+    let wanted = -1; // `pauses` when a clip was opened to play (the same still: it is to play)
     function loadClip(i, at = 0, autoplay = playing) {
       const mine = ++clipSeq;
       const pausedBefore = pauses; // (a pause from here on keeps it paused)
+      waitBack?.();
+      waitBack = null;
+      pendingAt = Math.max(0, at);
+      wanted = autoplay ? pauses : -1;
       index = Math.max(0, Math.min(clips.length - 1, i));
       const c = clips[index];
       for (const k of CAMS) {
@@ -503,6 +510,7 @@ export default {
       // a picture at once: the preview of this second until the videos show theirs
       scrubber.show(CAMS.map((k) => ({ video: vids[k], src: c.cams[k] })), at);
       masterFailed = null;
+      if (!master) pendingAt = null;
       if (!master && autoplay && skip('it has no video.')) return;
       let started = false;
       const start = () => {
@@ -510,6 +518,8 @@ export default {
         started = true;
         const len = vids[master]?.duration;
         if (fin(len) && len > 0) durations[index] = len;
+        at = now(); // (moved on while it loaded: there)
+        pendingAt = null;
         if (autoplay) skipped = 0;
         // (a camera already there is not sent a seek: even one to where it is
         // throws its decoded frames away, about half a second for six)
@@ -553,11 +563,14 @@ export default {
 
     function play() {
       if (!clips.length) return;
+      // (no camera could be opened: loaded again, the connection may be back)
+      if (!master && camsHere().length) { loadClip(index, now(), true); return; }
       playing = true;
       sky?.hold('video', true);
       for (const k of camsHere()) {
         if (vids[k].dataset.bad) continue;
         vids[k].playbackRate = opts.speed;
+        if (master && pastEnd(vids[master], vids[k])) continue;
         vids[k].play().catch(() => {});
       }
       sync();
@@ -586,7 +599,8 @@ export default {
           const el = vids[k];
           if (k === master || el.dataset.bad || el.readyState < 1) continue;
           if (!el.seeking) { try { syncTo(m, el, opts.speed); } catch { /* later */ } }
-          if (el.paused && !m.paused) el.play().catch(() => {});
+          // (an ended one would start again from its first picture)
+          if (el.paused && !m.paused && !el.ended) el.play().catch(() => {});
         }
       }
       syncTimer = setTimeout(sync, 150);
@@ -594,7 +608,7 @@ export default {
 
     const offsetOf = (i) => durations.slice(0, i).reduce((a, b) => a + b, 0);
     const totalDur = () => durations.reduce((a, b) => a + b, 0);
-    function now() { return master ? vids[master].currentTime || 0 : 0; }
+    function now() { return pendingAt ?? (master ? vids[master].currentTime || 0 : 0); }
 
     function seekGlobal(t) {
       const tot = totalDur();
@@ -603,6 +617,7 @@ export default {
       while (i < clips.length - 1 && t >= offsetOf(i + 1)) i++;
       const local = t - offsetOf(i);
       if (i !== index) loadClip(i, local, playing);
+      else if (pendingAt !== null) pendingAt = local; // (still loading: it opens there)
       else for (const k of camsHere()) { try { vids[k].currentTime = local; } catch { /* not ready */ } }
       paint();
     }
@@ -657,12 +672,13 @@ export default {
       telemFor = path;
       paintHud();
       if (!path) return;
-      const t = await tele.load(path);
+      const t = await tele.load(path).catch(() => undefined); // (undefined: it could not be read)
       if (dead || telemFor !== path) return;
-      telem = t;
-      map.addRoute(c.key, t?.rec);
+      telem = t || null;
+      if (t !== undefined) { routed.add(c); map.addRoute(c.key, t?.rec); }
       paintHud();
     }
+    const routed = new Set(); // the clips whose route the map has
     // every clip's length from the server's speed index (one reading a
     // second): the last clip of a drive is often well under a minute
     async function loadLengths() {
@@ -678,14 +694,29 @@ export default {
       }
       paint();
     }
-    // the rest of the playlist's route, a few clips at a time, nearest first
+    // the rest of the playlist's route, a few clips at a time, nearest to what plays first
     async function loadRoute() {
-      const order = clips.map((c, k) => [Math.abs(k - index), c]).sort((a, b) => a[0] - b[0]).map(([, c]) => c).slice(0, 40);
-      for (let k = 0; k < order.length && !dead; k += 4) {
-        await Promise.all(order.slice(k, k + 4).map(async (c) => {
-          const t = await tele.load(c.cams.front || Object.values(c.cams)[0]);
-          if (!dead && t) map.addRoute(c.key, t.rec);
+      const left = clips.map((_, k) => k);
+      const tries = new Map();
+      while (left.length && !dead) {
+        left.sort((a, b) => Math.abs(a - index) - Math.abs(b - index));
+        let failed = false;
+        await Promise.all(left.splice(0, 4).map(async (k) => {
+          const c = clips[k];
+          if (routed.has(c)) return;
+          try {
+            const t = await tele.load(c.cams.front || Object.values(c.cams)[0]);
+            if (dead || routed.has(c)) return;
+            routed.add(c);
+            // (a whole day: a few points a second draw the same line)
+            if (t) map.addRoute(c.key, t.rec.filter((_, n) => n % 8 === 0 || n === t.rec.length - 1));
+          } catch {
+            failed = true;
+            tries.set(k, (tries.get(k) || 0) + 1);
+            if (tries.get(k) < 3) left.push(k);
+          }
         }));
+        if (failed) await new Promise((res) => { setTimeout(res, 5000); });
       }
     }
     function paintHud() {
@@ -702,7 +733,7 @@ export default {
       hud.innerHTML = `<div class="hud-speed"><b>${sp === null ? '—' : Math.round(sp)}</b><span>${opts.unit === 'mph' ? 'mph' : 'km/h'}</span></div>
         <div class="hud-row"><span class="hud-tag on">${esc(r.gear)}</span><span class="hud-tag${r.pilot !== 'Off' ? ' on' : ''}">${esc(r.pilot === 'Off' ? 'Manual' : r.pilot)}</span></div>
         <div class="hud-row"><span class="hud-tag blink${r.left ? ' on' : ''}" aria-label="Left blinker">◀</span><span class="hud-tag"><svg class="ico hud-wheel" style="transform:rotate(${fin(r.steer) ? Math.max(-540, Math.min(540, r.steer)).toFixed(0) : 0}deg)" aria-hidden="true"><use href="#i-wheel"/></svg>${fin(r.steer) ? `${Math.round(r.steer)}°` : ''}</span><span class="hud-tag blink${r.right ? ' on' : ''}" aria-label="Right blinker">▶</span></div>
-        <div class="hud-row"><span class="hud-tag${r.brake ? ' brake' : ''}">${r.brake ? 'Brake' : 'No brake'}</span><span class="hud-tag">Pedal ${fin(r.accel) ? Math.round(r.accel * (r.accel <= 1 ? 100 : 1)) : 0}%</span></div>
+        <div class="hud-row"><span class="hud-tag${r.brake ? ' brake' : ''}">${r.brake ? 'Brake' : 'No brake'}</span><span class="hud-tag">Pedal ${fin(r.accel) ? Math.round(telem.pedal(r.accel)) : 0}%</span></div>
         ${fin(r.lat) && fin(r.lon) && (r.lat || r.lon) ? `<div class="hud-row"><span class="hud-tag">${icon('pin')}${r.lat.toFixed(5)}, ${r.lon.toFixed(5)}${fin(r.heading) ? ` · ${Math.round(r.heading)}°` : ''}</span></div>` : ''}`;
     }
 
@@ -720,13 +751,32 @@ export default {
     // ---------- video events ----------
     for (const k of CAMS) {
       const el = vids[k];
-      el.addEventListener('error', () => {
-        if (!el.getAttribute('src')) return;
+      el.addEventListener('error', async () => {
+        const src = el.getAttribute('src');
+        if (!src) return;
+        const mine = clipSeq;
+        const stoppedAt = pendingAt ?? (el.currentTime || 0);
         el.dataset.bad = '1';
+        if (k === master) masterFailed?.();
+        // a lost connection is not a damaged file
+        const readable = await fileAnswers(src);
+        if (dead || mine !== clipSeq || el.getAttribute('src') !== src) return;
+        if (!readable) {
+          note(k, '<b>The connection was lost</b><span>The server could not send this video.</span>');
+          if (waitBack || !camsHere().every((c) => vids[c].dataset.bad)) return;
+          // every camera: the clip waits here and opens again by itself
+          const resume = playing || wanted === pauses;
+          pause();
+          const paused = pauses;
+          pendingAt = stoppedAt;
+          waitBack = whenBack(src, () => { if (!dead && mine === clipSeq) loadClip(index, now(), resume && pauses === paused); });
+          q('#clipline').textContent = 'The connection was lost: the server could not send this clip. It opens by itself when the connection is back.';
+          return;
+        }
         const codec = clips[index]?.codecs[k];
         note(k, `<b>This browser can’t play this video</b><span>${codec ? `${esc(CODEC[codec] || codec)} isn’t supported here.` : 'The format isn’t supported here.'} Try another browser, or convert it in the Encoder.</span><a class="btn sm" href="${esc(el.getAttribute('src'))}" download>${icon('download')} Download</a>`);
-        if (k === master) masterFailed?.();
-        if (camsHere().every((c) => vids[c].dataset.bad)) {
+        if (!waitBack && camsHere().every((c) => vids[c].dataset.bad)) {
+          pendingAt = null;
           if (playing && skip('the files are damaged or this browser cannot play them.')) return;
           pause();
           q('#clipline').textContent = 'This clip can’t be played: the files may be damaged, or this browser can’t play the format.';
@@ -971,6 +1021,7 @@ export default {
     return {
       destroy() {
         dead = true;
+        waitBack?.();
         offUnits();
         tip.destroy();
         moments.destroy();

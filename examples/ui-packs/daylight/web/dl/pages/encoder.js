@@ -28,6 +28,7 @@ const FAIL_WORDS = {
   'probe-failed': 'The original couldn’t be read',
   'picture-mismatch': 'The picture check failed',
   'encoder-failed': 'The encoder stopped',
+  'source-read-only': 'This server can’t write to its folder',
   'out-of-memory': 'The server ran out of memory (tried again 3 times)',
   'encoder-killed': 'The encode was stopped from outside the app (tried again 3 times)'
 };
@@ -144,6 +145,7 @@ async function overview(ctx) {
   const pace = new Pace();
   let snap;
   let nodeWaiting = null;
+  let convProblem = ''; // why what converts cannot be shown
   let auto = null;
   let autoOpen = false;
   let drawn = false;
@@ -151,6 +153,7 @@ async function overview(ctx) {
 
   const jobCard = () => {
     if (snap === undefined) return '<div class="card"><div class="loading"><span class="spin"></span><span>Checking…</span></div></div>';
+    if (!snap && convProblem) return `<div class="card"><h2>What converts can’t be shown here</h2><p class="muted">${esc(convProblem)}</p></div>`;
     const active = snap && ACTIVE.has(snap.state);
     // a stopped job can't be put away on the server: this browser hides it
     const finished = snap && !active && !snap.summaryDismissed && !store.get('hiddenJobs', []).includes(snap.id);
@@ -181,7 +184,7 @@ async function overview(ctx) {
         <div class="stat"><span>Speed</span><b>${p.perMinute ? `${p.perMinute.toFixed(p.perMinute < 10 ? 1 : 0)}/min` : '—'}</b></div>
         <div class="stat"><span>Time left</span><b>${p.leftMs ? `${scanning ? '≥ ' : ''}${duration(p.leftMs)}` : active ? '—' : 'none'}</b></div>
         <div class="stat"><span>Working for</span><b>${duration(workingMs(snap))}</b></div>
-        <div class="stat"><span>Space saved</span><b>${bytes(summary?.savedBytes ?? saved)}</b></div>
+        <div class="stat"><span>${snap.config?.outputMode === 'separate' ? 'Copies smaller by' : 'Space saved'}</span><b>${bytes(summary?.savedBytes ?? saved)}</b></div>
         ${active ? `<div class="stat"><span>Converting now</span><b>${encodingNow}</b></div>` : ''}
         ${active && power?.jobId === snap.id && fin(power.run?.wh) ? `<div class="stat"><span>Energy so far${power.run.nodeWh > 0 ? ' (with helpers)' : ''}</span><b>${power.run.wh < 1000 ? `${power.run.wh.toFixed(power.run.wh < 100 ? 1 : 0)} Wh` : `${(power.run.wh / 1000).toFixed(1)} kWh`}</b></div>` : ''}
         ${active && power?.all ? `<div class="stat" title="${esc(power.split)}"><span>Power, all servers</span><b>${fin(power.all.totalW) ? `${Math.round(power.all.totalW)} W` : '—'}</b><small class="muted">${esc(power.split)}</small></div>` : ''}
@@ -462,11 +465,12 @@ async function overview(ctx) {
   draw();
   invoke('getAuto').then((a) => { auto = a; draw(); }, () => { auto = false; draw(); });
   let lastState;
-  const stop = follow((s, nw) => {
+  const stop = follow((s, nw, problem) => {
     snap = s;
     nodeWaiting = nw;
+    convProblem = problem;
     const slot = view.querySelector('#job-slot');
-    const phase = !s ? 'none' : ACTIVE.has(s.state) ? 'active' : `${s.id}:${s.state}:${s.summaryDismissed ? 'd' : ''}`;
+    const phase = !s ? (problem ? 'problem' : 'none') : ACTIVE.has(s.state) ? 'active' : `${s.id}:${s.state}:${s.summaryDismissed ? 'd' : ''}`;
     const stateChanged = phase !== lastState;
     lastState = phase;
     if (!slot) return;

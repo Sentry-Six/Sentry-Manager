@@ -454,22 +454,50 @@ fn media(app: &App, method: &Method, headers: &HeaderMap, q: &HashMap<String, St
     }
 }
 
+/// The clips a card picture is tried from, best first: the recording's front clip, its next two
+/// front clips, then the first clip of another camera. An empty one gives no picture.
+fn picture_clips(rec: &Recording) -> Vec<&str> {
+    let clips: Vec<(&str, u64)> = rec.files().filter(|(rel, size)| *size > 0 && rel.to_lowercase().ends_with(".mp4")).collect();
+    let is_front = |rel: &str| rel.to_lowercase().ends_with("-front.mp4");
+    let mut out: Vec<&str> = clips.iter().map(|c| c.0).filter(|r| rec.front_rel.as_deref() == Some(*r)).collect();
+    let fronts: Vec<&str> = clips.iter().map(|c| c.0).filter(|r| is_front(r) && !out.contains(r)).take(2).collect();
+    out.extend(fronts);
+    let other = clips.iter().map(|c| c.0).find(|r| !is_front(r) && !out.contains(r));
+    out.extend(other);
+    out
+}
+
+/// No further clip is tried for a picture once the ones before took this long
+const PICTURE_TIME: std::time::Duration = std::time::Duration::from_secs(45);
+
 fn thumbnail(app: &App, v: &Vehicle, rid: &str, method: &Method, headers: &HeaderMap) -> Res {
     let st = app.state_of(&v.id);
     let rec = st.as_ref().and_then(|s| s.recordings.iter().find(|r| r.id == rid));
     let Some(rec) = rec else { return error(StatusCode::NOT_FOUND, "Not found") };
-    // Tesla's own thumb.png, else one frame of the front clip (thumbnails.rs, with ffmpeg)
-    let Some(source) = rec.thumb_rel.as_ref().or(rec.front_rel.as_ref()) else { return error(StatusCode::NOT_FOUND, "No thumbnail") };
+    // Tesla's own thumb.png unless it is empty, else one frame of a clip (thumbnails.rs, with ffmpeg)
     let roots = roots(app);
-    let Some(real) = media::resolve_inside(&join(&v.root, source), &roots) else { return error(StatusCode::NOT_FOUND, "No thumbnail") };
-    if rec.thumb_rel.is_some() {
-        return media::send_media(method, headers, &real, &roots);
+    if let Some(real) = rec.thumb_rel.as_ref().and_then(|t| media::resolve_inside(&join(&v.root, t), &roots)) {
+        if std::fs::metadata(&real).is_ok_and(|m| m.len() > 0) {
+            return media::send_media(method, headers, &real, &roots);
+        }
     }
-    match app.thumbnails.for_clip(&real) {
-        Ok(Some(file)) => media::send_media(method, headers, &file, std::slice::from_ref(&app.thumbnails.dir)),
-        Ok(None) => error(StatusCode::NOT_FOUND, "No thumbnail"),
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error"),
+    let began = std::time::Instant::now();
+    let mut failed = false;
+    for clip in picture_clips(rec) {
+        if began.elapsed() > PICTURE_TIME {
+            break;
+        }
+        let Some(real) = media::resolve_inside(&join(&v.root, clip), &roots) else { continue };
+        match app.thumbnails.for_clip(&real) {
+            Ok(Some(file)) => return media::send_media(method, headers, &file, std::slice::from_ref(&app.thumbnails.dir)),
+            Ok(None) => {}
+            Err(_) => failed = true,
+        }
     }
+    if failed {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error");
+    }
+    error(StatusCode::NOT_FOUND, "No thumbnail")
 }
 
 /// The first slice's routes core sends here: a vehicle's days, recordings, one recording and
@@ -530,6 +558,50 @@ mod tests {
 
     fn kept(path: &Path) -> bool {
         EVENT_JSON.lock().unwrap().kept.contains_key(path)
+    }
+
+    #[test]
+    fn a_card_picture_is_tried_from_the_next_good_clip_when_the_first_is_empty() {
+        let dir = "TeslaCam/SentryClips/2026-11-10_06-00-00";
+        let rec = |files: &[(&str, u64)]| {
+            let list: Vec<FileEntry> = files
+                .iter()
+                .map(|(name, size)| {
+                    let rel = format!("{dir}/{name}");
+                    let c = crate::footage::classify(&rel).unwrap();
+                    FileEntry { rel: rel.into(), size: *size, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-10".into(), camera: c.camera, event_id: c.event_id }
+                })
+                .collect();
+            inventory::build_recordings(&Arc::new(FileList::from(list)), "v1").remove(0)
+        };
+        let names = |r: &Recording| picture_clips(r).iter().map(|p| p.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>();
+        let r = rec(&[("2026-11-10_05-58-00-back.mp4", 5), ("2026-11-10_05-58-00-front.mp4", 0), ("2026-11-10_05-59-00-front.mp4", 5), ("2026-11-10_06-00-00-front.mp4", 5), ("2026-11-10_06-01-00-front.mp4", 5), ("thumb.png", 0)]);
+        assert_eq!(names(&r), ["2026-11-10_05-59-00-front.mp4", "2026-11-10_06-00-00-front.mp4", "2026-11-10_05-58-00-back.mp4"]);
+        assert!(names(&rec(&[("2026-11-10_05-58-00-front.mp4", 0), ("thumb.png", 0)])).is_empty());
+    }
+
+    #[test]
+    fn a_recording_with_an_empty_thumb_png_and_a_bad_first_clip_still_gets_a_picture() {
+        let f = crate::footage::testing::on_core("api-picture");
+        let ev = f.dir.join("footage/car/TeslaCam/SentryClips/2026-11-10_06-00-00");
+        std::fs::create_dir_all(&ev).unwrap();
+        std::fs::write(ev.join("thumb.png"), b"").unwrap();
+        std::fs::write(ev.join("2026-11-10_05-58-00-front.mp4"), b"cut").unwrap();
+        std::fs::write(ev.join("2026-11-10_05-59-00-front.mp4"), b"good").unwrap();
+        f.app.scan_now("car", false).unwrap();
+        let v = f.app.vehicle("car").unwrap();
+        let id = f.app.state_of("car").unwrap().recordings[0].id.clone();
+        let get = || thumbnail(&f.app, &v, &id, &Method::GET, &HeaderMap::new());
+        // (pictures kept already for the good clip only: nothing has to run to show which is sent)
+        std::fs::create_dir_all(&f.app.thumbnails.dir).unwrap();
+        let good = std::fs::canonicalize(ev.join("2026-11-10_05-59-00-front.mp4")).unwrap();
+        let key = crate::thumbnails::Thumbnails::key(&good, &std::fs::metadata(&good).unwrap());
+        std::fs::write(f.app.thumbnails.dir.join(format!("{key}.jpg")), b"jpeg").unwrap();
+        let r = get();
+        assert_eq!((r.status(), r.headers()[header::CONTENT_TYPE].to_str().unwrap()), (StatusCode::OK, "image/jpeg"));
+        // a thumb.png with something in it is sent as it is
+        std::fs::write(ev.join("thumb.png"), b"png").unwrap();
+        assert_eq!(get().headers()[header::CONTENT_TYPE].to_str().unwrap(), "image/png");
     }
 
     #[test]

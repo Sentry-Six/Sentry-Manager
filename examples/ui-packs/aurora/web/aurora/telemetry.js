@@ -1,6 +1,7 @@
 // Aurora: Tesla driving data. GET /api/telemetry?path= answers
 // { v: 1, frames: [[ms from clip start, base64 SeiMetadata record], ...] };
 // each record is a small protobuf message decoded here.
+import { pedalScale } from '/web/pedalScale.js';
 
 const GEAR = { 0: 'P', 1: 'D', 2: 'R', 3: 'N' };
 const PILOT = { 0: 'Off', 1: 'Self-driving', 2: 'Autosteer', 3: 'TACC' };
@@ -59,23 +60,27 @@ export function decode(b64) {
 }
 
 const cache = new Map();
-/** { t: [ms], rec: [record] } for a clip, or null when it carries none. */
+/** { t: [ms], rec: [record], pedal } for a clip, or null when it carries none (pedal: a pedal reading in percent).
+ * Fails when it could not be read: that is not remembered, so the next call asks again. */
 export function load(path) {
   if (cache.has(path)) return cache.get(path);
   const job = fetch(`/api/telemetry?path=${encodeURIComponent(path)}`, { credentials: 'same-origin' })
-    .then((res) => (res.ok ? res.json() : null))
+    .then((res) => { if (!res.ok) throw new Error(`telemetry: ${res.status}`); return res.json(); })
     .then((data) => {
       const frames = Array.isArray(data?.frames) ? data.frames : [];
       if (!frames.length) return null;
-      return { t: frames.map((f) => Number(f[0])), rec: frames.map((f) => decode(f[1])) };
-    })
-    .catch(() => null);
+      const rec = frames.map((f) => decode(f[1]));
+      return { t: frames.map((f) => Number(f[0])), rec, pedal: pedalScale(rec.map((r) => r.accel), path) };
+    });
+  job.catch(() => { if (cache.get(path) === job) cache.delete(path); });
   cache.set(path, job);
   if (cache.size > 30) cache.delete(cache.keys().next().value);
   return job;
 }
 
-/** The record shown at `ms` into the clip. */
+// A parked car records nothing: a record further away than this is not of this picture.
+const STALE_MS = 3000;
+/** The record shown at `ms` into the clip; null where the car recorded none. */
 export function at(tel, ms) {
   if (!tel) return null;
   let lo = 0;
@@ -85,7 +90,7 @@ export function at(tel, ms) {
     if (tel.t[mid] <= ms) lo = mid;
     else hi = mid - 1;
   }
-  return tel.rec[lo];
+  return Math.abs(tel.t[lo] - ms) > STALE_MS ? null : tel.rec[lo];
 }
 
 /** Frame rate from the record times (median gap), for frame stepping. */

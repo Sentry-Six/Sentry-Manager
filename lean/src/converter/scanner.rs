@@ -172,6 +172,27 @@ fn vanished(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound
 }
 
+/// A folder this server may not open (not the source root): left out, as the footage scan
+/// does, and said once in the log.
+fn denied(e: &std::io::Error, dir: &Path) -> bool {
+    static SAID: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> = std::sync::Mutex::new(None);
+    if e.kind() != std::io::ErrorKind::PermissionDenied {
+        return false;
+    }
+    let mut g = SAID.lock().unwrap_or_else(|p| p.into_inner());
+    let said = g.get_or_insert_with(Default::default);
+    if said.len() < 4096 && said.insert(dir.to_path_buf()) {
+        super::service::log_line(format!("[CONVERTER] {} may not be read by this server, so it is left out ({e})", dir.display()));
+    }
+    true
+}
+
+/// Whether a clip's path below the source root goes through a folder the scans leave out
+/// (a NAS recycle bin or snapshot).
+pub fn in_system_folder(rel: &str) -> bool {
+    rel.rsplit_once('/').is_some_and(|(dirs, _)| dirs.split('/').any(crate::footage::should_skip_dir))
+}
+
 impl<'a> Walk<'a> {
     fn aborted(&self) -> bool {
         self.cancel.is_some_and(|c| c.load(AtOrd::SeqCst))
@@ -196,12 +217,16 @@ impl<'a> Walk<'a> {
     fn listed(&self, dir: &Path) -> CResult<Option<Vec<(String, fs::FileType)>>> {
         let entries = match self.list(dir) {
             Ok(e) => e,
-            Err(e) if vanished(&e) && dir != self.source_root => return Ok(None),
+            Err(e) if dir != self.source_root && (vanished(&e) || denied(&e, dir)) => return Ok(None),
             Err(e) => return Err(io_err(e)),
         };
         let mut named: Vec<(String, fs::FileType)> = Vec::new();
         for e in entries {
-            let t = e.file_type().map_err(io_err)?;
+            let t = match e.file_type() {
+                Ok(t) => t,
+                Err(x) if dir != self.source_root && denied(&x, dir) => return Ok(None),
+                Err(x) => return Err(io_err(x)),
+            };
             named.push((e.file_name().to_string_lossy().to_string(), t));
         }
         // (Array.prototype.sort is stable; equal group ranks keep the listing's order)
@@ -254,13 +279,17 @@ impl<'a> Walk<'a> {
                 continue;
             }
             if t.is_dir() {
+                // (a NAS recycle bin, snapshots, lost+found: the footage scan's own rule)
+                if crate::footage::should_skip_dir(&name) {
+                    continue;
+                }
                 let child_group = group.or_else(|| canonical_group(&name));
                 if child_group.is_some_and(|g| !self.included.contains(&g)) {
                     continue;
                 }
                 let real = match fs::canonicalize(&child) {
                     Ok(r) => r,
-                    Err(e) if vanished(&e) => continue,
+                    Err(e) if vanished(&e) || denied(&e, &child) => continue,
                     Err(e) => return Err(io_err(e)),
                 };
                 if !same_or_descendant(&self.source_real, &real) {
@@ -300,7 +329,7 @@ impl<'a> Walk<'a> {
             }) {
                 Ok(Some(st)) => st,
                 Ok(None) => continue,
-                Err(e) if vanished(&e) => continue,
+                Err(e) if vanished(&e) || (dir != self.source_root && denied(&e, dir)) => continue,
                 Err(e) => return Err(io_err(e)),
             };
             if !st.is_file() {
@@ -542,6 +571,44 @@ mod tests {
             assert_eq!(Value::Array(compared), theirs["compared"], "config {n}");
         }
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn recycle_bins_snapshots_and_folders_that_may_not_be_read_are_left_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = crate::converter::testutil::tempdir().unwrap();
+        let root = d.path().join("car");
+        let clip = "RecentClips/2026-10-20_07-44-14-front.mp4";
+        for dir in ["", "#recycle/", "@Recycle/", "#snapshot/daily/", "$RECYCLE.BIN/", "lost+found/", "private/"] {
+            let p = root.join(format!("{dir}{clip}"));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"x").unwrap();
+        }
+        let mode = |name: &str, m: u32| fs::set_permissions(root.join(name), fs::Permissions::from_mode(m)).unwrap();
+        let found = |root: &Path| {
+            let mut out = Vec::new();
+            let r = scan(&json!({ "sourceRoot": root }), None, None, &mut |c| {
+                out.push(c.value["relativePath"].as_str().unwrap().to_string());
+                true
+            });
+            r.map(|()| out)
+        };
+        assert_eq!(found(&root).unwrap(), [clip.to_string(), format!("private/{clip}")]);
+        // (root reads every folder: the rest only as another user)
+        if unsafe { libc::geteuid() } != 0 {
+            mode("lost+found", 0o000);
+            mode("#recycle", 0o000);
+            mode("private", 0o000);
+            assert_eq!(found(&root).unwrap(), [clip.to_string()], "one folder that may not be read does not end the scan");
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(found(&root).is_err(), "the source folder itself must be readable");
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            for n in ["lost+found", "#recycle", "private"] {
+                mode(n, 0o755);
+            }
+        }
+        assert!(in_system_folder(&format!("#recycle/{clip}")) && in_system_folder("#snapshot/daily/SentryClips/a/b.mp4"));
+        assert!(!in_system_folder(clip) && !in_system_folder("clip.mp4"));
     }
 
     #[test]

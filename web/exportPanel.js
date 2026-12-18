@@ -92,7 +92,13 @@ function wall(key, sec, h24) {
   return { date: `${t.getUTCFullYear()}-${two(t.getUTCMonth() + 1)}-${two(t.getUTCDate())}`, clock };
 }
 const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
-const len = (s) => (s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${Math.round(s)} s`);
+/** A length in words (rounded before it is split, so never "60 min" or "60 s"). */
+export function len(sec) {
+  const s = Math.round(sec);
+  const m = Math.round(s / 60);
+  if (s >= 3600) return `${Math.floor(m / 60)} h ${m % 60} min`;
+  return s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
+}
 const lenOf = (c) => (fin(c?.len) && c.len > 0 ? c.len : 60);
 
 const ACTIVE = ['waiting', 'running'];

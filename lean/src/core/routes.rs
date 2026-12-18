@@ -435,6 +435,12 @@ fn put_access(c: &mut Ctx) -> Result<Reply, HttpError> {
     let st = c.state.clone();
     let user = c.user().to_string();
     let before = st.access.get();
+    // (the list comes whole: one changed since the page was opened is never written over)
+    if let Some(was) = c.body.as_ref().and_then(|b| b.get("was")).and_then(|w| w.get("homeExtra")) {
+        if *was != before["home"]["extra"] {
+            return Err(HttpError::new(409, "The list of extra home addresses was changed since this page was opened, so nothing was saved. Open the page again to see it, then make your change."));
+        }
+    }
     let input = match c.body.as_ref() {
         Some(b) => match b.get("settings") {
             Some(s) if !s.is_null() => s.clone(),
@@ -821,6 +827,24 @@ mod tests {
         two_step(&st, "admin", true);
         rules(&st, json!({ "twoFactor": { "outside": false, "everyone": false } }));
         assert!(off("203.0.113.5").is_ok(), "no rule needs it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_older_page_never_undoes_another_admins_security_change() {
+        let (st, cookie, dir) = server("access-older-page");
+        let save = |body: Value| put_access(&mut from(&st, Some(&cookie), Method::PUT, "/api/security/access", body, "127.0.0.1"));
+        rules(&st, json!({ "homeOnly": { "adminChanges": true }, "home": { "extra": ["198.51.100.0/24"] } }));
+        // an older page sends only its own change
+        assert!(save(json!({ "settings": { "bans": { "banMinutes": 30 } } })).is_ok());
+        let now = st.access.get();
+        assert_eq!(json!([now["homeOnly"]["adminChanges"], now["bans"]["banMinutes"]]), json!([true, 30]));
+        // and its list only while it is still the one it started from
+        let list = |was: Value| save(json!({ "settings": { "home": { "extra": ["203.0.113.0/24"] } }, "was": { "homeExtra": was } }));
+        assert_eq!(list(json!([])).err().expect("refused").status, 409);
+        assert_eq!(st.access.get(), now, "nothing changed");
+        assert!(list(json!(["198.51.100.0/24"])).is_ok());
+        assert_eq!(st.access.get()["home"]["extra"], json!(["203.0.113.0/24"]));
         let _ = std::fs::remove_dir_all(dir);
     }
 

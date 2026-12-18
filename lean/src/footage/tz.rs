@@ -70,6 +70,13 @@ pub fn day_in_zone(ms: f64, name: &str) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// "YYYY-MM-DD_HH-MM-SS" of `ms` in the zone, as a clip is named (UTC for an unknown one).
+pub fn stamp_in_zone(ms: f64, name: &str) -> String {
+    let z = zone(name).unwrap_or(Zone::Fixed(Utc.fix()));
+    let (y, m, d, h, mi, s) = parts(ms, z);
+    format!("{y:04}-{m:02}-{d:02}_{h:02}-{mi:02}-{s:02}")
+}
+
 fn utc_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> f64 {
     let date = chrono::NaiveDate::from_ymd_opt(y, mo, 1).map(|f| f + chrono::Duration::days(d as i64 - 1));
     date.map_or(f64::NAN, |dt| (dt.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() * 1000 + (h as i64 * 3600 + mi as i64 * 60 + s as i64) * 1000) as f64)
@@ -104,6 +111,7 @@ mod tests {
         let ms = utc_ms(2025, 3, 1, 23, 30, 0);
         assert_eq!(day_in_zone(ms, "Europe/Berlin"), "2025-03-02");
         assert_eq!(day_in_zone(ms, "UTC"), "2025-03-01");
+        assert_eq!(stamp_in_zone(ms, "Europe/Berlin"), "2025-03-02_00-30-00");
         // the end of 2025-07-01 in Berlin (summer time, +2)
         assert_eq!(zoned_to_utc(2025, 7, 1, 23, 59, 59, "Europe/Berlin"), utc_ms(2025, 7, 1, 21, 59, 59));
     }

@@ -331,7 +331,7 @@ impl Can {
             let search = Arc::new(CanSearch::new(can_index_dir(&*ctx)));
             let w = me.clone();
             let w2 = me.clone();
-            let prune = Arc::new(CanPrune::new(
+            let mut prune = CanPrune::new(
                 ctx.clone(),
                 logs.clone(),
                 trust.clone(),
@@ -345,7 +345,10 @@ impl Can {
                         c.ctx.announce("can");
                     }
                 }),
-            ));
+            );
+            let w = me.clone();
+            prune.usb_waits = Box::new(move |vid| w.upgrade().is_some_and(|c| super::sentry_usb::archive_unfinished(c.usb.get(vid).as_ref())));
+            let prune = Arc::new(prune);
             let ix = index.clone();
             let w = me.clone();
             let mut sync = CanSync::new(

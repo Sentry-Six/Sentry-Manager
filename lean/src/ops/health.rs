@@ -102,13 +102,15 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
         let list = s.list();
         let newest = list.first();
         let age = newest.and_then(|n| n["at"].as_f64()).map(|at| (now_ms() as f64 - at) / 86_400_000.0);
+        let old = age.is_some_and(|a| a > 2.0);
+        let hint = if newest.is_none() || old { s.no_room().map(|w| format!("No snapshot can be made: {w}. Free some space on the disk the data folder is on.")) } else { None };
         out.push(check(
             "snapshots",
             "Data folder",
             "Daily database snapshot",
-            if newest.is_none() || age.is_some_and(|a| a > 2.0) { "warn" } else { "ok" },
+            if newest.is_none() || old { "warn" } else { "ok" },
             &newest.map_or("None yet: the first is made a minute after the app starts.".to_string(), |n| format!("Newest: {}", n["day"].as_str().unwrap_or(""))),
-            if newest.is_some() && age.is_some_and(|a| a > 2.0) { "Snapshots are not being made: check that the data folder can be written." } else { "" },
+            hint.as_deref().unwrap_or(if newest.is_some() && old { "Snapshots are not being made: check that the data folder can be written." } else { "" }),
         ));
     }
 

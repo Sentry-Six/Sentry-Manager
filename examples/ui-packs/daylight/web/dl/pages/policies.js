@@ -37,8 +37,8 @@ async function renderRetention(ctx) {
           <label class="field"><span>At what time</span><input class="input" type="time" name="runAt" value="${esc(policy.runAt || '03:30')}"><span class="hint">The server’s time</span></label>
           <label class="field"><span>Empty the Recycle Bin after</span><input class="input" type="number" inputmode="numeric" min="1" max="365" name="binDays" value="${esc(policy.binDays ?? '')}" placeholder="Never"><span class="hint">Days in the bin before it is deleted for good. Empty: only when you empty it.</span></label>
           <label class="field"><span>Keep the footage under</span><input class="input" type="number" inputmode="decimal" min="1" step="any" name="maxGB" value="${esc(policy.maxGB ?? '')}" placeholder="No limit"><span class="hint">GB. Past it, the oldest recordings move to the Recycle Bin (protected ones stay).</span></label></div>
-        <div class="note ${preview.recordings ? 'note-warn' : 'note-good'}">${icon(preview.recordings ? 'info' : 'checkCircle')}<span>${preview.recordings ? `With these rules, the next run moves <b>${plural(preview.recordings, 'recording')}</b> (${bytes(preview.bytes)}) to the Recycle Bin.` : 'With these rules, nothing would be moved right now.'}
-          ${policy.lastRunAt ? `<br><span class="muted small">Last run ${esc(when(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} kept`}.</span>` : ''}</span></div>
+        <div class="note ${preview.recordings || preview.known === false ? 'note-warn' : 'note-good'}">${icon(preview.recordings || preview.known === false ? 'info' : 'checkCircle')}<span>${preview.recordings ? `With these rules, the next run moves <b>${plural(preview.recordings, 'recording')}</b> (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage couldn’t be read yet, so we don’t know what would move.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these rules, nothing would be moved right now.'}
+          ${policy.lastTryAt && policy.lastResult?.error ? `<br><span class="small">The last try, ${esc(when(policy.lastTryAt))}, did not run: ${esc(policy.lastResult.error)}</span>` : policy.lastRunAt ? `<br><span class="muted small">Last run ${esc(when(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} kept`}.</span>` : policy.lastResult?.error ? `<br><span class="small">The last try did not run: ${esc(policy.lastResult.error)}</span>` : ''}</span></div>
         <div class="row"><button class="btn btn-primary" type="submit">Save rules</button><button class="btn" type="button" id="run">${icon('play')} Run now</button></div>
       </form></div>`;
     wire();
@@ -53,22 +53,26 @@ async function renderRetention(ctx) {
       maxGB: f.get('maxGB') ? Number(f.get('maxGB')) : null
     };
   };
-  const save = async () => {
-    const out = await api(`/api/vehicles/${enc(v.id)}/policy`, { method: 'PUT', body: read() });
+  const save = async (body = read()) => {
+    const out = await api(`/api/vehicles/${enc(v.id)}/policy`, { method: 'PUT', body });
     policy = out.policy;
     preview = out.preview;
   };
   const wire = () => {
     view.querySelector('#vehicle-pick')?.addEventListener('change', (e) => { setVehicle(e.target.value); ctx.rerender(); });
     view.querySelectorAll('select[name^="keep-"]').forEach((s) => {
+      let was = s.value;
       s.addEventListener('change', async () => {
-        if (s.value !== 'custom') return;
+        if (s.value !== 'custom') { was = s.value; return; }
         const { promptDialog } = await import('../core.js');
         const n = await promptDialog({ title: 'Keep for how many days?', label: 'Days (1 to 3650)', type: 'number', value: '45', ok: 'Use it' });
         const days = Math.round(Number(n));
-        const c = s.name.slice(5);
-        if (n !== null && days >= 1 && days <= 3650) policy.keepDays[c] = days;
-        draw();
+        // (only this list changes: nothing else typed in the form is lost; Cancel puts its choice back)
+        if (n !== null && days >= 1 && days <= 3650) {
+          was = String(days);
+          if (![...s.options].some((o) => o.value === was)) s.add(new Option(`Keep for ${days} days`, was), s.options[s.options.length - 1]);
+        }
+        s.value = was;
       });
     });
     view.querySelector('#pol').onsubmit = (e) => {
@@ -79,13 +83,16 @@ async function renderRetention(ctx) {
     };
     view.querySelector('#run').onclick = (e) => busy(e.currentTarget, async () => {
       try {
-        await save();
-        draw();
+        // (counted for the form as it is; nothing is saved before the yes)
+        const wanted = read();
+        const would = await api(`/api/vehicles/${enc(v.id)}/policy/preview`, { body: wanted });
         // (a run with nothing to move still empties the Recycle Bin of old items, when set to)
-        const bin = Number(policy.binDays) || 0;
-        if (!preview.recordings && !bin) return toast('Nothing needs moving right now.');
-        if (!(await confirmDialog({ title: 'Run the rules now?', body: `${preview.recordings ? `<p>${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}`, ok: 'Run now', danger: bin > 0 }))) return undefined;
-        const out = await api(`/api/vehicles/${enc(v.id)}/policy/run`, { body: {} });
+        const bin = Number(would.policy.binDays) || 0;
+        if (would.preview.known === false) return toast('The footage couldn’t be read yet, so nothing can be moved.', { kind: 'bad' });
+        if (!would.preview.recordings && !bin) return toast('Nothing needs moving right now.');
+        if (!(await confirmDialog({ title: 'Run the rules now?', body: `${would.preview.recordings ? `<p>${plural(would.preview.recordings, 'recording')} (${bytes(would.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>The rules are also saved as they are on the page.</p>`, ok: 'Run now', danger: bin > 0 }))) return undefined;
+        await save(wanted);
+        const out = await api(`/api/vehicles/${enc(v.id)}/policy/run`, { body: { expect: policy } });
         toast(ranText(out.moved?.length, bin), { kind: 'good' });
         ({ policy, preview } = await api(`/api/vehicles/${enc(v.id)}/policy`));
         draw();

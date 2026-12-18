@@ -4,6 +4,7 @@ import { healthSummary } from '../status.js';
 import { plural, dayKey, dayLabel, timeLabel, size, ago } from '../format.js';
 import * as datepicker from './datepicker.js';
 import { icon } from '../icons.js';
+import { footageCheckText } from '/web/health.js';
 async function renderPage(el, ctx) {
   const { api, confirmDialog, confirmPassword, toast } = ctx.scope;
   const admin = (await api('/api/auth/me')).role === 'admin';
@@ -38,7 +39,7 @@ async function renderPage(el, ctx) {
         rows
           .map(
             ({ v, r }) =>
-              `<section class="card"><div class="row"><h3 class="grow">${esc(v.name)}</h3>${admin ? `<button data-check="${esc(v.id)}" ${r.running ? 'disabled' : ''}>${r.running ? 'Checking…' : r.checked ? 'Check again' : 'Check now'}</button>` : ''}</div><p>${r.running ? `${r.done} of ${plural(r.total, 'file')} checked` : r.checked ? `${r.checked} of ${plural(r.files, 'file')} checked · ${plural((r.problems?.length || 0) + (r.more || 0), 'problem')}` : 'Not checked yet.'}</p>${(
+              `<section class="card"><div class="row"><h3 class="grow">${esc(v.name)}</h3>${admin ? `<button data-check="${esc(v.id)}" ${r.running ? 'disabled' : ''}>${r.running ? 'Checking…' : r.checked ? 'Check again' : 'Check now'}</button>` : ''}</div><p>${r.running ? `${r.done} of ${plural(r.total, 'file')} checked` : esc(footageCheckText(r))}</p>${(
                 r.problems || []
               )
                 .slice(0, 100)
@@ -48,7 +49,7 @@ async function renderPage(el, ctx) {
                 )
                 .join(
                   '',
-                )}${admin && r.more ? '<a href="/api/support-bundle">Download all results in a support bundle</a>' : ''}</section>`,
+                )}${admin && (r.problems?.length || 0) + (r.more || 0) > 100 ? '<a href="/api/support-bundle" download>Download all results in a support bundle</a>' : ''}</section>`,
           )
           .join('');
       if (rows.some((x) => x.r.running))
@@ -138,7 +139,7 @@ async function renderPage(el, ctx) {
         b &&
         (await confirmDialog({
           title: 'Restore this backup?',
-          body: '<p>Changes since then (accounts, settings, stars) are lost. Footage is not touched. The app will restart.</p>',
+          body: '<p>Changes since then (accounts, settings, stars) are lost. Cleanup rules are turned off: check them afterwards, then turn them on again. Footage is not touched. The app will restart.</p>',
           ok: 'Restore and restart',
           danger: true,
         }))

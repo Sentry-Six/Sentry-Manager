@@ -22,6 +22,7 @@ const PHASES = [
 const WHY = {
   REPLACEMENT_CONFIRMATION_REQUIRED: 'Tick the box to confirm replacing the originals.',
   REPLACEMENT_UNAVAILABLE: 'Replacing originals is not possible on this share.',
+  SOURCE_READ_ONLY: 'This vehicle\'s folder is read-only for this server, so its originals cannot be replaced. Give the server write access to it, or use a separate folder.',
   PATH_NOT_ALLOWED: 'That folder is outside the vehicle shares and the output folders.',
   PATH_OVERLAP: 'The destination cannot be inside the source, or the other way round.',
   PATH_UNAVAILABLE: 'That folder cannot be reached right now.',
@@ -42,6 +43,9 @@ const WHY = {
   TIMEOUT: 'The server took too long to answer.'
 };
 const why = (e) => (e?.code === 'DEVICE_UNSUPPORTED' && e.details ? `${e.details.device} cannot encode ${String(e.details.codec).toUpperCase()}. Set it to 0 or choose the other codec.` : WHY[e?.code] || `Converter: ${e?.code || 'failed'}`);
+// a refused read is not "the engine is off"
+const NOT_SHOWN = 'Only an admin can see the Encoder, and from outside only when the rules in Settings → Security allow it.';
+const readProblem = (err) => (/only watch|home network/i.test(String(err?.code || '')) ? NOT_SHOWN : err?.code === 'CONVERTER_STARTING' ? 'The converter is starting…' : 'What converts could not be read. Trying again when the server answers.');
 const must = (r) => {
   if (r?.ok) return r.value;
   throw Object.assign(new Error(why(r?.error)), { code: r?.error?.code });
@@ -52,6 +56,7 @@ const TACH = [60, 120, 240, 480, 960, 1920, 3840];
 export default {
   async mount(el, { params, status }) {
     let snap = null;
+    let problem = ''; // why what converts cannot be shown
     let live = null;
     let enc = null;
     let price = null;
@@ -155,7 +160,7 @@ export default {
       if (i.state === 'queued') return [snap?.state === 'discovering' ? 'found' : 'waiting', ''];
       if (i.state === 'completed' && i.offTarget) return [`kept off target · ${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`, 'org'];
       if (i.state === 'completed') return [i.kind === 'asset' || i.eligibleVideo === false ? 'copied' : 'done', 'grn'];
-      if (i.state === 'failed') return [`failed ${i.resultCode || i.failure?.code || ''}`, 'red'];
+      if (i.state === 'failed') return [`failed ${resultText(i.resultCode || i.failure?.code)}`, 'red'];
       if (i.state === 'skipped') return [`skipped${i.resultCode ? `: ${resultText(i.resultCode)}` : ''}`, ''];
       return [i.state, ''];
     }
@@ -163,11 +168,11 @@ export default {
     // ---------- header ----------
     function drawHead() {
       const s = snap;
-      const name = s?.state || 'idle';
+      const name = s?.state || (problem ? 'not shown' : 'idle');
       setHtml($('#e-state'), pill(name.replace('_', ' '), TONE[name] || ''));
       bus.emit('converter-state', s?.state || null);
       const jc = jobCar();
-      $('#e-sub').textContent = s ? `${jc?.name || s.config?.sourceRoot || ''} → ${String(s.config?.codec || '').toUpperCase()} · ${s.config?.outputMode === 'replace' ? 'replacing originals' : `copies in ${s.config?.destinationRoot}`} · verify ${s.config?.verifyMode || 'full'}${s.config?.autoConvert ? ' · automatic' : ''} · started ${stampFull(s.createdAt)} · job ${s.id.slice(0, 8)}` : 'The engine is off. Fill in the tune-up sheet to start a conversion.';
+      $('#e-sub').textContent = s ? `${jc?.name || s.config?.sourceRoot || ''} → ${String(s.config?.codec || '').toUpperCase()} · ${s.config?.outputMode === 'replace' ? 'replacing originals' : `copies in ${s.config?.destinationRoot}`} · verify ${s.config?.verifyMode || 'full'}${s.config?.autoConvert ? ' · automatic' : ''} · started ${stampFull(s.createdAt)} · job ${s.id.slice(0, 8)}` : problem || 'The engine is off. Fill in the tune-up sheet to start a conversion.';
       const a = [];
       const c = tally();
       if (s && RUNNING.has(s.state)) a.push(`<button class="btn" type="button" data-job="pause">${ico('pause')}Pause</button>`);
@@ -212,9 +217,9 @@ export default {
         tachMax = want;
         $('#e-tach').innerHTML = dial({ max: tachMax, majors: 6, label: 'Throughput', unit: 'fps', red: 0.85, fmt: (x) => (tachMax >= 1000 ? `${(x / 1000).toFixed(1)}k` : String(Math.round(x))), cls: 'tach' });
       }
-      setDial($('#e-tach'), fps, fps ? fixed(fps, 0) : '0', RUNNING.has(s?.state) ? 'frames / s' : 'engine off');
+      setDial($('#e-tach'), fps, fps ? fixed(fps, 0) : '0', RUNNING.has(s?.state) ? 'frames / s' : !s && problem ? 'not shown' : 'engine off');
       const done = c ? c.done : 0;
-      setRing(el, c?.total ? done / c.total : 0, c ? `${done}/${c.total}` : '0/0', c?.total ? `${pc((done / c.total) * 100)}${s?.discoveryComplete === false ? ' · still finding clips' : ''}` : 'no job');
+      setRing(el, c?.total ? done / c.total : 0, c ? `${done}/${c.total}` : '0/0', c?.total ? `${pc((done / c.total) * 100)}${s?.discoveryComplete === false ? ' · still finding clips' : ''}` : problem ? 'not shown' : 'no job');
       const elapsed = s ? ((RUNNING.has(s.state) ? Date.now() : s.updatedAt) - s.createdAt) : null;
       const left = c ? c.total - done : 0;
       const per = done > 0 && elapsed ? elapsed / done : null;
@@ -228,7 +233,7 @@ export default {
       $('#e-read').innerHTML = [
         r('Speed', h(thr ? perSec(thr) : '—'), 'source read per second'),
         r('Time left', h(eta ? span(eta) : '—'), elapsed ? `running ${span(elapsed)}` : 'not running'),
-        r('Saved', h(size(s?.counters?.savedBytes)), srcB ? `${pc((1 - outB / srcB) * 100, 1)} smaller` : '—', 'grn'),
+        r(s?.config?.outputMode === 'separate' ? 'Copies smaller by' : 'Saved', h(size(s?.counters?.savedBytes)), srcB ? `${pc((1 - outB / srcB) * 100, 1)} smaller` : '—', 'grn'),
         r('Failed', c ? String(c.failed) : '—', c?.failed ? 'originals kept' : 'none', c?.failed ? 'red' : ''),
         r('Lanes', `${live?.encodingNow ?? enc?.workers?.length ?? 0}<span class="faint">/${conc}</span>`, `${live?.waitingOnNode || 0} clips waiting on nodes`),
         r('Fuel used', h(enc?.run && ok(enc.run.wh) ? wh(enc.run.wh) : '—'), [enc?.run && ok(enc.run.cost) ? cash(enc.run.cost, cur) : enc?.run?.avgW ? `avg ${watt(enc.run.avgW)}` : 'not measured', enc?.run?.nodeWh > 0 ? `${wh(enc.run.nodeWh)} on nodes` : ''].filter(Boolean).join(' · ')),
@@ -237,7 +242,7 @@ export default {
           [`this ${ok(power.totalW) ? Math.round(power.totalW) : '—'}`, ...power.nodes.map((n) => `${n.name} ${n.online && ok(n.totalW) ? Math.round(n.totalW) : n.online ? '?' : 'off'}`)].join(' · '))] : [])
       ].join('');
       el.querySelector('.dyno').classList.toggle('revving', RUNNING.has(s?.state));
-      status(s ? `${(s.state || '').replace('_', ' ')} · lap ${done}/${c?.total ?? 0}` : 'engine off');
+      status(s ? `${(s.state || '').replace('_', ' ')} · lap ${done}/${c?.total ?? 0}` : problem ? 'not shown' : 'engine off');
     }
 
     // ---------- cylinders (lanes) ----------
@@ -333,7 +338,7 @@ export default {
           const [l, tone] = itemLabel(i);
           const saved = i.outputBytes && i.sourceBytes && i.kind === 'video' ? (1 - i.outputBytes / i.sourceBytes) * 100 : null;
           return `<tr><td data-label="Clip" class="mono small wrap-any">${h(String(i.relativePath || '').split('/').slice(-2).join('/'))}</td><td data-label="Group" class="small">${h(String(i.group || '').replace('Clips', ''))}</td><td data-label="Camera" class="small">${h(i.camera || i.assetType || '')}</td><td data-label="State">${pill(l, tone)}${whyBox(i)}</td><td data-label="In" class="r num">${size(i.sourceBytes)}</td><td data-label="Out" class="r num">${i.outputBytes ? size(i.outputBytes) : '—'}</td><td data-label="Saved" class="r num">${saved === null ? '—' : pc(saved, 1)}</td><td data-label="Tries" class="r num">${i.attempts ?? 0}</td></tr>`;
-        }).join('') || `<tr><td colspan="8" class="dim">${snap ? 'No clip matches.' : 'No conversion yet.'}</td></tr>`}</tbody>`;
+        }).join('') || `<tr><td colspan="8" class="dim">${snap ? 'No clip matches.' : problem ? h(problem) : 'No conversion yet.'}</td></tr>`}</tbody>`;
     }
     onSegs(el, 'ist', (x) => { flt.state = x; drawItems(); });
     $('#e-iq').addEventListener('input', debounce((e) => { flt.q = e.target.value; drawItems(); }, 120));
@@ -548,7 +553,7 @@ export default {
       const wm = !w ? 'none' : w.follow === 'off-peak' ? 'offpeak' : 'hours';
       const as = auto.status || {};
       const last = as.sources?.[src] || {};
-      const line = as.checking ? 'checking for new clips…' : as.activeJobId ? `converting ${as.activeSource === src ? 'this vehicle' : 'another vehicle'}` : as.pausedForWindow ? 'waiting for the time window' : last.error ? `last check failed: ${last.error}` : Number.isSafeInteger(last.lastNewFiles) ? `${last.lastNewFiles} new clips at ${stampFull(last.lastCheckAt)}` : '';
+      const line = as.checking ? 'checking for new clips…' : as.activeJobId ? `converting ${as.activeSource === src ? 'this vehicle' : 'another vehicle'}` : as.pausedForWindow ? 'waiting for the time window' : last.error ? `last check failed: ${WHY[last.error] || last.error}` : Number.isSafeInteger(last.lastNewFiles) ? `${last.lastNewFiles} new clips at ${stampFull(last.lastCheckAt)}` : '';
       const whyNow = () => { const now = auto?.settings || {}; return now.enabled && (now.configs || []).some((c) => c.sourceRoot === src) ? autoWhy(auto, src, nameOfRoot) : ''; };
       readWhy = whyNow;
       const why = whyNow();
@@ -662,7 +667,7 @@ export default {
     }
     async function refresh() {
       const r = await call('getCurrent');
-      if (r.ok) { if (r.value) take(r.value, true); else snap = null; } else if (r.error?.code === 'CONVERTER_STARTING') $('#e-sub').textContent = 'The converter is starting…';
+      if (r.ok) { if (r.value) take(r.value, true); else snap = null; problem = ''; } else problem = readProblem(r.error);
       drawAll();
     }
     function connect() {
@@ -707,6 +712,8 @@ export default {
           power = s.power || null;
           // a safety net for a missed live event: re-read the job now and then
           if (snap && ACTIVE.has(snap.state) && ++ticks % 3 === 0) await refresh();
+          // (the job could not be read before: asked again)
+          else if (problem && problem !== NOT_SHOWN) await refresh();
           drawAll();
         } catch { /* keep the last */ }
       }
@@ -759,6 +766,8 @@ export default {
       onKey(e) {
         if (e.key === '+' || e.key === '=') { bump(1); return true; }
         if (e.key === '-' || e.key === '_') { bump(-1); return true; }
+        // (Space on a focused button or tick box is that control's own key)
+        if (e.key === ' ' && e.target.closest?.('button, a[href], summary, input, [role=button], [role=switch], [role=tab]')) return false;
         if (e.key === ' ' && snap && ACTIVE.has(snap.state)) { jobAct(RUNNING.has(snap.state) ? 'pause' : 'resume'); return true; }
         return false;
       }

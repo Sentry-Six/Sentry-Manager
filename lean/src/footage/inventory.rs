@@ -8,7 +8,7 @@ use crate::footage::{self, Kind};
 use crate::scanner::{FileEntry, FileList};
 use std::sync::Arc;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const SESSION_GAP_S: i64 = 90;
 
@@ -128,6 +128,17 @@ impl Recording {
         self.clip_at.iter().map(|&i| self.list[i as usize].rel.as_str())
     }
 
+    /// When its newest clip reached the share (ms): its birth time, else ctime, else mtime.
+    pub fn arrived_ms(&self) -> f64 {
+        self.clip_at
+            .iter()
+            .map(|&i| {
+                let f = &self.list[i as usize];
+                [f.birthtime_ms, f.ctime_ms, f.mtime_ms].into_iter().find(|t| *t > 0.0).unwrap_or(0.0)
+            })
+            .fold(0.0, f64::max)
+    }
+
     /// the first file, sorted by rel, named event.json (any case)
     pub fn event_json(&self) -> Option<&str> {
         self.event_json_at.map(|i| self.list[i as usize].rel.as_str())
@@ -226,7 +237,9 @@ pub fn build_recordings(files: &Arc<FileList>, vehicle: &str) -> Vec<Recording> 
     for (n, f) in files.iter().enumerate() {
         let n = n as u32;
         let dir = dirname(&f.rel);
-        if f.event_id.is_some() && (f.typ == "SentryClips" || f.typ == "SavedClips") {
+        // (a light scan keeps what an older version made of a renamed event folder's clips: no
+        // event; they belong to the folder's event all the same)
+        if (f.typ == "SentryClips" || f.typ == "SavedClips") && (f.event_id.is_some() || footage::event_stamp(basename(dir), true).is_some()) {
             let i = *ev_at.entry(dir).or_insert_with(|| {
                 events.push((dir, Vec::new()));
                 events.len() - 1
@@ -241,7 +254,11 @@ pub fn build_recordings(files: &Arc<FileList>, vehicle: &str) -> Vec<Recording> 
         }
     }
     let mut out = Vec::new();
-    for (dir, list) in &events {
+    for (dir, list) in &mut events {
+        // (the event's id is read from the first file: one that has it goes first)
+        if let Some(i) = list.iter().position(|&n| files[n as usize].event_id.is_some()).filter(|&i| i > 0) {
+            list[..=i].rotate_right(1);
+        }
         finish(&mut out, files, vehicle, format!("event:{dir}"), dir, list, footage::ts_from(basename(dir)));
     }
     for (dir, entries) in &mut loose {
@@ -444,6 +461,39 @@ pub fn mark_protected(recs: &mut [Recording], protected: &std::collections::Hash
     }
 }
 
+/// The protected paths that no longer name a file because the vehicle's folder was set a level up
+/// or down (here, or in what is mounted there), each with the files that are it now: the same path
+/// with folders added or taken off the front. Only when nothing is left in the first folder of the
+/// old path: a clip that merely went has others around it.
+pub fn moved_protection(protected: &HashSet<String>, files: &FileList) -> Vec<(String, Vec<String>)> {
+    fn top(rel: &str) -> &str {
+        rel.split_once('/').map_or("", |(t, _)| t)
+    }
+    let mut gone: Vec<&String> = protected.iter().filter(|r| !files.contains_key(r)).collect();
+    if gone.is_empty() || files.is_empty() {
+        return Vec::new();
+    }
+    let tops: HashSet<&str> = files.iter().map(|f| top(&f.rel)).collect();
+    gone.retain(|r| !tops.contains(top(r)));
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    let names: HashSet<&str> = gone.iter().map(|r| basename(r)).collect();
+    let mut by: HashMap<&str, Vec<&str>> = HashMap::new();
+    for f in files.iter() {
+        let name = basename(&f.rel);
+        if names.contains(name) {
+            by.entry(name).or_default().push(f.rel.as_str());
+        }
+    }
+    gone.into_iter()
+        .filter_map(|old| {
+            let now: Vec<String> = by.get(basename(old))?.iter().filter(|n| n.ends_with(&format!("/{old}")) || old.ends_with(&format!("/{n}"))).map(|n| n.to_string()).collect();
+            (!now.is_empty()).then(|| (old.clone(), now))
+        })
+        .collect()
+}
+
 /// inventory.js arrivedClips: the clips that reached the share since `since_ms` (their birth
 /// time, else ctime): (sentry, dashcam).
 pub fn arrived_clips(files: &[FileEntry], since_ms: f64) -> (usize, usize) {
@@ -469,6 +519,18 @@ mod codec_tests {
     }
 
     #[test]
+    fn protection_follows_a_folder_set_a_level_up_or_down() {
+        let kept = |rels: &[&str]| rels.iter().map(|r| r.to_string()).collect::<HashSet<String>>();
+        let (deep, flat) = ("TeslaCam/SavedClips/e/a.mp4", "SavedClips/e/a.mp4");
+        assert_eq!(moved_protection(&kept(&[deep]), &list(&[flat, "RecentClips/b.mp4"])), [(deep.to_string(), vec![flat.to_string()])]);
+        assert_eq!(moved_protection(&kept(&[flat]), &list(&[deep, "TeslaCam/RecentClips/b.mp4"])), [(flat.to_string(), vec![deep.to_string()])]);
+        assert!(moved_protection(&kept(&[deep]), &list(&[deep])).is_empty(), "where it was");
+        assert!(moved_protection(&kept(&[deep]), &list(&["backup/TeslaCam/SavedClips/e/a.mp4", "TeslaCam/RecentClips/b.mp4"])).is_empty(), "gone, its folder not");
+        assert!(moved_protection(&kept(&[deep]), &list(&["SavedClips/other/a.mp4"])).is_empty(), "another clip of that name");
+        assert!(moved_protection(&kept(&[deep]), &list(&[])).is_empty());
+    }
+
+    #[test]
     fn codecs_keep_not_read_read_and_named_apart() {
         let l = list(&["a.mp4", "b.mp4", "c.mp4", "d.mp4"]);
         let c = Codecs::new(l.clone(), [("a.mp4".to_string(), Some("h265".to_string())), ("b.mp4".into(), None), ("c.mp4".into(), Some("h264".into())), ("gone.mp4".into(), Some("av1".into())), ("d.mp4".into(), Some("h265".into()))]);
@@ -482,6 +544,37 @@ mod codec_tests {
         let moved = c.remap(list(&["d.mp4", "x.mp4", "a.mp4"]));
         assert_eq!((moved.get("a.mp4"), moved.get("d.mp4"), moved.get("x.mp4"), moved.get("b.mp4")), (Some(Some("h265")), Some(Some("h265")), None, None));
         assert_eq!(Codecs::default().get("a.mp4"), None);
+    }
+
+    #[test]
+    fn a_renamed_event_folder_is_one_event_with_all_its_files() {
+        let dir = "TeslaCam/SavedClips/2026-11-03_10-12-40 parking lot hit";
+        // (a gap of minutes between its clips)
+        let rels = [format!("{dir}/2026-11-03_10-02-40-front.mp4"), format!("{dir}/2026-11-03_10-11-40-front.mp4"), format!("{dir}/event.json"), format!("{dir}/thumb.png")];
+        // (kept: the clips as an older version's scan had them, with no event)
+        for kept in [false, true] {
+            let files: Vec<FileEntry> = rels
+                .iter()
+                .map(|rel| {
+                    let c = crate::footage::classify(rel).unwrap();
+                    let event_id = if kept && c.kind == Kind::Clip { None } else { c.event_id };
+                    FileEntry { rel: rel.into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-03".into(), camera: c.camera, event_id }
+                })
+                .collect();
+            let recs = build_recordings(&Arc::new(FileList::from(files)), "v1");
+            assert_eq!(recs.len(), 1, "kept {kept}");
+            let r = &recs[0];
+            assert_eq!((r.category, r.event_id.as_deref(), r.event_at.as_deref()), ("Saved", Some("2026-11-03_10-12-40"), Some("2026-11-03 10:12:40")));
+            assert_eq!((r.files().len(), r.clip_count, r.folder.as_str()), (4, 2, dir));
+            assert_eq!(r.front_rel.as_deref(), Some(rels[0].as_str()));
+            assert!(r.event_json().is_some() && r.thumb_rel.is_some());
+        }
+        // a normal event folder's id is what it always was
+        let normal = "TeslaCam/SavedClips/2026-11-03_10-12-40";
+        let rel = format!("{normal}/2026-11-03_10-11-40-front.mp4");
+        let c = crate::footage::classify(&rel).unwrap();
+        let f = FileEntry { rel: (&rel).into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-03".into(), camera: c.camera, event_id: c.event_id };
+        assert_eq!(build_recordings(&Arc::new(FileList::from(vec![f])), "v1")[0].id, hash_id(&format!("v1|event:{normal}")));
     }
 
     #[test]

@@ -48,16 +48,17 @@ const TABLES = { 'unsafe-owned-path': UNSAFE_OWNED_PATH, 'source-changed': SOURC
 const NO_DETAIL = {
     'out-of-memory': 'The server ran out of memory while encoding this clip, so Linux stopped the encode. It was tried again 3 times, and fewer clips now encode at once on the CPU. Retry failed runs it again; if it keeps happening, lower Clips at once or give the server more memory.',
     'encoder-killed': 'Something outside the app stopped the encode (it was killed). It was tried again 3 times. Retry failed runs it again.',
+    'source-read-only': 'This server cannot write to the clip\'s folder, so its original could not be replaced and was kept as it is. Give the server write access to the folder, then use Retry failed, or convert to a separate folder.',
 };
 
-const RESULT = { 'already-in-destination': 'already at the destination', 'already-converted': 'already converted' };
+const RESULT = { 'already-in-destination': 'already at the destination', 'already-converted': 'already converted', 'system-folder': 'in a system folder (a NAS recycle bin, for example)', 'source-read-only': 'its folder is read-only' };
 
 /** A clip's result code (why it was skipped) in plain words. */
 export const resultText = (code) => (Object.hasOwn(RESULT, code) ? RESULT[code] : String(code || '').replace(/[_-]+/g, ' '));
 
 /**
  * The plain words for a failed clip, or null when its failure carries no
- * detail (but for out-of-memory and encoder-killed, which need none). `detail` is the check's own words (empty for a reason not known).
+ * detail (but for out-of-memory, encoder-killed and source-read-only, which need none). `detail` is the check's own words (empty for a reason not known).
  * @returns {{ plain: string, detail: string } | null}
  */
 export function clipFailureWhy(failure) {

@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 
 pub const KEEP: usize = 7;
 
+/// Room a copy needs beside the database's own size.
+const SPARE: f64 = 64.0 * 1024.0 * 1024.0;
+/// Daily copies that always stay when room is made for a new one.
+const ALWAYS: usize = 2;
+
 /// A snapshot's name as (day, time): the time (HHMMSS, UTC) only for one made by hand
 /// beside the day's own, else "".
 fn snapshot_parts(name: &str) -> Option<(&str, &str)> {
@@ -29,13 +34,47 @@ fn snapshot_day(name: &str) -> Option<&str> {
     snapshot_parts(name).map(|(day, _)| day)
 }
 
-/// Before the database is opened: put a snapshot chosen for restoring in place.
+/// Why a restored cleanup policy is off (its last result, which the Policies pages show).
+const HELD: &str = "Cleanup was turned off because the database was restored from a snapshot. Check the rule, then turn it on again.";
+
+/// Turn off the cleanup policies in a snapshot about to be restored: their rules and the protected
+/// clips are of an earlier day, and one that runs a minute after the start could move footage, or
+/// empty the Recycle Bin of it, before anyone has looked. How many were on.
+fn hold_policies(file: &Path) -> rusqlite::Result<usize> {
+    let mut db = rusqlite::Connection::open(file)?;
+    let tx = db.transaction()?;
+    let mut held = 0;
+    if tx.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'settings'", [], |r| r.get::<_, i64>(0))? > 0 {
+        let rows: Vec<(String, String)> = {
+            let mut q = tx.prepare("SELECT key, value FROM settings WHERE key LIKE 'policy:%'")?;
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        for (key, text) in rows {
+            let Ok(Value::Object(mut policy)) = serde_json::from_str::<Value>(&text) else { continue };
+            if policy.get("enabled").is_none_or(|e| e.is_null() || *e == Value::Bool(false)) {
+                continue;
+            }
+            policy.insert("enabled".into(), json!(false));
+            policy.insert("lastResult".into(), json!({ "error": HELD }));
+            tx.execute("UPDATE settings SET value = ? WHERE key = ?", [Value::Object(policy).to_string(), key])?;
+            held += 1;
+        }
+    }
+    tx.commit()?;
+    db.close().map_err(|(_, e)| e)?;
+    Ok(held)
+}
+
+/// Before the database is opened: put a snapshot chosen for restoring in place, its cleanup
+/// policies turned off (one whose policies cannot be is not restored: the database stays as it is).
 /// Returns whether one was (the caller logs the warning line).
 pub fn apply_pending_restore(db_file: &Path) -> std::io::Result<bool> {
     let pending = PathBuf::from(format!("{}.restore", db_file.display()));
     if !pending.exists() {
         return Ok(false);
     }
+    hold_policies(&pending).map_err(|e| std::io::Error::other(format!("its cleanup policies could not be turned off, so it was not restored: {e}")))?;
     for ext in ["", "-wal", "-shm"] {
         let _ = fs::rename(format!("{}{ext}", db_file.display()), format!("{}.before-restore{ext}", db_file.display()));
     }
@@ -46,7 +85,7 @@ pub fn apply_pending_restore(db_file: &Path) -> std::io::Result<bool> {
 /// The warning apply_pending_restore's caller logs.
 pub fn restored_line(db_file: &Path) -> String {
     format!(
-        "Database restored from a snapshot; the one it replaced is kept as {}.before-restore",
+        "Database restored from a snapshot, with its cleanup policies turned off; the one it replaced is kept as {}.before-restore",
         db_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     )
 }
@@ -95,9 +134,47 @@ impl Snapshots {
             .collect()
     }
 
+    /// The oldest daily copies that must go for a new one to fit on a disk with `free` bytes left
+    /// (none when it fits), or why none can be made: removing them all but two would not be enough.
+    /// Those made by hand are never among them.
+    pub fn room(&self, free: Option<f64>) -> Result<Vec<String>, String> {
+        let size = |ext: &str| fs::metadata(format!("{}{ext}", self.db_file.display())).map_or(0.0, |m| m.len() as f64);
+        let need = size("") + size("-wal") + SPARE;
+        let Some(free) = free.filter(|f| *f < need) else { return Ok(Vec::new()) };
+        let daily: Vec<(String, f64)> = self
+            .list()
+            .iter()
+            .filter_map(|x| Some((x["name"].as_str()?.to_string(), x["bytes"].as_f64().unwrap_or(0.0))))
+            .filter(|(n, _)| snapshot_parts(n).is_some_and(|(_, time)| time.is_empty()))
+            .collect();
+        let (mut have, mut out) = (free, Vec::new());
+        for (name, bytes) in daily.into_iter().skip(ALWAYS).rev() {
+            if have >= need {
+                break;
+            }
+            have += bytes;
+            out.push(name);
+        }
+        if have < need {
+            let mb = |b: f64| (b / (1024.0 * 1024.0)).ceil() as i64;
+            return Err(format!("not enough free space for a snapshot ({} MB needed, {} MB free)", mb(need), mb(free)));
+        }
+        Ok(out)
+    }
+
+    /// Why no snapshot can be made now for want of space.
+    pub fn no_room(&self) -> Option<String> {
+        self.room(super::sys::disk_space(&self.dir).map(|s| s.free)).err()
+    }
+
     /// Today's snapshot (UTC day, as toISOString), unless there is one already; with `force` (made
     /// by hand) it is then kept beside that one, never in its place.
     pub fn take(&self, vacuum_into: &dyn Fn(&str) -> Result<(), String>, today: &str, force: bool) -> Result<Option<String>, String> {
+        self.take_with(vacuum_into, today, force, &|| super::sys::disk_space(&self.dir).map(|s| s.free))
+    }
+
+    /// `take` with the free space given by `free` (tests: a full disk).
+    fn take_with(&self, vacuum_into: &dyn Fn(&str) -> Result<(), String>, today: &str, force: bool, free: &dyn Fn() -> Option<f64>) -> Result<Option<String>, String> {
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let mut name = format!("manager-{today}.db");
         let mut file = self.dir.join(&name);
@@ -120,6 +197,10 @@ impl Snapshots {
         }
         let tmp = self.dir.join(format!(".{name}.{pid}.tmp"));
         let _ = fs::remove_file(&tmp);
+        // (a copy that would not fit is not begun: it would fill the disk for everything else)
+        for old in self.room(free())? {
+            fs::remove_file(self.dir.join(old)).map_err(|e| e.to_string())?;
+        }
         // A failed VACUUM INTO (a full disk) leaves its partial target behind.
         if let Err(e) = vacuum_into(&tmp.to_string_lossy()) {
             let _ = fs::remove_file(&tmp);
@@ -212,6 +293,38 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_cleanup_policy_is_off_until_someone_turns_it_on() {
+        let dir = std::env::temp_dir().join(format!("lean-snap-policy-{}-{}", std::process::id(), store::now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("manager.db");
+        let db = Connection::open(&db_file).unwrap();
+        db.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        store::ensure_schema(&db).unwrap();
+        let on = json!({ "enabled": true, "runAt": "00:00", "keepDays": { "Recent": 30 }, "binDays": 7, "lastRunAt": 5, "lastResult": { "moved": 1 } });
+        let off = json!({ "enabled": false, "binDays": 7, "lastResult": { "moved": 2 } });
+        store::set(&db, "policy:car", &on).unwrap();
+        store::set(&db, "policy:van", &off).unwrap();
+        let snaps = Snapshots { db_file: db_file.clone(), dir: dir.join("snapshots"), keep: KEEP };
+        snaps.take(&vac(&db), "2026-11-01", false).unwrap();
+        snaps.prepare_restore("manager-2026-11-01.db").unwrap();
+        drop(db);
+        assert!(apply_pending_restore(&db_file).unwrap());
+        let db = Connection::open(&db_file).unwrap();
+        let car = store::get(&db, "policy:car").unwrap().unwrap();
+        assert_eq!((&car["enabled"], &car["binDays"], &car["keepDays"]["Recent"], &car["lastRunAt"], &car["lastResult"]["error"]), (&json!(false), &json!(7), &json!(30), &json!(5), &json!(HELD)));
+        assert_eq!(store::get(&db, "policy:van").unwrap(), Some(off));
+        // (the snapshot itself is as it was)
+        let kept = Connection::open(snaps.dir.join("manager-2026-11-01.db")).unwrap();
+        assert_eq!(store::get(&kept, "policy:car").unwrap(), Some(on));
+        // one that cannot be read replaces nothing
+        fs::write(dir.join("manager.db.restore"), vec![b'x'; 4096]).unwrap();
+        assert!(apply_pending_restore(&db_file).is_err());
+        assert_eq!(store::get(&db, "policy:van").unwrap().unwrap()["binDays"], 7);
+        drop((db, kept));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn one_made_by_hand_never_replaces_the_days_own_and_never_pushes_out_daily_ones() {
         let dir = std::env::temp_dir().join(format!("lean-snap-hand-{}-{}", std::process::id(), store::now_ms()));
         fs::create_dir_all(&dir).unwrap();
@@ -251,6 +364,34 @@ mod tests {
         drop(db);
         // a partial one is cleared as a daily one is
         assert!(stale_tmp(".manager-2026-11-07-101112.db.1.tmp", 2));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_nearly_full_disk_drops_the_oldest_daily_copy_or_begins_none() {
+        let dir = std::env::temp_dir().join(format!("lean-snap-room-{}-{}", std::process::id(), store::now_ms()));
+        fs::create_dir_all(dir.join("snapshots")).unwrap();
+        let snaps = Snapshots { db_file: dir.join("manager.db"), dir: dir.join("snapshots"), keep: KEEP };
+        fs::write(&snaps.db_file, vec![0u8; 1000]).unwrap();
+        for d in 1..=7 {
+            fs::write(snaps.dir.join(format!("manager-2026-11-0{d}.db")), vec![0u8; 1000]).unwrap();
+        }
+        let by_hand = snaps.dir.join("manager-2026-11-01-101112.db");
+        fs::write(&by_hand, vec![0u8; 1000]).unwrap();
+        let copy = |t: &str| fs::write(t, b"copy").map_err(|e| e.to_string());
+        let has = |d: u32| snaps.dir.join(format!("manager-2026-11-{d:02}.db")).exists();
+        // one copy short: the oldest goes, the new one is made
+        assert!(snaps.take_with(&copy, "2026-11-08", false, &|| Some(SPARE + 500.0)).unwrap().is_some());
+        assert!(!has(1) && has(2) && has(8) && by_hand.exists());
+        // room for none, whatever goes: nothing is removed and nothing written
+        let never = |_: &str| -> Result<(), String> { panic!("not begun") };
+        let why = snaps.take_with(&never, "2026-11-09", false, &|| Some(0.0)).unwrap_err();
+        assert!(why.contains("not enough free space") && why.contains("0 MB free"), "{why}");
+        assert!((2..=8).all(has) && by_hand.exists());
+        // the newest two stay when all the others must go
+        assert_eq!(snaps.room(Some(SPARE - 3500.0)).unwrap().len(), 5);
+        assert!(snaps.room(Some(SPARE - 4500.0)).is_err());
+        assert!(snaps.room(None).unwrap().is_empty() && snaps.room(Some(SPARE * 2.0)).unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 

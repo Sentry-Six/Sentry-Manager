@@ -27,4 +27,5 @@ test('Check now says what keeps clips from converting', async () => {
   assert.match(autoWhy(auto({}, false), ROOT), /is off/);
   assert.match(autoWhy(auto(), '/cars/b'), /off for this vehicle/);
   assert.equal(checkedNow(auto({ sources: { [ROOT]: { error: 'EACCES' } } }), ROOT), 'The check did not work: EACCES');
+  assert.match(checkedNow(auto({ sources: { [ROOT]: { error: 'SOURCE_READ_ONLY' } } }), ROOT), /folder is read-only for this server/);
 });

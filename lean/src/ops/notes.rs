@@ -35,6 +35,11 @@ const VEHICLE_CHECKS: [&str; 4] = ["health:share-", "health:write-", "health:spa
 /// { key: level } of the dismissed alerts whose condition still holds (the settings table).
 const DISMISSED: &str = "notify-dismissed";
 
+/// { notification id: when } of what a watch-only account read: its own, never the admins'.
+fn read_key(user: &str) -> String {
+    format!("notify-read:{user}")
+}
+
 fn is_condition(key: &str) -> bool {
     CONDITIONS.iter().any(|p| key.starts_with(p))
 }
@@ -200,16 +205,50 @@ impl Notes {
         store::list(&self.ctx.read_db(), open, 200, vehicle)
     }
 
+    /// What a watch-only account read is noted for that account alone: an admin still sees it as new.
+    pub fn mark_read_for(&self, user: &str, ids: &[f64]) -> DbResult<()> {
+        {
+            let db = self.ctx.db();
+            let mut mine = store::get_or(&db, &read_key(user), json!({}))?.as_object().cloned().unwrap_or_default();
+            // (only those still listed are kept, so it never grows)
+            let listed: Vec<String> = store::list(&db, false, 200, None)?.iter().map(|n| n["id"].to_string()).collect();
+            mine.retain(|id, _| listed.contains(id));
+            for id in ids.iter().filter(|x| x.is_finite()).map(|x| (*x as i64).to_string()).filter(|id| listed.contains(id)) {
+                mine.entry(id).or_insert_with(|| json!(store::now_ms()));
+            }
+            store::set(&db, &read_key(user), &Value::Object(mine))?;
+        }
+        self.ctx.announce("notifications");
+        Ok(())
+    }
+
+    /// `list` for a watch-only account: what it read itself is read too.
+    pub fn list_for(&self, user: &str, open: bool, vehicle: Option<&str>) -> DbResult<Vec<Value>> {
+        let mut out = self.list(open, vehicle)?;
+        let mine = store::get_or(&self.ctx.read_db(), &read_key(user), json!({}))?;
+        for n in &mut out {
+            let at = mine[n["id"].to_string().as_str()].clone();
+            if n["readAt"].is_null() && !at.is_null() {
+                n["readAt"] = at;
+            }
+        }
+        Ok(out)
+    }
+
     /// GET and PUT /api/notification-rules
     pub fn rules(&self) -> DbResult<Value> {
         let m = muted(&*self.ctx)?;
         Ok(json!({ "rules": NOTIFY_KINDS.iter().map(|k| json!({ "kind": k, "on": !m.iter().any(|x| x == k) })).collect::<Vec<_>>() }))
     }
 
-    /// The kinds turned off are those sent as `false`; returns the muted list.
+    /// The kinds sent as true or false are turned on or off, the others stay as they are (a page
+    /// opened earlier never undoes another one's change); returns the muted list.
     pub fn set_rules(&self, body: &Value) -> DbResult<Vec<String>> {
-        let muted: Vec<String> = NOTIFY_KINDS.iter().filter(|k| body["rules"][**k] == Value::Bool(false)).map(|k| k.to_string()).collect();
-        store::set(&self.ctx.db(), "notify-muted", &json!(muted))?;
+        let db = self.ctx.db();
+        let was = store::get_or(&db, "notify-muted", json!([]))?;
+        let was_off = |k: &str| was.as_array().is_some_and(|a| a.iter().any(|x| x == k));
+        let muted: Vec<String> = NOTIFY_KINDS.iter().filter(|k| body["rules"][**k].as_bool().map_or_else(|| was_off(**k), |on| !on)).map(|k| k.to_string()).collect();
+        store::set(&db, "notify-muted", &json!(muted))?;
         Ok(muted)
     }
 
@@ -337,6 +376,18 @@ mod tests {
         assert!(notes.raise(&Note::new("share", "info", "x")).unwrap().is_some());
         assert_eq!(notes.list(false, None).unwrap().len(), 1);
         assert!(ctx.announced().contains(&"notifications".to_string()));
+    }
+
+    #[test]
+    fn a_rule_not_sent_stays_as_it_is() {
+        let notes = Notes::new(FakeCtx::new());
+        notes.set_rules(&json!({ "rules": { "update": false } })).unwrap();
+        assert_eq!(notes.set_rules(&json!({ "rules": { "storage": false } })).unwrap(), ["storage", "update"]);
+        assert_eq!(notes.set_rules(&json!({ "rules": { "update": true } })).unwrap(), ["storage"]);
+        assert_eq!(notes.set_rules(&json!({ "rules": { "update": "no" } })).unwrap(), ["storage"]);
+        // every kind sent (an older page): as before
+        let all: Map<String, Value> = NOTIFY_KINDS.iter().map(|k| (k.to_string(), json!(*k != "share"))).collect();
+        assert_eq!(notes.set_rules(&json!({ "rules": all })).unwrap(), ["share"]);
     }
 
     #[test]

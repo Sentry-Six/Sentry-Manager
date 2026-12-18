@@ -13,7 +13,7 @@ use super::ctx::{Level, NodesCtx};
 use super::pin::{accept_authority, Pin};
 use super::{base64url, hmac_hex, is_local_device, jnum, normalize_code, pair_text, peer_str, peer_text, random_bytes, safe_int, same_hex, NodeError};
 use crate::converter::contracts::{node_device_of, node_key_of};
-use crate::ops::node_power::{clean_report, NodeRow};
+use crate::ops::node_power::{clean_report, last_known, NodeRow};
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
@@ -793,7 +793,9 @@ impl Nodes {
             let p = self.0.powers.lock().unwrap().get(&id).cloned();
             let power = match p {
                 Some((at, power)) if online && t - at <= POWER_STALE_MS => power,
-                _ => Value::Null,
+                // (asleep or off: the energy it used today and this week stays counted)
+                Some((at, power)) => last_known(&power, at, t),
+                None => Value::Null,
             };
             json!({ "id": id, "name": node["name"], "online": online, "power": power })
         }).collect()

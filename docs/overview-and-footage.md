@@ -137,7 +137,8 @@ rest, so a clip the Encoder skipped or could not convert is easy to find.
   even a *Show car data* button). Every interface's own telemetry and
   on-video overlay stay.
 - **Find clips at a place** (the pin on the map, every interface pack):
-  tap a spot and every clip recorded within 150 m of it is listed, any day
+  tap a spot and every clip recorded within 150 m of it is listed (a saved
+  place: within its own radius), any day
   and any vehicle, newest first; picking one opens it at that moment. Only
   clips with GPS that the speed index has read are found.
 
@@ -237,10 +238,12 @@ is still down after 10 minutes.
 A page in every interface: every Sentry and Saved event of the car as a pin
 where it happened (red Sentry, green Saved, from the event.json the car
 writes), the newest listed with why the car saved it (*Something moved near
-the car*, *Saved with the horn*…) and the street. Tap one to play it.
+the car*, *Saved with the horn*…) and the street. Tap one to play it. The
+newest 1,000 events are loaded first; with more, the line above the map says
+how many there are and *Show older* adds the next 1,000.
 
-**Tagged by place**: a Sentry or Saved event within 200 m of a saved place
-gets its name (*at Home*, *at Work*) on the Footage cards and on the Map,
+**Tagged by place**: a Sentry or Saved event within a saved place's radius
+(200 m unless you set another) gets its name (*at Home*, *at Work*) on the Footage cards and on the Map,
 where *Where:* shows only the events at one place, or elsewhere. Footage
 search finds them by the place's name too (the interface packs).
 

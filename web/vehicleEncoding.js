@@ -31,6 +31,7 @@
     INVALID_CONCURRENCY: 'Clips at once: a number from 1 to 64.',
     INVALID_LANES: 'The saved devices are not valid any more: set them again in the Encoder.',
     INVALID_AUTO_WINDOW: 'The time window needs a start and an end that differ.',
+    SOURCE_READ_ONLY: 'This vehicle’s folder is read-only for this server, so its originals can’t be replaced. Give the server write access to it, or choose a separate folder.',
     SOURCE_UNAVAILABLE: 'The vehicle’s footage can’t be reached right now (is the share connected?).',
     AUTO_UNAVAILABLE: 'The Encoder is still starting. Try again in a moment.',
     CONVERTER_STARTING: 'The Encoder is still starting. Try again in a moment.',
@@ -128,6 +129,13 @@
     return saved ? { config: saved, automatic: false } : null;
   }
   const folderOf = (v) => v.studioRoot || v.root;
+  /** Saved settings of folders no vehicle uses: [{ config, automatic }]. */
+  function unusedFolders(state, cars) {
+    // (inside a vehicle's folder it may be its own, found at another depth while its share was away)
+    const inside = (folder) => (cars || []).some((v) => [v.root, v.studioRoot].some((r) => r && (folder === r || folder.startsWith(`${String(r).replace(/\/+$/, '')}/`))));
+    return [...(state?.settings?.configs || []).map((config) => ({ config, automatic: true })), ...(state?.saved || []).map((config) => ({ config, automatic: false }))]
+      .filter((e) => !inside(String(e.config.sourceRoot || '')));
+  }
 
   // ---------- the server ----------
 
@@ -175,6 +183,15 @@
       out = await send('setAuto', { enabled: others > 0, ...shared(state.settings, schedule), removeSource: folder });
     }
     return send('saveVehicle', { config });
+  }
+
+  /** Forget a folder's settings, its automatic conversion turned off first. */
+  async function remove({ state, folder, invoke: send = invoke }) {
+    if (savedFor(state, folder)?.automatic) {
+      const others = (state.settings.configs || []).filter((c) => c.sourceRoot !== folder).length;
+      await send('setAuto', { enabled: others > 0, ...shared(state.settings), removeSource: folder });
+    }
+    return send('forgetVehicle', { forgetSource: folder });
   }
 
   function defaults(folder, replaceOk) {
@@ -265,6 +282,13 @@
         : `<p class="ve-empty">Not set up yet — uses the Encoder’s settings when you start a run.</p>
           <div class="ve-actions"><button type="button" class="${k.primary}" data-ve-edit="${esc(v.id)}">Set up</button></div>`;
       return `<section class="${k.card} ve-card" data-ve-car="${esc(v.id)}"><div class="ve-head"><h2>${esc(v.name)}</h2>${tag}</div>${body}</section>`;
+    }
+
+    // settings left behind by a folder no vehicle uses (any more)
+    function unusedCard({ config, automatic }) {
+      return `<section class="${k.card} ve-card"><div class="ve-head"><h2>${esc(config.sourceRoot)}</h2><span class="ve-tag${automatic ? ' on' : ''}">${automatic ? 'Automatic on' : 'Saved · automatic off'}</span></div>
+        <p class="ve-empty">No vehicle uses this folder. ${esc(summary(config))}</p>
+        <div class="ve-actions"><button type="button" class="${k.btn}" data-ve-unused="${esc(config.sourceRoot)}">Remove</button></div></section>`;
     }
 
     function editor(v, entry) {
@@ -371,7 +395,8 @@
     function draw() {
       if (dead) return;
       const intro = opts.intro === false ? '' : `<p class="${k.muted}" style="margin:0">What each vehicle converts with. A vehicle with automatic conversion on uses these for its automatic runs; in the Encoder, “Load these” fills the form with them for a run you start.${opts.encoderHref ? ` <a href="${esc(opts.encoderHref)}">Open the Encoder</a>` : ''}</p>`;
-      el.innerHTML = `<div class="ve">${intro}${cars.length ? `<div class="ve-cards">${cars.map(card).join('')}</div>` : `<p class="ve-empty">Add a vehicle in Settings first.</p>`}</div>`;
+      const unused = unusedFolders(state, cars);
+      el.innerHTML = `<div class="ve">${intro}${cars.length ? `<div class="ve-cards">${cars.map(card).join('')}</div>` : `<p class="ve-empty">Add a vehicle in Settings first.</p>`}${unused.length ? `<div class="ve-cards">${unused.map(unusedCard).join('')}</div>` : ''}</div>`;
       const form = el.querySelector('[data-ve-form]');
       if (form) {
         sync(form);
@@ -472,6 +497,16 @@
         el.querySelector(`[data-ve-${t.dataset.veUp ? 'up' : 'down'}="${move}"]:not([disabled])`)?.focus();
         return;
       }
+      if (t.dataset.veUnused) {
+        const folder = t.dataset.veUnused;
+        if (!(await confirmFn(`Remove the encoding settings of ${folder}? New clips there are no longer converted. Its footage is not touched.`))) return;
+        t.disabled = true;
+        try {
+          state = await remove({ state, folder, invoke: send });
+          draw();
+        } catch (err) { t.disabled = false; toast(errorText(err), true); }
+        return;
+      }
       if (t.dataset.veForget) {
         const v = cars.find((x) => x.id === t.dataset.veForget);
         if (!v || !(await confirmFn(`Forget ${v.name}’s saved encoding settings? The Encoder’s own settings are not changed.`))) return;
@@ -537,7 +572,7 @@
     };
   }
 
-  const api = { formFields, describe, summary, savedFor, save, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
+  const api = { formFields, describe, summary, savedFor, unusedFolders, save, remove, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
   root.SentryVehicleEncoding = api;
   if (typeof module === 'object' && module && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

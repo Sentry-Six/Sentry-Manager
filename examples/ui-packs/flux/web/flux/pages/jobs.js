@@ -43,7 +43,7 @@ export default {
         ${rows.map((j) => `<tr><td><b>${esc(j.title)}</b><div class="faint small mono">${esc(j.type)} · #${esc(j.id)}</div></td>
           <td>${j.status === 'running' ? `<span class="chip cyan"><i class="spin" aria-hidden="true"></i>running</span>` : chip(j.status, TONE[j.status] || '')}</td>
           <td class="small wrap">${esc(j.detail || '')}${downloads[j.id] ? `<div>${downloads[j.id]}</div>` : ''}</td><td class="num small nowrap">${esc(isoish(j.startedAt))}</td>
-          <td class="r num">${j.status === 'interrupted' ? '—' : j.finishedAt ? dur(j.finishedAt - j.startedAt) : dur(Date.now() - j.startedAt)}</td>
+          <td class="r num">${j.status === 'interrupted' ? '—' : j.finishedAt ? dur(j.tookMs ?? j.finishedAt - j.startedAt) : dur(Date.now() - j.startedAt)}</td>
           ${withEnergy ? `<td class="r num small">${fin(j.energy?.wh) ? `${energy(j.energy.wh)}${fin(j.energy.avgW) ? ` · ${watts(j.energy.avgW)}` : ''}${fin(j.energy.cost) ? ` · ${money(j.energy.cost, cur)}` : ''}` : ''}</td>` : ''}</tr>`).join('') || `<tr><td colspan="6">${empty(list.length ? 'No job matches.' : 'No jobs yet. Scans, conversions, Recycle Bin moves and policy runs show up here.')}</td></tr>`}</tbody>`;
       $('#jobs-clear').disabled = !list.some((j) => j.status !== 'running');
     }

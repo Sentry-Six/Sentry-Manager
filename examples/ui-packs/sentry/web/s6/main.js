@@ -262,6 +262,8 @@ function onChanged(topics) {
       })
       // a live update the server could not answer: the next one tries again
       .catch((e) => offline(e) || toast(e.message, true));
+  // (the Recycle Bin page reads its list again)
+  else if (topics.includes('bin')) window.dispatchEvent(new CustomEvent('s6:changed', { detail: topics }));
 }
 let eventsRetry = 1000;
 // The server keeps no replay: after every reconnect (the browser's own or the
@@ -271,7 +273,7 @@ function connectEvents() {
   const events = new EventSource('/api/events');
   events.addEventListener('open', () => {
     eventsRetry = 1000;
-    if (eventsOpened) onChanged(['inventory', 'notifications', 'vehicles']);
+    if (eventsOpened) onChanged(['inventory', 'notifications', 'vehicles', 'bin']);
     eventsOpened = true;
   });
   events.addEventListener('error', () => {

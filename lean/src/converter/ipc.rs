@@ -903,6 +903,7 @@ impl Bridge {
             "start" => {
                 let config = validate_start_config(p, &replacement)?;
                 self.not_during_a_benchmark()?;
+                self.not_on_a_read_only_folder(&config)?;
                 self.check_lane_encoders(&config)?;
                 Ok(json!({ "jobId": safe_job_id(Some(&json!(self.service.start(&config)?)))? }))
             }
@@ -1068,6 +1069,15 @@ impl Bridge {
         Ok(())
     }
 
+    /// Originals in a folder this server cannot write are not converted to be replaced: every
+    /// clip would fail at its save, after the whole encode.
+    fn not_on_a_read_only_folder(&self, config: &Value) -> R<()> {
+        if config["outputMode"] == "replace" && self.ctx.source_read_only(config["sourceRoot"].as_str().unwrap_or("")) {
+            return fail(super::staging::READ_ONLY);
+        }
+        Ok(())
+    }
+
     /// checkLaneEncoders(config, devices): a lane on a GPU that cannot encode the codec is refused
     fn check_lane_encoders(&self, config: &Value) -> R<()> {
         let Some(lanes) = config["lanes"].as_array() else { return Ok(()) };
@@ -1176,6 +1186,7 @@ impl Bridge {
         if enabled && config.is_null() && !m.contains_key("removeSource") {
             return fail("AUTO_CONFIG_REQUIRED");
         }
+        self.not_on_a_read_only_folder(&config)?;
         let mut next = json!({ "enabled": enabled, "intervalMinutes": m["intervalMinutes"], "window": window, "holdManual": m.get("holdManual") == Some(&json!(true)), "keepRunning": m["keepRunning"], "openAtLogin": m["openAtLogin"], "config": config });
         if let Some(r) = m.get("removeSource") {
             next["removeSource"] = r.clone();
@@ -1332,6 +1343,47 @@ mod tests {
     }
 
     struct Guard(std::path::PathBuf);
+
+    /// Guard, with every folder read-only
+    struct ReadOnly(Guard);
+
+    impl ConverterCtx for ReadOnly {
+        fn data_path(&self) -> std::path::PathBuf {
+            self.0.data_path()
+        }
+        fn temp_path(&self) -> std::path::PathBuf {
+            self.0.temp_path()
+        }
+        fn resolve_path(&self, p: &str, must_exist: bool) -> Option<String> {
+            self.0.resolve_path(p, must_exist)
+        }
+        fn source_read_only(&self, _root: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn replacing_originals_in_a_read_only_folder_is_refused_before_any_encode() {
+        let base = std::env::temp_dir().join(format!("lean-read-only-{}", std::process::id()));
+        for d in ["allowed/src", "allowed/out"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let caps = capabilities(&json!({ "separatePublication": "native-atomic", "ownershipCleanup": "atomic-expected-ownership", "replacement": "available" }));
+        let service = Arc::new(Fake::default());
+        let bridge = Bridge::new(service.clone(), Arc::new(ReadOnly(Guard(base.clone()))), caps);
+        let mut config = json!({
+            "sourceRoot": base.join("allowed/src"), "destinationRoot": null, "codec": "h265", "profileId": "balanced", "networkMode": "direct",
+            "outputMode": "replace", "includedGroups": ["RecentClips"], "replacementConfirmed": true, "concurrency": 1
+        });
+        assert_eq!(bridge.invoke("start", Some(config.clone()), None), json!({ "ok": false, "error": { "code": "SOURCE_READ_ONLY", "retryable": false } }));
+        assert!(service.0.lock().unwrap().1.is_empty(), "no job was made");
+        // copies to another folder need no write beside the originals
+        config["outputMode"] = json!("separate");
+        config["destinationRoot"] = json!(base.join("allowed/out"));
+        config["replacementConfirmed"] = json!(false);
+        assert_eq!(bridge.invoke("start", Some(config), None)["ok"], true);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     impl ConverterCtx for Guard {
         fn data_path(&self) -> std::path::PathBuf {

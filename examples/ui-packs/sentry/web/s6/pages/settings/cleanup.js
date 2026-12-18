@@ -20,8 +20,8 @@ async function renderPage(page, ctx) {
         <div class="form" style="margin-top:16px"><label class="field">Run at (server time)<input class="input" type="time" name="runAt" value="${esc(policy.runAt)}"></label>
           <label class="field">Empty the Recycle Bin after (days)<input class="input" type="number" min="1" max="365" name="binDays" value="${esc(policy.binDays ?? '')}" placeholder="never: you empty it"></label>
           <label class="field">Keep the footage under (GB)<input class="input" type="number" min="1" step="any" name="maxGB" value="${esc(policy.maxGB ?? '')}" placeholder="no limit"></label></div>
-        <div class="note${preview.recordings ? ' amber' : ''}">${preview.recordings ? `With these settings, the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : 'With these settings, nothing would be moved right now.'}
-          ${policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${Number(policy.lastResult?.moved ?? 0).toLocaleString()} moved, ${Number(policy.lastResult?.skipped ?? 0).toLocaleString()} skipped`}.` : ''}</div>
+        <div class="note${preview.recordings ? ' amber' : ''}">${preview.recordings ? `With these settings, the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage could not be read yet, so what would move is not known.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these settings, nothing would be moved right now.'}
+          ${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${when(policy.lastTryAt)}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${Number(policy.lastResult?.moved ?? 0).toLocaleString()} moved, ${Number(policy.lastResult?.skipped ?? 0).toLocaleString()} skipped`}.` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : ''}</div>
         <div class="form-actions"><button class="btn" type="button" id="pol-run">Run now</button><button class="btn solid" type="submit">Save policy</button></div>
       </form></div>`;
   page.innerHTML = html;
@@ -59,23 +59,22 @@ async function renderPage(page, ctx) {
     const flow = scope(read, { signal: ctx.scope.signal });
     running = flow;
     try {
-      await flow.api(`/api/vehicles/${v.id}/policy`, {
-        method: 'PUT',
-        body: read(),
-      });
-      const p = await flow.api(`/api/vehicles/${v.id}/policy`);
-      const saved = p.policy;
-      if (!saved) throw new Error('Could not read the saved policy. Try again.');
-      if (!p.preview.recordings && !saved.binDays) return toast('Nothing to move right now.');
+      // (counted for the form as it is; nothing is saved before the yes)
+      const body = read();
+      const p = await flow.api(`/api/vehicles/${v.id}/policy/preview`, { body });
+      const wanted = p.policy;
+      if (p.preview.known === false) return toast('The footage could not be read yet, so nothing can be moved.', true);
+      if (!p.preview.recordings && !wanted.binDays) return toast('Nothing to move right now.');
       if (
         !(await flow.confirmDialog({
           title: 'Run the policy now?',
-          body: `<p>${plural(p.preview.recordings, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>${saved.binDays ? '<p>Items already in the Recycle Bin older than ' + esc(saved.binDays) + ' days will be deleted for good. This cannot be undone.</p>' : ''}`,
+          body: `<p>${plural(p.preview.recordings, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>${wanted.binDays ? '<p>Items already in the Recycle Bin older than ' + esc(wanted.binDays) + ' days will be deleted for good. This cannot be undone.</p>' : ''}<p>The policy is also saved as it is on the page.</p>`,
           ok: 'Run now',
-          danger: !!saved.binDays,
+          danger: !!wanted.binDays,
         }))
       )
         return;
+      const { policy: saved } = await flow.api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body });
       const out = await flow.api(`/api/vehicles/${v.id}/policy/run`, { body: { expect: saved } });
       toast(`${plural(out.moved.length, 'recording')} moved to the Recycle Bin.`);
       if (ctx.alive()) render();

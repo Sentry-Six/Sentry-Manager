@@ -106,9 +106,11 @@ async function renderPage(el, ctx) {
         d.updateAvailable
           ? 'Update available'
           : d.enabled
-            ? d.latest
-              ? 'Up to date'
-              : 'Not checked'
+            ? d.error
+              ? 'Check failed'
+              : d.latest
+                ? 'Up to date'
+                : 'Not checked'
             : 'Source build',
     ],
     security: ['/api/security', (d) => (d.https ? 'HTTPS' : 'HTTP')],
@@ -282,15 +284,18 @@ async function renderPage(el, ctx) {
           )
           .join('') +
         '</div>';
-      box.onchange = act(async () => {
-        await api('/api/notification-rules', {
+      box.onchange = act(async (e) => {
+        const { rule } = e.target.dataset;
+        if (!rule) return;
+        // only the one changed: this page may be older than another one's changes
+        const now = await api('/api/notification-rules', {
           method: 'PUT',
-          body: {
-            rules: Object.fromEntries(
-              [...box.querySelectorAll('[data-rule]')].map((e) => [e.dataset.rule, e.checked]),
-            ),
-          },
+          body: { rules: { [rule]: e.target.checked } },
         });
+        for (const r of now.rules || []) {
+          const tick = box.querySelector(`[data-rule="${r.kind}"]`);
+          if (tick) tick.checked = r.on;
+        }
         toast('Notification preferences saved.');
       });
     } else if (key === 'advanced') {

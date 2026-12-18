@@ -457,11 +457,12 @@ function buildViewerMap(container, opts = {}) {
       container.insertAdjacentHTML('beforeend', `<div class="vm-hint" role="status">Tap a place on the map to find clips recorded there${places.length ? `<span class="vm-chips">${places.map((p, i) => `<button type="button" data-place="${i}">${esc(p.name)}</button>`).join('')}</span>` : ''}</div>`);
       container.querySelector('.vm-hint').addEventListener('click', (e) => {
         const b = e.target.closest('[data-place]');
-        if (b) { const p = places[Number(b.dataset.place)]; if (p) findAt(p.lat, p.lon, p.name); }
+        if (b) { const p = places[Number(b.dataset.place)]; if (p) findAt(p.lat, p.lon, p.name, p.radius || 200); }
       });
     }
   }
-  async function findAt(lat, lon, placeLabel = null) {
+  // a tapped spot: 150 m around it; a saved place: its own radius, as its events are tagged
+  async function findAt(lat, lon, placeLabel = null, radius = 150) {
     setPicking(false);
     closePlaces(); // one search at a time: the last one asked for is shown
     spot = htmlMarker(map, [lat, lon], { html: '<div class="vm-spot"></div>' });
@@ -487,7 +488,7 @@ function buildViewerMap(container, opts = {}) {
     const mine = panel;
     let data;
     try {
-      const r = await fetch(`/api/places/near?lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&radius=150`, { credentials: 'same-origin' });
+      const r = await fetch(`/api/places/near?lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&radius=${radius}`, { credentials: 'same-origin' });
       data = await r.json();
       if (!r.ok) throw new Error(data.error || 'The search failed.');
     } catch (err) {

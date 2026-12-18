@@ -52,6 +52,8 @@ export const ERROR_WORDS = {
   REPLACEMENT_CONFIRMATION_REQUIRED: 'Tick the box to confirm that the originals may be replaced.',
   REPLACEMENT_UNAVAILABLE:
     'Replacing originals isn’t possible on this storage. Make copies instead.',
+  SOURCE_READ_ONLY:
+    'This vehicle’s folder is read-only for this server, so its originals can’t be replaced. Give the server write access to it, or make copies instead.',
   PATH_NOT_ALLOWED: 'That folder is outside the vehicle footage and the output folders.',
   PATH_OVERLAP: 'The copies can’t go inside the footage folder itself. Pick another folder.',
   PATH_UNAVAILABLE: 'That folder can’t be reached right now.',

@@ -389,6 +389,7 @@ export default {
         const on = e.target.checked;
         shown.forEach((r) => toggle(r.id, on));
         drawTable();
+        $('#fo-all')?.focus({ preventScroll: true });
         return;
       }
       const tr = e.target.closest('tr[data-id]');
@@ -407,6 +408,8 @@ export default {
         } else toggle(r.id, e.target.checked);
         f.anchor = f.cursor;
         drawTable();
+        // (the table was drawn again: the focus stays on this row's tick box)
+        rowOf(f.cursor)?.querySelector('input[type=checkbox]')?.focus({ preventScroll: true });
         return;
       }
       if (e.target.closest('td.thumbc, td')) {
@@ -533,6 +536,8 @@ export default {
         const r = shown[f.cursor];
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') { shown.forEach((x) => f.selected.add(x.id)); drawTable(); return true; }
         if (e.ctrlKey || e.metaKey || e.altKey) return false;
+        // (Space and Enter on a focused button, tick box or day are that control's own keys)
+        if ((e.key === ' ' || e.key === 'Enter') && (e.defaultPrevented || e.target.closest?.('button, a[href], summary, input, [role=button], [data-day]'))) return false;
         switch (e.key) {
           case 'j': case 'ArrowDown': moveCursor(f.cursor + 1, e.shiftKey); return true;
           case 'k': case 'ArrowUp': moveCursor(f.cursor - 1, e.shiftKey); return true;

@@ -137,6 +137,17 @@ pub fn open_key(db: &Connection, id: f64) -> DbResult<Option<(String, String)>> 
     Ok(row.and_then(|(k, l)| k.map(|k| (k, l))))
 }
 
+/// The title of notification `id` while it is open.
+pub fn open_title(db: &Connection, id: f64) -> DbResult<Option<String>> {
+    let id: Option<f64> = if id.is_finite() { Some(id) } else { None };
+    Ok(one(db.query_row("SELECT title FROM notifications WHERE id = ? AND resolved_at IS NULL", [id], |r| r.get(0)))?)
+}
+
+/// Whether `user` is a watch-only account (as core's accounts keep its role).
+pub fn watch_only(db: &Connection, user: &str) -> DbResult<bool> {
+    Ok(get(db, &format!("account:{user}"))?.is_some_and(|a| a["role"] == "viewer"))
+}
+
 /// The keys of the open notifications that start with `prefix`.
 pub fn open_keys(db: &Connection, prefix: &str) -> DbResult<Vec<String>> {
     let mut st = db.prepare("SELECT dedupe_key FROM notifications WHERE resolved_at IS NULL AND substr(dedupe_key, 1, length(?1)) = ?1")?;

@@ -34,7 +34,10 @@ same checks as a run you start, including the confirmation for replacing
 originals; settings can be saved with automatic conversion off, and turning
 it off keeps them. In the Encoder, the picked vehicle's saved settings show
 in one line ("Model 3 saved settings: H.265 · Balanced · Replace · Quick")
-with *Load these*, which fills the form only when you click it.
+with *Load these*, which fills the form only when you click it. When a
+vehicle gets a new footage folder, its settings go with it, unless the new
+folder already has its own. Settings of a folder no vehicle uses show below
+the vehicles, with *Remove*.
 
 - **Telemetry is always kept.** Tesla stores speed, GPS, gear, Autopilot and
   more in every video frame. The converter copies that into the H.265 or AV1
@@ -80,8 +83,9 @@ with *Load these*, which fills the form only when you click it.
   and "Wait to save" is the wait for those renames.
 - **Separate destination**, if you pick it: the originals stay and the
   converted copies go to a folder you choose (under `/data/converted` or a
-  vehicle's share). If the share cannot guarantee a safe replacement, this
-  is the only option offered. Run it again and the clips already at the
+  vehicle's share). A vehicle whose folder is read-only for this server can
+  only be converted this way: replacing its originals is refused at the
+  start. Run it again and the clips already at the
   destination are skipped; nothing there is ever overwritten.
 - **Time remaining covers every clip.** The scan finds the whole archive
   (up to 50,000 clips per job) while the first clips convert; until it

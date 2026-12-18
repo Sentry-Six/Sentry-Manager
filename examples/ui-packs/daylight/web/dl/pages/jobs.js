@@ -39,7 +39,7 @@ export async function render(ctx) {
       const [word, tone] = STATUS[j.status] || [j.status, 'grey'];
       const vname = state.vehicles.length > 1 && j.vehicleId ? vehicleById(j.vehicleId)?.name : '';
       return `<li class="list-item"><div class="grow"><div class="row-between"><b>${esc(j.title)}</b>${chip(word, tone, j.status === 'running' ? 'bolt' : j.status === 'done' ? 'check' : '')}</div>
-        <p class="muted small" style="margin-top:4px">${esc(TYPE[j.type] || j.type)}${vname ? ` · ${esc(vname)}` : ''} · started ${esc(when(j.startedAt))}${j.finishedAt && j.status !== 'interrupted' ? ` · took ${duration(j.finishedAt - j.startedAt)}` : ''}</p>
+        <p class="muted small" style="margin-top:4px">${esc(TYPE[j.type] || j.type)}${vname ? ` · ${esc(vname)}` : ''} · started ${esc(when(j.startedAt))}${j.finishedAt && j.status !== 'interrupted' ? ` · took ${duration(j.tookMs ?? j.finishedAt - j.startedAt)}` : ''}</p>
         ${j.detail ? `<p class="small" style="margin-top:4px">${esc(j.detail)}</p>` : ''}
         ${downloads[j.id] ? `<p style="margin-top:6px">${downloads[j.id]}</p>` : ''}
         ${energyText(j.energy) ? `<p class="small muted" style="margin-top:4px">${icon('bolt')} ${esc(energyText(j.energy))}</p>` : ''}</div></li>`;

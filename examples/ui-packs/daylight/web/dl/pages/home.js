@@ -25,7 +25,8 @@ function card({ tone = '', iconName, q, a, detail = '', body = '', action = '', 
   </article>`;
 }
 
-function safeCard() {
+// scanError: why the footage of the vehicle shown could not be read at the last look
+function safeCard(scanError = '') {
   const list = state.vehicles;
   if (!list.length) {
     return card({ tone: 'warn', iconName: 'car', q: 'Is my car’s footage safe?', a: 'Let’s add your car first', detail: 'Tell Sentry Manager where your Tesla’s footage is kept and it will start looking after it.', action: '<a class="btn btn-primary" href="#/settings/add-vehicle">Add my vehicle</a>' });
@@ -34,6 +35,11 @@ function safeCard() {
   if (bad.length) {
     const v = bad[0];
     return card({ tone: 'bad', iconName: 'alert', q: 'Is my car’s footage safe?', a: `${esc(v.name)}’s footage can’t be reached`, detail: esc(shareHealth(v).detail || 'The share or folder isn’t answering. Nothing is lost; we just can’t see it right now.'), action: `<button class="btn btn-primary" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Try to reconnect</button>` });
+  }
+  // the folder answers, but the footage is not there (its drive is not mounted)
+  const unread = list.find((v) => v.scanError) || (scanError && !vehicle()?.inventory ? vehicle() : null);
+  if (unread) {
+    return card({ tone: 'bad', iconName: 'alert', q: 'Is my car’s footage safe?', a: `${esc(unread.name)}’s footage can’t be read`, detail: esc(unread.scanError || scanError), action: '<a class="btn btn-primary" href="#/settings/vehicles">Vehicle settings</a>' });
   }
   const scanned = list.map((v) => v.inventory?.scannedAt).filter(Boolean);
   const last = scanned.length ? Math.max(...scanned) : null;
@@ -67,13 +73,14 @@ function spaceCard() {
 }
 
 const pace = new Pace();
-function convertCard(snap) {
+function convertCard(snap, problem) {
+  if (!snap && problem) return card({ iconName: 'encoder', q: 'Is anything converting?', a: 'It can’t be shown here', detail: esc(problem), id: 'convert-card' });
   if (snap === undefined) return card({ iconName: 'encoder', q: 'Is anything converting?', a: 'Checking…', id: 'convert-card' });
   if (!snap || !ACTIVE.has(snap.state)) {
     const finished = snap && snap.state === 'completed' && !snap.summaryDismissed && snap.summary;
     return card({
       iconName: 'encoder', q: 'Is anything converting?', id: 'convert-card',
-      a: finished ? `Finished: ${bytes(snap.summary.savedBytes)} saved` : 'Not right now',
+      a: finished ? snap.config?.outputMode === 'separate' ? `Finished: copies ${bytes(snap.summary.savedBytes)} smaller` : `Finished: ${bytes(snap.summary.savedBytes)} saved` : 'Not right now',
       detail: finished ? `${plural(snap.summary.files, 'clip')} converted to a smaller format.` : 'Converting footage to H.265 or AV1 keeps every clip watchable and takes far less room.',
       action: '<a class="btn btn-soft" href="#/encoder">Open the Encoder</a>'
     });
@@ -132,7 +139,9 @@ const CPU_NA_SHORT = { windows: 'CPU n/a (Windows)', vm: 'CPU n/a (VM)' };
 export async function render(ctx) {
   const { view } = ctx;
   let snap;
+  let convProblem = ''; // why what converts cannot be shown
   let days = null;
+  let scanError = ''; // the days' own error: the footage could not be read (its drive is gone)
   let health = null;
   // why the latest days or the server's numbers could not be read (shown, with Try again)
   let daysErr = null;
@@ -146,7 +155,7 @@ export async function render(ctx) {
         <p class="eyebrow">${esc(now.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' }))}</p>
         <h1>${greeting()}</h1>
         <p class="lede">Here’s how your Tesla footage is doing today.</p></div></div>
-      <section class="status-grid" aria-label="At a glance">${safeCard()}${spaceCard()}${convertCard(snap)}${needsCard()}</section>
+      <section class="status-grid" aria-label="At a glance">${safeCard(scanError)}${spaceCard()}${convertCard(snap, convProblem)}${needsCard()}</section>
       ${state.vehicles.length ? `<section class="section"><div class="section-head"><h2>Latest days</h2><a class="btn btn-ghost btn-sm" href="#/footage">All footage ${icon('next')}</a></div>
         <div class="days-strip" id="latest-days">${days === null ? (daysErr ? problem(`Couldn’t load the latest days: ${daysErr}`, 'data-days-retry') : '<div class="loading"><span class="spin"></span><span>Loading…</span></div>') : days.length ? days.map(dayTile).join('') : `<p class="muted">No footage yet. It shows up here once ${esc(vehicle()?.name || 'the car')} has recorded some.</p>`}</div></section>
       <section class="section"><div class="section-head"><h2>Your vehicles</h2><a class="btn btn-ghost btn-sm" href="#/settings/vehicles">Manage ${icon('next')}</a></div>
@@ -202,7 +211,7 @@ export async function render(ctx) {
     if (view.contains(document.activeElement) && document.activeElement !== view) {
       // only the parts that changed, so the focus stays put
       const cc = view.querySelector('#convert-card');
-      if (cc) cc.outerHTML = convertCard(snap);
+      if (cc) cc.outerHTML = convertCard(snap, convProblem);
       return;
     }
     draw();
@@ -219,7 +228,7 @@ export async function render(ctx) {
   const loadDays = () => {
     const car = vehicle();
     if (!car) return;
-    api(`/api/vehicles/${encodeURIComponent(car.id)}/days?limit=4`).then((d) => { days = d.days; daysErr = null; redraw(); }, (err) => {
+    api(`/api/vehicles/${encodeURIComponent(car.id)}/days?limit=4`).then((d) => { days = d.days; scanError = d.error || ''; daysErr = null; redraw(); }, (err) => {
       daysErr = err.message;
       if (days === null) redraw();
     });
@@ -244,19 +253,20 @@ export async function render(ctx) {
   ctx.every(10000, loadHealth);
 
   let lastState = null;
-  const stop = follow((s) => {
+  const stop = follow((s, _waiting, problem) => {
+    convProblem = problem;
     const changedState = (s?.state || null) !== lastState;
     lastState = s?.state || null;
     snap = s;
     const cc = view.querySelector('#convert-card');
     // (a part with highlighted text waits for the highlight to go)
-    if (cc && !changedState) liveDraw(cc, () => { const c = view.querySelector('#convert-card'); if (c) c.outerHTML = convertCard(snap); }, 'dl:convert-card');
+    if (cc && !changedState) liveDraw(cc, () => { const c = view.querySelector('#convert-card'); if (c) c.outerHTML = convertCard(snap, convProblem); }, 'dl:convert-card');
     else liveDraw(view.firstElementChild || view, () => ctx.alive() && redraw(), 'dl:home');
   });
   ctx.cleanup(stop);
   ctx.on('topics', (topics) => {
     if (topics.some((t) => ['vehicles', 'inventory', 'notifications', 'bin'].includes(t))) {
-      if (topics.includes('inventory') && vehicle()) api(`/api/vehicles/${encodeURIComponent(vehicle().id)}/days?limit=4`).then((d) => { days = d.days; daysErr = null; liveDraw(view.firstElementChild || view, () => ctx.alive() && redraw(), 'dl:home'); }, (err) => {
+      if (topics.includes('inventory') && vehicle()) api(`/api/vehicles/${encodeURIComponent(vehicle().id)}/days?limit=4`).then((d) => { days = d.days; scanError = d.error || ''; daysErr = null; liveDraw(view.firstElementChild || view, () => ctx.alive() && redraw(), 'dl:home'); }, (err) => {
         // the days shown stay; with none yet, why
         daysErr = err.message;
         if (days === null) liveDraw(view.firstElementChild || view, () => ctx.alive() && redraw(), 'dl:home');

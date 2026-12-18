@@ -68,6 +68,9 @@ macro_rules! tri {
 /// 'vehicles' topic; a share that becomes healthy settles its Recycle Bin, then is scanned
 /// (the first scan after a start may resume from the catalog).
 pub fn wire(app: &Arc<App>) {
+    // (what a removed vehicle left behind, in the background)
+    let a = app.clone();
+    std::thread::spawn(move || a.forget_left_overs());
     let weak = Arc::downgrade(app);
     app.vehicles.on_event(move |e| {
         let Some(app) = weak.upgrade() else { return };
@@ -124,26 +127,22 @@ fn day_bytes(vid: &str, list: &Arc<crate::scanner::FileList>) -> Arc<Vec<(String
 
 /// The footage a vehicle got a day lately, in bytes.
 fn bytes_a_day(app: &App, vid: &str) -> f64 {
+    let days = app.state_of(vid).map(|inv| day_bytes(vid, &inv.file_list));
+    rate_of(days.as_deref().map(Vec::as_slice).unwrap_or_default(), js::now())
+}
+
+/// The bytes a day of the last 14 days, from each day's (oldest first); of fewer days only when the
+/// archive itself began in them, not when the car stood for a while.
+fn rate_of(days: &[(String, u64)], now: f64) -> f64 {
     const DAY: f64 = 86_400_000.0;
-    let now = js::now();
     let since = chrono::DateTime::from_timestamp_millis((now - 14.0 * DAY) as i64).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
-    let mut bytes = 0u64;
-    let mut first: Option<String> = None;
-    if let Some(inv) = app.state_of(vid) {
-        // (each day's bytes, oldest first: the files' days from `since` on, the oldest of them first)
-        for (day, b) in day_bytes(vid, &inv.file_list).iter().filter(|(d, _)| !d.is_empty() && *d >= since) {
-            bytes += b;
-            if first.is_none() {
-                first = Some(day.clone());
-            }
-        }
-    }
-    let span = match &first {
-        Some(d) => {
+    let bytes: u64 = days.iter().filter(|(d, _)| !d.is_empty() && *d >= since).map(|(_, b)| b).sum();
+    let span = match days.iter().map(|(d, _)| d).find(|d| !d.is_empty()) {
+        Some(d) if *d >= since => {
             let t = js::day_ms(d);
             ((now - t) / DAY).round().max(1.0).min(14.0)
         }
-        None => 14.0,
+        _ => 14.0,
     };
     bytes as f64 / if span.is_nan() { f64::NAN } else { span }
 }
@@ -206,6 +205,10 @@ pub fn vehicle_summary(app: &App, v: &Vehicle) -> Res<Value> {
     let st = app.state_of(&v.id);
     out.insert("inventory".into(), st.as_ref().filter(|s| s.scanned).map_or(Value::Null, |s| super::inventory::totals(&s.recordings, s.files, s.scanned_at.unwrap_or(0.0))));
     out.insert("scanning".into(), json!(st.as_ref().is_some_and(|s| s.scanning)));
+    // (the folder answers, but the last scan could not see the footage)
+    if let Some(e) = st.as_ref().filter(|s| s.unseen).and_then(|s| s.last_error.as_ref()) {
+        out.insert("scanError".into(), json!(e));
+    }
     let items = app.core.db().bin_items(Some(&v.id))?;
     out.insert("binBytes".into(), json!(items.iter().map(|i| i.bytes).sum::<u64>()));
     out.insert("binItems".into(), json!(items.len()));
@@ -402,6 +405,7 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             let v = tri!(vehicle_or_404(app, id));
             tri!(not_converting(app, &v));
             tri!(app.vehicles.remove(id));
+            let name = v.name.clone();
             // (the vehicle is gone either way: what else was kept of it is logged when it stays)
             if let Err(e) = super::deleted_clips::forget(app.core.db(), id) {
                 app.core.log("server", Level::Warn, &format!("Vehicle {id} removed, its list of deleted clips stays: {e}"));
@@ -415,7 +419,10 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             if let Err(e) = forget_sentry_usb_record(app, id) {
                 app.core.log("server", Level::Warn, &format!("Vehicle {id} removed, its Sentry USB record stays: {e}"));
             }
-            app.core.audit(Level::Info, &format!("Vehicle \"{}\" ({}) removed (its footage is untouched): {}", v.name, v.id, who.by()));
+            // (after a scan of it still running: not waited for here)
+            let a = app.clone();
+            std::thread::spawn(move || a.forget_footage(&v.id));
+            app.core.audit(Level::Info, &format!("Vehicle \"{}\" ({}) removed (its footage is untouched): {}", name, id, who.by()));
             ok(json!({ "ok": true }))
         }
         ("POST", ["vehicles", id, "reconnect"]) => {
@@ -543,6 +550,10 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             let v = tri!(vehicle_or_404(app, id));
             let policy = tri!(super::policies::set(app, who, &v.id, b));
             ok(json!({ "policy": policy, "preview": tri!(super::policies::preview(app, &v.id)) }))
+        }
+        ("POST", ["vehicles", id, "policy", "preview"]) => {
+            let v = tri!(vehicle_or_404(app, id));
+            ok(tri!(super::policies::preview_unsaved(app, &v.id, b)))
         }
         ("POST", ["vehicles", id, "policy", "run"]) => {
             let v = tri!(vehicle_or_404(app, id));
@@ -697,6 +708,31 @@ mod tests {
         fn busy_paths(&self) -> HashSet<PathBuf> {
             self.1.lock().unwrap().clone()
         }
+    }
+
+    #[test]
+    fn the_daily_rate_is_of_14_days_unless_the_archive_is_newer() {
+        let now = js::day_ms("2026-12-18") + 18.0 * 3_600_000.0;
+        let days = |list: &[(&str, u64)]| list.iter().map(|(d, b)| (d.to_string(), *b)).collect::<Vec<_>>();
+        assert_eq!(rate_of(&days(&[("2026-10-19", 500), ("2026-12-18", 1400)]), now), 100.0, "the car stood for weeks");
+        assert_eq!(rate_of(&days(&[("2026-12-18", 1400)]), now), 1400.0, "a new archive");
+        assert_eq!(rate_of(&days(&[("2026-12-14", 400), ("2026-12-18", 400)]), now), 160.0);
+        assert_eq!(rate_of(&days(&[("2026-10-19", 500)]), now), 0.0);
+        assert_eq!(rate_of(&[], now), 0.0);
+    }
+
+    #[test]
+    fn a_policy_is_previewed_without_being_saved() {
+        let f = crate::footage::testing::on_core("routes-preview");
+        let who = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: false };
+        let call = |id: &str, body: Value| handle(&f.app, &who, "POST", &["vehicles", id, "policy", "preview"], &HashMap::new(), Some(&body)).unwrap().map(|r| match r {
+            Reply::Json(v) => v,
+            _ => panic!("not JSON"),
+        });
+        let out = call("car", json!({ "enabled": true, "keepDays": { "Recent": "10" } })).unwrap();
+        assert_eq!((&out["policy"]["keepDays"]["Recent"], &out["preview"]["known"]), (&json!(10), &json!(false)));
+        assert_eq!(f.kept("policy:car"), None);
+        assert_eq!(call("nope", json!({})).map(|_| ()).unwrap_err().status, 404);
     }
 
     #[test]

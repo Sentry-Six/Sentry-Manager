@@ -897,7 +897,11 @@ impl Service {
                     continue;
                 }
                 Self::begin_item(rt, &item);
-                let outcome = if item["kind"] == "asset" {
+                let id = item["id"].as_str().unwrap_or("");
+                let outcome = if super::super::scanner::in_system_folder(item["relativePath"].as_str().unwrap_or("")) && Self::ownership_for(rt, id).is_none_or(|o| o.paths.is_empty()) {
+                    // (queued by an earlier version from a NAS recycle bin or snapshot)
+                    self.skip_as(rt, id, super::SYSTEM_FOLDER_RESULT)
+                } else if item["kind"] == "asset" {
                     self.process_asset(rt, &item, ("asset-retained", "copied"))
                 } else {
                     self.keep_original_when_no_savings(rt, &item, lane.as_ref())
@@ -1107,7 +1111,11 @@ impl Service {
 
     /// A separate-folder run's file that an earlier run put at its destination: nothing to do.
     fn skip_already_there(&self, rt: &Arc<Runtime>, id: &str) -> SResult<()> {
-        self.item_patch(rt, id, vec![("state", Some(ItemState::Skipped.into())), ("eligibleVideo", Some(json!(false))), ("resultCode", Some(json!(super::ALREADY_IN_DESTINATION_RESULT)))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
+        self.skip_as(rt, id, super::ALREADY_IN_DESTINATION_RESULT)
+    }
+
+    fn skip_as(&self, rt: &Arc<Runtime>, id: &str, code: &str) -> SResult<()> {
+        self.item_patch(rt, id, vec![("state", Some(ItemState::Skipped.into())), ("eligibleVideo", Some(json!(false))), ("resultCode", Some(json!(code)))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
         Ok(())
     }
 
@@ -1298,6 +1306,15 @@ impl Service {
         }
         if inspected.codec != "h264" {
             return Err(service_error("UNSUPPORTED_CODEC"));
+        }
+        // (said before the encode, not after it: the copy could not be saved beside the original)
+        if !separate {
+            if let Some(dir) = Path::new(&source_path).parent() {
+                let probe = rt.lock().writes_refused;
+                if staging::refuses_writes(dir) || (probe && staging::refuses_a_write_test(dir)) {
+                    return Err(service_error(staging::READ_ONLY));
+                }
+            }
         }
         let mode = self.source_mode(rt, &item)?;
         let step = if mode == "staging" { JobState::Staging } else { JobState::Waiting };
@@ -1745,7 +1762,13 @@ impl Service {
                     self.0.o.staging.prepare_publication(&op).map_err(Fail::from)
                 })
             };
-            r.map_err(|e| self.publication_error(rt, e, destination))?
+            r.map_err(|e| {
+                if e.is(staging::READ_ONLY) {
+                    // (from now on each clip's folder is tried before its encode)
+                    rt.lock().writes_refused = true;
+                }
+                self.publication_error(rt, e, destination)
+            })?
         };
         timing.mark("save");
         self.acquire_commit(rt, &id)?;

@@ -23,6 +23,8 @@ export default {
     let failed = '';
     let note = null;
     let asked = 0;
+    // the items the filter shows: Select all and "Restore every item shown" mean these
+    const rowsShown = () => items.filter((i) => !text || `${i.label} ${i.reason}`.toLowerCase().includes(text));
     async function load(live = false) {
       const mine = ++asked;
       const v = scope === 'vehicle' ? current() : null;
@@ -62,11 +64,12 @@ export default {
         $('#bin-table').innerHTML = `<tbody><tr><td>${failed ? empty(esc(failed), '<button class="btn" type="button" data-retry>Try again</button>') : empty('Loading…')}</td></tr></tbody>`;
         return;
       }
-      const rows = items.filter((i) => !text || `${i.label} ${i.reason}`.toLowerCase().includes(text));
+      const rows = rowsShown();
       const total = items.reduce((n, i) => n + i.bytes, 0);
       $('#bin-sub').textContent = `${plural(items.length, 'item')} · ${bytes(total)}${shown.id ? ` · ${shown.name}` : ' · every vehicle'}`;
       $('#bin-empty').disabled = !items.length;
       $('#bin-restore-sel').disabled = !sel.size;
+      $('#bin-restore-sel').innerHTML = `${icon('refresh')}${sel.size ? `Restore ${sel.size.toLocaleString()} selected` : 'Restore selected'}`;
       const name = (id) => state.vehicles.find((x) => x.id === id)?.name || id;
       $('#bin-table').innerHTML = `<thead><tr><th class="cb"><label class="cbl"><input type="checkbox" id="bin-all" aria-label="Select all"${rows.length && rows.every((i) => sel.has(i.id)) ? ' checked' : ''}></label></th><th>recording</th>${scope === 'all' ? '<th>vehicle</th>' : ''}<th class="r">size</th><th>moved</th><th>why</th><th class="r">actions</th></tr></thead><tbody>
         ${rows.map((i) => `<tr data-item="${esc(i.id)}" class="${sel.has(i.id) ? 'sel' : ''}"><td class="cb"><label class="cbl"><input type="checkbox" aria-label="Select ${esc(i.label)}"${sel.has(i.id) ? ' checked' : ''}></label></td>
@@ -106,7 +109,7 @@ export default {
       if (e.target.closest('label.cbl') && !e.target.matches('input')) return;
       if (e.target.id === 'bin-all') {
         const on = e.target.checked;
-        items.forEach((i) => (on ? sel.add(i.id) : sel.delete(i.id)));
+        rowsShown().forEach((i) => (on ? sel.add(i.id) : sel.delete(i.id)));
         draw();
         return;
       }
@@ -142,7 +145,7 @@ export default {
     return {
       onTopics(t) { if (t.includes('bin')) load(true).catch(() => {}); },
       onVehicle() { load().catch(() => {}); },
-      commands: () => [{ group: 'Recycle Bin', label: 'Restore every item shown', icon: 'refresh', run: () => restore(items.map((i) => i.id)) }]
+      commands: () => [{ group: 'Recycle Bin', label: 'Restore every item shown', icon: 'refresh', run: () => restore(rowsShown().map((i) => i.id)) }]
     };
   }
 };

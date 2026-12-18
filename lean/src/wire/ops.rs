@@ -26,13 +26,16 @@ pub fn vehicle_info(srv: &Server, id: &str) -> Option<VehicleInfo> {
     let totals = st.as_ref().filter(|s| s.scanned).map(|s| crate::inventory::totals(&s.recordings, s.files, s.scanned_at.unwrap_or(0.0)));
     let status = app.vehicles.share(&v.id).map(|s| {
         let x = s.state();
+        // (a folder that answers without its footage, e.g. its drive is not mounted, is told like
+        // a share that does not: one alert, gone with the next good scan)
+        let unseen = st.as_ref().filter(|s| s.unseen && x.healthy).and_then(|s| s.last_error.clone());
         ShareStatus {
-            healthy: x.healthy,
+            healthy: x.healthy && unseen.is_none(),
             writable: x.writable,
             read_only: x.read_only,
             free_bytes: x.free_bytes.map(|b| b as f64),
             total_bytes: x.total_bytes.map(|b| b as f64),
-            last_error: x.last_error,
+            last_error: unseen.or(x.last_error),
             hint: x.hint,
             warning: x.warning,
         }

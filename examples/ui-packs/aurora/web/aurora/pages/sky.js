@@ -82,11 +82,11 @@ function hero(v) {
   </section>`;
 }
 
-function attention(stats) {
+function attention(stats, admin) {
   const notes = state.notes.slice(0, 5);
   const alerts = (stats?.alerts || []).filter((a) => !notes.some((n) => n.title === a.message));
   if (!notes.length && !alerts.length) return `<div class="empty" style="padding:16px 0"><div class="empty-orb">${icon('check')}</div><p class="muted">All calm. Nothing needs you.</p></div>`;
-  return `<ul class="list">${notes.map((n) => `<li class="attn ${esc(n.level)}"><span class="dot ${n.level === 'critical' ? 'bad' : n.level === 'info' ? 'ok' : 'warn'}" style="margin-top:7px"></span><div><b>${esc(unitText(n.title))}</b><br><span class="muted small">${esc(unitText(n.message || ''))} · ${esc(ago(n.createdAt))}</span></div><button class="btn ghost icon" type="button" data-dismiss="${esc(n.id)}" aria-label="Dismiss ${esc(n.title)}">${icon('x')}</button></li>`).join('')}
+  return `<ul class="list">${notes.map((n) => `<li class="attn ${esc(n.level)}"><span class="dot ${n.level === 'critical' ? 'bad' : n.level === 'info' ? 'ok' : 'warn'}" style="margin-top:7px"></span><div><b>${esc(unitText(n.title))}</b><br><span class="muted small">${esc(unitText(n.message || ''))} · ${esc(ago(n.createdAt))}</span></div>${admin ? `<button class="btn ghost icon" type="button" data-dismiss="${esc(n.id)}" aria-label="Dismiss ${esc(n.title)}">${icon('x')}</button>` : ''}</li>`).join('')}
     ${alerts.map((a) => `<li class="attn ${esc(a.level)}"><span class="dot ${a.level === 'error' ? 'bad' : 'warn'}" style="margin-top:7px"></span><div>${esc(unitText(a.message))}<br><span class="muted small">from the server monitor</span></div></li>`).join('')}</ul>`;
 }
 
@@ -154,7 +154,8 @@ function serverHtml(s, hist) {
     <p class="muted tiny" style="margin-top:12px">${esc(s.host?.hostname || '')} · ${esc(s.host?.os || '')} ${esc(s.host?.kernel || '')} · up ${esc(Math.round((s.host?.uptimeS || 0) / 3600))} h · Sentry Manager ${esc(s.host?.version || '')}</p><div class="actions start"><a class="btn sm" href="/api/stats/export.csv?range=24h" download>${icon('download')} Export 24 h (CSV)</a><a class="btn sm" href="/api/stats/export.csv?range=15m" download>Last 15 min</a></div>`;
 }
 
-function encoderHtml(snap, enc) {
+function encoderHtml(snap, enc, problem) {
+  if (!snap && problem) return `<div><p class="stat-big">Not shown</p><p class="muted small">${esc(problem)}</p></div>`;
   if (!snap) return `<div class="row" style="gap:18px">${ring(0, { size: 92, stroke: 9, label: 'No conversion' })}<div><p class="stat-big">Idle</p><p class="muted small">No conversion running.</p></div></div><div class="actions start"><a class="btn sm" href="#/encoder">${icon('orbit')} Open the Encoder</a></div>`;
   const c = counts(snap);
   const frac = c.total ? c.done / c.total : 0;
@@ -162,7 +163,7 @@ function encoderHtml(snap, enc) {
   return `<div class="row" style="gap:18px;flex-wrap:nowrap">${ring(frac, { size: 92, stroke: 9, cls: 'violet', label: `${pct(frac * 100)} done` })}
     <div style="min-width:0"><p class="stat-big">${pct(frac * 100)}</p><p class="muted small">${esc(STATE_TEXT[snap.state] || snap.state)} · ${c.done}/${c.total} clips · ${esc(CODEC[snap.config?.codec] || '')}</p>
     ${active && enc?.devices?.length ? `<p class="muted tiny">${enc.devices.map((d) => `${esc(d.name || 'CPU')} ×${d.workers}`).join(' · ')}</p>` : ''}
-    ${snap.counters?.savedBytes ? `<p class="small" style="color:#c9ffe9">${bytes(snap.counters.savedBytes)} saved</p>` : ''}</div></div>
+    ${snap.counters?.savedBytes ? `<p class="small" style="color:#c9ffe9">${snap.config?.outputMode === 'separate' ? `copies ${bytes(snap.counters.savedBytes)} smaller` : `${bytes(snap.counters.savedBytes)} saved`}</p>` : ''}</div></div>
     <div class="actions start"><a class="btn sm" href="#/encoder">${icon('orbit')} ${active ? 'Watch it' : 'Open the Encoder'}</a></div>`;
 }
 
@@ -191,6 +192,7 @@ export default {
     let stats = null;
     let hist = null;
     let snap = null;
+    let convProblem = ''; // why what converts cannot be shown
     let pollTimer = 0;
     let dead = false;
     let days = null;
@@ -214,7 +216,9 @@ export default {
     const drawHero = () => {
       $('#hero', body).innerHTML = hero(current());
     };
-    const drawAttention = () => { $('#w-attention', body).innerHTML = attention(stats); };
+    let admin = false; // (dismissed for everyone, so by an admin only)
+    const drawAttention = () => { $('#w-attention', body).innerHTML = attention(stats, admin); };
+    api('/api/auth/me').then((me) => me.role === 'admin', () => true).then((is) => { admin = is; if (!dead) drawAttention(); });
     const drawServer = () => {
       const box = $('#w-server', body);
       const open = $$('details', box).map((d) => d.open);
@@ -223,7 +227,7 @@ export default {
         : serverHtml(stats, hist) + (statsErr ? `<p class="muted tiny">The last update didn’t come through (${esc(statsErr)}); trying again.</p>` : '');
       $$('details', box).forEach((d, i) => { if (open[i]) d.open = true; });
     };
-    const drawEncoder = () => { $('#w-encoder', body).innerHTML = encoderHtml(snap, stats?.encoder); };
+    const drawEncoder = () => { $('#w-encoder', body).innerHTML = encoderHtml(snap, stats?.encoder, convProblem); };
     const drawKeep = () => {
       const v = current();
       const el = $('#w-keep-body', body);
@@ -339,7 +343,7 @@ export default {
     api('/api/stats/history?range=15m', { timeoutMs: 15000 }).then((h) => { hist = h.series || {}; if (!dead) liveDraw($('#w-server', body), drawServer); }).catch(() => { hist = {}; });
     poll();
     setTimeout(loadLogs, 50);
-    const stopConv = follow((s) => { snap = s; if (!dead) liveDraw($('#w-encoder', body), drawEncoder); });
+    const stopConv = follow((s, problem) => { snap = s; convProblem = problem; if (!dead) liveDraw($('#w-encoder', body), drawEncoder); });
 
     body.addEventListener('click', async (e) => {
       const car = e.target.closest('[data-car]');
