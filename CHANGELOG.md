@@ -206,7 +206,7 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 - One GPU failure during an export no longer puts every later export on the CPU until a restart.
 - Separate files for each camera are no longer joined from two picture sizes when a camera's first clip is empty or damaged.
 - An export download that was cut off can be resumed instead of starting again from zero.
-- The built-in Viewer and Encoder keep their language per browser, so one person's language no longer changes it for everybody, and watch-only accounts can choose their own.
+- The built-in Viewer and Encoder keep their language per browser, so one person's language no longer changes it for everybody, and watch-only accounts can choose their own. If yours differs from the browser's language, pick it once more.
 - A dismissed update notice stays away until a still newer build is out, instead of coming back at every check and every start.
 - Dismissed startup-check and 'disk is nearly full' alerts no longer come back after every restart; they return only when the problem went away and happened again.
 - Anonymous reports no longer contain the names of removed accounts, and no report contains a name mistyped at sign-in.

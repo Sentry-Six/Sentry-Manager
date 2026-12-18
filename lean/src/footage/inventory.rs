@@ -516,7 +516,8 @@ pub fn moved_protection(protected: &HashSet<String>, files: &FileList) -> Vec<(S
             let renamed = event(dirname(old)).filter(|_| !left.contains(dirname(old)));
             let level = !tops.contains(top(old));
             let (after, before) = (format!("/{old}"), |n: &str| old.strip_suffix(n).is_some_and(|front| front.ends_with('/')));
-            let is_it = |n: &str| n.eq_ignore_ascii_case(old) || (renamed.is_some() && event(dirname(n)) == renamed) || (level && (n.ends_with(&after) || before(n)));
+            let lower = old.to_lowercase();
+            let is_it = |n: &str| n.to_lowercase() == lower || (renamed.is_some() && event(dirname(n)) == renamed) || (level && (n.ends_with(&after) || before(n)));
             let now: Vec<String> = by.get(basename(old))?.iter().filter(|n| is_it(n)).map(|n| n.to_string()).collect();
             (!now.is_empty()).then(|| (old.clone(), now))
         })
@@ -559,6 +560,8 @@ mod codec_tests {
         assert!(moved_protection(&kept(&[deep]), &list(&[])).is_empty());
         // only the case of a folder's letters changed
         assert_eq!(moved_protection(&kept(&[deep]), &list(&["teslacam/SavedClips/e/a.mp4", "TeslaCam/b.mp4"])), [(deep.to_string(), vec!["teslacam/SavedClips/e/a.mp4".to_string()])]);
+        let (umlaut, lower) = ("\u{dc}ber/SavedClips/e/a.mp4", "\u{fc}ber/savedclips/e/a.mp4");
+        assert_eq!(moved_protection(&kept(&[lower]), &list(&[umlaut])), [(lower.to_string(), vec![umlaut.to_string()])]);
     }
 
     #[test]

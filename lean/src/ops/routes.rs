@@ -656,15 +656,19 @@ fn bundle_patterns(t: &str) -> String {
 /// Whether the server's clock goes by this TZ. It needs the zone's file, under this very name:
 /// without one it falls back to the system's zone, mostly UTC.
 fn tz_in_use(tz: &str) -> bool {
-    use crate::footage::tz;
+    use crate::footage::tz as zones;
     use chrono::{Local, Offset, TimeZone};
-    let Some(z) = tz::zone(tz) else {
+    let Some(z) = zones::zone(tz) else {
         // (no zone's name: a file, or a rule such as CET-1CEST,M3.5.0,M10.5.0)
         return tz == "localtime" || tz.starts_with([':', '/']) || tz.bytes().any(|b| b.is_ascii_digit());
     };
+    // (the file says it: its rules may be newer than the ones built in here)
+    if ["/usr/share/zoneinfo", "/etc/zoneinfo"].iter().any(|d| std::path::Path::new(d).join(tz).is_file()) {
+        return true;
+    }
     let now = chrono::Utc::now().timestamp_millis();
     // (now and in half a year: summer and winter)
-    [now, now + 182 * 86_400_000].into_iter().all(|ms| Local.timestamp_millis_opt(ms).single().is_some_and(|t| t.offset().fix().local_minus_utc() as i64 == tz::offset_secs(ms, z)))
+    [now, now + 182 * 86_400_000].into_iter().all(|ms| Local.timestamp_millis_opt(ms).single().is_some_and(|t| t.offset().fix().local_minus_utc() as i64 == zones::offset_secs(ms, z)))
 }
 
 /// The line logged at start when TZ names a zone the server's clock does not go by.

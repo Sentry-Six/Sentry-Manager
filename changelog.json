@@ -199,7 +199,7 @@
         { "type": "fixed", "text": "One GPU failure during an export no longer puts every later export on the CPU until a restart." },
         { "type": "fixed", "text": "Separate files for each camera are no longer joined from two picture sizes when a camera's first clip is empty or damaged." },
         { "type": "fixed", "text": "An export download that was cut off can be resumed instead of starting again from zero." },
-        { "type": "fixed", "text": "The built-in Viewer and Encoder keep their language per browser, so one person's language no longer changes it for everybody, and watch-only accounts can choose their own." },
+        { "type": "fixed", "text": "The built-in Viewer and Encoder keep their language per browser, so one person's language no longer changes it for everybody, and watch-only accounts can choose their own. If yours differs from the browser's language, pick it once more." },
         { "type": "fixed", "text": "A dismissed update notice stays away until a still newer build is out, instead of coming back at every check and every start." },
         { "type": "fixed", "text": "Dismissed startup-check and 'disk is nearly full' alerts no longer come back after every restart; they return only when the problem went away and happened again." },
         { "type": "fixed", "text": "Anonymous reports no longer contain the names of removed accounts, and no report contains a name mistyped at sign-in." },

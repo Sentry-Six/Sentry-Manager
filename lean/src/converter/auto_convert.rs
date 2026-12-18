@@ -812,7 +812,9 @@ impl Auto {
                         s.owner_cancelled.retain(|r| *r != root);
                     }
                     let more = job.as_ref().is_some_and(|j| j["state"] == "completed" && super::jobstore::normalize::truthy(&j["moreAfter"]));
-                    if more && s.settings["enabled"] == true && !s.status["round"].as_array().unwrap().iter().any(|r| r == root.as_str()) {
+                    // (a folder was full: the same clips would fail again at once, so the next check is soon enough)
+                    let no_room = job.as_ref().is_some_and(|j| j["items"].as_array().into_iter().flatten().any(|i| i["state"] == "failed" && i["failure"]["code"] == NO_ROOM_RESULT));
+                    if more && !no_room && s.settings["enabled"] == true && !s.status["round"].as_array().unwrap().iter().any(|r| r == root.as_str()) {
                         s.status["round"].as_array_mut().unwrap().push(json!(root));
                     }
                 }

@@ -1330,9 +1330,9 @@ impl Service {
                     return Err(service_error(staging::READ_ONLY));
                 }
             }
-            // (its size is not known yet: a quarter of the original's is less than most take. The
-            // exact room is looked at again before the original is replaced)
-            if let Err(e) = self.0.o.staging.assert_replacement_space(&source_path, item.n("sourceBytes") / 4) {
+            // (its size is not known yet, only that it is smaller than the original. With less room
+            // a clip could be encoded at every check and thrown away each time)
+            if let Err(e) = self.0.o.staging.assert_replacement_space(&source_path, item.n("sourceBytes")) {
                 if e.code == "INSUFFICIENT_REPLACEMENT_SPACE" {
                     return Err(Fail::from(e));
                 }

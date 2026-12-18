@@ -517,6 +517,25 @@ fn a_job_stopped_at_its_clip_limit_is_checked_again_at_once() {
 }
 
 #[test]
+fn a_job_stopped_at_its_clip_limit_on_a_full_share_waits_for_the_next_check() {
+    let t = cars();
+    t.clips.lock().unwrap().insert("/cars/a".into(), 5);
+    t.auto.configure(&shared(json!({ "intervalMinutes": 720, "enabled": true, "config": car("/cars/a", "h265") }))).unwrap();
+    wait_ticks(&t.auto);
+    t.auto.tick();
+    assert_eq!(t.s.started().len(), 1);
+    t.s.set("job-1", |j| {
+        j["state"] = json!("completed");
+        j["moreAfter"] = json!("RecentClips/2.mp4");
+        j["items"] = json!((0..3).map(|n| json!({ "state": "failed", "failure": { "code": "insufficient-replacement-space" }, "relativePath": format!("RecentClips/{n}.mp4"), "sourceBytes": 100, "mtimeMs": 1 })).collect::<Vec<_>>());
+    });
+    for _ in 0..3 {
+        t.auto.tick();
+    }
+    assert_eq!(t.s.started().len(), 1, "the same clips are not started again at once");
+}
+
+#[test]
 fn set_lanes_saves_the_lanes_and_their_total_and_a_bad_saved_value_is_left_out() {
     let d = tempdir().unwrap();
     let s = Arc::new(FakeService::default());

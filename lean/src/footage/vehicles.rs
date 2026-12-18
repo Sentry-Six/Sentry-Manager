@@ -619,11 +619,13 @@ impl Vehicles {
         } else {
             return;
         };
-        // (a vehicle was removed here: the environment's is not made again at every start)
-        match self.ctx.db().get(REMOVED) {
-            Ok(None) => {}
-            Ok(Some(Value::Object(m))) if m.is_empty() => {}
-            Ok(Some(_)) => {
+        // (a list was saved before, or a vehicle removed: not the first start. An earlier version
+        // kept no note of a removed one, only the emptied list)
+        let db = self.ctx.db();
+        let first = db.get("vehicles").and_then(|list| Ok(list.is_none() && db.get(REMOVED)?.map_or(true, |r| r.as_object().is_some_and(|m| m.is_empty()))));
+        match first {
+            Ok(true) => {}
+            Ok(false) => {
                 self.ctx.log("vehicles", Level::Info, "The vehicle in .env (SMB_SHARE or FOOTAGE_PATH) is only made on the very first start, and a vehicle was removed here since: add one in Settings.");
                 return;
             }
@@ -1092,10 +1094,12 @@ mod tests {
         m.remove("car").unwrap();
         start();
         assert!(m.list().is_empty());
-        // (a note that cannot be understood counts too)
-        m.ctx.db().set(REMOVED, &json!("?")).unwrap();
-        start();
-        assert!(m.list().is_empty());
+        // (a note that cannot be understood counts too, and so does the emptied list alone)
+        for note in [json!("?"), json!({})] {
+            m.ctx.db().set(REMOVED, &note).unwrap();
+            start();
+            assert!(m.list().is_empty());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
