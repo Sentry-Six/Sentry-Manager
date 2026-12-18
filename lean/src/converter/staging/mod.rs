@@ -1155,7 +1155,10 @@ impl Tx {
             let tf = if a.resume.is_some() {
                 fs::OpenOptions::new().read(true).write(true).open(target)?
             } else {
-                let f = fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(target)?;
+                let f = fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(target).map_err(|e| {
+                    // (the copy beside an original: its folder refuses it, which is no changed copy)
+                    if a.collision == "REPLACEMENT_COLLISION" && REFUSED.contains(&errno_code(&e)) { txe(READ_ONLY) } else { e.into() }
+                })?;
                 super::fs_hook::event("open-new", Path::new(target));
                 f
             };
