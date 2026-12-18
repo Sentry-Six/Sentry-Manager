@@ -1665,7 +1665,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("lean-export-{}", random_id()));
             std::fs::create_dir_all(dir.join("footage")).unwrap();
             let ffmpeg = format!("echo \"$*\" >> '{}'\nfor a; do out=\"$a\"; done\necho video > \"$out\"\n", dir.join("ffmpeg.log").display());
-            let ffprobe = "for a; do f=\"$a\"; done\necho \"1280x960x$(cat \"$f\")\"\n".to_string();
+            let ffprobe = "for a; do f=\"$a\"; done\n[ -e \"$f\" ] || exit 1\necho \"1280x960x$(cat \"$f\")\"\n".to_string();
             let ctx = Arc::new(Car(dir.join("footage"), Mutex::new(None)));
             let b = Bench { dir, ctx };
             b.tool("ffmpeg", &ffmpeg);
