@@ -149,3 +149,16 @@ jobs:
             echo "::error title=API contract::${text//$'\n'/%0A}"
           fi
           exit "$code"
+
+      - name: Every page in a browser, and a whole day in each Viewer
+        if: always()
+        run: |
+          npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/pw" playwright-core@1
+          code=0
+          NODE_PATH="$RUNNER_TEMP/pw/node_modules" node tools/checks/browser.js --bin lean/target/release/sentry-lean 2>&1 | tee /tmp/browser.log || code=$?
+          if [ "$code" -ne 0 ]; then
+            text="$(cut -c1-500 /tmp/browser.log | head -c 12000 || true)"
+            text="${text//'%'/%25}"
+            echo "::error title=Pages in a browser::${text//$'\n'/%0A}"
+          fi
+          exit "$code"
