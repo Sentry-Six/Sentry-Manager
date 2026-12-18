@@ -795,8 +795,15 @@ fn nodes_a_change_refused_part_way_saves_none_of_it_a_removed_vehicle_leaves_eve
         assert_eq!(put(body.clone()).status, 400, "{body}");
     }
     assert_eq!(ctx.get("nodes")[0]["name"], json!("garage-pc"));
-    // trusted asks for the password
+    // an address where the node does not answer: refused, and nothing of the request is saved
+    for address in ["a b", "127.0.0.1:2"] {
+        assert!(put(json!({ "name": "Shop PC", "address": address })).status >= 400, "{address}");
+        assert_eq!((&ctx.get("nodes")[0]["name"], &ctx.get("nodes")[0]["port"]), (&json!("garage-pc"), &json!(1)));
+    }
+    // trusted and a new address ask for the password
     let unconfirmed = caller(false);
+    let r = api.handle(&Request { method: "PUT", path: "/api/nodes/abcdefghijkl", body: &json!({ "address": "127.0.0.1:2" }), caller: &unconfirmed }).unwrap();
+    assert_eq!(r.status, 403);
     let r = api.handle(&Request { method: "PUT", path: "/api/nodes/abcdefghijkl", body: &json!({ "trusted": true }), caller: &unconfirmed }).unwrap();
     assert_eq!((r.status, r.body.clone()), (403, json!({ "error": "Enter your password to confirm this change.", "code": "CONFIRM_PASSWORD" })));
     let saved = put(json!({ "name": "Shop PC", "cars": ["daily-driver", "gone-car"] }));
@@ -954,6 +961,46 @@ fn pairing_a_changed_certificate_tokens_and_a_real_remote_encode() {
     w.worker.revoke(&main_id).unwrap();
     assert!(!nodes.refresh(&id).unwrap().online);
     w.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_node_at_a_new_address_keeps_its_id_and_settings_and_no_other_server_is_taken_for_it() {
+    if !has_tools() {
+        eprintln!("skipped: needs openssl");
+        return;
+    }
+    let dir = tmp("moved");
+    let material = certs(&dir, "worker-tls");
+    let w = start_worker(&dir, &material);
+    let (nodes, ctx) = main_nodes(&dir);
+    let code = w.worker.start_pairing().unwrap()["pairing"]["code"].clone();
+    let id = nodes.add(&json!(format!("127.0.0.1:{}", w.port)), &code).unwrap()["id"].as_str().unwrap().to_string();
+    nodes.set_cars(&id, &json!(["car-a"])).unwrap();
+    nodes.set_trusted(&id, &json!(true)).unwrap();
+    let before = ctx.get("nodes")[0].clone();
+    let old = w.port;
+    w.close();
+    // the same computer at another port, and one with another certificate
+    let wctx = w.ctx.clone();
+    let moved = start_worker_on(&dir, &material, 0, wctx, Arc::new(SoftRuntime), false);
+    let other_dir = dir.join("other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other = start_worker(&other_dir, &certs(&dir, "impostor-tls"));
+    let refused = nodes.set_address(&id, &json!(format!("127.0.0.1:{}", other.port))).unwrap_err();
+    assert!(refused.message.contains("different certificate"), "{}", refused.message);
+    assert_eq!(ctx.get("nodes")[0]["port"], before["port"], "nothing saved");
+    let (was, now) = nodes.set_address(&id, &json!(format!("127.0.0.1:{}", moved.port))).unwrap().unwrap();
+    assert_eq!((was, now), (format!("127.0.0.1:{old}"), format!("127.0.0.1:{}", moved.port)));
+    let after = ctx.get("nodes")[0].clone();
+    for k in ["id", "name", "token", "pin", "cars", "trusted"] {
+        assert_eq!(after[k], before[k], "{k}");
+    }
+    let lanes = nodes.list();
+    assert_eq!((&lanes[0]["id"], &lanes[0]["online"]), (&json!(format!("node:{id}")), &json!(true)));
+    assert!(nodes.set_address("nope", &json!("10.0.0.9")).unwrap().is_none());
+    moved.close();
+    other.close();
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -1,8 +1,7 @@
 import { esc, sheet } from '../core.js';
 import { plural, dayKey } from '../format.js';
-export function open(anchor, { from = '', to = '', daysWithFootage = null, getSummary, onApply }) {
-  const el = document.createElement('section'),
-    now = new Date();
+export function open(anchor, { from = '', to = '', daysWithFootage = null, getSummary, onApply, now = new Date() }) {
+  const el = document.createElement('section');
   let summarySeq = 0;
   let month = new Date(now.getFullYear(), now.getMonth(), 1);
   el.innerHTML = `<h2>Choose days</h2><div class="segments">${['Today', 'Last 7 days', 'Last 30 days', 'This month', 'Custom'].map((x) => `<button data-shortcut="${x}">${x}</button>`).join('')}</div><div class="row"><label>From<input type="date" name="from" value="${esc(from)}"></label><label>To<input type="date" name="to" value="${esc(to)}"></label></div><div class="row"><button data-prev aria-label="Previous month">‹</button><h3 class="grow" data-month></h3><button data-next aria-label="Next month">›</button></div><div class="calendar"></div><p data-summary></p><footer><button data-clear>Clear</button><button class="primary" data-apply>Show these days</button></footer>`;

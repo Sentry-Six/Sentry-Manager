@@ -458,10 +458,10 @@ impl App {
     }
 
     /// The protected clips `own`, with the new paths of those whose vehicle's folder was set a level
-    /// up or down (inventory::moved_protection): kept in the database under them too. The old ones
-    /// stay: their files may only be away (a drive not mounted, with a copy of them still here). A
-    /// new path is added once (followed_key), so one unprotected since stays so. Also what was
-    /// added, for the stars.
+    /// up or down, or whose event folder was renamed (inventory::moved_protection): kept in the
+    /// database under them too. The old ones stay: their files may only be away (a drive not
+    /// mounted, with a copy of them still here). A new path is added once (followed_key), so one
+    /// unprotected since stays so. Also what was added, for the stars.
     #[allow(clippy::type_complexity)]
     fn follow_protection(&self, vid: &str, name: &str, mut own: HashSet<String>, files: &FileList) -> (HashSet<String>, Vec<(String, Vec<String>)>) {
         let db = self.core.db();
@@ -489,7 +489,7 @@ impl App {
                 self.core.log("inventory", Level::Warn, &format!("{name}: the new places of {} protected files were not kept (tried again at the next scan): {e}", added.len()));
                 return (own, Vec::new());
             }
-            self.core.log("inventory", Level::Info, &format!("{name}: {} protected files were found one or more folders up or down and stay protected.", added.len()));
+            self.core.log("inventory", Level::Info, &format!("{name}: {} protected files were found in another folder (moved up or down, or renamed) and stay protected.", added.len()));
         }
         followed.extend(pairs);
         let mut list: Vec<&(String, String)> = followed.iter().collect();
@@ -1113,6 +1113,24 @@ mod tests {
         // (and removing the star still unprotects it)
         stars::remove(&f.app, &who, star["star"]["id"].as_str().unwrap()).unwrap();
         assert!(f.app.core.db().protected_set("car").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_event_folder_renamed_on_the_share_keeps_its_protection_and_its_star() {
+        use crate::footage::{policies, stars};
+        let f = crate::footage::testing::on_core("app-renamed");
+        let saved = f.dir.join("footage/car/TeslaCam/SavedClips");
+        let (event, clip) = ("2020-01-01_08-00-00", "2020-01-01_07-59-00-front.mp4");
+        write(&saved, &format!("{event}/{clip}"));
+        write(&saved, "2020-01-02_08-00-00/2020-01-02_07-59-00-front.mp4");
+        f.app.scan_now("car", false).unwrap();
+        let who = crate::footage::ctx::Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        stars::add(&f.app, &who, &json!({ "vehicle": "car", "clip": "2020-01-01_07-59-00", "second": 1 })).unwrap();
+        policies::set(&f.app, &who, "car", &json!({ "keepDays": { "Saved": 30 } })).unwrap();
+        std::fs::rename(saved.join(event), saved.join(format!("{event} parking lot hit"))).unwrap();
+        assert_eq!(policies::run(&f.app, "car", None).unwrap()["moved"].as_array().unwrap().len(), 1, "only the other event");
+        assert!(saved.join(format!("{event} parking lot hit/{clip}")).exists());
+        assert_eq!(f.kept("stars").unwrap()[0]["protectsFiles"], json!([format!("TeslaCam/SavedClips/{event}/{clip}"), format!("TeslaCam/SavedClips/{event} parking lot hit/{clip}")]));
     }
 
     #[test]

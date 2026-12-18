@@ -321,6 +321,11 @@ fn area(tag: &str, clips: &[String]) -> (Arc<Can>, Arc<FootCtx>, PathBuf) {
 /// said of logs the footage is past).
 const LATER: &str = "2026-11-20_12-07-00-front.mp4";
 
+/// The car's oldest clip has been this one for long (rule "old" waits for that).
+fn settled(ctx: &FootCtx, oldest: f64) {
+    ctx.settings.lock().unwrap().insert("can-prune:car1".into(), json!({ "oldest": [[oldest, 0]] }));
+}
+
 /// Logs 0..n from one bridge, uploaded and judged.
 fn uploaded(can: &Can, src: &Path, b: &mut Bridge, range: std::ops::Range<usize>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
@@ -379,7 +384,9 @@ fn every_deletion_path_leaves_tombstones() {
     let (can, ctx, dir) = area("paths", &[clip(16, 0), clip(16, 1)]);
     let mut b = Bridge::new(44);
     uploaded(&can, &src, &mut b, 0..3);
-    // "Keeping logs": older than the car's oldest footage
+    // "Keeping logs": older than the car's oldest footage, once that has been so for a week
+    assert_eq!(can.prune.check("car1").unwrap()["old"], 0);
+    settled(&ctx, at(120));
     let out = can.prune.check("car1").unwrap();
     assert_eq!(out["old"], 3, "{out}");
     for i in 0..3 {
@@ -766,7 +773,8 @@ fn set_mtime(dir: &Path, t: std::time::SystemTime) {
 fn a_rule_that_finds_its_log_already_gone_leaves_no_tombstone() {
     // footage from 16:00: the logs of 14:00-14:01 are more than an hour older (rule "old")
     let src = tmp("gone-bridge");
-    let (can, _, dir) = area("gone", &[clip(16, 0)]);
+    let (can, ctx, dir) = area("gone", &[clip(16, 0)]);
+    settled(&ctx, at(120));
     let mut b = Bridge::new(53);
     uploaded(&can, &src, &mut b, 0..2);
     // log 0 vanishes (a lost disk) while the catalogue still lists it

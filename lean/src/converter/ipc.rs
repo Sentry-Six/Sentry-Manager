@@ -979,7 +979,17 @@ impl Bridge {
                 }
                 snap.sanitized()
             }
-            "cancel" => self.answer("cancel", &job_id(p)?, &Value::Null, |s, id| s.cancel(id))?.sanitized(),
+            "cancel" => {
+                let id = job_id(p)?;
+                // (said first, so automatic conversion never sees the cancelled job without knowing
+                // that the owner cancelled it)
+                let noted = self.extras().auto.filter(|auto| auto.owner_cancels(&id));
+                let answer = self.answer("cancel", &id, &Value::Null, |s, id| s.cancel(id));
+                if let (Err(_), Some(auto)) = (&answer, &noted) {
+                    auto.cancel_refused(&id);
+                }
+                answer?.sanitized()
+            }
             "discard" => {
                 self.service.discard(&job_id(p)?)?;
                 self.current_job()

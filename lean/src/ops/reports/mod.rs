@@ -881,6 +881,10 @@ impl Reports {
         if kind != "feedback" || attach {
             pl["diagnostics"] = self.diagnostics_of(kind);
         }
+        // (audit lines say who did what, also accounts removed since: none in an anonymous report)
+        if let (true, Some(logs)) = (anonymous, pl.pointer_mut("/diagnostics/logs").and_then(Value::as_array_mut)) {
+            logs.retain(|l| !l.as_str().is_some_and(|l| l.contains(" [audit] ")));
+        }
         let ids = if anonymous { self.identifiers()? } else { Vec::new() };
         for k in ["message", "crash", "diagnostics"] {
             if pl.get(k).is_some() {
@@ -1520,7 +1524,7 @@ mod tests {
     #[test]
     fn previews_clean_the_report_and_anonymous_drops_identifiers() {
         let ctx = FakeCtx::new();
-        *ctx.diagnostics.lock().unwrap() = json!({ "system": { "hostname": "tower", "os": "Debian", "ip": "192.168.1.9", "note": "smb password=hunter2 from 192.168.1.9" }, "logs": ["WARN share //nas/TeslaCam (Daily Driver) gone at 10.0.0.2"] });
+        *ctx.diagnostics.lock().unwrap() = json!({ "system": { "hostname": "tower", "os": "Debian", "ip": "192.168.1.9", "note": "smb password=hunter2 from 192.168.1.9" }, "logs": ["WARN share //nas/TeslaCam (Daily Driver) gone at 10.0.0.2", "2026-11-11T00:00:00.000Z WARN [audit] Two-step sign-in turned off: kevin.smith from 10.0.0.2"] });
         *ctx.identifiers.lock().unwrap() = vec!["tower".into(), "Daily Driver".into(), "nas".into()];
         let t = Arc::new(Counting(M::new(Vec::new())));
         let rep = Reports::new(ctx.clone(), env(&[("REPORTS_PUBLIC_KEY", &key_line())]), json!({ "build": 130, "sha": "1345348abcdef0", "builtAt": "2026-11-11T00:00:00Z", "tag": "latest" }), t.clone(), None);
@@ -1537,9 +1541,10 @@ mod tests {
         assert_eq!(pv["payload"]["anonymous"], true);
         assert!(pv["payload"].get("contact").is_none());
         let all = pv["payload"].to_string();
-        for s in ["tower", "Daily Driver", "192.168", "10.0.0.2", "nas", "hunter2", install.as_str()] {
+        for s in ["tower", "Daily Driver", "192.168", "10.0.0.2", "nas", "hunter2", "kevin.smith", install.as_str()] {
             assert!(!all.contains(s), "{s}: {all}");
         }
+        assert_eq!(pv["payload"]["diagnostics"]["logs"].as_array().unwrap().len(), 1, "the other lines stay");
         // the toggle changed since: not sent
         rep.set_settings(&json!({ "anonymous": false })).unwrap();
         assert!(rep.send_preview(&pv["previewId"]).unwrap_err().message.contains("changed since the preview"));

@@ -3,7 +3,7 @@
 import { esc, api, state, current, bytes, plural, dayTitle, ago, icon, toast, confirmDialog, busy, jsonHtml, debounce, store, CAMERAS, CAMERA_LABEL, CAMERA_SHORT, humanize, liveDraw, wall, wallDay, footMinutes, trackLength, hourOpts } from '../core.js';
 import { split, seg, wireSeg, drawer, empty, chip } from '../ui.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
-import { missingText } from '/web/cleanupNotes.js';
+import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
 
 /** A recording's place tag: at the saved place it started and ended at, else from one and/or to one. */
 const placeText = (r) => (r.place ? `at ${r.place}` : r.from && r.to ? `${r.from} → ${r.to}` : r.from ? `from ${r.from}` : r.to ? `to ${r.to}` : '');
@@ -29,8 +29,11 @@ const carFilesNote = (c) => {
   if (!c) return '';
   const counts = [c.piMissed ? `Pi missed ${c.piMissed} min` : '', c.carMissed ? `${CAR_LABEL} ${c.carMissed} min` : '', c.unknown ? `Unknown ${c.unknown} min` : '', c.waiting ? `On its way ${c.waiting} min` : '', c.deleted ? `Deleted in Manager ${c.deleted} min` : ''].filter(Boolean);
   const cover = c.coverage === 'none' ? ' Sentry USB\'s list doesn\'t cover this day, so it can\'t tell what the car wrote.' : c.coverage === 'partial' ? ' The list covers only part of this day.' : '';
+  const kept = c.notArchived ? ` ${c.notArchived.toLocaleString()} file${c.notArchived === 1 ? '' : 's'} the car wrote ${c.notArchived === 1 ? 'is' : 'are'} of a kind this share doesn't get.` : '';
+  // (all here is said only of a day the list covers whole)
+  const sum = counts.length ? `${counts.join(' · ')}.` : c.coverage === 'full' && !c.notArchived ? 'Every clip the car wrote is here.' : '';
   return `<div class="note small cf-note"><div><span class="faint">Car wrote</span> ${esc(c.carText)}</div><div><span class="faint">On the share</span> ${esc(c.shareText)}</div>
-    <div class="cf-sum">${esc(counts.length ? `${counts.join(' · ')}.` : 'Every clip the car wrote is here.')}${esc(cover)}</div>
+    <div class="cf-sum">${esc(`${sum}${kept}${cover}`.trim())}</div>
     ${(c.runs || []).map((r) => `<div class="cf-run"><span class="chip ${CF_KIND[r.kind]?.[1] || ''}">${esc(CF_KIND[r.kind]?.[0] || r.kind)}</span> <b class="num">${esc(r.when)}</b> ${esc(r.why)}</div>`).join('')}</div>`;
 };
 
@@ -55,7 +58,7 @@ async function followIndex(b, start) {
       await new Promise((r) => setTimeout(r, 3000));
       s = await api('/api/speeds/status');
     }
-    if (b.isConnected && (start || was)) toast(s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : 'Every clip is indexed already.');
+    if (b.isConnected && (start || was)) toast(`${s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : s.failed ? '' : 'Every clip is indexed already.'}${s.failed ? ` ${s.failed.toLocaleString()} clip${s.failed === 1 ? '' : 's'} could not be read.` : ''}`.trim());
   } catch (err) {
     if (start) toast(err.message);
   } finally {
@@ -265,11 +268,11 @@ export default {
       try {
         preview = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { day, through, category: f.category, preview: true } });
       } catch (err) { toast(err.message, 'bad'); return; }
-      if (!preview.recordings) { toast(preview.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : preview.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.'); return; }
+      if (!preview.recordings) { toast(preview.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : preview.arrivedLater ? CAME_LATER : preview.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.'); return; }
       const scope = f.category === 'all' ? '' : ` (${f.category} only, as filtered)`;
       const ok = await confirmDialog({
         title: through ? 'Move this day and every older day to the Recycle Bin?' : 'Move this day to the Recycle Bin?',
-        body: `<p><b>${plural(preview.recordings, 'recording')}</b> · <b>${bytes(preview.bytes)}</b> from ${esc(dayTitle(day))}${through ? ` and older${preview.days > 1 ? ` (${preview.days} days, oldest ${esc(preview.oldest)})` : ''}` : ''}${esc(scope)}.</p><p class="muted">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay.` : ''}${preview.continuing ? ` ${plural(preview.continuing, 'recording')} that run${preview.continuing === 1 ? 's' : ''} on into the next day stay${preview.continuing === 1 ? 's' : ''}.` : ''}</p>${canWithHtml(preview.can, through)}`,
+        body: `<p><b>${plural(preview.recordings, 'recording')}</b> · <b>${bytes(preview.bytes)}</b> from ${esc(dayTitle(day))}${through ? ` and older${preview.days > 1 ? ` (${preview.days} days, oldest ${esc(preview.oldest)})` : ''}` : ''}${esc(scope)}.</p><p class="muted">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay.` : ''}${preview.continuing ? ` ${plural(preview.continuing, 'recording')} that run${preview.continuing === 1 ? 's' : ''} on into the next day stay${preview.continuing === 1 ? 's' : ''}.` : ''}${laterText(preview.arrivedLater)}</p>${canWithHtml(preview.can, through)}`,
         ok: through ? 'Move day and older' : 'Move day', danger: true
       });
       if (!ok) return;

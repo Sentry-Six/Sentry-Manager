@@ -243,3 +243,59 @@ test('aurora Viewer: with a damaged front clip the next camera starts the clip a
   assert.equal(vids.back.currentTime, 12);
   assert.equal(page.length(), 48);
 });
+
+test('a converted Recent copy plays before a cut-short event copy in H.264, and a cut-short one does not', async () => {
+  const { inOrder } = await load();
+  const at = Date.UTC(2026, 11, 12, 20, 9, 30);
+  const copy = (rec, mb, codec, eventAt = null) => {
+    const c = clip(9, rec, 4, eventAt);
+    const each = (x) => Object.fromEntries(Object.keys(c.files).map((k) => [k, x]));
+    return { ...c, category: rec === 'recent' ? 'Recent' : 'Sentry', bytes: each(mb * 1e6), codecs: each(codec) };
+  };
+  for (const [recent, event, plays] of [
+    [[25, 'h265'], [40, 'h264'], 'recent'],
+    [[16, 'h265'], [40, 'h264'], 'recent'], // converted to much less than half
+    [[14, 'av1'], [40, 'h264'], 'recent'],
+    [[4, 'h265'], [70, 'h264'], 'sentry'],
+    [[40, 'h264'], [70, 'h264'], 'sentry'],
+    [[70, 'h264'], [33, 'h265'], 'recent']
+  ]) {
+    for (const order of [0, 1]) {
+      const two = [copy('recent', ...recent), copy('sentry', ...event, at)];
+      const [c, ...rest] = inOrder(order ? two.reverse() : two);
+      assert.equal(rest.length, 0);
+      assert.equal(c.files.front, `${plays}/9-front`, `${recent} / ${event}, order ${order}`);
+      assert.equal(c.eventAt, at);
+    }
+  }
+});
+
+test('every viewer that joins a day passes the codecs and says what did not load', () => {
+  for (const f of ['aurora/web/aurora', 'flux/web/flux', 'horizon/web/hz']) {
+    const js = pack(`${f}/pages/viewer.js`);
+    assert.match(js, /codecs\[m\[2\]\.toLowerCase\(\)\] = f\.codec/, f);
+    assert.match(js, /await wholeDay\(/, f);
+    assert.match(js, /if \(got\.missing && .*toast\(missingText\(got\.missing, got\.of\), 'bad'\)/, f);
+  }
+});
+
+test('a recording of the day that fails once is asked again; one that keeps failing is counted', async () => {
+  const { wholeDay, missingText } = await load();
+  const rows = ['a', 'b', 'c'].map((id, i) => ({ id, startKey: `2026-12-12_0${i}-00-00` }));
+  const day = async ({ fails = {}, again = rows, status = 0, atOnce }) => {
+    const left = { ...fails };
+    let listed = 0;
+    const get = async (r) => { if (left[r.id] > 0) { left[r.id] -= 1; throw Object.assign(new Error('no'), { status }); } return { id: r.id }; };
+    const out = await wholeDay(rows, get, async () => { listed += 1; return again; }, { waitMs: 0, atOnce });
+    return { ids: out.recs.map((r) => r.id).join(''), of: out.of, missing: out.missing, listed };
+  };
+  assert.deepEqual(await day({}), { ids: 'abc', of: 3, missing: 0, listed: 0 });
+  assert.deepEqual(await day({ fails: { b: 1 }, atOnce: 2 }), { ids: 'abc', of: 3, missing: 0, listed: 0 });
+  assert.deepEqual(await day({ fails: { b: 9 } }), { ids: 'ac', of: 3, missing: 1, listed: 0 });
+  // not found: the day is listed again, with its new id, or without it
+  const moved = [rows[0], { id: 'x', startKey: rows[1].startKey }, rows[2]];
+  assert.deepEqual(await day({ fails: { b: 9 }, status: 404, again: moved }), { ids: 'axc', of: 3, missing: 0, listed: 1 });
+  assert.deepEqual(await day({ fails: { b: 9 }, status: 404, again: [rows[0], rows[2]] }), { ids: 'ac', of: 2, missing: 0, listed: 1 });
+  await assert.rejects(day({ fails: { a: 9, b: 9, c: 9 } }), /no/);
+  assert.match(missingText(1, 3), /^1 of 3 recordings could not be loaded/);
+});

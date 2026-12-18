@@ -85,7 +85,9 @@ original clips, and the exported video is made new.
 - The finished file is kept on the server for **a day** (the 10 newest at
   most), in `data/exports`, then removed. Download it before then. A restart
   or an update doesn't lose it; an export still waiting or being made stops
-  with the restart, so start it again.
+  with the restart, so start it again. A download that was cut off can be resumed.
+- When the footage share goes away, the export waits up to 5 minutes for it and
+  then fails with the reason.
 - A video takes about twice its own size on the disk with the server's data
   folder while it is made: its clips, then the joined video beside them (a
   half-hour grid is about 600 MB, so 1.2 GB). Separate files per camera take

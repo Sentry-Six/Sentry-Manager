@@ -179,6 +179,55 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 - Footage check: a check that did not finish, or could not read some files, says so and no longer says all fine. With more than 100 broken clips there is a link to the full list.
 - Encoder: a read-only footage folder and clips skipped in a system folder are explained in plain words.
 - Viewer: the car data bar shows no old values where the car recorded none, and tries again when the data could not be read.
+- Older time zone names such as US/Central, Asia/Calcutta or Europe/Kiev now work everywhere: CAN logs are matched to the right drives, and cleanup, conversion and electricity price hours run at the right time.
+- Deleting one drive of a trip in another time zone no longer deletes the CAN logs of a different drive whose footage is still there.
+- While older footage is still being copied to a share, its CAN logs are kept: logs older than the car's oldest footage are only deleted once that footage has been the oldest for a week and the Sentry USB has nothing left to copy.
+- A protected or starred Sentry or Saved event stays protected when you rename its folder on the NAS, as long as the name still begins with its date and time; before, cleanup could take it.
+- "Keep the footage under (GB)" goes by a recording's newest clip, so a recording that runs over several days up to now is no longer moved before older ones.
+- "Delete through this date" keeps new footage the car recorded before its clock was set (named 1970) when it arrived after that date.
+- A cleanup time late in the evening now runs every night, also when the run ends after midnight, and a run that waits for the NAS is tried on past midnight.
+- A vehicle you removed no longer comes back at the next restart because SMB_SHARE or FOOTAGE_PATH is still in .env.
+- Automatic conversion to a separate folder now also copies the H.265 and AV1 clips that an earlier version had skipped, so none are missing from it.
+- With two helper servers and this server set to Off, a conversion no longer waits for the helper that is switched off while the other one is free.
+- A conversion you paused yourself and then resume outside the allowed hours now keeps running instead of being paused again.
+- When the footage share is nearly full, clips are no longer encoded only to be thrown away, and automatic conversion tries them again once there is room, including the ones it had given up on.
+- A conversion that could not be resumed when its hours began, for example because the data disk was full for a moment, is now resumed as soon as that works.
+- Cancelling an automatic conversion now lasts: those clips are left as they are until you press Check now or save the vehicle's settings, and only clips that arrive later convert by themselves.
+- A clip that keeps failing in automatic conversion now gives one warning per vehicle instead of up to three, and the warning closes by itself once the clip has converted.
+- Turning automatic conversion off for one vehicle while it converts now lets that conversion finish, and the other vehicles then get the GPU or CPU; conversions stuck this way continue after the update.
+- Drives: recording while the car is parked no longer joins two trips into one long one.
+- Drives: trips from before Sentry USB's drive data began are listed again, from your clips.
+- Driving in reverse now adds to a trip's distance instead of taking it off, and a drive that starts by backing out begins there.
+- Renaming a Sentry or Saved event folder no longer raises a false 'looks only partly archived' warning.
+- An opened day now counts the clips still on the Sentry USB as on their way, and no longer says every clip is here when the app cannot know.
+- Index speeds now says how many clips could not be read, and pressing it again tries those clips at once.
+- An export now waits when the footage share drops, and fails with the reason if it does not come back, instead of finishing with footage missing.
+- An export now names a camera file that is cut off or damaged partway.
+- One GPU failure during an export no longer puts every later export on the CPU until a restart.
+- Separate files for each camera are no longer joined from two picture sizes when a camera's first clip is empty or damaged.
+- An export download that was cut off can be resumed instead of starting again from zero.
+- The built-in Viewer and Encoder keep their language per browser, so one person's language no longer changes it for everybody, and watch-only accounts can choose their own.
+- A dismissed update notice stays away until a still newer build is out, instead of coming back at every check and every start.
+- Dismissed startup-check and 'disk is nearly full' alerts no longer come back after every restart; they return only when the problem went away and happened again.
+- Anonymous reports no longer contain the names of removed accounts, and no report contains a name mistyped at sign-in.
+- Restoring a database snapshot no longer signs in a device that was signed out since, such as a lost phone.
+- The support bundle also hides the shares, share users and names of vehicles that were changed or removed in the last week.
+- When two vehicles convert at the same time, each conversion's energy, clips and GB per kWh are counted properly.
+- A share that is only full is called full, and Health says to make room instead of changing the NAS permissions.
+- A name or typo in TRUSTED_PROXIES no longer keeps the server from starting: the entry is left out, with a warning in the log and in Health.
+- A blank or mistyped PUID or PGID now means 1000 instead of running the app as root.
+- The built-in Let's Encrypt certificate can be renewed again after its account key was lost or damaged.
+- The docker run command in the Security guide now works with SMB shares.
+- Horizon, Flux and Aurora: a whole day now plays and exports the complete minute when only Recent drives were converted, instead of an event's copy that ends early.
+- Horizon, Flux and Aurora: when a recording of the day fails to load it is tried again, and if it still fails the Viewer says how many are missing instead of leaving them out silently.
+- Sentry interface: the Overview, the Footage page and its date picker count days by the car's own time zone, not by the device you look from.
+- The Viewer's mph or km/h choice stays in your own browser and no longer changes other people's devices.
+- Moments, starred moments and 'Pick up where you left off' follow the 24-hour clock setting.
+- Aurora and Flux no longer show a negative speed while the car reverses.
+- Sentry interface: the Overview no longer says your footage is safe and up to date when a day is only partly archived, or when a clip with a wrong future date hides that footage stopped arriving.
+- Daylight: Home no longer says everything looks good when the share is full or a day is only partly archived.
+- The Footage page says every clip the car wrote is here only when Sentry USB's list covers the whole day and nothing is missing or still on its way.
+- A helper server that got a new address from the router can be given it with Change address, without pairing it again. It keeps its name, vehicles and settings.
 
 ## Build 186: A changelog per build
 

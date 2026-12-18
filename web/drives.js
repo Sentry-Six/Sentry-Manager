@@ -159,7 +159,7 @@ export function createDrivesPage(el, { vehicleId, vehicleName = '', open = () =>
     const dd = info.driveData;
     if (info.source === 'sentry-usb') {
       const extra = dd?.reading ? ' A newer copy is being read.' : '';
-      return `<div class="sv-source" data-source="sentry-usb">From Sentry USB's drive data${dd?.updatedAt ? `, updated ${esc(when(dd.readOf || dd.updatedAt))}` : ''}.${extra}${drives.some((d) => d.source === 'clips') ? ' Trips since its last drive are from your clips.' : ''}</div>`;
+      return `<div class="sv-source" data-source="sentry-usb">From Sentry USB's drive data${dd?.updatedAt ? `, updated ${esc(when(dd.readOf || dd.updatedAt))}` : ''}.${extra}${drives.some((d) => d.source === 'clips') ? ' Other trips are from your clips.' : ''}</div>`;
     }
     let text = 'From your clips: the car\'s own recording (Recent clips) grouped into trips.';
     if (dd?.reading) text += ` Reading Sentry USB's drive data${dd.progress ? ` (${dd.progress}%)` : ''}; its drives show here when it is done.`;

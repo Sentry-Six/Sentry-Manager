@@ -43,12 +43,8 @@ export async function initI18n() {
         currentLanguage = savedLang;
     } else {
         // First launch or no saved preference - detect system language
+        // (not saved: nobody chose it, and another browser may speak another one)
         currentLanguage = detectSystemLanguage();
-        
-        // Save the detected language so it persists
-        if (window.electronAPI?.setSetting) {
-            await window.electronAPI.setSetting('language', currentLanguage);
-        }
     }
     
     // (a language other than English is fetched now)

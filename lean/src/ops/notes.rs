@@ -32,7 +32,17 @@ const CONDITIONS: [&str; 3] = ["share:", "readonly:", "space:"];
 /// A vehicle's other alerts: what the self-check found on its share.
 const VEHICLE_CHECKS: [&str; 4] = ["health:share-", "health:write-", "health:space-", "health:warning-"];
 
-/// { key: level } of the dismissed alerts whose condition still holds (the settings table).
+/// Raised again at every start (or check) while they hold: a dismissal is kept for them too.
+const LASTING: [&str; 2] = ["health:", FS_FULL];
+
+/// The server's alert of a disk that is nearly full (the disk's label follows).
+pub const FS_FULL: &str = "server:fs-full:";
+
+/// The update notices: one dismissed stays away for that build only (the message names it).
+const NOTICES: [&str; 2] = ["image-update", "image-update-critical"];
+
+/// { key: level } of the dismissed alerts whose condition still holds (the settings table);
+/// an update notice's is { level, message }.
 const DISMISSED: &str = "notify-dismissed";
 
 /// { notification id: when } of what a watch-only account read: its own, never the admins'.
@@ -40,8 +50,9 @@ fn read_key(user: &str) -> String {
     format!("notify-read:{user}")
 }
 
+/// Whether a dismissal of `key` is remembered.
 fn is_condition(key: &str) -> bool {
-    CONDITIONS.iter().any(|p| key.starts_with(p))
+    CONDITIONS.iter().chain(&LASTING).any(|p| key.starts_with(p)) || NOTICES.contains(&key)
 }
 
 fn dismissed(db: &Connection) -> DbResult<Map<String, Value>> {
@@ -101,11 +112,18 @@ impl Notes {
         let (id, changed) = {
             let db = self.ctx.db();
             if let Some(key) = n.dedupe_key.as_deref().filter(|k| is_condition(k)) {
-                let was = dismissed(&db)?.get(key).and_then(Value::as_str).map(String::from);
-                if was.as_deref().is_some_and(|l| level_rank(l) >= level_rank(&n.level)) {
-                    return Ok(None);
-                }
-                if was.is_some() {
+                let mut m = dismissed(&db)?;
+                if let Some(was) = m.get(key).cloned() {
+                    let rank = level_rank(was["level"].as_str().or(was.as_str()).unwrap_or(""));
+                    let same = !NOTICES.contains(&key) || was["message"].as_str() == n.message.as_deref();
+                    if same && rank >= level_rank(&n.level) {
+                        // (it eased: turning worse again is news)
+                        if rank > level_rank(&n.level) && was.is_string() {
+                            m.insert(key.to_string(), json!(n.level));
+                            store::set(&db, DISMISSED, &Value::Object(m))?;
+                        }
+                        return Ok(None);
+                    }
                     forget_dismissed(&db, key)?;
                 }
             }
@@ -140,20 +158,36 @@ impl Notes {
         Ok(())
     }
 
-    /// Closes the open ones under `prefix` whose key is not in `keep`.
+    /// Closes the open ones under `prefix` whose key is not in `keep` (and forgets the dismissed ones).
     pub fn resolve_others(&self, prefix: &str, keep: &[String]) -> DbResult<()> {
+        let mut keys = self.dismissed_keys(prefix)?;
         let open = store::open_keys(&self.ctx.read_db(), prefix)?;
-        open.iter().filter(|k| !keep.contains(k)).try_for_each(|k| self.resolve(k))
+        keys.extend(open);
+        keys.iter().filter(|k| !keep.contains(k)).try_for_each(|k| self.resolve(k))
+    }
+
+    /// The dismissed alerts under `prefix` whose condition still holds, as far as is known.
+    pub fn dismissed_keys(&self, prefix: &str) -> DbResult<Vec<String>> {
+        let m = dismissed(&self.ctx.read_db())?;
+        Ok(m.into_iter().map(|(k, _)| k).filter(|k| k.starts_with(prefix)).collect())
     }
 
     pub fn dismiss(&self, id: f64) -> DbResult<()> {
         {
             let db = self.ctx.db();
-            let open = store::open_key(&db, id)?;
+            let open = store::open_key(&db, id)?.filter(|(k, _)| is_condition(k));
+            let message = match &open {
+                Some((k, _)) if NOTICES.contains(&k.as_str()) => Some(store::open_message(&db, k)?),
+                _ => None,
+            };
             store::resolve_id(&db, id)?;
-            if let Some((key, level)) = open.filter(|(k, _)| is_condition(k)) {
+            if let Some((key, level)) = open {
                 let mut m = dismissed(&db)?;
-                m.insert(key, json!(level));
+                let kept = match message {
+                    Some(message) => json!({ "level": level, "message": message }),
+                    None => json!(level),
+                };
+                m.insert(key, kept);
                 store::set(&db, DISMISSED, &Value::Object(m))?;
             }
         }
@@ -172,6 +206,8 @@ impl Notes {
                 store::resolve(&db, &key)?;
                 forget_dismissed(&db, &key)?;
             }
+            // (and those with a key of another form, such as its failed conversions)
+            store::resolve_vehicle(&db, id)?;
         }
         self.ctx.announce("notifications");
         Ok(())
@@ -189,6 +225,11 @@ impl Notes {
                     if !ids.contains(&id) && !gone.contains(&id) {
                         gone.push(id);
                     }
+                }
+            }
+            for id in store::open_vehicles(&db)? {
+                if !ids.contains(&id) && !gone.contains(&id) {
+                    gone.push(id);
                 }
             }
         }
@@ -320,6 +361,15 @@ impl Notes {
             self.raise(&Note::new("share", "info", format!("{}: footage is mounted read-only", vehicle.name)).vehicle(&vehicle.id).key(&ro_key).message(
                 "It is only read: conversions, the Recycle Bin, cleanup and restore are off until it is mounted read-write.",
             ))?;
+        } else if status.healthy && status.writable == Some(false) && status.full {
+            // (a full share is no matter of permissions)
+            let hint = status.hint.as_deref().filter(|h| !h.is_empty()).unwrap_or("Empty the Recycle Bin, or free some space on it.");
+            self.raise(
+                &Note::new("share", "warning", format!("{}: share is full", vehicle.name))
+                    .vehicle(&vehicle.id)
+                    .key(&ro_key)
+                    .message(format!("Nothing more can be saved on it. {hint}")),
+            )?;
         } else if status.healthy && status.writable == Some(false) {
             self.raise(
                 &Note::new("share", "warning", format!("{}: share is read-only", vehicle.name))
@@ -504,6 +554,58 @@ mod tests {
     }
 
     #[test]
+    fn a_dismissed_alert_that_eased_is_news_when_it_turns_worse_again() {
+        let notes = Notes::with_grace(FakeCtx::new(), 0);
+        let at = |pct: f64| notes.sync_share(&car(), Some(&free(pct))).unwrap();
+        at(4.0);
+        dismiss_all(&notes);
+        for pct in [5.5, 4.0] {
+            at(pct);
+            assert_eq!(rows(&notes, false), 1, "{pct}: hovering at the mark is no news");
+        }
+        at(8.0);
+        assert_eq!(rows(&notes, false), 1, "better is no news");
+        at(3.0);
+        let open = notes.list(true, None).unwrap();
+        assert_eq!((open.len(), &open[0]["level"], &open[0]["title"]), (1, &json!("critical"), &json!("Car: share almost full")));
+    }
+
+    #[test]
+    fn a_dismissed_update_notice_stays_away_for_its_build_only() {
+        let ctx = FakeCtx::new();
+        let notes = Notes::new(ctx.clone());
+        for (key, level) in [("image-update", "info"), ("image-update-critical", "critical")] {
+            let build = |n: &str| Note::new("update", level, "An update").key(key).message(format!("Build {n}"));
+            let before = rows(&notes, false);
+            notes.raise_anew(&build("131")).unwrap();
+            dismiss_all(&notes);
+            // (after a restart too)
+            let again = Notes::new(ctx.clone());
+            assert_eq!(again.raise_anew(&build("131")).unwrap(), None);
+            assert_eq!(again.raise(&build("131")).unwrap(), None);
+            assert_eq!((rows(&notes, true), rows(&notes, false)), (0, before + 1), "{key}");
+            assert!(notes.raise_anew(&build("132")).unwrap().is_some(), "{key}: a newer build is news");
+            dismiss_all(&notes);
+            notes.resolve(key).unwrap();
+            assert!(notes.raise_anew(&build("132")).unwrap().is_some(), "{key}: installed, then out again");
+            dismiss_all(&notes);
+        }
+    }
+
+    #[test]
+    fn a_full_share_is_called_full_not_read_only() {
+        let notes = Notes::with_grace(FakeCtx::new(), 0);
+        let st = |full: bool| ShareStatus { healthy: true, writable: Some(false), full, hint: full.then(|| "Empty the Recycle Bin.".to_string()), ..Default::default() };
+        let one = || notes.list(true, None).unwrap()[0].clone();
+        notes.sync_share(&car(), Some(&st(false))).unwrap();
+        assert_eq!(one()["title"], "Car: share is read-only");
+        notes.sync_share(&car(), Some(&st(true))).unwrap();
+        assert_eq!(rows(&notes, true), 1, "the same alert, with its new reason");
+        assert_eq!(one()["title"], "Car: share is full");
+        assert_eq!(one()["message"], "Nothing more can be saved on it. Empty the Recycle Bin.");
+    }
+
+    #[test]
     fn a_read_warning_that_turns_critical_is_unread_again() {
         let notes = Notes::with_grace(FakeCtx::new(), 0);
         let one = || notes.list(true, None).unwrap()[0].clone();
@@ -539,8 +641,14 @@ mod tests {
         assert!(left.len() == 7 && left.iter().all(|k| k.ends_with("two")), "{left:?}");
         // left over from before: closed at the start
         notes.raise(&Note::new("storage", "warning", "Gone").key("space:gone")).unwrap();
+        for id in ["gone", "gone2", "two"] {
+            notes.raise(&Note::new("conversion", "warning", "x").vehicle(id).key(format!("conversion-failed:auto:{id}"))).unwrap();
+        }
         notes.forget_missing(&["two".to_string()]).unwrap();
-        assert_eq!(open().len(), 7);
+        let left = open();
+        assert!(left.len() == 8 && left.iter().all(|k| k.ends_with("two")), "{left:?}");
+        notes.forget_vehicle("two").unwrap();
+        assert!(open().is_empty());
     }
 
     #[test]

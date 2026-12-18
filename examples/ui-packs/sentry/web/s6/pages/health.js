@@ -139,7 +139,7 @@ async function renderPage(el, ctx) {
         b &&
         (await confirmDialog({
           title: 'Restore this backup?',
-          body: '<p>Changes since then (accounts, settings, stars) are lost. Cleanup rules are turned off: check them afterwards, then turn them on again. Footage is not touched. The app will restart.</p>',
+          body: '<p>Changes since then (accounts, settings, stars) are lost, and passwords are those of that day. Devices signed out since then stay signed out; one that signed in since then signs in again. Cleanup rules are turned off: check them afterwards, then turn them on again. Footage is not touched. The app will restart.</p>',
           ok: 'Restore and restart',
           danger: true,
         }))

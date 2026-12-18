@@ -60,7 +60,7 @@ pub struct Config {
     pub tls_key_file: Option<String>,
     pub host: Option<String>,
     pub is_root: bool,
-    /// PUID / PGID (1000); 0 when not a positive integer
+    /// PUID / PGID (1000); 0 only when set to 0
     pub puid: u32,
     pub pgid: u32,
     /// the app's program and arguments: the `sentry-lean` beside this binary
@@ -75,14 +75,15 @@ pub struct Config {
     pub env: Vec<(String, String)>,
 }
 
+/// PUID or PGID as a user id; None when it is not one.
+fn id_of(text: &str) -> Option<u32> {
+    let n = js::string_to_number(text);
+    (js::is_integer(n) && n >= 0.0 && n <= f64::from(u32::MAX)).then_some(n as u32)
+}
+
+/// PUID or PGID: 1000 when it is not set, blank or no user id (only a plain 0 means root).
 fn id_env(v: Option<String>) -> u32 {
-    // Number(process.env.PUID ?? 1000), then Number.isInteger and > 0
-    let n = v.map(|s| js::string_to_number(&s)).unwrap_or(1000.0);
-    if js::is_integer(n) && n > 0.0 && n <= f64::from(u32::MAX) {
-        n as u32
-    } else {
-        0
-    }
+    v.filter(|s| !s.trim().is_empty()).and_then(|s| id_of(&s)).unwrap_or(1000)
 }
 
 impl Config {
@@ -450,6 +451,9 @@ impl Supervisor {
     /// The whole life of the supervisor; returns the exit code.
     /// `signals` carries SIGTERM and SIGINT (bin.rs), or what a test sends.
     pub async fn run(self: Arc<Self>, mut signals: mpsc::UnboundedReceiver<i32>) -> i32 {
+        for (k, v) in self.cfg.env.iter().filter(|(k, v)| (k == "PUID" || k == "PGID") && !v.trim().is_empty() && id_of(v).is_none()) {
+            self.warn(&format!("{k}=\"{v}\" is not a user id: 1000 is used instead."));
+        }
         {
             let log = |m: String| self.log(&m);
             let warn = |m: String| self.warn(&m);

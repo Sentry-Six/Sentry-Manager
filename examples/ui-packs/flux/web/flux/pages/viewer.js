@@ -9,7 +9,7 @@ import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
 import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, whenBack } from '/web/camSync.js';
-import { inOrder, indexOfKey, eventsOf } from '/web/playlist.js';
+import { inOrder, indexOfKey, eventsOf, wholeDay, missingText } from '/web/playlist.js';
 import { TimeChart, C } from '../charts.js';
 import { split, seg, wireSeg, empty } from '../ui.js';
 import '/web/units.js';
@@ -42,9 +42,10 @@ function segmentsOf(detail) {
     const m = CLIP_RE.exec(f.rel);
     if (!m) continue;
     const key = m[1];
-    if (!by.has(key)) by.set(key, { key, at: keyTime(key), files: {}, bytes: {}, rec: detail.id, recLabel: detail.start, category: detail.category, eventAt: textTime(detail.eventAt), dur: null });
+    if (!by.has(key)) by.set(key, { key, at: keyTime(key), files: {}, bytes: {}, codecs: {}, rec: detail.id, recLabel: detail.start, category: detail.category, eventAt: textTime(detail.eventAt), dur: null });
     by.get(key).files[m[2].toLowerCase()] = f.path;
     by.get(key).bytes[m[2].toLowerCase()] = f.size;
+    by.get(key).codecs[m[2].toLowerCase()] = f.codec || null;
   }
   return [...by.values()].sort((a, b) => a.key.localeCompare(b.key));
 }
@@ -183,6 +184,7 @@ export default {
       stage: $('#vw-stage'), videos: () => activeVideos(), main: () => master(), buttons: $('#vw-export').parentElement, step,
       where: () => { const s = st.segs[st.idx]; const m = master(); return s && m ? { vehicle: current()?.id, day: s.key.slice(0, 10), clip: s.key, second: m.currentTime } : null; },
       resumeTo: (pos) => go(`#/viewer?day=${encodeURIComponent(pos.day)}&at=${encodeURIComponent(`${pos.clip}~${pos.second}`)}&autoplay=0`),
+      clock: (hms) => wall(hms),
       offerResume: !params.get('at') && !params.get('rec') && !params.get('day')
     });
     // three saved camera layouts (web/layouts.js)
@@ -231,13 +233,12 @@ export default {
           date = latest.recordings[0]?.day || latest.dates?.[0];
         }
         if (!date) return { pickList: [] };
-        const all = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?date=${encodeURIComponent(date)}&limit=500`);
-        pickList = all.recordings;
-        const sorted = all.recordings.slice().sort((a, b) => String(a.startKey).localeCompare(String(b.startKey)));
-        recs = await Promise.all(sorted.map((r) => detailOf(r.id).catch(() => null)));
-        recs = recs.filter(Boolean);
+        const list = async () => { pickList = (await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?date=${encodeURIComponent(date)}&limit=500`)).recordings; return pickList; };
+        const got = await wholeDay(await list(), (r) => detailOf(r.id), list);
+        recs = got.recs;
+        if (got.missing && alive) toast(missingText(got.missing, got.of), 'bad');
         st.title = `${dayTitle(date)} · whole day`;
-        $('#vw-sub').textContent = `${recs.length} recordings played in order`;
+        $('#vw-sub').textContent = `${got.missing ? `${recs.length} of ${got.of}` : recs.length} recordings played in order`;
       }
       st.segs = inOrder(recs.flatMap(segmentsOf));
       return { pickList, recId, day };
@@ -624,7 +625,7 @@ export default {
       } else {
         $('#t-note').textContent = `${tel.recs.length} telemetry records · ${st.fps.toFixed(1)} fps · tap or drag the chart for a readout`;
         const f = st.units === 'mph' ? 2.23694 : 3.6;
-        chart.set(tel.times, { speed: tel.recs.map((r) => (fin(r.speed) ? r.speed * f : null)), steer: tel.recs.map((r) => (fin(r.steering) ? Math.abs(r.steering) : null)) });
+        chart.set(tel.times, { speed: tel.recs.map((r) => (fin(r.speed) ? Math.abs(r.speed) * f : null)), steer: tel.recs.map((r) => (fin(r.steering) ? Math.abs(r.steering) : null)) });
       }
       drawTelemetry();
     }
@@ -633,7 +634,7 @@ export default {
       const r = st.tel && m ? recordAt(st.tel, m.currentTime * 1000) : null;
       map.setPosition(r);
       const f = st.units === 'mph' ? 2.23694 : 3.6;
-      $('#t-speed').textContent = r && fin(r.speed) ? Math.round(r.speed * f) : '—';
+      $('#t-speed').textContent = r && fin(r.speed) ? Math.round(Math.abs(r.speed) * f) : '—';
       el.querySelectorAll('#t-gear [data-g]').forEach((g) => g.classList.toggle('on', Boolean(r) && g.dataset.g === r.gear));
       const ang = r && fin(r.steering) ? r.steering : 0;
       $('#t-wheel').style.transform = `rotate(${ang.toFixed(1)}deg)`;

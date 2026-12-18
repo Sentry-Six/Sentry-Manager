@@ -333,7 +333,7 @@ export default {
       box.innerHTML = state.vehicles.map((v) => {
         const s = v.share || {};
         const used = fin(s.totalBytes) && s.totalBytes ? (1 - s.freeBytes / s.totalBytes) * 100 : null;
-        const status = !s.healthy ? chip('unavailable', 'red') : s.writable === false ? chip('read-only', 'amber') : chip('online', 'green');
+        const status = !s.healthy ? chip('unavailable', 'red') : s.writable === false ? chip(s.full ? 'share full' : 'read-only', 'amber') : chip('online', 'green');
         const cats = Object.entries(v.inventory?.byCategory || {}).map(([c, x]) => `<span class="cat ${c}">${esc(c)} ${x.recordings}</span>`).join('');
         return `<div class="veh"><div class="veh-top"><b>${esc(v.name)}</b>${status}</div>
           ${meter(used, used > 95 ? 'red' : used > 85 ? 'amber' : 'violet')}

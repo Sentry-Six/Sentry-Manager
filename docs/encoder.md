@@ -21,7 +21,9 @@ what. The schedule, the time window and off-peak are shared: each check goes
 through the automatic vehicles one after another, one conversion at a time,
 and a vehicle whose share is down doesn't hold up the others. Settings are
 changed while nothing is converting (the vehicle picker is locked during a
-conversion).
+conversion). Cancelling an automatic conversion leaves the clips that are there now
+as they are. Clips that arrive later still convert by themselves, and *Check now*
+or saving the vehicle's settings converts the rest too.
 
 **Encoding per vehicle** (Encoder → *Encoding per vehicle*; in the example
 interfaces, its own page next to the Encoder) shows one card per vehicle with
@@ -287,6 +289,11 @@ say) can encode clips for this one. It becomes one more row under
 under Parallel conversions); the node keeps its own name. On the node,
 **Encode with** chooses how it encodes: its **GPU** (the default; the CPU only
 on a computer without one), **GPU, then CPU if it fails**, or **CPU only**. A clip the node can't encode comes back here.
+
+**Change address** is for a node that got a new address from the router: enter
+the new one (it asks for your password). It is saved only when the same node
+answers there, and the node keeps its name, its vehicles and its rows under
+Parallel conversions.
 
 **Vehicles first** (per node, on the Nodes page) gives a node its own
 vehicles for automatic conversion, in order. Automatic conversion then runs

@@ -386,6 +386,10 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             } else if before.name != v.name || before.timezone != v.timezone {
                 app.core.audit(Level::Info, &format!("Vehicle {} renamed or time zone changed: {}", v.id, who.by()));
             }
+            // (the support bundle learns from this line which old name to replace in the logs)
+            if before.name != v.name {
+                app.core.log("vehicles", Level::Info, &format!("Vehicle \"{}\" ({}) has a new name", before.name, v.id));
+            }
             let (was, now) = (super::cars::normalize_car(before.raw.get("car")), super::cars::normalize_car(v.raw.get("car")));
             if was != now {
                 app.core.audit(Level::Info, &format!("Vehicle {} car model: {} -> {}: {}", v.id, say_car(&was), say_car(&now), who.by()));
@@ -404,8 +408,13 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             tri!(who.require_confirmed());
             let v = tri!(vehicle_or_404(app, id));
             tri!(not_converting(app, &v));
+            let beside = tri!(app.vehicles.sharing(id));
             tri!(app.vehicles.remove(id));
-            let name = v.name.clone();
+            // (a vehicle on the same share took over what it protected: marked by a scan)
+            for (other, ..) in beside {
+                app.scan(&other.id, true);
+            }
+            let (name, was) = (v.name.clone(), describe_source(&v.source));
             // (the vehicle is gone either way: what else was kept of it is logged when it stays)
             if let Err(e) = super::deleted_clips::forget(app.core.db(), id) {
                 app.core.log("server", Level::Warn, &format!("Vehicle {id} removed, its list of deleted clips stays: {e}"));
@@ -422,7 +431,7 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             // (after a scan of it still running: not waited for here)
             let a = app.clone();
             std::thread::spawn(move || a.forget_footage(&v.id));
-            app.core.audit(Level::Info, &format!("Vehicle \"{}\" ({}) removed (its footage is untouched): {}", name, id, who.by()));
+            app.core.audit(Level::Info, &format!("Vehicle \"{}\" ({}) removed (its footage is untouched), {was}: {}", name, id, who.by()));
             ok(json!({ "ok": true }))
         }
         ("POST", ["vehicles", id, "reconnect"]) => {
@@ -592,7 +601,9 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
 /// "Delete this day" / "Delete through this date": the day's recordings (or that day's and
 /// every older one's) go to the Recycle Bin, protected ones stay; preview only counts them.
 /// A recording that runs past midnight into a day not asked for stays too (cleanup policies age
-/// it by its last day as well): how many is told as `continuing`, when there are any.
+/// it by its last day as well): how many is told as `continuing`, when there are any. So does one
+/// "through" takes only by a name from before the car set its clock, when it came after the day
+/// asked for: told as `arrivedLater`.
 fn trash_days(app: &Arc<App>, who: &Caller, id: &str, b: &Value) -> Option<Res<Reply>> {
     let v = tri!(vehicle_or_404(app, id));
     let day = if js::truthy(b.get("day")) { js::string(&b["day"]) } else { String::new() };
@@ -604,12 +615,17 @@ fn trash_days(app: &Arc<App>, who: &Caller, id: &str, b: &Value) -> Option<Res<R
     let st = app.state_of(&v.id);
     let list: Vec<_> = st.as_ref().map(|s| s.recordings.iter().filter(|r| category.map_or(true, |c| c.as_str() == Some(r.category))).filter(|r| if through { r.day <= day } else { r.day == day }).cloned().collect()).unwrap_or_default();
     let (movable, continuing): (Vec<_>, Vec<_>) = list.iter().filter(|r| !r.protected).cloned().partition(|r| r.last_day <= day);
+    let by_arrival = through && day.as_str() >= super::inventory::FIRST_DAY;
+    let (later, movable): (Vec<_>, Vec<_>) = movable.into_iter().partition(|r| by_arrival && super::policies::arrived_stamp(r, &v.timezone).is_some_and(|at| at[..10] > *day));
     let mut summary = Map::new();
     summary.insert("recordings".into(), json!(movable.len()));
     summary.insert("bytes".into(), json!(movable.iter().map(|r| r.bytes).sum::<u64>()));
-    summary.insert("protected".into(), json!(list.len() - movable.len() - continuing.len()));
+    summary.insert("protected".into(), json!(list.len() - movable.len() - continuing.len() - later.len()));
     if !continuing.is_empty() {
         summary.insert("continuing".into(), json!(continuing.len()));
+    }
+    if !later.is_empty() {
+        summary.insert("arrivedLater".into(), json!(later.len()));
     }
     summary.insert("days".into(), json!(movable.iter().map(|r| r.day.as_str()).collect::<std::collections::HashSet<_>>().len()));
     summary.insert("oldest".into(), if movable.is_empty() { Value::Null } else { json!(movable.iter().map(|r| r.day.as_str()).fold(day.as_str(), |a, x| if x < a { x } else { a })) });
@@ -719,6 +735,38 @@ mod tests {
         assert_eq!(rate_of(&days(&[("2026-12-14", 400), ("2026-12-18", 400)]), now), 160.0);
         assert_eq!(rate_of(&days(&[("2026-10-19", 500)]), now), 0.0);
         assert_eq!(rate_of(&[], now), 0.0);
+    }
+
+    #[test]
+    fn delete_through_a_date_keeps_what_came_after_it_under_a_name_from_before_the_clock_was_set() {
+        let f = crate::footage::testing::on_core("routes-unset-clock");
+        let clips = f.dir.join("footage/car/TeslaCam/RecentClips");
+        std::fs::create_dir_all(&clips).unwrap();
+        for n in ["1970-01-01_00-03-00", "2020-01-01_08-00-00"] {
+            std::fs::write(clips.join(format!("{n}-front.mp4")), b"clip").unwrap();
+        }
+        // (dated 1970 here too: every look at it goes by when it came)
+        f.app.scan_now("car", false).unwrap();
+        let who = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        let preview = |day: &str, through: bool| match handle(&f.app, &who, "POST", &["vehicles", "car", "trash-days"], &HashMap::new(), Some(&json!({ "day": day, "through": through, "preview": true }))).unwrap().unwrap() {
+            Reply::Json(v) => (v["recordings"].as_u64().unwrap(), v["oldest"].clone(), v["protected"].clone(), v.get("arrivedLater").cloned()),
+            _ => panic!("not JSON"),
+        };
+        assert_eq!(preview("2021-01-01", true), (1, json!("2020-01-01"), json!(0), Some(json!(1))));
+        assert_eq!(preview("2099-01-01", true), (2, json!("1970-01-01"), json!(0), None));
+        assert_eq!(preview("1970-01-01", false), (1, json!("1970-01-01"), json!(0), None), "asked for by its name");
+        assert_eq!(preview("1970-01-02", true).0, 1);
+    }
+
+    #[test]
+    fn the_log_names_what_a_renamed_and_a_removed_vehicle_was_for_the_support_bundle() {
+        let f = crate::footage::testing::on_core("routes-former");
+        let who = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        let call = |method: &str, body: Value| handle(&f.app, &who, method, &["vehicles", "car"], &HashMap::new(), Some(&body)).unwrap().map(|_| ()).unwrap();
+        call("PUT", json!({ "name": "Van" }));
+        assert_eq!(f.logged("Vehicle \"Car\" (car) has a new name"), 1);
+        call("DELETE", json!(null));
+        assert_eq!(f.logged("Vehicle \"Van\" (car) removed (its footage is untouched), folder /"), 1);
     }
 
     #[test]

@@ -51,7 +51,7 @@ export default {
           ${list.length ? `<ol class="cars-first" style="margin-top:8px">${list.map((id, i) => `<li><span class="rank">${i + 1}</span><span>${esc(carName(id))}</span>${i ? `<button class="btn ghost icon" type="button" data-car-up="${esc(n.id)}" data-car="${esc(id)}" aria-label="Move ${esc(carName(id))} up">${icon('up')}</button>` : ''}<button class="btn ghost icon" type="button" data-car-rm="${esc(n.id)}" data-car="${esc(id)}" aria-label="Remove ${esc(carName(id))}">${icon('x')}</button></li>`).join('')}</ol>` : ''}
           ${left.length ? `<label class="field" style="margin-top:8px;max-width:320px"><span class="sr-only">Add a vehicle for ${esc(n.name)}</span><select class="input" data-car-add="${esc(n.id)}"><option value="">Add a vehicle…</option>${left.map((v) => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join('')}</select></label>` : ''}</div>` : ''}
         ${benchHtml(n, d.benches[n.id], running)}
-        <div class="row"><button class="btn sm" type="button" data-rename="${esc(n.id)}">Rename</button><button class="btn sm danger" type="button" data-remove="${esc(n.id)}">${icon('trash')} Remove</button></div>
+        <div class="row"><button class="btn sm" type="button" data-rename="${esc(n.id)}">Rename</button><button class="btn sm" type="button" data-address="${esc(n.id)}" data-now="${esc(n.address)}">Change address</button><button class="btn sm danger" type="button" data-remove="${esc(n.id)}">${icon('trash')} Remove</button></div>
       </article>`;
     }
 
@@ -162,6 +162,14 @@ export default {
           const name = await promptDialog({ title: 'Rename node', label: 'Name', value: nodeName(rn.dataset.rename), maxlength: 64, body: '<p class="muted small">Shown here and in the Encoder. The node keeps its own name.</p>' });
           if (!name || !name.trim()) return;
           await api(`/api/nodes/${encodeURIComponent(rn.dataset.rename)}`, { method: 'PUT', body: { name: name.trim() } }).catch((err) => toast(err.message, 'bad'));
+        })();
+      }
+      const ad = t.closest('[data-address]');
+      if (ad) {
+        return once(async () => {
+          const address = (await promptDialog({ title: 'Change address', label: 'Node address', value: ad.dataset.now, body: '<p class="muted small">The new address of the same computer, for example after the router gave it another one. It is saved only when the paired node answers there; its name, vehicles and settings stay. This asks for your password.</p>' }))?.trim();
+          if (!address || address === ad.dataset.now) return;
+          await api(`/api/nodes/${encodeURIComponent(ad.dataset.address)}`, { method: 'PUT', body: { address } }).then(() => toast('Address changed.'), (err) => toast(err.message, 'bad'));
         })();
       }
       const rm = t.closest('[data-remove]');

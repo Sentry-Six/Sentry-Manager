@@ -2,7 +2,9 @@ import { icon } from '../icons.js';
 import { ownedRender, scope } from '../core.js';
 import { api, esc, act, sheet } from '../core.js';
 import {
-  dayLabel,
+  dayKey,
+  carNow,
+  dayLabel as labelOn,
   timeRange,
   timeLabel,
   size,
@@ -13,13 +15,17 @@ import {
 } from '../format.js';
 import { createSelection, longPress, changeScope } from '../selection.js';
 import { open as datepicker } from './datepicker.js';
-import { missingText } from '/web/cleanupNotes.js';
+import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
 const RUNS_ON =
   'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.';
 /** The day a recording's last clip is of (its own day when the end is not known). */
 export function lastDay(r) {
   const end = String(r.end || '').slice(0, 10);
   return end > r.day ? end : r.day;
+}
+/** A recording named from before the car set its clock, that reached the share after this day (as the server's trash-days). */
+function cameLater(r, day, timezone) {
+  return day >= '2018-10-01' && !!r.arrivedMs && dayKey(carNow(timezone, new Date(r.arrivedMs))) > day;
 }
 const memories = new Map();
 let lastVehicle;
@@ -50,6 +56,8 @@ async function renderPage(el, ctx) {
       : '<h2>No vehicles yet.</h2><p>An administrator can add a vehicle.</p>';
     return;
   }
+  // (days go by the car's own clock, not this device's)
+  const dayLabel = (day) => labelOn(day, carNow(v.timezone));
   const id = encodeURIComponent(v.id),
     base = `/api/vehicles/${id}`,
     query = new URLSearchParams(location.hash.split('?')[1] || '');
@@ -125,7 +133,7 @@ async function renderPage(el, ctx) {
   const scopeToken = () =>
     JSON.stringify([current()?.id, f.category, f.from, f.to, f.selection.generation()]);
   // moving: to the Recycle Bin, where a recording that runs past midnight goes by its last day
-  // (as the server's trash-days); how many stay for that is `continuing`
+  // (as the server's trash-days); how many stay for that is `continuing`, and `later` how many came after that day
   async function targets(ids, day, through, explicit, moving = false) {
     if (!admin) return null;
     cancelAction();
@@ -135,8 +143,14 @@ async function renderPage(el, ctx) {
     const asked = rows.filter((r) =>
       day ? (through ? r.day <= day : r.day === day) : ids.includes(r.id),
     );
-    const wanted = day && moving ? asked.filter((r) => lastDay(r) <= day) : asked;
-    const continuing = asked.filter((r) => !r.protected && !wanted.includes(r)).length;
+    const stays = new Set(
+      day && through ? asked.filter((r) => !r.protected && cameLater(r, day, v.timezone)) : [],
+    );
+    const wanted =
+      day && moving ? asked.filter((r) => lastDay(r) <= day && !stays.has(r)) : asked;
+    const continuing = asked.filter(
+      (r) => !r.protected && !wanted.includes(r) && !stays.has(r),
+    ).length;
     if (explicit) {
       f.selection.clear();
       f.selection.add(wanted.map((r) => r.id));
@@ -152,6 +166,7 @@ async function renderPage(el, ctx) {
     return {
       ids: selected.map((r) => r.id),
       continuing,
+      later: stays.size,
       active,
       signal: controller.signal,
     };
@@ -181,6 +196,7 @@ async function renderPage(el, ctx) {
     if (!flow?.active()) return;
     if (!flow.ids.length) {
       if (flow.continuing) toast(RUNS_ON);
+      else if (flow.later) toast(CAME_LATER);
       return;
     }
     const body = { ids: flow.ids };
@@ -192,12 +208,18 @@ async function renderPage(el, ctx) {
     let withCan = false;
     const can = preview.can;
     if (!preview.recordings) {
-      toast(flow.continuing ? RUNS_ON : 'Nothing to move. Protected recordings stay.');
+      toast(
+        flow.continuing
+          ? RUNS_ON
+          : flow.later
+            ? CAME_LATER
+            : 'Nothing to move. Protected recordings stay.',
+      );
       return;
     }
     const yes = await confirmDialog({
       title: through ? 'Move this day and older?' : 'Move to Recycle Bin?',
-      body: `<p>${plural(flow.ids.length, 'selected recording')} submitted; ${plural(preview.recordings, 'recording')} move to the Recycle Bin. Protected recordings stay.${flow.continuing ? ` ${plural(flow.continuing, 'recording')} that run${flow.continuing === 1 ? 's' : ''} on into the next day stay${flow.continuing === 1 ? 's' : ''}.` : ''} You can restore the footage until you empty the bin, or until your cleanup rule does if it is set to.</p>${can ? `<label><input type="checkbox" name="withCan" ${can.skip ? 'disabled' : ''}> Also delete its CAN data (${Number(can.logs || 0).toLocaleString()} logs)</label><p class="danger">${can.skip ? esc(can.skip) : 'CAN data is permanently deleted now. It does not come back if you restore the footage.'}</p>` : ''}`,
+      body: `<p>${plural(flow.ids.length, 'selected recording')} submitted; ${plural(preview.recordings, 'recording')} move to the Recycle Bin. Protected recordings stay.${flow.continuing ? ` ${plural(flow.continuing, 'recording')} that run${flow.continuing === 1 ? 's' : ''} on into the next day stay${flow.continuing === 1 ? 's' : ''}.` : ''}${laterText(flow.later)} You can restore the footage until you empty the bin, or until your cleanup rule does if it is set to.</p>${can ? `<label><input type="checkbox" name="withCan" ${can.skip ? 'disabled' : ''}> Also delete its CAN data (${Number(can.logs || 0).toLocaleString()} logs)</label><p class="danger">${can.skip ? esc(can.skip) : 'CAN data is permanently deleted now. It does not come back if you restore the footage.'}</p>` : ''}`,
       ok: 'Move to Recycle Bin',
       danger: true,
       signal: flow.signal,
@@ -315,6 +337,7 @@ async function renderPage(el, ctx) {
         datepicker(b, {
           from: f.from,
           to: f.to,
+          now: carNow(v.timezone),
           daysWithFootage: new Set(d.dates),
           getSummary: async (range) => {
             const out = await api(

@@ -118,7 +118,13 @@ impl AppState {
         let audit = logger.scope("audit");
         // (unreadable security settings stop the start: the defaults would lift bans and rules)
         let access = Access::new(db.clone(), Some(audit.clone()))?;
-        let proxy = Proxy { trust_proxy: config.trust_proxy, trusted: proxy_matcher(config.trusted_proxies.as_deref())? };
+        let (trusted, left_out) = proxy_matcher(config.trusted_proxies.as_deref());
+        let proxy = Proxy { trust_proxy: config.trust_proxy, trusted, left_out: !left_out.is_empty() };
+        if config.trust_proxy {
+            for line in left_out {
+                log.warn(line);
+            }
+        }
         // the support chat is gone; its ticket is not kept
         match db.get("supportTicket") {
             Ok(Some(v)) if !v.is_null() => {

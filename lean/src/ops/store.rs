@@ -119,6 +119,19 @@ pub fn resolve(db: &Connection, key: &str) -> DbResult<usize> {
     Ok(db.execute("UPDATE notifications SET resolved_at = ? WHERE dedupe_key = ? AND resolved_at IS NULL", params![now_ms(), key])?)
 }
 
+/// Closes every open notification of one vehicle.
+pub fn resolve_vehicle(db: &Connection, vehicle: &str) -> DbResult<()> {
+    db.execute("UPDATE notifications SET resolved_at = ? WHERE vehicle_id = ? AND resolved_at IS NULL", params![now_ms(), vehicle])?;
+    Ok(())
+}
+
+/// The vehicles that have an open notification.
+pub fn open_vehicles(db: &Connection) -> DbResult<Vec<String>> {
+    let mut st = db.prepare("SELECT DISTINCT vehicle_id FROM notifications WHERE resolved_at IS NULL AND vehicle_id IS NOT NULL")?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(all(rows)?)
+}
+
 /// The level of the open notification under `key`, if one is open.
 pub fn open_level(db: &Connection, key: &str) -> DbResult<Option<String>> {
     Ok(one(db.query_row("SELECT level FROM notifications WHERE dedupe_key = ? AND resolved_at IS NULL", [key], |r| r.get(0)))?)

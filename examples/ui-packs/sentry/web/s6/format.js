@@ -1,6 +1,28 @@
 export function dayKey(date = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
+/** Now on the car's own clock (its footage is named by it), as a local Date; the device's time without a known zone. */
+export function carNow(timezone, at = new Date()) {
+  try {
+    const p = Object.fromEntries(
+      new Intl.DateTimeFormat('en-CA', {
+        timeZone: timezone || undefined,
+        hourCycle: 'h23',
+        year: 'numeric',
+        month: 'numeric',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: 'numeric',
+        second: 'numeric',
+      })
+        .formatToParts(at)
+        .map((x) => [x.type, Number(x.value)]),
+    );
+    return new Date(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  } catch {
+    return new Date(at);
+  }
+}
 export function dayLabel(day, now = new Date()) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day || '')) return 'Date unknown';
   const yesterday = new Date(now);

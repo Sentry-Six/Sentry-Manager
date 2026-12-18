@@ -30,6 +30,21 @@ function telemetry(name) {
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 }
 
+test('the speed is never negative: in reverse the car records it below zero', () => {
+  assert.match(viewer('aurora'), /const sp = fin\(r\.speed\) \? Math\.abs\(r\.speed\) \*/);
+  assert.equal(viewer('flux').match(/Math\.abs\(r\.speed\) \* f/g).length, 2, 'the number and the chart');
+  for (const name of ['aurora', 'flux']) assert.doesNotMatch(viewer(name), /[^(]r\.speed \*/, name);
+});
+
+test('daylight: played again after its end, every camera starts from the beginning', () => {
+  const cam = (duration) => ({ src: 'x', duration, currentTime: duration, ended: true, plays: 0, play() { this.plays += 1; return Promise.resolve(); } });
+  const [pillar, front, back] = [cam(60), cam(60), cam(60)];
+  const pastEnd = (m, x) => x !== m && x.duration > 0 && m.currentTime >= x.duration - 0.05;
+  run({ videos: new Map([['left_pillar', pillar], ['front', front], ['back', back]]), master: () => front, pastEnd, st: { rate: 1 }, failed: new Set(), load() {}, drawPlay() {} },
+    `let pendingSeek = 0; ${between(viewer('daylight'), '  function playAll() {', '  const toggle = ')} playAll();`);
+  for (const v of [pillar, front, back]) assert.deepEqual([v.currentTime, v.plays], [0, 1]);
+});
+
 // ---------- driving data ----------
 for (const name of Object.keys(PACKS)) {
   test(`${name}: no driving data where the car recorded none`, async () => {

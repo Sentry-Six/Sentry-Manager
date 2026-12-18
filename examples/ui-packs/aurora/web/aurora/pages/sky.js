@@ -52,7 +52,7 @@ function hero(v) {
     : '';
   const health = s.healthy === false
     ? `<p class="note bad" style="margin-top:14px">${icon('warn')} ${esc(s.lastError || 'The footage can’t be reached right now.')}${s.hint ? ` ${esc(s.hint)}` : ''}</p>`
-    : s.writable === false ? '<p class="note warn" style="margin-top:14px">Read-only: footage can be watched, not converted or moved.</p>' : '';
+    : s.writable === false ? s.full ? '<p class="note warn" style="margin-top:14px">The share is full: empty the Recycle Bin or free some space.</p>' : '<p class="note warn" style="margin-top:14px">Read-only: footage can be watched, not converted or moved.</p>' : '';
   const line = inv.recordings !== undefined
     ? `${plural(inv.recordings, 'recording')} · ${bytes(inv.bytes)} of footage${typeof inv.days === 'number' ? ` · ${plural(inv.days, 'day')}` : ''}${v.saved?.bytes ? ` · ${bytes(v.saved.bytes)} saved by conversions` : ''}${v.scanning ? ' · scanning now' : inv.scannedAt ? ` · checked ${ago(inv.scannedAt)}` : ''}`
     : v.scanning ? 'Looking through the footage for the first time…' : 'Not scanned yet.';

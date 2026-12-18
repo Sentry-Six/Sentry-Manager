@@ -53,6 +53,12 @@ const MIN_PART: f64 = 1.5 / FPS as f64;
 /// How long reading one camera file's picture size and length may take
 const PROBE_LIMIT: Duration = Duration::from_secs(20);
 pub const GPU_ENCODERS: [&str; 3] = ["h264_nvenc", "h264_qsv", "h264_vaapi"];
+/// How long an export waits for a footage share that went away
+const SHARE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 300 });
+/// What an export answers when the share did not come back
+const SHARE_GONE: &str = "the footage share went away during the export. Start the export again once the share is back.";
+/// How often one part is rendered again after the share failed while it was read
+const PART_RETRIES: u32 = 3;
 
 /// A refusal of the request (400, shown as written).
 #[derive(Debug, Clone, PartialEq)]
@@ -324,7 +330,12 @@ pub fn part_args(clip: &Clip, layout: &Layout, ass_name: &str, out_name: &str, e
         // (a file that ends before the part does is black from there, so every video is as long as the part)
         let pad = if clip.file(cam).is_some() { format!(",tpad=stop_duration={}", js::to_fixed(dur, 3)) } else { String::new() };
         if layout.cols == 1 && layout.rows == 1 {
-            filters.push(format!("[{i}:v]scale=w='min(iw,1920)':h=-2,setsar=1,fps={FPS}{pad}[v{i}]"));
+            // (every part the same size, so they join into one video)
+            let size = match (layout.w, layout.h) {
+                (Some(w), Some(h)) => format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"),
+                _ => "scale=w='min(iw,1920)':h=-2".into(),
+            };
+            filters.push(format!("[{i}:v]{size},setsar=1,fps={FPS}{pad}[v{i}]"));
         } else {
             filters.push(format!("[{i}:v]scale={TILE_W}:{TILE_H}:force_original_aspect_ratio=decrease,pad={TILE_W}:{TILE_H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={FPS}{pad}[v{i}]"));
         }
@@ -376,6 +387,26 @@ fn io_error(e: std::io::Error) -> String {
 /// lines, or (some of its messages name only what came of it) nothing is left.
 fn stopped_by_full_disk(stderr: &str, dir: &Path) -> bool {
     stderr.contains("No space left on device") || stderr.contains("Disk quota exceeded") || crate::can::util::free_bytes(dir).is_some_and(|f| f < 256.0 * 1024.0)
+}
+
+/// Whether ffmpeg, which takes a read error for the end of the file, says the share failed it.
+fn read_failed(stderr: &str) -> bool {
+    ["Input/output error", "Host is down", "No route to host", "Stale file handle", "Transport endpoint is not connected", "Connection timed out", "Connection reset", "Resource temporarily unavailable"].iter().any(|m| stderr.contains(m))
+}
+
+/// The cameras ffmpeg found damaged in a part (their labels), from what it said though it went on
+/// to the end: by its input's number or its file's name, else the only one drawn. None: nothing
+/// was damaged; empty: it cannot be told which.
+fn damaged_cams(stderr: &str, clip: &Clip, layout: &Layout) -> Option<Vec<&'static str>> {
+    let bad: Vec<&str> = stderr.lines().filter(|l| read_failed(l) || ["partial file", "Error during demuxing", "Invalid NAL unit size"].iter().any(|m| l.contains(m))).collect();
+    if bad.is_empty() {
+        return None;
+    }
+    if let [(cam, _)] = clip.files.as_slice() {
+        return Some(vec![cam_name(cam)]);
+    }
+    let named = |i: usize, cam: &String| clip.file(cam).is_some_and(|f| bad.iter().any(|l| l.contains(f) || l.contains(&format!("in#{i}/"))));
+    Some(layout.cams.iter().enumerate().filter(|(i, cam)| named(*i, cam)).map(|(_, cam)| cam_name(cam)).collect())
 }
 
 /// The room an export takes on the disk at its fullest, from the part made so
@@ -750,6 +781,71 @@ impl Exporter {
         p
     }
 
+    /// Whether a source file cannot be read because the share it is on is away (not because it is
+    /// damaged, or gone from a folder that is there).
+    fn share_away(&self, file: &str) -> bool {
+        use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+        let path = Path::new(file);
+        match std::fs::File::open(path).and_then(|mut f| f.read(&mut [0u8; 1])) {
+            Ok(_) => return false,
+            // (these say the server behind the file does not answer)
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EHOSTDOWN | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ENOTCONN | libc::ESTALE | libc::ETIMEDOUT | libc::ECONNRESET | libc::ECONNREFUSED)) => return true,
+            Err(_) => {}
+        }
+        let ours = |d: &Path| self.ctx.resolve_footage(&d.to_string_lossy()).is_some();
+        for dir in path.ancestors().skip(1) {
+            let mut rd = match std::fs::read_dir(dir) {
+                Ok(rd) => rd,
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
+                Err(e) => return e.kind() != PermissionDenied,
+            };
+            // the nearest folder still there: above the car's footage, or the car's whole folder empty: not mounted
+            return match rd.next() {
+                Some(Err(_)) => true,
+                Some(Ok(_)) => !ours(dir),
+                None => !ours(dir) || !dir.parent().is_some_and(ours),
+            };
+        }
+        true
+    }
+
+    /// Wait until the share a file is on answers again: an error when it does not in SHARE_WAIT.
+    fn wait_for_share(&self, x: &Shared, file: &str) -> Result<(), String> {
+        let job_id = x.lock().unwrap().job_id.clone();
+        self.ctx.log(Level::Warn, "export", "The footage share went away during an export; waiting for it");
+        self.ctx.job_update(&job_id, json!({ "detail": "Waiting for the footage share…" }));
+        let until = std::time::Instant::now() + SHARE_WAIT;
+        loop {
+            for _ in 0..5 {
+                if x.lock().unwrap().cancel {
+                    return Err("cancelled".into());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !self.share_away(file) {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= until {
+                return Err(SHARE_GONE.into());
+            }
+        }
+    }
+
+    /// probe, for a render: a file that cannot be read while its share is away is waited for.
+    fn probe_there(&self, x: &Shared, file: &str) -> Result<Option<Probe>, String> {
+        loop {
+            let seen = self.probe(x, file);
+            if x.lock().unwrap().cancel {
+                return Err("cancelled".into());
+            }
+            if seen.is_some() || !self.share_away(file) {
+                return Ok(seen);
+            }
+            x.lock().unwrap().probes.remove(file);
+            self.wait_for_share(x, file)?;
+        }
+    }
+
     /// Whether a file the page names is simply gone: a plain path, and the nearest folder still
     /// there is in this vehicle's footage.
     fn gone(&self, p: &str, vehicle: &VehicleRef) -> bool {
@@ -970,27 +1066,27 @@ impl Exporter {
         }
     }
 
-    /// The GPU's H.264 encoder, found once (EXPORT_ENCODER=cpu, or none: libx264).
+    /// The GPU's H.264 encoder, kept once found (EXPORT_ENCODER=cpu, or none: libx264). None found
+    /// is not kept: a GPU that was busy is tried again for the next export.
     fn encoder_for(&self) -> String {
         let mut c = self.chosen.lock().unwrap();
         if let Some(e) = c.as_ref() {
             return e.clone();
         }
-        let mut pick = "libx264".to_string();
         if self.cfg.gpu {
             for name in &self.cfg.gpu_encoders {
                 if self.try_encoder(name) {
                     self.ctx.log(Level::Info, "export", &format!("Exports render on the GPU ({name})"));
-                    pick = name.clone();
-                    break;
+                    *c = Some(name.clone());
+                    return name.clone();
                 }
             }
         }
-        *c = Some(pick.clone());
-        pick
+        "libx264".into()
     }
 
-    fn ffmpeg(&self, x: &Shared, args: &[String], cwd: &Path, part_seconds: f64) -> Result<(), String> {
+    /// Run ffmpeg to its end: what it said (errors it went on after), or why it failed.
+    fn ffmpeg(&self, x: &Shared, args: &[String], cwd: &Path, part_seconds: f64) -> Result<String, String> {
         let mut child = match Command::new(&self.cfg.ffmpeg).args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("spawn {} ENOENT", self.cfg.ffmpeg)),
@@ -1034,7 +1130,7 @@ impl Exporter {
         g.pid = None;
         if status.code() == Some(0) {
             g.done_seconds = base + part_seconds;
-            return Ok(());
+            return Ok(err);
         }
         if g.cancel {
             return Err("cancelled".into());
@@ -1076,11 +1172,7 @@ impl Exporter {
                 if x.lock().unwrap().cancel {
                     return Err("cancelled".into());
                 }
-                let seen = self.probe(x, f);
-                if x.lock().unwrap().cancel {
-                    return Err("cancelled".into());
-                }
-                match seen {
+                match self.probe_there(x, f)? {
                     Some(p) => runs.push((cam.clone(), p.seconds.unwrap_or(f64::INFINITY))),
                     None if layout.cams.contains(cam) => notes.push(format!("{} at {} could not be read (black)", cam_name(cam), at())),
                     None => {}
@@ -1124,7 +1216,31 @@ impl Exporter {
             let ass_name = format!("part-{i}.ass");
             let out_name = format!("part-{i}.mp4");
             std::fs::write(work.join(&ass_name), overlay_ass(&clip, speeds.as_deref(), &units, self.clock24(), layout.w, layout.h, layout)).map_err(io_error)?;
-            self.ffmpeg(x, &part_args(&clip, layout, &ass_name, &out_name, enc), work, clip.to - clip.from)?;
+            let args = part_args(&clip, layout, &ass_name, &out_name, enc);
+            let before = x.lock().unwrap().done_seconds;
+            let mut again = 0;
+            let said = loop {
+                let res = self.ffmpeg(x, &args, work, clip.to - clip.from);
+                // (the share failed while the part was read: the rest of it would be black)
+                let away = match &res {
+                    Ok(said) if !read_failed(said) => None,
+                    Err(e) if e == "cancelled" || e.starts_with(NO_ROOM) => None,
+                    _ => clip.files.iter().find(|f| self.share_away(&f.1)),
+                };
+                if let Some((_, f)) = away {
+                    self.wait_for_share(x, f)?;
+                }
+                let retry = again < PART_RETRIES && (away.is_some() || res.as_ref().is_ok_and(|said| read_failed(said)));
+                if !retry {
+                    break res?;
+                }
+                again += 1;
+                x.lock().unwrap().done_seconds = before;
+            };
+            if let Some(cams) = damaged_cams(&said, &clip, layout) {
+                let which = if cams.is_empty() { "a camera".to_string() } else { cams.join(" and ") };
+                notes.push(format!("{which} at {} is damaged (black where it could not be read)", at()));
+            }
             // the rest won't fit: say so now, not after the whole render
             made_bytes += std::fs::metadata(work.join(&out_name)).map_or(0.0, |m| m.len() as f64);
             made_seconds += clip.to - clip.from;
@@ -1164,8 +1280,14 @@ impl Exporter {
         let id = x.lock().unwrap().id.clone();
         let mut layout = layout_for(clips, camera);
         if camera != "grid" {
-            let sample = clips.iter().find_map(|c| c.file(camera)).ok_or("no such camera")?.to_string();
-            let s = self.probe(x, &sample);
+            // (the first of its files that opens: a damaged one is black at this size)
+            let mut s = None;
+            for f in clips.iter().filter_map(|c| c.file(camera)) {
+                s = self.probe_there(x, f)?;
+                if s.is_some() {
+                    break;
+                }
+            }
             let w = s.map_or(1280, |s| if s.w == 0 { 1280 } else { s.w }).min(1920);
             let lw = w - (w % 2);
             layout.w = Some(lw);
@@ -1177,12 +1299,12 @@ impl Exporter {
         let parts = match self.render_parts(x, &layout, dir, enc, notes) {
             Ok(p) => p,
             Err(e) => {
-                // (a full disk is not the GPU's fault: no second render, and the GPU stays chosen)
-                if x.lock().unwrap().cancel || enc == "libx264" || e.starts_with(NO_ROOM) {
+                // (a full disk or a share that is away is not the GPU's fault: no second render)
+                if x.lock().unwrap().cancel || enc == "libx264" || e.starts_with(NO_ROOM) || e == SHARE_GONE {
                     return Err(e);
                 }
                 self.ctx.log(Level::Warn, "export", &format!("Export {id}: the GPU encoder ({enc}) failed ({e}); rendering on the CPU"));
-                *self.chosen.lock().unwrap() = Some("libx264".into());
+                // (this export only: the GPU may just have been busy)
                 *enc = "libx264".into();
                 {
                     let mut g = x.lock().unwrap();
@@ -1540,25 +1662,36 @@ mod tests {
     }
     impl Bench {
         fn new() -> Bench {
-            use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!("lean-export-{}", random_id()));
             std::fs::create_dir_all(dir.join("footage")).unwrap();
             let ffmpeg = format!("echo \"$*\" >> '{}'\nfor a; do out=\"$a\"; done\necho video > \"$out\"\n", dir.join("ffmpeg.log").display());
             let ffprobe = "for a; do f=\"$a\"; done\necho \"1280x960x$(cat \"$f\")\"\n".to_string();
-            for (name, body) in [("ffmpeg", ffmpeg), ("ffprobe", ffprobe)] {
-                let p = dir.join(name);
-                std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-                // (another test starting a program at this moment can hold the file just written: "text file busy")
-                for _ in 0..500 {
-                    if Command::new(&p).arg("/dev/null").output().is_ok() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
             let ctx = Arc::new(Car(dir.join("footage"), Mutex::new(None)));
-            Bench { dir, ctx }
+            let b = Bench { dir, ctx };
+            b.tool("ffmpeg", &ffmpeg);
+            b.tool("ffprobe", &ffprobe);
+            b
+        }
+        /// A program of this bench, or another in its place.
+        fn tool(&self, name: &str, body: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            let p = self.dir.join(name);
+            let _ = std::fs::remove_file(&p);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // (another test starting a program at this moment can hold the file just written: "text file busy")
+            for _ in 0..500 {
+                if Command::new(&p).arg("/dev/null").output().is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        /// ffmpeg as it is, with `more` run after it wrote a file: $all is what it was asked, $out
+        /// its file, $dir this bench's folder.
+        fn ffmpeg_and(&self, more: &str) {
+            let dir = self.dir.display();
+            self.tool("ffmpeg", &format!("dir='{dir}'\nall=\"$*\"\nfor a; do out=\"$a\"; done\ncase \"$out\" in /dev/null) exit 0;; esac\necho \"$all\" >> \"$dir/ffmpeg.log\"\ncase \"$out\" in -) ;; *) echo video > \"$out\";; esac\n{more}\nexit 0\n"));
         }
         /// A clip of these cameras, each file this many seconds long.
         fn clip(&self, key: &str, from: f64, to: f64, cams: &[(&str, &str)]) -> Value {
@@ -1571,8 +1704,11 @@ mod tests {
             json!({ "key": key, "from": from, "to": to, "files": files })
         }
         fn exporter(&self) -> Arc<Exporter> {
+            self.exporter_on(&[])
+        }
+        fn exporter_on(&self, gpu: &[&str]) -> Arc<Exporter> {
             let tool = |n: &str| self.dir.join(n).to_string_lossy().into_owned();
-            let cfg = ExporterCfg { dir: self.dir.join("exports"), ffmpeg: tool("ffmpeg"), ffprobe: Some(tool("ffprobe")), gpu: false, gpu_encoders: Vec::new() };
+            let cfg = ExporterCfg { dir: self.dir.join("exports"), ffmpeg: tool("ffmpeg"), ffprobe: Some(tool("ffprobe")), gpu: !gpu.is_empty(), gpu_encoders: gpu.iter().map(|g| g.to_string()).collect() };
             Exporter::new(cfg, self.ctx.clone())
         }
         /// Start it and wait until it has ended.
@@ -1675,6 +1811,93 @@ mod tests {
         assert_eq!(ends, ["59.000", "58.000", "59.000", "58.000"]);
         assert!(parts[2].contains("-back.mp4") && parts[2].contains("tpad=stop_duration=59.000"), "{}", parts[2]);
         assert!(notes_of(&x).contains(&"Rear at 10:00:00 AM ends early (black after that)"), "{x}");
+    }
+
+    #[test]
+    fn an_export_waits_for_a_share_that_went_away() {
+        let b = Bench::new();
+        // the share goes once the first part is made
+        b.ffmpeg_and("case \"$out\" in part-0.mp4) mv \"$dir/footage\" \"$dir/aside\";; esac");
+        let e = b.exporter();
+        let body = json!({ "clips": [b.clip(KEY, 0.0, 10.0, &[("front", "60")]), b.clip(NEXT, 0.0, 10.0, &[("front", "60")])] });
+        let (aside, footage) = (b.dir.join("aside"), b.dir.join("footage"));
+        let back = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while !aside.exists() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(700));
+            std::fs::rename(&aside, &footage).unwrap();
+        });
+        let x = b.run(&e, body.clone());
+        back.join().unwrap();
+        assert_eq!((x["state"].as_str(), x["seconds"].as_f64()), (Some("done"), Some(20.0)), "{x}");
+        assert!(notes_of(&x).is_empty() && b.parts().len() == 2, "{x}");
+        // and one whose share stays away has failed, and says why; an empty folder is left in its place
+        b.ffmpeg_and("case \"$out\" in part-0.mp4) mv \"$dir/footage\" \"$dir/aside\"; mkdir \"$dir/footage\";; esac");
+        let x = b.run(&e, body);
+        assert_eq!(x["state"], "failed", "{x}");
+        assert!(x["error"].as_str().unwrap().contains("share went away"), "{x}");
+    }
+
+    #[test]
+    fn a_part_the_share_failed_in_is_rendered_again_and_a_damaged_camera_is_named() {
+        let b = Bench::new();
+        b.ffmpeg_and("case \"$all\" in *filter_complex*) [ -e \"$dir/once\" ] || { touch \"$dir/once\"; echo '[in#0/mov @ 0x1] Error during demuxing: Input/output error' >&2; };; esac");
+        let e = b.exporter();
+        let body = json!({ "clips": [b.clip(KEY, 0.0, 10.0, &[("front", "60"), ("back", "60")])] });
+        let x = b.run(&e, body.clone());
+        assert_eq!(x["state"], "done", "{x}");
+        assert!(notes_of(&x).is_empty() && b.parts().len() == 2, "read again whole: {x}");
+        // cut off while it was copied: ffmpeg goes on to the end, black from there
+        b.ffmpeg_and("case \"$all\" in *filter_complex*) echo '[in#1/mov @ 0x1] Error during demuxing: Invalid data found when processing input' >&2;; esac");
+        let x = b.run(&e, body.clone());
+        assert_eq!(notes_of(&x), ["Rear at 10:00:00 AM is damaged (black where it could not be read)"]);
+        b.ffmpeg_and("case \"$all\" in *filter_complex*) echo '[mov @ 0x1] stream 0, offset 0x1234: partial file' >&2;; esac");
+        let x = b.run(&e, body.clone());
+        assert_eq!(notes_of(&x), ["a camera at 10:00:00 AM is damaged (black where it could not be read)"]);
+        let mut one = body;
+        one["camera"] = json!("back");
+        let x = b.run(&e, one);
+        assert_eq!((x["state"].as_str(), notes_of(&x)), (Some("done"), vec!["Rear at 10:00:00 AM is damaged (black where it could not be read)"]));
+    }
+
+    #[test]
+    fn a_gpu_that_failed_once_is_used_for_the_next_export() {
+        let encoders = |b: &Bench| b.parts().iter().map(|p| if p.contains("h264_nvenc") { "gpu" } else { "cpu" }).collect::<Vec<_>>();
+        let fail_once = |what: &str| format!("case \"$all\" in {what}) [ -e \"$dir/once\" ] || {{ touch \"$dir/once\"; echo 'no session' >&2; exit 1; }};; esac");
+        // it fails on an export
+        let b = Bench::new();
+        b.ffmpeg_and(&fail_once("*filter_complex*h264_nvenc*"));
+        let e = b.exporter_on(&["h264_nvenc"]);
+        for _ in 0..2 {
+            let x = b.run(&e, json!({ "clips": [b.clip(KEY, 0.0, 10.0, &[("front", "60")])] }));
+            assert_eq!(x["state"], "done", "{x}");
+        }
+        assert_eq!(encoders(&b), ["gpu", "cpu", "gpu"]);
+        // it is busy when it is tried out
+        let b = Bench::new();
+        b.ffmpeg_and(&fail_once("*320x240*h264_nvenc*"));
+        let e = b.exporter_on(&["h264_nvenc"]);
+        for _ in 0..2 {
+            let x = b.run(&e, json!({ "clips": [b.clip(KEY, 0.0, 10.0, &[("front", "60")])] }));
+            assert_eq!(x["state"], "done", "{x}");
+        }
+        assert_eq!(encoders(&b), ["cpu", "gpu"]);
+    }
+
+    #[test]
+    fn separate_files_take_their_size_from_the_first_clip_that_opens() {
+        let b = Bench::new();
+        // (a damaged file says nothing)
+        b.tool("ffprobe", "for a; do f=\"$a\"; done\n[ \"$(cat \"$f\")\" = bad ] || echo \"1448x938x$(cat \"$f\")\"\n");
+        let e = b.exporter();
+        let x = b.run(&e, json!({ "camera": "each", "clips": [b.clip(KEY, 0.0, 10.0, &[("front", "60"), ("back", "bad")]), b.clip(NEXT, 0.0, 10.0, &[("front", "60"), ("back", "60")])] }));
+        assert_eq!(x["state"], "done", "{x}");
+        let parts = b.parts();
+        assert_eq!(parts.len(), 4);
+        assert!(parts[2].contains("color=c=black:s=1448x938"), "{}", parts[2]);
+        assert!(parts[3].contains("scale=1448:938:force_original_aspect_ratio=decrease,pad=1448:938"), "{}", parts[3]);
     }
 
     #[test]

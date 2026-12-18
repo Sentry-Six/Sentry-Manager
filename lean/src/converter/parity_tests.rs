@@ -374,10 +374,18 @@ fn automatic_conversion_decides_as_node_decides() {
     let (nd, rd) = (d.path().join("node"), d.path().join("rust"));
     std::fs::create_dir_all(&nd).unwrap();
     std::fs::create_dir_all(&rd).unwrap();
-    let theirs = node("auto", &auto_scenario(&nd), d.path());
+    let mut theirs = node("auto", &auto_scenario(&nd), d.path());
     if let Ok(p) = std::env::var("LEAN_PARITY_DUMP") {
         std::fs::write(p, theirs.to_string()).unwrap();
     }
+    // (a job whose vehicle was turned off goes on here; Node left it paused)
+    let n = theirs["steps"].as_array().unwrap().len();
+    theirs["steps"][n - 2]["calls"] = json!([["resume", "job-5"]]);
+    for i in [n - 2, n - 1] {
+        theirs["steps"][i]["state"]["status"]["active"]["/cars/d"]["pausedForDevices"] = json!(false);
+    }
+    let state = theirs["files"]["state.json"].as_str().unwrap().replacen("[\"job-5\",\"job-6\"]", "[\"job-6\"]", 1);
+    theirs["files"]["state.json"] = json!(state);
     let mut mine = run_auto(&auto_scenario(&rd), theirs["steps"].as_array().unwrap());
     // (why nothing starts, status.blocked, is told by this server only)
     let mut told = 0;
@@ -390,10 +398,10 @@ fn automatic_conversion_decides_as_node_decides() {
             panic!("{e}");
         }
     }
-    // (that refused writes are told apart in an index is noted by this server only)
+    // (that refused writes are told apart in an index, and H.265 clips copied, is noted by this server only)
     for (name, text) in mine["files"].as_object_mut().unwrap() {
         if name.starts_with("index-") {
-            *text = json!(text.as_str().unwrap().replacen("\"refusals\":1,", "", 1));
+            *text = json!(text.as_str().unwrap().replacen("\"refusals\":2,", "", 1).replacen(",\"copies\":1", "", 1));
         }
     }
     assert_eq!(mine["files"], theirs["files"], "the files written");

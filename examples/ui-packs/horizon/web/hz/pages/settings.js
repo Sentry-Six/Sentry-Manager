@@ -57,7 +57,7 @@ async function vehicles(box, { params, go }) {
   const adding = params.get('add') === '1';
   const v = editId ? app.vehicles.find((x) => x.id === editId) : null;
   box.innerHTML = `<section class="panel hud">${panelHead(`${ico('car')}Garage`, `<a class="btn go sm" href="#/settings/vehicles?add=1">${ico('plus')}Add vehicle</a>`)}
-    <div class="garage">${app.vehicles.map((x) => `<div class="bay"><div class="bay-h"><b>${h(x.name)}</b>${x.share?.healthy ? (x.share.writable === false ? pill('read-only', 'org') : pill('connected', 'grn')) : pill('unavailable', 'red')}</div>
+    <div class="garage">${app.vehicles.map((x) => `<div class="bay"><div class="bay-h"><b>${h(x.name)}</b>${x.share?.healthy ? (x.share.writable === false ? pill(x.share.full ? 'share full' : 'read-only', 'org') : pill('connected', 'grn')) : pill('unavailable', 'red')}</div>
       <p class="small dim mono wrap-any">${h(x.source.type === 'smb' ? x.source.share : x.source.path)}</p>
       <p class="small faint">${h(x.timezone)} · id <span class="mono">${h(x.id)}</span>${x.security ? ` · ${h(x.security)}` : ''}</p>
       ${x.share?.lastError ? `<p class="small badtx">${h(x.share.lastError)}</p>` : ''}

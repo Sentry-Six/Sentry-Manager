@@ -396,7 +396,7 @@ impl Ops {
             "nativeHelper": conv.native_helper,
             "gpu": ctx.detect_gpus(),
             "dataFree": super::sys::disk_space(&ctx.data_dir()).map(|s| num(s.free)),
-            "timezone": std::env::var("TZ").ok().filter(|s| !s.is_empty()).unwrap_or_else(local_zone),
+            "timezone": std::env::var("TZ").ok().filter(|s| !s.is_empty() && tz_in_use(s)).unwrap_or_else(local_zone),
             "security": { "https": caller.https, "tlsMode": ctx.tls_mode(), "supervised": ctx.supervised(), "runningAsRoot": uid == 0, "uid": uid },
             "smbVersions": smb,
             "smbDefaultVersion": smb_default
@@ -506,9 +506,11 @@ impl Ops {
             }
         }
         swaps.push((ctx.data_dir().to_string_lossy().into_owned(), "<data>".into(), false));
+        let lines = ctx.log_search(now_ms() - 7 * 86_400_000, Level::Info, 50_000);
+        // (after today's: a name that is still in use keeps its own placeholder)
+        swaps.extend(former_names(lines.iter().map(|l| l.message.as_str())));
         let swap = bundle_swaps(swaps);
         let scrub = |text: &str| -> String { bundle_patterns(&swap(text)) };
-        let lines = ctx.log_search(now_ms() - 7 * 86_400_000, Level::Info, 50_000);
         let results = self.health.last().unwrap_or_else(|| self.run_health());
         let system = ctx.system_summary(true);
         let pretty = |v: &Value| super::js_pretty(v);
@@ -543,6 +545,52 @@ fn bundle_clip(rel: &str) -> String {
 
 /// (text, placeholder, whole words only)
 type Swap = (String, String, bool);
+
+/// The shares, share users, folders and vehicle names the log lines themselves give: those of a
+/// vehicle changed or removed since, or of a share only tested, are in no list any more.
+fn former_names<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Swap> {
+    use super::stats::util::re;
+    let mut out: Vec<Swap> = Vec::new();
+    let mut add = |kind: &str, what: Option<String>, whole: bool| {
+        let Some(w) = what.filter(|w| w.chars().count() > 1 && w != "undefined" && w != "(guest)") else { return };
+        if out.len() < 200 && !out.iter().any(|s| s.0 == w) {
+            let n = out.len() + 1;
+            out.push((w, format!("<former-{kind}-{n}>"), whole));
+        }
+    };
+    for line in lines {
+        if let Some(c) = line.starts_with("Mounting ").then(|| re!(r"^Mounting (.+) at /.* \(SMB [^()]*, user (.*)\)$").caps(line)).flatten() {
+            add("share", c[1].clone(), false);
+            add("share-user", c[2].clone(), true);
+        }
+        if line.starts_with("SMB ") {
+            if let Some(c) = re!(r"^SMB test of (.+?) as (.+?): (?:connected|failed)").caps(line) {
+                add("share", c[1].clone(), false);
+                add("share-user", c[2].clone(), true);
+            }
+            add("share", re!(r"^SMB connection test of (.+?): (?:connected|failed)").group(line, 1), false);
+        }
+        if line.starts_with("Vehicle \"") {
+            add("vehicle", re!(r#"^Vehicle "(.+?)" \("#).group(line, 1), true);
+            // (its source, or "old -> new")
+            for part in line.split(" -> ") {
+                if let Some(c) = re!(r"SMB ([/\\]{2}.+?) as (.*?) \(SMB ").caps(part) {
+                    add("share", c[1].clone(), false);
+                    add("share-user", c[2].clone(), true);
+                }
+                add("folder", re!(r"(?:^|changed: |added, |untouched\), )folder (/.+?)(?:, new password: |: |$)").group(part, 1), false);
+            }
+        }
+    }
+    let hosts: Vec<String> = out.iter().filter_map(|s| re!(r"^[/\\]{2}([^/\\]{3,})[/\\]").group(&s.0, 1)).collect();
+    for h in hosts {
+        if !out.iter().any(|s| s.0 == h) {
+            let n = out.len() + 1;
+            out.push((h, format!("<share-host-{n}>"), true));
+        }
+    }
+    out
+}
 
 /// The support bundle's first pass: each footage path, share, user and vehicle
 /// name with its placeholder, in one pass (a placeholder is never rewritten
@@ -579,27 +627,50 @@ fn bundle_swaps(mut swaps: Vec<Swap>) -> impl Fn(&str) -> String {
     }
 }
 
-/// The support bundle's last pass: IPv4, e-mail and IPv6 addresses. Line by
+/// The support bundle's last pass: shares by their form, IPv4, e-mail and IPv6 addresses. Line by
 /// line (none spans a line), so the regex's backtracking limit is never reached
 /// on a week of logs; a line it still cannot check is left out, not shown as is.
 fn bundle_patterns(t: &str) -> String {
     use fancy_regex::Regex;
     use std::sync::OnceLock;
-    static R: OnceLock<[Regex; 3]> = OnceLock::new();
+    static R: OnceLock<[Regex; 4]> = OnceLock::new();
     let b = r"(?:(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))";
     let r = R.get_or_init(|| {
         [
             Regex::new(&format!(r"{b}[0-9]{{1,3}}(?:\.[0-9]{{1,3}}){{3}}{b}")).unwrap(),
             Regex::new(&format!(r"{b}[A-Za-z0-9_.+-]+@[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+{b}")).unwrap(),
             Regex::new(&format!(r"(?i){b}(?:[0-9a-f]{{1,4}}:){{2,7}}[0-9a-f]{{1,4}}{b}")).unwrap(),
+            // (//host/share and \\host\share, not the // of an address or inside a path)
+            Regex::new(r#"(?<![A-Za-z0-9_/\\:.-])(?://|\\\\)[A-Za-z0-9._-]+[/\\][^\s"'<>,;)]*"#).unwrap(),
         ]
     });
     let line = |l: &str| -> Option<String> {
-        let l = r[0].try_replacen(l, 0, "<ip>").ok()?;
+        let l = r[3].try_replacen(l, 0, "<share>").ok()?;
+        let l = r[0].try_replacen(&l, 0, "<ip>").ok()?;
         let l = r[1].try_replacen(&l, 0, "<email>").ok()?;
         Some(r[2].try_replacen(&l, 0, "<ip6>").ok()?.into_owned())
     };
     t.split('\n').map(|l| line(l).unwrap_or_else(|| "<line not shown: too long to check>".into())).collect::<Vec<_>>().join("\n")
+}
+
+/// Whether the server's clock goes by this TZ. It needs the zone's file, under this very name:
+/// without one it falls back to the system's zone, mostly UTC.
+fn tz_in_use(tz: &str) -> bool {
+    use crate::footage::tz;
+    use chrono::{Local, Offset, TimeZone};
+    let Some(z) = tz::zone(tz) else {
+        // (no zone's name: a file, or a rule such as CET-1CEST,M3.5.0,M10.5.0)
+        return tz == "localtime" || tz.starts_with([':', '/']) || tz.bytes().any(|b| b.is_ascii_digit());
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    // (now and in half a year: summer and winter)
+    [now, now + 182 * 86_400_000].into_iter().all(|ms| Local.timestamp_millis_opt(ms).single().is_some_and(|t| t.offset().fix().local_minus_utc() as i64 == tz::offset_secs(ms, z)))
+}
+
+/// The line logged at start when TZ names a zone the server's clock does not go by.
+pub fn tz_warning() -> Option<String> {
+    let tz = std::env::var("TZ").ok().filter(|s| !s.is_empty() && !tz_in_use(s))?;
+    Some(format!("TZ \"{tz}\" is not a time zone this server can use: its schedules run in {} time. Set a name such as America/Chicago (with its capital letters).", local_zone()))
 }
 
 /// Intl.DateTimeFormat().resolvedOptions().timeZone without TZ: /etc/timezone or the zoneinfo link.
@@ -766,6 +837,28 @@ mod tests {
         assert_eq!(out.matches("<share-user-1>").count(), 30_000);
         assert!(out.ends_with("seen at <ip>") && out.contains("timeout memory"));
         assert_eq!(bundle_patterns("from 10.0.0.2 by a@b.co at fe80::1:2 and 2001:db8:0:0:1:2:3:4"), "from <ip> by <email> at fe80::1:2 and <ip6>");
+    }
+
+    #[test]
+    fn the_support_bundle_hides_shares_and_names_that_are_only_in_the_log() {
+        let logs = [
+            "Mounting //homenas/kevin-cam at /mnt/x (SMB 3.1.1, encrypted, user kevin)",
+            "Vehicle \"Kevins Tesla\" (v1) footage source changed: SMB //homenas/My Cam as kevin (SMB 3.1.1, encrypted) -> folder /footage/garage, new password: admin from 10.0.0.2",
+            "SMB test of //othernas/cam as kev2: failed (mount error)",
+            "SMB connection test of //othernas/cam: failed (connect): admin from 10.0.0.2",
+            "Vehicle \"Kevins Tesla\" (v1) removed (its footage is untouched): admin from 10.0.0.2",
+            "Vehicle \"Old\" (v2) removed (its footage is untouched), folder /footage/shed: admin from 10.0.0.2",
+            "Kevins Tesla: homenas did not answer; kevin asked for /footage/garage/TeslaCam and \\\\thirdnas\\cam",
+            "Checked https://github.com/a/b and /data//cache/x",
+        ];
+        let swap = bundle_swaps(former_names(logs.iter().copied()));
+        let out = bundle_patterns(&swap(&logs.join("\n")));
+        for gone in ["homenas", "kevin", "Kevins Tesla", "My Cam", "othernas", "kev2", "thirdnas", "/footage/garage", "/footage/shed", "10.0.0.2"] {
+            assert!(!out.contains(gone), "{gone}: {out}");
+        }
+        for kept in ["Mounting <former-share-1> at /mnt/x (SMB 3.1.1, encrypted, user <former-share-user-2>)", "SMB connection test of <former-share-", "https://github.com/a/b and /data//cache/x", "/TeslaCam and <share>"] {
+            assert!(out.contains(kept), "{kept}: {out}");
+        }
     }
 
     #[test]

@@ -55,6 +55,27 @@ test('Run now says what it deletes for good', async () => {
   assert.equal(ranText(0, null), '0 recordings moved to the Recycle Bin.');
   assert.equal(ranText(1, 7), '1 recording moved to the Recycle Bin.');
   assert.match(ranText(0, 7), /older than 7 days/);
+  // a run that left old items waiting does not say they were cleared
+  assert.match(ranText(0, 7, true), /Nothing was deleted from the Recycle Bin yet/);
+  assert.equal(ranText(2, 7, true), '2 recordings moved to the Recycle Bin.');
+});
+
+test('Delete through this date says what came later and stays', async () => {
+  const { laterText } = await notes();
+  assert.equal(laterText(undefined), '');
+  assert.match(laterText(1), /^ 1 recording from .* stays\.$/);
+  assert.match(laterText(3), /^ 3 recordings from .* stay\.$/);
+  for (const f of ['web/app.js', ...['horizon/web/hz', 'flux/web/flux', 'aurora/web/aurora', 'daylight/web/dl'].map((d) => `${PACKS}/${d}/pages/footage.js`)]) {
+    assert.match(read(f), /arrivedLater \? CAME_LATER :/, f);
+    assert.match(read(f), /laterText\(\w+\.arrivedLater\)/, f);
+  }
+});
+
+test('a helper server gets a new address in place, in every interface', () => {
+  for (const f of ['web/app.js', ...['horizon/web/hz/pages/nodes', 'flux/web/flux/pages/nodes', 'aurora/web/aurora/pages/nodes', 'daylight/web/dl/pages/nodes', 'sentry/web/s6/pages/settings/helpers'].map((d) => `${PACKS}/${d}.js`)]) {
+    assert.match(read(f), />Change address<\/button>/, f);
+    assert.match(read(f), /method: 'PUT',\s*body: \{ address \}/, f);
+  }
 });
 
 test('every interface uses those words', () => {
@@ -65,6 +86,8 @@ test('every interface uses those words', () => {
     assert.doesNotMatch(bin, /deleted (by itself|automatically|on its own)/, dir);
     const policies = read(`${PACKS}/${dir}/pages/policies.js`);
     assert.match(policies, /emptyLine\(bin\)/, dir);
+    assert.match(policies, /bin, out\.binWaits\)/, dir);
+    assert.match(policies, /binWaits \? BIN_WAITS/, dir);
     assert.match(policies, /recordings && !bin|!n && !bin/, `${dir}: a run that only empties the bin still runs`);
   }
   const app = read('web/app.js');

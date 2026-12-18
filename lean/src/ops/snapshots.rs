@@ -40,7 +40,9 @@ const HELD: &str = "Cleanup was turned off because the database was restored fro
 /// Turn off the cleanup policies in a snapshot about to be restored: their rules and the protected
 /// clips are of an earlier day, and one that runs a minute after the start could move footage, or
 /// empty the Recycle Bin of it, before anyone has looked. How many were on.
-fn hold_policies(file: &Path) -> rusqlite::Result<usize> {
+/// Its sessions are cleaned too: only those `signed_in` now (in the database it replaces) stay, so
+/// a device signed out since the snapshot (a lost phone) is not signed in again.
+fn hold_policies(file: &Path, signed_in: &[String]) -> rusqlite::Result<usize> {
     let mut db = rusqlite::Connection::open(file)?;
     let tx = db.transaction()?;
     let mut held = 0;
@@ -61,20 +63,38 @@ fn hold_policies(file: &Path) -> rusqlite::Result<usize> {
             held += 1;
         }
     }
+    if tx.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sessions'", [], |r| r.get::<_, i64>(0))? > 0 {
+        for token in tokens(&tx)?.iter().filter(|t| !signed_in.contains(t)) {
+            tx.execute("DELETE FROM sessions WHERE token_hash = ?", [token])?;
+        }
+    }
     tx.commit()?;
     db.close().map_err(|(_, e)| e)?;
     Ok(held)
 }
 
+/// The session tokens (hashes) a database holds.
+fn tokens(db: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+    let mut q = db.prepare("SELECT token_hash FROM sessions")?;
+    let rows = q.query_map([], |r| r.get(0))?.collect();
+    rows
+}
+
+/// The sessions signed in now; none when the database cannot be read (then everyone signs in again).
+fn signed_in_now(db_file: &Path) -> Vec<String> {
+    rusqlite::Connection::open_with_flags(db_file, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(|db| tokens(&db)).unwrap_or_default()
+}
+
 /// Before the database is opened: put a snapshot chosen for restoring in place, its cleanup
-/// policies turned off (one whose policies cannot be is not restored: the database stays as it is).
+/// policies turned off (one whose policies cannot be is not restored: the database stays as it is)
+/// and every device signed out since the snapshot still signed out.
 /// Returns whether one was (the caller logs the warning line).
 pub fn apply_pending_restore(db_file: &Path) -> std::io::Result<bool> {
     let pending = PathBuf::from(format!("{}.restore", db_file.display()));
     if !pending.exists() {
         return Ok(false);
     }
-    hold_policies(&pending).map_err(|e| std::io::Error::other(format!("its cleanup policies could not be turned off, so it was not restored: {e}")))?;
+    hold_policies(&pending, &signed_in_now(db_file)).map_err(|e| std::io::Error::other(format!("its cleanup policies could not be turned off, so it was not restored: {e}")))?;
     for ext in ["", "-wal", "-shm"] {
         let _ = fs::rename(format!("{}{ext}", db_file.display()), format!("{}.before-restore{ext}", db_file.display()));
     }
@@ -85,7 +105,7 @@ pub fn apply_pending_restore(db_file: &Path) -> std::io::Result<bool> {
 /// The warning apply_pending_restore's caller logs.
 pub fn restored_line(db_file: &Path) -> String {
     format!(
-        "Database restored from a snapshot, with its cleanup policies turned off; the one it replaced is kept as {}.before-restore",
+        "Database restored from a snapshot, with its cleanup policies turned off (devices signed out since then stay signed out); the one it replaced is kept as {}.before-restore",
         db_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     )
 }
@@ -321,6 +341,35 @@ mod tests {
         assert!(apply_pending_restore(&db_file).is_err());
         assert_eq!(store::get(&db, "policy:van").unwrap().unwrap()["binDays"], 7);
         drop((db, kept));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_device_signed_out_since_the_snapshot_stays_signed_out_after_a_restore() {
+        let dir = std::env::temp_dir().join(format!("lean-snap-sessions-{}-{}", std::process::id(), store::now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("manager.db");
+        let db = Connection::open(&db_file).unwrap();
+        db.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);").unwrap();
+        store::ensure_schema(&db).unwrap();
+        db.execute_batch("INSERT INTO sessions VALUES ('desk', 'me', 1, 9999999999999), ('phone', 'me', 1, 9999999999999);").unwrap();
+        let snaps = Snapshots { db_file: db_file.clone(), dir: dir.join("snapshots"), keep: KEEP };
+        snaps.take(&vac(&db), "2026-11-01", false).unwrap();
+        // the phone is lost and signed out; another device signed in later
+        db.execute_batch("DELETE FROM sessions WHERE token_hash = 'phone'; INSERT INTO sessions VALUES ('later', 'me', 2, 9999999999999);").unwrap();
+        drop(db);
+        snaps.prepare_restore("manager-2026-11-01.db").unwrap();
+        assert!(apply_pending_restore(&db_file).unwrap());
+        let left = || tokens(&Connection::open(&db_file).unwrap()).unwrap();
+        assert_eq!(left(), ["desk"]);
+        // the database it replaces cannot be read: nobody is signed in
+        for ext in ["-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{ext}", db_file.display()));
+        }
+        fs::write(&db_file, vec![b'x'; 4096]).unwrap();
+        snaps.prepare_restore("manager-2026-11-01.db").unwrap();
+        assert!(apply_pending_restore(&db_file).unwrap());
+        assert!(left().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 

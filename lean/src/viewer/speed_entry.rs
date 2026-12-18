@@ -231,6 +231,8 @@ impl Entry {
             if x.is_nan() {
                 continue;
             }
+            // (below zero in reverse, as stats_of)
+            let x = x.abs();
             n += 1;
             d += x;
             if x > 0.5 {

@@ -148,6 +148,85 @@ test('sentry overview: footage that cannot be read is never "nothing needs you"'
   assert.doesNotMatch(out.second, /Nothing needs you/);
 });
 
+test('sentry overview: the headline does not claim more than is known', async () => {
+  const dir = `${PACKS}/sentry/web/s6`;
+  const { overviewStatus, strip } = await import(pathToFileURL(path.join(ROOT, dir, 'status.js')).href);
+  const { carNow, dayKey } = await import(pathToFileURL(path.join(ROOT, dir, 'format.js')).href);
+  const now = new Date(2026, 11, 18, 12);
+  const day = (d, state) => ({ day: d, recordings: 3, byCategory: {}, ...(state ? { archive: { state, summary: '4 minutes are missing.' } } : {}) });
+  const vehicle = { id: 'car', name: 'Car', share: { healthy: true, writable: true }, inventory: { lastDay: '2026-12-17' } };
+  const days = [day('2026-12-18'), day('2026-12-17')];
+  assert.deepEqual(overviewStatus({ vehicle, days, now }).first, 'Your footage is safe and up to date.');
+  // yesterday only in part, with its alert dismissed
+  const part = overviewStatus({ vehicle, days: [days[0], day('2026-12-17', 'partial')], now });
+  assert.doesNotMatch(part.first, /up to date|safe/);
+  assert.equal(part.second, 'Yesterday looks only partly archived.');
+  // a clip saved while the car's clock was wrong is not the newest footage
+  const old = overviewStatus({ vehicle: { ...vehicle, inventory: { lastDay: '2027-01-01' } }, days: [day('2027-01-01'), day('2026-11-27')], now });
+  assert.match(old.first, /The newest is from Fri, Nov 27/);
+  // full is not read-only
+  const full = overviewStatus({ vehicle: { ...vehicle, share: { healthy: true, writable: false, full: true } }, days, now });
+  assert.match(full.first, /the share is full/);
+  assert.match(overviewStatus({ vehicle: { ...vehicle, share: { healthy: true, writable: false } }, days, now }).first, /read-only/);
+  // the days are the car's own
+  const la = carNow('America/Los_Angeles', new Date('2026-12-19T07:00:00Z'));
+  assert.equal(dayKey(la), '2026-12-18');
+  assert.equal(strip([day('2026-12-17')], la).at(-1).state, 'today');
+  assert.equal(dayKey(carNow('Europe/Berlin', new Date('2026-12-19T00:00:00Z'))), '2026-12-19');
+  assert.equal(carNow('Nowhere/Else', now).getTime(), now.getTime());
+});
+
+test('daylight home: "Yes, everything looks good" only when it is', () => {
+  const home = read(`${PACKS}/daylight/web/dl/pages/home.js`);
+  const health = between(read(`${PACKS}/daylight/web/dl/state.js`), 'export function shareHealth', '\n}\n').replace('export ', '');
+  const safe = (share, openNotes = []) => new Function('state', `
+    const card = (x) => x; const esc = String; const plural = (n, w) => n + w; const ago = String; const icon = String; const vehicle = () => null;
+    ${health}\n}\n${between(home, 'function safeCard(', 'function spaceCard(')} return safeCard();`)({ vehicles: [{ id: 'a', name: 'Car', share }], openNotes });
+  const fine = { healthy: true, writable: true };
+  assert.equal(safe(fine).tone, 'good');
+  assert.equal(safe({ healthy: true, writable: false, readOnly: true, full: false }).tone, 'good');
+  for (const out of [safe({ healthy: true, writable: false, full: true }), safe(fine, [{ kind: 'archive', title: 'Car: yesterday looks only partly archived' }])]) {
+    assert.equal(out.tone, 'warn');
+    assert.doesNotMatch(out.a, /everything looks good/);
+  }
+  assert.equal(safe(fine, [{ kind: 'update', title: 'New version' }]).tone, 'good');
+});
+
+const FOOTAGE = { original: 'web/app.js', aurora: `${PACKS}/aurora/web/aurora/pages/footage.js`, daylight: `${PACKS}/daylight/web/dl/pages/footage.js`, flux: `${PACKS}/flux/web/flux/pages/footage.js`, horizon: `${PACKS}/horizon/web/hz/pages/footage.js` };
+for (const [name, file] of Object.entries(FOOTAGE)) {
+  test(`${name}: "Every clip the car wrote is here" only for a day the list covers whole`, () => {
+    const src = read(file);
+    const part = name === 'original' ? between(src, '  const CF_KIND', '  function dayCard(') : between(src, 'const CF_KIND', ['flux', 'horizon'].includes(name) ? '\n};\n' : '\n}\n') + '\n}';
+    const note = new Function('CAR_LABEL', 'esc', 'h', `${part}; return ${name === 'original' ? '(c) => dayCarFilesNote({ day: "d", carFiles: c })' : 'carFilesNote'};`)('Car', String, String);
+    const says = (c) => /Every clip the car wrote is here/.test(note({ carText: '', shareText: '', coverage: 'full', ...c }));
+    assert.equal(says({}), true);
+    for (const c of [{ coverage: 'none' }, { coverage: 'partial' }, { waiting: 3 }, { notArchived: 10 }]) assert.equal(says(c), false, JSON.stringify(c));
+    assert.match(note({ coverage: 'full', notArchived: 10 }), /10 files the car wrote are of a kind this share doesn't get/);
+    assert.match(note({ coverage: 'none' }), /list doesn't cover this day/);
+  });
+
+  test(`${name}: Index speeds says when clips could not be read`, async () => {
+    const src = read(file);
+    const code = between(src, 'async function followIndex(', name === 'original' ? '\n  }\n' : '\n}\n') + '\n}';
+    const says = async (s) => {
+      const told = [];
+      const follow = new Function('api', 'toast', `${code}; return followIndex;`)(async () => s, (t) => told.push(t));
+      await follow({ dataset: {}, isConnected: true }, true);
+      return told.join();
+    };
+    assert.equal(await says({ last: 0 }), 'Every clip is indexed already.');
+    assert.equal(await says({ last: 0, failed: 1 }), '1 clip could not be read.');
+    assert.equal(await says({ last: 2, failed: 3 }), 'Speeds indexed for 2 clips. 3 clips could not be read.');
+  });
+}
+
+test('a full share is not called read-only, in any interface', () => {
+  for (const f of ['web/app.js', 'aurora/web/aurora/pages/settings.js', 'aurora/web/aurora/pages/sky.js', 'flux/web/flux/pages/overview.js', 'flux/web/flux/pages/settings.js', 'horizon/web/hz/pages/dashboard.js', 'horizon/web/hz/pages/settings.js', 'sentry/web/s6/pages/settings.js']) {
+    const src = read(f.startsWith('web/') ? f : `${PACKS}/${f}`);
+    for (const line of src.split('\n').filter((x) => /writable === false \?/.test(x) && /read-only/i.test(x))) assert.match(line, /\.full \?/, `${f}: ${line.trim().slice(0, 120)}`);
+  }
+});
+
 test('a failed update check is not "up to date"', () => {
   const src = read(`${PACKS}/daylight/web/dl/pages/settings.js`);
   assert.ok(src.indexOf('u.enabled && u.error ?') > 0 && src.indexOf('u.enabled && u.error ?') < src.indexOf('You’re up to date'));
@@ -178,6 +257,7 @@ test('a footage check that did not read everything never says "all fine"', async
   for (const file of ['web/health.js', `${PACKS}/sentry/web/s6/pages/health.js`]) {
     assert.match(read(file), /\+ \(r\.more \|\| 0\) > 100 \?/, `${file}: the full list is offered above 100`);
     assert.match(read(file), /leanup (policies|rules) are turned off/, file);
+    assert.match(read(file), /passwords are those of that day/, file);
   }
 });
 

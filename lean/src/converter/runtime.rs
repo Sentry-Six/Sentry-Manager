@@ -56,11 +56,13 @@ pub struct RuntimeOptions {
     pub read_only: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     /// the vehicles' folders that moved (AutoOptions::moved_folders)
     pub moved_folders: Option<super::auto_convert::MovedFolders>,
+    /// the free space beside an original (tests; None: asked of its share)
+    pub replacement_free_space: Option<super::staging::FreeSpaceFn>,
 }
 
 impl RuntimeOptions {
     pub fn new(data_path: PathBuf, temp_path: PathBuf, ffmpeg: &str, ffprobe: &str) -> RuntimeOptions {
-        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, power_meter: None, is_cheap_now: None, auto_timer: true, nodes: None, originals_bin: None, read_only: None, moved_folders: None }
+        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, power_meter: None, is_cheap_now: None, auto_timer: true, nodes: None, originals_bin: None, read_only: None, moved_folders: None, replacement_free_space: None }
     }
 }
 
@@ -131,7 +133,7 @@ impl Converter {
         });
         let staging = Arc::new(
             Tx::new(
-                staging::Options { temp_root: temp_root.clone(), chunk_size: STAGING_CHUNK_BYTES, max_active_leases: super::contracts::CONCURRENCY_MAX as usize, before_replace_original: o.before_replace_original, replacement_free_space: None },
+                staging::Options { temp_root: temp_root.clone(), chunk_size: STAGING_CHUNK_BYTES, max_active_leases: super::contracts::CONCURRENCY_MAX as usize, before_replace_original: o.before_replace_original, replacement_free_space: o.replacement_free_space },
                 registry.clone(),
             )
             .map_err(|e| CError::new(&e.code, e.message))?,

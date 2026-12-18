@@ -187,6 +187,12 @@ pub fn parse_address(text: &Value) -> Option<(String, u16)> {
     Some((host, port))
 }
 
+/// A stored node's address as the Nodes page shows it (without the usual port 9000).
+fn address_text(node: &Value) -> String {
+    let host = super::js_text(&node["host"]);
+    if safe_int(&node["port"]) == Some(9000) { host } else { format!("{host}:{}", crate::ops::js::to_string(&node["port"])) }
+}
+
 // ---- what is known of each node
 
 /// One of a node's devices as it listed it.
@@ -836,12 +842,10 @@ impl Nodes {
                 None => json!(i.as_ref().and_then(|i| i.slots)),
             };
             let online = i.as_ref().is_some_and(|i| i.online);
-            let port = safe_int(&node["port"]);
-            let host = super::js_text(&node["host"]);
             let mut o = Map::new();
             o.insert("id".into(), node["id"].clone());
             o.insert("name".into(), node["name"].clone());
-            o.insert("address".into(), json!(if port == Some(9000) { host } else { format!("{host}:{}", crate::ops::js::to_string(&node["port"])) }));
+            o.insert("address".into(), json!(address_text(node)));
             if let Some(p) = node.get("pairedAt") {
                 o.insert("pairedAt".into(), p.clone());
             }
@@ -940,6 +944,37 @@ impl Nodes {
             o.insert("name".into(), json!(clean));
         })?;
         Ok(Some((node["name"].clone(), clean)))
+    }
+
+    /// The node's address changed (a new one from the router): kept only when the same node answers
+    /// there, with its pinned certificate and this pairing's token. Its id, and so its lanes, name,
+    /// vehicles and trust, stay. Ok(None) when there is no such node.
+    pub fn set_address(&self, id: &str, address: &Value) -> Result<Option<(String, String)>, NodeError> {
+        let Some((host, port)) = parse_address(address) else { return Err(NodeError::bad("Enter the node's address, like 192.168.1.30 or nas.local:9000.")) };
+        let nodes = self.stored()?;
+        let Some(node) = nodes.iter().find(|n| n["id"].as_str() == Some(id)).cloned() else { return Ok(None) };
+        if nodes.iter().any(|n| n["id"] != node["id"] && n["host"].as_str() == Some(&host) && safe_int(&n["port"]) == Some(port as i64)) {
+            return Err(NodeError::bad("Another node is already paired at that address."));
+        }
+        let mut moved = node.clone();
+        moved["host"] = json!(host);
+        moved["port"] = json!(port);
+        let target = Nodes::target(&moved);
+        // (without a pin any server would be believed, and be sent the token)
+        if target.pin.is_none() {
+            return Err(NodeError::bad("This node's certificate is not known: remove it and pair it again."));
+        }
+        let r = request(&target, Options::get("/node/v1/info", 8000))?;
+        if r.status != 200 || !crate::ops::js::truthy(&r.json) {
+            let e = peer_text(&r.json["error"], 160);
+            return Err(NodeError::new(format!("The node answered at that address, but refused ({}). Its address was not changed.", if e.is_empty() { format!("HTTP {}", r.status) } else { e }), 502, "NODE_ERROR"));
+        }
+        self.update(id, |o| {
+            o.insert("host".into(), json!(host));
+            o.insert("port".into(), json!(port));
+        })?;
+        self.refresh_now(&moved);
+        Ok(Some((address_text(&node), address_text(&moved))))
     }
 
     /// The vehicles a node converts for first, in order (at most 64).

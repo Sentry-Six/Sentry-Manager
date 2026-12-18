@@ -179,6 +179,61 @@ pub struct Ui {
     original_zip: Mutex<Option<Arc<Vec<u8>>>>,
 }
 
+/// The bytes a Range header asks for of a file this long, first and last: None when the whole
+/// file is the answer (no range, several, or one that is not understood), Err when there is
+/// nothing at that place.
+fn range_of(range: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some((a, z)) = range.and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')) else { return Ok(None) };
+    let num = |s: &str| if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) { s.parse::<u64>().ok() } else { None };
+    let (first, last) = match (num(a), num(z)) {
+        (Some(a), Some(z)) if a <= z => (a, z),
+        (Some(a), None) if z.is_empty() => (a, u64::MAX),
+        (None, Some(n)) if a.is_empty() => {
+            if n == 0 {
+                return Err(());
+            }
+            (size.saturating_sub(n), u64::MAX)
+        }
+        _ => return Ok(None),
+    };
+    if first >= size {
+        return Err(());
+    }
+    Ok(Some((first, last.min(size - 1))))
+}
+
+/// A finished export as a download. One that was cut off goes on where it stopped: the rest is
+/// sent in one answer (footage's own ranges are answered a chunk at a time). None: not readable.
+fn send_export(req: &Req, mut f: std::fs::File, file: &Path, name: &str) -> Option<Res> {
+    use std::io::Seek;
+    let md = f.metadata().ok()?;
+    let size = md.len();
+    // (an export's file is never written again: its name and size tell it apart)
+    let etag = format!("\"{}-{size}\"", file.file_stem()?.to_string_lossy());
+    let modified = chrono::DateTime::<chrono::Utc>::from(md.modified().ok()?).format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let same = req.header("if-range").is_none_or(|v| v == etag || v == modified);
+    let range = if req.head() || !same { Ok(None) } else { range_of(req.header("range"), size) };
+    let b = Response::builder()
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, etag)
+        .header(header::LAST_MODIFIED, modified)
+        .header(header::CACHE_CONTROL, "private, no-cache")
+        .header("X-Content-Type-Options", "nosniff");
+    let (b, from, len) = match range {
+        Err(()) => return b.status(StatusCode::RANGE_NOT_SATISFIABLE).header(header::CONTENT_RANGE, format!("bytes */{size}")).body(Body::empty()).ok(),
+        Ok(Some((a, z))) => (b.status(StatusCode::PARTIAL_CONTENT).header(header::CONTENT_RANGE, format!("bytes {a}-{z}/{size}")), a, z - a + 1),
+        Ok(None) => (b, 0, size),
+    };
+    let b = b.header(header::CONTENT_LENGTH, len).header(header::CONTENT_DISPOSITION, exporter::disposition(name));
+    if req.head() {
+        return b.body(Body::empty()).ok();
+    }
+    f.seek(std::io::SeekFrom::Start(from)).ok()?;
+    let rest = tokio::io::AsyncReadExt::take(tokio::fs::File::from_std(f), len);
+    b.body(Body::from_stream(crate::media::file_stream(rest))).ok()
+}
+
 fn list_of(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
@@ -689,18 +744,7 @@ impl Ui {
                     return Some(error(h, StatusCode::NOT_FOUND, "This export is not ready, or it was removed after a day."));
                 };
                 let Ok(f) = std::fs::File::open(&file) else { return Some(self.internal(req, "export file")) };
-                let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-                let b = Response::builder()
-                    .header(header::CONTENT_TYPE, "video/mp4")
-                    .header(header::CONTENT_LENGTH, size)
-                    .header(header::CACHE_CONTROL, "no-store")
-                    .header("X-Content-Type-Options", "nosniff")
-                    .header(header::CONTENT_DISPOSITION, exporter::disposition(&name));
-                if req.head() {
-                    b.body(Body::empty()).unwrap()
-                } else {
-                    b.body(Body::from_stream(crate::media::file_stream(tokio::fs::File::from_std(f)))).unwrap()
-                }
+                send_export(req, f, &file, &name).unwrap_or_else(|| self.internal(req, "export file"))
             }
             ("GET", ["settings"]) => match (self.ctx.setting("appearance"), self.ctx.setting("power")) {
                 (Ok(appearance), Ok(power)) => ok(settings::settings(appearance, power)),
@@ -848,6 +892,39 @@ mod tests {
         t.join().unwrap();
         assert_eq!(*saved.lock().unwrap(), 1);
         assert_eq!(ctx.0.lock().unwrap()["prefetch"]["u|v"]["last"], json!(["/api/a"]));
+    }
+
+    #[tokio::test]
+    async fn an_export_download_goes_on_where_it_stopped() {
+        let file = std::env::temp_dir().join(format!("lean-ui-range-{}.mp4", std::process::id()));
+        let video: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, &video).unwrap();
+        let ask = |headers: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in headers {
+                h.insert(header::HeaderName::from_bytes(k.as_bytes()).unwrap(), v.parse().unwrap());
+            }
+            let req = Req { method: Method::GET, raw_path: String::new(), search: String::new(), query: HashMap::new(), headers: h, body: Bytes::new(), peer: None, shown: Default::default() };
+            send_export(&req, std::fs::File::open(&file).unwrap(), &file, "Sentry.mp4").unwrap()
+        };
+        let told = |r: &Res, k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+        let whole = ask(&[]);
+        assert_eq!((whole.status(), told(&whole, "content-length"), told(&whole, "accept-ranges")), (StatusCode::OK, "1000".into(), "bytes".into()));
+        assert!(told(&whole, "content-disposition").contains("Sentry.mp4"));
+        let (etag, modified) = (told(&whole, "etag"), told(&whole, "last-modified"));
+        assert_eq!(axum::body::to_bytes(whole.into_body(), usize::MAX).await.unwrap(), video);
+        for same in [&etag, &modified] {
+            let rest = ask(&[("range", "bytes=100-"), ("if-range", same.as_str())]);
+            assert_eq!((rest.status(), told(&rest, "content-range"), told(&rest, "content-length")), (StatusCode::PARTIAL_CONTENT, "bytes 100-999/1000".into(), "900".into()));
+            assert_eq!(axum::body::to_bytes(rest.into_body(), usize::MAX).await.unwrap(), video[100..]);
+        }
+        assert_eq!(ask(&[("range", "bytes=100-"), ("if-range", "\"another\"")]).status(), StatusCode::OK, "another file: whole");
+        assert_eq!(told(&ask(&[("range", "bytes=10-19")]), "content-range"), "bytes 10-19/1000");
+        assert_eq!(told(&ask(&[("range", "bytes=-5")]), "content-range"), "bytes 995-999/1000");
+        let past = ask(&[("range", "bytes=1000-")]);
+        assert_eq!((past.status(), told(&past, "content-range")), (StatusCode::RANGE_NOT_SATISFIABLE, "bytes */1000".into()));
+        assert_eq!(ask(&[("range", "bytes=0-1,5-6")]).status(), StatusCode::OK, "several ranges: the whole file");
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

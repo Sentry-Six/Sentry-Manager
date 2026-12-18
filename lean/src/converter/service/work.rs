@@ -839,6 +839,7 @@ impl Service {
             live.saturating_sub(retiring) > s.lane_limit(&lane_id)
         };
         let mut retired = false;
+        let mut standby = self.0.o.backoff_initial_ms.max(1);
         let r = (|| -> SResult<()> {
             loop {
                 {
@@ -860,6 +861,20 @@ impl Service {
                         break;
                     }
                 }
+                // (its node is away and another one takes the clips: none is taken here meanwhile)
+                if lane.as_ref().is_some_and(|l| self.another_node_converts(rt, l)) {
+                    // (the other node's workers may have ended before a clip came back)
+                    self.start_missing_workers(rt);
+                    let s = rt.lock();
+                    if s.queue_closed && s.queue.is_empty() {
+                        break;
+                    }
+                    let goes_on = |s: &mut RtState| !(s.queue_closed && s.queue.is_empty()) && !s.stopped() && !s.recovery_required && !s.pause_requested;
+                    drop(rt.cv.wait_timeout_while(s, Duration::from_millis(standby), goes_on));
+                    standby = (standby * 2).min(self.0.o.backoff_max_ms.min(5_000)).max(1);
+                    continue;
+                }
+                standby = self.0.o.backoff_initial_ms.max(1);
                 // queue.shift()
                 let next = {
                     let mut s = rt.lock();
@@ -1313,6 +1328,13 @@ impl Service {
                 let probe = rt.lock().writes_refused;
                 if staging::refuses_writes(dir) || (probe && staging::refuses_a_write_test(dir)) {
                     return Err(service_error(staging::READ_ONLY));
+                }
+            }
+            // (its size is not known yet: a quarter of the original's is less than most take. The
+            // exact room is looked at again before the original is replaced)
+            if let Err(e) = self.0.o.staging.assert_replacement_space(&source_path, item.n("sourceBytes") / 4) {
+                if e.code == "INSUFFICIENT_REPLACEMENT_SPACE" {
+                    return Err(Fail::from(e));
                 }
             }
         }
@@ -2273,8 +2295,9 @@ const NODE_GONE_LOOKS: u32 = 5;
 impl Service {
     /// Waits for a node that cannot be reached, while every device of this server is set to
     /// Off: at least `delay` (doubled each time), then until the node is not listed offline.
-    /// A pause, its row set to Off or a device here turned on gives the clip back to the queue
-    /// (NODE_WITHDRAWN: not a failure, not an attempt); a Cancel or stop ends the wait.
+    /// A pause, its row set to Off, a device here turned on or another node that can take it gives
+    /// the clip back to the queue (NODE_WITHDRAWN: not a failure, not an attempt); a Cancel or stop
+    /// ends the wait.
     fn wait_for_node(&self, rt: &Arc<Runtime>, lane: &lanes::Lane, delay: &mut u64) -> SResult<()> {
         let first = {
             let mut s = rt.lock();
@@ -2309,6 +2332,9 @@ impl Service {
                 }
                 std::thread::sleep(left.min(Duration::from_millis(50)));
             }
+            if self.another_node_converts(rt, lane) {
+                break Err(service_error("NODE_WITHDRAWN"));
+            }
             let offline = self.0.o.resolve_device.as_ref().and_then(|f| f(&lane.id)).is_some_and(|d| d["online"] == json!(false));
             if !offline {
                 break Ok(());
@@ -2320,6 +2346,25 @@ impl Service {
         }
         self.note_waiting(rt);
         result
+    }
+
+    /// With every device of this server set to Off: this lane's node is away (or removed), and
+    /// another node of the job is there and has an encoder for it.
+    fn another_node_converts(&self, rt: &Runtime, lane: &lanes::Lane) -> bool {
+        if !lane.id.starts_with("node:") {
+            return false;
+        }
+        let (others, codec) = {
+            let s = rt.lock();
+            if !s.own_lanes_off() {
+                return false;
+            }
+            let others: Vec<String> = s.lane_plan.iter().flat_map(|p| p.limits.iter()).filter(|(id, n)| **n > 0 && **id != lane.id).map(|(id, _)| id.clone()).collect();
+            (others, s.manifest.config()["codec"].as_str().unwrap_or("h265").to_string())
+        };
+        let Some(find) = self.0.o.resolve_device.as_ref().filter(|_| !others.is_empty()) else { return false };
+        let there = |id: &str| find(id).filter(|d| d["online"] != json!(false));
+        there(&lane.id).is_none() && others.iter().any(|id| there(id).is_some_and(|d| d["encoders"][codec.as_str()].as_str().is_some_and(|e| !e.is_empty())))
     }
 
     /// localEncoder(codec, cpuOnly): this server's own encoder, never a node

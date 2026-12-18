@@ -36,10 +36,10 @@ test('clips without driving data are not said to be unread', async () => {
   assert.doesNotMatch(unread, /no driving data/);
 });
 
-test('trips since Sentry USB\'s drive data are said to be from the clips', async () => {
+test('trips that Sentry USB\'s drive data does not have are said to be from the clips', async () => {
   const usb = drive('08', { distance: 5000, autopilot: null, tags: [], route: [] });
   const both = await html({ source: 'sentry-usb', drives: [drive('12', { distance: 900, source: 'clips' }), usb] });
-  assert.match(both, /Trips since its last drive are from your clips/);
+  assert.match(both, /Other trips are from your clips/);
   assert.equal((both.match(/class="sv-drive"/g) || []).length, 2);
   assert.doesNotMatch(await html({ source: 'sentry-usb', drives: [usb] }), /from your clips/);
 });

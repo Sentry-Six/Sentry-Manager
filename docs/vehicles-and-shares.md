@@ -12,10 +12,14 @@ Each vehicle has one footage source:
 Two vehicles can't use the same folder or share, or one inside the other: each
 would count the other's footage and clean it up by its own policy. If two of
 yours already do (older versions let you add a share twice), what is protected
-in one is kept in both. Remove one of them; its footage is not touched.
+in one is kept in both. Remove one of them: its footage is not touched, and
+what it protected stays protected in the other.
 
 You can point a vehicle one folder higher or lower (for example from
 `//nas/cam` to `//nas/cam/TeslaCam`): its protected recordings stay protected.
+So does a protected Sentry or Saved event whose folder you rename on the NAS,
+as long as the name still begins with its date and time
+(`2026-11-03_10-12-40 parking lot hit`).
 
 Shares are protected against anyone on your network, with no settings that
 can weaken it:

@@ -820,7 +820,7 @@
     const inv = v.inventory;
     const known = fin(s.totalBytes) && s.totalBytes > 0 && fin(s.freeBytes);
     const used = known ? (1 - s.freeBytes / s.totalBytes) * 100 : null;
-    const problem = !s.healthy ? '<span class="chip red">Share unavailable</span>' : s.writable === false ? '<span class="chip amber">Read-only share</span>' : '';
+    const problem = !s.healthy ? '<span class="chip red">Share unavailable</span>' : s.writable === false ? `<span class="chip amber">${s.full ? 'Share full' : 'Read-only share'}</span>` : '';
     const scanned = v.scanning ? 'scanning…' : inv ? sinceText(inv.scannedAt, at) || '—' : 'not yet';
     const inventory = ndTile('Inventory', 'last discovered', ndBig(inv && fin(inv.bytes) ? size(inv.bytes) : '—', 'all categories')
       + ndKv([
@@ -1379,7 +1379,7 @@
         await new Promise((r) => setTimeout(r, 3000));
         s = await api('/api/speeds/status');
       }
-      if (b.isConnected && (start || was)) toast(s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : 'Every clip is indexed already.');
+      if (b.isConnected && (start || was)) toast(`${s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : s.failed ? '' : 'Every clip is indexed already.'}${s.failed ? ` ${s.failed.toLocaleString()} clip${s.failed === 1 ? '' : 's'} could not be read.` : ''}`.trim());
     } catch (err) {
       if (start) toast(err.message, true);
     } finally {
@@ -1452,10 +1452,13 @@
     if (!c) return '';
     const counts = [c.piMissed ? `Pi missed ${c.piMissed} min` : '', c.carMissed ? `Car didn't record ${c.carMissed} min` : '', c.unknown ? `Unknown ${c.unknown} min` : '', c.waiting ? `On its way ${c.waiting} min` : '', c.deleted ? `Deleted in Manager ${c.deleted} min` : ''].filter(Boolean);
     const cover = c.coverage === 'none' ? ' Sentry USB\'s list doesn\'t cover this day (it starts with Sentry USB test.27), so it can\'t tell what the car wrote.' : c.coverage === 'partial' ? ' The list covers only part of this day.' : '';
+    const kept = c.notArchived ? ` ${c.notArchived.toLocaleString()} file${c.notArchived === 1 ? '' : 's'} the car wrote ${c.notArchived === 1 ? 'is' : 'are'} of a kind this share doesn't get.` : '';
+    // (all here is said only of a day the list covers whole)
+    const sum = counts.length ? `${counts.join(' · ')}.` : c.coverage === 'full' && !c.notArchived ? 'Every clip the car wrote is here.' : '';
     const runs = (c.runs || []).map((r) => `<li class="cf-run ${esc(r.kind)}"><span class="cf-when">${esc(r.when)}</span> <span class="chip ${r.kind === 'pi' ? 'amber' : 'slate'}">${esc(CF_KIND[r.kind] || r.kind)}</span> <span class="cf-why">${esc(r.why)}</span></li>`).join('');
     return `<div class="note carfiles-note" id="cf-${esc(d.day)}">
       <dl class="cf-counts"><dt>The car wrote</dt><dd>${esc(c.carText)}</dd><dt>On the share</dt><dd>${esc(c.shareText)}</dd></dl>
-      <p class="cf-sum">${counts.length ? esc(`${counts.join(' · ')}.`) : 'Every clip the car wrote is here.'}${esc(cover)}</p>
+      <p class="cf-sum">${esc(`${sum}${kept}${cover}`.trim())}</p>
       ${runs ? `<ul class="cf-runs">${runs}</ul>` : ''}
     </div>`;
   }
@@ -1507,7 +1510,10 @@
     const f = state.footage;
     const body = { day, through, category: f.category };
     let preview;
+    let CAME_LATER;
+    let laterText;
     try {
+      ({ CAME_LATER, laterText } = await import('/web/cleanupNotes.js'));
       preview = await api(`/api/vehicles/${v.id}/trash-days`, { body: { ...body, preview: true } });
     } catch (err) {
       toast(err.message, true);
@@ -1516,13 +1522,13 @@
     const what = through ? `${esc(dayTitle(day))} and every older day` : esc(dayTitle(day));
     const scope = f.category === 'all' ? '' : ` (${esc(f.category)} only, as filtered)`;
     if (!preview.recordings) {
-      toast(preview.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : preview.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.');
+      toast(preview.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : preview.arrivedLater ? CAME_LATER : preview.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.');
       return;
     }
     const ok = await confirmDialog({
       title: through ? 'Delete through this date?' : 'Delete this day?',
       body: `<p>${plural(preview.recordings, 'recording')} from ${what}${scope}, ${bytes(preview.bytes)}${through && preview.days > 1 ? ` over ${plural(preview.days, 'day')}` : ''}, move to the Recycle Bin.</p>
-        <p>They stay in the Bin until you empty it, or until your cleanup policy does if it is set to. You can restore them until then.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay${preview.protected === 1 ? 's' : ''}.` : ''}${preview.continuing ? ` ${plural(preview.continuing, 'recording')} that run${preview.continuing === 1 ? 's' : ''} on into the next day stay${preview.continuing === 1 ? 's' : ''}.` : ''}</p>${canWithHtml(preview.can, through)}`,
+        <p>They stay in the Bin until you empty it, or until your cleanup policy does if it is set to. You can restore them until then.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay${preview.protected === 1 ? 's' : ''}.` : ''}${preview.continuing ? ` ${plural(preview.continuing, 'recording')} that run${preview.continuing === 1 ? 's' : ''} on into the next day stay${preview.continuing === 1 ? 's' : ''}.` : ''}${laterText(preview.arrivedLater)}</p>${canWithHtml(preview.can, through)}`,
       ok: through ? 'Delete through this date' : 'Delete this day',
       danger: true
     });
@@ -1780,7 +1786,7 @@
     vehicleEncoding = window.SentryVehicleEncoding.mount($('vehicle-encoding'), {
       classes: { card: 'card', btn: 'btn', primary: 'btn solid', input: 'input', field: 'field', check: 'check', muted: 'muted' },
       toast, encoderHref: '#/encoder', edit,
-      confirm: (text) => confirmDialog({ title: 'Replace originals?', body: `<p>${esc(text)}</p>`, ok: 'Replace originals', danger: true })
+      confirm: (text, { title = 'Replace originals?', ok = 'Replace originals' } = {}) => confirmDialog({ title, body: `<p>${esc(text)}</p>`, ok, danger: true })
     });
     await vehicleEncoding.ready;
   }
@@ -1833,7 +1839,7 @@
           <label class="field">Empty the Recycle Bin after (days)<input class="input" type="number" min="1" max="365" name="binDays" value="${policy.binDays ?? ''}" placeholder="never: you empty it"></label>
           <label class="field">Keep the footage under (GB)<input class="input" type="number" min="1" step="any" name="maxGB" value="${policy.maxGB ?? ''}" placeholder="no limit"></label></div>
         <div class="note${preview.recordings ? ' amber' : ''}">${preview.recordings ? `With these settings, the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage could not be read yet, so what would move is not known.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these settings, nothing would be moved right now.'}
-          ${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${when(policy.lastTryAt)}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : ''}</div>
+          ${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${when(policy.lastTryAt)}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.${policy.lastResult?.binWaits ? ' Old items in the Recycle Bin wait: the server was off for days or its date jumped, so they are deleted once it has run for a day.' : ''}` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : ''}</div>
         <div class="form-actions"><button class="btn" type="button" id="pol-run">Run now</button><button class="btn solid" type="submit">Save policy</button></div>
       </form></div>`;
     page.innerHTML = html;
@@ -1868,7 +1874,7 @@
         if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>The policy is also saved as it is on the page.</p>`, ok: 'Run now', danger: bin > 0 }))) return;
         const { policy: saved } = await api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body });
         const out = await api(`/api/vehicles/${v.id}/policy/run`, { body: { expect: saved } });
-        toast(ranText(out.moved.length, bin));
+        toast(ranText(out.moved.length, bin, out.binWaits));
         render();
       } catch (err) {
         toast(err.message, true);
@@ -2051,7 +2057,7 @@
         <td>${n.online ? '<span class="chip green"><span class="dot ok"></span>Online</span>' : `<span class="chip red"><span class="dot bad"></span>Offline</span><br><span class="muted small words">${esc(n.error || '')}</span>`}</td>
         <td class="small">${nodeEncoders(n)}</td>
         <td class="small">${n.online && n.slots ? (n.encoding === null ? `${n.busy ?? 0} of ${n.slots} busy` : `${n.encoding} of ${n.slots} converting${n.busy > n.encoding ? ` · ${n.busy - n.encoding} waiting` : ''}`) : '—'}</td>
-        <td class="actions">${n.online && !benches[n.id] ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="h265"${benchRunning ? ' disabled' : ''}>Benchmark</button>${n.encoders?.av1 ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="av1"${benchRunning ? ' disabled' : ''}>Benchmark AV1</button>` : ''}` : ''}<button class="btn sm" data-rename-node="${esc(n.id)}">Rename</button><button class="btn sm" data-remove-node="${esc(n.id)}">Remove</button></td></tr>${carsPanel(n)}${trustPanel(n)}${benchPanel(n)}`).join('');
+        <td class="actions">${n.online && !benches[n.id] ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="h265"${benchRunning ? ' disabled' : ''}>Benchmark</button>${n.encoders?.av1 ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="av1"${benchRunning ? ' disabled' : ''}>Benchmark AV1</button>` : ''}` : ''}<button class="btn sm" data-rename-node="${esc(n.id)}">Rename</button><button class="btn sm" data-address-node="${esc(n.id)}">Change address</button><button class="btn sm" data-remove-node="${esc(n.id)}">Remove</button></td></tr>${carsPanel(n)}${trustPanel(n)}${benchPanel(n)}`).join('');
     const pairing = worker.pairing;
     const mins = pairing ? Math.max(1, Math.round((pairing.expiresAt - Date.now()) / 60000)) : 0;
     const mainRows = worker.mains.map((m) => `<tr>
@@ -2215,6 +2221,21 @@
         render();
       });
     });
+    page.querySelectorAll('[data-address-node]').forEach((b) => {
+      b.onclick = once(async () => {
+        const n = nodes.find((x) => x.id === b.dataset.addressNode);
+        const asked = confirmDialog({ title: 'Change address', ok: 'Save',
+          body: `<label class="field">Node address<input class="input" id="node-new-address" maxlength="200" autocomplete="off" value="${esc(n?.address || '')}"></label><p class="muted small">The new address of the same computer, for example after the router gave it another one. It is saved only when the paired node answers there; its name, vehicles and settings stay. This asks for your password.</p>` });
+        const input = $('node-new-address');
+        input.select();
+        input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); $('dialog').close('ok'); } };
+        const ok = await asked;
+        const address = input.value.trim();
+        if (!ok || !address || address === n?.address) return;
+        await api(`/api/nodes/${encodeURIComponent(b.dataset.addressNode)}`, { method: 'PUT', body: { address } }).then(() => toast('Address changed.'), (err) => toast(err.message, true));
+        render();
+      });
+    });
     page.querySelectorAll('[data-remove-node]').forEach((b) => {
       b.onclick = once(async () => {
         const n = nodes.find((x) => x.id === b.dataset.removeNode);
@@ -2323,7 +2344,7 @@
       ${state.vehicles.length ? `<table class="table" style="margin-top:14px"><thead><tr><th>Name</th><th>Footage</th><th>Status</th><th></th></tr></thead><tbody>
       ${state.vehicles.map((v) => `<tr><td class="words"><b>${esc(v.name)}</b><br><span class="muted small">${esc(v.timezone)}</span></td>
         <td class="small"><span class="mono">${esc(v.source.type === 'smb' ? v.source.share : v.source.path)}</span>${v.security ? `<br><span class="muted">${esc(v.security)}</span>` : ''}</td>
-        <td class="small words">${v.share?.healthy ? (v.share.writable === false ? 'Read-only' : 'Connected') : esc(v.share?.lastError || 'Unavailable')}</td>
+        <td class="small words">${v.share?.healthy ? (v.share.writable === false ? v.share.full ? 'Full: empty the Recycle Bin or free some space' : 'Read-only' : 'Connected') : esc(v.share?.lastError || 'Unavailable')}</td>
         <td class="actions"><a class="btn sm" href="#/settings/vehicle/${esc(v.id)}">Edit</a></td></tr>`).join('')}</tbody></table>` : '<p style="margin-top:12px">No vehicles yet.</p>'}
       ${editing ? vehicleForm(editing === 'new' ? null : state.vehicles.find((v) => v.id === editing)) : ''}</div>`;
 

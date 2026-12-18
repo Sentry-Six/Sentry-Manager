@@ -105,15 +105,16 @@ fn days_between(a: &str, b: &str) -> f64 {
     ((day_ms(b) - day_ms(a)) / 86_400_000.0).round()
 }
 
-/// Tesla's dashcam came in October 2018: a recording named for an earlier day was made before the
-/// car had set its clock.
-const FIRST_DAY: &str = "2018-10-01";
-
 /// For a recording whose name cannot be its date: when it reached the share, in the car's time, as
 /// a clip is named. None for any other, however late it was copied here: it goes by its name.
-fn arrived_stamp(r: &Recording, tz: &str) -> Option<String> {
-    let day = if r.last_day.is_empty() { &r.day } else { &r.last_day };
-    (!day.is_empty() && day.as_str() < FIRST_DAY).then(|| super::tz::stamp_in_zone(r.arrived_ms(), tz))
+pub(super) fn arrived_stamp(r: &Recording, tz: &str) -> Option<String> {
+    r.named_before_tesla().then(|| super::tz::stamp_in_zone(r.arrived_ms(), tz))
+}
+
+/// When a recording's newest clip is from, as a clip is named: one that runs over days is as new
+/// as its end ("null", after every date, when it is not known).
+fn newest_stamp(r: &Recording, tz: &str) -> String {
+    arrived_stamp(r, tz).or_else(|| r.end.as_ref().map(|e| e.replace(' ', "_").replace(':', "-"))).unwrap_or_else(|| "null".into())
 }
 
 /// selectExpired: recordings older than their category's keepDays by the day of their newest
@@ -288,7 +289,7 @@ fn preview_of(app: &App, vid: &str, policy: &Value, now_ms: f64) -> Res<Value> {
         let mut oldest: Vec<(String, &Recording)> = recs
             .iter()
             .filter(|r| !chosen.contains(r.id.as_str()) && !r.protected)
-            .map(|r| (arrived_stamp(r, &v.timezone).or_else(|| r.start_key.clone()).unwrap_or_else(|| "null".into()), r))
+            .map(|r| (newest_stamp(r, &v.timezone), r))
             .collect();
         oldest.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, r) in oldest {
@@ -321,6 +322,8 @@ pub fn run(app: &Arc<App>, vid: &str, expect: Option<&Value>) -> Res<Value> {
 
 /// `run`; `daily`: the day's run, which also stops once the policy is turned off.
 fn run_as(app: &Arc<App>, vid: &str, expect: Option<&Value>, daily: bool) -> Res<Value> {
+    // (a run is of the time it began: one that ends after midnight is not the next day's)
+    let started = js::now();
     // (without one to expect, the rule as it is when the run starts)
     let rule = match expect {
         Some(e) => rule_key(e),
@@ -364,48 +367,62 @@ fn run_as(app: &Arc<App>, vid: &str, expect: Option<&Value>, daily: bool) -> Res
     let emptied = if js::truthy(policy.get("binDays")) && bin_days.is_finite() { Some(empty_old(app, vid, bin_days, js::now(), &unchanged)?) } else { None };
     let result = moved?;
     let mut last = json!({ "moved": result.moved.len(), "skipped": result.skipped.len(), "bytes": result.bytes });
-    if let Some((deleted, freed)) = emptied {
+    let mut answer = result.json();
+    if let Some((deleted, freed, waits)) = emptied {
         last["emptied"] = json!(deleted);
         last["freed"] = json!(freed);
+        if waits {
+            last["binWaits"] = json!(true);
+            answer["binWaits"] = json!(true);
+        }
     }
     // (the run is done either way; not noted, it would run again at the next minute: in 15)
-    if let Err(e) = note_run(app, vid, Some(js::now()), last) {
+    if let Err(e) = note_run(app, vid, Some(started), last) {
         app.core.log("policies", Level::Warn, &format!("The cleanup of {vid} ran, but its last run was not noted (tried again in 15 minutes): {e}"));
         app.footage.policy_retry.lock().unwrap().insert(vid.to_string(), js::now() + RETRY_MS);
     }
-    Ok(result.json())
+    Ok(answer)
 }
 
 const DAY_MS: f64 = 86_400_000.0;
+const HOUR_MS: f64 = 3_600_000.0;
 
 /// The setting with the latest time the server's clock showed ("at", written a few times a day), and
-/// when it was last found to have jumped ahead ("jumped").
+/// once it was found to have jumped ahead, for how long the server ran since ("ran", ms).
 const CLOCK: &str = "clock-seen";
 
-/// Whether `now_ms` can be trusted to delete for good what is old: false for a day after the clock
-/// is found more than two days ahead of when it was last looked at (a wrong clock, or a server that
-/// was off: then the Recycle Bin is only emptied a day later).
+/// Whether `now_ms` can be trusted to delete for good what is old: false after the clock is found
+/// more than two days ahead of when it was last looked at (a wrong clock, or a server that was
+/// off), until the server has run for a day in all without the clock being set back. (The running
+/// time adds up over restarts: a server that is off most days still empties its Recycle Bin.)
 fn clock_settled(app: &App, now_ms: f64) -> Res<bool> {
     let kept = app.core.db().get(CLOCK)?.unwrap_or(Value::Null);
-    let (at, was) = (kept["at"].as_f64(), kept["jumped"].as_f64());
-    let mut jumped = was;
-    match at {
-        Some(at) if now_ms > at + 2.0 * DAY_MS => jumped = Some(now_ms),
+    let at = kept["at"].as_f64();
+    // ("jumped": as a build before kept it, a time)
+    let was = kept["ran"].as_f64().or(kept["jumped"].as_f64().map(|_| 0.0));
+    let passed = at.map_or(0.0, |at| now_ms - at);
+    let mut ran = was;
+    if passed > 2.0 * DAY_MS {
+        ran = Some(was.unwrap_or(0.0));
+    } else if passed < -HOUR_MS {
         // (set back: what it jumped to was wrong)
-        Some(at) if now_ms < at - 3_600_000.0 => jumped = None,
-        _ => {}
+        ran = None;
+    } else if (0.0..=HOUR_MS).contains(&passed) {
+        // (looked at every minute while it runs: longer than this, it was off)
+        ran = was.map(|r| r + passed);
     }
-    if jumped.is_some_and(|j| now_ms - j >= DAY_MS) {
-        jumped = None;
+    if ran.is_some_and(|r| r >= DAY_MS) {
+        ran = None;
     }
-    if jumped != was || at.is_none_or(|at| (now_ms - at).abs() >= 6.0 * 3_600_000.0) {
+    let every = if was.is_some() { HOUR_MS / 6.0 } else { 6.0 * HOUR_MS };
+    if ran.is_some() != was.is_some() || at.is_none() || passed.abs() >= every {
         let mut next = json!({ "at": now_ms as i64 });
-        if let Some(j) = jumped {
-            next["jumped"] = json!(j as i64);
+        if let Some(r) = ran {
+            next["ran"] = json!(r as i64);
         }
         app.core.db().set(CLOCK, &next)?;
     }
-    Ok(jumped.is_none())
+    Ok(ran.is_none())
 }
 
 /// 2025-01-01: no version of this app moved anything to a Recycle Bin before it, so an item dated
@@ -433,19 +450,20 @@ fn undated(app: &App, vid: &str, items: &[super::mdb::BinItem], now_ms: f64) -> 
     Ok(met)
 }
 
-/// Delete for good what has been in the vehicle's Recycle Bin longer than `days`: (deleted, bytes).
+/// Delete for good what has been in the vehicle's Recycle Bin longer than `days`: (deleted, bytes,
+/// whether old items wait until the server's date can be trusted).
 /// An error when manager.db failed (what is left stays in the bin). `still`: whether the rule is
 /// the one this began with, asked before each item: what is left stays once it is not.
-fn empty_old(app: &App, vid: &str, days: f64, now_ms: f64, still: &dyn Fn() -> Res<bool>) -> Res<(usize, u64)> {
-    if !clock_settled(app, now_ms)? {
-        app.core.log("policies", Level::Info, &format!("Recycle Bin of {vid}: the server's date is days ahead of when it was last seen, so nothing is deleted for good until it has stayed so for a day"));
-        return Ok((0, 0));
-    }
+fn empty_old(app: &App, vid: &str, days: f64, now_ms: f64, still: &dyn Fn() -> Res<bool>) -> Res<(usize, u64, bool)> {
     let before = now_ms - days * DAY_MS;
     let mut deleted = 0;
     let mut bytes = 0;
     let mut stopped = None;
     let items = app.core.db().bin_items(Some(vid))?;
+    if !clock_settled(app, now_ms)? {
+        app.core.log("policies", Level::Info, &format!("Recycle Bin of {vid}: the server's date is days ahead of when it was last seen, so nothing is deleted for good until the server has run for a day"));
+        return Ok((0, 0, items.iter().any(|i| i.trashed_at < before)));
+    }
     let met = undated(app, vid, &items, now_ms)?;
     for item in items {
         if !(met.get(&item.id).and_then(Value::as_f64).unwrap_or(item.trashed_at) < before) {
@@ -473,20 +491,30 @@ fn empty_old(app: &App, vid: &str, days: f64, now_ms: f64, still: &dyn Fn() -> R
     if let Some(e) = stopped {
         return Err(e.into());
     }
-    Ok((deleted, bytes))
+    Ok((deleted, bytes, false))
 }
 
 /// A run that met footage that cannot be reached now is tried again after this long.
 const RETRY_MS: f64 = 15.0 * 60_000.0;
 
-/// Whether the policy's time has come today: not run yet today, and neither turned on nor changed
-/// today after its time (one that missed its time, the server being off, still runs).
+/// Whether the policy's time has come: not run since its time today, and neither turned on nor
+/// changed after it (one that missed its time, the server being off, still runs). Before its time
+/// today, only a run of yesterday that is still being tried (its footage could not be reached).
 fn due(p: &Value, now: chrono::DateTime<chrono::Local>) -> bool {
-    use chrono::TimeZone;
-    let at = |k: &str| p.get(k).and_then(Value::as_f64).filter(|t| *t != 0.0).and_then(|t| chrono::Local.timestamp_millis_opt(t as i64).single());
-    let today = |d: &chrono::DateTime<chrono::Local>| d.date_naive() == now.date_naive();
-    let run_at = p.get("runAt").map(js::string).unwrap_or_default();
-    now.format("%H:%M").to_string() >= run_at && !at("lastRunAt").is_some_and(|d| today(&d)) && !at(ARMED).is_some_and(|d| today(&d) && d.format("%H:%M").to_string() > run_at)
+    use chrono::{Duration, NaiveTime, TimeZone};
+    let Ok(run_at) = NaiveTime::parse_from_str(&p.get("runAt").map(js::string).unwrap_or_default(), "%H:%M") else { return false };
+    // (a time on a later day was noted while the clock was wrong)
+    let at = |k: &str| {
+        let t = p.get(k).and_then(Value::as_f64).filter(|t| *t != 0.0)?;
+        chrono::Local.timestamp_millis_opt(t as i64).single().map(|d| d.naive_local()).filter(|d| d.date() <= now.date_naive())
+    };
+    let open_since = |its_time: chrono::NaiveDateTime| !at("lastRunAt").is_some_and(|t| t >= its_time) && !at(ARMED).is_some_and(|t| t >= its_time + Duration::minutes(1));
+    let today = now.date_naive().and_time(run_at);
+    if now.naive_local() >= today {
+        return open_since(today);
+    }
+    let yesterday = today - Duration::days(1);
+    at("lastTryAt").is_some_and(|t| t >= yesterday) && open_since(yesterday)
 }
 
 /// Called every minute: run the policies whose time has come (the server's local time, as Node).
@@ -495,7 +523,7 @@ pub fn tick(app: &Arc<App>, now: chrono::DateTime<chrono::Local>) -> bool {
     let mut ran = false;
     // (the clock is looked at all the time, so a jump is seen whenever it comes; one that cannot be
     // noted is asked again before anything is deleted)
-    let _ = clock_settled(app, now.timestamp_millis() as f64);
+    let settled = clock_settled(app, now.timestamp_millis() as f64).unwrap_or(false);
     for v in app.vehicles.list() {
         let key = format!("policy:{}", v.id);
         let p = match stored(app, &v.id) {
@@ -515,8 +543,13 @@ pub fn tick(app: &Arc<App>, now: chrono::DateTime<chrono::Local>) -> bool {
             continue;
         }
         let waiting = app.footage.policy_retry.lock().unwrap().get(&v.id).is_some_and(|t| js::now() < *t);
-        if due(&p, now) && !waiting {
+        // (the last run left old items in the Recycle Bin until the date could be trusted: now it can.
+        // Not for a rule changed since: that one runs at its own time)
+        let ms = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        let bin_waited = settled && p["lastResult"]["binWaits"] == true && ms("lastRunAt") > ms(ARMED);
+        if (due(&p, now) || bin_waited) && !waiting {
             ran = true;
+            let started = js::now();
             if let Err(e) = run_as(app, &v.id, Some(&p), true) {
                 if e == changed() {
                     // (someone turned it off or changed it meanwhile: the new rule runs at its own time)
@@ -524,7 +557,7 @@ pub fn tick(app: &Arc<App>, now: chrono::DateTime<chrono::Local>) -> bool {
                     continue;
                 }
                 app.core.log("policies", Level::Warn, &format!("Policy for {} did not run: {}", v.name, e.message));
-                let mut ran_at = Some(js::now());
+                let mut ran_at = Some(started);
                 if e.status == 503 {
                     // (footage that cannot be reached now: tried again in 15 minutes, not tomorrow)
                     app.footage.policy_retry.lock().unwrap().insert(v.id.clone(), js::now() + RETRY_MS);
@@ -736,6 +769,91 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_is_off_most_days_still_empties_its_recycle_bin_and_says_why_it_waits() {
+        let f = with_a_clip("policy-sessions");
+        let (start, minute) = (js::now(), 60_000.0);
+        // five hours on, three days off, again and again
+        let session = |n: u32| {
+            let from = start + n as f64 * 3.0 * DAY_MS;
+            (0..300).map(|m| clock_settled(&f.app, from + m as f64 * minute).unwrap()).last().unwrap()
+        };
+        assert!(session(0));
+        assert_eq!((1..=5).map(session).collect::<Vec<bool>>(), [false, false, false, false, true], "once it ran for a day in all");
+        // a run while it waits says so, when an old item is in the bin
+        on_since_long(&f, json!({ "binDays": 7 }));
+        f.app.core.db().set(CLOCK, &json!({ "at": (js::now() - 5.0 * DAY_MS) as i64 })).unwrap();
+        assert!(run(&f.app, "car", None).unwrap().get("binWaits").is_none(), "nothing waits in an empty bin");
+        old_item(&f);
+        assert_eq!(run(&f.app, "car", None).unwrap()["binWaits"], true);
+        assert_eq!(get(&f.app, "car").unwrap()["lastResult"], json!({ "moved": 0, "skipped": 0, "bytes": 0, "emptied": 0, "freed": 0, "binWaits": true }));
+        assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_some());
+        // and the item goes once the server has run for a day, not at a later run that waits again
+        let now = chrono::Local::now();
+        assert!(!tick(&f.app, now), "it ran today");
+        f.app.core.db().set(CLOCK, &json!({ "at": js::now() as i64 - 60_000, "ran": DAY_MS as i64 })).unwrap();
+        assert!(tick(&f.app, chrono::Local::now()));
+        assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_none());
+        assert!(get(&f.app, "car").unwrap()["lastResult"].get("binWaits").is_none());
+        assert!(!tick(&f.app, chrono::Local::now()));
+    }
+
+    #[test]
+    fn the_size_limit_takes_a_recording_that_runs_over_days_by_its_newest_clip() {
+        use crate::scanner::{FileEntry, FileList};
+        let f = crate::footage::testing::on_core("policy-long");
+        let mut rels: Vec<String> = Vec::new();
+        for day in 10..=18 {
+            for m in 0..1440 {
+                rels.push(format!("TeslaCam/RecentClips/2025-12-{day}_{:02}-{:02}-00-front.mp4", m / 60, m % 60));
+            }
+        }
+        for e in ["2025-12-12_10-00-00", "2025-12-15_10-00-00"] {
+            rels.push(format!("TeslaCam/SentryClips/{e}/{e}-front.mp4"));
+        }
+        let files: Vec<FileEntry> = rels
+            .iter()
+            .map(|rel| {
+                let c = crate::footage::classify(rel).unwrap();
+                FileEntry { rel: rel.into(), size: 1 << 20, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2025-12-10".into(), camera: c.camera, event_id: c.event_id }
+            })
+            .collect();
+        let list = Arc::new(FileList::from(files));
+        let recs = super::super::inventory::build_recordings(&list, "car");
+        assert_eq!(recs.len(), 3);
+        let first = recs.iter().find(|r| r.day == "2025-12-12").unwrap().id.clone();
+        let root = f.app.vehicle("car").unwrap().source_key();
+        f.app.state.write().unwrap().insert("car".into(), crate::app::VehicleState { recordings: Arc::new(recs), scanned: true, file_list: list, root, ..Default::default() });
+        // (a megabyte too much)
+        f.app.core.db().set("policy:car", &json!({ "maxGB": (rels.len() - 1) as f64 / 1024.0 })).unwrap();
+        assert_eq!(preview(&f.app, "car").unwrap()["ids"], json!([first]));
+    }
+
+    #[test]
+    fn a_policy_late_in_the_evening_runs_every_night_and_is_tried_past_midnight() {
+        use chrono::TimeZone;
+        let at = |d: u32, h: u32, m: u32| chrono::Local.with_ymd_and_hms(2026, 1, d, h, m, 0).unwrap();
+        let p = |run_at: &str, noted: Value| {
+            let mut p = json!({ "enabled": true, "runAt": run_at });
+            p.as_object_mut().unwrap().extend(noted.as_object().cloned().unwrap());
+            p
+        };
+        let ms = |t: chrono::DateTime<chrono::Local>| t.timestamp_millis();
+        // begun at 23:55; or noted at its end after midnight, as a version before did
+        for ran in [at(10, 23, 55), at(11, 0, 10)] {
+            let p = p("23:55", json!({ "lastRunAt": ms(ran) }));
+            assert!(!due(&p, at(11, 0, 10)) && !due(&p, at(11, 23, 54)) && due(&p, at(11, 23, 55)));
+        }
+        // the share was away at its time: tried on past midnight until it ran
+        let away = p("23:30", json!({ "lastTryAt": ms(at(10, 23, 45)) }));
+        assert!(due(&away, at(11, 0, 15)) && due(&away, at(11, 8, 0)));
+        assert!(!due(&away, at(13, 8, 0)), "the server was off for days: at its time");
+        assert!(!due(&p("23:30", json!({ "lastTryAt": ms(at(10, 23, 45)), "lastRunAt": ms(at(11, 8, 0)) })), at(11, 8, 15)));
+        assert!(!due(&p("23:30", json!({ "armedAt": ms(at(10, 23, 40)) })), at(11, 0, 15)), "turned on after its time");
+        assert!(!due(&p("23:30", json!({})), at(11, 8, 0)), "not tried yesterday");
+        assert!(due(&p("23:30", json!({ "lastRunAt": ms(at(20, 23, 30)) })), at(11, 23, 30)), "noted while the clock was wrong");
+    }
+
+    #[test]
     fn a_preview_before_the_footage_was_read_says_it_is_not_known() {
         let f = crate::footage::testing::on_core("policy-unknown");
         let clip = f.dir.join(CLIP);
@@ -846,7 +964,7 @@ mod tests {
         assert_eq!(f.kept("policy:gone"), None);
         // emptying stops at the next item once the rule changed
         old_item(&f);
-        assert_eq!(empty_old(&f.app, "car", 7.0, js::now(), &|| Ok(false)).unwrap(), (0, 0));
+        assert_eq!(empty_old(&f.app, "car", 7.0, js::now(), &|| Ok(false)).unwrap(), (0, 0, false));
         assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_some());
         assert_eq!(empty_old(&f.app, "car", 7.0, js::now(), &|| Ok(true)).unwrap().0, 1);
     }

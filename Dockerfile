@@ -62,8 +62,10 @@ RUN --mount=type=secret,id=build_ca,required=false \
     apt-get update; \
     # FFmpeg 8 (no fallback to an older one: without it the build fails; CI's
     # own tests use Ubuntu's 6.1.1 for the frozen answers, an image never does)
-    apt-get install -y --no-install-recommends jellyfin-ffmpeg8 cifs-utils tini tzdata \
+    apt-get install -y --no-install-recommends jellyfin-ffmpeg8 cifs-utils tini tzdata tzdata-legacy \
       fontconfig fonts-liberation fonts-dejavu-core openssl util-linux xz-utils; \
+    # the older time zone names (US/Central) are there
+    test -e /usr/share/zoneinfo/US/Central; \
     ln -s /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/lib/jellyfin-ffmpeg/ffprobe /usr/lib/jellyfin-ffmpeg/vainfo /usr/local/bin/; \
     rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/99build-ca /tmp/build-ca.crt; \
     # no setuid/setgid programs: nothing inside can become root again (the

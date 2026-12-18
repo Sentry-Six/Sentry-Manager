@@ -9,16 +9,32 @@ const VIDEO = ['files', 'cams', 'codecs', 'bytes'];
 /** Whether the clip's recording has its event in this clip (or just after it). */
 const marks = (c) => Number.isFinite(c.eventAt) && Number.isFinite(c.at) && c.eventAt >= c.at && c.eventAt < c.at + 90000;
 
-/** The cameras with video in them, and their size (a file of unknown size counts). */
+/** About how much smaller a converted clip is than the same video in H.264. */
+const DENSER = { h265: 2, hevc: 2, av1: 2.5 };
+
+/** The cameras with video in them, their size as if in H.264 (a file of unknown size counts), and their codec ('' when not known for all). */
 function worth(c) {
   const cams = Object.keys(c.files || c.cams || {}).filter((k) => c.bytes?.[k] !== 0);
-  return { cams: cams.length, size: cams.reduce((n, k) => n + (c.bytes?.[k] || 0), 0) };
+  const codecs = cams.map((k) => c.codecs?.[k] || '');
+  return {
+    cams: cams.length,
+    size: cams.reduce((n, k, i) => n + (c.bytes?.[k] || 0) * (DENSER[codecs[i]] || 1), 0),
+    codec: codecs.includes('') ? '' : [...new Set(codecs)].sort().join()
+  };
 }
+
+/** Whether the clip is of a Recent recording (each interface names the kind its own way). */
+const isRecent = (c) => (c.category ?? c.cat ?? c.rec?.category) === 'Recent';
 
 /** The copy to play: more cameras with video, then clearly more video (a copy cut short has less), then the first. */
 function best(copies) {
   return copies.reduce((a, b) => {
     const [x, y] = [worth(a), worth(b)];
+    if (x.cams === y.cams && x.codec && y.codec && x.codec !== y.codec && isRecent(a) !== isRecent(b)) {
+      // sizes across codecs are only an estimate: the Recent copy is the complete minute, unless clearly less
+      const [r, s] = isRecent(a) ? [x, y] : [y, x];
+      return (r.size >= s.size * 0.7) === isRecent(a) ? a : b;
+    }
     return y.cams > x.cams || (y.cams === x.cams && y.size > x.size * 1.1) ? b : a;
   });
 }
@@ -75,6 +91,44 @@ export function indexOfKey(clips, key) {
   const i = clips.findIndex((c) => c.key === key);
   return i >= 0 ? i : clips.findIndex((c) => c.keys?.includes(key));
 }
+
+/**
+ * The details of a day's recordings: rows as listed, get(row) asks for one. What fails is asked
+ * once more; after a "not found" (moved, or a new id since the list was read) the day is listed
+ * again with list(). Returns { recs, of, missing }, and throws when none could be read.
+ */
+export async function wholeDay(rows, get, list, { atOnce = Infinity, waitMs = 1000 } = {}) {
+  const recs = [];
+  let error = null;
+  let gone = false;
+  const ask = async (asked) => {
+    const failed = [];
+    let i = 0;
+    await Promise.all(Array.from({ length: Math.min(atOnce, asked.length) }, async () => {
+      while (i < asked.length) {
+        const row = asked[i++];
+        try { recs.push([row, await get(row)]); } catch (err) { failed.push(row); error = err; gone ||= err?.status === 404; }
+      }
+    }));
+    return failed;
+  };
+  let failed = await ask(rows);
+  if (failed.length) {
+    await new Promise((done) => { setTimeout(done, waitMs); });
+    if (gone) {
+      const now = await list().catch(() => null);
+      const have = new Set(recs.map(([row]) => row.id));
+      if (now) failed = now.filter((row) => !have.has(row.id));
+    }
+    failed = await ask(failed);
+  }
+  if (failed.length && !recs.length) throw error;
+  const at = (row) => String(row.startKey || row.start || '');
+  recs.sort(([a], [b]) => (at(a) < at(b) ? -1 : at(a) > at(b) ? 1 : 0));
+  return { recs: recs.map(([, rec]) => rec), of: recs.length + failed.length, missing: failed.length };
+}
+/** What to say when some recordings of the day are not in the playlist. */
+export const missingText = (missing, of) => `${missing} of ${of} recordings could not be loaded, so footage is missing here. Reload the page to try again.`;
 
 /** Every event of a clip (inOrder), or its recording's. */
 export const eventsOf = (c) => (c.events?.length ? c.events : c.eventAt ? [c.eventAt] : []);

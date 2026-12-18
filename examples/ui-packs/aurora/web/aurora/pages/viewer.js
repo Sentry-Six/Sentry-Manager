@@ -13,7 +13,7 @@ import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
 import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, whenBack } from '/web/camSync.js';
-import { inOrder, indexOfKey } from '/web/playlist.js';
+import { inOrder, indexOfKey, wholeDay, missingText } from '/web/playlist.js';
 import '/web/units.js';
 
 // mph or km/h: the one choice of every page (web/units.js); the car data under the
@@ -49,18 +49,6 @@ function clipsOf(detail) {
     c.codecs[m[2].toLowerCase()] = f.codec || null;
   }
   return [...by.values()].sort((a, b) => a.at - b.at);
-}
-
-async function pool(items, n, fn) {
-  const out = new Array(items.length);
-  let i = 0;
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
-    while (i < items.length) {
-      const k = i++;
-      out[k] = await fn(items[k]).catch(() => null);
-    }
-  }));
-  return out;
 }
 
 export default {
@@ -163,6 +151,7 @@ export default {
       stage: q('#vw-stage'), videos: () => camsHere().map((k) => vids[k]), main: () => vids[focus || master || 'front'], buttons: q('#c-full').parentElement, step,
       where: () => { const c = clips[index]; const m = vids[master || camsHere()[0]]; return c && m ? { vehicle: v.id, day: c.key.slice(0, 10), clip: c.key, second: m.currentTime } : null; },
       resumeTo: (pos) => go(`#/viewer/${encodeURIComponent(pos.vehicle)}/day/${encodeURIComponent(pos.day)}?at=${encodeURIComponent(`${pos.clip}~${pos.second}`)}`),
+      clock: (hms) => wall(hms),
       offerResume: !query?.get('at') && !params[0]
     });
     // three saved camera layouts (web/layouts.js)
@@ -382,10 +371,16 @@ export default {
     async function detail(id) {
       return api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings/${encodeURIComponent(id)}`);
     }
+    let partOf = ''; // "2 of 3 recordings" when the rest of the day could not be loaded
+    async function listDay(d) {
+      const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?date=${encodeURIComponent(d)}&limit=500`);
+      out.recordings.sort((a, b) => String(a.start).localeCompare(String(b.start)));
+      return out;
+    }
     async function loadDayList(d) {
       try {
-        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?date=${encodeURIComponent(d)}&limit=500`);
-        dayRecs = out.recordings.sort((a, b) => String(a.start).localeCompare(String(b.start)));
+        const out = await listDay(d);
+        dayRecs = out.recordings;
         state.viewerDates = out.dates || [];
       } catch {
         dayRecs = [];
@@ -411,7 +406,10 @@ export default {
         day = params[2];
         recId = null;
         await loadDayList(day);
-        recs = (await pool(dayRecs, 6, (r) => detail(r.id))).filter(Boolean);
+        const got = await wholeDay(dayRecs, (r) => detail(r.id), async () => { dayRecs = (await listDay(day)).recordings; return dayRecs; }, { atOnce: 6 });
+        recs = got.recs;
+        partOf = got.missing ? `${recs.length} of ${got.of} recordings` : '';
+        if (got.missing && !dead) toast(missingText(got.missing, got.of), 'bad');
         clips = inOrder(recs.flatMap(clipsOf));
       } else {
         if (!target) {
@@ -447,7 +445,7 @@ export default {
       const c = clips[index];
       const rec = c?.rec;
       q('#vw-title').innerHTML = rec
-        ? `<span class="chip ${rec.category === 'Sentry' ? 'magenta' : rec.category === 'Saved' ? 'green' : 'teal'}">${esc(rec.category)}</span><span class="vw-date"><span class="d-long">${esc(dayTitle(rec.day))}</span><span class="d-short">${esc(shortDay(rec.day))}</span></span><span class="muted">${esc(timeOf(rec.start))}${recId ? '' : ' · whole day'}</span>`
+        ? `<span class="chip ${rec.category === 'Sentry' ? 'magenta' : rec.category === 'Saved' ? 'green' : 'teal'}">${esc(rec.category)}</span><span class="vw-date"><span class="d-long">${esc(dayTitle(rec.day))}</span><span class="d-short">${esc(shortDay(rec.day))}</span></span><span class="muted">${esc(timeOf(rec.start))}${recId ? '' : ` · whole day${partOf ? `, ${partOf}` : ''}`}</span>`
         : '';
       q('#vw-why').innerHTML = rec ? `${rec.event?.reason ? `<span class="chip">${esc(humanize(rec.event.reason))}</span>` : ''}${rec.event?.city ? `<span class="muted small">${icon('pin', 'ico-sm')} ${esc([rec.event.street, rec.event.city].filter(Boolean).join(', '))}</span>` : ''}` : '';
     }
@@ -729,7 +727,8 @@ export default {
       const r = tele.at(telem, now() * 1000);
       if (!r) { hud.hidden = true; return; }
       hud.hidden = false;
-      const sp = fin(r.speed) ? (opts.unit === 'mph' ? r.speed * 2.23694 : r.speed * 3.6) : null;
+      // (negative in reverse)
+      const sp = fin(r.speed) ? Math.abs(r.speed) * (opts.unit === 'mph' ? 2.23694 : 3.6) : null;
       hud.innerHTML = `<div class="hud-speed"><b>${sp === null ? '—' : Math.round(sp)}</b><span>${opts.unit === 'mph' ? 'mph' : 'km/h'}</span></div>
         <div class="hud-row"><span class="hud-tag on">${esc(r.gear)}</span><span class="hud-tag${r.pilot !== 'Off' ? ' on' : ''}">${esc(r.pilot === 'Off' ? 'Manual' : r.pilot)}</span></div>
         <div class="hud-row"><span class="hud-tag blink${r.left ? ' on' : ''}" aria-label="Left blinker">◀</span><span class="hud-tag"><svg class="ico hud-wheel" style="transform:rotate(${fin(r.steer) ? Math.max(-540, Math.min(540, r.steer)).toFixed(0) : 0}deg)" aria-hidden="true"><use href="#i-wheel"/></svg>${fin(r.steer) ? `${Math.round(r.steer)}°` : ''}</span><span class="hud-tag blink${r.right ? ' on' : ''}" aria-label="Right blinker">▶</span></div>

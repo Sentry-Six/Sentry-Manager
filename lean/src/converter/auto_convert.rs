@@ -26,6 +26,11 @@ const SAVED_FILE: &str = "vehicles.json";
 const MAX_FAILED_SWEEPS: i64 = 3;
 /// a clip's failure when its folder cannot be written (staging::READ_ONLY as the job keeps it)
 const READ_ONLY_RESULT: &str = "source-read-only";
+/// a clip's failure when its folder had no room for the replacement beside the original
+const NO_ROOM_RESULT: &str = "insufficient-replacement-space";
+/// The index's marker for clips given up that may convert after all. 2: a folder without room no
+/// longer counts as a failure (1: nor does one that cannot be written)
+const REFUSALS: i64 = 2;
 /// Raised whenever encoding or verification changes in a way that could let
 /// given-up clips convert now (see autoConvert.js).
 pub const CONVERTER_REVISION: i64 = 5;
@@ -304,9 +309,21 @@ pub struct AutoOptions {
     /// asked at each tick: the folders that moved since, each handed on as (old, new) and
     /// answered whether it is dealt with (false: handed on again later)
     pub moved_folders: Option<MovedFolders>,
+    /// whether a clip is H.265 or AV1 already (None: not known now)
+    pub already_converted: Arc<dyn Fn(&Value) -> Option<bool> + Send + Sync>,
 }
 
 pub type MovedFolders = Arc<dyn Fn(&dyn Fn(&str, &str) -> bool) + Send + Sync>;
+
+/// Whether a clip is H.265 or AV1 by its header; None: its share does not answer now.
+fn already_converted(d: &Value) -> Option<bool> {
+    let o = super::mp4_header::ReadOptions { size: d["sourceBytes"].as_u64(), ..Default::default() };
+    match super::mp4_header::read_mp4_video_codec(Path::new(d["sourcePath"].as_str()?), &o) {
+        Ok(c) => Some(matches!(c, Some("h265" | "av1"))),
+        Err(e) if super::service::tools::is_retryable(super::owned::code_of(&e)) => None,
+        Err(_) => Some(false),
+    }
+}
 
 impl AutoOptions {
     pub fn new(service: Arc<dyn AutoService>, scanner: Arc<Scanner>, directory: PathBuf) -> AutoOptions {
@@ -330,6 +347,7 @@ impl AutoOptions {
             node_priorities: None,
             read_only: None,
             moved_folders: None,
+            already_converted: Arc::new(already_converted),
         }
     }
 }
@@ -339,6 +357,11 @@ struct Index {
     files: IndexMap<String, Value>,
     gave_up: IndexMap<String, Value>,
     failures: IndexMap<String, Value>,
+    /// clips of a conversion the owner cancelled: left as they are until they start it again
+    stopped: IndexMap<String, Value>,
+    /// a separate folder's list from before H.265 and AV1 clips were copied there too: the ones
+    /// it lists as done and the folder misses are still to be looked for
+    copies_due: bool,
     dirty: bool,
 }
 
@@ -352,6 +375,9 @@ struct Inner {
     /// automatic jobs the owner paused (the pause may still wait for the clips in hand): only
     /// they resume them
     owner_paused: Vec<String>,
+    /// the vehicles whose automatic job the owner cancelled, until the clips there then are
+    /// put aside (Index::stopped)
+    owner_cancelled: Vec<String>,
     timer: Option<Arc<AtomicBool>>,
 }
 
@@ -391,7 +417,7 @@ impl Auto {
             "activeSource": null, "round": [], "sources": {}, "pending": {}, "active": {},
             "heldManual": [], "handledManual": []
         });
-        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), let_run: vec![], owner_paused: vec![], timer: None }), ticking: Mutex::new(()), sweep_abort: Mutex::new(None), in_the_way: Mutex::new(None), checks: Default::default(), writing: Mutex::new(()), state_write: Mutex::new(()), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
+        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), let_run: vec![], owner_paused: vec![], owner_cancelled: vec![], timer: None }), ticking: Mutex::new(()), sweep_abort: Mutex::new(None), in_the_way: Mutex::new(None), checks: Default::default(), writing: Mutex::new(()), state_write: Mutex::new(()), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -456,10 +482,11 @@ impl Auto {
         if fresh {
             stored = None;
         }
-        // (a list from before write refusals were told apart: the clips given up after failures
-        // may only have met a read-only folder, so they are tried again)
-        let old = stored.as_ref().is_some_and(|s| s.get("refusals").is_none());
-        let mut ix = Index { dirty: fresh || old, ..Default::default() };
+        // (a list from before write refusals and full folders were told apart: the clips given up
+        // after failures may only have met one of those, so they are tried again)
+        let old = stored.as_ref().is_some_and(|s| s["refusals"].as_i64().unwrap_or(0) < REFUSALS);
+        let copies_due = config["outputMode"] == "separate" && stored.as_ref().is_some_and(|s| s.get("copies").is_none());
+        let mut ix = Index { dirty: fresh || old, copies_due, ..Default::default() };
         if let Some(s) = &stored {
             for (k, e) in s.get("files").and_then(Value::as_object).into_iter().flatten() {
                 if e.as_array().is_some_and(|a| a.len() == 2) {
@@ -469,6 +496,11 @@ impl Auto {
             for (k, e) in s.get("gaveUp").and_then(Value::as_object).into_iter().flatten() {
                 if e.as_array().is_some_and(|a| (a.len() == 3 && !old) || a.len() == 4) {
                     ix.gave_up.insert(k.clone(), e.clone());
+                }
+            }
+            for (k, e) in s.get("stopped").and_then(Value::as_object).into_iter().flatten() {
+                if e.as_array().is_some_and(|a| a.len() == 2) {
+                    ix.stopped.insert(k.clone(), e.clone());
                 }
             }
             for (k, c) in s.get("failures").and_then(Value::as_object).into_iter().flatten() {
@@ -485,7 +517,14 @@ impl Auto {
             let mut s = self.lock();
             let Some(ix) = s.indexes.get_mut(key).filter(|i| i.dirty) else { return };
             ix.dirty = false;
-            json!({ "v": INDEX_VERSION, "refusals": 1, "files": Value::Object(ix.files.clone().into_iter().collect()), "gaveUp": Value::Object(ix.gave_up.clone().into_iter().collect()), "failures": Value::Object(ix.failures.clone().into_iter().collect()) })
+            let mut body = json!({ "v": INDEX_VERSION, "refusals": REFUSALS, "files": Value::Object(ix.files.clone().into_iter().collect()), "gaveUp": Value::Object(ix.gave_up.clone().into_iter().collect()), "failures": Value::Object(ix.failures.clone().into_iter().collect()) });
+            if !ix.copies_due {
+                body["copies"] = json!(1);
+            }
+            if !ix.stopped.is_empty() {
+                body["stopped"] = Value::Object(ix.stopped.clone().into_iter().collect());
+            }
+            body
         };
         if self.write_json(&format!("index-{key}.json"), &body).is_err() {
             if let Some(ix) = self.lock().indexes.get_mut(key) {
@@ -498,6 +537,7 @@ impl Auto {
         ix.files.insert(rel.into(), json!([size, mtime]));
         ix.gave_up.shift_remove(rel);
         ix.failures.shift_remove(rel);
+        ix.stopped.shift_remove(rel);
         ix.dirty = true;
     }
 
@@ -509,11 +549,15 @@ impl Auto {
         ix.gave_up.insert(rel.into(), e);
         ix.files.shift_remove(rel);
         ix.failures.shift_remove(rel);
+        ix.stopped.shift_remove(rel);
         ix.dirty = true;
     }
 
     fn known_in(ix: &Index, d: &Value, config: Option<&Value>) -> bool {
         let rel = d["relativePath"].as_str().unwrap_or("");
+        if ix.stopped.get(rel).is_some_and(|e| num_eq(&e[0], &d["sourceBytes"]) && num_eq(&e[1], &d["mtimeMs"])) {
+            return true;
+        }
         if let Some(e) = ix.files.get(rel) {
             return num_eq(&e[0], &d["sourceBytes"]) && num_eq(&e[1], &d["mtimeMs"]);
         }
@@ -565,16 +609,42 @@ impl Auto {
         std::fs::metadata(super::owned::resolve(&p)).is_ok_and(|m| m.is_file() && m.len() > 0)
     }
 
-    /// The clips new since the last check, and those held back (hold_discovered).
-    fn sweep(&self, config: &Value) -> Result<(i64, i64), String> {
+    /// A clip listed as done that is H.265 or AV1 and is not in the separate folder: an earlier
+    /// version skipped it instead of copying it (None: its header cannot be read now). Any other
+    /// missing one was converted, and the owner moved its copy away.
+    fn copy_missed(&self, key: &str, config: &Value, d: &Value) -> Option<bool> {
+        let listed = d["kind"] == "video" && self.lock().indexes.get(key).is_some_and(|ix| d["relativePath"].as_str().is_some_and(|r| ix.files.contains_key(r)));
+        if !listed || Self::destination_exists(config, d) {
+            return Some(false);
+        }
+        (self.o.already_converted)(d)
+    }
+
+    /// The clips new since the last check, and those held back (hold_discovered). With
+    /// `put_aside`, the new ones are those of a conversion the owner cancelled: kept as such.
+    fn sweep(&self, config: &Value, put_aside: bool) -> Result<(i64, i64), String> {
         self.load_index(config);
         let key = setup_key(config);
+        let copies_due = self.lock().indexes.get(&key).is_some_and(|ix| ix.copies_due);
+        let mut unread = false;
         let abort = Arc::new(AtomicBool::new(false));
         *self.sweep_abort.lock().unwrap() = Some(abort.clone());
         let mut new_files = 0;
         let mut held = 0;
         let in_place = config["outputMode"] == "replace";
         let r = (self.o.scanner)(config, &abort, &mut |d: Value| {
+            if copies_due {
+                match self.copy_missed(&key, config, &d) {
+                    Some(true) => {
+                        if let Some(ix) = self.lock().indexes.get_mut(&key) {
+                            ix.files.shift_remove(d["relativePath"].as_str().unwrap_or(""));
+                            ix.dirty = true;
+                        }
+                    }
+                    Some(false) => {}
+                    None => unread = true,
+                }
+            }
             if self.known(&key, &d, config) {
                 return true;
             }
@@ -597,6 +667,19 @@ impl Auto {
                 }
                 return true;
             }
+            if put_aside {
+                let mut s = self.lock();
+                // (not once the owner started it again meanwhile)
+                if s.owner_cancelled.iter().any(|r| config["sourceRoot"] == r.as_str()) {
+                    if let Some(ix) = s.indexes.get_mut(&key) {
+                        let rel = d["relativePath"].as_str().unwrap_or("");
+                        ix.stopped.insert(rel.into(), json!([d["sourceBytes"], d["mtimeMs"]]));
+                        ix.gave_up.shift_remove(rel);
+                        ix.dirty = true;
+                    }
+                }
+                return true;
+            }
             new_files += 1;
             true
         });
@@ -607,6 +690,12 @@ impl Auto {
             }
         }
         r?;
+        if copies_due && !unread && !abort.load(Ordering::SeqCst) {
+            if let Some(ix) = self.lock().indexes.get_mut(&key) {
+                ix.copies_due = false;
+                ix.dirty = true;
+            }
+        }
         self.save_index(&key);
         Ok((new_files, held))
     }
@@ -626,6 +715,10 @@ impl Auto {
                 None
             };
             let refused = state == "failed" && item["failure"]["code"] == READ_ONLY_RESULT && Self::folder_refuses(item);
+            // (a folder that was full is no fault of the clip: the next check tries it again)
+            if state == "failed" && item["failure"]["code"] == NO_ROOM_RESULT {
+                continue;
+            }
             let mut s = self.lock();
             let Some(ix) = s.indexes.get_mut(&key) else { continue };
             if state == "skipped" && code == "no-savings" {
@@ -685,6 +778,9 @@ impl Auto {
             if !s.let_run.is_empty() {
                 body["ownerResumedJobIds"] = json!(s.let_run);
             }
+            if !s.owner_cancelled.is_empty() {
+                body["ownerCancelled"] = json!(s.owner_cancelled);
+            }
             body
         };
         let _ = self.write_json(STATE_FILE, &body);
@@ -700,7 +796,7 @@ impl Auto {
 
     fn follow_active_jobs(&self, inside: bool) -> Result<(), String> {
         let entries: Vec<(String, Value)> = self.lock().status["active"].as_object().cloned().unwrap_or_default().into_iter().collect();
-        for (root, entry) in entries {
+        for (root, mut entry) in entries {
             let id = entry["jobId"].as_str().unwrap_or("").to_string();
             let job = self.o.service.get(&id).ok().filter(|j| !j.is_null());
             if job.as_ref().map_or(true, |j| terminal(&j["state"])) {
@@ -711,6 +807,10 @@ impl Auto {
                     let mut s = self.lock();
                     s.status["active"].as_object_mut().unwrap().shift_remove(&root);
                     s.owner_paused.retain(|x| *x != id);
+                    // (it was done before the owner's Cancel reached it: nothing to put aside)
+                    if job.as_ref().is_some_and(|j| j["state"] == "completed") {
+                        s.owner_cancelled.retain(|r| *r != root);
+                    }
                     let more = job.as_ref().is_some_and(|j| j["state"] == "completed" && super::jobstore::normalize::truthy(&j["moreAfter"]));
                     if more && s.settings["enabled"] == true && !s.status["round"].as_array().unwrap().iter().any(|r| r == root.as_str()) {
                         s.status["round"].as_array_mut().unwrap().push(json!(root));
@@ -721,7 +821,22 @@ impl Auto {
                 continue;
             }
             let job = job.unwrap();
-            if self.lock().settings["enabled"] != true {
+            let (enabled, listed) = {
+                let s = self.lock();
+                (s.settings["enabled"] == true, Self::config_for(&s, &root).is_some())
+            };
+            // (its vehicle's automatic conversion was turned off: no plan gives it devices again,
+            // so the job goes on with those it has and ends)
+            if !listed && entry["pausedForDevices"] == true && (inside || !enabled) {
+                if entry["pausedForWindow"] != true && self.resume_job(&id).is_err() {
+                    continue;
+                }
+                entry["pausedForDevices"] = json!(false);
+                self.set_entry(&root, "pausedForDevices", false);
+                self.save_state();
+                self.changed();
+            }
+            if !enabled {
                 continue;
             }
             let paused_window = entry["pausedForWindow"] == true;
@@ -743,10 +858,14 @@ impl Auto {
                     self.changed();
                 }
             } else if inside && paused_window {
-                self.set_entry(&root, "pausedForWindow", false);
+                // (first resumed, then no longer held: one that fails is tried again at the next tick)
                 if entry["pausedForDevices"] != true {
-                    self.resume_job(&id)?;
+                    if let Err(e) = self.resume_job(&id) {
+                        self.lock().status["error"] = json!(e);
+                        continue;
+                    }
                 }
+                self.set_entry(&root, "pausedForWindow", false);
                 self.save_state();
                 self.changed();
             }
@@ -770,6 +889,11 @@ impl Auto {
         in_window(&w, (self.o.hour_of)(t))
     }
 
+    /// The job is there and not at its end.
+    fn still_paused(&self, id: &str) -> bool {
+        self.o.service.get(id).is_ok_and(|j| !j.is_null() && !terminal(&j["state"]))
+    }
+
     fn hold_manual_jobs(&self, inside: bool) {
         let (active, held, handled) = {
             let s = self.lock();
@@ -781,13 +905,18 @@ impl Auto {
             if held.is_empty() && handled.is_empty() {
                 return;
             }
-            for id in &held {
-                let _ = self.o.service.resume(id);
+            // (one whose resume fails stays held, and is tried again at the next tick)
+            let kept: Vec<String> = held.iter().filter(|id| self.o.service.resume(id).is_err_and(|e| !e.is("JOB_NOT_PAUSED") && self.still_paused(id))).cloned().collect();
+            if !kept.is_empty() && kept == held && kept == handled {
+                return;
             }
             {
                 let mut s = self.lock();
-                s.status["heldManual"] = json!([]);
-                s.status["handledManual"] = json!([]);
+                // (not one the owner resumed meanwhile)
+                let now = ids(&s.status["heldManual"]);
+                let kept: Vec<String> = kept.into_iter().filter(|id| now.contains(id)).collect();
+                s.status["heldManual"] = json!(kept);
+                s.status["handledManual"] = json!(kept);
             }
             self.save_state();
             self.changed();
@@ -913,6 +1042,60 @@ impl Auto {
         self.o.busy_with.as_ref().map(|f| f()).filter(Value::is_object).unwrap_or_else(|| json!({ "why": "busy" }))
     }
 
+    /// The clips of a conversion the owner cancelled are put aside: only newer ones convert by
+    /// themselves, until the owner starts it again (Check now, or its settings saved). Looked at
+    /// right after the Cancel, also outside the hours, so a clip that comes later is a new one.
+    fn put_aside_cancelled(&self) {
+        let roots: Vec<String> = {
+            let s = self.lock();
+            s.owner_cancelled.iter().filter(|r| s.status["active"].get(r.as_str()).is_none()).cloned().collect()
+        };
+        for root in roots {
+            let config = Self::config_for(&self.lock(), &root);
+            // (a folder that cannot be read now is looked at again at the next tick)
+            if config.as_ref().is_some_and(|c| self.sweep(c, true).is_err()) {
+                continue;
+            }
+            {
+                let mut s = self.lock();
+                s.owner_cancelled.retain(|r| *r != root);
+                if config.is_some_and(|c| Self::has_stopped(&s, &c)) {
+                    Self::note_source(&mut s, &root, json!({ "stoppedByOwner": true }));
+                }
+            }
+            self.save_state();
+            self.changed();
+        }
+    }
+
+    fn has_stopped(s: &Inner, config: &Value) -> bool {
+        s.indexes.get(&setup_key(config)).is_some_and(|ix| !ix.stopped.is_empty())
+    }
+
+    /// The owner starts a vehicle's automatic conversion again: the clips of the one they
+    /// cancelled count as new again.
+    fn start_again(&self, config: &Value) {
+        let key = setup_key(config);
+        let root = config["sourceRoot"].as_str().unwrap_or("");
+        let noted = {
+            let mut s = self.lock();
+            let before = s.owner_cancelled.len();
+            s.owner_cancelled.retain(|r| r != root);
+            if let Some(ix) = s.indexes.get_mut(&key).filter(|ix| !ix.stopped.is_empty()) {
+                ix.stopped.clear();
+                ix.dirty = true;
+            }
+            if let Some(o) = s.status["sources"].get_mut(root).and_then(Value::as_object_mut) {
+                o.shift_remove("stoppedByOwner");
+            }
+            s.owner_cancelled.len() != before
+        };
+        self.save_index(&key);
+        if noted {
+            self.save_state();
+        }
+    }
+
     fn sweep_round(&self) {
         {
             let mut s = self.lock();
@@ -934,7 +1117,8 @@ impl Auto {
             let config = {
                 let s = self.lock();
                 let c = Self::config_for(&s, &root);
-                if c.is_none() || s.status["active"].get(&root).is_some() {
+                // (one whose cancelled clips are not put aside yet: not before they are)
+                if c.is_none() || s.status["active"].get(&root).is_some() || s.owner_cancelled.contains(&root) {
                     continue;
                 }
                 c.unwrap()
@@ -943,7 +1127,7 @@ impl Auto {
             self.changed();
             // (originals that cannot be replaced are not converted first to find that out)
             let read_only = config["outputMode"] == "replace" && self.o.read_only.as_ref().is_some_and(|f| f(&root));
-            let swept = if read_only { Err(super::staging::READ_ONLY.to_string()) } else { self.sweep(&config) };
+            let swept = if read_only { Err(super::staging::READ_ONLY.to_string()) } else { self.sweep(&config, false) };
             let (new_files, held, error) = match swept {
                 Ok((n, h)) => (Some(n), h, None),
                 Err(e) => (None, 0, Some(e)),
@@ -957,7 +1141,12 @@ impl Auto {
             }
             Self::note_source(&mut s, &root, json!({ "lastCheckAt": now, "lastNewFiles": new_files, "error": error }));
             // (clips Sentry USB is still copying, so a check that starts nothing says why)
+            let stopped = Self::has_stopped(&s, &config);
             if let Some(o) = s.status["sources"][&root].as_object_mut() {
+                o.shift_remove("stoppedByOwner");
+                if stopped {
+                    o.insert("stoppedByOwner".into(), json!(true));
+                }
                 o.shift_remove("heldFiles");
                 if held > 0 {
                     o.insert("heldFiles".into(), json!(held));
@@ -1027,7 +1216,15 @@ impl Auto {
                 return Ok(());
             }
         }
-        let devices = self.o.devices.as_ref().and_then(|f| f().ok()).unwrap_or_default();
+        let mut devices = self.o.devices.as_ref().and_then(|f| f().ok()).unwrap_or_default();
+        // a job whose vehicle's automatic conversion was turned off goes on as it is until it
+        // ends: its lanes stay, and the nodes in them are not given to another vehicle
+        let finishing: Vec<String> = active_roots.iter().filter(|r| !configs.iter().any(|c| c["sourceRoot"] == r.as_str())).cloned().collect();
+        if !finishing.is_empty() {
+            let s = self.lock();
+            let used: Vec<String> = finishing.iter().flat_map(|r| s.status["active"][r.as_str()]["lanes"].as_array().cloned().unwrap_or_default()).filter_map(|l| l["device"].as_str().and_then(node_key_of).map(str::to_string)).collect();
+            devices.retain(|d| !d["id"].as_str().filter(|i| is_node_device(i)).and_then(node_key_of).is_some_and(|k| used.iter().any(|u| u == k)));
+        }
         let priorities = self.o.node_priorities.as_ref().map(|f| f()).filter(Value::is_object).unwrap_or(json!({}));
         let local = {
             let mut s = self.lock();
@@ -1045,7 +1242,7 @@ impl Auto {
         };
         let wanting: Vec<String> = active_roots.iter().chain(waiting.iter()).cloned().collect();
         let plan = plan_lanes(&configs, &wanting, local.as_deref(), &devices, &priorities);
-        for root in &active_roots {
+        for root in active_roots.iter().filter(|r| !finishing.contains(r)) {
             let entry = self.lock().status["active"][root.as_str()].clone();
             let id = entry["jobId"].as_str().unwrap_or("").to_string();
             let lanes = plan.get(root).cloned().unwrap_or_default();
@@ -1079,10 +1276,14 @@ impl Auto {
             }
             let entry = self.lock().status["active"][root.as_str()].clone();
             if entry["pausedForDevices"] == true {
-                self.set_entry(root, "pausedForDevices", false);
+                // (a resume that fails is tried again at the next tick)
                 if entry["pausedForWindow"] != true {
-                    let _ = self.resume_job(&id);
+                    if let Err(e) = self.resume_job(&id) {
+                        self.lock().status["error"] = json!(e);
+                        continue;
+                    }
                 }
+                self.set_entry(root, "pausedForDevices", false);
                 self.save_state();
                 self.changed();
             }
@@ -1180,6 +1381,7 @@ impl Auto {
             self.set_blocked(None);
             return Ok(());
         }
+        self.put_aside_cancelled();
         if !inside {
             let off_peak = self.lock().settings["window"]["follow"] == "off-peak";
             self.set_blocked(Some(json!({ "why": if off_peak { "off-peak" } else { "window" } })));
@@ -1343,6 +1545,7 @@ impl Auto {
                     s.let_run.push(id);
                 }
             }
+            s.owner_cancelled = ids(&st["ownerCancelled"]).iter().filter_map(|r| r.as_str().map(str::to_string)).collect();
             // (held outside the hours by an earlier version, which then lost it from the held ones:
             // held again, so it resumes when the hours start)
             let mut held = s.status["heldManual"].as_array().cloned().unwrap_or_default();
@@ -1432,6 +1635,13 @@ impl Auto {
             }
             None => saved,
         };
+        // (its settings saved by the owner start a conversion they cancelled again)
+        if next.get("enabled") == Some(&json!(true)) {
+            let root = next.get("config").map(|c| c["sourceRoot"].clone()).unwrap_or(Value::Null);
+            if let Some(c) = normalized["configs"].as_array().unwrap().iter().find(|c| c["sourceRoot"] == root) {
+                self.start_again(c);
+            }
+        }
         // (the automatic settings are kept either way; the vehicle's saved ones not kept is told)
         let kept = self.write_saved(list);
         {
@@ -1467,8 +1677,43 @@ impl Auto {
         self.changed();
     }
 
-    /// ownerResumed(jobId): a job paused for the hours that the owner resumed runs on until they start
+    /// The owner cancels an automatic job (said before the job service does it): its clips do not
+    /// start again by themselves. True: noted now (cancel_refused takes it back).
+    pub fn owner_cancels(&self, id: &str) -> bool {
+        {
+            let mut s = self.lock();
+            let Some(root) = Self::root_of(&s, id) else { return false };
+            if s.owner_cancelled.contains(&root) {
+                return false;
+            }
+            s.owner_cancelled.push(root);
+        }
+        self.save_state();
+        true
+    }
+
+    /// The Cancel that owner_cancels noted did not work: the job goes on.
+    pub fn cancel_refused(&self, id: &str) {
+        {
+            let mut s = self.lock();
+            let Some(root) = Self::root_of(&s, id) else { return };
+            s.owner_cancelled.retain(|r| *r != root);
+        }
+        self.save_state();
+    }
+
+    /// the vehicle's folder of one of its active jobs
+    fn root_of(s: &Inner, id: &str) -> Option<String> {
+        s.status["active"].as_object().and_then(|m| m.iter().find(|(_, e)| e["jobId"] == id).map(|(r, _)| r.clone()))
+    }
+
+    /// ownerResumed(jobId): a job the owner resumed outside the hours runs on until they start
     pub fn owner_resumed(&self, id: &str) {
+        let held_back = {
+            let s = self.lock();
+            s.status["heldManual"].as_array().is_some_and(|a| a.iter().any(|x| x == id)) || Self::root_of(&s, id).is_some_and(|r| s.status["active"][r.as_str()]["pausedForWindow"] == true)
+        };
+        let inside = !held_back && self.inside_window_at((self.o.now)());
         let automatic = {
             let mut s = self.lock();
             s.owner_paused.retain(|x| x != id);
@@ -1479,8 +1724,16 @@ impl Auto {
                 s.status["heldManual"] = Value::Array(list.into_iter().filter(|x| x != id).collect());
             } else if let Some(r) = &root {
                 s.status["active"][r.as_str()]["pausedForWindow"] = json!(false);
-            } else {
+            } else if inside {
                 return;
+            } else if Self::root_of(&s, id).is_none() {
+                // (one of their own jobs, paused by them before the hours ended: not held now)
+                let mut handled = s.status["handledManual"].as_array().cloned().unwrap_or_default();
+                if s.settings["holdManual"] != true || handled.iter().any(|x| x == id) {
+                    return;
+                }
+                handled.push(json!(id));
+                s.status["handledManual"] = Value::Array(handled);
             }
             if !s.let_run.iter().any(|x| x == id) {
                 s.let_run.push(id.to_string());
@@ -1609,6 +1862,9 @@ impl Auto {
             s.status["nextCheckAt"] = Value::Null;
             s.status["round"] = json!([]);
         }
+        // (asked for by the owner: also the clips of a conversion they cancelled)
+        let configs = self.lock().settings["configs"].as_array().cloned().unwrap_or_default();
+        configs.iter().for_each(|c| self.start_again(c));
         if let Err(e) = self.tick_once() {
             self.lock().status["error"] = json!(e);
         }

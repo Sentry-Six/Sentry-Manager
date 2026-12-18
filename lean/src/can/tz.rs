@@ -1,7 +1,10 @@
 //! Time zones as the Node server uses them through Intl: a car's wall clock
 //! (its clip names) to UTC and back. Read from the system's zoneinfo files
 //! (TZif, with the POSIX rule at their end for times after the last
-//! transition). An unknown zone is UTC, as the Node code falls back to.
+//! transition); a zone with no file here (an older name such as US/Central,
+//! another letter case, an offset such as +05:30) from the list built into
+//! the app, which a vehicle's time zone is checked against. An unknown zone
+//! is UTC, as the Node code falls back to.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,6 +30,8 @@ pub struct Zone {
     idx: Vec<u8>,
     types: Vec<(i64, bool)>,
     footer: Option<Posix>,
+    /// no file here: the zone of the list built into the app
+    listed: Option<crate::footage::tz::Zone>,
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -273,6 +278,9 @@ fn parse_tzif(b: &[u8]) -> Option<Zone> {
 impl Zone {
     /// Seconds east of UTC at a UTC time (seconds).
     pub fn offset(&self, t: i64) -> i64 {
+        if let Some(z) = self.listed {
+            return crate::footage::tz::offset_secs(t.saturating_mul(1000), z);
+        }
         if self.times.is_empty() || t < self.times[0] {
             if self.times.is_empty() {
                 if let Some(f) = &self.footer {
@@ -302,14 +310,16 @@ fn zone_dir() -> String {
 
 /// The zone of an IANA name, or None (unknown: the callers use UTC).
 pub fn zone(name: &str) -> Option<Arc<Zone>> {
-    if name.is_empty() || name.len() > 64 || name.starts_with('/') || name.split('/').any(|p| p == ".." || p == "." || p.is_empty()) || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"/_+-".contains(&c)) {
+    if name.is_empty() || name.len() > 64 {
         return None;
     }
+    let a_file = !name.starts_with('/') && !name.split('/').any(|p| p == ".." || p == "." || p.is_empty()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"/_+-".contains(&c));
     let mut m = zones().lock().unwrap();
     if let Some(z) = m.get(name) {
         return z.clone();
     }
-    let z = std::fs::read(format!("{}/{}", zone_dir(), name)).ok().and_then(|b| parse_tzif(&b)).map(Arc::new);
+    let file = if a_file { std::fs::read(format!("{}/{}", zone_dir(), name)).ok().and_then(|b| parse_tzif(&b)) } else { None };
+    let z = file.or_else(|| crate::footage::tz::zone(name).map(|z| Zone { listed: Some(z), ..Default::default() })).map(Arc::new);
     if m.len() > 256 {
         m.clear();
     }
@@ -438,6 +448,21 @@ mod tests {
         assert_eq!(iso(utc_ms(2026, 11, 8, 14, 30, 0) + 5), "2026-11-08T14:30:00.005Z");
         assert_eq!(parse_iso("2026-11-08T14:30:00+01:00"), Some(utc_ms(2026, 11, 8, 13, 30, 0)));
         assert_eq!(parse_iso("2026-11-08T14:30Z"), Some(utc_ms(2026, 11, 8, 14, 30, 0)));
+    }
+
+    #[test]
+    fn every_zone_a_vehicle_may_have_is_known_here_too() {
+        use crate::footage::tz as list;
+        for name in ["US/Central", "Asia/Calcutta", "Europe/Kiev", "america/chicago", "+05:30", "-0530", "Europe/Berlin", "UTC", "utc"] {
+            assert!(list::valid(name) && known(name), "{name}");
+            for mo in [1, 7] {
+                assert_eq!(zoned_to_utc(2026, mo, 15, 12, 0, 0, name) as f64, list::zoned_to_utc(2026, mo as u32, 15, 12, 0, 0, name), "{name}");
+            }
+        }
+        assert_eq!(zoned_to_utc(2026, 1, 15, 12, 0, 0, "US/Central"), utc_ms(2026, 1, 15, 18, 0, 0));
+        for bad in ["Nope/Zone", "../etc/passwd", "/etc/localtime", "", "UTC+1"] {
+            assert!(!known(bad), "{bad}");
+        }
     }
 
     #[test]

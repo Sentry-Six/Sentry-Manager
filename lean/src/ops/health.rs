@@ -145,6 +145,9 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
             };
             let hint = if st.read_only {
                 "Conversions, the Recycle Bin and restoring are off. Mount it read-write (no :ro) to use them."
+            } else if st.writable == Some(false) && st.full {
+                // (no matter of permissions)
+                st.hint.as_deref().filter(|h| !h.is_empty()).unwrap_or("Empty the Recycle Bin, or free some space on it.")
             } else if st.writable == Some(false) {
                 "Conversions, the Recycle Bin and restoring need write access: give the share user write permission."
             } else {
@@ -219,6 +222,10 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
             "ok"
         };
         out.push(check("https", "Access", "HTTPS", status, t.detail.as_deref().unwrap_or(""), if t.mode == "off" && !t.trust_proxy { "Plain HTTP: only use it behind a reverse proxy that does HTTPS." } else { "" }));
+    }
+    let left_out = ctx.proxies_left_out();
+    if !left_out.is_empty() {
+        out.push(check("proxies", "Access", "Trusted proxies", "warn", &left_out.join(" "), "Use the proxy's IP address or its network's range (172.18.0.0/16), not its name, and recreate the container."));
     }
     out
 }
@@ -463,6 +470,37 @@ mod tests {
         assert!(!open().iter().any(|k| k == "health:share-car" || k == "health:cache-scrub"), "{:?}", open());
         assert!(!h.banner()["problems"].as_array().unwrap().iter().any(|p| p["label"] == "Car: Footage can be read"));
         assert!(!h.recheck_due(&*ctx, now_ms()));
+    }
+
+    #[test]
+    fn a_full_share_is_told_to_make_room_not_to_change_permissions() {
+        let ctx = FakeCtx::new();
+        let hint_of = |full: bool| {
+            let st = ShareStatus { healthy: true, writable: Some(false), full, hint: Some("Empty the Recycle Bin.".into()), ..Default::default() };
+            *ctx.vehicles.lock().unwrap() = vec![VehicleInfo { id: "car".into(), name: "Car".into(), status: Some(st), ..Default::default() }];
+            checks(&*ctx, None).into_iter().find(|c| c["id"] == "write-car").unwrap()["hint"].as_str().unwrap().to_string()
+        };
+        assert_eq!(hint_of(true), "Empty the Recycle Bin.");
+        assert!(hint_of(false).contains("write permission"));
+    }
+
+    #[test]
+    fn a_dismissed_startup_alert_stays_away_until_its_check_passes() {
+        let ctx = FakeCtx::new();
+        let h = Health::default();
+        let ffmpeg = |open: bool| store::list(&ctx.db(), open, 200, None).unwrap().into_iter().filter(|n| n["dedupeKey"] == "health:ffmpeg").collect::<Vec<_>>();
+        // (each start has its own Notes)
+        let start = || startup_check(&*ctx, &h, &Notes::new(ctx.clone()), None);
+        start();
+        let id = ffmpeg(true)[0]["id"].as_f64().unwrap();
+        Notes::new(ctx.clone()).dismiss(id).unwrap();
+        start();
+        assert_eq!((ffmpeg(true).len(), ffmpeg(false).len()), (0, 1), "not raised again at the next start");
+        *ctx.ffmpeg.lock().unwrap() = "true".into();
+        start();
+        *ctx.ffmpeg.lock().unwrap() = "/nonexistent/ffmpeg".into();
+        start();
+        assert_eq!(ffmpeg(true).len(), 1, "it passed in between: a new one");
     }
 
     #[test]

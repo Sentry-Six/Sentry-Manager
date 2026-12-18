@@ -101,7 +101,7 @@ async function vehicles(box, sub) {
     const ok = s?.healthy;
     return `<div class="veh-row"><span class="orb">${icon('car')}</span><div style="min-width:0"><b>${esc(v.name)}</b> <span class="muted small">${esc(v.timezone)}</span><br>
       <span class="small mono" style="overflow-wrap:anywhere">${esc(v.source.type === 'smb' ? v.source.share : v.source.path)}</span><br>
-      <span class="small"><span class="dot ${ok ? (s.writable === false ? 'warn' : 'ok') : 'bad'}"></span> ${ok ? (s.writable === false ? 'Read-only' : 'Connected') : esc(s?.lastError || 'Unavailable')}${v.security ? ` · ${esc(v.security)}` : ''}${fin(s?.freeBytes) ? ` · ${bytes(s.freeBytes)} free` : ''}</span>${s?.warning ? `<br><span class="muted tiny">${esc(s.warning)}</span>` : ''}</div>
+      <span class="small"><span class="dot ${ok ? (s.writable === false ? 'warn' : 'ok') : 'bad'}"></span> ${ok ? (s.writable === false ? s.full ? 'Full: empty the Recycle Bin or free some space' : 'Read-only' : 'Connected') : esc(s?.lastError || 'Unavailable')}${v.security ? ` · ${esc(v.security)}` : ''}${fin(s?.freeBytes) ? ` · ${bytes(s.freeBytes)} free` : ''}</span>${s?.warning ? `<br><span class="muted tiny">${esc(s.warning)}</span>` : ''}</div>
       <div class="row">${v.source.type === 'smb' ? `<button class="btn sm" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Reconnect</button>` : ''}<a class="btn sm" href="#/settings/vehicles/${encodeURIComponent(v.id)}">Edit</a></div></div>`;
   }).join('');
   box.innerHTML = `${editing !== null || sub === 'new' ? vehicleForm(editing === 'new' ? null : editing, sys) : ''}

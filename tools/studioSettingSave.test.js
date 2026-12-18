@@ -11,7 +11,7 @@ const vm = require('node:vm');
 
 const src = fs.readFileSync(path.join(__dirname, '../web/electronApiShim.js'), 'utf8');
 
-function load(server) {
+function load(server, store = new Map()) {
   const shown = [];
   const pending = [];
   const fetch = async (url, opts = {}) => {
@@ -38,6 +38,7 @@ function load(server) {
     location: { search: '', pathname: '/studio/index.html', href: '' }, top: {},
     document: { documentElement: el(), addEventListener: noop, createElement: el, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], body: el() },
     crypto: { randomUUID: () => 'test-client' }, navigator: { userAgent: 'node' },
+    localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
     URLSearchParams, AbortSignal, AbortController, setTimeout, clearTimeout, Date, Promise, Map, Object, JSON, Number, String, Error, Boolean, Array,
     EventSource: function () { return { addEventListener: noop, close: noop }; },
   };
@@ -104,4 +105,19 @@ test('a key the server never had is dropped again when its save fails', async ()
   pending[0].answer(false);
   await a;
   assert.equal(await api.getSetting('brandNew'), undefined);
+});
+
+test('the language is this browser\'s own: never sent, and the shared one of before is not used', async () => {
+  const server = { saved: { language: 'fr' } };
+  const store = new Map();
+  const { api, pending, shown } = load(server, store);
+  assert.equal(await api.getSetting('language'), undefined);
+  assert.equal(await api.setSetting('language', 'es'), true);
+  assert.equal(await api.getSetting('language'), 'es');
+  await tick();
+  assert.equal(pending.length + shown.length, 0);
+  assert.equal(server.saved.language, 'fr');
+  // the next open in this browser, and another browser
+  assert.equal(await load(server, store).api.getSetting('language'), 'es');
+  assert.equal(await load(server).api.getSetting('language'), undefined);
 });

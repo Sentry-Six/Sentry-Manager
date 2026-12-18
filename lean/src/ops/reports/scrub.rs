@@ -75,6 +75,8 @@ fn secret_text() -> &'static [(Regex, &'static str)] {
                 re(&format!(r#"(?i){b}([A-Za-z_]*(?:password|passwd|pwd|passphrase|pass|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|link[_-]?key|psk|cookie|session|sid|auth)[A-Za-z_]*)(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&)}}\]]+)"#)),
                 "${1}${2}[removed]",
             ),
+            // (a name typed wrong at sign-in can be a password typed in the wrong field)
+            (re(r#"(Sign-in failed for ")[^\r\n]*(" from )"#), "${1}[removed]${2}"),
         ]
     })
 }
@@ -125,6 +127,8 @@ lazy!(local_host, r"(?i)(?-u:\b)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?
 lazy!(unc, r#"(?<![A-Za-z0-9+.-]:)(?://|\\\\)[A-Za-z0-9._-]+(?:[/\\][^\s"'<>,;)]*)?"#);
 lazy!(url_host, r"(?i)(?-u:\b)([a-z][a-z0-9+.-]*://)(\[[0-9a-f:.]+\]|[A-Za-z0-9.-]+)");
 
+lazy!(account_name, r#"(?i)(?-u:\b)(account ")[^"\r\n]*""#);
+
 fn escape_re(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -161,7 +165,8 @@ impl Anonymizer {
     }
 
     pub fn text(&self, text: &str) -> String {
-        let mut t = text.to_string();
+        // (an account removed since is in no list of names)
+        let mut t = account_name().replace_all(text, "${1}ANON\"").into_owned();
         if let Some(k) = &self.known {
             t = k.replace_all(&t, ANON).into_owned();
         }
@@ -373,6 +378,13 @@ mod tests {
         let v = json!({ "hostname": "tower", "password": "x", "log": "login from 10.0.0.9 token=abc" });
         assert_eq!(clean_report(&v, false, &[]), json!({ "hostname": "tower", "password": REMOVED, "log": "login from 10.0.0.9 token=[removed]" }));
         assert_eq!(clean_report(&v, true, &[]), json!({ "hostname": ANON, "password": REMOVED, "log": "login from ANON token=[removed]" }));
+    }
+
+    #[test]
+    fn names_of_removed_accounts_and_mistyped_sign_ins_are_left_out() {
+        let v = json!({ "logs": ["Account \"kevin.smith\" removed: bob from 10.0.0.2", "Sign-in failed for \"hunt\"er2\" from 10.0.0.2"] });
+        assert_eq!(clean_report(&v, true, &ids(&["bob"]))["logs"], json!(["Account \"ANON\" removed: ANON from ANON", "Sign-in failed for \"[removed]\" from ANON"]));
+        assert_eq!(clean_report(&v, false, &[])["logs"], json!(["Account \"kevin.smith\" removed: bob from 10.0.0.2", "Sign-in failed for \"[removed]\" from 10.0.0.2"]), "what was typed can be a password");
     }
 
     #[test]

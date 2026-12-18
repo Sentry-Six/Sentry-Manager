@@ -56,7 +56,7 @@ async function vehicles(box, { params, go }) {
     <div class="tscroll"><table class="dtable stack"><thead><tr><th>name</th><th>footage source</th><th>status</th><th class="r">actions</th></tr></thead><tbody>
     ${state.vehicles.map((x) => `<tr><td><b>${esc(x.name)}</b><div class="faint small">${esc(x.timezone)} · <span class="mono">${esc(x.id)}</span></div></td>
       <td class="small"><span class="mono wrap">${esc(x.source.type === 'smb' ? x.source.share : x.source.path)}</span>${x.security ? `<div class="faint">${esc(x.security)}</div>` : ''}</td>
-      <td>${x.share?.healthy ? (x.share.writable === false ? chip('read-only', 'amber') : chip('connected', 'green')) : chip('unavailable', 'red')}${x.share?.lastError ? `<div class="small bad-text">${esc(x.share.lastError)}</div>` : ''}</td>
+      <td>${x.share?.healthy ? (x.share.writable === false ? chip(x.share.full ? 'share full' : 'read-only', 'amber') : chip('connected', 'green')) : chip('unavailable', 'red')}${x.share?.lastError ? `<div class="small bad-text">${esc(x.share.lastError)}</div>` : ''}</td>
       <td class="r nowrap"><button class="btn sm" type="button" data-scan="${esc(x.id)}">${icon('refresh')}Scan</button><button class="btn sm" type="button" data-recon="${esc(x.id)}">Reconnect</button><a class="btn sm" href="#/settings/vehicles?edit=${encodeURIComponent(x.id)}">Edit</a></td></tr>`).join('') || '<tr><td colspan="4" class="muted">No vehicles yet.</td></tr>'}
     </tbody></table></div></section>
     ${adding || v ? vehicleForm(v) : ''}`;

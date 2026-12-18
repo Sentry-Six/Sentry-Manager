@@ -2,7 +2,8 @@ import { ownedRender } from '../core.js';
 import { esc } from '../core.js';
 import { overviewStatus, strip, spaceTone } from '../status.js';
 import {
-  dayLabel,
+  carNow,
+  dayLabel as labelOn,
   size,
   ago,
   duration,
@@ -32,6 +33,9 @@ async function renderPage(el, ctx) {
     api('/api/jobs'),
   ]);
   if (!alive()) return;
+  // days go by the car's own clock, not this device's
+  const now = carNow(v.timezone),
+    dayLabel = (day) => labelOn(day, now);
   const days = d.days || [],
     checks = h.checks || [],
     status = overviewStatus({
@@ -39,13 +43,14 @@ async function renderPage(el, ctx) {
       notes: state.notes,
       checks,
       days,
+      now,
       vehicleCount: state.vehicles?.length || 1,
     }),
     inv = v.inventory || {},
     s = v.storage,
     // days wide enough to tap: a phone or a tablet shows two weeks (the largest
     // tablets three), a screen with a mouse five weeks
-    cells = strip(days, new Date(), stripDays()),
+    cells = strip(days, now, stripDays()),
     max = Math.max(1, ...cells.map((c) => c.drives + c.other)),
     jobs = (j.jobs || []).filter(
       (j) => j.vehicleId === v.id && ['running', 'waiting', 'paused'].includes(j.status),

@@ -48,6 +48,21 @@ pub fn metres(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * 6371000.0 * a.sqrt().min(1.0).asin()
 }
 
+/// Two positions of a clip no more than this many seconds apart are joined by a straight line.
+const PASS_S: f64 = 10.0;
+
+/// Metres from a place to the straight line between two positions near it, and whether the
+/// second of them is the nearer one.
+fn passed(lat: f64, lon: f64, a: (f64, f64), b: (f64, f64)) -> (f64, bool) {
+    let east = 111320.0 * (lat * std::f64::consts::PI / 180.0).cos();
+    let xy = |p: (f64, f64)| ((p.1 - lon) * east, (p.0 - lat) * 111320.0);
+    let ((ax, ay), (bx, by)) = (xy(a), xy(b));
+    let (dx, dy) = (bx - ax, by - ay);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 { (-(ax * dx + ay * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    ((ax + t * dx).hypot(ay + t * dy), t > 0.5)
+}
+
 /// One clip's numbers (statsOf): seconds with a speed, metres, seconds moving, top speed,
 /// first and last second moving, first and last position, hard braking and swerve.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,7 +83,8 @@ pub fn stats_of(speeds: &Value, sum: &Value) -> Option<Stats> {
     let sp = speeds.as_array()?;
     let (mut n, mut d, mut m, mut v, mut f, mut l) = (0u32, 0f64, 0u32, 0f64, -1i64, -1i64);
     for (i, x) in sp.iter().enumerate() {
-        let Some(x) = x.as_f64().filter(|x| x.is_finite()) else { continue };
+        // (the speed is below zero in reverse: driving all the same)
+        let Some(x) = x.as_f64().filter(|x| x.is_finite()).map(f64::abs) else { continue };
         n += 1;
         d += x;
         if x > 0.5 {
@@ -123,7 +139,10 @@ pub struct Progress {
     pub total: usize,
     pub day: Option<String>,
     pub finished_at: Option<f64>,
+    /// clips read by the last pass (not those that could not be read)
     pub last: usize,
+    /// of `done`, the clips that were read
+    read: usize,
 }
 
 struct Packed {
@@ -544,6 +563,7 @@ impl SpeedIndex {
         // after RETRY_AFTER
         let files = self.ctx.files(&c.vid);
         let failed_key = format!("{}/{}", c.vid, c.rel);
+        let was_read = read.is_some();
         match read {
             Some((sp, sum)) => {
                 self.failed.lock().unwrap().remove(&failed_key);
@@ -560,6 +580,7 @@ impl SpeedIndex {
         {
             let mut p = self.progress.lock().unwrap();
             p.done += 1;
+            p.read += was_read as usize;
             p.day = Some(c.day.clone());
         }
     }
@@ -610,6 +631,7 @@ impl SpeedIndex {
         {
             let mut p = self.progress.lock().unwrap();
             p.done = 0;
+            p.read = 0;
             p.total = total;
             p.day = None;
         }
@@ -712,7 +734,13 @@ impl SpeedIndex {
             }
         });
         self.flush();
-        self.progress.lock().unwrap().done
+        self.progress.lock().unwrap().read
+    }
+
+    /// kick(), asked for by a person: the clips that could not be read are tried again at once.
+    pub fn retry(self: &Arc<Self>) {
+        self.failed.lock().unwrap().clear();
+        self.kick();
     }
 
     /// Index what is new; again after this pass if more changed meanwhile.
@@ -782,8 +810,14 @@ impl SpeedIndex {
             (Some(short), Some(straight)) => json!(if straight < short { "straight" } else { "short" }),
             _ => Value::Null,
         };
-        json!({ "running": p.running, "done": p.done, "total": p.total, "day": p.day, "finishedAt": p.finished_at.map(num), "last": p.last,
-            "limit": self.pace.status().0, "readMode": read_mode })
+        let mut out = json!({ "running": p.running, "done": p.done, "total": p.total, "day": p.day, "finishedAt": p.finished_at.map(num), "last": p.last,
+            "limit": self.pace.status().0, "readMode": read_mode });
+        // (only when there are some)
+        let failed = self.failed.lock().unwrap().len();
+        if failed > 0 {
+            out["failed"] = json!(failed);
+        }
+        out
     }
 
     /// A day's indexed speeds: [(rel, speeds | null)] for clips as they are now.
@@ -987,6 +1021,21 @@ impl SpeedIndex {
                         let m = metres(lat, lon, a, o);
                         if m <= radius && best.map_or(true, |b| m < b.1) {
                             best = Some((p.pts[3 * j] as f64, js::js_round(m)));
+                        }
+                    }
+                    // (no position in it: at road speed the car may have passed between two)
+                    for j in p.at[i]..p.at[i + 1].saturating_sub(1) {
+                        if best.is_some() {
+                            break;
+                        }
+                        let at = |j: usize| (p.pts[3 * j] as f64, (p.pts[3 * j + 1] as f64, p.pts[3 * j + 2] as f64));
+                        let ((s0, a), (s1, b)) = (at(j), at(j + 1));
+                        if s1 - s0 > PASS_S {
+                            continue;
+                        }
+                        let (m, nearer_b) = passed(lat, lon, a, b);
+                        if m <= radius {
+                            best = Some((if nearer_b { s1 } else { s0 }, js::js_round(m)));
                         }
                     }
                     if let Some((second, m)) = best {

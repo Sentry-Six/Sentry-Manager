@@ -221,7 +221,8 @@ Also a page in every interface:
   that day's own, never in its place (the newest 7 of those are kept too).
   *Restore…* asks for your password,
   then the app restarts on that copy; the one it replaced stays as
-  `data/manager.db.before-restore`. Footage is never touched.
+  `data/manager.db.before-restore`. Devices signed out since the snapshot stay signed
+  out. Footage is never touched.
 - **Logs**: search between two dates (archived logs too), for some text and
   level, and download what matches.
 - **Support bundle**: a .zip with the last 7 days of logs, the checks and

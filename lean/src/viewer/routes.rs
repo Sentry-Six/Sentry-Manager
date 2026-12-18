@@ -73,7 +73,8 @@ fn sums_of(minutes: &[Minute]) -> (f64, u64, f64) {
     let (mut distance, mut driving, mut top) = (0.0, 0u64, 0.0);
     for m in minutes {
         for x in m.speeds.as_array().into_iter().flatten() {
-            let Some(x) = x.as_f64().filter(|x| x.is_finite()) else { continue };
+            // (below zero in reverse, as speed_index::stats_of)
+            let Some(x) = x.as_f64().filter(|x| x.is_finite()).map(f64::abs) else { continue };
             distance += x;
             if x > 0.5 {
                 driving += 1;
@@ -98,6 +99,10 @@ fn days_to(first: &str, last: &str) -> Vec<String> {
     }
     out
 }
+
+/// A clip read without driving data is one of the parked car when the car wrote such data that
+/// day or at most this many days before (older car software writes none, driving or not).
+const DATA_DAYS: i64 = 14;
 
 /// How far CAN Bridge's GPS may be from the cameras' at the same end of a drive.
 const CAN_NEAR_M: f64 = 1000.0;
@@ -134,7 +139,7 @@ impl Viewer {
             ["scrub"] if get => self.scrub(req),
             ["speeds", "status"] if get => ok(self.speed_index.status()),
             ["speeds", "index"] if post => self.admin(req, |v| {
-                v.speed_index.kick();
+                v.speed_index.retry();
                 ok(v.speed_index.status())
             }),
             ["places"] if get => answer(places::place_list(ctx).map(|p| json!({ "places": p })).map_err(super::ctx::failed)),
@@ -468,6 +473,27 @@ impl Viewer {
             }
         };
         let stats_for = |c: &drives::Clip| by_day.borrow().get(c.day).and_then(|s| s.get(c.rel).cloned());
+        // for the grouping: the car writes no driving data while it is parked, so a clip read
+        // without any stands still, when this car does write it
+        let mut read_clips: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut writes_data: HashMap<String, bool> = HashMap::new();
+        let mut seen = |c: &drives::Clip| -> Option<Stats> {
+            read_day(c.day);
+            if let Some(s) = stats_for(c) {
+                return Some(s);
+            }
+            if !read_clips.entry(c.day.to_string()).or_insert_with(|| self.speed_index.clips_read(&v.id, c.day)).contains(c.rel) {
+                return None;
+            }
+            let writes = *writes_data.entry(c.day.to_string()).or_insert_with(|| {
+                (0..=DATA_DAYS).any(|n| {
+                    let d = js::add_days(c.day, -n);
+                    read_day(&d);
+                    by_day.borrow().get(&d).is_some_and(|s| !s.is_empty())
+                })
+            });
+            writes.then(drives::still)
+        };
         let places_list = match places::place_list(&*self.ctx) {
             Ok(p) => Arc::new(p),
             Err(e) => return refused(super::ctx::failed(e)),
@@ -502,13 +528,28 @@ impl Viewer {
                     }
                 })
                 .collect();
-            let (found, more_newer) = drives::group(&newer, &mut |c| {
-                read_day(c.day);
-                stats_for(c)
-            }, gap_min * 60.0, limit, before.as_deref());
+            let (found, more_newer) = drives::group(&newer, &mut seen, gap_min * 60.0, limit, before.as_deref());
             let room = limit.saturating_sub(found.len());
             let page: Vec<&drive_data::UsbDrive> = usb.iter().skip(i).take(room).collect();
-            let more = more_newer || i + room < usb.len();
+            // and once its drives are all listed, the trips from before its first one, likewise
+            let (older_found, more) = if more_newer || i + page.len() < usb.len() {
+                (Vec::new(), true)
+            } else {
+                let start = usb.iter().map(|d| d.start_ms).fold(f64::INFINITY, f64::min) / 1000.0;
+                let older: Vec<drives::Clip> = clips[..clips.partition_point(|c| c.t + drives::CLIP_S <= start)]
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        c.t + drives::CLIP_S < start - gap_min * 60.0 || {
+                            read_day(c.day);
+                            stats_for(c).is_some_and(|s| s.m > 0)
+                        }
+                    })
+                    .collect();
+                let left = room - page.len();
+                let (older_found, more_older) = drives::group(&older, &mut seen, gap_min * 60.0, left.max(1), before.as_deref());
+                if left == 0 { (Vec::new(), !older_found.is_empty()) } else { (older_found, more_older) }
+            };
             let by_key: HashMap<&str, &drives::Clip> = clips.iter().map(|c| (c.key, c)).collect();
             for d in &page {
                 for k in &d.keys {
@@ -517,20 +558,22 @@ impl Viewer {
                     }
                 }
             }
-            let label = label_for(page.iter().any(|d| d.from.is_some() || d.to.is_some()) || found.iter().any(|d| d.clips.iter().any(|c| stats_for(c).is_some_and(|s| s.a.is_some()))));
+            let label = label_for(page.iter().any(|d| d.from.is_some() || d.to.is_some()) || found.iter().chain(&older_found).any(|d| d.clips.iter().any(|c| stats_for(c).is_some_and(|s| s.a.is_some()))));
             let tags = self.drive_data.tags(&v.id);
             let has_can = match self.ctx.has_can(&v.id) {
                 Ok(h) => h,
                 Err(e) => return refused(super::ctx::failed(e)),
             };
-            let mut list: Vec<Value> = self
-                .clip_drives(&v, &found, &|c| stats_for(c), &label, has_can.as_ref())
-                .into_iter()
-                .map(|mut d| {
-                    d.insert("source".into(), json!("clips"));
-                    Value::Object(d)
-                })
-                .collect();
+            let from_clips = |found: &[drives::Drive]| -> Vec<Value> {
+                self.clip_drives(&v, found, &|c| stats_for(c), &label, has_can.as_ref())
+                    .into_iter()
+                    .map(|mut d| {
+                        d.insert("source".into(), json!("clips"));
+                        Value::Object(d)
+                    })
+                    .collect()
+            };
+            let mut list = from_clips(&found);
             list.extend(page
                 .iter()
                 .map(|d| {
@@ -542,13 +585,11 @@ impl Viewer {
                     }
                     out
                 }));
+            list.extend(from_clips(&older_found));
             let next = if more { list.last().map(|d| d["id"].clone()).unwrap_or(Value::Null) } else { Value::Null };
             return ok(json!({ "drives": list, "more": more, "next": next, "gap": num(gap_min), "source": "sentry-usb", "driveData": dd.meta, "reading": dd.reading, "scanning": scanning, "indexing": indexing }));
         }
-        let (found, more) = drives::group(&clips, &mut |c| {
-            read_day(&c.day);
-            stats_for(c)
-        }, gap_min * 60.0, limit, before.as_deref());
+        let (found, more) = drives::group(&clips, &mut seen, gap_min * 60.0, limit, before.as_deref());
         let label = label_for(found.iter().any(|d| d.clips.iter().any(|c| stats_for(c).is_some_and(|s| s.a.is_some()))));
         let has_can = match self.ctx.has_can(&v.id) {
             Ok(h) => h,
@@ -827,14 +868,43 @@ mod tests {
     }
 
     #[test]
+    fn recording_while_parked_splits_two_trips() {
+        let none = || Some((Value::Null, Value::Null));
+        let moving = || Some((json!(vec![10; 60]), summary(1.0, 10.0, 30.0)));
+        // driving 08:00 to 08:29 and 17:00 to 17:29, parked (with the cameras on) between
+        let clips: Vec<String> = (8 * 60..17 * 60 + 30).map(|m| format!("RecentClips/2026-03-02_{:02}-{:02}-00-front.mp4", m / 60, m % 60)).collect();
+        let drove = |i: usize| i < 30 || i >= 9 * 60;
+        let trips = |name: &str, data: &dyn Fn(usize) -> Option<(Value, Value)>| {
+            let car = Car::new(name);
+            let list: Vec<(&str, Option<(Value, Value)>)> = clips.iter().enumerate().map(|(i, c)| (c.as_str(), data(i))).collect();
+            filmed(&car, &list);
+            let v = Viewer::new(car.ctx.clone());
+            let d = get(&v, "/api/vehicles/v1/drives", &[]);
+            let list = d["drives"].as_array().unwrap().clone();
+            list.iter().map(|x| (x["id"].as_str().unwrap()[11..16].to_string(), x["seconds"].as_f64().unwrap() / 60.0, x["noData"] == json!(true))).collect::<Vec<_>>()
+        };
+        assert_eq!(trips("parked-read", &|i| if drove(i) { moving() } else { none() }), vec![("17-00".to_string(), 30.0, false), ("08-00".to_string(), 30.0, false)]);
+        // a car whose software writes no driving data: no way to tell, one trip as ever
+        assert_eq!(trips("parked-old", &|_| none()), vec![("08-00".to_string(), 570.0, true)]);
+        // not read yet: driving until it is known
+        assert_eq!(trips("parked-unread", &|i| if drove(i) { moving() } else { None }), vec![("08-00".to_string(), 570.0, false)]);
+    }
+
+    #[test]
     fn trips_newer_than_sentry_usb_s_drive_data_are_listed_from_the_clips() {
         use std::os::unix::fs::MetadataExt;
         let car = Car::new("usb-newer");
         let moving = || Some((json!([10, 10]), summary(1.0, 10.0, 30.0)));
+        let parked = || Some((Value::Null, Value::Null));
         filmed(&car, &[
+            // (from before Sentry USB had its drive data)
+            ("RecentClips/2026-01-01_08-00-00-front.mp4", moving()),
             ("RecentClips/2026-03-01_09-00-00-front.mp4", moving()),
             // (parked after that drive, not read yet: no trip)
             ("RecentClips/2026-03-01_09-01-00-front.mp4", None),
+            // (still parked, read: the car wrote no driving data)
+            ("RecentClips/2026-03-01_09-30-00-front.mp4", parked()),
+            ("RecentClips/2026-03-01_09-31-00-front.mp4", parked()),
             ("RecentClips/2026-03-03_10-00-00-front.mp4", moving()),
             ("RecentClips/2026-03-03_12-00-00-front.mp4", moving()),
         ]);
@@ -852,12 +922,12 @@ mod tests {
         let ids = |d: &Value| d["drives"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let all = get(&v, "/api/vehicles/v1/drives", &[]);
         assert_eq!(all["source"], json!("sentry-usb"));
-        assert_eq!(ids(&all), vec!["2026-03-03_12-00-00", "2026-03-03_10-00-00", "2026-03-01_09-00-00"]);
-        assert_eq!((all["drives"][0]["source"].clone(), all["drives"][2].get("source")), (json!("clips"), None));
+        assert_eq!(ids(&all), vec!["2026-03-03_12-00-00", "2026-03-03_10-00-00", "2026-03-01_09-00-00", "2026-01-01_08-00-00"]);
+        assert_eq!((all["drives"][0]["source"].clone(), all["drives"][2].get("source"), all["drives"][3]["source"].clone()), (json!("clips"), None, json!("clips")));
         // a page at a time, across both
         let mut got = Vec::new();
         let mut before = String::new();
-        for left in [true, true, false] {
+        for left in [true, true, true, false] {
             let page = get(&v, "/api/vehicles/v1/drives", &[("limit", "1"), ("before", &before)]);
             assert_eq!(page["more"], json!(left));
             got.extend(ids(&page));

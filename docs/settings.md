@@ -11,12 +11,12 @@ All optional; put them in `.env` next to `docker-compose.yml`.
 | `VEHICLE_NAME`, `SMB_SHARE`, `SMB_USERNAME`, `SMB_PASSWORD`, `SMB_DOMAIN`, `SMB_VERSION`, `SMB_ENCRYPT`, `SMB_PORT` | | Create a first SMB vehicle on first start |
 | `FOOTAGE_PATH` | | Create a first folder vehicle instead |
 | `FOLDER_ROOTS` | | More folders (`:`-separated) folder vehicles may be in, besides `/footage` |
-| `PUID` / `PGID` | `1000` | The user the web app runs as; it owns `/data` and the files on the shares |
+| `PUID` / `PGID` | `1000` | The user the web app runs as; it owns `/data` and the files on the shares. Blank, or not a number: 1000 |
 | `TLS_HOSTNAMES` | | Names and IP addresses the certificate covers (more in Settings → Security). A public IP address needs your own certificate: the built-in one leaves it out, and the log says so |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | | Your own certificate instead of the built-in certificate authority (which stands in while the files can't be used; the log says why) |
 | `TLS_MODE` | `auto` | `off` = plain HTTP, only behind a reverse proxy that does HTTPS |
 | `TRUST_PROXY` | `false` | Trust `X-Forwarded-For` / `-Proto` / `-Host` from that reverse proxy (only from a connection that comes from it: see [Security](security.md#which-address-a-request-comes-from)) |
-| `TRUSTED_PROXIES` | | With `TRUST_PROXY`: the reverse proxy's addresses or ranges (`172.18.0.5`, `10.0.0.0/8`), when it is not on the local network (a proxy reached over Tailscale, `100.64.0.0/10`) or to trust only it; default: any address on the local network |
+| `TRUSTED_PROXIES` | | With `TRUST_PROXY`: the reverse proxy's addresses or ranges (`172.18.0.5`, `10.0.0.0/8`; no names), when it is not on the local network (a proxy reached over Tailscale, `100.64.0.0/10`) or to trust only it; default: any address on the local network |
 | `TRUSTED_HOSTS` | | If set, refuse requests for any other host name |
 | `SENTRY_TAG` | `latest` | Which image to follow; `build-128` (or `sha-<commit>`) stays on that build ([Updates](updates.md#how-images-are-built)) |
 | `DEFAULT_UI` | `sentry` | The main interface, used until an admin chooses another in Settings → Interface: `sentry`, or another built-in pack's id (`horizon`, `aurora`, `daylight`, `flux`). `original` brings back the classic interface as the main one (it is otherwise only the `/original` fallback) |

@@ -79,6 +79,11 @@ every capability except the few the supervisor needs. A bug in the web app or
 a malicious video on a share cannot become root or read the certificate
 authority's key.
 
+**Restoring a database snapshot** never signs a device in again: one signed
+out since the snapshot was made (a lost phone) stays signed out. Accounts and
+passwords are those of the snapshot's day, so change a password again that you
+changed since.
+
 **An audit trail.** Sign-ins, password confirmations, vehicle changes,
 certificate names, permanent deletions, Clear jobs and clearing the logs
 are logged with who did them and from which address, never with a password.
@@ -169,6 +174,10 @@ address per request:
   and `X-Forwarded-Host`: believed only from a trusted proxy.
 - A proxy reached over Tailscale (`100.x.y.z`) is not on the local network:
   list it in `TRUSTED_PROXIES`.
+- `TRUSTED_PROXIES` takes addresses and ranges, no names. An entry that is
+  neither is left out, with a warning in the log and in Settings > Health;
+  when none is left, no proxy is trusted. Until it is corrected, visitors who come
+  through a local proxy that is not listed do not count as the home network.
 
 **The home network** is loopback, the private ranges `10.0.0.0/8`,
 `172.16.0.0/12` and `192.168.0.0/16`, link-local `169.254.0.0/16` and
@@ -243,11 +252,18 @@ line with what changed.
 
 For a server at a public domain name, Sentry Manager can get and renew a
 Let's Encrypt certificate by itself, inside its one container (Let's Encrypt
-is the only outside service it talks to). One line:
+is the only outside service it talks to). With `docker-compose.yml`, turn on
+its lines for ports 80 and 443 and set `TLS_ACME_DOMAIN`. Without it, one
+command:
 
 ```sh
-docker run -d --name sentry-manager --restart unless-stopped -p 80:9000 -p 443:9000 -v sentry-manager:/data -e TLS_ACME_DOMAIN=example.com ghcr.io/skittles-fivem/sentry-manager:latest
+docker run -d --name sentry-manager --restart unless-stopped --cap-add SYS_ADMIN --cap-add DAC_READ_SEARCH --security-opt apparmor:unconfined -p 80:9000 -p 443:9000 -p 10000:10000 -v sentry-manager:/data -e TLS_ACME_DOMAIN=example.com ghcr.io/skittles-fivem/sentry-manager:latest
 ```
+
+The two `--cap-add` and the `--security-opt` are what mounting SMB shares
+needs (as in `docker-compose.yml`; without them every SMB vehicle says *not
+allowed to mount*). Port 10000 is where a CAN Bridge uploads; leave it out
+without one.
 
 **Before you start:**
 

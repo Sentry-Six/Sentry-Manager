@@ -4,7 +4,7 @@
 // Per car (Encoding per vehicle) is its sub-tab (Policies | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
-import { emptyLine, ranText } from '/web/cleanupNotes.js';
+import { emptyLine, ranText, BIN_WAITS } from '/web/cleanupNotes.js';
 import perCar from './vehicles.js';
 import { $, esc, icon, api, current, vehiclePicker, bytes, plural, whenFull, toast, confirmDialog, empty } from '../core.js';
 
@@ -31,7 +31,7 @@ const retention = {
       const el = $('#pol-note', body);
       if (!el) return;
       el.className = `note ${preview.recordings ? 'warn' : 'ok'}`;
-      el.innerHTML = `${preview.recordings ? `With these settings the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage could not be read yet, so what would move is not known.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these settings nothing would move right now.'}${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${esc(whenFull(policy.lastTryAt))}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${esc(whenFull(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : ''}`;
+      el.innerHTML = `${preview.recordings ? `With these settings the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage could not be read yet, so what would move is not known.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these settings nothing would move right now.'}${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${esc(whenFull(policy.lastTryAt))}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${esc(whenFull(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.${policy.lastResult?.binWaits ? BIN_WAITS : ''}` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : ''}`;
     }
     function draw({ policy, preview }) {
       body.innerHTML = `<form id="pol" class="stack" novalidate>
@@ -81,7 +81,7 @@ const retention = {
         const saved = await api(url, { method: 'PUT', body: wanted });
         note(saved);
         const out = await api(`${url}/run`, { body: { expect: saved.policy } });
-        toast(ranText(out.moved?.length ?? out.moved, bin));
+        toast(ranText(out.moved?.length ?? out.moved, bin, out.binWaits));
         await load(false);
       } catch (err) { toast(err.message, 'bad'); }
     });

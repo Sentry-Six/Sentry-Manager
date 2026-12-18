@@ -33,6 +33,7 @@ pub fn vehicle_info(srv: &Server, id: &str) -> Option<VehicleInfo> {
             healthy: x.healthy && unseen.is_none(),
             writable: x.writable,
             read_only: x.read_only,
+            full: x.full,
             free_bytes: x.free_bytes.map(|b| b as f64),
             total_bytes: x.total_bytes.map(|b| b as f64),
             last_error: unseen.or(x.last_error),
@@ -332,6 +333,10 @@ impl OpsCtx for CoreOps {
     }
     fn trust_proxy(&self) -> bool {
         self.state.config.trust_proxy
+    }
+    fn proxies_left_out(&self) -> Vec<String> {
+        let c = &self.state.config;
+        if c.trust_proxy { crate::core::client_addr::proxy_matcher(c.trusted_proxies.as_deref()).1 } else { Vec::new() }
     }
     fn tls_mode(&self) -> String {
         self.state.config.tls_mode.clone()

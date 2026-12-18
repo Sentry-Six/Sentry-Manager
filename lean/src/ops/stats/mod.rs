@@ -898,10 +898,15 @@ impl Stats {
 
     /// Energy from now on also counts for this job (None: no job). A job keeps sampling running.
     pub fn mark_job(&self, job: Option<&str>) {
+        self.mark_jobs(&job.map(String::from).into_iter().collect::<Vec<_>>());
+    }
+
+    /// mark_job for every job that runs now: the energy is split evenly over them.
+    pub fn mark_jobs(&self, jobs: &[String]) {
         let mut e = self.e.lock().unwrap();
-        e.energy.mark_job(job);
+        e.energy.mark_jobs(jobs);
         e.dirty = true;
-        if job.is_some() {
+        if !jobs.is_empty() {
             self.start(&mut e);
         }
     }

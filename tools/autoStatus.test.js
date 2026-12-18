@@ -24,6 +24,7 @@ test('Check now says what keeps clips from converting', async () => {
   assert.match(autoWhy(auto({ blocked: { why: 'devices', sourceRoots: [ROOT] } }), ROOT), /devices/);
   assert.equal(autoWhy(auto({ blocked: { why: 'devices', sourceRoots: ['/cars/b'] } }), ROOT), '');
   assert.match(autoWhy(auto({ blocked: { why: 'busy', sourceRoot: '/cars/b', state: 'paused' } }), ROOT, name), /a paused conversion of Truck has to finish/);
+  assert.match(autoWhy(auto({ sources: { [ROOT]: { stoppedByOwner: true } } }), ROOT), /You cancelled its conversion.*Check now/);
   assert.match(autoWhy(auto({}, false), ROOT), /is off/);
   assert.match(autoWhy(auto(), '/cars/b'), /off for this vehicle/);
   assert.equal(checkedNow(auto({ sources: { [ROOT]: { error: 'EACCES' } } }), ROOT), 'The check did not work: EACCES');

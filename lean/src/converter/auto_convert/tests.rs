@@ -14,6 +14,8 @@ struct FakeService {
     resumed: Mutex<Vec<String>>,
     lanes: Mutex<Vec<(String, Value)>>,
     fixed_id: Option<String>,
+    /// how many resumes fail first (the job's file could not be written)
+    failing_resumes: Mutex<usize>,
 }
 
 impl AutoService for FakeService {
@@ -35,6 +37,13 @@ impl AutoService for FakeService {
         Ok(json!({}))
     }
     fn resume(&self, id: &str) -> SResult<Value> {
+        {
+            let mut left = self.failing_resumes.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err(Fail::code("ENOSPC"));
+            }
+        }
         self.resumed.lock().unwrap().push(id.into());
         Ok(json!({}))
     }
@@ -172,12 +181,164 @@ fn clips_given_up_before_write_refusals_were_told_apart_are_tried_again() {
     assert!(!auto.is_known(&c, &clip("RecentClips/a.mp4", 100)), "it may only have met a read-only folder");
     assert!(auto.is_known(&c, &clip("RecentClips/ok.mp4", 100)) && auto.is_known(&c, &clip("RecentClips/big.mp4", 100)));
     let auto = index(json!({ "refusals": 1 }));
+    assert!(!auto.is_known(&c, &clip("RecentClips/a.mp4", 100)), "it may only have met a full folder");
+    let auto = index(json!({ "refusals": 2 }));
     assert!(auto.is_known(&c, &clip("RecentClips/a.mp4", 100)), "once only");
     // given up for a folder that could not be written: known only while it still cannot
-    let auto = index(json!({ "refusals": 1, "gaveUp": { "RecentClips/ro.mp4": [100, 5, CONVERTER_REVISION, "source-read-only"] } }));
+    let auto = index(json!({ "refusals": 2, "gaveUp": { "RecentClips/ro.mp4": [100, 5, CONVERTER_REVISION, "source-read-only"] } }));
     let mut ro = clip("RecentClips/ro.mp4", 100);
     ro["sourcePath"] = json!(d.path().join("ro.mp4"));
     assert!(!auto.is_known(&c, &ro));
+}
+
+#[test]
+fn a_clip_whose_folder_was_full_is_never_given_up() {
+    let d = tempdir().unwrap();
+    let c = give_up_config(d.path());
+    for i in 0..4 {
+        let id = format!("r{i}");
+        let (auto, s) = give_up_setup(d.path(), json!({ "id": id, "state": "encoding", "config": c, "items": [] }));
+        s.set(&id, |j| {
+            j["state"] = json!("completed");
+            j["items"] = json!([{ "state": "failed", "failure": { "code": "insufficient-replacement-space" }, "relativePath": "RecentClips/a.mp4", "sourceBytes": 100, "mtimeMs": 5 }]);
+        });
+        auto.tick();
+        assert!(!auto.is_known(&c, &clip("RecentClips/a.mp4", 100)), "after {} job(s)", i + 1);
+    }
+}
+
+#[test]
+fn a_separate_folder_gets_the_h265_clips_an_earlier_version_skipped_once() {
+    let d = tempdir().unwrap();
+    let mut c = give_up_config(d.path());
+    c["outputMode"] = json!("separate");
+    c["destinationRoot"] = json!(d.path().join("out"));
+    let out = d.path().join("out/RecentClips");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("h264.mp4"), "converted").unwrap();
+    let names = ["RecentClips/h265.mp4", "RecentClips/h264.mp4", "RecentClips/moved.mp4"];
+    let files: serde_json::Map<String, Value> = names.iter().map(|n| (n.to_string(), json!([100, 5]))).collect();
+    let file = d.path().join(format!("index-{}.json", setup_key(&c)));
+    std::fs::write(&file, json!({ "v": 2, "refusals": 1, "files": files, "gaveUp": {}, "failures": {} }).to_string()).unwrap();
+    let found: Vec<Value> = names
+        .iter()
+        .map(|n| {
+            let mut v = clip(n, 100);
+            v["kind"] = json!("video");
+            v
+        })
+        .collect();
+    let (auto, s) = in_place(d.path(), found.clone(), Default::default(), |o| o.already_converted = Arc::new(|d: &Value| Some(d["relativePath"] == "RecentClips/h265.mp4")));
+    auto.configure(&shared(json!({ "enabled": true, "config": c }))).unwrap();
+    let root = c["sourceRoot"].as_str().unwrap().to_string();
+    assert_eq!(auto.get_state()["status"]["sources"][&root]["lastNewFiles"], 1);
+    assert_eq!(s.started().len(), 1);
+    assert!(!auto.is_known(&c, &found[0]), "the job copies it");
+    assert!(auto.is_known(&c, &found[1]) && auto.is_known(&c, &found[2]), "a converted copy the owner moved away is not made again");
+    s.set("job-1", |j| {
+        j["state"] = json!("completed");
+        j["items"] = json!([{ "state": "completed", "resultCode": "copied", "relativePath": names[0], "sourceBytes": 100, "mtimeMs": 5 }]);
+    });
+    assert_eq!(auto.check_now()["status"]["sources"][&root]["lastNewFiles"], 0);
+    assert_eq!(s.started().len(), 1, "once");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["copies"], 1);
+}
+
+#[test]
+fn an_automatic_job_the_owner_cancelled_stays_cancelled_until_they_start_it_again() {
+    let d = tempdir().unwrap();
+    let s = Arc::new(FakeService::default());
+    let clips = Arc::new(Mutex::new(HashMap::from([("/cars/a".to_string(), 2)])));
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_000_000));
+    let make = || {
+        let mut o = opts(s.clone(), scanner_of(clips.clone(), Default::default()), d.path());
+        let t = clock.clone();
+        o.now = Arc::new(move || t.load(Ordering::SeqCst));
+        Auto::new(o)
+    };
+    let later = |a: &Auto| {
+        clock.fetch_add(2 * 3_600_000, Ordering::SeqCst);
+        a.tick();
+    };
+    let auto = make();
+    auto.configure(&shared(json!({ "enabled": true, "config": car("/cars/a", "h265") }))).unwrap();
+    assert_eq!(s.started().len(), 1);
+    assert!(auto.owner_cancels("job-1"));
+    s.set("job-1", |j| j["state"] = json!("cancelled"));
+    auto.tick();
+    assert_eq!(auto.get_state()["status"]["sources"]["/cars/a"]["stoppedByOwner"], true);
+    later(&auto);
+    assert_eq!(s.started().len(), 1, "not again by itself");
+    // also after a restart
+    let auto = make();
+    auto.start();
+    later(&auto);
+    assert_eq!(s.started().len(), 1);
+    assert_eq!(auto.get_state()["status"]["sources"]["/cars/a"]["stoppedByOwner"], true);
+    // a clip that comes later converts, without the ones from before
+    clips.lock().unwrap().insert("/cars/a".into(), 3);
+    later(&auto);
+    assert_eq!(s.started().len(), 2);
+    let mut c = car("/cars/a", "h265");
+    c["autoConvert"] = json!(true);
+    let at = |i: usize| json!({ "relativePath": format!("RecentClips/{i}.mp4"), "sourceBytes": 100, "mtimeMs": 1 });
+    assert!(auto.is_known(&c, &at(0)) && auto.is_known(&c, &at(1)) && !auto.is_known(&c, &at(2)));
+    // a job that ended cancelled without the owner is checked again
+    s.set("job-2", |j| j["state"] = json!("cancelled"));
+    later(&auto);
+    assert_eq!(s.started().len(), 3);
+    // a Cancel that did not work leaves nothing behind
+    assert!(auto.owner_cancels("job-3"));
+    auto.cancel_refused("job-3");
+    s.set("job-3", |j| j["state"] = json!("completed"));
+    auto.tick();
+    // the owner's Check now starts the cancelled ones again
+    let st = auto.check_now();
+    assert_eq!(s.started().len(), 4);
+    assert_eq!(st["status"]["sources"]["/cars/a"].get("stoppedByOwner"), None);
+    assert!(!auto.is_known(&c, &at(0)));
+}
+
+#[test]
+fn turning_a_vehicle_off_lets_its_job_finish_and_the_next_one_gets_the_devices() {
+    let gpu = || json!([{ "device": GPU, "concurrency": 1 }]);
+    let make = |dir: &Path, s: &Arc<FakeService>, clips: &Arc<Mutex<HashMap<String, usize>>>| {
+        let mut o = opts(s.clone(), scanner_of(clips.clone(), Default::default()), dir);
+        o.devices = Some(Arc::new(|| Ok(vec![json!({ "id": GPU, "kind": "gpu" })])));
+        Auto::new(o)
+    };
+    let d = tempdir().unwrap();
+    let s = Arc::new(FakeService::default());
+    let clips = Arc::new(Mutex::new(HashMap::from([("/cars/a".to_string(), 2)])));
+    let auto = make(d.path(), &s, &clips);
+    for name in ["a", "b"] {
+        auto.configure(&shared(json!({ "enabled": true, "config": pcar(name, gpu()) }))).unwrap();
+    }
+    assert_eq!(s.started().len(), 1);
+    clips.lock().unwrap().insert("/cars/b".into(), 2);
+    auto.configure(&shared(json!({ "enabled": true, "removeSource": "/cars/a" }))).unwrap();
+    auto.check_now();
+    assert!(s.paused.lock().unwrap().is_empty() && s.lanes.lock().unwrap().is_empty(), "its job goes on as it is");
+    assert_eq!(s.started().len(), 1, "the other waits for the device");
+    s.set("job-1", |j| j["state"] = json!("completed"));
+    auto.tick();
+    assert_eq!(s.started().len(), 2);
+    assert_eq!((&s.started()[1]["sourceRoot"], &s.started()[1]["lanes"]), (&json!("/cars/b"), &gpu()));
+    // one an earlier version left paused goes on, also with no vehicle left on automatic
+    for configs in [json!([pcar("b", gpu())]), json!([])] {
+        let d = tempdir().unwrap();
+        let s = Arc::new(FakeService::default());
+        std::fs::write(d.path().join(SETTINGS_FILE), shared(json!({ "configs": configs })).to_string()).unwrap();
+        std::fs::write(d.path().join(STATE_FILE), json!({ "pausedForDevicesJobIds": ["old"] }).to_string()).unwrap();
+        let mut c = pcar("a", gpu());
+        c["autoConvert"] = json!(true);
+        add_job(&s, "old", "paused", c);
+        let auto = make(d.path(), &s, &Default::default());
+        auto.start();
+        auto.tick();
+        assert_eq!(*s.resumed.lock().unwrap(), vec!["old"], "{configs}");
+    }
 }
 
 struct Cars {
@@ -820,4 +981,61 @@ fn an_owners_pause_still_pending_when_the_hours_end_is_not_resumed_when_they_sta
     hour.store(23, Ordering::SeqCst);
     auto.tick();
     assert!(s.paused.lock().unwrap().is_empty() && s.resumed.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_conversion_the_owner_paused_and_resumes_outside_the_hours_goes_on() {
+    let d = tempdir().unwrap();
+    let (auto, s, hour) = with_hours(d.path());
+    let c = give_up_config(d.path());
+    std::fs::write(d.path().join(SETTINGS_FILE), hours(json!({ "configs": [c] })).to_string()).unwrap();
+    add_job(&s, "job-1", "encoding", c);
+    add_job(&s, "m1", "encoding", json!({ "sourceRoot": "/manual" }));
+    hour.store(23, Ordering::SeqCst);
+    auto.start();
+    for id in ["job-1", "m1"] {
+        auto.owner_paused(id);
+        s.set(id, |j| j["state"] = json!("paused"));
+    }
+    hour.store(12, Ordering::SeqCst);
+    auto.tick();
+    for id in ["job-1", "m1"] {
+        s.set(id, |j| j["state"] = json!("encoding"));
+        auto.owner_resumed(id);
+    }
+    auto.tick();
+    auto.tick();
+    assert!(s.paused.lock().unwrap().is_empty());
+    assert_eq!(auto.read_json(STATE_FILE).unwrap()["ownerResumedJobIds"], json!(["job-1", "m1"]));
+    // the next time the hours end both are paused as usual
+    hour.store(23, Ordering::SeqCst);
+    auto.tick();
+    hour.store(12, Ordering::SeqCst);
+    auto.tick();
+    assert_eq!(*s.paused.lock().unwrap(), vec!["m1", "job-1"]);
+}
+
+#[test]
+fn a_resume_that_fails_when_the_hours_start_is_tried_again() {
+    let d = tempdir().unwrap();
+    let (auto, s, hour) = with_hours(d.path());
+    let c = give_up_config(d.path());
+    std::fs::write(d.path().join(SETTINGS_FILE), hours(json!({ "configs": [c] })).to_string()).unwrap();
+    add_job(&s, "job-1", "encoding", c);
+    add_job(&s, "m1", "encoding", json!({ "sourceRoot": "/manual" }));
+    auto.start();
+    assert_eq!(*s.paused.lock().unwrap(), vec!["m1", "job-1"]);
+    for id in ["job-1", "m1"] {
+        s.set(id, |j| j["state"] = json!("paused"));
+    }
+    *s.failing_resumes.lock().unwrap() = 2;
+    hour.store(23, Ordering::SeqCst);
+    auto.tick();
+    assert!(s.resumed.lock().unwrap().is_empty());
+    assert_eq!(auto.get_state()["status"]["heldManual"], json!(["m1"]));
+    auto.tick();
+    assert_eq!(*s.resumed.lock().unwrap(), vec!["m1", "job-1"]);
+    assert_eq!(auto.get_state()["status"]["heldManual"], json!([]));
+    auto.tick();
+    assert_eq!(s.resumed.lock().unwrap().len(), 2, "once");
 }

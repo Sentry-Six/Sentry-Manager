@@ -305,6 +305,8 @@ fn match_key(typ: &str, event: Option<&str>, name: &str) -> Option<String> {
     if typ == "RecentClips" {
         return Some(format!("R|{name}"));
     }
+    // (an event folder renamed on the share, with words after its time, is still that event)
+    let event = event.map(|e| if js::stamp_at(e) == Some(0) { &e[..19] } else { e });
     match event {
         Some(e) if !e.is_empty() && (typ == "SentryClips" || typ == "SavedClips") => Some(format!("{typ}|{e}|{name}")),
         _ => None,
@@ -849,6 +851,8 @@ fn car_files_pass(inp: &Input, files: &Files, clips: &[C], days: &mut BTreeMap<S
     let archived = car_files.archived_unix.filter(|a| a.is_finite());
     // the car's clips of the window, by minute
     let mut listed: HashSet<i64> = HashSet::new();
+    // (day -> its clips of a kind this share does not get)
+    let mut not_archived: HashMap<String, usize> = HashMap::new();
     let mut entries: Vec<&crate::can::sentry_usb::CarClip> = Vec::new();
     for e in list.clips.values() {
         // (a clip the car left empty holds nothing to keep or upload)
@@ -864,14 +868,18 @@ fn car_files_pass(inp: &Input, files: &Files, clips: &[C], days: &mut BTreeMap<S
     }
     // pi: the car wrote it, it is not on the share, and the Pi has archived since it saw it
     for e in &entries {
-        if if e.kind == "RecentClips" { !habit } else { !share_types.contains(e.kind) } {
-            continue;
-        }
         let Some(k) = match_key(e.kind, e.event.as_deref(), &e.name) else { continue };
         if on_share.contains(&k) {
             continue;
         }
         let s = stamp_sec(&e.name).unwrap();
+        // (a kind this share does not get: not missed, but not here either)
+        if if e.kind == "RecentClips" { !habit } else { !share_types.contains(e.kind) } {
+            if !gone.contains(&k) {
+                *not_archived.entry(day_of_sec(s)).or_default() += 1;
+            }
+            continue;
+        }
         let m = floor_min(s as i64);
         let day = day_of_sec(s);
         if gone.contains(&k) {
@@ -886,7 +894,7 @@ fn car_files_pass(inp: &Input, files: &Files, clips: &[C], days: &mut BTreeMap<S
             continue;
         }
         if pi_holds(s) {
-            day_of(days, day.clone()).cf.get_or_insert_with(Cf::default);
+            day_of(days, day).cf.get_or_insert_with(Cf::default).waiting.insert(m);
             hold_pi(days, s);
             continue;
         }
@@ -976,15 +984,16 @@ fn car_files_pass(inp: &Input, files: &Files, clips: &[C], days: &mut BTreeMap<S
             }
             runs.sort_by(|a, b| js::locale_cmp(a["from"].as_str().unwrap_or(""), b["from"].as_str().unwrap_or("")));
         }
-        out.insert(
-            day.clone(),
-            json!({
+        let mut told = json!({
                 "day": day, "coverage": coverage, "car": counts_json(&car), "share": counts_json(&share), "carText": counts_text(&car), "shareText": counts_text(&share),
                 "piMissed": cf.map_or(0, |c| c.pi.len()), "piMissedClips": cf.map_or(0, |c| c.pi_clips), "carMissed": cf.map_or(0, |c| c.car.len()),
                 "unknown": cf.map_or(0, |c| c.unknown.len()), "waiting": cf.map_or(0, |c| c.waiting.len()),
                 "deleted": cf.map_or(0, |c| c.deleted.len()), "deletedClips": cf.map_or(0, |c| c.deleted_clips), "runs": runs
-            }),
-        );
+        });
+        if let Some(n) = not_archived.get(&day) {
+            told["notArchived"] = json!(n);
+        }
+        out.insert(day, told);
         s += 86400.0;
     }
     json!({ "present": true, "error": null, "coveredFrom": list.first_seen_unix.map_or(Value::Null, num), "coveredTo": if from_s.is_none() { Value::Null } else { num(to_unix) }, "days": out })
@@ -1898,6 +1907,71 @@ mod tests {
             assert!(res.days.get(day).is_none(), "{:?}", res.days.get(day));
             assert_eq!(res.car_files["days"][day]["piMissed"], json!(0));
         }
+    }
+
+    /// Sentry USB's list of these clips ("RecentClips/<clip>", "SentryClips/<event>/<clip>"), from its first hour to its last.
+    fn car_list(rels: &[String], from: f64, to: f64) -> CarFilesIn {
+        let mut cf = usb::CarFiles { first_seen_unix: Some(from), last_seen_unix: Some(to), ..Default::default() };
+        for r in rels {
+            let parts: Vec<&str> = r.split('/').collect();
+            let (kind, event) = if parts[0] == "RecentClips" { ("RecentClips", None) } else { ("SentryClips", Some(parts[1].to_string())) };
+            let at = stamp_sec(basename(r)).unwrap();
+            cf.clips.insert(r.clone(), usb::CarClip { path: r.clone(), kind, event, name: basename(r).to_string(), size: 100.0, mtime_unix: at, first_seen_unix: at, last_seen_unix: at + 60.0 });
+        }
+        CarFilesIn { list: Some(Arc::new(cf)), error: None, file_unix: to, archived_unix: Some(to) }
+    }
+
+    #[test]
+    fn an_event_folder_renamed_on_the_share_is_not_missing_from_it() {
+        let now = js::utc_seconds(2026, 11, 10, 12, 0, 0) * 1000.0;
+        let day = "2026-11-10";
+        let t = |h: i64| js::utc_seconds(2026, 11, 10, h, 0, 0);
+        let clip = |folder: &str, m: i64| format!("SentryClips/{folder}/{day}_08-{m:02}-00-front.mp4");
+        let (plain, renamed) = (format!("{day}_08-03-30"), format!("{day}_08-03-30 parking lot hit"));
+        let wrote: Vec<String> = (0..4).map(|m| clip(&plain, m)).collect();
+        let theirs: Vec<String> = (0..4).map(|m| clip(&renamed, m)).collect();
+        let other = format!("SentryClips/{day}_06-00-30/{day}_06-00-00-front.mp4");
+        let run = |here: &[String], binned: Option<Vec<String>>, deleted: Option<Vec<String>>| {
+            let list: Vec<(&str, &str, f64)> = here.iter().map(|r| (r.as_str(), "front", t(9) * 1000.0)).collect();
+            let fs: Files = Arc::new(files(&list).values().cloned().map(|mut f| {
+                f.typ = "SentryClips".into();
+                (f.rel.to_string(), f)
+            }).collect());
+            analyze(&fs, &Input { now_ms: now, tz: "UTC", binned, deleted, car_files: Some(car_list(&wrote, t(0), t(11))), ..Default::default() })
+        };
+        let gone = run(&[other.clone()], None, None);
+        assert_eq!(gone.car_files["days"][day]["piMissed"], json!(4), "not there at all: missed");
+        for res in [run(&theirs, None, None), run(&[other.clone()], Some(theirs.clone()), None), run(&[other.clone()], None, Some(theirs.clone()))] {
+            assert_eq!(res.car_files["days"][day]["piMissed"], json!(0));
+            assert!(res.days.get(day).is_none_or(|d| d["state"] != json!("partial")), "{:?}", res.days.get(day));
+        }
+    }
+
+    #[test]
+    fn clips_still_on_the_sentry_usb_or_of_a_kind_not_archived_are_told() {
+        let now = js::utc_seconds(2026, 11, 10, 12, 0, 0) * 1000.0;
+        let day = "2026-11-10";
+        let t = |h: i64| js::utc_seconds(2026, 11, 10, h, 0, 0);
+        let recent: Vec<String> = (0..5).map(|m| format!("RecentClips/{day}_08-{m:02}-00-front.mp4")).collect();
+        let here = |n: usize| files(&recent[..n].iter().map(|r| (r.as_str(), "front", t(9) * 1000.0)).collect::<Vec<_>>());
+        // the car drove off part way through the transfer: three clips are still on the Pi
+        let pi = Pi { overdue: true, first_s: stamp_sec(basename(&recent[2])).unwrap() + 60.0, last_s: None };
+        let res = analyze(&here(2), &Input { now_ms: now, tz: "UTC", sentry_usb: Some(pi), car_files: Some(car_list(&recent, t(0), t(11))), ..Default::default() });
+        let d = &res.car_files["days"][day];
+        assert_eq!((d["waiting"].clone(), d["piMissed"].clone()), (json!(3), json!(0)), "{d}");
+        assert!(d.get("notArchived").is_none());
+        assert_eq!(res.days[day]["state"], json!("waiting"), "{}", res.days[day]);
+        // a day before the list began
+        let res = analyze(&here(5), &Input { now_ms: now, tz: "UTC", car_files: Some(car_list(&[], t(10), t(11))), ..Default::default() });
+        assert_eq!(res.car_files["days"][day]["coverage"], json!("partial"));
+        let res = analyze(&here(5), &Input { now_ms: now + 86_400_000.0, tz: "UTC", car_files: Some(car_list(&[], t(25), t(35))), ..Default::default() });
+        assert_eq!(res.car_files["days"][day]["coverage"], json!("none"));
+        // a share that gets only events: the Recent clips are counted as not archived
+        let saved = format!("SavedClips/{day}_07-01-00/{day}_07-00-00-front.mp4");
+        let fs = files(&[(saved.as_str(), "front", t(9) * 1000.0)]);
+        let res = analyze(&fs, &Input { now_ms: now, tz: "UTC", car_files: Some(car_list(&recent, t(0), t(11))), ..Default::default() });
+        let d = &res.car_files["days"][day];
+        assert_eq!((d["notArchived"].clone(), d["piMissed"].clone()), (json!(5), json!(0)), "{d}");
     }
 
     #[test]

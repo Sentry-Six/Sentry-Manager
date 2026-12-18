@@ -316,13 +316,21 @@ fn the_launch_plan_drops_privileges_and_cleans_the_environment() {
 }
 
 #[test]
-fn ids_like_node() {
+fn ids_are_1000_unless_set_and_root_only_when_set_to_0() {
     assert_eq!(id_env(None), 1000);
     assert_eq!(id_env(Some("568".into())), 568);
-    assert_eq!(id_env(Some("".into())), 0, "Number('') is 0: not separate");
-    assert_eq!(id_env(Some("1e3".into())), 1000);
-    assert_eq!(id_env(Some("-1".into())), 0);
-    assert_eq!(id_env(Some("1.5".into())), 0);
+    for v in ["", " ", "1e3", "1000a", "-1", "1.5", "99999999999"] {
+        assert_eq!(id_env(Some(v.into())), 1000, "{v:?}");
+    }
+    assert_eq!(id_env(Some("0".into())), 0);
+    assert!(id_of("1000a").is_none() && id_of("0") == Some(0));
+    // a blank PGID alone does not run the app as root
+    let dir = tmp("blank-id");
+    let mut cfg = base_cfg(&dir);
+    cfg.pgid = id_env(Some("".into()));
+    let p = launch::plan(&cfg, Vec::new(), &launch::Facts { is_root: true, tls: false, setpriv: true, groups: vec![], drop_bounding_set: true });
+    assert!(p.program == "setpriv" && p.args.contains(&"--regid=1000".to_string()), "{p:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

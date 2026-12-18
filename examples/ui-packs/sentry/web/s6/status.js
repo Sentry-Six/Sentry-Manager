@@ -122,7 +122,7 @@ export function attentionItems({
       out.push({
         kind: 'archive',
         tone: 'warn',
-        title: label(d.day, now),
+        title: label(d.day, now) + ' looks only partly archived',
         text: d.archive.summary,
         action: {
           label: 'Show day',
@@ -163,8 +163,14 @@ export function overviewStatus({
     sub = '';
   const share = vehicle.share,
     inv = vehicle.inventory,
-    previous = new Date(now);
+    previous = new Date(now),
+    tomorrow = new Date(now);
   previous.setDate(previous.getDate() - 1);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  // the newest day with footage; a clip saved while the car's clock was wrong can name a later one
+  const real = days.map((d) => d.day).filter((d) => d <= key(tomorrow)),
+    newest = real.sort().at(-1) || inv?.lastDay,
+    incomplete = days.some((d) => ['partial', 'missing'].includes(d.archive?.state));
   if (!share?.healthy) {
     first = "Can't reach your footage share.";
     tone = 'bad';
@@ -175,16 +181,25 @@ export function overviewStatus({
     tone = 'bad';
     sub = vehicle.scanError;
   } else if (!share.writable) {
-    first = 'Your footage is readable, but the share is read-only.';
+    first = share.full
+      ? 'Your footage is readable, but the share is full.'
+      : 'Your footage is readable, but the share is read-only.';
     tone = 'warn';
   } else if (!inv?.lastDay) {
     first = 'Your share is ready. No footage has been found yet.';
   } else if (
-    inv.lastDay >= key(previous) ||
-    days.find((d) => d.day === inv.lastDay)?.archive?.state === 'filling'
+    newest >= key(previous) ||
+    days.find((d) => d.day === newest)?.archive?.state === 'filling'
   )
-    first = 'Your footage is safe and up to date.';
-  else first = 'Your footage is safe. The newest is from ' + label(inv.lastDay, now) + '.';
+    first = incomplete
+      ? 'Your footage is readable, but some may be missing.'
+      : 'Your footage is safe and up to date.';
+  else
+    first =
+      (incomplete ? 'Some footage may be missing. ' : 'Your footage is safe. ') +
+      'The newest is from ' +
+      label(newest, now) +
+      '.';
   let second = vehicle.scanError && share?.healthy ? 'Check the drive or folder it is on.' : 'Nothing needs you right now.';
   if (attention.length) {
     if (attention[0].kind === 'space-' + vehicle.id) {

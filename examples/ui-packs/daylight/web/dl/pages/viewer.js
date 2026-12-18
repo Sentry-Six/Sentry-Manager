@@ -477,6 +477,7 @@ async function player(ctx, v, day, recId) {
       return;
     }
     st.playing = true;
+    if (m.ended) m.currentTime = 0; // played again: every camera from the start, whichever comes first below
     for (const vid of videos.values()) {
       if (vid.hidden || !vid.src) continue;
       if (vid !== m) vid.currentTime = m.currentTime;
@@ -765,6 +766,7 @@ async function player(ctx, v, day, recId) {
     // one frame (Tesla records 36 a second); step() moves by seconds
     step: (dir) => { pauseAll(); step(dir / 36); },
     where: () => { const s = seg(); const m = master(); return s && m ? { vehicle: v.id, day: rec.day, clip: s.ts.replace(' ', '_').replace(/:/g, '-'), second: m.currentTime } : null; },
+    clock: (hms) => wall(hms),
     offerResume: false
   });
   ctx.cleanup(() => extras.destroy());

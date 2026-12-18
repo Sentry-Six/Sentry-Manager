@@ -63,6 +63,15 @@ pub fn parts(ms: f64, z: Zone) -> (i32, u32, u32, u32, u32, u32) {
     }
 }
 
+/// Seconds east of UTC at a moment in the zone.
+pub fn offset_secs(ms: i64, z: Zone) -> i64 {
+    let t = Utc.timestamp_millis_opt(ms).single().unwrap_or_default();
+    match z {
+        Zone::Named(tz) => t.with_timezone(&tz).offset().fix().local_minus_utc() as i64,
+        Zone::Fixed(o) => o.local_minus_utc() as i64,
+    }
+}
+
 /// policies.js dayInZone: "YYYY-MM-DD" of `ms` in the zone (UTC for an unknown one).
 pub fn day_in_zone(ms: f64, name: &str) -> String {
     let z = zone(name).unwrap_or(Zone::Fixed(Utc.fix()));
@@ -98,6 +107,15 @@ pub fn zoned_to_utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32, name: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offsets_of_old_names_and_fixed_ones() {
+        let at = |m| utc_ms(2026, m, 15, 12, 0, 0) as i64;
+        let off = |name, m| offset_secs(at(m), zone(name).unwrap());
+        assert_eq!((off("US/Central", 1), off("US/Central", 7)), (-6 * 3600, -5 * 3600));
+        assert_eq!((off("Asia/Calcutta", 1), off("+05:30", 7)), (19_800, 19_800));
+        assert_eq!(off("Europe/Kiev", 7), 3 * 3600);
+    }
 
     #[test]
     fn zones_as_intl_reads_them() {

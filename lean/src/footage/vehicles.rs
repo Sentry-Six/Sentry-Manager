@@ -193,6 +193,12 @@ fn share_overlap(list: &[Vehicle], source: &Value, ignore: Option<&str>) -> Res<
 /// The setting with where each removed vehicle's footage was: { id: where_of }.
 const REMOVED: &str = "removed-vehicles";
 
+/// `rel` without the folders `off` ("" or lower-case folders ending with "/") it starts with, in
+/// any letter case; None when it does not start with them.
+fn below<'a>(rel: &'a str, off: &str) -> Option<&'a str> {
+    off.split_terminator('/').try_fold(rel, |rest, part| rest.split_once('/').filter(|(top, _)| top.to_lowercase() == part).map(|(_, r)| r))
+}
+
 /// Which footage a source is: its folder, or its share and port (never its password).
 fn where_of(source: &Value) -> String {
     let s = |k: &str| source.get(k).filter(|v| !v.is_null()).map(js::string).unwrap_or_default();
@@ -457,6 +463,9 @@ impl Vehicles {
             }
         }
         let next = Value::Object(next);
+        if share_place(&next["source"]) != share_place(&existing.source) {
+            self.leave_protection(&known, &existing)?;
+        }
         let list: Vec<Value> = list.into_iter().map(|v| if v.get("id").and_then(Value::as_str) == Some(id) { next.clone() } else { v }).collect();
         self.save(&list)?;
         let v = of_raw(&next, &self.footage_root).unwrap();
@@ -468,14 +477,31 @@ impl Vehicles {
         Ok(v)
     }
 
+    /// What `gone` protects is kept by each vehicle on the same share (see `sharing`) as its own,
+    /// before `gone` leaves that share: removed, or set to another. Until then they only borrow it.
+    /// (The share's folders are written as the vehicle's settings have them: a scan finds the
+    /// files when the letters' case differs, inventory::moved_protection.)
+    fn leave_protection(&self, known: &[Vehicle], gone: &Vehicle) -> DbResult<()> {
+        let db = self.ctx.db();
+        for other in known.iter().filter(|o| o.id != gone.id) {
+            let Some((off, on)) = shares_meet(&other.source, &gone.source) else { continue };
+            let rels: Vec<String> = db.protected_set(&gone.id)?.iter().filter_map(|rel| below(rel, &off).map(|rest| format!("{on}{rest}"))).collect();
+            db.set_protected(&other.id, &rels, true)?;
+        }
+        Ok(())
+    }
+
     /// Forget a vehicle. Its footage is never touched.
     pub fn remove(&self, id: &str) -> Res<()> {
         let _e = self.edit.lock().unwrap();
         // (a list that could not be read is never written over)
         let list = self.raw_list()?;
-        let Some(gone) = self.of_list(&list).into_iter().find(|v| v.id == id) else {
+        let known = self.of_list(&list);
+        let Some(gone) = known.iter().find(|v| v.id == id) else {
             return Err(Fail::new(404, "No such vehicle."));
         };
+        // (not kept: the vehicle stays, or cleanup of the other would take them)
+        self.leave_protection(&known, gone)?;
         // (whose footage its protected clips are: for take_protection)
         let mut removed = match self.ctx.db().get(REMOVED)? {
             Some(Value::Object(m)) => m,
@@ -561,6 +587,10 @@ impl Vehicles {
 
     /// Create the vehicle of SMB_SHARE / FOOTAGE_PATH on the first start.
     pub fn bootstrap_from_env(self: &Arc<Self>) {
+        self.bootstrap(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+    }
+
+    fn bootstrap(self: &Arc<Self>, env: impl Fn(&str) -> Option<String>) {
         match self.raw_list() {
             Ok(list) if list.is_empty() => {}
             Ok(_) => return,
@@ -569,7 +599,6 @@ impl Vehicles {
                 return;
             }
         }
-        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let name = env("VEHICLE_NAME").unwrap_or_else(|| "My car".into());
         let tz = env("TZ").unwrap_or_else(|| "UTC".into());
         let input = if let Some(share) = env("SMB_SHARE") {
@@ -577,7 +606,7 @@ impl Vehicles {
                 self.ctx.log("vehicles", Level::Warn, "SMB_OPTIONS is no longer used: mount options are fixed for security (see README).");
             }
             let mut src = json!({ "type": "smb", "share": share, "username": env("SMB_USERNAME").unwrap_or_default(), "password": env("SMB_PASSWORD").unwrap_or_default(),
-                "domain": env("SMB_DOMAIN").unwrap_or_default(), "encrypt": std::env::var("SMB_ENCRYPT").ok().as_deref() != Some("false") });
+                "domain": env("SMB_DOMAIN").unwrap_or_default(), "encrypt": env("SMB_ENCRYPT").as_deref() != Some("false") });
             if let Some(v) = env("SMB_VERSION") {
                 src["version"] = json!(v);
             }
@@ -590,6 +619,19 @@ impl Vehicles {
         } else {
             return;
         };
+        // (a vehicle was removed here: the environment's is not made again at every start)
+        match self.ctx.db().get(REMOVED) {
+            Ok(None) => {}
+            Ok(Some(Value::Object(m))) if m.is_empty() => {}
+            Ok(Some(_)) => {
+                self.ctx.log("vehicles", Level::Info, "The vehicle in .env (SMB_SHARE or FOOTAGE_PATH) is only made on the very first start, and a vehicle was removed here since: add one in Settings.");
+                return;
+            }
+            Err(e) => {
+                self.ctx.log("vehicles", Level::Error, &format!("The vehicle from the environment was not made: whether one was removed here could not be read: {e}"));
+                return;
+            }
+        }
         if let Err(e) = self.add(&input) {
             self.ctx.log("vehicles", Level::Error, &format!("Could not create the vehicle from the environment: {}", e.message));
         }
@@ -981,6 +1023,15 @@ mod tests {
         assert_eq!(m.protected_beside("second").unwrap(), std::collections::HashSet::from(["car1/teslacam/a.mp4".to_string()]));
         assert_eq!(m.protected_beside("daily-driver").unwrap(), std::collections::HashSet::from(["teslacam/b.mp4".to_string()]));
         assert!(m.protected_beside("third").unwrap().is_empty());
+        // one of the two leaves the share (removed, or set to another): the other keeps what it protected
+        let owned = |id: &str| m.ctx.db().protected_set(id).unwrap();
+        m.update("second", &json!({ "source": smb("//nas3/cam") })).unwrap();
+        assert_eq!(owned("daily-driver"), std::collections::HashSet::from(["TeslaCam/a.mp4".to_string(), "TeslaCam/b.mp4".to_string()]));
+        kept[1]["source"]["share"] = json!("//nas/Cam");
+        m.save(&kept).unwrap();
+        m.remove("daily-driver").unwrap();
+        assert!(owned("second").contains("car1/TeslaCam/a.mp4") && owned("second").contains("Car1/TeslaCam/b.mp4"));
+        assert!(owned("third").is_empty() && owned("fourth").is_empty());
         m.stop_all();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1023,6 +1074,29 @@ mod tests {
         f.app.vehicles.add(&json!({ "name": "Other", "source": { "type": "path", "path": f.dir.join("footage/other").to_string_lossy() } })).unwrap();
         assert!(f.app.core.db().protected_set("other").unwrap().is_empty());
         assert_eq!(where_of(&json!({ "type": "smb", "share": "//NAS/Cam", "port": null, "password": "secret" })), "//nas/cam port ");
+    }
+
+    #[test]
+    fn a_removed_vehicle_is_not_made_again_from_the_environment() {
+        let dir = std::env::temp_dir().join(format!("lean-vehicles-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("footage/car")).unwrap();
+        let m = manager(&dir);
+        let start = || m.bootstrap(|k| match k {
+            "FOOTAGE_PATH" => Some(dir.join("footage/car").to_string_lossy().into_owned()),
+            "VEHICLE_NAME" => Some("Car".into()),
+            _ => None,
+        });
+        start();
+        assert_eq!(m.list().len(), 1, "a first start");
+        m.remove("car").unwrap();
+        start();
+        assert!(m.list().is_empty());
+        // (a note that cannot be understood counts too)
+        m.ctx.db().set(REMOVED, &json!("?")).unwrap();
+        start();
+        assert!(m.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

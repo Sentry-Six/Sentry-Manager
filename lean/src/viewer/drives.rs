@@ -58,6 +58,11 @@ pub fn clips_of(recordings: &[Recording]) -> Vec<Clip<'_>> {
     out
 }
 
+/// The numbers of a clip without driving in it.
+pub fn still() -> Stats {
+    Stats { n: 0, d: 0.0, m: 0, v: 0.0, f: -1, l: -1, a: None, z: None, b: 0, t: 0 }
+}
+
 /// When a clip had driving in it: [from, to] wall seconds, or None when it stood still.
 pub fn activity_of(c: &Clip, s: Option<&Stats>) -> Option<(f64, f64)> {
     match s {

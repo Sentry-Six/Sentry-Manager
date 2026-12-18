@@ -801,7 +801,8 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
             useMetric = metricToggle.checked;
             if (sharedUnits && sharedUnits.metric() !== useMetric) sharedUnits.set(useMetric);
             telemetryDirty.reset();
-            if (window.electronAPI?.setSetting) {
+            // (kept in this browser; on the server only when web/units.js did not load)
+            if (!sharedUnits && window.electronAPI?.setSetting) {
                 window.electronAPI.setSetting('useMetric', useMetric);
             }
             // Update speed unit display for both dashboards
@@ -838,11 +839,9 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
             if (mapToggle) mapToggle.checked = state.ui.mapEnabled;
             updateMapVisibility();
         });
-        window.electronAPI.getSetting('useMetric').then(saved => {
-            // (Studio's own saved choice counts only until one is made on any page)
-            useMetric = sharedUnits ? sharedUnits.adopt(typeof saved === 'boolean' ? saved : undefined) : saved === true;
-            showUnits();
-        });
+        // (the server's saved choice may be another person's: this browser's own counts)
+        if (sharedUnits) showUnits();
+        else window.electronAPI.getSetting('useMetric').then(saved => { useMetric = saved === true; showUnits(); });
         // flipped on another page, the car data's button or another tab: the dashboard follows
         sharedUnits?.onChange((m) => { if (m !== useMetric) { useMetric = m; showUnits(); } });
         window.electronAPI.getSetting('accelPedMode').then(saved => {
@@ -4799,6 +4798,7 @@ const nativeVideo = {
     master: null,           // Master video element (drives timeline)
     streams: new Map(),     // slot -> { video, file, url }
     playing: false,
+    waiting: null,          // the clip waiting for the server to answer again (skipOrWait)
     currentSegmentIdx: -1,
     syncInterval: null,
     seiData: [],            // Pre-extracted SEI: [{timestampMs, sei}, ...]
@@ -5373,23 +5373,28 @@ async function skipOrWait(segIdx, failed) {
     nativeVideo.playing = false;
     updatePlayButton();
     let told = null;
-    for (;;) {
-        const answer = await serverAnswer();
-        // another day or clip was picked meanwhile
-        if (!here()) return;
-        if (answer === 'ok') break;
-        if (answer !== told) {
-            told = answer;
-            notify(answer === 'offline' ? 'The connection to the server was lost. The footage plays on once it is back.' : 'You are signed out. Sign in again (another tab will do) and the footage plays on.', { type: 'error' });
+    const waiting = { coll, segIdx };
+    nativeVideo.waiting = waiting;
+    try {
+        for (;;) {
+            const answer = await serverAnswer();
+            // another day or clip was picked meanwhile
+            if (!here()) return;
+            if (answer === 'ok') break;
+            if (answer !== told) {
+                told = answer;
+                notify(answer === 'offline' ? 'The connection to the server was lost. The footage plays on once it is back.' : 'You are signed out. Sign in again (another tab will do) and the footage plays on.', { type: 'error' });
+            }
+            await new Promise(resolve => setTimeout(resolve, 5000));
+            if (!here()) return;
         }
-        await new Promise(resolve => setTimeout(resolve, 5000));
-        if (!here()) return;
+    } finally {
+        if (nativeVideo.waiting === waiting) nativeVideo.waiting = null;
     }
     if (told) {
         // back: the same clip again (the cameras did not fail, the connection did)
         badFiles.clear();
-        nativeVideo.currentSegmentIdx = segIdx - 1;
-        onMasterEnded(failed - 1);
+        playSegment(segIdx, failed - 1);
     } else if (failed >= MAX_SKIPPED && segIdx + 1 < coll.groups.length) {
         notify(`${failed} clips in a row could not be played, so it stopped here. Pick a later time on the timeline to go on.`, { type: 'error' });
     } else if (segIdx + 1 < coll.groups.length) {
@@ -5397,6 +5402,39 @@ async function skipOrWait(segIdx, failed) {
     } else {
         console.log('No more segments to try');
     }
+}
+
+// Load a clip of the day and play it. The same clip again after it did not load: from
+// where it was (or was clicked to meanwhile).
+function playSegment(segIdx, failed) {
+    if (nativeVideo.isTransitioning) return;
+    const at = segIdx === nativeVideo.currentSegmentIdx && nativeVideo.master?.error ? nativeVideo.master.currentTime || 0 : 0;
+    // Set transition guard to prevent re-triggering
+    nativeVideo.isTransitioning = true;
+    const coll = state.collection.active;
+
+    // NOTE: If the video ended naturally, it was playing - so we should continue playing
+    // The pause event fires before ended, so nativeVideo.playing is already false here
+    // We ALWAYS want to continue playing when auto-advancing on ended
+
+    loadNativeSegment(segIdx).then(() => {
+        nativeVideo.isTransitioning = false;
+        // (it failed after the wait for it was over)
+        if (nativeVideo.master?.error) throw new Error(describeMediaError(nativeVideo.master));
+        if (at > 0 && nativeVideo.currentSegmentIdx === segIdx && nativeVideo.master) {
+            nativeVideo.master.currentTime = at;
+            syncMultiVideos(at);
+        }
+        // Always continue playing when auto-advancing (video only ends if it was playing)
+        console.log('Segment loaded, starting playback');
+        playNative();
+    }).catch(err => {
+        nativeVideo.isTransitioning = false;
+        console.error('Failed to load segment', segIdx, err);
+        // (another day or clip picked meanwhile: that one's load failed this one)
+        if (state.collection.active !== coll || nativeVideo.currentSegmentIdx !== segIdx) return;
+        skipOrWait(segIdx, failed + 1);
+    });
 }
 
 // failed: how many clips in a row did not load just before this
@@ -5418,26 +5456,7 @@ function onMasterEnded(failed = 0) {
         console.log('Advancing from segment', currentIdx, 'to', nextSegIdx, 'of', state.collection.active.groups.length);
         
         if (nextSegIdx < state.collection.active.groups.length) {
-            // Set transition guard to prevent re-triggering
-            nativeVideo.isTransitioning = true;
-            const coll = state.collection.active;
-            
-            // NOTE: If the video ended naturally, it was playing - so we should continue playing
-            // The pause event fires before ended, so nativeVideo.playing is already false here
-            // We ALWAYS want to continue playing when auto-advancing on ended
-            
-            loadNativeSegment(nextSegIdx).then(() => {
-                nativeVideo.isTransitioning = false;
-                // Always continue playing when auto-advancing (video only ends if it was playing)
-                console.log('Segment loaded, starting playback');
-                playNative();
-            }).catch(err => {
-                nativeVideo.isTransitioning = false;
-                console.error('Failed to load segment', nextSegIdx, err);
-                // (another day or clip picked meanwhile: that one's load failed this one)
-                if (state.collection.active !== coll || nativeVideo.currentSegmentIdx !== nextSegIdx) return;
-                skipOrWait(nextSegIdx, failed + 1);
-            });
+            playSegment(nextSegIdx, failed);
             return;
         } else {
             console.log('Reached end of all segments');
@@ -5833,6 +5852,18 @@ function playNative() {
     if (dayDrag && dayDrag.moved && !dayDrag.cancelled && dayDrag.day === state.collection.active) {
         state.ui.scrubPausedFor = state.collection.active;
         updatePlayButton();
+        return;
+    }
+    // This clip did not load, so play() cannot start it: it is loaded again, or, while it
+    // waits for the server (skipOrWait), plays by itself once that answers
+    if (state.collection.active && state.ui.nativeVideoMode && nativeVideo.master.error) {
+        const waiting = nativeVideo.waiting;
+        if (waiting?.coll === state.collection.active && waiting.segIdx === nativeVideo.currentSegmentIdx) {
+            updatePlayButton();
+            return;
+        }
+        badFiles.clear();
+        playSegment(nativeVideo.currentSegmentIdx, 0);
         return;
     }
     

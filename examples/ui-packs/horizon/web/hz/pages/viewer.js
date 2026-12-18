@@ -10,7 +10,7 @@ import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
 import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, whenBack } from '/web/camSync.js';
-import { inOrder, indexOfKey, eventsOf } from '/web/playlist.js';
+import { inOrder, indexOfKey, eventsOf, wholeDay, missingText } from '/web/playlist.js';
 import '/web/units.js';
 
 // mph or km/h: the one choice of every page (web/units.js); the car data under the
@@ -32,9 +32,10 @@ function clipsOf(d) {
   for (const f of d.files || []) {
     const m = FILE_RE.exec(f.rel);
     if (!m) continue;
-    if (!by.has(m[1])) by.set(m[1], { key: m[1], at: utc(m[1]), files: {}, bytes: {}, rec: d.id, cat: d.category, eventAt: utc(d.eventAt), len: null });
+    if (!by.has(m[1])) by.set(m[1], { key: m[1], at: utc(m[1]), files: {}, bytes: {}, codecs: {}, rec: d.id, cat: d.category, eventAt: utc(d.eventAt), len: null });
     by.get(m[1]).files[m[2].toLowerCase()] = f.path;
     by.get(m[1]).bytes[m[2].toLowerCase()] = f.size;
+    by.get(m[1]).codecs[m[2].toLowerCase()] = f.codec || null;
   }
   return [...by.values()].sort((a, b) => a.key.localeCompare(b.key));
 }
@@ -184,6 +185,7 @@ export default {
       stage: $('#vw-stage'), videos: () => active(), main: () => master(), buttons: $('#vw-export').parentElement, step,
       where: () => { const c = st.clips[st.i]; const m = master(); return c && m ? { vehicle: v.id, day: c.key.slice(0, 10), clip: c.key, second: m.currentTime } : null; },
       resumeTo: (pos) => go(`#/viewer?day=${encodeURIComponent(pos.day)}&at=${encodeURIComponent(`${pos.clip}~${pos.second}`)}&autoplay=0`),
+      clock: (hms) => wall(hms),
       offerResume: !params.get('at') && !params.get('rec') && !params.get('day')
     });
     // three saved camera layouts (web/layouts.js)
@@ -215,11 +217,12 @@ export default {
           day = latest.recordings[0]?.day || latest.dates?.[0];
         }
         if (!day) return { list: [], recId: null, day: null };
-        list = (await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?date=${encodeURIComponent(day)}&limit=500`)).recordings;
-        const order = list.slice().sort((a, b) => String(a.startKey).localeCompare(String(b.startKey)));
-        recs = (await Promise.all(order.map((r) => detail(r.id).catch(() => null)))).filter(Boolean);
+        const listed = async () => { list = (await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?date=${encodeURIComponent(day)}&limit=500`)).recordings; return list; };
+        const got = await wholeDay(await listed(), (r) => detail(r.id), listed);
+        recs = got.recs;
+        if (got.missing && alive) toast(missingText(got.missing, got.of), 'bad');
         $('#vw-title').textContent = 'Whole day';
-        $('#vw-sub').textContent = `${dayName(day, true)} · ${recs.length} recordings in order`;
+        $('#vw-sub').textContent = `${dayName(day, true)} · ${got.missing ? `${recs.length} of ${got.of}` : recs.length} recordings in order`;
       }
       st.clips = inOrder(recs.flatMap(clipsOf));
       return { list, recId, day };

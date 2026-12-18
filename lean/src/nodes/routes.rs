@@ -302,7 +302,7 @@ impl NodesApi {
         if given("trusted") && !b["trusted"].is_boolean() {
             return Reply::error(400, "Trusted is on or off.");
         }
-        if b["trusted"] == json!(true) {
+        if b["trusted"] == json!(true) || given("address") {
             if let Some(no) = confirm(r.caller) {
                 return no;
             }
@@ -316,6 +316,17 @@ impl NodesApi {
         }
         let mut out = Map::new();
         out.insert("ok".into(), json!(true));
+        // (first: it is refused when the node does not answer there, and then nothing is saved)
+        if given("address") {
+            match self.nodes.set_address(id, &b["address"]) {
+                Ok(Some((was, now))) => {
+                    ctx.audit(Level::Info, &format!("Node {id} address changed from {was} to {now}: {by}"));
+                    out.insert("address".into(), json!(now));
+                }
+                Ok(None) => return Reply::error(404, "No such node."),
+                Err(e) => return Reply::error(if e.status <= 500 { e.status } else { 502 }, &e.message),
+            }
+        }
         if given("name") {
             match self.nodes.rename(id, &b["name"]) {
                 Ok(Some((previous, name))) => {

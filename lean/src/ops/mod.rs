@@ -84,8 +84,8 @@ pub struct MeterToken {
 
 #[derive(Default)]
 struct Converting {
-    /// the job whose energy is counted (statsJob)
-    job: Option<String>,
+    /// the jobs that run now: the energy is counted for them
+    jobs: Vec<String>,
     /// the benchmark's token while it measures
     benchmarking: Option<MeterToken>,
     next: u64,
@@ -296,6 +296,7 @@ impl Ops {
             me.updates.tick();
             // data used: the network counters once a day, with no page open too
             me.stats.tick();
+            me.forget_full_disks(&me.stats.snapshot());
             // (on a thread of its own: a check can take a while)
             if me.health.recheck_due(&*me.ctx, store::now_ms()) {
                 std::thread::spawn(move || {
@@ -332,6 +333,21 @@ impl Ops {
         self.stats.stop();
     }
 
+    /// A dismissed "disk is nearly full" alert is over once the disk has clearly more room again
+    /// (that may have come while the server was off, when no alert's end tells it).
+    fn forget_full_disks(&self, body: &Value) {
+        let done = self.notes.dismissed_keys(notes::FS_FULL).and_then(|keys| {
+            if keys.is_empty() {
+                return Ok(());
+            }
+            let roomy: Vec<String> = stats::alerts::rules(body).iter().filter(|r| r.value.is_some_and(|v| v < r.clear)).map(|r| format!("server:{}", r.key)).collect();
+            keys.iter().filter(|k| roomy.contains(k)).try_for_each(|k| self.notes.resolve(k))
+        });
+        if let Err(e) = done {
+            self.ctx.log("server", Level::Warn, &format!("Dismissed disk alerts were not checked: {e}"));
+        }
+    }
+
     // ---- hooks other areas call
 
     /// The supervisor's `rapl-reading` message (core's link).
@@ -363,21 +379,15 @@ impl Ops {
         // the stats engine never waits on `converting`: is_busy only tries it)
         {
             let mut c = self.converting.lock().unwrap();
-            let mark: Option<Option<String>> = if s.running {
-                if c.job.as_deref() != Some(s.id.as_str()) {
-                    c.job = Some(s.id.clone());
-                    c.benchmarking.is_none().then(|| Some(s.id.clone()))
+            if s.running != c.jobs.contains(&s.id) {
+                if s.running {
+                    c.jobs.push(s.id.clone());
                 } else {
-                    None
+                    c.jobs.retain(|j| *j != s.id);
                 }
-            } else if c.job.as_deref() == Some(s.id.as_str()) {
-                c.job = None;
-                c.benchmarking.is_none().then_some(None)
-            } else {
-                None
-            };
-            if let Some(m) = mark {
-                self.stats.mark_job(m.as_deref());
+                if c.benchmarking.is_none() {
+                    self.stats.mark_jobs(&c.jobs);
+                }
             }
         }
         self.record_savings(s);
@@ -479,7 +489,7 @@ impl Ops {
             if c.benchmarking == Some(token) {
                 // a conversion's own count carries on
                 c.benchmarking = None;
-                self.stats.mark_job(c.job.as_deref());
+                self.stats.mark_jobs(&c.jobs);
             }
         }
         let after = self.stats.energy()["byJob"]["benchmark"].clone();

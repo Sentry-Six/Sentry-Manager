@@ -3,7 +3,7 @@
 // Per car (Encoding per vehicle) is its sub-tab (Policies | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
-import { emptyLine, ranText } from '/web/cleanupNotes.js';
+import { emptyLine, ranText, BIN_WAITS } from '/web/cleanupNotes.js';
 import perCar from './vehicles.js';
 import { h, ico, api, app, car, size, count, stamp, toast, ask, act, pill, panelHead, blank, liveDraw } from '../core.js';
 
@@ -39,7 +39,7 @@ const retention = {
             <label class="fld" style="max-width:320px">Empty the Recycle Bin after (days)<input class="in num" type="number" inputmode="numeric" min="1" max="365" name="binDays" value="${h(p.binDays ?? '')}" placeholder="never: you empty it"></label>
             <label class="fld" style="max-width:320px">Keep the footage under (GB)<input class="in num" type="number" inputmode="decimal" min="1" step="any" name="maxGB" value="${h(p.maxGB ?? '')}" placeholder="no limit"></label>
             <div class="note ${pv.recordings ? 'org' : ''}">${pv.recordings ? `With the saved settings the next run moves <b>${count(pv.recordings, 'recording')}</b> (<b>${size(pv.bytes)}</b>) to the Recycle Bin.` : pv.known === false ? `The footage could not be read yet, so what would move is not known.${pv.reason ? ` ${h(pv.reason)}` : ''}` : 'With the saved settings nothing would move right now.'}
-              ${p.lastTryAt && p.lastResult?.error ? `<br><span class="small">The last try, ${h(stamp(p.lastTryAt))}, did not run: ${h(p.lastResult.error)}</span>` : p.lastRunAt ? `<br><span class="small">Last run ${h(stamp(p.lastRunAt))}: ${p.lastResult?.error ? h(p.lastResult.error) : h(`${p.lastResult?.moved ?? 0} moved, ${p.lastResult?.skipped ?? 0} skipped`)}.</span>` : p.lastResult?.error ? `<br><span class="small">The last try did not run: ${h(p.lastResult.error)}</span>` : ''}</div>
+              ${p.lastTryAt && p.lastResult?.error ? `<br><span class="small">The last try, ${h(stamp(p.lastTryAt))}, did not run: ${h(p.lastResult.error)}</span>` : p.lastRunAt ? `<br><span class="small">Last run ${h(stamp(p.lastRunAt))}: ${p.lastResult?.error ? h(p.lastResult.error) : h(`${p.lastResult?.moved ?? 0} moved, ${p.lastResult?.skipped ?? 0} skipped`)}.${p.lastResult?.binWaits ? BIN_WAITS : ''}</span>` : p.lastResult?.error ? `<br><span class="small">The last try did not run: ${h(p.lastResult.error)}</span>` : ''}</div>
             <div class="row"><button class="btn go" type="submit">Save policy</button><button class="btn" type="button" data-run>${ico('play')}Run now…</button></div>
           </form>`;
         }).join('')}</div>`;
@@ -79,7 +79,7 @@ const retention = {
           const { policy } = await api(url, { method: 'PUT', body });
           savedNow(id, was);
           const out = await api(`${url}/run`, { body: { expect: policy } });
-          toast(ranText(out.moved?.length, bin));
+          toast(ranText(out.moved?.length, bin, out.binWaits));
           await draw();
         });
       });

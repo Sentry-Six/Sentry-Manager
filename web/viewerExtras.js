@@ -18,6 +18,7 @@
 //     step: (dir) => …,            // one frame back (-1) or forward (+1), all cameras
 //     where: () => ({ vehicle, day, clip, second }) | null,   // for resume
 //     resumeTo: (pos) => …,        // go there (a link with at=…)
+//     clock: (hms) => …,           // "HH-MM-SS" in the page's clock format (12-hour without it)
 //     offerResume: true            // false when the page was opened at a given moment
 //   });
 //   extras.destroy();
@@ -140,7 +141,7 @@ export function followCarData(attach, { load = () => import('/web/statDash.js') 
   return () => { gone = true; off(); dash?.destroy(); dash = null; };
 }
 
-export function attachViewerExtras({ stage, videos: listVideos = () => [], main: mainVideo = () => null, buttons = null, step = null, where: whereNow = null, resumeTo = null, offerResume = true, stepsFixed = false, carData = false } = {}) {
+export function attachViewerExtras({ stage, videos: listVideos = () => [], main: mainVideo = () => null, buttons = null, step = null, where: whereNow = null, resumeTo = null, offerResume = true, stepsFixed = false, carData = false, clock = clockOf } = {}) {
   addCss();
   // a page may attach this before everything it asks about exists yet
   const videos = () => { try { return (listVideos() || []).filter(Boolean); } catch { return []; } };
@@ -204,7 +205,7 @@ export function attachViewerExtras({ stage, videos: listVideos = () => [], main:
       box.setAttribute('role', 'status');
       const at = timeAfter(saved.clip, saved.second);
       box.innerHTML = '<span></span><button type="button" data-go>Resume</button><button type="button" data-no>No thanks</button>';
-      box.firstChild.textContent = `Pick up where you left off: ${dayOf(saved.day)}, ${at ? clockOf(at) : saved.clip}?`;
+      box.firstChild.textContent = `Pick up where you left off: ${dayOf(saved.day)}, ${at ? clock(at) : saved.clip}?`;
       box.addEventListener('click', (e) => {
         if (e.target.closest('[data-go]')) resumeTo(saved);
         if (e.target.closest('[data-no]')) held = false;

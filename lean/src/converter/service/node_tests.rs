@@ -317,3 +317,36 @@ fn the_clips_waiting_for_a_node_that_is_removed_fail() {
     assert!(states(&job).iter().all(|s| s == "failed:node-no-encoder"), "{:?}", states(&job));
     assert!(node.sent.lock().unwrap().is_empty() && h.spawned().is_empty());
 }
+
+/// Two nodes and this server set to Off: the clips go to the node that is there, whichever it is,
+/// instead of waiting for the one that is away.
+#[test]
+fn a_node_that_is_there_converts_the_clips_of_one_that_is_away() {
+    if !ffmpeg_on() {
+        return;
+    }
+    const OTHER: &str = "node:bbbbbbbbbbbb";
+    let mut other = node_device(8);
+    other["id"] = json!(OTHER);
+    let lanes = json!([{ "device": NODE, "concurrency": 1 }, { "device": OTHER, "concurrency": 1 }]);
+    let all = || vec![NODE.to_string(), OTHER.to_string()];
+    for (first, then) in [(vec![NODE.to_string()], OTHER), (all(), OTHER), (all(), NODE)] {
+        let node = Arc::new(FakeNode::default());
+        node.trusted.store(true, Ordering::SeqCst);
+        let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+        let away = Arc::new(Mutex::new(first.clone()));
+        let h = Harness::new(HarnessOptions { clips: 20, devices: vec![node_device(8), other.clone(), uhd(), cpu()], hold: false, verify_ok: true, nodes: Some(nodes), away: away.clone(), ..Default::default() });
+        let id = h.service().start(&h.config(json!({ "lanes": lanes }))).unwrap();
+        if first.len() == 2 {
+            // both away: the clips wait
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(node.sent.lock().unwrap().is_empty());
+            away.lock().unwrap().retain(|a| a != then);
+        }
+        let job = h.finish_job(&id);
+        assert!(states(&job).iter().all(|s| s == "completed:converted"), "{:?}", states(&job));
+        assert!(node.sent.lock().unwrap().iter().all(|s| s.device == then), "each on the node that is there");
+        assert!(job["items"].as_array().unwrap().iter().all(|i| i["attempts"].as_i64().unwrap_or(0) <= 1), "the wait is not an attempt");
+        assert!(h.spawned().is_empty(), "nothing encoded here");
+    }
+}

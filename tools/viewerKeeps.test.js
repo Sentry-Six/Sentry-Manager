@@ -64,20 +64,20 @@ function element(more = {}) {
   };
 }
 
-function extras({ where, saved = null, playing = false, videos = null }) {
+function extras({ where, saved = null, playing = false, videos = null, at = null, clock: format }) {
   const time = clock();
   const store = new Map(saved ? [['sentry-resume', JSON.stringify({ car: { ...saved, savedAt: 1e6 } })]] : []);
   const body = element();
   const win = element({ matchMedia: () => ({ matches: false }) });
   const stage = element();
   const { attachViewerExtras } = run(read('web/viewerExtras.js'), 'attachViewerExtras', {
-    timeAfter: () => null, window: win, performance: time.Date,
+    timeAfter: () => at, window: win, performance: time.Date,
     document: { getElementById: () => ({}), createElement: () => element(), body },
     getComputedStyle: () => ({ overflow: 'hidden', position: 'relative' }),
     localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
     setTimeout: time.setTimeout, setInterval: time.setInterval, clearTimeout: time.clearTimeout, clearInterval: time.clearInterval, Date: time.Date
   });
-  const x = attachViewerExtras({ stage, videos: () => videos || [{ paused: !playing, style: {} }], where, resumeTo() {} });
+  const x = attachViewerExtras({ stage, videos: () => videos || [{ paused: !playing, style: {} }], where, resumeTo() {}, clock: format });
   return { x, time, stage, win, offers: () => body.children.filter((b) => !b.gone), kept: () => JSON.parse(store.get('sentry-resume') || '{}').car };
 }
 const OLD = { vehicle: 'car', day: '2026-12-01', clip: '2026-12-01_08-00-00', second: 40 };
@@ -96,6 +96,27 @@ test('the offer to pick up comes however late the clips are, and the spot stays 
   assert.equal(v.kept().clip, OLD.clip, 'not seen: offered again next time');
   v.x.destroy();
   assert.equal(v.kept().clip, OLD.clip);
+});
+
+test('the offer to pick up shows the time in the page\'s clock format', () => {
+  for (const [clock, says] of [[undefined, '3:10:05 PM'], [(hms) => hms.replace(/-/g, ':'), '15:10:05']]) {
+    const v = extras({ where: () => NEW, saved: OLD, at: '15-10-05', clock });
+    v.time.run(3000);
+    assert.ok(v.offers()[0].firstChild.textContent.endsWith(`, ${says}?`), v.offers()[0].firstChild.textContent);
+  }
+  for (const f of ['aurora/web/aurora', 'daylight/web/dl', 'flux/web/flux', 'horizon/web/hz']) {
+    assert.match(read(`examples/ui-packs/${f}/pages/viewer.js`), /attachViewerExtras\(\{[\s\S]{0,1500}?clock: \(hms\) => wall\(hms\),\n\s*offerResume/, f);
+  }
+  const shim = read('web/electronApiShim.js');
+  assert.match(shim, /createMoments\(list, \{\n\s*clock,/);
+  assert.match(shim, /clock,\n\s*offerResume/);
+});
+
+test('the Viewer\'s km/h choice stays in this browser', () => {
+  const src = read('src/renderer/script.js');
+  assert.match(src, /if \(!sharedUnits && window\.electronAPI\?\.setSetting\) \{\n\s*window\.electronAPI\.setSetting\('useMetric'/);
+  assert.match(src, /if \(sharedUnits\) showUnits\(\);\n\s*else window\.electronAPI\.getSetting\('useMetric'\)/);
+  assert.doesNotMatch(src, /sharedUnits\.adopt/);
 });
 
 test('No thanks, half a minute of playing, or nothing saved: the new spot is kept', async () => {
@@ -261,6 +282,40 @@ test('playing on with the connection or the sign-in gone waits at the clip, then
     assert.equal(r.told.length, 1);
     assert.match(r.told[0], words);
   }
+});
+
+test('Play while a clip waits for the connection does not end the waiting; a clip that did not load is loaded again', async () => {
+  const file = read('src/renderer/script.js');
+  const src = between(file, 'async function serverAnswer()', '// Load a segment using native video elements') + between(file, 'function playNative()', '// Keep the other cameras with the master');
+  const open = (idx, error) => {
+    let wake = null;
+    let up = false;
+    const tried = [];
+    const master = { id: 'front', src: 'x', error, currentTime: 12, played: 0, play() { this.played += 1; return Promise.resolve(); } };
+    const nativeVideo = { currentSegmentIdx: idx, master, playing: false, isTransitioning: false, waiting: null };
+    const page = run(src, 'skipOrWait, playNative', {
+      nativeVideo, state: { collection: { active: { groups: Array(5).fill({}) } }, ui: { nativeVideoMode: true } }, player: {}, dayDrag: null,
+      badFiles: new Set(), updatePlayButton() {}, notify() {}, describeMediaError: () => 'no', console: { log() {}, error() {} },
+      multi: { enabled: false }, videoBySlot: {}, segmentPreloader: { wake() {} }, syncMultiVideos() {}, startFollowingMaster() {}, pauseNative() {},
+      loadNativeSegment: async (i) => { tried.push(i); nativeVideo.currentSegmentIdx = i; master.error = null; master.currentTime = 0; },
+      fetch: async () => { if (!up) throw new TypeError('Failed to fetch'); return { status: 200 }; },
+      setTimeout: (fn, ms) => { if (ms === 5000) wake = fn; return 0; }, clearTimeout() {}
+    });
+    return { ...page, nativeVideo, master, tried, back() { up = true; wake(); } };
+  };
+  const p = open(2, { code: 2 });
+  p.skipOrWait(2, 1);
+  await settle();
+  p.playNative();
+  assert.deepEqual([p.nativeVideo.playing, p.master.played, p.tried], [false, 0, []]);
+  p.back();
+  await settle();
+  assert.deepEqual([p.tried, p.nativeVideo.playing, p.master.played, p.master.currentTime, p.nativeVideo.waiting], [[2], true, 1, 12, null]);
+  // nothing waits: Play loads the clip again, the day's first one too
+  const q = open(0, { code: 4 });
+  q.playNative();
+  await settle();
+  assert.deepEqual([q.tried, q.nativeVideo.playing, q.master.played], [[0], true, 1]);
 });
 
 test('a folder read that fails once is tried again; one that cannot be read is counted', async () => {

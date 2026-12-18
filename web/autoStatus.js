@@ -1,5 +1,6 @@
 // Why automatic conversion is not starting anything, in words, for the interface packs' Encoder
-// pages (status.blocked and status.sources[root].heldFiles of getAuto / checkAutoNow).
+// pages (status.blocked and status.sources[root].heldFiles and .stoppedByOwner of getAuto /
+// checkAutoNow).
 
 const n = (x, w) => `${Number(x).toLocaleString('en-US')} ${w}${x === 1 ? '' : 's'}`;
 const HOURS = 'Not converting now: it is outside the hours set for it';
@@ -34,6 +35,7 @@ export function autoWhy(auto, root, nameOf = () => '') {
   if (b?.why === 'devices' && b.sourceRoots?.includes(root)) return 'Not converting now: none of the devices chosen for it is available';
   const held = st.sources?.[root]?.heldFiles;
   if (Number.isSafeInteger(held) && held > 0) return `${n(held, 'clip')} held back while Sentry USB is copying`;
+  if (st.sources?.[root]?.stoppedByOwner) return 'You cancelled its conversion: the clips from before stay as they are, only new ones convert by themselves. Check now converts the rest too';
   return '';
 }
 

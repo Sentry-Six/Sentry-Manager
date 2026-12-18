@@ -1787,7 +1787,7 @@ impl Tx {
     }
 
     /// assertReplacementSpace: room beside the original for its replacement and 512 MiB.
-    fn assert_replacement_space(&self, source: &str, bytes: u64) -> R<()> {
+    pub fn assert_replacement_space(&self, source: &str, bytes: u64) -> R<()> {
         let dir = dirname(source);
         let free: Result<u64, ()> = match &self.replacement_free_space {
             Some(f) => f(&dir).map_err(|_| ()),

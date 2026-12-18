@@ -31,3 +31,42 @@ test('removing one turns its automatic conversion off, then forgets it', async (
 test('a read-only folder is said in words', () => {
   assert.match(errorText({ code: 'SOURCE_READ_ONLY' }), /read-only/);
 });
+
+// ---------- the page, on a form of plain values ----------
+test('removing leftover settings asks in its own words and keeps what was typed in an open editor', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const fields = { codec: 'av1', profileId: 'custom', bitrate: '12', outputMode: 'separate', destinationRoot: '/output/New', verifyMode: 'full', group: ['SentryClips'], concurrency: '3', automatic: 'on', intervalMinutes: '720', window: 'hours', startHour: '2', endHour: '5' };
+  const form = { dataset: { veForm: 'a' }, addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], scrollIntoView() {} };
+  const heard = {};
+  const el = {
+    ownerDocument: { getElementById: () => ({}) }, innerHTML: '', contains: () => true,
+    addEventListener: (type, fn) => { heard[type] = fn; },
+    querySelector(sel) { return sel === '[data-ve-form]' && this.innerHTML.includes('data-ve-form=') ? form : null; }
+  };
+  const press = (dataset) => { const b = { dataset, hasAttribute: () => false, closest: () => null }; return heard.click({ target: { closest: () => b } }); };
+  const was = { fetch: globalThis.fetch, FormData: globalThis.FormData };
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ vehicles: [{ ...CARS[0], name: 'Car' }] }) });
+  globalThis.FormData = class { get(k) { return fields[k] ?? null; } getAll(k) { return fields[k] || []; } has(k) { return k in fields; } };
+  try {
+    const asked = [];
+    const before = state(['/footage/car']);
+    const view = require('../web/vehicleEncoding.js').mount(el, {
+      scope: { invoke: async (name) => (name === 'getAuto' ? before : name === 'forgetVehicle' ? state([]) : {}), check() {} },
+      confirm: async (text, words) => { asked.push(words); return true; }
+    });
+    await view.ready;
+    assert.match(el.innerHTML, /data-ve-unused="\/footage\/car"/);
+    await press({ veEdit: 'a' });
+    assert.match(el.innerHTML, /value="60" selected/);
+    await press({ veUnused: '/footage/car' });
+    assert.deepEqual(asked, [{ title: 'Remove these settings?', ok: 'Remove' }]);
+    assert.doesNotMatch(el.innerHTML, /data-ve-unused/);
+    for (const kept of [/value="av1" checked/, /value="custom" selected/, /value="12"/, /value="\/output\/New"/, /value="720" selected/, /value="hours" selected/, /name="startHour">.*?value="2" selected/, /name="endHour">.*?value="5" selected/]) assert.match(el.innerHTML, kept);
+  } finally { Object.assign(globalThis, was); }
+  // every interface uses the title and button it is given, and keeps its own for replacing
+  for (const f of ['web/app.js', ...['aurora/web/aurora/pages/vehicles', 'daylight/web/dl/pages/vehicles', 'flux/web/flux/pages/vehicles', 'horizon/web/hz/pages/vehicles', 'sentry/web/s6/pages/settings'].map((x) => `examples/ui-packs/${x}.js`)]) {
+    const src = fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+    assert.match(src, /confirm: \(text, \{ title = 'Replace originals\?', ok = 'Replace originals' \} = \{\}\) =>/, f);
+  }
+});

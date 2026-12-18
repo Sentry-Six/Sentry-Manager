@@ -49,9 +49,23 @@ export function missingText(missing) {
 /** After a restore the server answered with protected: true. */
 export const KEPT_SAFE = ' What came back is protected now, so cleanup leaves it alone.';
 
-/** What a run did, for the message after it. */
-export function ranText(moved, binDays) {
+/** Why a cleanup left old items in the Recycle Bin (its lastResult.binWaits), after its last run. */
+export const BIN_WAITS = ' Old items in the Recycle Bin wait: the server was off for days or its date jumped, so they are deleted once it has run for a day.';
+
+/** "Delete through this date" with nothing to move but recordings that came later (arrivedLater). */
+export const CAME_LATER = 'What is there came after that day, from before the car set its clock, so it stays.';
+
+/** How many recordings "Delete through this date" leaves for that ('' for none). */
+export function laterText(later) {
+  const n = Number(later) || 0;
+  if (n <= 0) return '';
+  return ` ${n.toLocaleString()} recording${n === 1 ? '' : 's'} from before the car set its clock came after that day and stay${n === 1 ? 's' : ''}.`;
+}
+
+/** What a run did, for the message after it (waits: the run's binWaits). */
+export function ranText(moved, binDays, waits) {
   const n = Number(moved) || 0;
+  if (!n && waits) return 'Nothing was deleted from the Recycle Bin yet: the server was off for days or its date jumped, so old items wait until it has run for a day.';
   if (!n && Number(binDays) > 0) return `Items older than ${days(binDays)} were cleared from the Recycle Bin.`;
   return `${n.toLocaleString()} recording${n === 1 ? '' : 's'} moved to the Recycle Bin.`;
 }

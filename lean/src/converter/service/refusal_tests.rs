@@ -154,3 +154,16 @@ fn a_source_changed_refusal_that_names_no_check_still_logs_and_says_so() {
     assert_eq!(d, "verify-source: bytes read 10 != size 12 (stat)");
     assert_eq!(logged(&format!("SOURCE_CHANGED clip \"SentryClips/e/x-front.mp4\" ({job} item-000009) failed: {d}")).len(), 1);
 }
+
+#[test]
+fn a_clip_is_not_encoded_when_its_folder_has_no_room_for_the_replacement() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let h = Harness::new(HarnessOptions { clips: 1, verify_ok: true, hold: false, free_space: Some(100 * 1024 * 1024), ..Default::default() });
+    let id = h.service().start(&h.config(json!({ "outputMode": "replace", "destinationRoot": null, "replacementConfirmed": true }))).unwrap();
+    let job = h.finish_job(&id);
+    assert_eq!(job["items"][0]["failure"]["code"], "insufficient-replacement-space", "{job}");
+    assert!(h.spawned().is_empty(), "said before the encode");
+    assert_eq!(fs::read(h.dir.path().join("footage").join(CLIP)).unwrap(), vec![0u8; 4000]);
+}

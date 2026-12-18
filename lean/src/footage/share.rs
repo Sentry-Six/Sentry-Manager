@@ -995,7 +995,7 @@ impl Share {
     /// share.status(): the state with `network`.
     pub fn status(&self) -> Value {
         let st = self.state();
-        json!({
+        let mut out = json!({
             "mode": if self.smb_mode() { "smb" } else { "local" },
             "share": self.smb.as_ref().and_then(|s| s.get("share")).filter(|s| s.as_str().is_some_and(|x| !x.is_empty())),
             "path": self.root.to_string_lossy(), "healthy": st.healthy, "mounted": st.mounted, "fsType": st.fs_type, "source": st.source,
@@ -1003,7 +1003,12 @@ impl Share {
             "totalBytes": st.total_bytes, "freeBytes": st.free_bytes, "lastError": st.last_error, "hint": st.hint, "warning": st.warning,
             "checkedAt": ms_or_null(st.checked_at), "writeCheckedAt": ms_or_null(st.write_checked_at), "mountedAt": ms_or_null(st.mounted_at),
             "network": st.fs_type.as_deref().is_some_and(|t| NETWORK_FS.contains(&t))
-        })
+        });
+        // (not writable only because it is full: no matter of permissions)
+        if st.full {
+            out["full"] = json!(true);
+        }
+        out
     }
 
     pub fn stop(&self) {
@@ -1222,10 +1227,12 @@ mod tests {
             (s.is_writable(), s.can_delete())
         };
         assert_eq!(set(false, true, true), (false, true), "full: deleting works");
+        assert_eq!(s.status()["full"], true);
         assert_eq!(set(false, false, true), (false, false));
         assert_eq!(set(true, true, true), (false, false));
         assert_eq!(set(false, true, false), (false, false));
         assert_eq!(s.ensure(false)["writable"], true, "a full share is tried again at the next check");
+        assert!(s.status().get("full").is_none(), "only said while it is full");
         let _ = std::fs::remove_dir_all(&nas.dir);
     }
 

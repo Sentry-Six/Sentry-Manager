@@ -144,7 +144,7 @@ async function renderPage(el, ctx) {
       box.innerHTML = `<div class="card">${esc(loadError || 'This page is not available to this account.')} <a href="#/settings/account">Open Account</a>${loadError ? '<div class="form-actions"><button class="btn solid" data-again>Try again</button></div>' : ''}</div>`;
       box.querySelector('[data-again]')?.addEventListener('click', () => ctx.render());
     } else if (key === 'vehicles') {
-      box.innerHTML = `<div class="card"><div class="row"><h2 class="grow">Vehicles</h2><a class="btn" href="#/settings/vehicle-new">Add vehicle</a></div>${state.vehicles.map((v) => `<div class="health-check row"><div class="grow"><b>${esc(v.name)}</b><p>${esc(v.timezone)} · ${v.share?.healthy ? (v.share.writable === false ? 'Read-only' : 'Connected') : 'Unavailable'}</p><p>${esc(v.source.type === 'smb' ? v.source.share : v.source.path)}</p></div><a href="#/settings/vehicle/${encodeURIComponent(v.id)}">Edit</a></div>`).join('') || '<p>Add the car and the folder where its footage arrives.</p>'}${editing ? f.vehicleForm(editing === 'new' ? null : state.vehicles.find((v) => v.id === editing)) : ''}</div>`;
+      box.innerHTML = `<div class="card"><div class="row"><h2 class="grow">Vehicles</h2><a class="btn" href="#/settings/vehicle-new">Add vehicle</a></div>${state.vehicles.map((v) => `<div class="health-check row"><div class="grow"><b>${esc(v.name)}</b><p>${esc(v.timezone)} · ${v.share?.healthy ? (v.share.writable === false ? (v.share.full ? 'Full: empty the Recycle Bin or free some space' : 'Read-only') : 'Connected') : 'Unavailable'}</p><p>${esc(v.source.type === 'smb' ? v.source.share : v.source.path)}</p></div><a href="#/settings/vehicle/${encodeURIComponent(v.id)}">Edit</a></div>`).join('') || '<p>Add the car and the folder where its footage arrives.</p>'}${editing ? f.vehicleForm(editing === 'new' ? null : state.vehicles.find((v) => v.id === editing)) : ''}</div>`;
       f.wireSettings(editing);
     } else if (key === 'account') {
       box.innerHTML =
@@ -255,11 +255,11 @@ async function renderPage(el, ctx) {
           },
           toast,
           encoderHref: '#/encoder',
-          confirm: (text) =>
+          confirm: (text, { title = 'Replace originals?', ok = 'Replace originals' } = {}) =>
             confirmDialog({
-              title: 'Replace originals?',
+              title,
               body: `<p>${esc(text)}</p>`,
-              ok: 'Replace originals',
+              ok,
               danger: true,
             }),
         });

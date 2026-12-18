@@ -12,6 +12,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 const SESSION_GAP_S: i64 = 90;
 
+/// The first day a clip's name can be its date (see named_before_tesla).
+pub const FIRST_DAY: &str = "2018-10-01";
+
 /// Each file's codec as the catalog knows it, two bytes a file of the scan's list:
 /// 0 not read yet, 1 read without a codec, 2.. a codec name.
 #[derive(Default)]
@@ -137,6 +140,13 @@ impl Recording {
                 [f.birthtime_ms, f.ctime_ms, f.mtime_ms].into_iter().find(|t| *t > 0.0).unwrap_or(0.0)
             })
             .fold(0.0, f64::max)
+    }
+
+    /// Tesla's dashcam came in October 2018: a recording named for an earlier day was made before
+    /// the car had set its clock, so its name is not its date.
+    pub fn named_before_tesla(&self) -> bool {
+        let day = if self.last_day.is_empty() { &self.day } else { &self.last_day };
+        !day.is_empty() && day.as_str() < FIRST_DAY
     }
 
     /// the first file, sorted by rel, named event.json (any case)
@@ -329,10 +339,15 @@ pub fn public(rec: &Recording, codecs: &Codecs) -> Map<String, Value> {
         "frontRel": rec.front_rel, "protected": rec.protected, "mtimeMs": num(rec.mtime_ms),
         "encoded": encoded_of(rec, codecs).json()
     });
-    match v {
+    let mut out = match v {
         Value::Object(m) => m,
         _ => unreachable!(),
+    };
+    // (its name is no date: when it came, for "Delete through this date")
+    if rec.named_before_tesla() {
+        out.insert("arrivedMs".into(), num(rec.arrived_ms().trunc()));
     }
+    out
 }
 
 /// One card per day, newest first (inventory.js summarizeDays).
@@ -461,34 +476,48 @@ pub fn mark_protected(recs: &mut [Recording], protected: &std::collections::Hash
     }
 }
 
-/// The protected paths that no longer name a file because the vehicle's folder was set a level up
-/// or down (here, or in what is mounted there), each with the files that are it now: the same path
-/// with folders added or taken off the front. Only when nothing is left in the first folder of the
-/// old path: a clip that merely went has others around it.
+/// The protected paths that no longer name a file, each with the files that are it now:
+/// - the same path but for the case of its letters;
+/// - the same name in an event folder of the same stamp beside the old one (renamed with words
+///   after its stamp, or back), once nothing is left in the old folder;
+/// - the same path with folders added or taken off the front (the vehicle's folder was set a level
+///   up or down, here or in what is mounted there). Only when nothing is left in the first folder
+///   of the old path: a clip that merely went has others around it.
 pub fn moved_protection(protected: &HashSet<String>, files: &FileList) -> Vec<(String, Vec<String>)> {
     fn top(rel: &str) -> &str {
         rel.split_once('/').map_or("", |(t, _)| t)
     }
-    let mut gone: Vec<&String> = protected.iter().filter(|r| !files.contains_key(r)).collect();
+    /// The folder an event folder is in, and its stamp.
+    fn event(dir: &str) -> Option<(&str, &str)> {
+        let (above, name) = dir.rsplit_once('/').unwrap_or(("", dir));
+        footage::event_stamp(name, true).map(|stamp| (above, stamp))
+    }
+    let gone: Vec<&String> = protected.iter().filter(|r| !files.contains_key(r)).collect();
     if gone.is_empty() || files.is_empty() {
         return Vec::new();
     }
-    let tops: HashSet<&str> = files.iter().map(|f| top(&f.rel)).collect();
-    gone.retain(|r| !tops.contains(top(r)));
-    if gone.is_empty() {
-        return Vec::new();
-    }
     let names: HashSet<&str> = gone.iter().map(|r| basename(r)).collect();
+    let dirs: HashSet<&str> = gone.iter().map(|r| dirname(r)).collect();
     let mut by: HashMap<&str, Vec<&str>> = HashMap::new();
+    // (the first folders there are, and the old folders that still have files)
+    let (mut tops, mut left): (HashSet<&str>, HashSet<&str>) = Default::default();
     for f in files.iter() {
-        let name = basename(&f.rel);
-        if names.contains(name) {
-            by.entry(name).or_default().push(f.rel.as_str());
+        let rel = f.rel.as_str();
+        tops.insert(top(rel));
+        if dirs.contains(dirname(rel)) {
+            left.insert(dirname(rel));
+        }
+        if names.contains(basename(rel)) {
+            by.entry(basename(rel)).or_default().push(rel);
         }
     }
     gone.into_iter()
         .filter_map(|old| {
-            let now: Vec<String> = by.get(basename(old))?.iter().filter(|n| n.ends_with(&format!("/{old}")) || old.ends_with(&format!("/{n}"))).map(|n| n.to_string()).collect();
+            let renamed = event(dirname(old)).filter(|_| !left.contains(dirname(old)));
+            let level = !tops.contains(top(old));
+            let (after, before) = (format!("/{old}"), |n: &str| old.strip_suffix(n).is_some_and(|front| front.ends_with('/')));
+            let is_it = |n: &str| n.eq_ignore_ascii_case(old) || (renamed.is_some() && event(dirname(n)) == renamed) || (level && (n.ends_with(&after) || before(n)));
+            let now: Vec<String> = by.get(basename(old))?.iter().filter(|n| is_it(n)).map(|n| n.to_string()).collect();
             (!now.is_empty()).then(|| (old.clone(), now))
         })
         .collect()
@@ -528,6 +557,23 @@ mod codec_tests {
         assert!(moved_protection(&kept(&[deep]), &list(&["backup/TeslaCam/SavedClips/e/a.mp4", "TeslaCam/RecentClips/b.mp4"])).is_empty(), "gone, its folder not");
         assert!(moved_protection(&kept(&[deep]), &list(&["SavedClips/other/a.mp4"])).is_empty(), "another clip of that name");
         assert!(moved_protection(&kept(&[deep]), &list(&[])).is_empty());
+        // only the case of a folder's letters changed
+        assert_eq!(moved_protection(&kept(&[deep]), &list(&["teslacam/SavedClips/e/a.mp4", "TeslaCam/b.mp4"])), [(deep.to_string(), vec!["teslacam/SavedClips/e/a.mp4".to_string()])]);
+    }
+
+    #[test]
+    fn protection_follows_an_event_folder_renamed_after_its_stamp() {
+        let kept = |rels: &[&str]| rels.iter().map(|r| r.to_string()).collect::<HashSet<String>>();
+        let (plain, named) = ("SavedClips/2026-11-03_10-12-40/a-front.mp4", "SavedClips/2026-11-03_10-12-40 parking lot hit/a-front.mp4");
+        let other = "SavedClips/2026-11-05_10-12-40/a-front.mp4";
+        for (old, new) in [(plain, named), (named, plain)] {
+            assert_eq!(moved_protection(&kept(&[old]), &list(&[new, other])), [(old.to_string(), vec![new.to_string()])]);
+        }
+        assert!(moved_protection(&kept(&[plain]), &list(&[named, other, "SavedClips/2026-11-03_10-12-40/b-front.mp4"])).is_empty(), "its folder still has files");
+        assert!(moved_protection(&kept(&[plain]), &list(&[other, "SentryClips/2026-11-03_10-12-40 x/a-front.mp4"])).is_empty(), "another event, another folder");
+        // (copied under two names: either may be the one to keep)
+        let second = "SavedClips/2026-11-03_10-12-40 copy/a-front.mp4";
+        assert_eq!(moved_protection(&kept(&[plain]), &list(&[named, second, other]))[0].1.len(), 2);
     }
 
     #[test]

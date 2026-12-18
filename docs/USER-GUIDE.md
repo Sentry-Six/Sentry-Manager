@@ -485,7 +485,8 @@ Everything is optional; the web page does all the setup. If you do use a
   the value and run `docker compose up -d`.
 - **`VEHICLE_NAME`, `SMB_SHARE`, `FOOTAGE_PATH` only work on the very first
   start**, when there is no vehicle yet. Changing them later does nothing;
-  edit the vehicle in **Settings** instead.
+  edit the vehicle in **Settings** instead. A vehicle you removed doesn't
+  come back because of them.
 - **`FOOTAGE_PATH` is skipped without a word** if that folder doesn't exist
   in the container. It must be the **container** path (`/footage/my-car`),
   and the volume line from [4b](#b-footage-on-this-same-server-a-folder) must
@@ -586,7 +587,7 @@ The **Test connection** button explains the problem. What each one means:
 | error **2**, *share was not found* | The share name is wrong. It must look like `//192.168.1.50/TeslaCam`. |
 | *Could not reach the SMB server* | Wrong IP, NAS off, or port 445 blocked between the server and the NAS. |
 | *Could not resolve the server name* | Use the NAS's IP address instead of its name. |
-| *not allowed to mount* | The `cap_add` lines in `docker-compose.yml` were removed. Download the file again. |
+| *not allowed to mount* | The `cap_add` lines in `docker-compose.yml` were removed. Download the file again. Started with `docker run`: add `--cap-add SYS_ADMIN --cap-add DAC_READ_SEARCH --security-opt apparmor:unconfined`. |
 
 ### Fedora, RHEL and other SELinux systems
 

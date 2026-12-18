@@ -232,12 +232,16 @@ pub struct HarnessOptions {
     pub nodes_away: Option<Arc<AtomicBool>>,
     /// while set, no node is listed (removed)
     pub nodes_removed: Option<Arc<AtomicBool>>,
+    /// the nodes that cannot be reached now, by id
+    pub away: Arc<Mutex<Vec<String>>>,
+    /// the free space beside the originals
+    pub free_space: Option<u64>,
     pub clip_limit: Option<usize>,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, clip_limit: None }
+        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, away: Default::default(), free_space: None, clip_limit: None }
     }
 }
 
@@ -285,7 +289,10 @@ impl Harness {
         disc.fixed = Some(Arc::new(move || dev3.clone()));
         ro.discovery = Some(disc);
         let (nodes, compare) = (o.nodes.clone(), o.compare.clone());
-        let (away, removed, clip_limit) = (o.nodes_away.clone(), o.nodes_removed.clone(), o.clip_limit);
+        if let Some(free) = o.free_space {
+            ro.replacement_free_space = Some(Box::new(move |_| Ok(free)));
+        }
+        let (away, removed, clip_limit, gone) = (o.nodes_away.clone(), o.nodes_removed.clone(), o.clip_limit, o.away.clone());
         ro.tune = Some(Box::new(move |so| {
             if let Some(n) = nodes {
                 let n2 = n.clone();
@@ -299,7 +306,7 @@ impl Harness {
                 if d["kind"] == "node" && removed.as_ref().is_some_and(|r| r.load(Ordering::SeqCst)) {
                     return None;
                 }
-                if d["kind"] == "node" && away.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)) {
+                if d["kind"] == "node" && (away.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)) || gone.lock().unwrap().iter().any(|g| g == id)) {
                     d["encoders"] = Value::Null;
                     d["online"] = json!(false);
                 }

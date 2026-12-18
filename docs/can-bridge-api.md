@@ -735,17 +735,27 @@ logs with their footage" (Nerd settings, *Keeping logs*; on by default):
   forever, or the bin emptied after N days by a policy; policies and the size
   limit only move footage to the bin): its car's logs whose minute no longer
   has any footage are deleted with it. While the footage is only in the
-  Recycle Bin its logs stay, and a restore keeps them.
+  Recycle Bin its logs stay, and a restore keeps them. A log that may be of
+  footage still kept stays too: on a trip into another time zone the clip
+  names are read some hours off, so the clips of one drive can land on the
+  logs of another. Taken to be so when a clip near it has no log, and moving
+  the clip times by some half hours gives that clip one, puts a kept clip on
+  this log and leaves at least as many clips around it with a log.
 - Protected footage keeps its logs (it cannot be moved to the bin).
 - A log whose minute never had footage (an archive gap, Sentry off) stays
   while it is newer than the car's oldest footage (on the share or in the bin),
   and is deleted once it is more than an hour older than all of it: footage
-  retention bounds the logs. Looked at every hour, and right after a delete.
+  retention bounds the logs. The oldest footage counts once it has been the
+  oldest for the days of "not linked" below (7), and when older footage turns
+  up that wait starts again: a share may still be filling, its oldest clips
+  last. Nothing is deleted as older while the car's Sentry USB reports footage
+  it has not copied yet. Looked at every hour, and right after a delete.
 - Never touched: keys not chosen for a car, a log whose sidecar is still
   uploading or that waits for its check, and every log of a car whose share is
   unreachable, whose scan is running, failed or could not read some folders,
   or that has no footage at all (a share outage must not look like "all
-  footage deleted"). Minutes deleted while the share is away are remembered and
+  footage deleted"), or whose time zone is not known here (older names such as
+  `US/Central`, any letter case, and offsets such as `+05:30` are known). Minutes deleted while the share is away are remembered and
   acted on once it is back.
 - At most 500 logs a run (the rest a minute later), each deleted as a delete in
   the Nerd settings is (the file and sidecar, its minutes in the index, the
@@ -779,7 +789,8 @@ deleted at once (with Delete through this date, `through: true`, every log of
 the car ending before the end of that day in the car's time zone as well).
 These do not come back on a restore, and leave tombstones: the bridge is
 never asked for them again (see "Logs deleted here"). Minutes that footage still on the share
-or protected footage covers keep their logs; pending logs stay; nothing
+or protected footage covers keep their logs, and so does a log that may be of
+footage still kept some hours off (as above); pending logs stay; nothing
 happens for an unmapped key or while the car's footage cannot be trusted.
 The count comes from `POST /api/vehicles/:id/trash-preview` `{ ids }` and the
 `trash-days` preview (`can: { logs, kept } | null`). One audit line ("CAN logs

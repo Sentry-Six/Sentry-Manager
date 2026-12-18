@@ -41,6 +41,15 @@ function safeCard(scanError = '') {
   if (unread) {
     return card({ tone: 'bad', iconName: 'alert', q: 'Is my car’s footage safe?', a: `${esc(unread.name)}’s footage can’t be read`, detail: esc(unread.scanError || scanError), action: '<a class="btn btn-primary" href="#/settings/vehicles">Vehicle settings</a>' });
   }
+  const full = list.find((v) => v.share?.full && v.share.writable === false);
+  if (full) {
+    return card({ tone: 'warn', iconName: 'alert', q: 'Is my car’s footage safe?', a: 'New footage can’t be saved: the share is full', detail: `What is on ${esc(full.name)}’s share is still there. Empty the Recycle Bin, or free some space on it.`, action: '<a class="btn btn-primary" href="#/bin">Free up space</a>' });
+  }
+  // minutes the car drove that did not all arrive
+  const part = state.openNotes.find((n) => n.kind === 'archive');
+  if (part) {
+    return card({ tone: 'warn', iconName: 'alert', q: 'Is my car’s footage safe?', a: esc(part.title), detail: esc(part.message || ''), action: '<a class="btn btn-primary" href="#/notifications">Take a look</a>' });
+  }
   const scanned = list.map((v) => v.inventory?.scannedAt).filter(Boolean);
   const last = scanned.length ? Math.max(...scanned) : null;
   const total = list.reduce((n, v) => n + (v.inventory?.recordings || 0), 0);
@@ -119,7 +128,7 @@ function vehicleCard(v) {
   const inv = v.inventory;
   return `<article class="card vehicle-card">
     <div class="vc-top"><div class="vc-icon">${icon('car')}</div>
-      <div class="grow"><h3>${esc(v.name)}</h3><p class="small muted">${h.ok ? `<span class="chip chip-good">${esc(h.word)}</span>` : `<span class="chip chip-${h.tone}">${esc(h.word)}</span>`} ${v.scanning ? ' · looking for new footage…' : inv ? ` · checked ${ago(inv.scannedAt)}` : ''}</p></div></div>
+      <div class="grow"><h3>${esc(v.name)}</h3><p class="small muted"><span class="chip chip-${h.tone}">${esc(h.word)}</span> ${v.scanning ? ' · looking for new footage…' : inv ? ` · checked ${ago(inv.scannedAt)}` : ''}</p></div></div>
     <div class="vc-stats">
       <div><b>${inv ? Number(inv.recordings).toLocaleString() : '—'}</b><span>recordings</span></div>
       <div><b>${inv ? bytes(inv.bytes) : '—'}</b><span>of footage</span></div>

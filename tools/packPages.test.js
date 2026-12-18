@@ -71,6 +71,21 @@ test('sentry: a recording that runs past midnight goes by its last day', () => {
   assert.match(src, /targets\(ids, day, false, explicit \|\| !!day\)/);
 });
 
+test('sentry: "through this date" leaves what came later, from before the car set its clock', async () => {
+  const src = pack('sentry/web/s6/pages/footage.js');
+  const { dayKey, carNow } = await load('examples/ui-packs/sentry/web/s6/format.js');
+  const cameLater = new Function('dayKey', 'carNow', `${between(src, 'function cameLater', 'const memories')}; return cameLater;`)(dayKey, carNow);
+  const r = { day: '1970-01-01', arrivedMs: Date.UTC(2026, 11, 17, 3) };
+  assert.equal(cameLater(r, '2026-06-01', 'UTC'), true);
+  assert.equal(cameLater(r, '2026-12-17', 'UTC'), false);
+  // by the car's own day
+  assert.equal(cameLater(r, '2026-12-16', 'America/New_York'), false);
+  assert.equal(cameLater(r, '2026-12-16', 'UTC'), true);
+  // asked for by its own name, or named by its date
+  assert.equal(cameLater(r, '1970-01-01', 'UTC'), false);
+  assert.equal(cameLater({ day: '2026-01-01' }, '2026-06-01', 'UTC'), false);
+});
+
 test('the words for recordings that changed and for a skipped clip', async () => {
   const { missingText } = await load('web/cleanupNotes.js');
   assert.equal(missingText(undefined), '');

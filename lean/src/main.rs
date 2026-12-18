@@ -74,6 +74,9 @@ async fn run(fd: Option<std::os::fd::OwnedFd>, open_files: u64) {
     if open_files < 4096 {
         state.log.warn(format!("Open-files limit is {open_files}: the web port takes fewer connections (raise the container's nofile limit)"));
     }
+    if let Some(line) = sentry_lean::ops::routes::tz_warning() {
+        state.log.warn(line);
+    }
     match restored {
         Ok(true) => state.log.warn(sentry_lean::ops::snapshots::restored_line(&state.config.db_file())),
         Ok(false) => {}

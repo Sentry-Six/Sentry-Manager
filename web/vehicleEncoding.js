@@ -246,7 +246,8 @@
   /**
    * Draw the "Encoding per vehicle" view into `el`.
    * opts: classes (the interface's own class names), toast(text, bad),
-   * confirm(text) -> Promise<boolean>, encoderHref, edit (a vehicle id to
+   * confirm(text, { title, ok }?) -> Promise<boolean> (no title and button:
+   * it asks about replacing originals), encoderHref, edit (a vehicle id to
    * open for editing), onLoadEncoder(vehicle) (optional "Open in Encoder").
    */
   function mount(el, opts = {}) {
@@ -300,8 +301,11 @@
       const order = Array.isArray(c.groupOrder) && c.groupOrder.length === 3 ? c.groupOrder : DEFAULT_ORDER;
       const included = new Set(c.includedGroups || []);
       const lanes = Array.isArray(c.lanes) && c.lanes.length;
-      const w = s.window;
-      const winMode = !w ? 'any' : w.follow === 'off-peak' ? 'off-peak' : 'hours';
+      // (what was typed, when the form is drawn again)
+      const sched = draft._schedule;
+      const w = sched || s.window;
+      const interval = (sched || s).intervalMinutes || 60;
+      const winMode = sched ? sched.mode : !w ? 'any' : w.follow === 'off-peak' ? 'off-peak' : 'hours';
       const hours = Array.from({ length: 24 }, (_, h) => h);
       const radio = (name, value, text, checked, extra = '') => `<label class="${k.check}"><input type="radio" name="${name}" value="${esc(value)}"${checked ? ' checked' : ''}${extra}> ${text}</label>`;
       return `<section class="${k.card} ve-card" data-ve-car="${esc(v.id)}"><div class="ve-head"><h2>${esc(v.name)}</h2><span class="ve-tag">Editing</span></div>
@@ -340,7 +344,7 @@
           <fieldset><legend>Automatic conversion</legend>
             <label class="${k.check}"><input type="checkbox" name="automatic"${draft._automatic ? ' checked' : ''}> Convert new clips of ${esc(v.name)} automatically</label>
             <div data-ve-show="automatic"${draft._automatic ? '' : ' hidden'} class="ve-form">
-              <label class="${k.field} ve-field"><span>How often</span><select class="${k.input}" name="intervalMinutes">${INTERVALS.map(([m, t]) => `<option value="${m}"${(s.intervalMinutes || 60) === m ? ' selected' : ''}>${t[0].toUpperCase()}${t.slice(1)}</option>`).join('')}</select></label>
+              <label class="${k.field} ve-field"><span>How often</span><select class="${k.input}" name="intervalMinutes">${INTERVALS.map(([m, t]) => `<option value="${m}"${interval === m ? ' selected' : ''}>${t[0].toUpperCase()}${t.slice(1)}</option>`).join('')}</select></label>
               <label class="${k.field} ve-field"><span>When</span><select class="${k.input}" name="window"><option value="any"${winMode === 'any' ? ' selected' : ''}>Any time</option><option value="off-peak"${winMode === 'off-peak' ? ' selected' : ''}>Only when electricity is off-peak</option><option value="hours"${winMode === 'hours' ? ' selected' : ''}>Only between set hours</option></select></label>
               <div class="ve-choices" data-ve-show="hours"${winMode === 'hours' ? '' : ' hidden'}>
                 <label class="${k.field} ve-field"><span>From</span><select class="${k.input}" name="startHour">${hours.map((h) => `<option value="${h}"${(w?.startHour ?? 1) === h ? ' selected' : ''}>${hour(h)}</option>`).join('')}</select></label>
@@ -372,6 +376,11 @@
       c._automatic = fd.get('automatic') === 'on';
       c._schedule = { intervalMinutes: Number(fd.get('intervalMinutes')) || 60, mode: fd.get('window') || 'any', startHour: Number(fd.get('startHour')), endHour: Number(fd.get('endHour')) };
       return c;
+    }
+    // before the form is drawn again: what was typed stays
+    function keepForm(form) {
+      readForm(form);
+      draft.bitrateKbps = Math.round(Number(draft._bitrate || 8) * 1000);
     }
 
     // the payload the converter validates (exactly its keys)
@@ -485,31 +494,32 @@
       if (t.hasAttribute('data-ve-cancel')) { editing = null; draft = null; draw(); return; }
       const move = t.dataset.veUp || t.dataset.veDown;
       if (move && form) {
-        readForm(form);
+        keepForm(form);
         const order = [...(draft.groupOrder?.length === 3 ? draft.groupOrder : DEFAULT_ORDER)];
         const i = order.indexOf(move);
         const j = t.dataset.veUp ? i - 1 : i + 1;
         if (j < 0 || j > 2) return;
         [order[i], order[j]] = [order[j], order[i]];
         draft.groupOrder = order;
-        draft.bitrateKbps = Math.round(Number(draft._bitrate || 8) * 1000);
         draw();
         el.querySelector(`[data-ve-${t.dataset.veUp ? 'up' : 'down'}="${move}"]:not([disabled])`)?.focus();
         return;
       }
       if (t.dataset.veUnused) {
         const folder = t.dataset.veUnused;
-        if (!(await confirmFn(`Remove the encoding settings of ${folder}? New clips there are no longer converted. Its footage is not touched.`))) return;
+        if (!(await confirmFn(`Remove the encoding settings of ${folder}? New clips there are no longer converted. Its footage is not touched.`, { title: 'Remove these settings?', ok: 'Remove' }))) return;
         t.disabled = true;
         try {
           state = await remove({ state, folder, invoke: send });
+          const open = el.querySelector('[data-ve-form]');
+          if (open) keepForm(open);
           draw();
         } catch (err) { t.disabled = false; toast(errorText(err), true); }
         return;
       }
       if (t.dataset.veForget) {
         const v = cars.find((x) => x.id === t.dataset.veForget);
-        if (!v || !(await confirmFn(`Forget ${v.name}’s saved encoding settings? The Encoder’s own settings are not changed.`))) return;
+        if (!v || !(await confirmFn(`Forget ${v.name}’s saved encoding settings? The Encoder’s own settings are not changed.`, { title: 'Forget these settings?', ok: 'Forget' }))) return;
         try {
           state = await send('forgetVehicle', { forgetSource: folderOf(v) });
           editing = null; draft = null; draw();

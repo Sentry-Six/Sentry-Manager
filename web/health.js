@@ -162,7 +162,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
       const form = $('[data-confirm]');
       form.hidden = false;
       form.dataset.name = r.dataset.restore;
-      form.querySelector('[data-what]').textContent = `Restore ${r.closest('tr').cells[0].textContent}? Changes since then (accounts, settings, stars) are lost. Cleanup policies are turned off: check them afterwards, then turn them on again.`;
+      form.querySelector('[data-what]').textContent = `Restore ${r.closest('tr').cells[0].textContent}? Changes since then (accounts, settings, stars) are lost, and passwords are those of that day. Devices signed out since then stay signed out; one that signed in since then signs in again. Cleanup policies are turned off: check them afterwards, then turn them on again.`;
       form.querySelector('input').focus();
       return;
     }
