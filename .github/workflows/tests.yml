@@ -162,3 +162,16 @@ jobs:
             echo "::error title=Pages in a browser::${text//$'\n'/%0A}"
           fi
           exit "$code"
+
+      - name: That check still finds the day that looped (Daylight's pages before it was fixed)
+        if: always()
+        run: |
+          git fetch -q --depth 1 origin 53a9a7463dbc6bf8d47e7cf8d35a8122c01a2890
+          mkdir -p /tmp/before && git archive FETCH_HEAD | tar -x -C /tmp/before
+          NODE_PATH="$RUNNER_TEMP/pw/node_modules" node tools/checks/browser.js --bin lean/target/release/sentry-lean --app-root /tmp/before --only daylight 2>&1 | tee /tmp/before.log || true
+          if ! grep -q 'played again' /tmp/before.log; then
+            text="$(cut -c1-500 /tmp/before.log | head -c 4000 || true)"
+            text="${text//'%'/%25}"
+            echo "::error title=The browser check missed the old loop::${text//$'\n'/%0A}"
+            exit 1
+          fi

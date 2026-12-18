@@ -8,6 +8,7 @@
 // file that is shorter than the others.
 //
 //   node tools/checks/browser.js --bin lean/target/release/sentry-lean
+//        [--only daylight,flux] [--app-root DIR]
 //
 // Needs Chrome (it plays H.264), ffmpeg, and playwright-core where NODE_PATH finds it.
 // The Tests workflow runs it; the app itself needs none of this.
@@ -27,6 +28,8 @@ const DAY = '2024-06-01';
 const MINUTES = ['10-00', '10-01', '10-02', '10-03', '10-04'];
 const arg = (name, def) => { const i = process.argv.indexOf(`--${name}`); return i === -1 ? def : process.argv[i + 1]; };
 const BIN = path.resolve(arg('bin', path.join(REPO, 'lean', 'target', 'release', 'sentry-lean')));
+// (the pages to check: this checkout's, or another one's with --app-root)
+const APP_ROOT = path.resolve(arg('app-root', REPO));
 
 const day = `#/viewer?day=${DAY}`;
 const INTERFACES = {
@@ -93,7 +96,7 @@ async function startServer(root, name) {
   const child = spawn(BIN, [], {
     env: {
       ...process.env, PORT: String(port), HOST: '127.0.0.1', DATA_PATH: path.join(dir, 'data'), FOOTAGE_PATH: path.join(dir, 'footage'), VEHICLE_NAME: 'Check Car',
-      RUN_DIR: path.join(dir, 'run'), UI_PASSWORD: PASSWORD, TZ: 'UTC', LOG_LEVEL: 'warn', TLS_MODE: 'auto', CAN_PORT: String(await freePort()), APP_ROOT: REPO
+      RUN_DIR: path.join(dir, 'run'), UI_PASSWORD: PASSWORD, TZ: 'UTC', LOG_LEVEL: 'warn', TLS_MODE: 'auto', CAN_PORT: String(await freePort()), APP_ROOT
     },
     stdio: ['ignore', 'ignore', fs.openSync(path.join(root, `${name}.log`), 'a')]
   });
