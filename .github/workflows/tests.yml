@@ -1,7 +1,8 @@
 name: Tests
 
 # The same tests the Image workflow runs before it publishes, for work waiting on
-# release/next-update. It builds and publishes no image and can only read the repository.
+# release/next-update. It builds and publishes no image and can only read the repository. The two
+# jobs run side by side, and each says what failed in the run's annotations.
 
 on:
   push:
@@ -50,7 +51,7 @@ jobs:
           key: cargo-ubuntu-24.04-${{ hashFiles('lean/Cargo.lock') }}
           restore-keys: cargo-ubuntu-24.04-
 
-      - name: Rust tests
+      - name: ffmpeg and Rust
         run: |
           mkdir -p ~/apt-archives/partial
           sudo apt-get update -q
@@ -65,13 +66,86 @@ jobs:
             *) echo "::error::$v is not the ffmpeg 6.1.1 the frozen answers were recorded with"; exit 1 ;;
           esac
           rustup toolchain install stable --profile minimal
-          cd lean && LEAN_NEED_NODE=1 cargo test --release --locked
+
+      - name: Rust tests
+        run: |
+          cd lean
+          code=0
+          LEAN_NEED_NODE=1 cargo test --release --locked --no-fail-fast 2>&1 | tee /tmp/rust.log || code=$?
+          if [ "$code" -ne 0 ]; then
+            text="$(grep -E -A12 '^error|panicked at|^test .* FAILED|^failures:|test result: FAILED' /tmp/rust.log | cut -c1-400 | head -c 12000 || true)"
+            text="${text//'%'/%25}"
+            echo "::error title=Rust tests::${text//$'\n'/%0A}"
+          fi
+          exit "$code"
 
       - name: The dev tools' tests (tools/)
-        run: node --test "tools/**/*.test.js"
+        if: always()
+        run: |
+          code=0
+          node --test "tools/**/*.test.js" 2>&1 | tee /tmp/tools.log || code=$?
+          if [ "$code" -ne 0 ]; then
+            text="$(grep -E -A14 '^\s*(✖|not ok)' /tmp/tools.log | cut -c1-400 | head -c 12000 || true)"
+            text="${text//'%'/%25}"
+            echo "::error title=Tools tests::${text//$'\n'/%0A}"
+          fi
+          exit "$code"
+
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+
+      - name: Cache ffmpeg packages
+        uses: actions/cache@v6
+        with:
+          path: ~/apt-archives
+          key: apt-ffmpeg-ubuntu-24.04-${{ github.run_id }}-contract
+          restore-keys: apt-ffmpeg-ubuntu-24.04-
+
+      - name: Cache the Rust build
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            lean/target
+          key: cargo-contract-ubuntu-24.04-${{ hashFiles('lean/Cargo.lock') }}
+          restore-keys: |
+            cargo-contract-ubuntu-24.04-
+            cargo-ubuntu-24.04-
+
+      - name: ffmpeg and Rust
+        run: |
+          mkdir -p ~/apt-archives/partial
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends -o Dir::Cache::Archives="$HOME/apt-archives" ffmpeg
+          sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
+          # the ffmpeg the frozen answers were recorded with, or the checks
+          # that depend on it would compare less (or differ) without saying so
+          v="$(ffmpeg -hide_banner -version | head -n 1)"
+          echo "$v"
+          case "$v" in
+            "ffmpeg version 6.1.1-"*) ;;
+            *) echo "::error::$v is not the ffmpeg 6.1.1 the frozen answers were recorded with"; exit 1 ;;
+          esac
+          rustup toolchain install stable --profile minimal
 
       - name: The API contract against the Node server's frozen answers
         run: |
-          cd lean && cargo build --release --locked
-          cd .. && node tools/contract/frozen.js --bin lean/target/release/sentry-lean
-
+          (cd lean && cargo build --release --locked)
+          code=0
+          node tools/contract/frozen.js --bin lean/target/release/sentry-lean 2>&1 | tee /tmp/contract.log || code=$?
+          if [ "$code" -ne 0 ]; then
+            text="$(grep -E -A14 '^DIFF|^FAIL|differs:|no longer compared|not in docs|[Ee]rror' /tmp/contract.log | cut -c1-400 | head -c 12000 || true)"
+            text="${text//'%'/%25}"
+            echo "::error title=API contract::${text//$'\n'/%0A}"
+          fi
+          exit "$code"
