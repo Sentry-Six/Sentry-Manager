@@ -348,6 +348,10 @@ pub struct Auto {
     in_the_way: Mutex<Option<Value>>,
     /// checkNow()'s checks begun so far
     checks: std::sync::atomic::AtomicU64,
+    /// one saved file is written at a time (two would share its temporary file)
+    writing: Mutex<()>,
+    /// taken before save_state's snapshot, so an older one never replaces a newer
+    state_write: Mutex<()>,
     /// set when one of its jobs ended: the timer ticks at once instead of at its next interval
     wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
@@ -371,23 +375,59 @@ impl Auto {
             "activeSource": null, "round": [], "sources": {}, "pending": {}, "active": {},
             "heldManual": [], "handledManual": []
         });
-        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), timer: None }), ticking: Mutex::new(()), sweep_abort: Mutex::new(None), in_the_way: Mutex::new(None), checks: Default::default(), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
+        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), timer: None }), ticking: Mutex::new(()), sweep_abort: Mutex::new(None), in_the_way: Mutex::new(None), checks: Default::default(), writing: Mutex::new(()), state_write: Mutex::new(()), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.st.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Synced before it replaces the old copy, so a power cut leaves the old file or the new one,
+    /// never an empty one. The folders are synced after as far as they can be: the file is in
+    /// place by then, so a folder that cannot be synced does not fail the save. What is on disk
+    /// already is not written again. (After chufleco's change for Sentry Six Manager.)
     fn write_json(&self, name: &str, value: &Value) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.o.directory)?;
-        let target = self.o.directory.join(name);
-        let tmp = self.o.directory.join(format!("{name}.tmp"));
-        std::fs::write(&tmp, value.to_string())?;
-        std::fs::rename(&tmp, &target)
+        use std::io::Write;
+        let _writing = self.writing.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = &self.o.directory;
+        let (target, body) = (dir.join(name), value.to_string());
+        if std::fs::read(&target).is_ok_and(|had| had == body.as_bytes()) {
+            return Ok(());
+        }
+        let made = !dir.exists();
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!("{name}.tmp"));
+        let written = (|| {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &target)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return written;
+        }
+        for d in std::iter::once(dir.as_path()).chain(dir.parent().filter(|_| made)) {
+            let _ = std::fs::File::open(d).and_then(|d| d.sync_all());
+        }
+        Ok(())
     }
 
+    /// A saved file, None without one. One that is no JSON (cut off by a power cut before saves
+    /// were synced) is put aside as `<name>.damaged` and said in the log: it never stops the start.
     fn read_json(&self, name: &str) -> Option<Value> {
-        serde_json::from_str(&std::fs::read_to_string(self.o.directory.join(name)).ok()?).ok()
+        let file = self.o.directory.join(name);
+        let bytes = std::fs::read(&file).ok()?;
+        match serde_json::from_slice(&bytes) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                let aside = self.o.directory.join(format!("{name}.damaged"));
+                let kept = std::fs::rename(&file, &aside).is_ok();
+                super::service::log_line(format!("[CONVERTER] Automatic conversion: {name} is damaged ({} bytes) and was not used{}", bytes.len(), if kept { format!("; kept as {name}.damaged") } else { String::new() }));
+                None
+            }
+        }
     }
 
     fn load_index(&self, config: &Value) {
@@ -596,6 +636,7 @@ impl Auto {
     }
 
     fn save_state(&self) {
+        let _state = self.state_write.lock().unwrap_or_else(|p| p.into_inner());
         let body = {
             let s = self.lock();
             let active = s.status["active"].as_object().cloned().unwrap_or_default();

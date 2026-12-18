@@ -6,6 +6,14 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Sturdier saves
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Fixed
+
+- A power cut can no longer empty the files automatic conversion keeps its settings and paused jobs in: each is safely on the disk before it replaces the old one. A file damaged that way before is put aside and said in the log, and settings that have not changed are not written again. Thanks to chufleco.
+
 ## Build 186: A changelog per build
 
 _December 14, 2026_

@@ -521,3 +521,38 @@ fn a_check_that_cannot_run_says_what_is_in_the_way() {
     assert_eq!(auto.check_now()["status"].get("blocked"), None);
     assert_eq!(s.started().len(), 1);
 }
+
+#[test]
+fn a_saved_file_is_replaced_whole_and_not_written_again_unchanged() {
+    use std::os::unix::fs::MetadataExt;
+    let d = tempdir().unwrap();
+    let auto = Auto::new(opts(Arc::new(FakeService::default()), Arc::new(|_: &Value, _: &AtomicBool, _: &mut dyn FnMut(Value) -> bool| Ok(())), &d.path().join("new")));
+    let dir = d.path().join("new");
+    let inode = |name: &str| std::fs::metadata(dir.join(name)).unwrap().ino();
+    auto.write_json(STATE_FILE, &json!({ "heldManual": ["a"] })).unwrap();
+    let first = inode(STATE_FILE);
+    auto.write_json(STATE_FILE, &json!({ "heldManual": ["a"] })).unwrap();
+    assert_eq!(inode(STATE_FILE), first, "the same text is not written again");
+    auto.write_json(STATE_FILE, &json!({ "heldManual": ["b"] })).unwrap();
+    assert_eq!(auto.read_json(STATE_FILE), Some(json!({ "heldManual": ["b"] })));
+    std::fs::remove_file(dir.join(STATE_FILE)).unwrap();
+    auto.write_json(STATE_FILE, &json!({ "heldManual": ["b"] })).unwrap();
+    assert!(dir.join(STATE_FILE).exists(), "a file that went missing is written again");
+    // a name that is taken by a folder: the save fails and leaves no temporary file
+    std::fs::create_dir_all(dir.join(SETTINGS_FILE).join("taken")).unwrap();
+    assert!(auto.write_json(SETTINGS_FILE, &json!({})).is_err());
+    assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+}
+
+#[test]
+fn damaged_saved_files_are_put_aside_and_the_start_goes_on() {
+    let d = tempdir().unwrap();
+    std::fs::write(d.path().join(SETTINGS_FILE), "").unwrap();
+    std::fs::write(d.path().join(STATE_FILE), "{\"heldMan").unwrap();
+    let auto = Auto::new(opts(Arc::new(FakeService::default()), Arc::new(|_: &Value, _: &AtomicBool, _: &mut dyn FnMut(Value) -> bool| Ok(())), d.path()));
+    assert_eq!(auto.start()["settings"]["enabled"], json!(false));
+    assert_eq!(std::fs::read(d.path().join(format!("{SETTINGS_FILE}.damaged"))).unwrap(), b"");
+    assert_eq!(std::fs::read(d.path().join(format!("{STATE_FILE}.damaged"))).unwrap(), b"{\"heldMan");
+    auto.configure(&json!({ "enabled": true, "intervalMinutes": 60, "window": null, "config": give_up_config(d.path()) })).unwrap();
+    assert_eq!(auto.read_json(SETTINGS_FILE).unwrap()["enabled"], json!(true), "saved again as usual");
+}
