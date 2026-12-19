@@ -289,3 +289,23 @@ test('segmentAtTime: a moment in clips with minutes missing between them', async
   assert.equal(segmentAtTime([], at(10, 0, 0)), null);
   assert.equal(segmentAtTime([{ timestampKey: 'x' }], at(10, 0, 0)), null);
 });
+
+test('segmentAtTime: an event on the night the clocks go back', async () => {
+  const { segmentAtTime } = await load();
+  const at = (time) => Date.parse(`2025-11-02T${time}`);
+  const first = (time) => recent(`2025-11-02_${time}`);
+  const again = (time) => ({ ...first(time), clockBack: true });
+  // 01:57 to 01:59, then 01:00 to 01:02 in the second pass
+  const groups = [...['01-57-00', '01-58-00', '01-59-00'].map(first), ...['01-00-00', '01-01-00', '01-02-00'].map(again)];
+  assert.deepEqual(segmentAtTime(groups, at('01:01:45')), { segIdx: 4, localSec: 45 });
+  // just before the second pass began, by its own clock: the end of the first
+  assert.deepEqual(segmentAtTime(groups, at('01:00:05') - 15000), { segIdx: 2, localSec: 50 });
+  // an event of the first pass
+  assert.deepEqual(segmentAtTime(groups, at('01:58:10')), { segIdx: 1, localSec: 10 });
+  // the second pass running on past 02:00
+  const on = [...['00-59-00', '01-00-00'].map(first), ...['01-58-00', '01-59-00', '02-00-00', '02-01-00'].map(again)];
+  assert.deepEqual(segmentAtTime(on, at('02:01:20')), { segIdx: 5, localSec: 20 });
+  assert.deepEqual(segmentAtTime(on, at('02:00:05') - 15000), { segIdx: 3, localSec: 50 });
+  // only clips from after the change
+  assert.deepEqual(segmentAtTime(['02-05-00', '02-06-00'].map(again), at('02:06:30')), { segIdx: 1, localSec: 30 });
+});

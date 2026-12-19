@@ -283,7 +283,7 @@ fn no_answer(e: &std::io::Error) -> bool {
 /// the Viewer plays the second pass of the repeated hour after the first. No other day has any.
 fn mark_clock_back(ctx: &dyn Ctx, dir: &Path, list: &mut [Value]) {
     for v in ctx.vehicles() {
-        let Some(later) = ctx.files(&v.id).map(|f| super::clock_back::later(&f)).filter(|l| !l.is_empty()) else { continue };
+        let Some(later) = ctx.files(&v.id).map(|f| super::clock_back::later(&f, &v.timezone)).filter(|l| !l.is_empty()) else { continue };
         let root = std::fs::canonicalize(&v.root).unwrap_or(v.root);
         let Ok(below) = dir.strip_prefix(&root) else { continue };
         for e in list.iter_mut() {
@@ -772,7 +772,8 @@ mod tests {
     #[test]
     fn the_clips_after_the_clocks_went_back_say_so_in_their_folder() {
         use crate::viewer::clock_back::{tests::{SUMMER, WINTER}, HOUR};
-        let car = Car::new("readdir-clock-back");
+        let mut car = Car::new("readdir-clock-back");
+        Arc::get_mut(&mut car.ctx).unwrap().vehicles[0].timezone = "America/New_York".into();
         let dir = car.root.join("TeslaCam/RecentClips");
         std::fs::create_dir_all(&dir).unwrap();
         let put = |stamp: &str, lag: f64| {

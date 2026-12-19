@@ -310,7 +310,7 @@ mod tests {
         files.sort_by(|a, b| a.rel.as_str().cmp(b.rel.as_str()));
         let list = std::sync::Arc::new(crate::scanner::FileList::from(files));
         let recs = crate::inventory::build_recordings(&list, "v1");
-        let clips = clips_of(&recs, &clock_back::later(&list));
+        let clips = clips_of(&recs, &clock_back::later(&list, "America/New_York"));
         assert_eq!(clips.len(), 26, "no clip is dropped");
         let (drives, more) = group(&clips, &mut |_| None, DEFAULT_GAP_S, 50, None);
         assert!(!more);

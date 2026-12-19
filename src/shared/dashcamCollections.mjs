@@ -124,28 +124,48 @@ function dayOfGroup(group) {
 // at or before it and the second into that clip. A moment in a gap between
 // clips is the start of the next clip; one after the last clip's end is just
 // before that end (a video at its very end starts over when played). null when
-// no clip has a time.
+// no clip has a time. On the night the clocks go back the clock says a moment
+// twice: an event is near the end of its clips, so the second time (an hour on,
+// as in segmentStarts) is tried first, and the first only where that has no clip.
 export function segmentAtTime(groups, timeMs, durationsSec = [], fallbackSec = 60) {
   if (!Number.isFinite(timeMs)) return null;
+  const change = (groups || []).findIndex(group => group?.clockBack);
+  if (change <= 0) {
+    return placeInClips((groups || []).map(group => timestampKeyToEpochMs(group?.timestampKey)),
+      timeMs, durationsSec, fallbackSec).at;
+  }
+  const starts = groups.map((group, i) => {
+    const ms = clipStampMs(group?.timestampKey);
+    return ms != null && i >= change ? ms + 3600000 : ms;
+  });
+  const clockMs = timeMs - new Date(timeMs).getTimezoneOffset() * 60000;
+  const second = placeInClips(starts, clockMs + 3600000, durationsSec, fallbackSec);
+  if (second.inside) return second.at;
+  const first = placeInClips(starts, clockMs, durationsSec, fallbackSec);
+  return first.inside ? first.at : second.at;
+}
+
+// segmentAtTime for clips whose start times only go up; inside: a clip has it
+function placeInClips(starts, timeMs, durationsSec, fallbackSec) {
   let segIdx = -1;
   let startMs = 0;
   let timed = false;
-  for (let i = 0; i < (groups?.length || 0); i++) {
-    const ms = timestampKeyToEpochMs(groups[i]?.timestampKey);
+  for (let i = 0; i < starts.length; i++) {
+    const ms = starts[i];
     if (ms == null) continue;
     timed = true;
     if (ms > timeMs) break;
     segIdx = i;
     startMs = ms;
   }
-  if (!timed) return null;
-  if (segIdx < 0) return { segIdx: 0, localSec: 0 };
+  if (!timed) return { at: null, inside: false };
+  if (segIdx < 0) return { at: { segIdx: 0, localSec: 0 }, inside: false };
   const known = Number(durationsSec?.[segIdx]);
   const length = known > 0 ? known : fallbackSec;
   const localSec = (timeMs - startMs) / 1000;
-  if (localSec < length) return { segIdx, localSec };
-  if (segIdx + 1 < groups.length) return { segIdx: segIdx + 1, localSec: 0 };
-  return { segIdx, localSec: Math.max(0, length - 1) };
+  if (localSec < length) return { at: { segIdx, localSec }, inside: true };
+  if (segIdx + 1 < starts.length) return { at: { segIdx: segIdx + 1, localSec: 0 }, inside: false };
+  return { at: { segIdx, localSec: Math.max(0, length - 1) }, inside: false };
 }
 
 // The order clips were recorded in: by name, but the clips from after the clocks

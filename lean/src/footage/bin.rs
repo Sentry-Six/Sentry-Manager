@@ -623,7 +623,7 @@ pub fn list(app: &App, vid: Option<&str>) -> Res<Vec<Value>> {
             if !met.contains_key(item.vehicle_id.as_str()) {
                 met.insert(&item.vehicle_id, app.core.db().get(&super::policies::undated_key(&item.vehicle_id))?.unwrap_or(Value::Null));
             }
-            if let Some(at) = met[item.vehicle_id.as_str()].get(&item.id).filter(|t| super::policies::met_in_time(t, now)) {
+            if let Some(at) = met[item.vehicle_id.as_str()].get(&item.id).filter(|t| super::policies::met_in_time(t, item, now)) {
                 v["countedFrom"] = at.clone();
             }
         }

@@ -473,8 +473,6 @@ pub struct Options {
     pub on_spawn: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
     /// convertedIndex.js: clips known to be converted (only the real service has one)
     pub converted_index: Option<Arc<super::converted_index::ConvertedIndex>>,
-    /// the copies made in separate folders (only the real service has them)
-    pub separate_copies: Option<Arc<super::separate_copies::SeparateCopies>>,
     /// how long one MP4 header check may take before the clip takes the normal path
     pub header_check_timeout_ms: u64,
     /// resolveDevice(id): a lane's device from the devices the container has
@@ -520,7 +518,6 @@ impl Options {
             skip_discovered: None,
             on_spawn: None,
             converted_index: None,
-            separate_copies: None,
             header_check_timeout_ms: 20_000,
             resolve_device: None,
             default_device: None,
@@ -740,6 +737,10 @@ pub struct RtState {
     pub gone_nodes: std::collections::HashSet<String>,
     /// a save beside an original was refused (no write access) in this run
     pub writes_refused: bool,
+    /// saves of the job file that changed only its lanes or its number at once
+    pub config_saves: i64,
+    /// the newest try to recover the job in the background (an earlier one ends)
+    pub recovery_try: u64,
 }
 
 pub struct Runtime {
@@ -797,6 +798,8 @@ impl Runtime {
                 node_waits: 0,
                 gone_nodes: Default::default(),
                 writes_refused: false,
+                config_saves: 0,
+                recovery_try: 0,
             }),
             cv: Condvar::new(),
             persist: Mutex::new(()),
@@ -1048,8 +1051,13 @@ impl Service {
                 }
             }
         }
+        let config_only = patch.items.is_none() && patch.top.len() == 1 && patch.top.contains_key("config");
         let next = self.0.o.store.transition(previous.id(), patch).map_err(Fail::from)?;
-        rt.lock().manifest = next.clone();
+        {
+            let mut s = rt.lock();
+            s.manifest = next.clone();
+            s.config_saves += i64::from(config_only);
+        }
         self.queue_snapshot(rt, Self::snapshot_urgent(&previous, &next));
         Ok(next)
     }
@@ -1428,17 +1436,35 @@ impl Service {
                 return Err(service_error("JOB_NOT_PAUSED"));
             }
             if from == Some(JobState::Replacing) && !running {
-                self.resolve_replacement_before_cancel(&rt, id, true)?;
+                // (no longer asked to pause, or the job would pause again as soon as it goes on)
+                let asked = {
+                    let mut s = rt.lock();
+                    (std::mem::take(&mut s.pause_requested), std::mem::take(&mut s.pause_persisted))
+                };
+                if let Err(e) = self.resolve_replacement_before_cancel(&rt, id, true) {
+                    let mut s = rt.lock();
+                    (s.pause_requested, s.pause_persisted) = asked;
+                    return Err(e);
+                }
                 self.emit(&rt, "resumed", vec![]);
                 return Ok(Snap::of(&rt.manifest()));
             }
-            if state != JobState::Paused && running {
+            // (a job a power cut interrupted and whose share is still away is recovered first, then goes
+            // on: started now, the clip it had in hand would be lost)
+            let unrecovered = !running && rt.manifest().items.iter().any(|i| i.state() == ItemState::Processing);
+            if state != JobState::Paused && (running || unrecovered) {
+                // (the try begun at the start may have given up since: a new one takes its place)
+                let retry = if unrecovered { Some(self.next_recovery_try(id)?) } else { None };
                 {
                     let mut s = rt.lock();
                     s.pause_requested = false;
                     s.pause_persisted = false;
                 }
                 Self::wake_paused(&rt);
+                if let Some(now) = retry {
+                    let (service, id) = (self.clone(), id.to_string());
+                    std::thread::spawn(move || super::runtime::retry_recoveries(&service, vec![(id, now)]));
+                }
                 self.emit(&rt, "resumed", vec![]);
                 return Ok(Snap::of(&rt.manifest()));
             }

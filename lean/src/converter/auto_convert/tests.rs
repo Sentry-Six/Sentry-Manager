@@ -246,30 +246,6 @@ fn a_separate_folder_gets_the_h265_clips_an_earlier_version_skipped_once() {
 }
 
 #[test]
-fn a_clip_listed_as_done_whose_original_was_replaced_is_converted_to_the_separate_folder_again() {
-    let d = tempdir().unwrap();
-    let mut c = give_up_config(d.path());
-    c["outputMode"] = json!("separate");
-    c["destinationRoot"] = json!(d.path().join("out"));
-    let out = d.path().join("out/RecentClips");
-    std::fs::create_dir_all(&out).unwrap();
-    let names = ["RecentClips/same.mp4", "RecentClips/replaced.mp4"];
-    for n in ["same.mp4", "replaced.mp4"] {
-        std::fs::write(out.join(n), "converted").unwrap();
-    }
-    // (an earlier version listed the replaced one as done)
-    let files: serde_json::Map<String, Value> = names.iter().map(|n| (n.to_string(), json!([100, 5]))).collect();
-    std::fs::write(d.path().join(format!("index-{}.json", setup_key(&c))), json!({ "v": 2, "refusals": REFUSALS, "copies": 1, "files": files, "gaveUp": {}, "failures": {} }).to_string()).unwrap();
-    let found: Vec<Value> = names.iter().map(|n| clip(n, 100)).collect();
-    let (auto, s) = in_place(d.path(), found.clone(), Default::default(), |o| o.copy_outdated = Some(Arc::new(|_c: &Value, d: &Value| d["relativePath"] == "RecentClips/replaced.mp4")));
-    auto.configure(&shared(json!({ "enabled": true, "config": c }))).unwrap();
-    let root = c["sourceRoot"].as_str().unwrap().to_string();
-    assert_eq!(auto.get_state()["status"]["sources"][&root]["lastNewFiles"], 1);
-    assert_eq!(s.started().len(), 1);
-    assert!(auto.is_known(&c, &found[0]) && !auto.is_known(&c, &found[1]), "the job converts it");
-}
-
-#[test]
 fn an_automatic_job_the_owner_cancelled_stays_cancelled_until_they_start_it_again() {
     let d = tempdir().unwrap();
     let s = Arc::new(FakeService::default());
@@ -1143,6 +1119,12 @@ fn a_pause_from_before_a_job_ended_is_over_once_its_failed_clips_run_again() {
 
 #[test]
 fn a_pause_for_the_devices_lost_to_a_power_cut_is_asked_again() {
+    // (recovered at the start, or not yet: its share was still away)
+    lost_device_pause(true);
+    lost_device_pause(false);
+}
+
+fn lost_device_pause(recovered: bool) {
     const NODE: &str = "node:abcdefabcdef@cpu";
     let d = tempdir().unwrap();
     let s = Arc::new(FakeService::default());
@@ -1154,13 +1136,16 @@ fn a_pause_for_the_devices_lost_to_a_power_cut_is_asked_again() {
     std::fs::write(d.path().join(SETTINGS_FILE), shared(json!({ "enabled": true, "configs": [c.clone()] })).to_string()).unwrap();
     std::fs::write(d.path().join(STATE_FILE), json!({ "pausedForDevicesJobIds": ["job-1"] }).to_string()).unwrap();
     c["autoConvert"] = json!(true);
-    add_job(&s, "job-1", "paused", c);
-    s.set("job-1", |j| j["recovery"] = json!({ "fromState": "encoding", "action": "retry" }));
+    add_job(&s, "job-1", if recovered { "paused" } else { "encoding" }, c);
+    if recovered {
+        s.set("job-1", |j| j["recovery"] = json!({ "fromState": "encoding", "action": "retry" }));
+    }
     let auto = Auto::new(o);
     auto.start();
     assert_eq!(*s.paused.lock().unwrap(), vec!["job-1"]);
     auto.tick();
     assert!(s.resumed.lock().unwrap().is_empty());
+    assert_eq!(auto.read_json(STATE_FILE).unwrap()["pausedForDevicesJobIds"], json!(["job-1"]));
     online.store(true, Ordering::SeqCst);
     auto.tick();
     assert_eq!(*s.resumed.lock().unwrap(), vec!["job-1"]);

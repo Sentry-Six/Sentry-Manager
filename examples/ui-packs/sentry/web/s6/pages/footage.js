@@ -16,7 +16,7 @@ import {
 import { createSelection, longPress, changeScope } from '../selection.js';
 import { open as datepicker } from './datepicker.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
-import { ofOneDay, leftText, crossingHtml, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
+import { ofOneDay, leftText, crossingHtml, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
 const RUNS_ON =
   'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.';
 /** The day a recording's last clip is of (its own day when the end is not known). */
@@ -239,7 +239,7 @@ async function renderPage(el, ctx) {
     }
     const yes = await confirmDialog({
       title: through ? 'Move this day and older?' : 'Move to Recycle Bin?',
-      body: `<p>${preview.recordings ? `${plural(flow.ids.length, 'selected recording')} submitted; ${plural(preview.recordings, 'recording')} move to the Recycle Bin. ` : ''}Protected recordings stay.${flow.continuing && !crossing ? ` ${plural(flow.continuing, 'recording')} that run${flow.continuing === 1 ? 's' : ''} on into the next day stay${flow.continuing === 1 ? 's' : ''}.` : ''}${laterText(flow.later)} You can restore the footage until you empty the bin, or until your cleanup rule does if it is set to.</p>${crossingHtml({ recordings: preview.recordings, crossing: crossing && { ...crossing, can: null } }, through, size)}${can ? `<label><input type="checkbox" name="withCan" ${can.skip ? 'disabled' : ''}> Also delete its CAN data (${Number(can.logs || 0).toLocaleString()} logs)</label><p class="danger">${can.skip ? esc(can.skip) : 'CAN data is permanently deleted now. It does not come back if you restore the footage.'}</p>` : ''}`,
+      body: `<p>${preview.recordings ? `${plural(flow.ids.length, 'selected recording')} submitted; ${plural(preview.recordings, 'recording')} move to the Recycle Bin. ` : ''}Protected recordings stay.${runsOnText({ continuing: flow.continuing, crossing })}${laterText(flow.later)} You can restore the footage until you empty the bin, or until your cleanup rule does if it is set to.</p>${crossingHtml({ recordings: preview.recordings, crossing: crossing && { ...crossing, can: null } }, through, size)}${can ? `<label><input type="checkbox" name="withCan" ${can.skip ? 'disabled' : ''}> Also delete its CAN data (${Number(can.logs || 0).toLocaleString()} logs)</label><p class="danger">${can.skip ? esc(can.skip) : 'CAN data is permanently deleted now. It does not come back if you restore the footage.'}</p>` : ''}`,
       ok: 'Move to Recycle Bin',
       danger: true,
       signal: flow.signal,

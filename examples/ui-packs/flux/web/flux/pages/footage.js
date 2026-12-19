@@ -4,7 +4,7 @@ import { esc, api, state, current, bytes, plural, dayTitle, ago, icon, toast, co
 import { split, seg, wireSeg, drawer, empty, chip } from '../ui.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
-import { ofOneDay, leftText, crossingHtml, crossingChecked, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
+import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
 
 /** A recording's place tag: at the saved place it started and ended at, else from one and/or to one. */
 const placeText = (r) => (r.place ? `at ${r.place}` : r.from && r.to ? `${r.from} → ${r.to}` : r.from ? `from ${r.from}` : r.to ? `to ${r.to}` : '');
@@ -279,7 +279,7 @@ export default {
       const scope = f.category === 'all' ? '' : ` (${f.category} only, as filtered)`;
       const ok = await confirmDialog({
         title: through ? 'Move this day and every older day to the Recycle Bin?' : 'Move this day to the Recycle Bin?',
-        body: `${preview.recordings ? `<p><b>${plural(preview.recordings, 'recording')}</b> · <b>${bytes(preview.bytes)}</b> from ${esc(dayTitle(day))}${through ? ` and older${preview.days > 1 ? ` (${preview.days} days, oldest ${esc(preview.oldest)})` : ''}` : ''}${esc(scope)}.</p>` : ''}${crossingHtml(preview, through, bytes)}<p class="muted">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay.` : ''}${preview.continuing && !preview.crossing ? ` ${plural(preview.continuing, 'recording')} that run${preview.continuing === 1 ? 's' : ''} on into the next day stay${preview.continuing === 1 ? 's' : ''}.` : ''}${laterText(preview.arrivedLater)}</p>${canWithHtml(preview.can || (!preview.recordings && preview.crossing?.can), through)}`,
+        body: `${preview.recordings ? `<p><b>${plural(preview.recordings, 'recording')}</b> · <b>${bytes(preview.bytes)}</b> from ${esc(dayTitle(day))}${through ? ` and older${preview.days > 1 ? ` (${preview.days} days, oldest ${esc(preview.oldest)})` : ''}` : ''}${esc(scope)}.</p>` : ''}${crossingHtml(preview, through, bytes)}<p class="muted">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay.` : ''}${runsOnText(preview)}${laterText(preview.arrivedLater)}</p>${canWithHtml(preview.can || (!preview.recordings && preview.crossing?.can), through)}`,
         ok: through ? 'Move day and older' : 'Move day', danger: true
       });
       if (!ok) return;

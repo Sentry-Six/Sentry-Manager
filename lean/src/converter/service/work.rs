@@ -560,7 +560,7 @@ impl Service {
             // (a separate folder gets its converted clips too, copied as they are: those are
             // queued, and one that is there already from an earlier run is skipped)
             let done = if !replace {
-                (super::already_at_destination(&config, &d.value) && !self.copy_outdated(&config, &d.value)).then_some(super::ALREADY_IN_DESTINATION_RESULT)
+                super::already_at_destination(&config, &d.value).then_some(super::ALREADY_IN_DESTINATION_RESULT)
             } else {
                 let mut found = d.value.clone();
                 found["ino"] = json!(d.ino);
@@ -923,11 +923,7 @@ impl Service {
                 };
                 let r = match outcome {
                     Ok(()) => Ok(()),
-                    Err(e) => {
-                        let r = self.fail_item(rt, item["id"].as_str().unwrap(), &e);
-                        self.put_older_copy_back(rt, &item);
-                        r
-                    }
+                    Err(e) => self.fail_item(rt, item["id"].as_str().unwrap(), &e),
                 };
                 self.finish_item(rt, item["id"].as_str().unwrap());
                 r?;
@@ -1128,44 +1124,6 @@ impl Service {
         Ok((staged.staged_source.clone(), if own.paths.is_empty() { None } else { Some(own) }, Some(authority)))
     }
 
-    /// The app's copy in the separate folder was made from another file than the original is now
-    /// (separate_copies.rs): it is made again.
-    pub fn copy_outdated(&self, config: &Value, item: &Value) -> bool {
-        config["outputMode"] == "separate" && self.0.o.separate_copies.as_ref().is_some_and(|c| c.outdated(&output_path(config, item), item["sourceBytes"].as_u64()))
-    }
-
-    /// The outdated copy moves aside just before the new one is saved (its content is ready by
-    /// then: the encode is verified, or it is the original's own).
-    fn set_older_copy_aside(&self, rt: &Runtime, item: &Value, destination: &str) -> SResult<()> {
-        let Some(copies) = &self.0.o.separate_copies else { return Ok(()) };
-        match copies.set_aside(destination, item["sourceBytes"].as_u64()) {
-            Ok(true) => {
-                super::log_line(format!("[CONVERTER] The original of {:?} was replaced by another file: its copy is made again", item["relativePath"].as_str().unwrap_or("")));
-                Ok(())
-            }
-            Ok(false) => Ok(()),
-            Err(e) => Err(self.publication_error(rt, Fail::from(CError::from(e)), destination)),
-        }
-    }
-
-    /// The new copy of this clip was not saved: the older one is put back (not while a part of
-    /// the new one is still there: the recovery finishes or removes that first).
-    fn put_older_copy_back(&self, rt: &Runtime, item: &Value) {
-        let Some(copies) = &self.0.o.separate_copies else { return };
-        let partial = Self::ownership_for(rt, item["id"].as_str().unwrap_or("")).is_some_and(|o| o.paths.contains_key("destinationPartial"));
-        let m = rt.manifest();
-        if m.config()["outputMode"] == "separate" && !partial && !rt.lock().recovery_required {
-            copies.put_back(&output_path(m.config(), item));
-        }
-    }
-
-    /// A copy was saved in the separate folder: recorded, and the older one set aside goes.
-    pub fn copy_saved(&self, destination: &str, source_bytes: u64, size: u64, sha256: Option<&str>) {
-        if let Some(copies) = &self.0.o.separate_copies {
-            copies.done(destination, source_bytes, size, sha256);
-        }
-    }
-
     /// A separate-folder run's file that an earlier run put at its destination: nothing to do.
     fn skip_already_there(&self, rt: &Arc<Runtime>, id: &str) -> SResult<()> {
         self.skip_as(rt, id, super::ALREADY_IN_DESTINATION_RESULT)
@@ -1221,14 +1179,13 @@ impl Service {
             self.item_patch(rt, &id, vec![("state", Some(ItemState::Skipped.into())), ("resultCode", Some(json!(codes.0))), ("eligibleVideo", Some(json!(false)))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
             return Ok(());
         }
-        if super::already_at_destination(m.config(), item_v) && !self.copy_outdated(m.config(), item_v) {
+        if super::already_at_destination(m.config(), item_v) {
             return self.skip_already_there(rt, &id);
         }
         // (a share that stops answering is waited for, as a clip's conversion does)
         self.wait_for_source(rt, &id, &item.s("sourcePath"))?;
         let destination = output_path(m.config(), item_v);
         self.acquire_commit(rt, &id)?;
-        self.retry_transaction(rt, &id, &destination, m.config()["destinationRoot"].as_str().unwrap_or(""), || self.set_older_copy_aside(rt, item_v, &destination))?;
         self.item_patch(rt, &id, vec![("state", Some(ItemState::Processing.into())), ("eligibleVideo", Some(json!(false)))], vec![("state", JobState::Copying.into()), ("activeItemId", json!(id))])?;
         let config = m.config().clone();
         let result = self.retry_transaction(rt, &id, &destination, config["destinationRoot"].as_str().unwrap_or(""), || {
@@ -1250,7 +1207,6 @@ impl Service {
                 None => return Err(e),
             },
         };
-        self.copy_saved(&destination, result.output_bytes, result.output_bytes, result.owned_artifacts.get("destinationPartial").and_then(|a| a.sha256.as_deref()));
         let own = Own::from_typed(&result.owned_paths, &result.owned_artifacts);
         let cleanup = self.cleanup_ownership(rt, &id, Some(&own), None, false);
         let completed: Changes = vec![
@@ -1329,8 +1285,7 @@ impl Service {
         let signal = rt.signal();
         let mut timing = Timing::new();
         let separate = rt.manifest().config()["outputMode"] != "replace";
-        let there = super::already_at_destination(rt.manifest().config(), &item.v);
-        if there && !self.copy_outdated(rt.manifest().config(), &item.v) {
+        if super::already_at_destination(rt.manifest().config(), &item.v) {
             return self.skip_already_there(rt, &id);
         }
         let source_path = item.s("sourcePath");
@@ -1359,13 +1314,6 @@ impl Service {
             }
             // (copied as it is, or the separate folder would miss it without a word)
             if separate {
-                // (the original was converted itself since: the copy made from it before that stays)
-                if there {
-                    if let Some(copies) = &self.0.o.separate_copies {
-                        copies.still_good(&output_path(rt.manifest().config(), &item.v), item.n("sourceBytes"));
-                    }
-                    return self.skip_already_there(rt, &id);
-                }
                 return self.process_asset(rt, &item.v, ("already-converted", "copied"));
             }
             self.item_patch(rt, &id, vec![("state", Some(ItemState::Skipped.into())), ("eligibleVideo", Some(json!(false))), ("resultCode", Some(json!("already-converted")))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
@@ -1822,9 +1770,6 @@ impl Service {
         let signal = rt.signal();
         let outside = self.persistence(rt, &id, true);
         let common = self.persistence(rt, &id, false);
-        if !replace {
-            self.set_older_copy_aside(rt, &item.v, destination)?;
-        }
         let prepared = {
             let mut op = self.op(rt, &id, &signal, &outside);
             op.publication_artifact = Some(artifact.clone());
@@ -1896,9 +1841,6 @@ impl Service {
                 }
             },
         };
-        if !replace {
-            self.copy_saved(destination, item.n("sourceBytes"), artifact.size, Some(&artifact.sha256));
-        }
         let memory = Self::ownership_for(rt, &id).unwrap_or_default();
         let mut leftover = Own::default();
         for k in ["stagedSource", "encodedCandidate"] {

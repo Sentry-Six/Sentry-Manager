@@ -29,7 +29,7 @@ test('a day is selected without the drive that runs on into the next day', async
 });
 
 test('the minutes past midnight are asked about, with their count, and only moved when ticked', async () => {
-  const { crossingHtml, movingText } = await load();
+  const { crossingHtml, movingText, runsOnText } = await load();
   assert.equal(crossingHtml({ recordings: 2 }, false, size), '');
   const crossing = { recordings: 1, minutes: 3, bytes: 12, can: { logs: 9 } };
   const also = crossingHtml({ recordings: 2, can: { logs: 4 }, crossing }, false, size);
@@ -39,8 +39,14 @@ test('the minutes past midnight are asked about, with their count, and only move
   assert.match(crossingHtml({ recordings: 0, crossing }, true, size), / checked> Move the 3 minutes/);
   assert.equal(movingText({ recordings: 2, bytes: 5 }, size), '2 recordings (5 B)');
   assert.equal(movingText({ recordings: 0, bytes: 0, crossing }, size), '3 minutes (12 B) of 1 drive past midnight');
+  // what stays is said too, without the drives the box is about
+  assert.equal(runsOnText({ continuing: 1 }), ' 1 recording that runs on into the next day stays.');
+  assert.equal(runsOnText({ continuing: 1, crossing }), '');
+  assert.equal(runsOnText({ continuing: 3, crossing: { ...crossing, staying: 2 } }), ' 2 recordings that run on into the next day stay.');
+  assert.equal(runsOnText({}), '');
   for (const f of FOOTAGE) {
     assert.match(read(f), /crossingHtml\(/, f);
+    assert.match(read(f), /runsOnText\(/, f);
     assert.match(read(f), /crossing: (true|'only')/, f);
   }
 });

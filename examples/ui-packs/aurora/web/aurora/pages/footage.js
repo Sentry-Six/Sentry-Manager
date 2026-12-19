@@ -8,7 +8,7 @@ import {
 } from '../core.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
-import { ofOneDay, leftText, crossingHtml, crossingChecked, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
+import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
 
 // "Also delete its CAN data" in a footage delete confirmation: shown only when a CAN Bridge key is
 // mapped to the car (can: the server's count, null otherwise), unticked; those logs go for good, now
@@ -360,7 +360,7 @@ export default {
       if (!(await confirmDialog({
         title: through ? 'Delete through this date?' : 'Delete this day?',
         body: `${pre.recordings ? `<p>${plural(pre.recordings, 'recording')} from ${what}${category === 'all' ? '' : ` (${esc(category)} only)`}, ${esc(bytes(pre.bytes))}${through && pre.days > 1 ? ` over ${plural(pre.days, 'day')}` : ''}, move to the Recycle Bin.</p>` : ''}${crossingHtml(pre, through, bytes)}
-          <p class="muted">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${pre.protected ? ` ${plural(pre.protected, 'protected recording')} stay${pre.protected === 1 ? 's' : ''}.` : ''}${pre.continuing && !pre.crossing ? ` ${plural(pre.continuing, 'recording')} that run${pre.continuing === 1 ? 's' : ''} on into the next day stay${pre.continuing === 1 ? 's' : ''}.` : ''}${laterText(pre.arrivedLater)}</p>${canWithHtml(pre.can || (!pre.recordings && pre.crossing?.can), through)}`,
+          <p class="muted">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${pre.protected ? ` ${plural(pre.protected, 'protected recording')} stay${pre.protected === 1 ? 's' : ''}.` : ''}${runsOnText(pre)}${laterText(pre.arrivedLater)}</p>${canWithHtml(pre.can || (!pre.recordings && pre.crossing?.can), through)}`,
         ok: through ? 'Delete through this date' : 'Delete this day',
         danger: true
       }))) return;

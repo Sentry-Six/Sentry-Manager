@@ -1499,9 +1499,17 @@ mod tests {
         assert!(too_many(&a), "{a:?}");
         assert_eq!(*warnings.lock().unwrap(), vec!["Device port: 256 connections open in all; answering 503 to 127.0.0.20".to_string()]);
         drop(held);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let mut s = upload_from([127, 0, 0, 20], addr, 2, b"ok", None).await;
-        let a = answer(&mut s).await;
+        // (the test's clock does not wait for the real sockets: asked until their end has been seen)
+        let mut a = String::new();
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(10));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut s = upload_from([127, 0, 0, 20], addr, 2, b"ok", None).await;
+            a = answer(&mut s).await;
+            if !too_many(&a) {
+                break;
+            }
+        }
         assert!(a.starts_with("HTTP/1.1 200"), "slots given back: {a:?}");
         let _ = std::fs::remove_dir_all(dir);
     }

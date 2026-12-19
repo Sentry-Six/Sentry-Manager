@@ -37,6 +37,13 @@ export function crossingHtml(preview, through, bytes, { box = 'check', note = 'm
 }
 export const crossingChecked = () => Boolean(document.querySelector('[data-crossing]')?.checked);
 
+/** The recordings that stay because they run on into the next day, as a sentence ('' for none). The
+ *  drives crossingHtml asks about are not among them: an event that runs past midnight is. */
+export function runsOnText(preview) {
+  const left = (preview.crossing ? preview.crossing.staying : preview.continuing) || 0;
+  return left ? ` ${n(left, 'recording')} that run${left === 1 ? 's' : ''} on into the next day stay${left === 1 ? 's' : ''}.` : '';
+}
+
 /** What is being moved, for the message after it: "3 recordings (2 GB) and 4 minutes of …". */
 export function movingText(out, bytes) {
   const c = out.crossing;

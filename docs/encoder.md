@@ -88,13 +88,7 @@ the vehicles, with *Remove*.
   vehicle's share). A vehicle whose folder is read-only for this server can
   only be converted this way: replacing its originals is refused at the
   start. Run it again and the clips already at the
-  destination are skipped. When an original was since replaced by another
-  file of the same name (with another size), its copy is made again, in
-  automatic conversion too: the old copy is set aside as
-  `<name>.older-copy` and only removed once the new one is verified and
-  saved; if that fails, it is put back. Only a copy the app made itself and
-  nobody changed since is replaced. Any other file there is never
-  overwritten.
+  destination are skipped; nothing there is ever overwritten.
 - **Time remaining covers every clip.** The scan finds the whole archive
   (up to 50,000 clips per job) while the first clips convert; until it
   reaches the end, Discovered shows a `+` and the time remaining reads

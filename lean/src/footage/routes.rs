@@ -613,7 +613,8 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
 /// asked for: told as `arrivedLater`.
 /// `crossing` asks about the drives that run past midnight into or out of the days asked for: a
 /// preview then counts their clips of those days, and a move takes those clips too ("only": nothing
-/// else); the rest of such a drive stays, as a drive of its own.
+/// else); the rest of such a drive stays, as a drive of its own. Those of `continuing` that are not
+/// among these drives (an event's folder) are its `staying`, when there are any.
 fn trash_days(app: &Arc<App>, who: &Caller, id: &str, b: &Value) -> Option<Res<Reply>> {
     let v = tri!(vehicle_or_404(app, id));
     let day = if js::truthy(b.get("day")) { js::string(&b["day"]) } else { String::new() };
@@ -670,6 +671,10 @@ fn trash_days(app: &Arc<App>, who: &Caller, id: &str, b: &Value) -> Option<Res<R
         let bytes: u64 = st.as_ref().map_or(0, |s| s.recordings.iter().map(part_bytes).sum());
         // (a clip is a minute)
         let mut c = json!({ "recordings": parts.len(), "minutes": stamps.len(), "bytes": bytes });
+        let staying = continuing.iter().filter(|r| !parts.contains_key(&r.id)).count();
+        if staying > 0 {
+            c["staying"] = json!(staying);
+        }
         // the CAN logs that would go with everything, these clips included
         if b.get("preview") == Some(&Value::Bool(true)) {
             let all: Vec<String> = rels.iter().chain(parts.values().flatten()).cloned().collect();
@@ -864,6 +869,28 @@ mod tests {
         assert_eq!(item.start_at.as_deref(), Some("2026-06-02 00:00:00"));
         bin::restore(&f.app, &item.id).unwrap();
         assert!(all[..5].iter().all(|n| at(n).exists()));
+    }
+
+    #[test]
+    fn an_event_past_midnight_is_told_to_stay_beside_the_minutes_of_a_drive() {
+        let f = crate::footage::testing::on_core("routes-midnight-event");
+        let cam = f.dir.join("footage/car/TeslaCam");
+        for rel in [
+            "RecentClips/2026-06-01_23-59-00-front.mp4",
+            "RecentClips/2026-06-02_00-00-00-front.mp4",
+            "SentryClips/2026-06-02_00-04-00/2026-06-01_23-55-00-front.mp4",
+            "SentryClips/2026-06-02_00-04-00/2026-06-02_00-04-00-front.mp4",
+        ] {
+            std::fs::create_dir_all(cam.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(cam.join(rel), b"clip").unwrap();
+        }
+        f.app.scan_now("car", false).unwrap();
+        let who = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        let p = match handle(&f.app, &who, "POST", &["vehicles", "car", "trash-days"], &HashMap::new(), Some(&json!({ "day": "2026-06-01", "preview": true, "crossing": true }))).unwrap().unwrap() {
+            Reply::Json(v) => v,
+            _ => panic!("not JSON"),
+        };
+        assert_eq!((&p["continuing"], &p["crossing"]), (&json!(2), &json!({ "recordings": 1, "minutes": 1, "bytes": 4, "staying": 1 })));
     }
 
     #[test]

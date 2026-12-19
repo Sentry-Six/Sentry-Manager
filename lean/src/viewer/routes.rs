@@ -466,7 +466,7 @@ impl Viewer {
         }
         let recs = self.ctx.recordings(&v.id).unwrap_or_default();
         // (the hour repeated when the clocks go back: its second pass after its first)
-        let later = self.ctx.files(&v.id).map(|f| super::clock_back::later(&f)).unwrap_or_default();
+        let later = self.ctx.files(&v.id).map(|f| super::clock_back::later(&f, &v.timezone)).unwrap_or_default();
         let clips = drives::clips_of(&recs, &later);
         let by_day = std::cell::RefCell::new(HashMap::<String, HashMap<String, Stats>>::new());
         let read_day = |day: &str| {

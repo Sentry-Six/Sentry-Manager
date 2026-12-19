@@ -117,32 +117,6 @@ fn active_job(service: &Service, manual_only: bool) -> Option<Value> {
     })
 }
 
-/// Once: the copies earlier versions made in a separate folder, from the job records (the newest
-/// job first), so one whose original was replaced since is made again too.
-pub(super) fn remember_earlier_copies(service: &Service, copies: &super::separate_copies::SeparateCopies, jobs: &[Arc<Value>]) {
-    if copies.seeded() {
-        return;
-    }
-    let mut list: Vec<&Arc<Value>> = jobs.iter().filter(|j| j["config"]["outputMode"] == "separate").collect();
-    list.sort_by_key(|j| std::cmp::Reverse(j["updatedAt"].as_i64().unwrap_or(0)));
-    for id in list.iter().filter_map(|j| j["id"].as_str()) {
-        if service.0.shutting_down.load(Ordering::SeqCst) {
-            return;
-        }
-        let Ok(Some(m)) = service.0.o.store.load(id) else { continue };
-        for item in m.items.iter().filter(|i| i.state() == super::jobstore::states::ItemState::Completed) {
-            let v = item.value();
-            if v["kind"] != "video" || !v["outputPath"].is_string() {
-                continue;
-            }
-            if let (Some(source), Some(size)) = (v["sourceBytes"].as_u64(), v["outputBytes"].as_u64().filter(|n| *n > 0)) {
-                copies.seed(&super::service::output_path(m.config(), &v), source, size);
-            }
-        }
-    }
-    copies.seeding_done();
-}
-
 impl Converter {
     pub fn open(o: RuntimeOptions) -> CResult<Converter> {
         if !o.data_path.is_absolute() || !o.temp_path.is_absolute() {
@@ -190,7 +164,6 @@ impl Converter {
         converted_index.load();
         let mut so = Options::new(store.clone(), staging.clone(), tools);
         so.converted_index = Some(converted_index.clone());
-        so.separate_copies = Some(Arc::new(super::separate_copies::SeparateCopies::new(o.data_path.join("converter-index").join("separate-copies.jsonl"))));
         so.originals_bin = o.originals_bin.clone();
         let d2 = devices.clone();
         so.resolve_device = Some(Arc::new(move |id: &str| d2.resolve_device(id)));
@@ -266,8 +239,6 @@ impl Converter {
             Some(j) => json!({ "why": "busy", "sourceRoot": j["config"]["sourceRoot"], "state": j["state"] }),
             None => json!({ "why": "busy" }),
         }));
-        let s6 = service.clone();
-        ao.copy_outdated = Some(Arc::new(move |c: &Value, d: &Value| s6.copy_outdated(c, d)));
         ao.devices = Some(auto_devices(devices.clone()));
         let h3 = held.clone();
         ao.hold_discovered = Some(Arc::new(move |c: &Value, d: &Value| h3(c, d)));
@@ -336,8 +307,9 @@ impl Converter {
                     eprintln!("[CONVERTER] The interrupted job {id} could not be recovered yet ({code}); it is tried again");
                     // (the job file as it was left: once anything changes it, a Resume, Cancel or
                     // Discard by the user, it is no longer this thread's to recover)
-                    let revision = self.store.load(&id).ok().flatten().map(|m| m.revision());
-                    retry.push((id, revision));
+                    if let Ok(now) = self.service.next_recovery_try(&id) {
+                        retry.push((id, now));
+                    }
                 }
             }
         }
@@ -353,12 +325,6 @@ impl Converter {
                 let _ = service.continue_recovery(&id);
             }
             retry_recoveries(&service, retry);
-        });
-        let (service, jobs) = (self.service.clone(), summaries.clone());
-        std::thread::spawn(move || {
-            if let Some(copies) = service.0.o.separate_copies.clone() {
-                remember_earlier_copies(&service, &copies, &jobs);
-            }
         });
         sweep_empty_snapshot_folders(&self.service, &self.bench, &self.temp_path);
         self.sweep_leftover_snapshot_folders(&summaries);
@@ -673,7 +639,6 @@ impl Converter {
         so.staging = staging;
         // (the benchmark converts temporary copies: never in the index)
         so.converted_index = None;
-        so.separate_copies = None;
         so.skip_discovered = None;
         if let Some(d) = device.cloned() {
             // the GPU under test and no other
@@ -859,9 +824,10 @@ pub(crate) fn auto_devices(d: Arc<super::devices::Registry>) -> Arc<dyn Fn() -> 
 
 /// The interrupted jobs start() could not recover, tried again with a growing wait until each is
 /// recovered and resumed, or the converter stops. Only a job whose paths cannot be inspected yet (a
-/// share still reconnecting) is tried again; any other refusal is final and the job waits for the
-/// user (Resume, Cancel or Discard), as it is.
-fn retry_recoveries(service: &Service, mut ids: Vec<(String, Option<i64>)>) {
+/// share still reconnecting) or whose file cannot be read or written now (a full drive) is tried
+/// again; any other refusal is final and the job waits for the user (Resume, Cancel or Discard), as
+/// it is. A Resume of a job not recovered yet starts this again for it.
+pub(in crate::converter) fn retry_recoveries(service: &Service, mut ids: Vec<(String, (i64, u64))>) {
     let mut delay = service.0.o.backoff_initial_ms.saturating_mul(5).max(1);
     let max = service.0.o.backoff_max_ms.saturating_mul(10).max(delay);
     while !ids.is_empty() {
@@ -873,31 +839,30 @@ fn retry_recoveries(service: &Service, mut ids: Vec<(String, Option<i64>)>) {
             std::thread::sleep(std::time::Duration::from_millis(delay.min(100)));
         }
         let mut still = Vec::new();
-        for (id, revision) in ids {
+        for (id, taken) in ids {
             if service.0.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
-            // only the job as start() left it: not one the user has resumed, paused, cancelled or
-            // discarded meanwhile (its recovery is theirs then)
-            let left = match service.0.o.store.load(&id) {
-                Ok(Some(m)) => revision.is_some_and(|r| r == m.revision()) && ACTIVE_RECOVERY_STATES.contains(&m.state().as_str()),
-                Ok(None) => false,
-                // (the job file not readable now: tried again later)
-                Err(_) => {
-                    still.push((id, revision));
+            // only the job as it was taken on: not one cancelled, discarded or recovered meanwhile, or
+            // that a newer try has (a change of its lanes or number at once does not count)
+            match service.recovery_still_due(&id, taken) {
+                Some(true) => {}
+                Some(false) => {
+                    eprintln!("[CONVERTER] The interrupted job {id} changed or was resumed since; this try to recover it ends");
                     continue;
                 }
-            };
-            if !left {
-                eprintln!("[CONVERTER] The interrupted job {id} changed since the restart; it is no longer tried again");
-                continue;
+                // (the job file not readable now: tried again later)
+                None => {
+                    still.push((id, taken));
+                    continue;
+                }
             }
             match service.recover_snap(&id, true) {
                 Ok(_) => {
                     eprintln!("[CONVERTER] The interrupted job {id} is recovered and carries on");
                     let _ = service.continue_recovery(&id);
                 }
-                Err(e) if e.code.as_deref() == Some("INSPECTION_FAILED") => still.push((id, revision)),
+                Err(e) if ["INSPECTION_FAILED", "MANIFEST_READ_FAILED", "MANIFEST_WRITE_FAILED"].iter().any(|c| e.is(c)) => still.push((id, taken)),
                 Err(e) => eprintln!("[CONVERTER] The interrupted job {id} could not be recovered ({}); it waits for Resume, Cancel or Discard", e.code.as_deref().unwrap_or("RECOVERY_FAILED")),
             }
         }

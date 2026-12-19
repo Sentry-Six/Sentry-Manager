@@ -313,8 +313,6 @@ pub struct AutoOptions {
     pub moved_folders: Option<MovedFolders>,
     /// whether a clip is H.265 or AV1 already (None: not known now)
     pub already_converted: Arc<dyn Fn(&Value) -> Option<bool> + Send + Sync>,
-    /// (config, clip): its copy in the separate folder was made from another file than the original is now
-    pub copy_outdated: Option<Arc<dyn Fn(&Value, &Value) -> bool + Send + Sync>>,
 }
 
 pub type MovedFolders = Arc<dyn Fn(&dyn Fn(&str, &str) -> bool) + Send + Sync>;
@@ -353,7 +351,6 @@ impl AutoOptions {
             read_only: None,
             moved_folders: None,
             already_converted: Arc::new(already_converted),
-            copy_outdated: None,
         }
     }
 }
@@ -585,7 +582,6 @@ impl Auto {
     /// Whether the index of `key` settles this clip. One given up because its folder could not
     /// be written is tried again once it can be.
     fn known(&self, key: &str, d: &Value, config: &Value) -> bool {
-        let mut listed = false;
         let refused = {
             let s = self.lock();
             let Some(ix) = s.indexes.get(key) else { return false };
@@ -593,19 +589,11 @@ impl Auto {
                 return false;
             }
             let rel = d["relativePath"].as_str().unwrap_or("");
-            listed |= ix.files.contains_key(rel) && !ix.stopped.contains_key(rel);
             let why = if ix.files.contains_key(rel) { None } else { ix.gave_up.get(rel).and_then(|g| g.get(3)).and_then(Value::as_str) };
             why == Some(READ_ONLY_RESULT)
         };
         // (looked at outside the lock: it may be on a share)
-        if listed && self.outdated(config, d) {
-            return false;
-        }
         !refused || Self::folder_refuses(d)
-    }
-
-    fn outdated(&self, config: &Value, d: &Value) -> bool {
-        config["outputMode"] == "separate" && self.o.copy_outdated.as_ref().is_some_and(|f| f(config, d))
     }
 
     /// The clip's folder may not be written by this server now.
@@ -676,7 +664,7 @@ impl Auto {
                 }
                 return true;
             }
-            if Self::destination_exists(config, &d) && !self.outdated(config, &d) {
+            if Self::destination_exists(config, &d) {
                 if let Some(ix) = self.lock().indexes.get_mut(&key) {
                     Self::remember(ix, d["relativePath"].as_str().unwrap_or(""), d["sourceBytes"].clone(), d["mtimeMs"].clone());
                 }
@@ -1567,12 +1555,13 @@ impl Auto {
                     continue;
                 }
                 self.load_index(&running["config"]);
-                let is_paused = running["state"] == "paused" && !of_owner.contains(&running["id"]);
+                let theirs = of_owner.contains(&running["id"]);
                 let root = running["config"]["sourceRoot"].as_str().unwrap().to_string();
                 self.lock().status["active"][&root] = json!({
                     "jobId": running["id"], "lanes": running["config"].get("lanes").cloned().unwrap_or(Value::Null),
-                    "pausedForWindow": is_paused && paused.contains(&running["id"]),
-                    "pausedForDevices": is_paused && for_devices.contains(&running["id"])
+                    "pausedForWindow": !theirs && running["state"] == "paused" && paused.contains(&running["id"]),
+                    // (also one not paused yet: its pause is asked again below)
+                    "pausedForDevices": !theirs && for_devices.contains(&running["id"])
                 });
             }
             self.changed();

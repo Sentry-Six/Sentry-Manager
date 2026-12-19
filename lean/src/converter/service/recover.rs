@@ -99,6 +99,43 @@ impl Service {
         })
     }
 
+    /// The job file's revision without the saves of only its lanes or its number at once (those
+    /// leave its recovery as it is), and the job's state.
+    fn recovery_revision(&self, rt: &Runtime, id: &str) -> Result<Option<(i64, JobState)>, CError> {
+        // (no save between the file and its count)
+        let _chain = rt.persist.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(m) = self.0.o.store.load(id)? else { return Ok(None) };
+        let saves = rt.lock().config_saves;
+        Ok(Some((m.revision() - saves, m.state())))
+    }
+
+    /// A new try to recover an interrupted job in the background (retry_recoveries), in place of an
+    /// earlier one: the revision it takes the job on at, and its number.
+    pub fn next_recovery_try(&self, id: &str) -> SResult<(i64, u64)> {
+        let rt = self.ensure_runtime(id)?;
+        let (revision, _) = self.recovery_revision(&rt, id).map_err(Fail::from)?.ok_or_else(|| service_error("JOB_NOT_FOUND"))?;
+        let mut s = rt.lock();
+        s.recovery_try += 1;
+        Ok((revision, s.recovery_try))
+    }
+
+    /// Whether the job is still as this try took it on; None when its file cannot be read now.
+    pub fn recovery_still_due(&self, id: &str, (revision, number): (i64, u64)) -> Option<bool> {
+        let rt = match self.ensure_runtime(id) {
+            Ok(rt) => rt,
+            Err(e) => return if e.is("JOB_NOT_FOUND") { Some(false) } else { None },
+        };
+        let newest = rt.lock().recovery_try;
+        if newest != number {
+            return Some(false);
+        }
+        match self.recovery_revision(&rt, id) {
+            Ok(Some((now, state))) => Some(now == revision && super::super::runtime::ACTIVE_RECOVERY_STATES.contains(&state.as_str())),
+            Ok(None) => Some(false),
+            Err(_) => None,
+        }
+    }
+
     /// continueRecovery(id)
     pub fn continue_recovery(&self, id: &str) -> SResult<()> {
         let rt = self.ensure_runtime(id)?;
@@ -450,7 +487,6 @@ impl Service {
                     let cleanup = self.cleanup_ownership(rt, &item_id, Some(&ro), None, false);
                     (r.final_path.clone(), r.output_bytes, if cleanup.cleaned { Own::default() } else { ro }, if cleanup.cleaned { vec![] } else if cleanup.pending.is_empty() { r.cleanup_pending.clone() } else { cleanup.pending })
                 };
-                self.copy_saved(&destination, bytes, bytes, None);
                 let completed = merge(&item, &vec![
                     ("state", Some(ItemState::Completed.into())),
                     ("eligibleVideo", Some(json!(false))),
@@ -486,13 +522,12 @@ impl Service {
             let own = Own { paths: obj(Some(&item_or_job("ownedPaths"))), arts: obj(Some(&item_or_job("ownedArtifacts"))), publication: None };
             let mut op = Op { job_id: id.into(), item_id: item_id.clone(), cancel: Some(&signal), persist: Some(&persist), ..Default::default() };
             op.action = Some(action.clone());
-            op.destination = Some(destination.clone());
+            op.destination = Some(destination);
             op.publication_artifact = publication.as_ref().and_then(|p| serde_json::from_value(p.clone()).ok());
             op.owned_paths = own.paths_typed();
             op.owned_artifacts = own.arts_typed();
             let r = self.0.o.staging.recover_copy(&op).map_err(Fail::from)?;
             let size = publication.as_ref().and_then(|p| p["size"].as_u64()).unwrap_or(0);
-            self.copy_saved(&destination, item["sourceBytes"].as_u64().unwrap_or(0), size, publication.as_ref().and_then(|p| p["sha256"].as_str()));
             complete_recovered(r.final_path.as_deref().unwrap_or(""), size, Own::from_typed(&r.owned_paths, &r.owned_artifacts), r.cleanup_pending.clone())?;
         } else if from == JobState::Replacing {
             let expected = authority_of(item.get("expectedSource"));

@@ -249,7 +249,8 @@ fn share_overlap(list: &[Vehicle], source: &Value, ignore: Option<&str>, names: 
 /// The setting with where each removed vehicle's footage was: { id: where_of }.
 const REMOVED: &str = "removed-vehicles";
 /// The setting with what was taken over from a removed share under another name or folder:
-/// [[removed id, its where_of, the vehicle's id], ...] (take_protection `missed`).
+/// [[removed id, its where_of, the vehicle's id], ...] (take_protection `missed`), and what a removed
+/// vehicle left to one on the same share (remove).
 const TAKEN: &str = "removed-vehicles-taken";
 
 /// `rel` without the folders `off` ("" or lower-case folders ending with "/") it starts with, in
@@ -567,10 +568,7 @@ impl Vehicles {
     fn take_protection(&self, id: &str, source: &Value, names: &Names, missed: bool) -> DbResult<bool> {
         let db = self.ctx.db();
         let footage = where_of(source);
-        let mut taken = match db.get(TAKEN)? {
-            Some(Value::Array(a)) => a,
-            _ => Vec::new(),
-        };
+        let mut taken = self.taken()?;
         let mut any = false;
         for (old, at) in self.removed_places()? {
             let pair = json!([old, at, id]);
@@ -593,6 +591,13 @@ impl Vehicles {
             }
         }
         Ok(any)
+    }
+
+    fn taken(&self) -> DbResult<Vec<Value>> {
+        Ok(match self.ctx.db().get(TAKEN)? {
+            Some(Value::Array(a)) => a,
+            _ => Vec::new(),
+        })
     }
 
     /// take_protection of what was missed, for the vehicles there are: those that got any.
@@ -670,16 +675,18 @@ impl Vehicles {
     /// What `gone` protects is kept by each vehicle on the same share (see `sharing`) as its own,
     /// before `gone` leaves that share: removed, or set to another. Until then they only borrow it.
     /// (The share's folders are written as the vehicle's settings have them: a scan finds the
-    /// files when the letters' case differs, inventory::moved_protection.)
-    fn leave_protection(&self, known: &[Vehicle], gone: &Vehicle) -> DbResult<()> {
+    /// files when the letters' case differs, inventory::moved_protection.) The vehicles it was left to.
+    fn leave_protection(&self, known: &[Vehicle], gone: &Vehicle) -> DbResult<Vec<String>> {
         let db = self.ctx.db();
+        let mut left = Vec::new();
         let names = self.known_names();
         for other in known.iter().filter(|o| o.id != gone.id) {
             let Some((off, on)) = shares_meet(&other.source, &gone.source, &names) else { continue };
             let rels: Vec<String> = db.protected_set(&gone.id)?.iter().filter_map(|rel| below(rel, &off).map(|rest| format!("{on}{rest}"))).collect();
             db.set_protected(&other.id, &rels, true)?;
+            left.push(other.id.clone());
         }
-        Ok(())
+        Ok(left)
     }
 
     /// Forget a vehicle. Its footage is never touched.
@@ -692,7 +699,18 @@ impl Vehicles {
             return Err(Fail::new(404, "No such vehicle."));
         };
         // (not kept: the vehicle stays, or cleanup of the other would take them)
-        self.leave_protection(&known, gone)?;
+        let left = self.leave_protection(&known, gone)?;
+        // (they have it now: what is released there later is not protected again, take_missed)
+        if !left.is_empty() {
+            let mut taken = self.taken()?;
+            for other in left {
+                let pair = json!([id, where_of(&gone.source), other]);
+                if !taken.contains(&pair) {
+                    taken.push(pair);
+                }
+            }
+            self.ctx.db().set(TAKEN, &Value::Array(taken))?;
+        }
         // (whose footage its protected clips are: for take_protection)
         let mut removed = match self.ctx.db().get(REMOVED)? {
             Some(Value::Object(m)) => m,
@@ -1358,6 +1376,10 @@ mod tests {
         m.update("van", &json!({ "source": { "share": "//192.168.1.5/cam/van", "username": "u", "password": "new" } })).unwrap();
         m.remove("car").unwrap();
         assert_eq!(db.protected_set("van").unwrap(), HashSet::from(["TeslaCam/a.mp4".to_string()]));
+        // released there since: not protected again by a later look
+        db.set_protected("van", &["TeslaCam/a.mp4".to_string()], false).unwrap();
+        assert!(m.find_same_servers().is_empty());
+        assert!(db.protected_set("van").unwrap().is_empty());
         m.stop_all();
     }
 

@@ -434,6 +434,11 @@ pub fn undated_key(vid: &str) -> String {
     format!("bin-undated:{vid}")
 }
 
+/// An item's newest clip, by its name.
+fn newest_clip(item: &super::mdb::BinItem) -> Option<f64> {
+    item.files.iter().filter_map(|f| crate::footage::ts_from(super::inventory::basename(&f.rel))).map(crate::footage::key_seconds).max().map(|s| s as f64 * 1000.0)
+}
+
 /// Whether an item's date cannot be when it was moved to the bin: before any version did that,
 /// more than a day ahead, or more than two days before its own newest clip (the server's clock was
 /// wrong; a car's that ran ahead looks the same, and only makes its days count from later).
@@ -441,12 +446,14 @@ pub(super) fn wrong_date(item: &super::mdb::BinItem, now_ms: f64) -> bool {
     let at = item.trashed_at;
     at < FIRST_BIN_MS
         || at > now_ms + DAY_MS
-        || item.files.iter().filter_map(|f| crate::footage::ts_from(super::inventory::basename(&f.rel))).map(crate::footage::key_seconds).max().is_some_and(|newest| at + 2.0 * DAY_MS < newest as f64 * 1000.0)
+        || newest_clip(item).is_some_and(|newest| at + 2.0 * DAY_MS < newest)
 }
 
-/// Whether a time kept by `undated` can be one: noted while the clock itself was wrong, it is not.
-pub(super) fn met_in_time(t: &Value, now_ms: f64) -> bool {
-    t.as_f64().is_some_and(|t| t >= FIRST_BIN_MS && t <= now_ms + DAY_MS)
+/// Whether a time kept by `undated` can be one: noted while the clock itself was wrong, also one
+/// before the item's newest clip, it is not. (A clip named after now tells nothing: the car's clock
+/// ran ahead, and the item would be met anew for ever.)
+pub(super) fn met_in_time(t: &Value, item: &super::mdb::BinItem, now_ms: f64) -> bool {
+    t.as_f64().is_some_and(|t| t >= FIRST_BIN_MS && t <= now_ms + DAY_MS && !newest_clip(item).is_some_and(|newest| newest <= now_ms && t + 2.0 * DAY_MS < newest))
 }
 
 /// When each item whose date is wrong (wrong_date) was first met: its days in the bin count from
@@ -457,7 +464,7 @@ fn undated(app: &App, vid: &str, items: &[super::mdb::BinItem], now_ms: f64) -> 
     let met: Map<String, Value> = items
         .iter()
         .filter(|i| !i.files.is_empty() && wrong_date(i, now_ms))
-        .map(|i| (i.id.clone(), was.get(&i.id).filter(|t| met_in_time(t, now_ms)).cloned().unwrap_or(json!(now_ms as i64))))
+        .map(|i| (i.id.clone(), was.get(&i.id).filter(|t| met_in_time(t, i, now_ms)).cloned().unwrap_or(json!(now_ms as i64))))
         .collect();
     if met != was {
         if met.is_empty() { db.del(&key)? } else { db.set(&key, &Value::Object(met.clone()))? }
@@ -802,10 +809,22 @@ mod tests {
         let one = [item("2026-11-01_08-00-00", day("2026-03-01"))];
         let met = |at: f64| undated(&f.app, "car", &one, at).unwrap()["it-00000000"].as_f64().unwrap();
         assert_eq!((met(day("2015-06-01")), met(now), met(now + 5.0 * DAY_MS)), (day("2015-06-01"), now, now));
-        // and the list says so
+        // also one after 2025 but before the item's own clip: met again once the clock is right
+        let early = day("2026-03-02");
+        assert_eq!((met(early), met(early + DAY_MS)), (early, early));
+        assert!(!met_in_time(&json!(early), &one[0], now));
+        assert_eq!((met(now), met(now + 29.0 * DAY_MS)), (now, now));
+        // a car whose clock ran ahead: met once, not every day anew
+        let ahead = item("2028-01-01_08-00-00", now);
+        assert!(wrong_date(&ahead, now) && met_in_time(&json!(now), &ahead, now + 31.0 * DAY_MS));
+        // and the list says so, with no time a wrong clock noted
+        f.app.core.db().set(&undated_key("car"), &json!({ "it-00000000": early as i64 })).unwrap();
         f.app.core.db().add_bin_item(&one[0]).unwrap();
         let listed = super::super::bin::list(&f.app, Some("car")).unwrap();
         assert_eq!(listed[0]["dateWrong"], true);
+        if js::now() >= day("2026-11-01") + DAY_MS {
+            assert_eq!(listed[0].get("countedFrom"), None);
+        }
     }
 
     #[test]

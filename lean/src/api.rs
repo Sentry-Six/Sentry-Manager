@@ -418,7 +418,7 @@ fn recording(app: &App, v: &Vehicle, rid: &str) -> Res {
     };
     let mut out = inventory::public(rec, &st.codecs);
     // (the clips from after the clocks went back that day say so: the Viewers play them after the rest)
-    let later = crate::viewer::clock_back::later(&st.file_list);
+    let later = crate::viewer::clock_back::later(&st.file_list, &v.timezone);
     let files: Vec<Value> = rec
         .files()
         .map(|(rel, size)| {
@@ -643,7 +643,8 @@ mod tests {
             std::fs::File::options().write(true).open(&p).unwrap().set_modified(written).unwrap();
         }
         f.app.scan_now("car", false).unwrap();
-        let v = f.app.vehicle("car").unwrap();
+        let mut v = f.app.vehicle("car").unwrap();
+        v.timezone = "America/New_York".into();
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let mut told: Vec<(String, Option<Value>)> = Vec::new();
         for r in f.app.state_of("car").unwrap().recordings.iter() {

@@ -3,7 +3,7 @@
 import { h, ico, api, car, size, count, since, dayName, words, wall, wallDay, toast, ask, sheet, act, local, segs, onSegs, pill, debounce, CAMS, CAM_NAME, CAM_TAG, CODEC_NAME, paint, liveDraw, footMinutes, trackLength, hourOpts } from '../core.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
-import { ofOneDay, leftText, crossingHtml, crossingChecked, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
+import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
 
 /** A recording's place tag: at the saved place it started and ended at, else from one and/or to one. */
 const placeText = (r) => (r.place ? `at ${r.place}` : r.from && r.to ? `${r.from} → ${r.to}` : r.from ? `from ${r.from}` : r.to ? `to ${r.to}` : '');
@@ -391,7 +391,7 @@ export default {
       if (!pv.recordings && !pv.crossing) { toast(pv.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : pv.arrivedLater ? CAME_LATER : pv.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.'); return; }
       if (!(await ask({
         title: through ? 'Move this day and every older day to the Bin?' : 'Move this day to the Recycle Bin?',
-        body: `${pv.recordings ? `<p><b>${count(pv.recordings, 'recording')}</b> · <b>${size(pv.bytes)}</b> from ${h(dayName(day, true))}${through ? ` and older${pv.days > 1 ? ` (${pv.days} days, the oldest ${h(pv.oldest)})` : ''}` : ''}${f.cat === 'all' ? '' : ` (${h(f.cat)} only, as filtered)`}.</p>` : ''}${crossingHtml(pv, through, size, { box: 'chk', note: 'dim' })}<p class="dim">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${pv.protected ? ` ${count(pv.protected, 'protected recording')} stay.` : ''}${pv.continuing && !pv.crossing ? ` ${count(pv.continuing, 'recording')} that run${pv.continuing === 1 ? 's' : ''} on into the next day stay${pv.continuing === 1 ? 's' : ''}.` : ''}${laterText(pv.arrivedLater)}</p>${canWithHtml(pv.can || (!pv.recordings && pv.crossing?.can), through)}`,
+        body: `${pv.recordings ? `<p><b>${count(pv.recordings, 'recording')}</b> · <b>${size(pv.bytes)}</b> from ${h(dayName(day, true))}${through ? ` and older${pv.days > 1 ? ` (${pv.days} days, the oldest ${h(pv.oldest)})` : ''}` : ''}${f.cat === 'all' ? '' : ` (${h(f.cat)} only, as filtered)`}.</p>` : ''}${crossingHtml(pv, through, size, { box: 'chk', note: 'dim' })}<p class="dim">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${pv.protected ? ` ${count(pv.protected, 'protected recording')} stay.` : ''}${runsOnText(pv)}${laterText(pv.arrivedLater)}</p>${canWithHtml(pv.can || (!pv.recordings && pv.crossing?.can), through)}`,
         yes: through ? 'Move day and older' : 'Move day', danger: true
       }))) return;
       const withCan = withCanChecked();

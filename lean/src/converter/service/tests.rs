@@ -804,6 +804,66 @@ fn a_job_changed_while_its_share_was_unreachable_is_not_recovered_behind_the_use
     fs::remove_dir_all(&base).unwrap();
 }
 
+/// A Pause and a Resume while the share is still away, its number at once changed before and after
+/// the Resume: the job is recovered once the share is back, and goes on without another Resume.
+#[test]
+fn a_job_paused_and_resumed_while_its_share_was_unreachable_is_recovered_and_goes_on() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("crash-unreachable-resumed", 1);
+    let (names, before) = names_and_hashes(&base);
+    crash(&base, "backup-renamed", "replace", "direct", 1, false);
+    let share = base.join("footage/TeslaCam");
+    let away = base.join("footage/TeslaCam.away");
+    fs::rename(&share, &away).unwrap();
+    fs::write(&share, b"not a folder").unwrap();
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    c.start().unwrap();
+    let id = c.store.list().unwrap()[0].id().to_string();
+    c.service.pause(&id).unwrap();
+    c.service.set_concurrency(&id, &json!(2)).unwrap();
+    // (long enough for the try begun at the start to look at the job again)
+    std::thread::sleep(std::time::Duration::from_millis(1_000));
+    c.service.resume(&id).unwrap();
+    c.service.set_concurrency(&id, &json!(3)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1_000));
+    assert_ne!(c.service.get(&id).unwrap()["state"], "completed");
+    fs::remove_file(&share).unwrap();
+    fs::rename(&away, &share).unwrap();
+    assert!(until(|| c.service.get(&id).unwrap()["state"] == "completed", 120_000), "it goes on once the share is back: {}", c.service.get(&id).unwrap());
+    let job = c.service.when_idle(&id).unwrap();
+    c.shutdown();
+    assert_recovered(&base, &job, "replace", &names, &before);
+    fs::remove_dir_all(&base).unwrap();
+}
+
+/// A job asked to pause whose interrupted replacement is still to be finished: one Resume is enough.
+#[test]
+fn one_resume_finishes_an_interrupted_replacement_that_was_asked_to_pause() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("crash-replacing-paused", 2);
+    let (names, before) = names_and_hashes(&base);
+    crash(&base, "backup-renamed", "replace", "direct", 1, false);
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    let id = c.store.list().unwrap()[0].id().to_string();
+    // (as the restart leaves it when finishing the swap fails: paused, not running)
+    let tools = c.service.0.o.tools.clone();
+    let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    c.store.recover(&id, &mut |m| tools.inspect_recovery(m, &signal), true).unwrap();
+    assert_eq!(c.service.pause(&id).unwrap()["state"], "paused");
+    c.service.resume(&id).unwrap();
+    assert!(until(|| c.service.get(&id).unwrap()["state"] == "completed", 120_000), "one Resume is enough: {}", c.service.get(&id).unwrap());
+    let job = c.service.when_idle(&id).unwrap();
+    c.shutdown();
+    assert_recovered(&base, &job, "replace", &names, &before);
+    fs::remove_dir_all(&base).unwrap();
+}
+
 fn holding_probe(base: &Path) -> String {
     let b = base.to_string_lossy();
     wrapper(base, "ffprobe", &format!("case \"$*\" in *07-42-00-front*) [ -f \"{b}/released\" ] || {{ touch \"{b}/reached\"; while [ ! -f \"{b}/released\" ]; do sleep 0.05; done; }} ;; esac"))
