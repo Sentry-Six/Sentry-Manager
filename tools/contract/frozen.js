@@ -202,6 +202,8 @@ function machine(v, route, other = flag('other-machine')) {
  * server runs with TZ=UTC), so both read as <today>. Yesterday too, for a
  * run that crosses midnight. The fixture's footage is from 2024, so no
  * footage day is touched.
+ * The archive's event files were made that day: their times read as <time>, as
+ * in the answers (there they were recent, and lib.js names a recent time so).
  */
 const RECORDED_DAY = '2026-11-19';
 const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -211,6 +213,7 @@ function machineOf(v, route, other) {
   if (typeof v === 'string') {
     return v.replace(/\d+(\.\d+)? [KMGT]?B free( of \d+(\.\d+)? [KMGT]?B)?/g, '<space> free').replace(/\b(ffmpeg|ffprobe) version \S+/g, '$1 version <version>').replace(TODAY, '<today>');
   }
+  if (typeof v === 'number' && v > 1e12 && v < 1e14 && utcDay(v) === RECORDED_DAY) return '<time>';
   if (Array.isArray(v)) return v.filter((x) => !space(x)).map((x) => machineOf(x, route, other));
   if (v && typeof v === 'object') {
     const drop = other ? containerDrop(v) : new Set();
