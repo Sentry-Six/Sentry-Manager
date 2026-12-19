@@ -2,7 +2,9 @@
   "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
   "builds": [
     {
-      "build": "next",
+      "build": 189,
+      "date": "2026-12-19",
+      "commit": "5cbe16be50430d06325b7e846bbf883de9de0106",
       "title": "The left-out list: midnight drives, sign-in and pauses",
       "changes": [
         { "type": "fixed", "text": "A conversion interrupted by a power cut while its share was away now goes on by itself once the share is back, also when its devices or its number at once were changed meanwhile." },
