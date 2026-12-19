@@ -95,6 +95,122 @@ test('the clips tables of the other interfaces show a failed clip\'s reason', ()
 
 test('a cancel that failed for the connection or a sign-out never offers to set the job aside', async () => {
   const { cancelFailureOffersDiscard } = await load();
-  for (const code of ['NETWORK_ERROR', 'SIGNED_OUT', 'JOB_ACTIVE', 'SERVICE_SHUTDOWN', 'CANCELLED', 'CONVERTER_STARTING']) assert.equal(cancelFailureOffersDiscard(code), false, code);
+  for (const code of ['NETWORK_ERROR', 'SIGNED_OUT', 'JOB_ACTIVE', 'SERVICE_SHUTDOWN', 'CANCELLED', 'CONVERTER_STARTING', 'CONVERTER_FAILED']) assert.equal(cancelFailureOffersDiscard(code), false, code);
   for (const code of ['RECOVERY_REQUIRED', 'INVALID_MANIFEST', 'OWNED_CLEANUP_FAILED']) assert.equal(cancelFailureOffersDiscard(code), true, code);
+});
+
+const reason = 'Could not read the saved conversion pauses';
+const failed = { ok: false, error: { code: 'CONVERTER_FAILED', message: reason } };
+const starting = { ok: false, error: { code: 'CONVERTER_STARTING' } };
+const expected = `The Encoder couldn't start: ${reason}. Fix the problem, then restart the container.`;
+
+test('the Encoder keeps the server explanation visible and still distinguishes an in-progress start', async () => {
+  const { createFootageConverterController } = await load();
+  const root = { querySelector: () => null, querySelectorAll: () => [], getElementById: () => null };
+  for (const result of [starting, failed]) {
+    const notices = [];
+    const api = { getConverterAuto: async () => result, getConverterCapabilities: async () => result };
+    const controller = createFootageConverterController({ api, root, storage: null, autoPollMs: 0, notify: (...args) => notices.push(args) });
+    try {
+      await controller.init();
+      assert.equal(notices.length, 1);
+      if (result === starting) assert.match(notices[0][0], /still starting/);
+      else {
+        assert.equal(notices[0][0], expected);
+        assert.equal(notices[0][1].timeoutMs, 0);
+      }
+    } finally { controller.destroy(); }
+  }
+});
+
+test('vehicle settings keep the reason from the invoke response', async (t) => {
+  const vehicle = require('../web/vehicleEncoding.js');
+  t.mock.method(globalThis, 'fetch', async () => Response.json(failed));
+  await assert.rejects(vehicle.invoke('getAuto'), (err) => vehicle.errorText(err) === expected);
+  assert.match(vehicle.errorText(starting.error), /still starting/);
+});
+
+test('vehicle settings recheck a starting Encoder and stop at a permanent failure', async (t) => {
+  const { mount } = require('../web/vehicleEncoding.js');
+  const el = { ownerDocument: { getElementById: () => true }, addEventListener() {} };
+  const retries = [];
+  t.mock.method(globalThis, 'setTimeout', fn => retries.push(fn));
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ vehicles: [] }));
+  let error = starting.error;
+  const scope = { check() {}, invoke: async () => { throw error; } };
+  const view = mount(el, { scope });
+  await view.ready;
+  assert.match(el.innerHTML, /still starting/);
+  error = failed.error;
+  await retries.shift()();
+  assert.ok(el.innerHTML.includes(reason));
+  assert.equal(retries.length, 0);
+  view.destroy();
+});
+
+test('the saved settings line changes from starting to failed without reselecting the car', async (t) => {
+  const { encoderLine } = require('../web/vehicleEncoding.js');
+  const line = { isConnected: true };
+  const host = { ownerDocument: { getElementById: () => true }, querySelector: () => line };
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => Response.json(++calls === 1 ? starting : failed));
+  t.mock.method(globalThis, 'setTimeout', fn => queueMicrotask(fn));
+  await encoderLine(host, { folder: '/car' });
+  assert.equal(line.textContent, expected);
+  assert.equal(calls, 2);
+});
+
+test('each Encoder page shows the reason as text after startup fails', async (t) => {
+  // Resolve web-root imports as the browser would. Leave Daylight's router
+  // out of the test so importing its Encoder does not start the whole app.
+  const { readFileSync } = require('node:fs');
+  const root = pathToFileURL(path.resolve(__dirname, '..') + path.sep);
+  const alive = () => true;
+  globalThis.document = new EventTarget();
+  globalThis.window = globalThis;
+  t.after(() => { delete globalThis.document; delete globalThis.window; });
+  const delay = setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => ms === 3000 ? queueMicrotask(fn) : delay(fn, ms));
+  let reads;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url === '/api/auth/me') return Response.json({ role: 'admin' });
+    return Response.json(++reads === 1 ? starting : { ok: false, error: { ...failed.error, message: 'Cannot open <folder>.' } });
+  });
+  for (const folder of ['aurora/web/aurora', 'daylight/web/dl', 'sentry-six/web/s6', 'flux/web/flux', 'horizon/web/hz']) {
+    const base = new URL(`examples/ui-packs/${folder}/`, root);
+    const source = readFileSync(new URL('pages/encoder.js', base), 'utf8')
+      .replace("import { go } from '../app.js';", '')
+      .replaceAll("'/web/", `'${root.href}web/`).replaceAll("from '../", `from '${base.href}`);
+    const page = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+    const { invoke } = await import(new URL('core.js', base));
+    const view = { querySelector: () => ({}) };
+    const ctx = { alive, seq: alive, current: () => ({ id: 'car' }), scope: { invoke, alive }, body: view, view, query: new URLSearchParams() };
+    reads = 0;
+    if (folder.startsWith('aurora')) await page.default.mount(ctx);
+    else if (folder.startsWith('daylight')) await page.render(ctx);
+    else if (folder.startsWith('sentry-six')) await page.render(view, ctx);
+    else await page.default.mount(view, ctx);
+    assert.equal(reads, 2, folder);
+    assert.match(view.innerHTML, /role="alert".*Cannot open &lt;folder&gt;\. Fix the problem, then restart the container\./, folder);
+  }
+});
+
+test('a page opened during startup rechecks until it has an answer or the user leaves', async (t) => {
+  const { readAfterStartup } = await import('../web/converterStatus.js');
+  t.mock.method(globalThis, 'setTimeout', fn => queueMicrotask(fn));
+  for (const throws of [false, true]) {
+    let calls = 0, shown = 0;
+    const read = async () => {
+      const result = ++calls === 1 ? starting : failed;
+      if (throws) throw result.error;
+      return result;
+    };
+    const outcome = await readAfterStartup(read, () => true, () => shown++).catch(error => ({ error }));
+    assert.equal(outcome.error, failed.error);
+    assert.deepEqual([calls, shown], [2, 1]);
+    calls = 0;
+    let alive = true;
+    await readAfterStartup(read, () => alive, () => { alive = false; });
+    assert.equal(calls, 1);
+  }
 });

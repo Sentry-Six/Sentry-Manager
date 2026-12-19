@@ -3,7 +3,7 @@
 // and below: the clips, a new conversion, automatic conversion and a benchmark.
 
 import '/web/vehicleEncoding.js';
-import { recoveryText } from '/web/converterStatus.js';
+import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import {
@@ -41,6 +41,14 @@ export default {
     if (!ctx.alive()) return;
     if (me.role !== 'admin') {
       body.innerHTML = '<section class="card"><h2>Encoder setup is for administrators.</h2><a href="#/viewer">Open Viewer</a></section>';
+      return;
+    }
+    const capR = await readAfterStartup(() => invoke('getCapabilities'), ctx.alive, () => {
+      body.innerHTML = `<p class="note" role="status">${esc(explain({ code: 'CONVERTER_STARTING' }))}</p>`;
+    });
+    if (!ctx.alive()) return;
+    if (capR.error?.code === 'CONVERTER_FAILED') {
+      body.innerHTML = `<p class="note bad" role="alert">${esc(explain(capR.error))}</p>`;
       return;
     }
     // (the Nodes page may have set a lane since this page was last open)
@@ -449,8 +457,8 @@ export default {
       if (!dead && bench.running) liveDraw($('#bench-panel', body), drawBench);
     });
 
-    const [capR, devR, autoR, info] = await Promise.all([
-      invoke('getCapabilities'), invoke('devices'), invoke('getAuto'), api('/api/studio/context').catch(() => null)
+    const [devR, autoR, info] = await Promise.all([
+      invoke('devices'), invoke('getAuto'), api('/api/studio/context').catch(() => null)
     ]);
     caps = capR.ok ? capR.value : null;
     devices = devR.ok ? (devR.value?.devices || []) : [];

@@ -260,8 +260,9 @@ Checked (all on the integrated server, 2026-11-16):
 
 Mounted (`src/wire/converter.rs`), as converterHost.js starts it: on its
 own thread, `Host::start` (open, then start with its recovery, 5 attempts
-2 s apart; until then the routes answer `CONVERTER_STARTING` and the events
-503, as Node). Its options: the arrival area's `before_replace_fn`,
+with increasing delays). During retries the routes answer `CONVERTER_STARTING`
+and events return 503. A final failure reports `CONVERTER_FAILED` with a
+scrubbed reason, including on the events 503. Its options: the arrival area's `before_replace_fn`,
 `hold_discovered` (Sentry USB's `holds` from the CAN area's status reader),
 the benchmark's `power_meter` (ops' meter), `is_cheap_now` (ops' power
 price), the helper servers' node lanes (`FromNodes`). The bridge answers

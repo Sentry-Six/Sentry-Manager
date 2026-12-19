@@ -220,14 +220,18 @@ export const act = (fn) => async (e) => {
 };
 
 export const clientId = crypto.randomUUID();
+function converterValue(out) {
+  if (out?.ok) return out.value;
+  const { code, message } = out?.error || {};
+  throw Object.assign(new Error(message || code || 'Converter request failed'), { code });
+}
 export async function invoke(name, payload) {
   const out = await api('/api/converter/invoke/' + name, {
     method: 'POST',
     body: payload,
     headers: { 'X-Client-Id': clientId },
   });
-  if (!out?.ok) throw new Error(out?.error?.code || 'Converter request failed');
-  return out.value;
+  return converterValue(out);
 }
 
 // A scope owns all asynchronous work started for one route, vehicle and local state.
@@ -314,8 +318,7 @@ export function scope(keyParts = () => [], { signal, alive = () => true } = {}) 
         body: payload,
         headers: { 'X-Client-Id': clientId },
       });
-      if (!out?.ok) throw new Error(out?.error?.code || 'Converter request failed');
-      return out.value;
+      return converterValue(out);
     },
   };
 }

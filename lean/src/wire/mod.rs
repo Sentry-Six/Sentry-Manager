@@ -59,7 +59,8 @@ pub struct Server {
     viewer: OnceLock<Arc<crate::viewer::Viewer>>,
     ui: OnceLock<Arc<crate::ui::Ui>>,
     can: OnceLock<Arc<crate::can::routes::Can>>,
-    converter: OnceLock<Arc<converter::Conv>>,
+    // Unset throughout the retries. Exactly one terminal result is published.
+    converter: OnceLock<Result<Arc<converter::Conv>, String>>,
     arrival: OnceLock<Arc<crate::arrival::Area>>,
     nodes: OnceLock<Arc<crate::nodes::routes::NodesApi>>,
     planner: OnceLock<crate::converter::planner::Planner<crate::converter::process::BoundedRunner>>,
@@ -77,7 +78,10 @@ impl Server {
         self.arrival.get()
     }
     pub fn converter(&self) -> Option<&Arc<converter::Conv>> {
-        self.converter.get()
+        self.converter.get()?.as_ref().ok()
+    }
+    fn converter_failure(&self) -> Option<&str> {
+        self.converter.get()?.as_ref().err().map(String::as_str)
     }
     pub fn app(&self) -> &Arc<App> {
         self.app.get().expect("footage area")

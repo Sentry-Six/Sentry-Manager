@@ -41,6 +41,7 @@ const ERRORS = {
   CANCELLED: 'Cancelled.'
 };
 export function explain(err) {
+  if (err?.code === 'CONVERTER_FAILED') return `The Encoder couldn't start: ${err.message?.replace(/\.$/, '') || 'Check the server log for details'}. Fix the problem, then restart the container.`;
   if (err?.code === 'DEVICE_UNSUPPORTED' && err.details?.device) return `${err.details.device} can’t encode ${CODEC[err.details.codec] || err.details.codec}. Set it to 0 or pick another codec.`;
   return ERRORS[err?.code] || (typeof err?.code === 'string' && /\s/.test(err.code) ? err.code : err?.code ? `The converter said: ${String(err.code).toLowerCase().replace(/_/g, ' ')}.` : 'Something went wrong.');
 }

@@ -2,7 +2,7 @@
 // conversion lanes are cylinders, and the job's progress is a lap counter.
 // Everything goes through /api/converter/invoke/* and /api/converter/events.
 import '/web/vehicleEncoding.js';
-import { recoveryText } from '/web/converterStatus.js';
+import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { h, ico, api, conv, app, car, carRoot, size, perSec, pc, fixed, count, span, stampFull, watt, wh, cash, ok, toast, ask, act, local, segs, onSegs, pill, bar, panelHead, bus, debounce, CLIENT, liveDraw } from '../core.js';
@@ -39,7 +39,11 @@ const WHY = {
   NETWORK_ERROR: 'The server cannot be reached.',
   TIMEOUT: 'The server took too long to answer.'
 };
-const why = (e) => (e?.code === 'DEVICE_UNSUPPORTED' && e.details ? `${e.details.device} cannot encode ${String(e.details.codec).toUpperCase()}. Set it to 0 or choose the other codec.` : WHY[e?.code] || `Converter: ${e?.code || 'failed'}`);
+function why(e) {
+  if (e?.code === 'CONVERTER_FAILED') return window.SentryVehicleEncoding.errorText(e);
+  if (e?.code === 'DEVICE_UNSUPPORTED' && e.details) return `${e.details.device} cannot encode ${String(e.details.codec).toUpperCase()}. Set it to 0 or choose the other codec.`;
+  return WHY[e?.code] || `Converter: ${e?.code || 'failed'}`;
+}
 const must = (r) => {
   if (r?.ok) return r.value;
   throw Object.assign(new Error(why(r?.error)), { code: r?.error?.code });
@@ -56,6 +60,7 @@ export default {
       return;
     }
     let snap = null;
+    let startupError = null;
     let live = null;
     let enc = null;
     let price = null;
@@ -78,6 +83,14 @@ export default {
     // be unsubscribing its channel, which must not silence this one
     const me = `${CLIENT}`.slice(0, 40) + '-' + Math.random().toString(36).slice(2, 10);
     const call = (name, payload) => conv(name, payload, me);
+    const c = await readAfterStartup(() => call('getCapabilities'), isCurrent, () => {
+      el.innerHTML = '<section class="ptitle hud"><h1 class="chrome">Encoder</h1><p role="status">The converter is starting…</p></section>';
+    });
+    if (!isCurrent()) return;
+    if (c.error?.code === 'CONVERTER_FAILED') {
+      el.innerHTML = `<section class="panel hud"><h1 class="chrome">Encoder ${pill('failed', 'red')}</h1><p role="alert">${h(why(c.error))}</p></section>`;
+      return;
+    }
     const v0 = car();
     const form = Object.assign({
       codec: 'h265', profileId: 'balanced', bitrateKbps: 4000, qualityLevel: 'balanced', keepOffTarget: false, keepLarger: false, outputMode: 'replace', verifyMode: 'quick',
@@ -165,6 +178,13 @@ export default {
 
     // ---------- header ----------
     function drawHead() {
+      if (startupError) {
+        const failed = startupError.code === 'CONVERTER_FAILED';
+        setHtml($('#e-state'), pill(failed ? 'failed' : 'starting', failed ? 'red' : 'org'));
+        $('#e-sub').textContent = failed ? why(startupError) : 'The converter is starting…';
+        setHtml($('#e-acts'), '');
+        return;
+      }
       const s = snap;
       const name = s?.state || 'idle';
       setHtml($('#e-state'), pill(name.replace('_', ' '), TONE[name] || ''));
@@ -650,7 +670,9 @@ export default {
     }
     async function refresh() {
       const r = await call('getCurrent');
-      if (r.ok) { if (r.value) take(r.value, true); else snap = null; } else if (r.error?.code === 'CONVERTER_STARTING') $('#e-sub').textContent = 'The converter is starting…';
+      if (!isCurrent()) return;
+      startupError = ['CONVERTER_FAILED', 'CONVERTER_STARTING'].includes(r.error?.code) ? r.error : null;
+      if (r.ok) { if (r.value) take(r.value, true); else snap = null; }
       drawAll();
     }
     function connect() {
@@ -694,7 +716,7 @@ export default {
           price = s.price;
           power = s.power || null;
           // a safety net for a missed live event: re-read the job now and then
-          if (snap && ACTIVE.has(snap.state) && ++ticks % 3 === 0) await refresh();
+          if (startupError?.code === 'CONVERTER_STARTING' || (snap && ACTIVE.has(snap.state) && ++ticks % 3 === 0)) await refresh();
           drawAll();
         } catch { /* keep the last */ }
       }
@@ -703,7 +725,7 @@ export default {
     const offRefresh = bus.on('converter-refresh', refresh);
 
     // ---------- start ----------
-    const [d, c, a, st] = await Promise.all([call('devices'), call('getCapabilities'), call('getAuto'), api('/api/stats').catch(() => ({}))]);
+    const [d, a, st] = await Promise.all([call('devices'), call('getAuto'), api('/api/stats').catch(() => ({}))]);
     devices = d.ok ? d.value?.devices || [] : [];
     caps = c.ok ? c.value || {} : {};
     auto = a.ok ? a.value : null;

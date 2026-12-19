@@ -88,14 +88,27 @@ pub struct ConverterInfo {
     pub ready: bool,
     /// `host.runtime.capabilities`
     pub capabilities: Value,
-    /// `host.lastError.code`
+    /// CONVERTER_STARTING while retrying, CONVERTER_FAILED after the last attempt.
     pub error: Option<String>,
+    /// A single, scrubbed line explaining a terminal startup failure.
+    pub message: Option<String>,
     /// `rt.encodingNow()`: something converts right now
     pub encoding_now: bool,
     /// a conversion is running (`converterRunning()`)
     pub running: bool,
     /// `host.helperAvailable`
     pub native_helper: bool,
+}
+
+impl ConverterInfo {
+    /// Preserve each endpoint's usual shape while starting and when ready.
+    pub fn with_failure(&self, mut status: Value) -> Value {
+        if let Some(message) = &self.message {
+            status["error"] = serde_json::json!(self.error);
+            status["message"] = serde_json::json!(message);
+        }
+        status
+    }
 }
 
 /// The encoder a health check found (`rt.selectEncoder('h265')`).

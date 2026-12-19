@@ -115,7 +115,7 @@ async function renderPage(el, ctx) {
             : 'Source build',
     ],
     security: ['/api/security', (d) => (d.https ? 'HTTPS' : 'HTTP')],
-    system: ['/api/system', (d) => (d.converter?.ready ? 'Ready' : 'Starting')],
+    system: ['/api/system', (d) => (d.converter?.ready ? 'Ready' : d.converter?.error === 'CONVERTER_FAILED' ? "Couldn't start" : 'Starting')],
     power: [
       '/api/settings',
       (d) =>
@@ -189,9 +189,10 @@ async function renderPage(el, ctx) {
     } else if (key === 'system') {
       const c = sys.converter || {},
         g = sys.gpu || {};
-      // without capabilities (the converter is starting or failed) there is nothing to report yet
-      const cap = (v) => (!c.ready || v == null ? 'Waiting for the converter' : v === 'unavailable' ? 'Not available' : 'Available');
-      box.innerHTML = `<div class="card"><h2>System</h2><dl class="kv"><dt>Converter</dt><dd>${c.ready ? 'Ready' : esc(c.error || 'Starting')}</dd><dt>Replace originals</dt><dd>${cap(c.capabilities?.replacement)}</dd><dt>Ownership cleanup</dt><dd>${cap(c.capabilities?.ownershipCleanup)}</dd><dt>Safe rename helper</dt><dd>${sys.nativeHelper ? 'Installed' : 'Not installed (a slower fallback is used)'}</dd><dt>Data volume free</dt><dd>${size(sys.dataFree)}</dd><dt>Server time zone</dt><dd>${esc(sys.timezone)}</dd><dt>Graphics</dt><dd>${
+      const failed = c.error === 'CONVERTER_FAILED';
+      const status = failed ? `Couldn't start: ${c.message}` : c.ready ? 'Ready' : 'Starting';
+      const cap = (v) => (failed ? 'Not available' : !c.ready || v == null ? 'Waiting for the converter' : v === 'unavailable' ? 'Not available' : 'Available');
+      box.innerHTML = `<div class="card"><h2>System</h2><dl class="kv"><dt>Converter</dt><dd>${esc(status)}</dd><dt>Replace originals</dt><dd>${cap(c.capabilities?.replacement)}</dd><dt>Ownership cleanup</dt><dd>${cap(c.capabilities?.ownershipCleanup)}</dd><dt>Safe rename helper</dt><dd>${sys.nativeHelper ? 'Installed' : 'Not installed (a slower fallback is used)'}</dd><dt>Data volume free</dt><dd>${size(sys.dataFree)}</dd><dt>Server time zone</dt><dd>${esc(sys.timezone)}</dd><dt>Graphics</dt><dd>${
         [
           ...(g.nvidia || []).map((x) => `${esc(x.name)} · driver ${esc(x.driver)}`),
           ...(g.gpus || [])

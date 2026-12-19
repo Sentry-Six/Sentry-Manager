@@ -11,7 +11,7 @@ use crate::converter::ipc::Bridge;
 use crate::converter::runtime::{Converter, RuntimeOptions};
 use crate::converter::service::ClipCounts;
 use crate::core::db::{JobUpdate, NewJob, NewNotification};
-use crate::core::http::{error_json, ApiRaw, Res};
+use crate::core::http::{error_json, send_json, ApiRaw, Res};
 use crate::core::{Ctx as CoreCtx, HttpError, Reply};
 use axum::body::Body;
 use serde_json::{json, Map, Value};
@@ -538,11 +538,33 @@ impl crate::converter::benchmark::PowerMeter for OpsMeter {
     }
 }
 
-/// The converter as converterHost.js starts it, on its own thread (open, then start with its
-/// recovery, up to 5 attempts 2 s apart); until it is up, its routes answer as Node does while
-/// the converter starts. Then the bridge (with devices, automatic conversion, the benchmark),
-/// the snapshots to Activity and ops, the conversion speed samples, and the jobs listed.
+/// Only the first line of the startup error belongs in the UI. Scrub before
+/// shortening so credentials cannot be split in the middle and escape redaction.
+fn startup_reason(message: &str) -> String {
+    let clean = crate::ops::reports::scrub::strip_secret_text(message);
+    let line = clean.trim().lines().next().unwrap_or_default();
+    let text: String = line.chars().take(300).map(|c| if c.is_control() || c.is_whitespace() { ' ' } else { c }).collect();
+    if text.trim().is_empty() { "Check the server log for details".into() } else { text.trim().to_owned() }
+}
+
+fn failed(srv: &Server, message: &str) {
+    let reason = startup_reason(message);
+    if srv.converter.set(Err(reason.clone())).is_ok() {
+        if let Some(ops) = srv.ops() {
+            ops.health.converter_failed(&reason);
+        }
+        srv.state.logger.scope("converter").error(format!("Converter did not start: {reason}"));
+    }
+}
+
+/// Open the converter and recover unfinished jobs on its own thread.
 pub fn spawn(srv: &Arc<Server>) {
+    if let Err(e) = spawn_with_delay(srv, std::time::Duration::from_secs(2)) {
+        failed(srv, &format!("Could not start the Encoder thread: {e}"));
+    }
+}
+
+fn spawn_with_delay(srv: &Arc<Server>, delay: std::time::Duration) -> std::io::Result<std::thread::JoinHandle<()>> {
     let s = srv.clone();
     std::thread::Builder::new()
         .name("converter-start".into())
@@ -587,10 +609,10 @@ pub fn spawn(srv: &Arc<Server>) {
                 Converter::open(o)
             };
             let host = crate::converter::host::Host::default();
-            let runtime = match host.start(&open, &*ctx, 5, std::time::Duration::from_secs(2)) {
+            let runtime = match host.start(&open, &*ctx, 5, delay) {
                 Ok(r) => r,
                 Err(e) => {
-                    st.logger.scope("converter").error(format!("Converter did not start: {e}"));
+                    failed(&s, if e.message.trim().is_empty() { &e.code } else { &e.message });
                     return;
                 }
             };
@@ -646,7 +668,7 @@ pub fn spawn(srv: &Arc<Server>) {
                     }
                 }
             }));
-            let _ = s.converter.set(conv.clone());
+            let _ = s.converter.set(Ok(conv.clone()));
             // jobs from before a restart (a paused one still owns its clips); only a list that
             // loaded settles rows (a failed one would end them all)
             if let Ok(list) = conv.runtime.service.list_summaries() {
@@ -657,7 +679,6 @@ pub fn spawn(srv: &Arc<Server>) {
                 settle(&s, &conv);
             }
         })
-        .ok();
 }
 
 /// The CPU's heat as conversion sees it: a clip does not start at `limit` °C or more, and
@@ -861,7 +882,13 @@ fn event_folder(rel: &str) -> Option<&str> {
 /// POST /api/converter/invoke/:name
 pub fn invoke(srv: &Arc<Server>, c: &mut CoreCtx) -> Result<Reply, HttpError> {
     if c.method == "GET" || c.method == "HEAD" { return super::converter_preview::image(srv, c); }
-    let Some(conv) = srv.converter() else { return Ok(Reply::json(json!({ "ok": false, "error": { "code": "CONVERTER_STARTING" } }))) };
+    let Some(conv) = srv.converter() else {
+        let error = match srv.converter_failure() {
+            Some(message) => json!({ "code": "CONVERTER_FAILED", "message": message }),
+            None => json!({ "code": "CONVERTER_STARTING" }),
+        };
+        return Ok(Reply::json(json!({ "ok": false, "error": error })));
+    };
     let name = c.params.get("name").cloned().unwrap_or_default();
     let client = c.headers.get("x-client-id").and_then(|v| v.to_str().ok()).map(String::from);
     let out = conv.bridge.invoke(&name, c.body.take(), client.as_deref());
@@ -876,6 +903,87 @@ pub fn invoke(srv: &Arc<Server>, c: &mut CoreCtx) -> Result<Reply, HttpError> {
 /// The calls the Encoder and Activity pages repeat on their own to show the current state.
 fn is_status_read(name: &str) -> bool {
     name.starts_with("get") || name.starts_with("preview") || name.ends_with("Progress") || name == "checkFolders" || name == "devices"
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use axum::http::Method;
+    use crate::core::{AppState, Config, Router};
+
+    #[test]
+    fn startup_reason_is_one_short_line_without_credentials() {
+        let text = startup_reason("  Cannot read smb://user:private@nas/share token=hidden \r\nother details");
+        assert!(text.starts_with("Cannot read smb://") && text.ends_with("[removed]"), "{text}");
+        assert!(!text.contains("private") && !text.contains("hidden"));
+        let text = startup_reason(&format!("{}password=hidden", "x ".repeat(145)));
+        assert!(!text.contains("hidden") && !text.ends_with("=h"));
+        assert_eq!(startup_reason(&"é".repeat(400)), "é".repeat(300));
+        assert!(!startup_reason(" \n ").is_empty());
+    }
+
+    #[tokio::test]
+    async fn routes_distinguish_starting_from_exhausted_retries() {
+        let dir = crate::converter::testutil::tempdir().unwrap();
+        let config = Config::from_map(HashMap::from([
+            ("DATA_PATH".into(), dir.path().display().to_string()), ("TLS_MODE".into(), "off".into()),
+            ("FFMPEG_PATH".into(), "/nonexistent/ffmpeg".into()), ("FFPROBE_PATH".into(), "/nonexistent/ffprobe".into()),
+        ]));
+        let state = AppState::open_with(config, crate::core::log::Logger::with("error", 100, true, None, 1)).unwrap();
+        let srv = crate::wire::build(state.clone(), &mut Router::new());
+        let ctx = |method, path: &str| CoreCtx {
+            state: state.clone(), method, raw_path: path.into(), path: path.into(), params: HashMap::new(),
+            query: HashMap::new(), raw_query: None, headers: Default::default(), body: None, user: Some("admin".into()),
+            conn: crate::core::http::ConnInfo { peer: None, encrypted: false, device: false }, client: "127.0.0.1".into(), secure: false,
+        };
+        let reason = "Could not read the saved conversion pauses";
+        let ops = srv.ops().unwrap();
+        let initial = ops.health.run(&*ops.ctx, None, false);
+        let encoder = |health: &Value| health["checks"].as_array().unwrap().iter().find(|c| c["id"] == "encoder").unwrap().clone();
+        assert_eq!(encoder(&initial)["status"], "warn");
+        for failed in [false, true] {
+            if failed {
+                // A real startup error with all five attempts, without the backoff waits.
+                let auto = dir.path().join("converter/converter-auto");
+                std::fs::create_dir_all(&auto).unwrap();
+                std::fs::write(auto.join("state.json"), "invalid").unwrap();
+                spawn_with_delay(&srv, std::time::Duration::ZERO).unwrap().join().unwrap();
+            }
+            let code = if failed { "CONVERTER_FAILED" } else { "CONVERTER_STARTING" };
+            let message = failed.then_some(reason);
+            let info = ops.ctx.converter();
+            assert!(!info.ready);
+            assert_eq!(info.error.as_deref(), Some(code));
+            assert_eq!(info.message.as_deref(), message);
+
+            let mut request = ctx(Method::POST, "/api/converter/invoke/getCurrent");
+            request.params.insert("name".into(), "getCurrent".into());
+            let Reply::Json(body, _) = invoke(&srv, &mut request).unwrap() else { panic!() };
+            let error = if failed { json!({ "code": code, "message": reason }) } else { json!({ "code": code }) };
+            assert_eq!(body, json!({ "ok": false, "error": error }));
+
+            let Reply::Raw(system) = crate::wire::ops::answer(&srv, &mut ctx(Method::GET, "/api/system")).unwrap() else { panic!() };
+            let system: Value = serde_json::from_slice(&axum::body::to_bytes(system.into_body(), 1 << 20).await.unwrap()).unwrap();
+            let status = &system["converter"];
+            assert_eq!(status["error"], code);
+            assert_eq!(status.get("message"), message.map(Value::from).as_ref());
+
+            let stream = events(srv.clone(), ApiRaw { ctx: ctx(Method::GET, "/api/converter/events"), body: Body::empty() }).await;
+            assert_eq!(stream.status(), 503);
+            let body: Value = serde_json::from_slice(&axum::body::to_bytes(stream.into_body(), 4096).await.unwrap()).unwrap();
+            if failed {
+                assert_eq!(body, json!({ "code": code, "message": reason, "error": reason }));
+                let cached = encoder(&ops.health.last().unwrap());
+                assert_eq!(cached["status"], "bad");
+                assert_eq!(cached["code"], code);
+                assert_eq!(cached["message"], reason);
+                assert!(cached["detail"].as_str().unwrap().contains(reason));
+                assert_eq!(cached, encoder(&ops.health.run(&*ops.ctx, None, false)));
+            } else {
+                assert_eq!(body, json!({ "error": "Converter is starting" }));
+            }
+        }
+    }
 }
 
 struct Stream {
@@ -989,7 +1097,12 @@ mod event_queue_tests {
 /// GET /api/converter/events?client=<id>: the live updates (Server-Sent Events).
 pub async fn events(srv: Arc<Server>, a: ApiRaw) -> Res {
     let accept = a.ctx.accept_encoding().to_string();
-    let Some(conv) = srv.converter().cloned() else { return error_json(503, "Converter is starting", None, &accept) };
+    let Some(conv) = srv.converter().cloned() else {
+        return match srv.converter_failure() {
+            Some(message) => send_json(503, &json!({ "error": message, "code": "CONVERTER_FAILED", "message": message }), &accept),
+            None => error_json(503, "Converter is starting", None, &accept),
+        };
+    };
     {
         let mut n = conv.streams.lock().unwrap();
         if *n >= MAX_STREAMS {

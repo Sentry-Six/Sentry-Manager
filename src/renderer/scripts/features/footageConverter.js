@@ -121,13 +121,14 @@ function apiError(code, details) {
 
 // Cancel failures that are about the connection or the moment, not the job:
 // these never lead to the offer to set the job aside.
-const CANCEL_NOT_JOB_FAULT = new Set(['NETWORK_ERROR', 'HTTP_ERROR', 'SIGNED_OUT', 'JOB_ACTIVE', 'SERVICE_SHUTDOWN', 'CANCELLED', 'CONVERTER_STARTING']);
+const CANCEL_NOT_JOB_FAULT = new Set(['NETWORK_ERROR', 'HTTP_ERROR', 'SIGNED_OUT', 'JOB_ACTIVE', 'SERVICE_SHUTDOWN', 'CANCELLED', 'CONVERTER_STARTING', 'CONVERTER_FAILED']);
 export const cancelFailureOffersDiscard = (code) => !CANCEL_NOT_JOB_FAULT.has(code);
 
 function unwrap(result) {
     if (result && typeof result === 'object' && Object.prototype.hasOwnProperty.call(result, 'ok')) {
         if (result.ok === true) return result.value;
         const error = apiError(result.error?.code, result.error?.details);
+        if (result.error?.message) error.message = result.error.message;
         if (Number.isInteger(result.error?.status)) error.status = result.error.status;
         throw error;
     }
@@ -2137,6 +2138,12 @@ function createFootageConverterController(options = {}) {
     // showing it again reads the status at once and starts the poll again.
     let autoReady = false;
     let autoPaused = false;
+    let startupFailureShown = false;
+    function showStartupFailure(error) {
+        if (startupFailureShown) return;
+        startupFailureShown = true;
+        notify(describeError(error), { type: 'error', timeoutMs: 0, dismissible: true });
+    }
     function startAutoPoll() {
         if (autoTimer || autoPaused || !autoReady) return;
         autoTimer = setInterval(() => { void refreshAuto(); }, options.autoPollMs || 30_000);
@@ -2150,8 +2157,11 @@ function createFootageConverterController(options = {}) {
         if (typeof api.getConverterAuto !== 'function') return;
         try {
             autoState = unwrap(await api.getConverterAuto());
+            startupFailureShown = false;
             renderAuto();
-        } catch (_) { /* automatic conversion unavailable */ }
+        } catch (error) {
+            if (error?.code === 'CONVERTER_FAILED') showStartupFailure(error);
+        }
     }
 
     function hourValue(control, fallback) {
@@ -2259,6 +2269,7 @@ function createFootageConverterController(options = {}) {
 
     function describeError(error) {
         const labels = {
+            CONVERTER_STARTING: ['errorConverterStarting', 'The Encoder is still starting. Try again in a moment.'],
             SOURCE_REQUIRED: ['errorSourceRequired', 'Choose a source folder before starting.'],
             DESTINATION_REQUIRED: ['errorDestinationRequired', 'Choose a destination folder for separate output.'],
             BITRATE_INVALID: ['errorBitrateInvalid', 'Enter a bitrate between 0.25 and 100 Mbps.'],
@@ -2272,6 +2283,10 @@ function createFootageConverterController(options = {}) {
             LANES_TOO_MANY: ['errorLanesTooMany', 'Up to {max} conversions at once in total.'],
             INVALID_LANES: ['errorInvalidLanes', "These GPU settings can't be used. Reload the page and set them again."]
         };
+        if (error?.code === 'CONVERTER_FAILED') {
+            const reason = error.message && error.message !== error.code ? error.message.replace(/\.$/, '') : 'Check the server log for details';
+            return message('errorConverterFailed', "The Encoder couldn't start: {reason}. Fix the problem, then restart the container.", { reason });
+        }
         if (error?.code === 'DEVICE_UNSUPPORTED') {
             const codec = error.details?.codec || selectedCodec();
             return message('errorDeviceUnsupported', "{device} can't encode {codec}. Set it to Off or pick another codec.", {
@@ -2513,7 +2528,8 @@ function createFootageConverterController(options = {}) {
             if (current) applySnapshot(current, current.revision);
             else render();
         } catch (error) {
-            notify(describeError(error), { type: 'error' });
+            if (error?.code === 'CONVERTER_FAILED') showStartupFailure(error);
+            else notify(describeError(error), { type: 'error' });
             render();
         }
         return controller;

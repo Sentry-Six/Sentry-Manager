@@ -1,8 +1,20 @@
 {
   "versions": [
     {
-      "version": "2026.12-community-fixes",
+      "version": "2026.12-encoder-startup",
       "build": "next",
+      "date": "2026-12-19",
+      "title": "Encoder startup errors",
+      "changes": [
+        {
+          "type": "fix",
+          "description": "If the Encoder can't start, the page now tells you why and what to do next."
+        }
+      ]
+    },
+    {
+      "version": "2026.12-community-fixes",
+      "build": 48,
       "date": "2026-12-16",
       "title": "Faster setup on network shares, a Pause that stays put, and fixes from chufleco",
       "changes": [

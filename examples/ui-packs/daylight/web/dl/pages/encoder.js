@@ -3,7 +3,7 @@
 // once (per GPU / node), automatic conversion, and a speed test.
 
 import '/web/vehicleEncoding.js';
-import { recoveryText } from '/web/converterStatus.js';
+import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { api, esc, enc, icon, bytes, plural, pct, duration, meter, chip, emptyState, details, kv, confirmDialog, modal, toast, fail, busy, invoke, store, ago, fin, liveDraw, hourOpts, clockPref } from '../core.js';
@@ -32,14 +32,19 @@ const QUALITY_WORD = { high: 'Best picture', balanced: 'Balanced', small: 'Small
 
 // shared between visits: the converter's abilities, devices and folders
 const info = { caps: null, devices: null, context: null };
-async function loadInfo() {
-  const [caps, devices, context] = await Promise.all([
-    info.caps ? info.caps : invoke('getCapabilities').catch(() => null),
-    invoke('devices').catch(() => null),
-    info.context ? info.context : api('/api/studio/context').catch(() => null)
+async function loadInfo(ctx) {
+  // Devices, unlike the cached capabilities, are read on every visit.
+  const devices = await readAfterStartup(() => invoke('devices'), ctx.alive, () => {
+    ctx.view.innerHTML = `<p class="note" role="status">${esc(describe({ code: 'CONVERTER_STARTING' }))}</p>`;
+  }).catch(err => {
+    if (err?.code === 'CONVERTER_FAILED') throw err;
+    return null;
+  });
+  if (!ctx.alive()) return;
+  [info.caps, info.context] = await Promise.all([
+    info.caps || invoke('getCapabilities').catch(() => null),
+    info.context || api('/api/studio/context').catch(() => null)
   ]);
-  info.caps = caps;
-  info.context = context;
   // several GPUs, or a helper server (node: each of its graphics cards and
   // its processor is a device of its own, grouped under the helper)
   const list = Array.isArray(devices?.devices) ? devices.devices : [];
@@ -126,7 +131,10 @@ export async function render(ctx) {
   }
   if (query.get('vehicle') && vehicleById(query.get('vehicle'))) setVehicle(query.get('vehicle'));
   view.innerHTML = '<div class="page"><div class="loading"><span class="spin"></span><span>Waking up the converter…</span></div></div>';
-  await loadInfo();
+  try { await loadInfo(ctx); } catch (err) {
+    if (ctx.alive()) view.innerHTML = `<div class="note note-bad" role="alert">${icon('alert')}<span>${esc(describe(err))}</span></div>`;
+    return;
+  }
   if (!ctx.alive()) return;
   if (params[0] === 'new') return wizard(ctx);
   if (params[0] === 'speed-test') return speedTest(ctx);

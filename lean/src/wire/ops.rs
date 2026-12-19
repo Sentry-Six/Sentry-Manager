@@ -178,8 +178,11 @@ impl OpsCtx for CoreOps {
         self.srv().and_then(|s| s.converter().cloned()).is_some_and(|conv| conv.jobs.lock().unwrap().values().any(|st| super::converter::RUNNING.contains(&st.as_str())))
     }
     fn converter(&self) -> ConverterInfo {
-        let Some(conv) = self.srv().and_then(|s| s.converter().cloned()) else {
-            return ConverterInfo { ready: false, error: Some("CONVERTER_STARTING".into()), ..Default::default() };
+        let srv = self.srv();
+        let Some(conv) = srv.as_ref().and_then(|s| s.converter()) else {
+            let message = srv.as_ref().and_then(|s| s.converter_failure()).map(String::from);
+            let code = if message.is_some() { "CONVERTER_FAILED" } else { "CONVERTER_STARTING" };
+            return ConverterInfo { error: Some(code.into()), message, ..Default::default() };
         };
         let running = conv.jobs.lock().unwrap().values().any(|st| super::converter::RUNNING.contains(&st.as_str()));
         ConverterInfo {
@@ -191,6 +194,7 @@ impl OpsCtx for CoreOps {
                 c
             },
             error: None,
+            message: None,
             encoding_now: conv.runtime.encoding_now(),
             running,
             // (renameat2(RENAME_NOREPLACE) is called directly: no helper program is needed)
@@ -389,10 +393,11 @@ impl OpsCtx for CoreOps {
     fn system_summary(&self, placeholders: bool) -> Value {
         let (platform, arch) = crate::ops::build::platform_arch();
         let build = crate::ops::build::read_build_info(&self.state.config.app_root);
+        let conv = self.converter();
         json!({
             "made": crate::ops::js::iso(crate::ops::store::now_ms()), "version": build, "node": null, "platform": format!("{platform} {arch}"),
             "supervised": self.supervised(), "tlsMode": self.tls_mode(), "trustProxy": self.state.config.trust_proxy, "timezone": self.state.config.tz,
-            "gpus": self.detect_gpus(), "converter": { "ready": self.converter().ready },
+            "gpus": self.detect_gpus(), "converter": conv.with_failure(json!({ "ready": conv.ready })),
             "vehicles": self.vehicles().iter().enumerate().map(|(i, v)| {
                 let st = v.status.clone().unwrap_or_default();
                 json!({ "vehicle": if placeholders { format!("<vehicle-{}>", i + 1) } else { v.name.clone() }, "type": v.source_type, "healthy": st.healthy, "writable": st.writable, "freeBytes": st.free_bytes, "totalBytes": st.total_bytes, "recordings": v.recordings, "policy": v.policy })

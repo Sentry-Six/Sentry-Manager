@@ -1,4 +1,4 @@
-import { recoveryText } from '/web/converterStatus.js';
+import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
 import { folderNotice, folderControls } from '/web/folderWarning.js';
 import { esc, invoke as previewInvoke, api as previewApi, clientId, scope, sheet } from '../core.js';
 import { icon } from '../icons.js';
@@ -23,16 +23,8 @@ function openExpert() {
   const expert = document.getElementById('encoder-expert');
   if (expert) { expert.checked = true; expert.dispatchEvent(new Event('change', { bubbles: true })); }
 }
-const errorText = (error) => error?.message || 'Could not save these settings. Try again.';
-// Keep a server explanation as well as its code; the shared legacy invoke helper
-// exposes only the code. Scope still owns the request and navigation cancellation.
-const setupInvoke = (owner) => async (name, payload) => {
-  const out = await owner.api(`/api/converter/invoke/${name}`, {
-    method: 'POST', body: payload, headers: { 'X-Client-Id': clientId },
-  });
-  if (!out?.ok) throw Object.assign(new Error(out?.error?.message || out?.error?.code || 'Converter request failed'), { code: out?.error?.code });
-  return out.value;
-};
+const errorText = (error) => ['CONVERTER_STARTING', 'CONVERTER_FAILED'].includes(error?.code)
+  ? describe(error) : error?.message || 'Could not save these settings. Try again.';
 const QUALITY = {
   std: { dots: 5, note: 'Looks the same as the original. Fastest.' },
   med: { dots: 4, note: 'Very slight softness in fine detail.' },
@@ -43,8 +35,7 @@ const cancelPreviewId = (id) => previewApi('/api/converter/invoke/previewCancel'
 }).catch(() => {});
 
 async function renderStatus(mount, ctx, initial, show) {
-  const { api, confirmDialog } = ctx.scope;
-  const invoke = setupInvoke(ctx.scope);
+  const { api, confirmDialog, invoke } = ctx.scope;
   const vehicle = ctx.current(), root = rootOf(vehicle), zone = browserZone();
   let auto = initial, saved = null, jobs = [], days = [], encoder = null, snapshot = null, nodeWaiting = null;
   let readError = '', commandError = '', busy = false, loading = false, loaded = false, stopped = false;
@@ -327,8 +318,17 @@ export async function render(mount, ctx) {
     return;
   }
   mount.innerHTML = '<p role="status">Loading encoder setup…</p>';
-  const auto = await ctx.scope.invoke('getAuto');
-  if (!ctx.alive()) return;
+  let auto;
+  try {
+    auto = await readAfterStartup(() => ctx.scope.invoke('getAuto'), ctx.scope.alive, () => {
+      mount.querySelector('[role=status]').textContent = describe({ code: 'CONVERTER_STARTING' });
+    });
+  } catch (error) {
+    if (error?.code !== 'CONVERTER_FAILED') throw error;
+    if (ctx.alive()) mount.innerHTML = `<section class="card"><p class="encoder-problem" role="alert">${esc(describe(error))}</p></section>`;
+    return;
+  }
+  if (!ctx.scope.alive()) return;
   let owner, cleanup, opened = false;
   async function show(current, editing = false) {
     const focus = opened; opened = true;
@@ -369,8 +369,7 @@ export async function render(mount, ctx) {
 }
 
 async function renderWizard(mount, ctx, auto, editing, show) {
-  const { api } = ctx.scope;
-  const invoke = setupInvoke(ctx.scope);
+  const { api, invoke } = ctx.scope;
   const vehicle = ctx.current(), root = rootOf(vehicle), zone = browserZone();
   const saved = auto.settings?.configs?.find((entry) => entry.sourceRoot === root) || auto.saved?.find((entry) => entry.sourceRoot === root);
   // A new setup starts with the guided defaults; an existing shared schedule

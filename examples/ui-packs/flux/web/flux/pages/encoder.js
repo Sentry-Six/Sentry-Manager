@@ -1,7 +1,7 @@
 // Encoder: start, watch and steer conversions through /api/converter/invoke/* and
 // the /api/converter/events stream. Per-lane throughput comes from /api/stats.
 import '/web/vehicleEncoding.js';
-import { recoveryText } from '/web/converterStatus.js';
+import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { esc, api, invoke, state, current, sourceOf, bytes, rate, pct, num, dur, energy, watts, money, icon, toast, confirmDialog, busy, store, fin, plural, isoish, debounce, bus, CLIENT_ID, liveDraw } from '../core.js';
@@ -39,7 +39,11 @@ const ERRORS = {
   NETWORK_ERROR: 'Could not reach the server.',
   TIMEOUT: 'The server took too long to answer.'
 };
-const errText = (e) => (e?.code === 'DEVICE_UNSUPPORTED' && e.details ? `${e.details.device} can't encode ${String(e.details.codec).toUpperCase()}. Set it to 0 or pick another codec.` : ERRORS[e?.code] || `Converter: ${e?.code || 'failed'}`);
+function errText(e) {
+  if (e?.code === 'CONVERTER_FAILED') return window.SentryVehicleEncoding.errorText(e);
+  if (e?.code === 'DEVICE_UNSUPPORTED' && e.details) return `${e.details.device} can't encode ${String(e.details.codec).toUpperCase()}. Set it to 0 or pick another codec.`;
+  return ERRORS[e?.code] || `Converter: ${e?.code || 'failed'}`;
+}
 const unwrap = (r) => {
   if (r?.ok) return r.value;
   throw Object.assign(new Error(errText(r?.error)), { code: r?.error?.code });
@@ -54,7 +58,16 @@ export default {
       el.innerHTML = '<section class="card"><h2>Encoder setup is for administrators.</h2><a href="#/viewer">Open Viewer</a></section>';
       return;
     }
+    const c = await readAfterStartup(() => invoke('getCapabilities'), seq, () => {
+      el.innerHTML = '<div class="phead"><h1>Encoder</h1><p role="status">The converter is starting…</p></div>';
+    });
+    if (!seq()) return;
+    if (c.error?.code === 'CONVERTER_FAILED') {
+      el.innerHTML = `<section class="card"><h1>Encoder ${chip('failed', 'red')}</h1><p role="alert">${esc(errText(c.error))}</p></section>`;
+      return;
+    }
     let snap = null;
+    let startupError = null;
     let live = null;
     let enc = null; // /api/stats encoder block
     let price = null;
@@ -148,6 +161,13 @@ export default {
 
     // ---------- header + KPIs ----------
     function drawHead() {
+      if (startupError) {
+        const failed = startupError.code === 'CONVERTER_FAILED';
+        $('#enc-state').innerHTML = chip(failed ? 'failed' : 'starting', failed ? 'red' : 'violet');
+        $('#enc-sub').textContent = failed ? errText(startupError) : 'The converter is starting…';
+        $('#enc-actions').replaceChildren();
+        return;
+      }
       const s = snap;
       const stName = s?.state || 'idle';
       $('#enc-state').innerHTML = chip(stName.replace('_', ' '), STATE_TONE[stName] || '');
@@ -679,11 +699,11 @@ export default {
     }
     async function refreshCurrent() {
       const r = await invoke('getCurrent');
+      if (!seq()) return;
+      startupError = ['CONVERTER_FAILED', 'CONVERTER_STARTING'].includes(r.error?.code) ? r.error : null;
       if (r.ok) {
         if (r.value) applySnap(r.value, true);
         else snap = null;
-      } else if (r.error?.code === 'CONVERTER_STARTING') {
-        $('#enc-sub').textContent = 'The converter is starting…';
       }
       drawAll();
     }
@@ -727,6 +747,7 @@ export default {
           enc = s.encoder;
           price = s.price;
           power = s.power || null;
+          if (startupError?.code === 'CONVERTER_STARTING') await refreshCurrent();
           drawAll();
         } catch { /* keep the last */ }
       }
@@ -734,7 +755,7 @@ export default {
     }
 
     // ---------- start ----------
-    const [d, c, a, x] = await Promise.all([invoke('devices'), invoke('getCapabilities'), invoke('getAuto'), api('/api/stats').catch(() => ({}))]);
+    const [d, a, x] = await Promise.all([invoke('devices'), invoke('getAuto'), api('/api/stats').catch(() => ({}))]);
     devices = d.ok ? d.value?.devices || [] : [];
     caps = c.ok ? c.value || {} : {};
     auto = a.ok ? a.value : null;

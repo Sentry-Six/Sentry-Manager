@@ -85,6 +85,8 @@ export const ERROR_WORDS = {
   CANCELLED: 'Cancelled.',
 };
 export const describe = (err) => {
+  if (err?.code === 'CONVERTER_FAILED')
+    return `The Encoder couldn't start: ${err.message?.replace(/\.$/, '') || 'Check the server log for details'}. Fix the problem, then restart the container.`;
   if (err?.code === 'DEVICE_UNSUPPORTED' && err.details?.device)
     return `${err.details.device} can’t encode ${CODEC_WORD[err.details.codec] || err.details.codec}. Set it to Off or pick another format.`;
   return (

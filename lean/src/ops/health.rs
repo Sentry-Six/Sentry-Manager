@@ -41,6 +41,13 @@ fn check(id: &str, group: &str, label: &str, status: &str, detail: &str, hint: &
     json!({ "detail": detail, "hint": hint, "id": id, "group": group, "label": label, "status": status })
 }
 
+fn encoder_failure(message: &str) -> Value {
+    let mut failure = check("encoder", "Video", "Encoder", "bad", &format!("The Encoder couldn't start: {message}"), "Fix the problem, then restart the container.");
+    failure["code"] = json!("CONVERTER_FAILED");
+    failure["message"] = json!(message);
+    failure
+}
+
 /// Every check, in the order health.js runs them.
 pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
     let mut out = Vec::new();
@@ -190,7 +197,9 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
     out.push(check("ffprobe", "Video", "ffprobe runs", if fp.is_ok() { "ok" } else { "bad" }, fp.as_ref().err().map_or("", |e| e.as_str()), if fp.is_ok() { "" } else { "The image is damaged: pull it again." }));
     let gpus = ctx.usable_gpus();
     let conv = ctx.converter();
-    if !conv.ready {
+    if let Some(message) = &conv.message {
+        out.push(encoder_failure(message));
+    } else if !conv.ready {
         out.push(check("encoder", "Video", "Converter", "warn", "The converter has not started.", "See the logs below for why."));
     } else if conv.encoding_now {
         out.push(check("encoder", "Video", "GPU encoder", "skip", "Not tested while something converts (a busy GPU would fail the test).", ""));
@@ -251,6 +260,16 @@ impl Health {
         self.last.lock().unwrap().clone()
     }
 
+    /// A page may have run Health before the last startup attempt. Keep
+    /// the other checks and their timestamps intact.
+    pub fn converter_failed(&self, message: &str) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(checks) = last.as_mut().and_then(|v| v["checks"].as_array_mut()) else { return };
+        if let Some(encoder) = checks.iter_mut().find(|c| c["id"] == "encoder") {
+            *encoder = encoder_failure(message);
+        }
+    }
+
     /// Runs every check; a run already going is waited for and its result given.
     pub fn run(&self, ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>, startup: bool) -> Value {
         {
@@ -271,9 +290,17 @@ impl Health {
             }
         }
         let _over = Over(self);
-        let list = checks(ctx, snapshots);
+        let mut list = checks(ctx, snapshots);
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        // If startup ended during this run, don't write an old warning back
+        // over the failure that converter_failed just recorded.
+        if let Some(encoder) = list.iter_mut().find(|c| c["id"] == "encoder" && c["status"] == "warn") {
+            if let Some(message) = ctx.converter().message {
+                *encoder = encoder_failure(&message);
+            }
+        }
         let res = json!({ "at": now_ms(), "checks": list, "startup": startup });
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(res.clone());
+        *last = Some(res.clone());
         res
     }
 
