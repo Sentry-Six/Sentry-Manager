@@ -73,14 +73,14 @@ for (const [name, file, call, ask, config] of [
 
 test('daylight: the schedule goes without settings, unless the settings were changed too', async () => {
   const code = between(read('examples/ui-packs/daylight/web/dl/pages/encoder.js'), '  async function saveAuto(turnOn, btn) {', '\n  draw();\n');
-  const save = async ({ turnOn, configs, fields }) => {
+  const save = async ({ turnOn, configs, fields, above = { concurrency: 3 }, use = true }) => {
     const sent = [];
     const FormDataOf = class { get(k) { return fields[k] ?? null; } getAll(k) { return fields[k] || []; } };
-    await new Function('auto', 'view', 'vehicle', 'FormData', 'invoke', 'footageOf', 'vehicleForRoot', 'canReplace', 'GROUPS', 'configFrom', 'confirmDialog', 'busy', 'toast', 'draw', 'describe', 'esc',
+    await new Function('auto', 'view', 'vehicle', 'FormData', 'invoke', 'footageOf', 'vehicleForRoot', 'canReplace', 'GROUPS', 'configFrom', 'confirmDialog', 'busy', 'toast', 'draw', 'describe', 'esc', 'info', 'window', 'parallelConfig',
       `${code}\nreturn saveAuto(${turnOn}, null);`)(
       { settings: settings(...configs) }, { querySelector: () => ({}) }, () => ({ id: 'a', name: 'Car', root: '/a' }), FormDataOf,
       async (_name, body) => { sent.push(body); return { settings: settings(...configs) }; }, (v) => v.root, () => null, () => true, ['RecentClips', 'SavedClips', 'SentryClips'],
-      () => 'the form', async () => true, async (_b, fn) => fn(), () => {}, () => {}, String, String);
+      () => 'the form', async () => use, async (_b, fn) => fn(), () => {}, () => {}, String, String, { devices: [] }, { SentryVehicleEncoding }, () => above);
     return sent;
   };
   const fields = { interval: '180', window: 'any', codec: 'av1', profile: 'quality', mode: 'replace', group: ['SentryClips'] };
@@ -88,6 +88,13 @@ test('daylight: the schedule goes without settings, unless the settings were cha
   assert.deepEqual([sent.length, sent[0].enabled, sent[0].intervalMinutes, 'config' in sent[0]], [1, true, 180, false]);
   sent = await save({ turnOn: true, configs: [car('/a')], fields: { ...fields, codec: 'h265' } });
   assert.equal(sent[0].config, 'the form');
+  // only the clips at once differ: the owner is asked, and everything else stays the vehicle's own
+  const above = { concurrency: 4, lanes: [{ device: 'cpu', concurrency: 4 }] };
+  const own = car('/a', { lanes: [{ device: 'cpu', concurrency: 3 }], nodesOff: ['node:x'] });
+  sent = await save({ turnOn: true, configs: [own], fields, above });
+  assert.deepEqual(sent[0].config, { ...car('/a'), ...above });
+  sent = await save({ turnOn: true, configs: [own], fields, above, use: false });
+  assert.deepEqual([sent.length, 'config' in sent[0]], [1, false]);
   // the vehicle shown is not automatic, or is turned off: the other one is not sent again
   sent = await save({ turnOn: false, configs: [car('/b')], fields });
   assert.deepEqual([sent.length, sent[0].enabled, 'config' in sent[0], 'removeSource' in sent[0]], [1, true, false, false]);

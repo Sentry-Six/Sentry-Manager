@@ -290,6 +290,24 @@ impl Service {
         }
     }
 
+    /// An ended job's lanes with each number the owner set for a node since it ended (the device's
+    /// `atOnce`), for a retry of its failed clips; None when there is none.
+    pub fn lanes_with_newer_counts(&self, m: &Manifest) -> Option<Value> {
+        let was = lanes_of(m)?;
+        let ended = m.get("updatedAt").and_then(Value::as_i64)?;
+        let find = self.0.o.resolve_device.as_ref()?;
+        let mut now = was.clone();
+        for id in was.as_array()?.iter().filter_map(|l| l["device"].as_str()) {
+            let Some(d) = find(id) else { continue };
+            if let (Some(at), Some(n)) = (d["atOnce"]["at"].as_i64(), d["atOnce"]["count"].as_i64()) {
+                if at > ended {
+                    now = contracts::lanes_with_count(&now, &[id.to_string()], n).unwrap_or(now);
+                }
+            }
+        }
+        (now != was).then_some(now)
+    }
+
     /// setLanes after its checks: the GPUs are looked up first, so the new lanes start as saved
     pub fn set_lanes_now(&self, rt: &Arc<Runtime>, lanes: &Value) -> SResult<Value> {
         self.set_lanes_now_snap(rt, lanes).map(|s| s.to_value())

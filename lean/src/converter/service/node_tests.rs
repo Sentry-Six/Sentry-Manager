@@ -153,6 +153,29 @@ fn a_node_lane_encodes_there_its_pictures_are_checked_here_and_the_clip_is_saved
     assert!(r.compared.lock().unwrap().is_empty());
 }
 
+/// "Use N at once" pressed after a job ended: Retry failed goes on with the new number.
+#[test]
+fn a_retry_uses_the_number_the_owner_set_since_the_job_ended() {
+    if !ffmpeg_on() {
+        return;
+    }
+    for (at, want) in [(1_i64, 2), (4_000_000_000_000, 4)] {
+        let mut device = node_device(8);
+        device["atOnce"] = json!({ "count": 4, "at": at });
+        let r = rig(2, vec![device, uhd(), cpu()], true);
+        *r.node.behaviour.lock().unwrap() = "fail".into();
+        let id = r.h.service().start(&r.h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 2 }] }))).unwrap();
+        let job = r.h.finish_job(&id);
+        assert!(states(&job).iter().all(|s| s.starts_with("failed:")), "{:?}", states(&job));
+        *r.node.behaviour.lock().unwrap() = String::new();
+        r.h.service().retry_failed(&id).unwrap();
+        let job = r.h.finish_job(&id);
+        assert!(states(&job).iter().all(|s| s == "completed:converted"), "{:?}", states(&job));
+        assert_eq!((&job["config"]["lanes"], &job["config"]["concurrency"]), (&json!([{ "device": NODE, "concurrency": want }]), &json!(want)));
+        assert_eq!(r.node.slots.lock().unwrap().last(), Some(&json!([NODE, want])));
+    }
+}
+
 /// A clip whose original has a zero-length frame is encoded here, its
 /// zero-length frame left out by this server's encode: a node is not told
 /// which pictures to leave out.

@@ -449,7 +449,14 @@ async function overview(ctx) {
             draw();
             return;
           }
-          auto = await invoke('setAuto', { enabled: true, ...common, ...(unchanged ? {} : { config: configFrom(ch, v) }) });
+          let config = unchanged ? null : configFrom(ch, v);
+          // (other numbers under Clips at once than the vehicle converts with: the owner says whether they count here too)
+          if (unchanged && info.devices) {
+            const { nodesOff, lanes, ...own } = mine;
+            const above = { ...own, ...parallelConfig() };
+            if (!window.SentryVehicleEncoding.sameSettings(mine, above) && await confirmDialog({ title: `Use these clips at once for ${v.name} too?`, body: `<p>The numbers under Clips at once differ from the ones ${esc(v.name)} is converted with automatically.</p>`, ok: 'Use the new numbers', cancel: 'Keep its numbers' })) config = above;
+          }
+          auto = await invoke('setAuto', { enabled: true, ...common, ...(config ? { config } : {}) });
           toast(unchanged ? 'Options saved.' : `Automatic conversion is on for ${v.name}.`, { kind: 'good' });
         } else if (mine) {
           // (the other vehicles keep converting)

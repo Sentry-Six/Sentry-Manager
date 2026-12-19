@@ -1568,13 +1568,21 @@ impl Service {
                     return Err(service_error("RECOVERY_REQUIRED"));
                 }
             }
+            let lanes = self.lanes_with_newer_counts(&m);
             self.update(&rt, |s| {
                 let items = s.manifest.items.iter().map(|i| if i.state() == ItemState::Failed {
                     ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Queued.into())), ("attempts", Some(json!(0))), ("failure", None), ("resultCode", None)]))
                 } else {
                     ItemIn::Trusted(i.clone())
                 }).collect();
-                Some(Patch::new().state(JobState::Waiting).set("summary", Value::Null).set("summaryDismissed", json!(false)).set("failure", Value::Null).items(items))
+                let mut patch = Patch::new().state(JobState::Waiting).set("summary", Value::Null).set("summaryDismissed", json!(false)).set("failure", Value::Null);
+                if let Some(lanes) = &lanes {
+                    let mut c = s.manifest.config().clone();
+                    c["concurrency"] = json!(contracts::lanes_total(lanes));
+                    c["lanes"] = lanes.clone();
+                    patch = patch.set("config", c);
+                }
+                Some(patch.items(items))
             })?;
             {
                 let mut s = rt.lock();
