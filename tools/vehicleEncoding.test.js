@@ -28,6 +28,17 @@ test('removing one turns its automatic conversion off, then forgets it', async (
   assert.deepEqual(sent.map(([n]) => n), ['forgetVehicle']);
 });
 
+test('the schedule and the settings of a vehicle are told apart', () => {
+  const { sameSettings, scheduleChanged } = require('../web/vehicleEncoding.js');
+  const car = { sourceRoot: '/a', destinationRoot: null, codec: 'h265', profileId: 'balanced', outputMode: 'replace', includedGroups: ['RecentClips', 'SavedClips'], verifyMode: 'quick', lanes: [{ device: 'x', concurrency: 1 }, { device: 'cpu', concurrency: 2 }], concurrency: 3, nodesOff: ['node:1'] };
+  assert.equal(sameSettings(car, { ...car, nodesOff: undefined, concurrency: undefined, lanes: [...car.lanes].reverse(), includedGroups: ['SavedClips', 'RecentClips'] }), true);
+  for (const other of [{ codec: 'av1' }, { outputMode: 'separate' }, { lanes: [car.lanes[0]] }, { keepOffTarget: true }]) assert.equal(sameSettings(car, { ...car, ...other }), false);
+  assert.equal(sameSettings({ ...car, profileId: 'smallest', lanes: undefined }, { ...car, profileId: 'smallest', concurrency: undefined }), true);
+  const s = { intervalMinutes: 60, window: { startHour: 1, endHour: 5 }, holdManual: true, keepRunning: false };
+  assert.equal(scheduleChanged(s, { ...s, window: { endHour: 5, startHour: 1 } }), false);
+  for (const other of [{ intervalMinutes: 180 }, { window: null }, { window: { follow: 'off-peak' } }, { holdManual: false }, { keepRunning: true }]) assert.equal(scheduleChanged(s, { ...s, ...other }), true);
+});
+
 test('a read-only folder is said in words', () => {
   assert.match(errorText({ code: 'SOURCE_READ_ONLY' }), /read-only/);
 });

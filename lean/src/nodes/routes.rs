@@ -264,10 +264,16 @@ impl NodesApi {
         if let Some(params) = route("POST", "/api/nodes/:id/slots") {
             let id = &params["id"];
             let n = r.body.get("slots").map(crate::ops::js::number).unwrap_or(f64::NAN);
-            if let Err(e) = self.nodes.set_slots(id, &super::jnum(n)) {
-                return Some(fail(e));
-            }
+            let lanes = match self.nodes.use_count(id, &super::jnum(n)) {
+                Ok(l) => l,
+                Err(e) => return Some(fail(e)),
+            };
             ctx.audit(Level::Info, &format!("Node {id} set to {} clips at once: {by}", crate::ops::js::num_text(n)));
+            // (the vehicles' settings and the jobs under way follow: each job tells the node its own
+            // number, so theirs would undo this one)
+            if let Err(e) = ctx.node_count_set(&lanes, n as i64) {
+                return Some(Reply::error(500, &format!("The node now converts {} at once, but the vehicles' settings could not be changed ({e}). Try again.", crate::ops::js::num_text(n))));
+            }
             return Some(Reply::ok(json!({ "ok": true })));
         }
         if let Some(params) = route("PUT", "/api/nodes/:id") {

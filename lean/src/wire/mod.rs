@@ -230,12 +230,23 @@ pub fn build(state: Arc<AppState>, r: &mut Router) -> Arc<Server> {
     srv
 }
 
+/// Two vehicles on one share under two names of its server: what one protects shows in both at once.
+fn find_same_servers(app: &App) {
+    for id in app.vehicles.find_same_servers() {
+        app.rebuild(&id, None);
+        app.core.announce("inventory");
+    }
+}
+
 /// Start the areas' background work: shares and scans, policies, the viewer's passes, ops' checks.
 pub fn start(srv: &Arc<Server>) {
     let app = srv.app().clone();
     crate::footage::routes::wire(&app);
     app.vehicles.bootstrap_from_env();
     app.vehicles.start_all();
+    // (names are looked up behind the start, never in its way)
+    let a = app.clone();
+    srv.rt.spawn_blocking(move || find_same_servers(&a));
     // a light rescan of every healthy share every SCAN_INTERVAL_MINUTES (inventory.js: every sixth looks at every file)
     let minutes = srv.state.config.scan_interval_minutes;
     let minutes = if minutes.is_finite() && minutes > 0.0 { minutes } else { 15.0 };
@@ -253,6 +264,8 @@ pub fn start(srv: &Arc<Server>) {
                         a.scan(&v.id, true);
                     }
                 }
+                // (names that gave no address yet, and vehicles added since)
+                find_same_servers(&a);
             })
             .await;
         }

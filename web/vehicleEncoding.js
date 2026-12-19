@@ -128,6 +128,22 @@
     const saved = (state?.saved || []).find((c) => c.sourceRoot === folder);
     return saved ? { config: saved, automatic: false } : null;
   }
+  /** Whether two configs convert a vehicle's clips the same way. */
+  function sameSettings(a, b) {
+    const key = (c) => {
+      // (Smallest runs on the CPU only: its devices are kept as their total)
+      const lanes = Array.isArray(c.lanes) ? c.lanes : null;
+      const atOnce = !lanes ? c.concurrency : c.profileId === 'smallest' ? lanes.reduce((n, l) => n + l.concurrency, 0) : lanes.map((l) => `${l.device} ${l.concurrency}`).sort();
+      return JSON.stringify([c.codec, c.profileId, c.bitrateKbps || 0, c.qualityLevel || '', c.keepOffTarget === true, c.keepLarger === true,
+        c.outputMode, c.destinationRoot || '', c.verifyMode || 'quick', [...(c.includedGroups || [])].sort(), c.groupOrder || DEFAULT_ORDER, atOnce]);
+    };
+    return key(a) === key(b);
+  }
+  /** Whether an interface's schedule differs from the saved one. */
+  function scheduleChanged(settings, next) {
+    const key = (s) => JSON.stringify([s.intervalMinutes || 60, s.window?.follow || '', s.window?.startHour ?? '', s.window?.endHour ?? '', Boolean(s.window) && s.holdManual === true, s.keepRunning === true]);
+    return key(settings || {}) !== key(next);
+  }
   const folderOf = (v) => v.studioRoot || v.root;
   /** Saved settings of folders no vehicle uses: [{ config, automatic }]. */
   function unusedFolders(state, cars) {
@@ -582,7 +598,40 @@
     };
   }
 
-  const api = { formFields, describe, summary, savedFor, unusedFolders, save, remove, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
+  /**
+   * The Encoder's remembered rows (device id → clips at once) with the number
+   * the owner set last for a node (Nodes > Benchmark, "Use N at once"; the
+   * devices answer's atOnce), each taken once per interface, so a row set by
+   * hand afterwards stays. A row that is Off stays Off; one never set takes it
+   * only with `missing`. null: nothing to change.
+   */
+  function withNodeCounts(ui, lanes, devices, { missing = false, storage } = {}) {
+    const key = `nodeCountsSeen:${ui}`;
+    const next = { ...(lanes || {}) };
+    let fresh = false;
+    let changed = false;
+    try {
+      const store = storage || globalThis.localStorage;
+      const seen = JSON.parse(store.getItem(key) || '{}') || {};
+      for (const d of devices || []) {
+        const set = d?.atOnce;
+        if (!set || !Number.isSafeInteger(set.count) || seen[d.id] === set.at) continue;
+        seen[d.id] = set.at;
+        fresh = true;
+        // (a whole node's row, saved before nodes listed their GPUs, is its default device's)
+        const node = String(d.id).split('@')[0];
+        const row = d.id in next ? d.id : d.isDefault === true && node in next ? node : null;
+        if (row ? !(next[row] > 0) : !missing || d.isDefault === false) continue;
+        if (row) delete next[row];
+        next[d.id] = set.count;
+        changed = true;
+      }
+      if (fresh) store.setItem(key, JSON.stringify(seen));
+    } catch (_) { return null; }
+    return changed ? next : null;
+  }
+
+  const api = { formFields, withNodeCounts, describe, summary, sameSettings, scheduleChanged, savedFor, unusedFolders, save, remove, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
   root.SentryVehicleEncoding = api;
   if (typeof module === 'object' && module && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

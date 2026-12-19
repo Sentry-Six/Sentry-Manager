@@ -493,6 +493,14 @@ impl Converter {
         Ok(v)
     }
 
+    /// The owner set how many clips a node converts at once: the saved settings first (later jobs),
+    /// then the jobs under way. An error when the settings could not be saved.
+    pub fn set_node_count(&self, ids: &[String], n: i64) -> Result<(), String> {
+        let kept = self.auto.set_node_count(ids, n);
+        self.service.set_node_count(ids, n);
+        kept
+    }
+
     pub fn jobs_root(&self) -> &Path {
         self.store.root()
     }

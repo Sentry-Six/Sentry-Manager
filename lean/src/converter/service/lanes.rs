@@ -273,6 +273,23 @@ impl Service {
         Ok(Snap::of(&rt.manifest()))
     }
 
+    /// The owner set how many clips a node converts at once (Nodes > Benchmark): the jobs under
+    /// way that use it (`ids`: its lanes) follow now, manual or automatic.
+    pub fn set_node_count(&self, ids: &[String], n: i64) {
+        let jobs: Vec<(String, Value)> = self.0.jobs.lock().unwrap().values().filter_map(|rt| {
+            let m = rt.manifest();
+            if m.state().is_terminal() {
+                return None;
+            }
+            contracts::lanes_with_count(&lanes_of(&m)?, ids, n).map(|l| (m.id().to_string(), l))
+        }).collect();
+        for (id, lanes) in jobs {
+            if let Err(e) = self.set_lanes_snap(&id, &lanes) {
+                eprintln!("[CONVERTER] The job {id} keeps its number of clips at once on the node ({})", e.code.as_deref().unwrap_or("OPERATION_FAILED"));
+            }
+        }
+    }
+
     /// setLanes after its checks: the GPUs are looked up first, so the new lanes start as saved
     pub fn set_lanes_now(&self, rt: &Arc<Runtime>, lanes: &Value) -> SResult<Value> {
         self.set_lanes_now_snap(rt, lanes).map(|s| s.to_value())

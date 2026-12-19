@@ -6,6 +6,17 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Node numbers that stay, and schedule and share fixes
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Fixed
+
+- After a node benchmark, "Use N at once" now stays: every vehicle that uses that node, the conversions already running and all later ones keep that number, also after a restart, until you change it yourself. If you pressed it before this update, press it once more.
+- The Encoder in every interface and browser now shows the number you chose for a node, instead of an older one it remembered or the last job's. A row you turn Off stays Off.
+- Changing only the automatic conversion schedule (how often, which hours) is now saved in every interface. Aurora was refused, and the others could change a vehicle's own conversion settings along with it.
+- The same network share can no longer be added for two vehicles under two names of one NAS, such as //nas/cam and //192.168.1.5/cam. Two vehicles that already share one that way are left as they are: the log names them, and what is protected in one is kept in both.
+
 ## Build 187: Many bugs found and fixed
 
 _December 18, 2026_

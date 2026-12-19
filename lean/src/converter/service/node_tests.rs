@@ -242,6 +242,28 @@ fn a_node_lane_is_sent_15_clips_ahead_and_a_lower_row_takes_the_waiting_ones_bac
     assert!(job["items"].as_array().unwrap().iter().all(|i| i["attempts"].as_i64().unwrap_or(0) <= 1), "a try taken back is not counted");
 }
 
+/// "Use N at once" under Nodes while a job runs there: the job follows, and goes on with it.
+#[test]
+fn a_nodes_number_set_by_the_owner_is_used_by_the_job_under_way() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let r = rig(24, vec![node_device(8), uhd(), cpu()], true);
+    r.node.hold.store(true, Ordering::SeqCst);
+    let id = r.h.service().start(&r.h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 2 }] }))).unwrap();
+    assert!(until(|| r.node.running.load(Ordering::SeqCst) == 17));
+    r.h.service().set_node_count(&[NODE.to_string()], 4);
+    assert!(until(|| r.node.running.load(Ordering::SeqCst) == 19), "4 converting there and 15 sent ahead");
+    let config = r.h.service().get(&id).unwrap()["config"].clone();
+    assert_eq!((&config["lanes"], &config["concurrency"]), (&json!([{ "device": NODE, "concurrency": 4 }]), &json!(4)));
+    assert_eq!(r.node.slots.lock().unwrap().last(), Some(&json!([NODE, 4])), "the node is told the new number, not the old one");
+    r.node.release.store(true, Ordering::SeqCst);
+    let job = r.h.finish_job(&id);
+    assert_eq!(job["state"], "completed");
+    r.h.service().set_node_count(&[NODE.to_string()], 1);
+    assert_eq!(r.h.service().get(&id).unwrap()["config"]["lanes"], config["lanes"], "an ended job stays as it was");
+}
+
 /// Only nodes convert (this server set to Off): a node that cannot be reached is waited for. Every
 /// clip of a large run failed in seconds before.
 #[test]

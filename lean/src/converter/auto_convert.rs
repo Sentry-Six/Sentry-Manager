@@ -9,7 +9,7 @@
 //! Promises become one state lock held briefly (service calls, scans and
 //! file writes happen outside it) and one tick at a time.
 
-use super::contracts::{lanes_total, node_key_of, normalize_lanes};
+use super::contracts::{lanes_total, lanes_with_count, node_key_of, normalize_lanes, SMALLEST_PROFILE_ID};
 use super::service::SResult;
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
@@ -1809,6 +1809,41 @@ impl Auto {
         }
         self.replace_config(&current, Value::Object(ordered))?;
         Ok(self.get_state())
+    }
+
+    /// The owner set how many clips a node converts at once (Nodes > Benchmark): every vehicle's
+    /// saved settings, automatic or not, that use it (`ids`: its lanes) follow, so later jobs
+    /// keep that number.
+    pub fn set_node_count(&self, ids: &[String], n: i64) -> Result<(), String> {
+        let with = |list: &[Value]| -> Vec<Value> {
+            list.iter().map(|c| {
+                let mut c = c.clone();
+                if c["profileId"] != SMALLEST_PROFILE_ID {
+                    if let Some(lanes) = c.get("lanes").and_then(|l| lanes_with_count(l, ids, n)) {
+                        c["concurrency"] = json!(lanes_total(&lanes));
+                        c["lanes"] = lanes;
+                    }
+                }
+                c
+            }).collect()
+        };
+        {
+            // (kept on disk first, as in replace_config)
+            let mut s = self.lock();
+            let mut settings = s.settings.clone();
+            settings["configs"] = Value::Array(with(s.settings["configs"].as_array().map(Vec::as_slice).unwrap_or(&[])));
+            if settings != s.settings {
+                self.write_json(SETTINGS_FILE, &settings).map_err(|e| super::owned::code_of(&e).to_string())?;
+                s.settings = settings;
+            }
+            let saved = with(&s.saved);
+            if saved != s.saved {
+                self.write_json(SAVED_FILE, &Value::Array(saved.clone())).map_err(|e| super::owned::code_of(&e).to_string())?;
+                s.saved = saved;
+            }
+        }
+        self.changed();
+        Ok(())
     }
 
     /// saveVehicle(config): one vehicle's settings saved without automatic conversion

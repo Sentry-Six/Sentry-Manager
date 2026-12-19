@@ -567,6 +567,60 @@ fn set_lanes_saves_the_lanes_and_their_total_and_a_bad_saved_value_is_left_out()
     assert_eq!(st["settings"]["configs"][0]["concurrency"], 5);
 }
 
+/// Nodes > Benchmark, "Use N at once": the next automatic job went back to the saved number.
+#[test]
+fn a_nodes_number_set_by_the_owner_is_every_vehicles_and_stays_until_they_change_it() {
+    let t = cars();
+    let dir = t._d.path();
+    let gpu = format!("{NODE_KEY}@pci:0000:01:00.0");
+    let with = |root: &str, lanes: Value| {
+        let mut c = car(root, "h265");
+        c["lanes"] = lanes;
+        c
+    };
+    let auto = |root: &str, lanes: Value| {
+        t.auto.configure(&shared(json!({ "enabled": true, "config": with(root, lanes) }))).unwrap();
+        wait_ticks(&t.auto);
+    };
+    auto("/cars/x", json!([{ "device": GPU, "concurrency": 1 }, { "device": gpu, "concurrency": 2 }]));
+    auto("/cars/y", json!([{ "device": NODE_KEY, "concurrency": 3 }]));
+    auto("/cars/z", json!([{ "device": GPU, "concurrency": 2 }]));
+    t.auto.save_vehicle(&with("/cars/w", json!([{ "device": gpu, "concurrency": 2 }]))).unwrap();
+    let before = t.auto.get_state();
+    let ids = [gpu.clone(), NODE_KEY.to_string()];
+    t.auto.set_node_count(&ids, 6).unwrap();
+    let check = |a: &Auto| {
+        let st = a.get_state();
+        let c = &st["settings"]["configs"];
+        assert_eq!((&c[0]["lanes"], &c[0]["concurrency"]), (&json!([{ "device": GPU, "concurrency": 1 }, { "device": gpu, "concurrency": 6 }]), &json!(7)));
+        assert_eq!((&c[1]["lanes"], &c[1]["concurrency"]), (&json!([{ "device": NODE_KEY, "concurrency": 6 }]), &json!(6)));
+        assert_eq!(c[2], before["settings"]["configs"][2], "a vehicle without the node is left as it is");
+        assert_eq!((&st["saved"][0]["lanes"], &st["saved"][0]["concurrency"]), (&json!([{ "device": gpu, "concurrency": 6 }]), &json!(6)));
+    };
+    check(&t.auto);
+    // after a restart too
+    let again = Auto::new(opts(Arc::new(FakeService::default()), scanner_of(Default::default(), Default::default()), dir));
+    again.start();
+    again.stop();
+    wait_ticks(&again);
+    check(&again);
+    // a number the owner sets by hand afterwards wins
+    let mine = json!([{ "device": gpu, "concurrency": 4 }]);
+    again.set_lanes(&mine, Some("/cars/x")).unwrap();
+    assert_eq!(again.get_state()["settings"]["configs"][0]["lanes"], mine);
+}
+
+#[test]
+fn a_nodes_number_never_makes_the_lanes_more_than_fit() {
+    let lanes = json!([{ "device": GPU, "concurrency": 62 }, { "device": NODE_KEY, "concurrency": 1 }]);
+    let ids = [NODE_KEY.to_string()];
+    let more = lanes_with_count(&lanes, &ids, 8).unwrap();
+    assert_eq!(more, json!([{ "device": GPU, "concurrency": 62 }, { "device": NODE_KEY, "concurrency": 2 }]));
+    assert!(normalize_lanes(&more).is_ok());
+    assert!(lanes_with_count(&lanes, &ids, 1).is_none(), "nothing to change");
+    assert!(lanes_with_count(&Value::Null, &ids, 1).is_none());
+}
+
 #[test]
 fn plan_lanes_gives_own_devices_to_the_local_holder_and_nodes_by_priority() {
     let cars = vec![

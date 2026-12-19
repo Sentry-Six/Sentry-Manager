@@ -767,23 +767,34 @@ impl Nodes {
             let (nid, nname) = (super::js_text(&node["id"]), node["name"].clone());
             let name_text = crate::ops::js::to_string(&nname);
             let online = i.online;
+            // (the number the owner set last under Nodes, see use_count: the pages' own rows follow it)
+            let at_once = &node["atOnce"];
             let Some(devices) = &i.devices else {
-                out.push(json!({
+                let mut row = json!({
                     "id": format!("node:{nid}"), "kind": "node", "nodeId": nid, "nodeName": nname, "deviceName": null, "name": format!("{name_text} (node)"),
                     "node": null, "index": null, "pci": null, "slots": i.slots,
                     "online": online, "encoders": if online { i.encoders.clone() } else { json!({ "h265": null, "av1": null }) }
-                }));
+                });
+                if at_once["device"].is_null() && at_once.is_object() {
+                    row["atOnce"] = json!({ "count": at_once["count"], "at": at_once["at"] });
+                }
+                out.push(row);
                 continue;
             };
             let fallback = default_device_of(Some(devices));
+            let set_on = at_once["device"].as_str().or(fallback.as_deref()).filter(|_| at_once.is_object());
             for d in devices {
-                out.push(json!({
+                let mut row = json!({
                     "id": format!("node:{nid}@{}", d.id), "kind": "node", "nodeId": nid, "nodeName": nname,
                     "deviceId": d.id, "deviceKind": d.kind, "deviceName": d.name, "name": format!("{name_text} · {}", d.name),
                     "isDefault": Some(&d.id) == fallback.as_ref(),
                     "node": null, "index": null, "pci": null, "slots": d.slots,
                     "online": online, "encoders": if online { d.encoders_json() } else { json!({ "h265": null, "av1": null }) }
-                }));
+                });
+                if set_on == Some(d.id.as_str()) {
+                    row["atOnce"] = json!({ "count": at_once["count"], "at": at_once["at"] });
+                }
+                out.push(row);
             }
         }
         Ok(out)
@@ -1437,6 +1448,32 @@ impl Nodes {
         }
         self.refresh_now(&node);
         Ok(self.0.info.lock().unwrap().get(&super::js_text(&node["id"])).cloned())
+    }
+}
+
+impl Nodes {
+    /// set_slots by the owner (the benchmark's "Use N at once"): remembered with its time, for
+    /// the pages' own rows. The lane ids that mean that device: its own, and the whole node's for
+    /// its default one.
+    pub fn use_count(&self, id: &str, slots: &Value) -> Result<Vec<String>, NodeError> {
+        self.set_slots(id, slots)?;
+        let nid = Nodes::node_id_of(id);
+        let Some(node) = self.by_id(&nid)? else { return Err(NodeError::new("No such node.", 404, "NODE_ERROR")) };
+        let default = default_device_of(self.known_devices(&node).as_ref());
+        let on = node_device_of(id).map(String::from).or_else(|| default.clone());
+        let mark = json!({ "device": on, "count": slots, "at": self.now() });
+        // (not kept, which save logged: only the rows other browsers remember stay as they were)
+        self.update(&nid, |o| {
+            o.insert("atOnce".into(), mark.clone());
+        }).ok();
+        let mut lanes = vec![];
+        if let Some(d) = &on {
+            lanes.push(format!("node:{nid}@{d}"));
+        }
+        if on == default {
+            lanes.push(format!("node:{nid}"));
+        }
+        Ok(lanes)
     }
 }
 

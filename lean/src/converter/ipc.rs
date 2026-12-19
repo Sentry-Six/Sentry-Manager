@@ -1193,7 +1193,9 @@ impl Bridge {
         };
         let enabled = m["enabled"] == true;
         let config = if !enabled || m.get("config").map_or(true, Value::is_null) { Value::Null } else { validate_start_config(m.get("config"), replacement)? };
-        if enabled && config.is_null() && !m.contains_key("removeSource") {
+        // (the schedule alone needs no settings once a vehicle is automatic: configure keeps them all)
+        let has_vehicles = || auto.get_state()["settings"]["configs"].as_array().is_some_and(|a| !a.is_empty());
+        if enabled && config.is_null() && !m.contains_key("removeSource") && !has_vehicles() {
             return fail("AUTO_CONFIG_REQUIRED");
         }
         self.not_on_a_read_only_folder(&config)?;
@@ -1492,6 +1494,64 @@ mod tests {
         assert_eq!(bridge.invoke("start", Some(config), None)["ok"], true);
         assert_eq!(bridge.invoke("resume", job.clone(), None)["ok"], true);
         assert_eq!(bridge.invoke("retryFailed", job, None)["ok"], true);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    impl super::super::auto_convert::AutoService for Fake {
+        fn start(&self, c: &Value) -> SResult<String> {
+            ServiceApi::start(self, c)
+        }
+        fn get(&self, id: &str) -> SResult<Value> {
+            self.get_(id)
+        }
+        fn list(&self) -> SResult<Vec<Value>> {
+            ServiceApi::list(self)
+        }
+        fn pause(&self, id: &str) -> SResult<Value> {
+            self.get_(id)
+        }
+        fn resume(&self, id: &str) -> SResult<Value> {
+            self.get_(id)
+        }
+        fn set_lanes(&self, id: &str, _l: &Value) -> SResult<Value> {
+            self.get_(id)
+        }
+    }
+
+    #[test]
+    fn the_schedule_alone_is_saved_and_leaves_every_vehicle_as_it_is() {
+        use super::super::auto_convert::{Auto, AutoOptions, Scanner};
+        let base = std::env::temp_dir().join(format!("lean-schedule-{}", std::process::id()));
+        for d in ["allowed/a", "allowed/b"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let caps = capabilities(&json!({ "separatePublication": "native-atomic", "ownershipCleanup": "atomic-expected-ownership", "replacement": "available" }));
+        let service = Arc::new(Fake::default());
+        let none: Arc<Scanner> = Arc::new(|_c: &Value, _a: &std::sync::atomic::AtomicBool, _o: &mut dyn FnMut(Value) -> bool| Ok(()));
+        let mut o = AutoOptions::new(service.clone(), none, base.join("auto"));
+        o.timer = false;
+        let auto = Auto::new(o);
+        let bridge = Bridge::new(service, Arc::new(Guard(base.clone())), caps);
+        bridge.set_extras(Extras { devices: None, auto: Some(auto.clone()), benchmark: None });
+        let schedule = json!({ "enabled": true, "intervalMinutes": 180, "window": { "startHour": 1, "endHour": 5 }, "holdManual": true, "keepRunning": true, "openAtLogin": false });
+        // no vehicle yet: there is nothing to convert
+        assert_eq!(bridge.invoke("setAuto", Some(schedule.clone()), None)["error"]["code"], "AUTO_CONFIG_REQUIRED");
+        assert_eq!(auto.get_state()["settings"]["enabled"], false);
+        for (d, codec) in [("a", "h265"), ("b", "av1")] {
+            let config = json!({
+                "sourceRoot": base.join("allowed").join(d), "destinationRoot": null, "codec": codec, "profileId": "balanced", "networkMode": "direct",
+                "outputMode": "replace", "includedGroups": ["RecentClips"], "replacementConfirmed": true, "concurrency": 1
+            });
+            let sent = json!({ "enabled": true, "intervalMinutes": 60, "window": null, "keepRunning": false, "openAtLogin": false, "config": config });
+            assert_eq!(bridge.invoke("setAuto", Some(sent), None)["ok"], true);
+        }
+        let before = auto.get_state();
+        assert_eq!(before["settings"]["configs"].as_array().unwrap().len(), 2);
+        assert_eq!(bridge.invoke("setAuto", Some(schedule), None)["ok"], true);
+        let after = auto.get_state();
+        assert_eq!((&after["settings"]["configs"], &after["saved"]), (&before["settings"]["configs"], &before["saved"]));
+        assert_eq!((&after["settings"]["enabled"], &after["settings"]["intervalMinutes"]), (&json!(true), &json!(180)));
+        assert_eq!(after["settings"]["window"], json!({ "startHour": 1, "endHour": 5 }));
         let _ = std::fs::remove_dir_all(&base);
     }
 

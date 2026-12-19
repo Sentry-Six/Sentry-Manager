@@ -581,23 +581,28 @@ export default {
       f.onsubmit = async (e) => {
         e.preventDefault();
         const want = f.on.checked;
-        const window = f.wmode.value === 'offpeak' ? { follow: 'off-peak' } : f.wmode.value === 'hours' ? { startHour: Number(f.start.value), endHour: Number(f.end.value) } : null;
+        const hours = f.wmode.value === 'offpeak' ? { follow: 'off-peak' } : f.wmode.value === 'hours' ? { startHour: Number(f.start.value), endHour: Number(f.end.value) } : null;
         const others = (s.configs || []).filter((c) => (c.sourceRoot || c.config?.sourceRoot) !== src).length;
-        let body;
-        try {
-          body = {
-            enabled: want || others > 0,
-            intervalMinutes: Number(f.interval.value),
-            window,
-            holdManual: Boolean(window) && f.hold.checked,
-            keepRunning: f.keep.checked,
-            openAtLogin: Boolean(s.openAtLogin),
-            ...(want ? { config: configFor(veh) } : mine ? { removeSource: src } : {})
-          };
-        } catch (err) { toast(err.message, 'bad'); return; }
+        const VE = window.SentryVehicleEncoding;
+        const body = {
+          enabled: want || others > 0,
+          intervalMinutes: Number(f.interval.value),
+          window: hours,
+          holdManual: Boolean(hours) && f.hold.checked,
+          keepRunning: f.keep.checked,
+          openAtLogin: Boolean(s.openAtLogin),
+          ...(!want && mine ? { removeSource: src } : {})
+        };
+        // a new schedule alone leaves the vehicle's own settings as they are, and needs none from the form above
+        const reschedule = want && mine && VE.scheduleChanged(s, body);
+        if (want) {
+          try { body.config = configFor(veh); } catch (err) { if (!reschedule) { toast(err.message, 'bad'); return; } }
+        }
+        if (reschedule && body.config && (VE.sameSettings(mine, body.config)
+          || !(await confirmDialog({ title: `Change how ${veh.name} is converted too?`, body: `<p>The settings above differ from the ones ${esc(veh.name)} is converted with automatically.</p>`, ok: 'Use the settings above', cancel: 'Change the schedule only' })))) delete body.config;
         await busy(f.querySelector('[type=submit]'), async () => {
           auto = unwrap(await invoke('setAuto', body));
-          toast(want ? 'Automatic conversion saved.' : 'Automatic conversion is off for this vehicle.');
+          toast(want ? 'Automatic conversion saved.' : mine ? 'Automatic conversion is off for this vehicle.' : 'Schedule saved.');
           drawAuto();
         });
       };
@@ -756,6 +761,9 @@ export default {
     const [d, c, a, x] = await Promise.all([invoke('devices'), invoke('getCapabilities'), invoke('getAuto'), api('/api/stats').catch(() => ({}))]);
     devices = d.ok ? d.value?.devices || [] : [];
     devAnswer = d.ok ? d.value : null;
+    // (a node's number set under Nodes, also from another interface or browser)
+    const setCounts = window.SentryVehicleEncoding.withNodeCounts?.('flux', form.lanes, devices, { missing: true });
+    if (setCounts) { form.lanes = setCounts; save(); }
     caps = c.ok ? c.value || {} : {};
     auto = a.ok ? a.value : null;
     const dataVol = (x?.filesystems || []).find((f) => !f.vehicle)?.path;

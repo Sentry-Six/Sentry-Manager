@@ -14,9 +14,11 @@ use super::mdb::DbResult;
 use super::js;
 use super::share::{Share, ShareEvent};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 const SYSTEM_DIRS: [&str; 7] = ["/proc", "/sys", "/dev", "/etc", "/root", "/run", "/boot"];
 /// the mount point of Settings > Test connection (smbTest.js)
@@ -132,6 +134,12 @@ pub struct Vehicles {
     edit: Mutex<()>,
     /// the list could not be read the last time: logged once until it can
     unread: std::sync::atomic::AtomicBool,
+    /// the addresses of shares' server names, as find_same_servers found them
+    names: RwLock<Names>,
+    /// the pairs of vehicles on one share that warn_same_share has logged
+    told: Mutex<HashSet<(String, String)>>,
+    /// how a name's addresses are looked up (tests: their own, without a network)
+    lookup: Lookup,
 }
 
 /// real_or, giving up after a moment on a share that does not answer (the path as written then)
@@ -156,9 +164,39 @@ fn overlap(list: &[Vehicle], root: &Path, ignore: Option<&str>) -> Res<()> {
     Ok(())
 }
 
+/// (share_place)
+type Place = (String, i64, Vec<String>);
+
+/// Server names (in lower case) with their addresses; a name that gave none is not in it.
+type Names = HashMap<String, Vec<IpAddr>>;
+type Lookup = fn(&str) -> std::io::Result<Vec<IpAddr>>;
+
+/// The longest adding or changing a vehicle waits for the addresses of servers' names.
+const LOOKUP_WAIT: Duration = Duration::from_secs(3);
+/// The same for find_same_servers, in the background.
+const LOOKUP_WAIT_BEHIND: Duration = Duration::from_secs(10);
+
+fn addresses_of(host: &str) -> std::io::Result<Vec<IpAddr>> {
+    if cfg!(test) {
+        return Err(std::io::Error::other("no network in tests"));
+    }
+    Ok((host, 445).to_socket_addrs()?.map(|a| a.ip()).collect())
+}
+
+/// The address a share's server is written as; None: it is a name.
+fn literal(host: &str) -> Option<IpAddr> {
+    host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok().map(|a| a.to_canonical())
+}
+
+/// Whether two servers are the same one: by name, or by an address both have.
+fn same_server(a: &str, b: &str, names: &Names) -> bool {
+    let of = |h: &str| literal(h).map_or_else(|| names.get(h).cloned().unwrap_or_default(), |ip| vec![ip]);
+    a == b || of(a).iter().any(|ip| of(b).contains(ip))
+}
+
 /// Where a share's files are: its server, its port and the folders of its path, all in lower
 /// case (neither a server's name nor SMB's folders tell the cases apart). None: not a share.
-fn share_place(source: &Value) -> Option<(String, i64, Vec<String>)> {
+fn share_place(source: &Value) -> Option<Place> {
     if source.get("type").and_then(Value::as_str) == Some("path") {
         return None;
     }
@@ -171,20 +209,38 @@ fn share_place(source: &Value) -> Option<(String, i64, Vec<String>)> {
 /// When two shares are the same folder, or one is inside the other: what a file's path in
 /// `theirs` starts with that its path in `mine` does not, and what it starts with there instead
 /// (each "" or folders ending with "/", in lower case). None: they have no file in common.
-fn shares_meet(mine: &Value, theirs: &Value) -> Option<(String, String)> {
+fn shares_meet(mine: &Value, theirs: &Value, names: &Names) -> Option<(String, String)> {
     let (a, b) = (share_place(mine)?, share_place(theirs)?);
+    if same_server(&a.0, &b.0, names) { folders_meet(&a, &b) } else { None }
+}
+
+/// shares_meet, taking both servers for the same one.
+fn folders_meet(a: &Place, b: &Place) -> Option<(String, String)> {
     let n = a.2.len().min(b.2.len());
-    if (&a.0, a.1) != (&b.0, b.1) || a.2[..n] != b.2[..n] {
+    if a.1 != b.1 || a.2[..n] != b.2[..n] {
         return None;
     }
     let below = |rest: &[String]| rest.iter().map(|p| format!("{p}/")).collect::<String>();
     Some((below(&a.2[n..]), below(&b.2[n..])))
 }
 
+/// The server names whose addresses tell whether the share `source` and one of `list` (other than
+/// `ignore`) are the same: only where the port and folders are, under two names.
+fn names_to_ask(list: &[Vehicle], source: &Value, ignore: Option<&str>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Some(mine) = share_place(source) else { return out };
+    for theirs in list.iter().filter(|v| Some(v.id.as_str()) != ignore).filter_map(|v| share_place(&v.source)) {
+        if mine.0 != theirs.0 && folders_meet(&mine, &theirs).is_some() {
+            out.extend([mine.0.clone(), theirs.0].into_iter().filter(|h| literal(h).is_none()));
+        }
+    }
+    out
+}
+
 /// Refused when the share `source` is, holds or is inside the share of one of `list` (other than
-/// `ignore`). (By its address: the same server under another name is not seen.)
-fn share_overlap(list: &[Vehicle], source: &Value, ignore: Option<&str>) -> Res<()> {
-    match list.iter().find(|v| Some(v.id.as_str()) != ignore && shares_meet(source, &v.source).is_some()) {
+/// `ignore`), by its server's name or address (`names`).
+fn share_overlap(list: &[Vehicle], source: &Value, ignore: Option<&str>, names: &Names) -> Res<()> {
+    match list.iter().find(|v| Some(v.id.as_str()) != ignore && shares_meet(source, &v.source, names).is_some()) {
         Some(v) => Err(bad(format!("That share overlaps the footage of {} ({}).", v.name, v.source.get("share").map(js::string).unwrap_or_default()))),
         None => Ok(()),
     }
@@ -244,6 +300,10 @@ fn of_raw(raw: &Value, footage_root: &Path) -> Option<Vehicle> {
 
 impl Vehicles {
     pub fn new(ctx: Arc<dyn Ctx>, o: Options) -> Arc<Vehicles> {
+        Vehicles::with_lookup(ctx, o, addresses_of)
+    }
+
+    fn with_lookup(ctx: Arc<dyn Ctx>, o: Options, lookup: Lookup) -> Arc<Vehicles> {
         let mut protected = o.protected_dirs;
         protected.extend(SYSTEM_DIRS.iter().map(PathBuf::from));
         Arc::new(Vehicles {
@@ -258,6 +318,9 @@ impl Vehicles {
             events: OnceLock::new(),
             edit: Mutex::new(()),
             unread: std::sync::atomic::AtomicBool::new(false),
+            names: RwLock::new(Names::new()),
+            told: Mutex::new(HashSet::new()),
+            lookup,
         })
     }
 
@@ -378,17 +441,57 @@ impl Vehicles {
         Ok(out)
     }
 
+    /// The addresses of `hosts`, all asked at once and given `wait` together: one that has not
+    /// answered by then is left out. (Call it with no lock held.)
+    fn look_up(&self, hosts: HashSet<String>, wait: Duration) -> Names {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for host in hosts {
+            let (tx, lookup) = (tx.clone(), self.lookup);
+            // (a thread that will not start: no answer)
+            let _ = std::thread::Builder::new().name("name-lookup".into()).spawn(move || {
+                if let Ok(found) = lookup(&host) {
+                    let _ = tx.send((host, found));
+                }
+            });
+        }
+        drop(tx);
+        let until = Instant::now() + wait;
+        let mut names = Names::new();
+        while let Ok((host, found)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            // (0.0.0.0 is how some DNS filters say no)
+            let found: Vec<IpAddr> = found.into_iter().map(|a| a.to_canonical()).filter(|a| !a.is_unspecified()).collect();
+            if !found.is_empty() {
+                names.insert(host, found);
+            }
+        }
+        names
+    }
+
+    /// Begin a change: the edit lock, the list, and the names share_overlap needs for the share
+    /// that `source_of` the list sets (None: no share is set), looked up before the lock is taken.
+    fn begin(&self, ignore: Option<&str>, source_of: impl Fn(&[Vehicle]) -> Res<Option<Value>>) -> Res<(MutexGuard<'_, ()>, Vec<Value>, Names)> {
+        loop {
+            // (a list that could not be read is never written over)
+            let list = self.raw_list()?;
+            let known = self.of_list(&list);
+            let names = source_of(&known)?.map_or_else(Names::new, |s| self.look_up(names_to_ask(&known, &s, ignore), LOOKUP_WAIT));
+            let edit = self.edit.lock().unwrap();
+            // (changed while the names were looked up: again)
+            if self.raw_list()? == list {
+                return Ok((edit, list, names));
+            }
+        }
+    }
+
     pub fn add(self: &Arc<Self>, input: &Value) -> Res<Vehicle> {
-        let _e = self.edit.lock().unwrap();
         let vehicle = self.normalize(input, None)?;
+        let (_e, mut list, names) = self.begin(None, |_| Ok(Some(vehicle["source"].clone())))?;
         let is_path = vehicle["source"]["type"] == "path";
         if is_path {
             self.check_folder(vehicle["source"]["path"].as_str().unwrap_or(""), None)?;
         }
-        // (a list that could not be read is never written over)
-        let mut list = self.raw_list()?;
         let known = self.of_list(&list);
-        share_overlap(&known, &vehicle["source"], None)?;
+        share_overlap(&known, &vehicle["source"], None, &names)?;
         let mut taken: Vec<String> = known.iter().map(|v| v.id.clone()).collect();
         taken.push(TEST_ID.into());
         let free = |id: &str| !taken.iter().any(|t| t == id) && (is_path || overlap(&known, &self.footage_root.join(id), None).is_ok());
@@ -444,14 +547,21 @@ impl Vehicles {
         &self.mountinfo
     }
 
-    pub fn update(self: &Arc<Self>, id: &str, input: &Value) -> Res<Vehicle> {
-        let _e = self.edit.lock().unwrap();
-        // (a list that could not be read is never written over)
-        let list = self.raw_list()?;
-        let known = self.of_list(&list);
+    /// Vehicle `id` of `known`, and its record with what the page sent.
+    fn changed(&self, known: &[Vehicle], id: &str, input: &Value) -> Res<(Vehicle, Map<String, Value>)> {
         let existing = known.iter().find(|v| v.id == id).cloned().ok_or_else(|| Fail::new(404, "No such vehicle."))?;
         let mut next = existing.raw.as_object().cloned().unwrap_or_default();
         next.extend(self.normalize(input, Some(&existing.raw))?);
+        Ok((existing, next))
+    }
+
+    pub fn update(self: &Arc<Self>, id: &str, input: &Value) -> Res<Vehicle> {
+        let (_e, list, names) = self.begin(Some(id), |known| {
+            let (existing, next) = self.changed(known, id, input)?;
+            Ok((share_place(&next["source"]) != share_place(&existing.source)).then(|| next["source"].clone()))
+        })?;
+        let known = self.of_list(&list);
+        let (existing, next) = self.changed(&known, id, input)?;
         if next["source"]["type"] == "path" {
             self.check_folder(next["source"]["path"].as_str().unwrap_or(""), Some(id))?;
         } else {
@@ -459,7 +569,7 @@ impl Vehicles {
             // (only a share that is set or changed: two that overlap already can still get a new
             // name or password)
             if share_place(&next["source"]) != share_place(&existing.source) {
-                share_overlap(&known, &next["source"], Some(id))?;
+                share_overlap(&known, &next["source"], Some(id), &names)?;
             }
         }
         let next = Value::Object(next);
@@ -483,8 +593,9 @@ impl Vehicles {
     /// files when the letters' case differs, inventory::moved_protection.)
     fn leave_protection(&self, known: &[Vehicle], gone: &Vehicle) -> DbResult<()> {
         let db = self.ctx.db();
+        let names = self.known_names();
         for other in known.iter().filter(|o| o.id != gone.id) {
-            let Some((off, on)) = shares_meet(&other.source, &gone.source) else { continue };
+            let Some((off, on)) = shares_meet(&other.source, &gone.source, &names) else { continue };
             let rels: Vec<String> = db.protected_set(&gone.id)?.iter().filter_map(|rel| below(rel, &off).map(|rest| format!("{on}{rest}"))).collect();
             db.set_protected(&other.id, &rels, true)?;
         }
@@ -539,12 +650,18 @@ impl Vehicles {
         }
     }
 
+    fn known_names(&self) -> Names {
+        self.names.read().unwrap().clone()
+    }
+
     /// The vehicles whose share is, holds or is inside vehicle `id`'s: added before that was
-    /// refused. The same files are then in both, so each keeps what the other protects.
+    /// refused, or while its server's name gave no address. The same files are
+    /// then in both, so each keeps what the other protects.
     pub fn sharing(&self, id: &str) -> DbResult<Vec<(Vehicle, String, String)>> {
         let list = self.try_list()?;
         let Some(source) = list.iter().find(|v| v.id == id).map(|v| v.source.clone()) else { return Ok(Vec::new()) };
-        Ok(list.into_iter().filter(|o| o.id != id).filter_map(|o| shares_meet(&source, &o.source).map(|(off, on)| (o, off, on))).collect())
+        let names = self.known_names();
+        Ok(list.into_iter().filter(|o| o.id != id).filter_map(|o| shares_meet(&source, &o.source, &names).map(|(off, on)| (o, off, on))).collect())
     }
 
     /// The clips protected in the vehicles `sharing` finds, as paths in vehicle `id`, in lower case.
@@ -560,13 +677,50 @@ impl Vehicles {
         Ok(out)
     }
 
-    pub fn start_all(self: &Arc<Self>) {
-        let list = self.list();
+    /// Look up the server names not known yet that tell whether two vehicles read the same share
+    /// under two names. The pairs not logged yet are, and share their protection (`sharing`):
+    /// one vehicle of each, for its recordings to be made again. For the background.
+    pub fn find_same_servers(&self) -> Vec<String> {
+        let (list, mut names) = (self.list(), self.known_names());
+        let mut hosts = HashSet::new();
         for (i, v) in list.iter().enumerate() {
-            for o in list[i + 1..].iter().filter(|o| shares_meet(&v.source, &o.source).is_some()) {
+            hosts.extend(names_to_ask(&list[i + 1..], &v.source, None));
+        }
+        hosts.retain(|h| !names.contains_key(h));
+        if !hosts.is_empty() {
+            names.extend(self.look_up(hosts, LOOKUP_WAIT_BEHIND));
+            *self.names.write().unwrap() = names.clone();
+        }
+        // (also a pair whose names were all known: added while its own lookup gave no answer)
+        self.warn_same_share(&list, &names)
+    }
+
+    /// Log each pair of `list` on one share that was not logged yet; the first vehicle of each.
+    fn warn_same_share(&self, list: &[Vehicle], names: &Names) -> Vec<String> {
+        let mut told = self.told.lock().unwrap();
+        // (a pair that no longer is one is forgotten)
+        let before = std::mem::take(&mut *told);
+        let mut found = Vec::new();
+        for (i, v) in list.iter().enumerate() {
+            for o in list[i + 1..].iter().filter(|o| shares_meet(&v.source, &o.source, names).is_some()) {
+                let pair = (v.id.clone(), o.id.clone());
+                let known = before.contains(&pair);
+                told.insert(pair);
+                if known {
+                    continue;
+                }
+                found.push(v.id.clone());
                 self.ctx.log("vehicles", Level::Warn, &format!("{} and {} read the same SMB share, so its footage is counted twice and each one's cleanup works on it. What is protected in one is kept in both. Remove one of them in Settings (its footage is not touched).", v.name, o.name));
             }
         }
+        found
+    }
+
+    pub fn start_all(self: &Arc<Self>) {
+        let list = self.list();
+        let names = self.known_names();
+        // (by name; those under two names of a server are found by find_same_servers)
+        self.warn_same_share(&list, &names);
         for v in list {
             if !self.shares.read().unwrap().contains_key(&v.id) {
                 self.start_share(&v);
@@ -1036,6 +1190,90 @@ mod tests {
         assert!(owned("third").is_empty() && owned("fourth").is_empty());
         m.stop_all();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (a NAS under two names and an address, another NAS, a filtered name, one too slow to answer)
+    fn home_names(host: &str) -> std::io::Result<Vec<IpAddr>> {
+        let ip = |s: &str| -> std::io::Result<Vec<IpAddr>> { Ok(vec![s.parse().unwrap()]) };
+        match host {
+            "nas" => Ok(vec!["fd00::5".parse().unwrap(), "192.168.1.5".parse().unwrap()]),
+            "nas.local" => ip("192.168.1.5"),
+            "nas2" => ip("192.168.1.6"),
+            "blocked" | "blocked2" => ip("0.0.0.0"),
+            "slow" => {
+                std::thread::sleep(Duration::from_secs(5));
+                ip("192.168.1.5")
+            }
+            _ => Err(std::io::Error::other("no such name")),
+        }
+    }
+
+    fn named_manager(name: &str) -> (Arc<LocalCore>, Arc<Vehicles>) {
+        let dir = std::env::temp_dir().join(format!("lean-vehicles-{name}-{}", std::process::id()));
+        let core = Arc::new(LocalCore::memory());
+        let o = Options { footage_root: dir.join("footage"), folder_roots: vec![dir.join("footage")], protected_dirs: vec![], mountinfo: dir.join("no-mountinfo"), default_tz: None };
+        (core.clone(), Vehicles::with_lookup(core, o, home_names))
+    }
+
+    #[test]
+    fn a_share_another_vehicle_has_under_another_name_of_its_server_is_refused() {
+        let (_core, m) = named_manager("names");
+        let smb = |share: &str, port: Value| json!({ "share": share, "port": port, "username": "u", "password": "p" });
+        let add = |name: &str, share: &str, port: Value| m.add(&json!({ "name": name, "source": smb(share, port) }));
+        add("Car", "//nas/cam", Value::Null).unwrap();
+        for share in ["//192.168.1.5/cam", "//NAS.local/Cam", "//nas.local/cam/car2", "//[fd00::5]/cam", "//[::ffff:192.168.1.5]/cam"] {
+            let e = add("Second", share, Value::Null).unwrap_err();
+            assert_eq!((e.status, e.message.as_str()), (400, "That share overlaps the footage of Car (//nas/cam)."), "{share}");
+        }
+        // another share, port or NAS, and a name that gives no address
+        add("Second", "//nas.local/cam2", Value::Null).unwrap();
+        add("Port", "//192.168.1.5/cam", json!(4450)).unwrap();
+        add("Other NAS", "//nas2/cam", Value::Null).unwrap();
+        add("Gone", "//gone/cam", Value::Null).unwrap();
+        add("Blocked", "//blocked/cam", Value::Null).unwrap();
+        add("Blocked 2", "//blocked2/cam", Value::Null).unwrap();
+        assert_eq!(m.update("second", &json!({ "source": smb("//nas.local/cam", Value::Null) })).unwrap_err().status, 400);
+        m.update("second", &json!({ "source": smb("//nas.local/cam3", Value::Null) })).unwrap();
+        // the same vehicle's share by another name of its server
+        m.update("car", &json!({ "source": smb("//nas.local/cam", Value::Null) })).unwrap();
+        // only names that can make a difference are asked
+        let list = m.list();
+        let asked = |share: &str| names_to_ask(&list[..1], &smb(share, Value::Null), None);
+        assert!(asked("//nas9/other").is_empty() && asked("//nas.local/cam").is_empty());
+        assert_eq!(asked("//192.168.1.5/cam"), HashSet::from(["nas.local".to_string()]));
+        // a name that does not answer is not waited for
+        let t = Instant::now();
+        let names = m.look_up(HashSet::from(["slow".to_string(), "nas2".to_string()]), Duration::from_millis(500));
+        assert!(t.elapsed() < Duration::from_secs(4) && names.contains_key("nas2") && !names.contains_key("slow"));
+        m.stop_all();
+    }
+
+    #[test]
+    fn two_vehicles_on_one_share_under_two_names_are_told_and_keep_what_the_other_protects() {
+        let (core, m) = named_manager("names-kept");
+        let smb = |id: &str, share: &str| json!({ "id": id, "name": id, "timezone": "UTC", "source": { "type": "smb", "share": share, "username": "u", "password": "p", "port": null }, "createdAt": 0 });
+        m.save(&[smb("car", "//nas/cam"), smb("van", "//192.168.1.5/cam/van"), smb("other", "//nas2/cam")]).unwrap();
+        let told = || core.logs.lock().unwrap().iter().filter(|l| l.contains("read the same SMB share")).count();
+        m.start_all();
+        assert_eq!(told(), 0, "nothing is looked up by the start itself");
+        m.update("van", &json!({ "name": "Van" })).unwrap();
+        assert_eq!(m.find_same_servers(), ["car"]);
+        assert_eq!((told(), m.list().len()), (1, 3));
+        assert!(m.find_same_servers().is_empty());
+        assert_eq!(told(), 1, "said once");
+        // one added while the lookup gave no answer, every name being known already
+        m.save(&[smb("car", "//nas/cam"), smb("van", "//192.168.1.5/cam/van"), smb("other", "//nas2/cam"), smb("late", "//192.168.1.5/cam/late")]).unwrap();
+        assert_eq!(m.find_same_servers(), ["car"]);
+        assert!(m.find_same_servers().is_empty());
+        assert_eq!(told(), 2, "the new pair is said once too");
+        let db = m.ctx.db();
+        db.set_protected("car", &["van/TeslaCam/a.mp4".to_string()], true).unwrap();
+        assert_eq!(m.protected_beside("van").unwrap(), HashSet::from(["teslacam/a.mp4".to_string()]));
+        assert!(m.protected_beside("other").unwrap().is_empty());
+        m.update("van", &json!({ "source": { "share": "//192.168.1.5/cam/van", "username": "u", "password": "new" } })).unwrap();
+        m.remove("car").unwrap();
+        assert_eq!(db.protected_set("van").unwrap(), HashSet::from(["TeslaCam/a.mp4".to_string()]));
+        m.stop_all();
     }
 
     #[test]

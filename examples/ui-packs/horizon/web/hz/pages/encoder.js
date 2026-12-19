@@ -578,13 +578,18 @@ export default {
         const want = f.on.checked;
         const win = f.wmode.value === 'offpeak' ? { follow: 'off-peak' } : f.wmode.value === 'hours' ? { startHour: Number(f.start.value), endHour: Number(f.end.value) } : null;
         const others = (s.configs || []).filter((c) => (c.sourceRoot || c.config?.sourceRoot) !== src).length;
-        let body;
-        try {
-          body = { enabled: want || others > 0, intervalMinutes: Number(f.interval.value), window: win, holdManual: Boolean(win) && f.hold.checked, keepRunning: f.keep.checked, openAtLogin: Boolean(s.openAtLogin), ...(want ? { config: config(veh) } : mine ? { removeSource: src } : {}) };
-        } catch (err) { toast(err.message, 'bad'); return; }
+        const VE = window.SentryVehicleEncoding;
+        const body = { enabled: want || others > 0, intervalMinutes: Number(f.interval.value), window: win, holdManual: Boolean(win) && f.hold.checked, keepRunning: f.keep.checked, openAtLogin: Boolean(s.openAtLogin), ...(!want && mine ? { removeSource: src } : {}) };
+        // a new schedule alone leaves the vehicle's own settings as they are, and needs none from the form above
+        const reschedule = want && mine && VE.scheduleChanged(s, body);
+        if (want) {
+          try { body.config = config(veh); } catch (err) { if (!reschedule) { toast(err.message, 'bad'); return; } }
+        }
+        if (reschedule && body.config && (VE.sameSettings(mine, body.config)
+          || !(await ask({ title: `Change how ${veh.name} is converted too?`, body: `<p>The tune-up sheet above differs from the settings ${h(veh.name)} is converted with automatically.</p>`, yes: 'Use the sheet above', no: 'Change the schedule only' })))) delete body.config;
         await act(f.querySelector('[type=submit]'), async () => {
           auto = must(await call('setAuto', body));
-          toast(want ? 'Automatic conversion saved.' : 'Automatic conversion is off for this vehicle.');
+          toast(want ? 'Automatic conversion saved.' : mine ? 'Automatic conversion is off for this vehicle.' : 'Schedule saved.');
           drawAuto();
         });
       };
@@ -725,6 +730,9 @@ export default {
     const [d, c, a, st] = await Promise.all([call('devices'), call('getCapabilities'), call('getAuto'), api('/api/stats').catch(() => ({}))]);
     devices = d.ok ? d.value?.devices || [] : [];
     devAnswer = d.ok ? d.value : null;
+    // (a node's number set under Nodes, also from another interface or browser)
+    const setCounts = window.SentryVehicleEncoding.withNodeCounts?.('horizon', form.lanes, devices, { missing: true });
+    if (setCounts) { form.lanes = setCounts; save(); }
     caps = c.ok ? c.value || {} : {};
     auto = a.ok ? a.value : null;
     const dataVol = (st?.filesystems || []).find((x) => !x.vehicle)?.path;

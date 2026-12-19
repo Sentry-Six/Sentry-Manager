@@ -2,6 +2,16 @@
   "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
   "builds": [
     {
+      "build": "next",
+      "title": "Node numbers that stay, and schedule and share fixes",
+      "changes": [
+        { "type": "fixed", "text": "After a node benchmark, \"Use N at once\" now stays: every vehicle that uses that node, the conversions already running and all later ones keep that number, also after a restart, until you change it yourself. If you pressed it before this update, press it once more." },
+        { "type": "fixed", "text": "The Encoder in every interface and browser now shows the number you chose for a node, instead of an older one it remembered or the last job's. A row you turn Off stays Off." },
+        { "type": "fixed", "text": "Changing only the automatic conversion schedule (how often, which hours) is now saved in every interface. Aurora was refused, and the others could change a vehicle's own conversion settings along with it." },
+        { "type": "fixed", "text": "The same network share can no longer be added for two vehicles under two names of one NAS, such as //nas/cam and //192.168.1.5/cam. Two vehicles that already share one that way are left as they are: the log names them, and what is protected in one is kept in both." }
+      ]
+    },
+    {
       "build": 187,
       "date": "2026-12-18",
       "commit": "b8fd53855d74562b55a2df05c75b7b5ae0f66545",

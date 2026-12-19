@@ -104,7 +104,7 @@ const converterEnglish = Object.freeze({
     profileOptionCustom: "Custom bitrate…",
     autoTitle: "Automatic conversion",
     autoEnable: "Convert this source's new clips automatically",
-    autoDetail: "Each source has its own: its new clips are converted on the schedule below with the settings above, saved for this source when you turn this on or change an option here. Other sources keep theirs, on or off.",
+    autoDetail: "Each source has its own: its new clips are converted on the schedule below with the settings above, saved for this source when you turn this on. Changing the schedule leaves them as they are; turn this off and on to use other settings. Other sources keep theirs, on or off.",
     autoInterval: "Check every",
     autoEvery15: "15 minutes",
     autoEvery30: "30 minutes",

@@ -475,6 +475,9 @@ export default {
     caps = capR.ok ? capR.value : null;
     devices = devR.ok ? (devR.value?.devices || []) : [];
     devAnswer = devR.ok ? devR.value : null;
+    // (a node's number set under Nodes, also from another interface or browser)
+    const setCounts = window.SentryVehicleEncoding.withNodeCounts?.('aurora', form.lanes, devices, { missing: true });
+    if (setCounts) { form.lanes = setCounts; saveForm(); }
     auto = autoR.ok ? autoR.value : null;
     ctxInfo = info;
     if (!capR.ok) toast(explain(capR.error), 'bad');
@@ -622,6 +625,7 @@ export default {
         saveForm();
         return;
       }
+      if (t.id === 'a-win' && auto.settings.enabled) { setAuto(autoPayload(), 'Saved.'); return; }
       if (t.id === 'a-win') { auto.settings.window = t.value === 'any' ? null : t.value === 'offpeak' ? { follow: 'off-peak' } : { startHour: 22, endHour: 6 }; drawAuto(); return; }
       if (['a-int', 'a-from', 'a-to', 'a-hold', 'a-keep'].includes(t.id) && auto.settings.enabled) setAuto(autoPayload(), 'Saved.');
       if (t.id === 'b-h265' || t.id === 'b-av1') store.set(t.id, t.checked);

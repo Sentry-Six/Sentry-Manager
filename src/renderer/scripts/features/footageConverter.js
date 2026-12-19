@@ -304,6 +304,41 @@ function refusalWhy(failure, message = (_key, fallback) => fallback) {
     return { plain, detail: hit?.[1] === 'refusalNotKnown' ? '' : detail };
 }
 
+// web/vehicleEncoding.js has the same function for the packs' Encoders;
+// tools/nodeCounts.test.js keeps the two the same.
+/**
+ * The Encoder's remembered rows (device id → clips at once) with the number
+ * the owner set last for a node (Nodes > Benchmark, "Use N at once"; the
+ * devices answer's atOnce), each taken once per interface, so a row set by
+ * hand afterwards stays. A row that is Off stays Off; one never set takes it
+ * only with `missing`. null: nothing to change.
+ */
+function withNodeCounts(ui, lanes, devices, { missing = false, storage } = {}) {
+    const key = `nodeCountsSeen:${ui}`;
+    const next = { ...(lanes || {}) };
+    let fresh = false;
+    let changed = false;
+    try {
+        const store = storage || globalThis.localStorage;
+        const seen = JSON.parse(store.getItem(key) || '{}') || {};
+        for (const d of devices || []) {
+            const set = d?.atOnce;
+            if (!set || !Number.isSafeInteger(set.count) || seen[d.id] === set.at) continue;
+            seen[d.id] = set.at;
+            fresh = true;
+            // (a whole node's row, saved before nodes listed their GPUs, is its default device's)
+            const node = String(d.id).split('@')[0];
+            const row = d.id in next ? d.id : d.isDefault === true && node in next ? node : null;
+            if (row ? !(next[row] > 0) : !missing || d.isDefault === false) continue;
+            if (row) delete next[row];
+            next[d.id] = set.count;
+            changed = true;
+        }
+        if (fresh) store.setItem(key, JSON.stringify(seen));
+    } catch (_) { return null; }
+    return changed ? next : null;
+}
+
 // "Clips at once" on the CPU: the server runs fewer CPU encodes at once than
 // the setting when more would not fit its memory, would leave each fewer than
 // two CPUs, or after an encode ran out of memory (the devices answer's
@@ -951,6 +986,13 @@ function createFootageConverterController(options = {}) {
         } catch (_) { return null; }
     }
 
+    // A device's remembered number (one saved for the whole node is its
+    // default device's); undefined: none
+    function storedFor(stored, device) {
+        if (stored?.has(device.id)) return stored.get(device.id);
+        return isNodeDeviceLane(device) && device.isDefault === true ? stored?.get(nodeKeyOfLane(device.id)) : undefined;
+    }
+
     function rememberLanes() {
         lanesUntouched = false;
         try {
@@ -1177,7 +1219,23 @@ function createFootageConverterController(options = {}) {
         if (!force && (key === syncedLanes || requestedLanes !== null || requestedConcurrency !== null || stepperFocused())) return;
         syncedLanes = key;
         lanesUntouched = false;
-        for (const device of laneDevices) laneCounts.set(device.id, lanes.find((lane) => lane.device === device.id)?.concurrency ?? 0);
+        // (a job that ended before the owner set the node's number has the old one)
+        const ended = config === snapshot?.config && !jobActive();
+        const kept = ended ? storedLanes() : null;
+        let newer = false;
+        for (const device of laneDevices) {
+            let count = lanes.find((lane) => lane.device === device.id)?.concurrency ?? 0;
+            if (ended && device.atOnce?.at > snapshot.updatedAt) {
+                newer = true;
+                // (the remembered row wins, also when it is Off)
+                count = storedFor(kept, device) ?? (count > 0 ? device.atOnce.count : 0);
+            }
+            laneCounts.set(device.id, count);
+        }
+        // (that job used only a node that is Off now: every row as remembered)
+        if (newer && kept && !laneDevices.some((device) => laneCounts.get(device.id) > 0)) {
+            for (const device of laneDevices) laneCounts.set(device.id, storedFor(kept, device) ?? 0);
+        }
         renderLanes();
     }
 
@@ -1249,11 +1307,14 @@ function createFootageConverterController(options = {}) {
             : null;
         // first time: the default GPU gets the single number, the rest Off
         // (a whole-node number saved before is its default device's now)
-        const stored = storedLanes();
-        const storedFor = (device) => (stored.has(device.id) ? stored.get(device.id)
-            : isNodeDeviceLane(device) && device.isDefault === true ? stored.get(nodeKeyOfLane(device.id)) : undefined);
-        const remembered = stored && laneDevices.some((device) => storedFor(device) !== undefined);
-        if (remembered) for (const device of laneDevices) laneCounts.set(device.id, storedFor(device) ?? 0);
+        let stored = storedLanes();
+        const set = withNodeCounts('studio', stored && Object.fromEntries(stored), laneDevices, { storage });
+        if (set) {
+            stored = new Map(Object.entries(set));
+            try { storage?.setItem?.(LANES_STORAGE_KEY, JSON.stringify(set)); } catch (_) { /* preference only */ }
+        }
+        const remembered = stored && laneDevices.some((device) => storedFor(stored, device) !== undefined);
+        if (remembered) for (const device of laneDevices) laneCounts.set(device.id, storedFor(stored, device) ?? 0);
         else firstTimeLanes();
         lanesUntouched = !remembered;
         buildLanes();
@@ -2206,9 +2267,9 @@ function createFootageConverterController(options = {}) {
         return Number.isSafeInteger(value) && value >= 0 && value <= 23 ? value : fallback;
     }
 
-    async function saveAuto() {
+    async function saveAuto({ scheduleOnly = false } = {}) {
         if (typeof api.setConverterAuto !== 'function') return;
-        const enabled = elements.autoEnabled?.checked === true;
+        const enabled = scheduleOnly ? autoConfigs().length > 0 : elements.autoEnabled?.checked === true;
         try {
             const windowOn = elements.autoWindowEnabled?.checked === true;
             const window = elements.autoOffPeak?.checked === true ? { follow: 'off-peak' }
@@ -2222,10 +2283,11 @@ function createFootageConverterController(options = {}) {
                 holdManual: Boolean(window) && elements.autoHoldManual?.checked === true,
                 keepRunning: elements.autoKeepRunning?.checked === true,
                 openAtLogin: elements.autoLogin?.checked === true,
-                // Turning it on (or changing an option while on) saves the
-                // job settings above for this source's automatic runs;
-                // turning it off removes only this source.
-                ...(enabled ? { config: configFromControls() } : autoConfigFor(source) ? { removeSource: source } : {})
+                // Turning it on saves the job settings above for this
+                // source's automatic runs; turning it off removes only this
+                // source; the schedule alone leaves every source's settings.
+                ...(scheduleOnly ? {}
+                    : enabled ? { config: configFromControls() } : autoConfigFor(source) ? { removeSource: source } : {})
             };
             autoState = unwrap(await api.setConverterAuto(settings));
         } catch (error) {
@@ -2521,7 +2583,7 @@ function createFootageConverterController(options = {}) {
         });
         for (const control of [elements.autoEnabled, elements.autoInterval, elements.autoWindowEnabled, elements.autoOffPeak,
             elements.autoHoldManual, elements.autoStart, elements.autoEnd, elements.autoKeepRunning, elements.autoLogin]) {
-            control?.addEventListener?.('change', () => saveAuto());
+            control?.addEventListener?.('change', () => saveAuto({ scheduleOnly: control !== elements.autoEnabled }));
         }
         elements.autoCheckNow?.addEventListener?.('click', () => checkAutoNow());
         // another vehicle chosen: its own automatic setting
@@ -2662,5 +2724,6 @@ export {
     formatBytes,
     initFootageConverter,
     cpuLimitLine,
-    refusalWhy
+    refusalWhy,
+    withNodeCounts
 };

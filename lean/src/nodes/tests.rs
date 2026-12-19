@@ -1296,6 +1296,15 @@ fn a_nodes_gpus_and_cpu_a_lane_each_slots_per_device_a_real_encode_on_each() {
     assert_eq!(raw(w.port, Some(&token), "PUT", &format!("/node/v1/jobs/{jid}"), vec![], None), (405, json!({ "error": "Not allowed." })));
     assert_eq!(raw(w.port, Some(&token), "DELETE", &format!("/node/v1/jobs/{jid}"), vec![], None), (200, json!({ "ok": true })));
 
+    // the owner's number (the benchmark's "Use N at once"): the lanes that mean its default
+    // device, and the rows of every browser learn it
+    assert!(nodes.list().iter().all(|l| l.get("atOnce").is_none()), "not before the owner set one");
+    assert_eq!(nodes.use_count(&nid, &json!(1)).unwrap(), vec![gpu_lane.clone(), format!("node:{nid}")]);
+    let rows = nodes.list();
+    assert_eq!((&rows[0]["slots"], &rows[0]["atOnce"]["count"], rows[1].get("atOnce")), (&json!(1), &json!(1), None));
+    assert!(rows[0]["atOnce"]["at"].as_i64().is_some_and(|at| at > 0));
+    assert_eq!(nodes.use_count(&cpu_lane, &json!(1)).unwrap(), vec![cpu_lane.clone()], "another device: only its own lane");
+
     // the node goes away: its lanes stay (offline, no encoders), here and after a restart
     let port = w.port;
     w.close();

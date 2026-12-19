@@ -53,6 +53,9 @@ async function loadInfo() {
   info.devices = gpus.length >= 2 || gpus.some((d) => d.kind === 'node')
     ? { lanes: [...gpus, list.find((d) => d.id === 'cpu') || { id: 'cpu', kind: 'cpu', name: 'CPU (software encoder)' }], defaults: devices.defaultDevices || {}, defaultDevice: devices.defaultDevice }
     : null;
+  // (a node's number set under Nodes, also from another interface or browser)
+  const set = window.SentryVehicleEncoding.withNodeCounts?.('daylight', store.get('lanes', null), list);
+  if (set) store.set('lanes', set);
 }
 const canReplace = () => info.caps?.replacement === 'available';
 
@@ -435,7 +438,10 @@ async function overview(ctx) {
     if (!groups.length) return toast('Pick at least one kind of footage.', { kind: 'bad' });
     const ch = { mode: f.get('mode') === 'replace' && canReplace() ? 'replace' : 'separate', codec: f.get('codec'), profile: f.get('profile'), quality: 'balanced', keepOffTarget: f.get('offtarget') === 'on', keepLarger: f.get('keeplarger') === 'on', groups, verify: 'quick', destination: '' };
     const mine = auto.settings.configs.find((c) => c.sourceRoot === footageOf(v) || vehicleForRoot(c.sourceRoot)?.id === v.id);
-    const others = auto.settings.configs.filter((c) => c !== mine);
+    // the form still as it was drawn from the vehicle's settings: only the schedule is saved
+    const unchanged = mine && ch.codec === mine.codec && ch.profile === (['balanced', 'aggressive', 'quality'].includes(mine.profileId) ? mine.profileId : 'conservative')
+      && ch.keepOffTarget === (mine.keepOffTarget === true) && ch.keepLarger === (mine.keepLarger === true)
+      && ch.mode === (mine.outputMode === 'replace' && canReplace() ? 'replace' : 'separate') && GROUPS.every((g) => groups.includes(g) === mine.includedGroups.includes(g));
     return busy(btn, async () => {
       try {
         if (turnOn) {
@@ -443,15 +449,14 @@ async function overview(ctx) {
             draw();
             return;
           }
-          auto = await invoke('setAuto', { enabled: true, ...common, config: configFrom(ch, v) });
-          toast(`Automatic conversion is on for ${v.name}.`, { kind: 'good' });
+          auto = await invoke('setAuto', { enabled: true, ...common, ...(unchanged ? {} : { config: configFrom(ch, v) }) });
+          toast(unchanged ? 'Options saved.' : `Automatic conversion is on for ${v.name}.`, { kind: 'good' });
         } else if (mine) {
+          // (the other vehicles keep converting)
           auto = await invoke('setAuto', { enabled: false, ...common, removeSource: mine.sourceRoot });
-          // the other vehicles keep converting
-          if (others.length) auto = await invoke('setAuto', { enabled: true, ...common, config: others[0] });
           toast(`Automatic conversion is off for ${v.name}.`);
         } else {
-          auto = await invoke('setAuto', { enabled: auto.settings.enabled && others.length > 0, ...common, ...(auto.settings.enabled && others.length ? { config: others[0] } : {}) });
+          auto = await invoke('setAuto', { enabled: auto.settings.enabled, ...common });
           toast('Options saved.');
         }
       } catch (err) {
