@@ -703,7 +703,8 @@ impl Converter {
             }
             *b = Some(cancel.clone());
         }
-        let r = self.run_benchmark_inner(req, on_progress, &cancel);
+        // (one that crashes has ended too: automatic conversion waits while a benchmark runs)
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_benchmark_inner(req, on_progress, &cancel))).unwrap_or_else(|_| Err("OPERATION_FAILED".into()));
         let mut b = self.bench.cancel.lock().unwrap();
         if b.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {
             *b = None;

@@ -318,7 +318,8 @@ impl NodeBenchmark {
         let me = self.clone();
         let (id2, codec2) = (id.to_string(), codec.to_string());
         std::thread::spawn(move || {
-            let r = me.benchmark(&id2, &codec2, &controller);
+            // (one that crashes has ended too: automatic conversion waits while a benchmark runs)
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.benchmark(&id2, &codec2, &controller))).unwrap_or_else(|_| Err("The benchmark stopped unexpectedly. Try it again.".into()));
             let now = me.0.ctx.now_ms();
             me.set(&id2, |s| {
                 match &r {
