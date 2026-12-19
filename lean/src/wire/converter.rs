@@ -1232,14 +1232,15 @@ mod slim_tests {
     #[test]
     fn run_summary_live_snap_carries_kept_and_waiting_reasons_into_activity() {
         let mut job = jobs::job("kept-and-waiting", 600).to_value();
-        // Include a copied original and both source defects late in the job.
+        // Include a copied original and source defects late in the job.
         job["items"][280]["resultCode"] = json!("no-savings");
         job["items"][289]["resultCode"] = json!("source-missing-reference-frames");
         job["items"][303]["resultCode"] = json!("source-mixed-video-settings");
+        job["items"][331]["resultCode"] = json!("source-unfinished-file");
         let m = crate::converter::jobstore::normalize_manifest(&job).unwrap();
         let full = jobs::reference_public_snapshot(&m);
         let want = activity_result(&full, &Value::Null, None);
-        for code in ["no-savings", "source-missing-reference-frames", "source-mixed-video-settings"] {
+        for code in ["no-savings", "source-missing-reference-frames", "source-mixed-video-settings", "source-unfinished-file"] {
             assert_eq!(want["itemKeptCounts"][code], 1, "{code}");
         }
         assert!(want["itemKeptCounts"]["too-short"].as_u64().unwrap() > 0);

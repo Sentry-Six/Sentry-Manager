@@ -283,8 +283,22 @@ const SOURCE_CHANGED_REASONS = [
     [/ctime_ns/, 'changedCtime', `The file changed after it was checked: its metadata time (ctime) changed while it was read. ${KEPT} Run it again.`],
 ];
 
-function refusalWhy(failure, message = (_key, fallback) => fallback) {
+const UNFINISHED_FILE = "The car stopped recording before this file was finished, so it can't be played. It was left as is.";
+
+function legacyUnfinished(item) {
+    const failure = item.failure || item;
+    return item.kind !== 'asset' && (item.state == null || item.state === 'failed') && (item.attempts ?? 0) === 0 &&
+        failure.code === 'video-inspection-failed' && (!item.resultCode || item.resultCode === failure.code) &&
+        failure.retryable === false && !failure.detail && !item.detail;
+}
+
+function refusalWhy(item, message = (_key, fallback) => fallback) {
+    const failure = item?.failure || item;
+    if ((item?.resultCode || failure?.code) === 'source-unfinished-file' || (item && legacyUnfinished(item))) {
+        return { plain: message('unfinishedFile', UNFINISHED_FILE), detail: '' };
+    }
     const detail = typeof failure?.detail === 'string' ? failure.detail.trim() : '';
+    if (failure?.code === 'video-inspection-failed') return detail ? { plain: detail, detail: '' } : null;
     if (!detail) return null;
     const changed = failure?.code === 'source-changed';
     const hit = (changed ? SOURCE_CHANGED_REASONS : REFUSAL_REASONS).find(([pattern]) => pattern.test(detail));
@@ -1358,21 +1372,17 @@ function createFootageConverterController(options = {}) {
         }
     }
 
-    function renderSummary(items) {
+    function renderSummary(stateCount) {
         const summary = snapshot?.summary;
         setHidden(elements.summary, !summary);
         if (!summary) return;
         setText(elements.summaryRetention, snapshot?.config?.outputMode === 'separate'
             ? message('summarySeparateRetention', 'Video size reduction is not physical storage reclaimed. Originals are retained in separate mode.')
             : message('summaryRetention', 'Video size reduction is not physical storage reclaimed. Retained cleanup artifacts still consume space.'));
-        const skipped = snapshot?.itemStateCounts?.skipped
-            ?? items.filter((item) => item.state === 'skipped').length;
-        const failed = snapshot?.itemStateCounts?.failed
-            ?? items.filter((item) => item.state === 'failed').length;
         const percent = summary.sourceVideoBytes > 0 ? Math.round((summary.savedBytes / summary.sourceVideoBytes) * 100) : 0;
         setText(elements.summaryFiles, summary.files);
-        setText(elements.summarySkipped, skipped);
-        setText(elements.summaryFailed, failed);
+        setText(elements.summarySkipped, stateCount('skipped'));
+        setText(elements.summaryFailed, stateCount('failed'));
         setText(elements.summarySource, renderBytes(summary.sourceVideoBytes));
         setText(elements.summaryOutput, renderBytes(summary.outputVideoBytes));
         setText(elements.summarySaved, renderBytes(summary.savedBytes));
@@ -1393,10 +1403,15 @@ function createFootageConverterController(options = {}) {
         const counters = snapshot?.counters || {};
         const activeItem = items.find((item) => item.id === snapshot?.activeItemId)
             || items.find((item) => item.state === 'processing');
-        const failedItems = items.filter((item) => item.state === 'failed');
+        const failedItems = items.filter((item) => item.state === 'failed' && !legacyUnfinished(item));
+        const old = (snapshot?.itemFailureCounts || items).reduce((n, item) =>
+            n + (legacyUnfinished(item) ? item.count ?? 1 : 0), 0);
         const cleanupItems = items.filter((item) => String(item.resultCode || '').includes('cleanup-pending'));
-        const stateCount = (state) => snapshot?.itemStateCounts?.[state]
-            ?? items.filter((item) => item.state === state).length;
+        const stateCount = (state) => {
+            const count = snapshot?.itemStateCounts?.[state] ?? items.filter((item) => item.state === state).length;
+            if (state === 'failed') return Math.max(0, count - old);
+            return state === 'skipped' ? count + old : count;
+        };
         const cleanupPendingCount = snapshot?.cleanupPendingCount ?? cleanupItems.length;
         const progress = snapshot?.progress;
         const active = ACTIVE_STATES.has(snapshot?.state);
@@ -1479,13 +1494,20 @@ function createFootageConverterController(options = {}) {
             }));
         }
         renderBackupCleanup(elements.backupCleanup, snapshot?.backupCleanup, message);
-        renderRows(elements.errorRows, failedItems.map((item) => [item.relativePath || item.id, item.failure?.code || 'operation-failed', refusalWhy(item.failure, message)]));
+        renderRows(elements.errorRows, failedItems.map((item) => [item.relativePath || item.id, item.failure?.code || 'operation-failed', refusalWhy(item, message)]));
         setHidden(elements.errorRows, failedItems.length === 0);
-        // clips kept off their size target (the option under Compression profile)
+        // Kept originals belong with the other retained clips, outside the
+        // failure list and its Retry failed action.
+        const unfinished = items.filter(item => item.resultCode === 'source-unfinished-file' || legacyUnfinished(item));
+        const why = { plain: message('unfinishedFile', UNFINISHED_FILE) };
+        const keptRows = unfinished.map(item => [item.relativePath || item.id, null, why]);
+        const hidden = (snapshot?.itemKeptCounts?.['source-unfinished-file'] || 0) + old - unfinished.length;
+        if (hidden > 0) keptRows.push([message('moreKept', '{count} more kept as recorded', { count: hidden }), null, why]);
         const offTargetItems = items.filter((item) => item.state === 'completed' && item.offTarget);
-        renderRows(elements.offTargetRows, offTargetItems.map((item) => [item.relativePath || item.id,
-            message('itemOffTarget', 'kept: {saved}% smaller (target {target}%)', { saved: item.offTarget.savedPercent, target: item.offTarget.targetPercent })]));
-        setHidden(elements.offTargetRows, offTargetItems.length === 0);
+        for (const item of offTargetItems) keptRows.push([item.relativePath || item.id,
+            message('itemOffTarget', 'kept: {saved}% smaller (target {target}%)', { saved: item.offTarget.savedPercent, target: item.offTarget.targetPercent })]);
+        renderRows(elements.offTargetRows, keptRows);
+        setHidden(elements.offTargetRows, keptRows.length === 0);
         // Only Start waits for a running job: the setup stays open for the
         // next one (another vehicle, or its automatic conversion)
         setDisabled(elements.startButton, active);
@@ -1500,10 +1522,10 @@ function createFootageConverterController(options = {}) {
         setDisabled(elements.pauseButton, !active || paused || snapshot?.state === 'paused_network');
         setDisabled(elements.resumeButton, !paused);
         setDisabled(elements.cancelButton, !active);
-        setDisabled(elements.retryButton, failedItems.length === 0 || !['completed', 'failed'].includes(snapshot?.state));
+        setDisabled(elements.retryButton, stateCount('failed') === 0 || !['completed', 'failed'].includes(snapshot?.state));
         renderGroupOrder(false);
         renderPipeline();
-        renderSummary(items);
+        renderSummary(stateCount);
         renderAutoStatus();
     }
 

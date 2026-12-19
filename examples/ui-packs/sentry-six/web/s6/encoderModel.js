@@ -20,19 +20,36 @@ export const KEPT_REASONS = {
   'source-duplicate-timestamp': 'The car recorded two frames at the same moment.',
   'source-nal-boundary': unfinished,
   'source-unfinished-sample-table': unfinished,
+  'source-unfinished-file': "The car stopped recording before this file was finished, so it can't be played. It was left as is.",
   'source-mixed-video-settings': 'The car changed its video settings partway through this recording. Left as is so nothing is lost.',
 };
 const codeOf = (item) => item.resultCode || item.failure?.code || item.code;
 
-function keptClips(snapshot) {
-  const items = (snapshot?.items || [])
-    .filter((i) => i.kind !== 'asset' && ['skipped', 'completed'].includes(i.state) && Object.hasOwn(KEPT_REASONS, codeOf(i)))
-    .map((i) => ({relativePath:i.relativePath || 'Unknown clip', code:codeOf(i), reason:KEPT_REASONS[codeOf(i)]}));
-  const counts = snapshot?.itemKeptCounts || {};
-  if (!snapshot?.itemKeptCounts) {
-    for (const {code} of items) counts[code] = (counts[code] || 0) + 1;
-    if (snapshot?.itemTooShortCount != null) counts['too-short'] = snapshot.itemTooShortCount;
+// Old jobs have no specific outcome. New inconclusive inspections carry
+// detail, including in the failure totals sent with a shortened snapshot.
+function legacyUnfinished(item) {
+  const failure = item.failure || item;
+  return item.kind !== 'asset' && (item.state == null || item.state === 'failed') && (item.attempts ?? 0) === 0 &&
+    failure.code === 'video-inspection-failed' && (!item.resultCode || item.resultCode === failure.code) &&
+    failure.retryable === false && !failure.detail && !item.detail;
+}
+export function legacyUnfinishedCount(snapshot) {
+  return (snapshot?.itemFailureCounts || snapshot?.items || []).reduce((n, item) =>
+    n + (legacyUnfinished(item) ? item.count ?? 1 : 0), 0);
+}
+
+function keptClips(snapshot, old = legacyUnfinishedCount(snapshot)) {
+  const counts = {...snapshot?.itemKeptCounts};
+  const items = [];
+  for (const item of snapshot?.items || []) {
+    const legacy = legacyUnfinished(item);
+    const code = legacy ? 'source-unfinished-file' : codeOf(item);
+    if (!legacy && (item.kind === 'asset' || !['skipped', 'completed'].includes(item.state) || !Object.hasOwn(KEPT_REASONS, code))) continue;
+    items.push({relativePath:item.relativePath || 'Unknown clip', code, reason:KEPT_REASONS[code]});
+    if (!snapshot.itemKeptCounts && !legacy) counts[code] = (counts[code] || 0) + 1;
   }
+  if (!snapshot?.itemKeptCounts && snapshot?.itemTooShortCount != null) counts['too-short'] = snapshot.itemTooShortCount;
+  if (old) counts['source-unfinished-file'] = (counts['source-unfinished-file'] || 0) + old;
   const groups = new Map();
   for (const [code, reason] of Object.entries(KEPT_REASONS)) {
     const count = counts[code] || 0;
@@ -64,9 +81,10 @@ export function clipFailures(snapshot) {
   const gpu = sum((i) => codeOf(i) === 'gpu-memory-exhausted' && retryable(i)), legacy = sum(legacyGpu);
   const crashes = sum((i) => codeOf(i) === 'encoder-crashed' && retryable(i));
   const retrying = snapshot?.itemGpuRetryCount ?? (snapshot?.items || []).filter((i) => ['queued','processing'].includes(i.state) && i.resultCode === 'gpu-memory-retry').length;
-  const attention = snapshot?.itemStateCounts?.failed ?? snapshot?.itemCounts?.failed ?? rows.length;
+  const old = legacyUnfinishedCount(snapshot);
+  const attention = Math.max(0, (snapshot?.itemStateCounts?.failed ?? snapshot?.itemCounts?.failed ?? rows.length) - old);
   return {
-    ...keptClips(snapshot), attention, inUse:clipsInUse(snapshot), temporary:gpu + crashes + clipsInUse(snapshot), legacyGpu:legacy, retrying,
+    ...keptClips(snapshot, old), attention, inUse:clipsInUse(snapshot), temporary:gpu + crashes + clipsInUse(snapshot), legacyGpu:legacy, retrying,
     retryingText:`${retrying.toLocaleString()} ${statusNoun(retrying, 'clip')} will be retried one at a time on the GPU${['paused','paused_network'].includes(snapshot?.state) ? ' when you resume shrinking' : ''}.`,
     attentionText:[gpu ? `${gpu.toLocaleString()} ${statusNoun(gpu, 'clip')} could not finish because the GPU ran out of memory. The originals were kept. Retry with less pressure on the GPU.` : '', legacy ? `${legacy.toLocaleString()} ${statusNoun(legacy, 'clip')} lost frames during GPU encoding. The originals were kept. Retry with less pressure to check.` : '',
       crashes ? `The GPU encoder crashed while shrinking ${crashes.toLocaleString()} ${statusNoun(crashes, 'clip')}. You can retry the originals.` : '',

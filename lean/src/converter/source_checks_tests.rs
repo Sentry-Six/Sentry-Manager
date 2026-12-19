@@ -264,6 +264,153 @@ fn source_checks_packet_frame_deficit_is_not_permission_to_ignore_broken_nals() 
 }
 
 #[test]
+fn unfinished_file_is_kept_without_touching_the_source_or_retrying_it() {
+    use crate::converter::runtime::{Converter, RuntimeOptions};
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("footage");
+    fs::create_dir_all(root.join("RecentClips")).unwrap();
+    fs::create_dir_all(dir.path().join("temp")).unwrap();
+    let clip = root.join("RecentClips/2020-01-01_00-00-00-front.mp4");
+    generate(&clip, &[400; 48]);
+    let fast = root.join("RecentClips/2020-01-01_00-00-00-back.mp4");
+    let r = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&clip)
+        .args(["-c", "copy", "-movflags", "+faststart"]).arg(&fast).output().unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let originals = [&clip, &fast].map(|path| {
+        let mut bytes = fs::read(path).unwrap();
+        let tree = mp4w::parse(&bytes).unwrap();
+        let mdat = tree.node(tree.find(mp4w::ROOT, b"mdat")[0]);
+        assert_eq!(tree.node(tree.find(mp4w::ROOT, b"moov")[0]).start >= mdat.end, path == &clip);
+        let cut = ((mdat.content + mdat.end) / 2) as usize;
+        bytes.truncate(cut);
+        fs::write(path, &bytes).unwrap();
+        (path, bytes, fs::metadata(path).unwrap())
+    });
+    let mut opts = RuntimeOptions::new(dir.path().join("data"), dir.path().join("temp"), "ffmpeg", "ffprobe");
+    opts.auto_timer = false;
+    let conv = Converter::open(opts).unwrap();
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    for mode in ["replace", "separate"] {
+        let id = conv.service.start(&json!({"sourceRoot":root,"destinationRoot":(mode == "separate").then_some(&out),"outputMode":mode,
+            "replacementConfirmed":mode == "replace","codec":"h265","profileId":"balanced","verifyMode":"quick",
+            "includedGroups":["RecentClips"],"networkMode":"direct","concurrency":1})).unwrap();
+        conv.service.when_idle(&id).unwrap();
+        let job = conv.service.get(&id).unwrap();
+        assert_eq!(job["items"].as_array().unwrap().len(), 2, "{job}");
+        for item in job["items"].as_array().unwrap() {
+            assert_eq!(item["resultCode"], "source-unfinished-file", "{job}");
+            assert_eq!(item["state"], "skipped");
+            assert_eq!(item["eligibleVideo"], false);
+            assert!(item["failure"].is_null());
+            assert_eq!(item["attempts"], 0);
+            assert!(!out.join(item["relativePath"].as_str().unwrap()).exists());
+        }
+        assert_eq!(conv.service.get_snap(&id).unwrap().clip_tally(), (0, 2, 0));
+        assert_eq!(job["counters"]["files"], 0);
+        let trimmed = crate::converter::ipc::sanitize_snapshot(&json!({"items":vec![&job["items"][0]; 257]})).unwrap();
+        assert_eq!(trimmed["itemKeptCounts"]["source-unfinished-file"], 257);
+        assert_eq!(trimmed["itemStateCounts"]["failed"], 0);
+        assert!(conv.service.retry_failed(&id).unwrap_err().is("NO_FAILED_ITEMS"));
+    }
+    conv.shutdown();
+    for (path, bytes, before) in originals {
+        let after = fs::metadata(path).unwrap();
+        assert_eq!((before.ino(), before.modified().unwrap()), (after.ino(), after.modified().unwrap()));
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    assert_eq!(fs::read_dir(clip.parent().unwrap()).unwrap().count(), 2);
+}
+
+#[test]
+fn unfinished_file_requires_a_complete_stable_read_and_a_format_error() {
+    use crate::converter::service::{tools::{RealTools, Tools}, Fail, Service};
+    use std::{os::unix::fs::PermissionsExt, sync::{Arc, atomic::AtomicBool}};
+    let dir = tempdir().unwrap();
+    let clip = dir.path().join("source.mp4");
+    let probe = dir.path().join("probe");
+    let tools = RealTools::new("ffmpeg", probe.to_str().unwrap(), Arc::new(Registry::new(dir.path().to_owned())));
+    let inspect = || tools.inspect_video(clip.to_str().unwrap(), &Arc::new(AtomicBool::new(false))).unwrap_err();
+    let reject = |before: &str, diagnostic: &str| {
+        fs::write(&probe, format!("#!/bin/sh\nfor last; do :; done\n{before}\necho '{diagnostic}' >&2\nexit 1\n")).unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    reject("", "moov atom not found");
+    let missing = inspect();
+    assert_eq!(missing.code, "ENOENT");
+    assert!(Service::is_retryable_network(&Fail::from(missing)));
+    generate(&clip, &[400; 48]);
+    let bytes = fs::read(&clip).unwrap();
+    let tree = mp4w::parse(&bytes).unwrap();
+    let mdat = tree.node(tree.find(mp4w::ROOT, b"mdat")[0]);
+    let ftyp = tree.node(tree.find(mp4w::ROOT, b"ftyp")[0]);
+    assert_eq!(inspect().code, "VIDEO_INSPECTION_FAILED", "a complete moov contradicts the diagnostic");
+    fs::write(&clip, &bytes[..ftyp.end as usize]).unwrap();
+    assert_eq!(inspect().code, "SOURCE_UNFINISHED_FILE", "ffprobe identified the missing index");
+    reject("", "Invalid data found when processing input");
+    assert_eq!(inspect().code, "VIDEO_INSPECTION_FAILED", "ftyp alone is not proof");
+    fs::write(&clip, &bytes[..mdat.end as usize]).unwrap();
+    assert_eq!(inspect().code, "SOURCE_UNFINISHED_FILE", "complete mdat, no moov anywhere");
+    let cut = mdat.content as usize + 100;
+    fs::write(&clip, &bytes[..cut]).unwrap();
+    reject("", "moov atom not found\nInput/output error");
+    assert_eq!(inspect().code, "VIDEO_INSPECTION_FAILED");
+    assert_eq!(fs::read(&clip).unwrap(), &bytes[..cut]);
+    // The writer appends more generated media while ffprobe is reading.
+    fs::write(dir.path().join("chunk"), &bytes[cut..cut+100]).unwrap();
+    reject(&format!("cat '{}' >> \"$last\"", dir.path().join("chunk").display()), "moov atom not found");
+    assert_eq!(inspect().code, "VIDEO_INSPECTION_FAILED");
+    assert_eq!(fs::read(&clip).unwrap(), &bytes[..cut+100]);
+}
+
+#[test]
+fn unfinished_file_retry_skips_only_the_legacy_inspection_failure() {
+    use crate::converter::runtime::{Converter, RuntimeOptions};
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("footage");
+    fs::create_dir_all(root.join("RecentClips")).unwrap();
+    fs::create_dir_all(dir.path().join("temp")).unwrap();
+    let mut opts = RuntimeOptions::new(dir.path().join("data"), dir.path().join("temp"), "ffmpeg", "/bin/false");
+    opts.auto_timer = false;
+    let conv = Converter::open(opts).unwrap();
+    let config = json!({"sourceRoot":root,"destinationRoot":null,"outputMode":"replace","replacementConfirmed":true,
+        "codec":"h265","profileId":"balanced","verifyMode":"quick","includedGroups":["RecentClips"],"networkMode":"direct","concurrency":1});
+    let mut items = Vec::new();
+    for (n, camera) in ["front", "back"].iter().enumerate() {
+        let rel = format!("RecentClips/2020-01-01_00-00-00-{camera}.mp4");
+        let clip = root.join(&rel);
+        generate(&clip, &[400; 48]);
+        let st = fs::metadata(&clip).unwrap();
+        items.push(json!({"id":format!("item-{:06}",n+1),"state":"failed","eventId":null,"kind":"video","relativePath":rel,
+            "sourcePath":clip,"sourceBytes":st.len(),"mtimeMs":crate::converter::jobstore::mtime_ms(&st),"group":"RecentClips",
+            "timestampKey":"2020-01-01_00-00-00","camera":camera,"resultCode":"video-inspection-failed",
+            "failure":{"code":"video-inspection-failed","retryable":n == 1},"attempts":0}));
+    }
+    let job = conv.store.create(json!({"config":config,"state":"completed","items":items,"discoveryComplete":true,
+        "counters":contracts::create_empty_counters(),"summary":contracts::serialize_summary(&contracts::create_empty_counters())}).as_object().unwrap()).unwrap();
+    let legacy = conv.service.get(job.id()).unwrap()["items"][0].clone();
+    for _ in 0..2 {
+        conv.service.retry_failed(job.id()).unwrap();
+        conv.service.when_idle(job.id()).unwrap();
+        let snap = conv.service.get(job.id()).unwrap();
+        assert_eq!(snap["items"][0], legacy, "Retry failed must leave the old failure alone");
+        let failed = &snap["items"][1];
+        assert_eq!(failed["state"], "failed");
+        assert_eq!(failed["resultCode"], "video-inspection-failed");
+        assert_eq!(failed["failure"]["retryable"], false);
+        assert!(failed["failure"]["detail"].is_string(), "a new, unrelated rejection remains visible");
+        let mut rows = vec![&snap["items"][0]; 256];
+        rows.push(failed);
+        let trimmed = crate::converter::ipc::sanitize_snapshot(&json!({"items":rows})).unwrap();
+        let groups = trimmed["itemFailureCounts"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().any(|g| g["count"] == 1 && g["detail"].is_string()));
+    }
+    conv.shutdown();
+}
+
+#[test]
 fn readonly_proven_source_defects_are_kept_without_encoding() {
     use crate::converter::runtime::{Converter, RuntimeOptions};
     for kind in ["duplicate-timestamp", "nal-boundary", "unfinished-sample-table", "missing-sample-entry"] {

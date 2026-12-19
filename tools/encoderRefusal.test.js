@@ -88,9 +88,59 @@ test('the clips tables of the other interfaces show a failed clip\'s reason', ()
   const fs = require('node:fs');
   for (const page of ['flux/web/flux', 'horizon/web/hz', 'aurora/web/aurora', 'daylight/web/dl']) {
     const src = fs.readFileSync(path.join(__dirname, `../examples/ui-packs/${page}/pages/encoder.js`), 'utf8');
-    assert.match(src, /import \{ clipFailureWhy \} from '\/web\/clipFailure\.js';/, page);
-    assert.match(src, /clipFailureWhy\(i\.failure\)/, page);
+    assert.match(src, /import \{ clipFailureWhy, (?:UNFINISHED_FILE, )?withKeptOriginals \} from '\/web\/clipFailure\.js';/, page);
+    assert.match(src, /snap = withKeptOriginals\(s\)/, page);
+    assert.match(src, /resultCode [!=]== 'source-unfinished-file'/, page);
+    assert.match(src, /clipFailureWhy\(i\)/, page);
   }
+});
+
+test('Expert shows unfinished files with kept clips and only retries other failures', async () => {
+  const { createFootageConverterController, refusalWhy } = await load();
+  const { clipFailureWhy, withKeptOriginals, UNFINISHED_FILE } = await loadShared();
+  const { KEPT_REASONS } = await import('../examples/ui-packs/sentry-six/web/s6/encoderModel.js');
+  assert.equal(UNFINISHED_FILE, KEPT_REASONS['source-unfinished-file']);
+  const code = 'video-inspection-failed';
+  const old = {kind:'video', state:'failed', relativePath:'old.mp4', resultCode:code, failure:{code, retryable:false}};
+  const cut = {kind:'video', state:'skipped', relativePath:'cut.mp4', resultCode:'source-unfinished-file'};
+  const io = {...old, relativePath:'share.mp4', failure:{code, retryable:true}};
+  for (const explain of [refusalWhy, clipFailureWhy]) {
+    assert.deepEqual(explain(old.failure), {plain:UNFINISHED_FILE, detail:''});
+    assert.deepEqual(explain({code:cut.resultCode}), {plain:UNFINISHED_FILE, detail:''});
+    assert.deepEqual(explain(cut), {plain:UNFINISHED_FILE, detail:''});
+    assert.equal(explain({...old, attempts:1}), null);
+    assert.equal(explain({...old, resultCode:'cleanup-pending'}), null);
+    assert.equal(explain(io.failure), null);
+    assert.notEqual(explain({...old.failure, detail:'read error'})?.plain, UNFINISHED_FILE);
+  }
+  for (const mixed of [false, true]) {
+    const rows = [old, cut, ...(mixed ? [io] : [])];
+    const current = {id:'job', revision:1, state:'completed', items:rows, summary:{files:0}};
+    const elements = Object.fromEntries(['OffTargetRows', 'ErrorRows', 'CountSkipped', 'CountFailed', 'SummarySkipped',
+      'SummaryFailed', 'Retry'].map(k => ['#converter' + k, new EventTarget()]));
+    const root = {querySelector: k => elements[k], querySelectorAll: () => []};
+    const api = {getConverterCapabilities: async () => ({ok:true, value:{}}), getCurrentConverterJob: async () => ({ok:true, value:current})};
+    const ctl = createFootageConverterController({api, root, storage:null, autoPollMs:0});
+    try {
+      await ctl.init();
+      const text = elements['#converterOffTargetRows'].textContent;
+      assert.ok(text.includes(UNFINISHED_FILE) && text.includes('old.mp4') && text.includes('cut.mp4'));
+      assert.doesNotMatch(text, /source-unfinished-file|video-inspection-failed/);
+      assert.equal(elements['#converterRetry'].disabled, !mixed);
+      assert.equal(elements['#converterErrorRows'].hidden, !mixed);
+      for (const prefix of ['Count', 'Summary']) {
+        assert.equal(elements['#converter' + prefix + 'Skipped'].textContent, '2');
+        assert.equal(elements['#converter' + prefix + 'Failed'].textContent, mixed ? '1' : '0');
+      }
+      assert.equal(old.state, 'failed', 'the original snapshot stays intact');
+    } finally { ctl.destroy(); }
+  }
+  const paged = withKeptOriginals({items:[old], itemStateCounts:{failed:301}, videoStateCounts:{failed:301},
+    itemKeptCounts:{'source-unfinished-file':2}, itemFailureCounts:[{code, retryable:false, count:300}, {code, retryable:true, count:1}]});
+  assert.deepEqual(paged.itemStateCounts, {failed:1, skipped:300});
+  assert.deepEqual(paged.videoStateCounts, paged.itemStateCounts);
+  assert.equal(paged.itemKeptCounts['source-unfinished-file'], 302);
+  assert.equal(withKeptOriginals(paged), paged);
 });
 
 test('a cancel that failed for the connection or a sign-out never offers to set the job aside', async () => {

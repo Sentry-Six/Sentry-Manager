@@ -297,22 +297,36 @@ impl Tools for RealTools {
         (w>0&&h>0&&w<=32768&&h<=32768).then_some((w,h))
     }
     fn inspect_video(&self, source: &str, cancel: &Arc<AtomicBool>) -> CResult<Inspected> {
+        let before = source_version(source);
         let run = |timeout: u64| self.runner.run(&self.ffprobe, &probe_args(source), &RunOptions { timeout_ms: Some(timeout), cancel: Some(cancel.clone()), cwd: None }).map_err(|_| CError::code("VIDEO_INSPECTION_FAILED"));
         let first = run(30_000)?;
         if cancel.load(std::sync::atomic::Ordering::SeqCst) || first.aborted {
             return Err(CError::code("CANCELLED"));
         }
-        let probe = if first.timed_out { run(120_000)? } else { first };
+        let timed_out = first.timed_out;
+        let probe = if timed_out { run(120_000)? } else { first };
         if cancel.load(std::sync::atomic::Ordering::SeqCst) || probe.aborted {
             return Err(CError::code("CANCELLED"));
         }
         let inspected = parse_video_probe(&probe).or_else(|e| {
-            // A failed probe alone proves nothing. Inspect the original bytes
-            // before identifying an unfinished source sample table.
-            if e.code=="SOURCE_TOO_SHORT" || kept_code(&e.code).is_some() {return Err(e);}
-            if let Ok(bytes)=std::fs::read(source) { if let Err(defect)=timeline::extract(&bytes) {
-                let classified=source_defect(defect,&bytes); if kept_code(&classified.code).is_some(){return Err(classified);}
-            }}
+            // Read the original, never an encoder output. Keep the network
+            // error if the share failed during the read.
+            if e.code != "VIDEO_INSPECTION_FAILED" { return Err(e); }
+            let bytes = match std::fs::read(source) {
+                Ok(bytes) => bytes,
+                Err(err) if is_retryable(super::super::owned::errno_code(&err)) => return Err(err.into()),
+                Err(_) => return Err(e),
+            };
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) { return Err(CError::code("CANCELLED")); }
+            if !timed_out && missing_index_diagnostic(&probe)
+                .is_some_and(|missing| unfinished_mp4(&bytes, missing) && stable_read(source, before, &bytes))
+            {
+                return Err(unfinished_error());
+            }
+            if let Err(defect) = timeline::extract(&bytes) {
+                let classified = source_defect(defect, &bytes);
+                if kept_code(&classified.code).is_some() { return Err(classified); }
+            }
             Err(e)
         })?;
         // Subsecond recordings can end before their first keyframe. Share one
@@ -484,6 +498,92 @@ fn no_playable_stub_requires_a_clean_complete_decode_and_packets() {
     ] { assert!(decoded_frame_count(&ProcResult { stdout: body.into(), ..good.clone() }, None).is_err(), "{body}"); }
 }
 
+/// A normal format rejection can corroborate the box layout. A process
+/// failure, an I/O diagnostic (even alongside "moov atom not found"), or a
+/// partial probe cannot. Never search the media payload for box names.
+fn missing_index_diagnostic(probe: &ProcResult) -> Option<bool> {
+    if probe.status != Some(1) || probe.signal.is_some() || probe.error.is_some()
+        || probe.aborted || probe.timed_out || probe.output_limit_exceeded {
+        return None;
+    }
+    let mut missing_index = false;
+    for line in probe.stderr.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let message = line.strip_prefix('[').and_then(|s| s.split_once("] ")).map_or(line, |(_, msg)| msg);
+        if message == "moov atom not found" {
+            missing_index = true;
+        } else if message != "Invalid data found when processing input" && !message.ends_with(": Invalid data found when processing input") {
+            return None;
+        }
+    }
+    Some(missing_index)
+}
+
+fn unfinished_error() -> CError {
+    CError::new("SOURCE_UNFINISHED_FILE", "The original MP4 is missing its index or ends inside its media data.")
+}
+
+fn stable_read(source: &str, before: Option<SourceVersion>, bytes: &[u8]) -> bool {
+    before.is_some_and(|v| v.2 == bytes.len() as u64 && Some(v) == source_version(source))
+}
+
+/// A front-loaded index can pass ffprobe even when mdat was cut off.
+/// The timeline might have come from a staged copy. Confirm against the
+/// original before attributing that failure to the recording.
+pub(super) fn original_mdat_error(error: CError, original: &str) -> CError {
+    if error.code != "INVALID_MP4" || error.message != "MP4 box exceeds its containing range: mdat" {
+        return error;
+    }
+    let Some(before) = source_version(original) else { return error };
+    let Ok(bytes) = std::fs::read(original) else { return error };
+    if unfinished_mp4(&bytes, false) && stable_read(original, Some(before), &bytes) {
+        return unfinished_error();
+    }
+    error
+}
+
+fn unfinished_mp4(mut bytes: &[u8], missing_index: bool) -> bool {
+    // ffprobe can print the same error for arbitrary data named .mp4.
+    // Require a recognizable MP4 box even for that specific diagnostic.
+    let (mut ftyp, mut mdat, mut moov) = (false, false, false);
+    while !bytes.is_empty() {
+        if bytes.len() < 8 { break; }
+        let kind = &bytes[4..8];
+        let (size, header) = match u32::from_be_bytes(bytes[..4].try_into().unwrap()) {
+            0 => (bytes.len() as u64, 8),
+            1 if bytes.len() >= 16 => (u64::from_be_bytes(bytes[8..16].try_into().unwrap()), 16),
+            1 => break,
+            n => (u64::from(n), 8),
+        };
+        if size < header { return false; }
+        if size > bytes.len() as u64 {
+            return ftyp && kind == b"mdat";
+        }
+        match kind {
+            b"ftyp" if size >= header + 8 => ftyp = true,
+            b"mdat" => mdat = true,
+            b"moov" => moov = true,
+            _ => {}
+        }
+        bytes = &bytes[size as usize..];
+    }
+    !moov && ((ftyp && mdat && bytes.is_empty()) || (missing_index && (ftyp || mdat)))
+}
+
+#[cfg(test)]
+#[test]
+fn unfinished_file_partial_probe_is_not_proof() {
+    let rejected = ProcResult { status: Some(1), stderr: "moov atom not found".into(), ..Default::default() };
+    assert_eq!(missing_index_diagnostic(&rejected), Some(true));
+    for incomplete in [
+        ProcResult { timed_out: true, ..rejected.clone() },
+        ProcResult { aborted: true, ..rejected.clone() },
+        ProcResult { output_limit_exceeded: true, ..rejected.clone() },
+        ProcResult { error: Some("PROCESS_START_FAILED".into()), ..rejected.clone() },
+        ProcResult { signal: Some("SIGTERM".into()), ..rejected.clone() },
+        ProcResult { stderr: "moov atom not found\nConnection timed out".into(), ..rejected },
+    ] { assert_eq!(missing_index_diagnostic(&incomplete), None); }
+}
+
 /// Only precise defects read from the original qualify. Never classify encoder
 /// output or a generic probe/verifier failure as damage to the source.
 fn source_defect(e:CError,bytes:&[u8])->CError {
@@ -508,6 +608,7 @@ const KEPT_SOURCE_CODES: &[(&str, &str)] = &[
     ("SOURCE_MISSING_REFERENCE_FRAMES", "source-missing-reference-frames"),
     ("SOURCE_DUPLICATE_TIMESTAMP", "source-duplicate-timestamp"),
     ("SOURCE_NAL_BOUNDARY", "source-nal-boundary"),
+    ("SOURCE_UNFINISHED_FILE", "source-unfinished-file"),
     ("SOURCE_UNFINISHED_SAMPLE_TABLE", "source-unfinished-sample-table"),
     ("SOURCE_MIXED_VIDEO_SETTINGS", "source-mixed-video-settings"),
     ("SOURCE_EXTRA_TRACKS", "source-extra-tracks"),

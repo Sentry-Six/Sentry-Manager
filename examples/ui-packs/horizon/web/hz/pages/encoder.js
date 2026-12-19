@@ -3,7 +3,7 @@
 // Everything goes through /api/converter/invoke/* and /api/converter/events.
 import '/web/vehicleEncoding.js';
 import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
-import { clipFailureWhy } from '/web/clipFailure.js';
+import { clipFailureWhy, withKeptOriginals } from '/web/clipFailure.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { h, ico, api, conv, app, car, carRoot, size, perSec, pc, fixed, count, span, stampFull, watt, wh, cash, ok, toast, ask, act, local, segs, onSegs, pill, bar, panelHead, bus, debounce, CLIENT, liveDraw } from '../core.js';
 import { dial, setDial, ring, setRing } from '../gauges.js';
@@ -169,6 +169,7 @@ export default {
         return [live?.waitingOnNode ? 'on a node / verify / save' : 'verify / save', 'mag'];
       }
       if (i.state === 'queued') return [snap?.state === 'discovering' ? 'found' : 'waiting', ''];
+      if (i.resultCode === 'source-unfinished-file') return ['kept as recorded', ''];
       if (i.state === 'completed' && i.offTarget) return [`kept off target · ${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`, 'org'];
       if (i.state === 'completed') return [i.kind === 'asset' || i.eligibleVideo === false ? 'copied' : 'done', 'grn'];
       if (i.state === 'failed') return [`failed ${i.resultCode || i.failure?.code || ''}`, 'red'];
@@ -347,7 +348,7 @@ export default {
     // ---------- clips table ----------
     // a failed clip's reason (failure.detail), in plain words under its state
     const whyBox = (i) => {
-      const why = i.state === 'failed' ? clipFailureWhy(i.failure) : null;
+      const why = clipFailureWhy(i);
       return why ? `<div class="why">${h(why.plain)}${why.detail ? `<code>${h(why.detail)}</code>` : ''}</div>` : '';
     };
     function drawItems() {
@@ -646,7 +647,7 @@ export default {
       if (!s || !s.id) return;
       if (snap && s.id === snap.id && !force && Number.isSafeInteger(s.revision) && s.revision < rev) return;
       if (snap && s.id === snap.id && !s.items && snap.items) s = { ...snap, ...s, items: snap.items };
-      snap = s;
+      snap = withKeptOriginals(s);
       rev = s.revision ?? rev;
     }
     let queued = false;

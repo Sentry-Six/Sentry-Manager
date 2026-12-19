@@ -10,7 +10,7 @@
 
 use super::contracts;
 use super::ctx::ConverterCtx;
-use super::service::{kept_and_waiting, kept_reason, Fail, Listener, SResult, Service};
+use super::service::{kept_and_waiting, kept_reason, legacy_unfinished, Fail, Listener, SResult, Service, INSPECTION_FAILED, INSPECTION_INCONCLUSIVE, INSPECTION_DETAIL};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -294,6 +294,11 @@ fn truncated<'a>(head: &Map<String, Value>, count: usize, stored: impl Fn(usize)
         if st == "failed" {
             failed.push(n);
             let failure = &clip["failure"];
+            // A stored clip and its public copy must land in the same group.
+            // Never merge a new inspection failure into the legacy group.
+            let result = if result == INSPECTION_FAILED && !legacy_unfinished(clip) && failure["retryable"] == false {
+                INSPECTION_INCONCLUSIVE
+            } else { result };
             let key = (failure["code"].as_str().unwrap_or(""), result, failure["retryable"].as_bool(), clip["encoder"].as_str().unwrap_or(""));
             *failures.entry(key).or_insert(0usize) += 1;
         }
@@ -312,6 +317,9 @@ fn truncated<'a>(head: &Map<String, Value>, count: usize, stored: impl Fn(usize)
     }
     let (kept_counts, folder_waits, in_use) = kept_and_waiting((0..count).map(stored));
     let failure_counts = Value::Array(failures.into_iter().map(|((code, result, retryable, encoder), count)| {
+        if result == INSPECTION_INCONCLUSIVE {
+            return json!({"code":code, "resultCode":INSPECTION_FAILED, "retryable":retryable, "encoder":encoder, "count":count, "detail":INSPECTION_DETAIL});
+        }
         json!({"code":code, "resultCode":result, "retryable":retryable, "encoder":encoder, "count":count})
     }).collect());
     for (i, k) in ITEM_STATE_KEYS.iter().enumerate() {
@@ -948,7 +956,8 @@ impl Bridge {
                 let Some(offset) = m.get("offset").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()) else { return fail("INVALID_REQUEST") };
                 let job = self.service.get(&safe_job_id(m.get("jobId"))?)?;
                 let matches: Vec<&Value> = job["items"].as_array().into_iter().flatten().filter(|i| {
-                    if name == "keptClips" { kept_reason(i).is_some() } else { i["state"] == "failed" }
+                    if name == "keptClips" { kept_reason(i).is_some() || legacy_unfinished(i) }
+                    else { i["state"] == "failed" && !legacy_unfinished(i) }
                 }).collect();
                 let items: Vec<Value> = matches.iter().skip(offset).take(100).map(|i| {
                     let mut row=json!({
@@ -956,6 +965,9 @@ impl Bridge {
                     "failure":{"code":i["failure"]["code"],"retryable":i["failure"]["retryable"]}
                     });
                     if name == "keptClips" {row["state"]=i["state"].clone();}
+                    if i["failure"]["code"] == INSPECTION_FAILED && i["failure"]["detail"].is_string() {
+                        row["failure"]["detail"] = json!(INSPECTION_DETAIL);
+                    }
                     row
                 }).collect();
                 let next = offset.saturating_add(items.len());
@@ -1790,13 +1802,18 @@ mod tests {
         items.push(json!({"kind":"video","state":"skipped","resultCode":"folder-not-writable"}));
         items.push(json!({"kind":"video","state":"skipped","resultCode":"too-short","relativePath":"short.mp4"}));
         items.push(json!({"kind":"video","state":"completed","resultCode":"no-savings","relativePath":"unchanged.mp4"}));
+        items.push(json!({"kind":"video","state":"skipped","resultCode":"source-unfinished-file","relativePath":"cut.mp4"}));
+        items.push(json!({"kind":"video","state":"failed","resultCode":"video-inspection-failed","relativePath":"old.mp4",
+            "failure":{"code":"video-inspection-failed","retryable":false}}));
         fake.0.lock().unwrap().1.push(("job-1".into(), json!({"id":"job-1","items":items})));
         let page = bridge.invoke("keptClips", Some(json!({"jobId":"job-1","offset":0})), None);
         assert_eq!(page["ok"], true, "{page}");
-        assert_eq!(page["value"]["total"], 2);
+        assert_eq!(page["value"]["total"], 4);
         assert_eq!(page["value"]["nextOffset"], Value::Null);
         assert_eq!(page["value"]["items"][0]["relativePath"], "short.mp4");
         assert_eq!(page["value"]["items"][1]["relativePath"], "unchanged.mp4");
+        assert_eq!(page["value"]["items"][2]["relativePath"], "cut.mp4");
+        assert_eq!(page["value"]["items"][3]["relativePath"], "old.mp4");
         assert_eq!(bridge.invoke("failedClips", Some(json!({"jobId":"job-1","offset":0})), None)["value"]["total"], 101);
         let _ = std::fs::remove_dir_all(base);
     }

@@ -4,11 +4,15 @@
       "version": "2026.12-encoder-startup",
       "build": "next",
       "date": "2026-12-19",
-      "title": "Encoder startup errors",
+      "title": "Encoder startup errors and unfinished recordings",
       "changes": [
         {
           "type": "fix",
           "description": "If the Encoder can't start, the page now tells you why and what to do next."
+        },
+        {
+          "type": "improvement",
+          "description": "The Encoder explains when the car stopped recording before a clip was finished and keeps it as recorded without suggesting a retry."
         }
       ]
     },

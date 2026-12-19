@@ -1278,7 +1278,21 @@ impl Service {
         let item = Item_ { v: item_v.clone() };
         let id = item.s("id");
         let m = rt.manifest();
-        if m.config()["outputMode"] == "replace" {
+        let unfinished = codes.0 == "source-unfinished-file";
+        if unfinished {
+            // A transfer may have started since discovery or while ffprobe
+            // was running. A held clip is picked up again on a later scan.
+            let st = std::fs::symlink_metadata(source_name).map_err(CError::from)?;
+            if !st.is_file() || item_v["sourceBytes"].as_u64() != Some(st.len())
+                || item_v["mtimeMs"].as_f64() != Some(super::super::jobstore::mtime_ms(&st))
+                || self.0.o.hold_item.as_ref().is_some_and(|hold| hold(m.config(), item_v))
+            {
+                return Err(service_error("CLIP_HELD"));
+            }
+        }
+        // A failed inspection never produced a destination file. Don't start
+        // copying an unplayable original just because it now has a reason.
+        if m.config()["outputMode"] == "replace" || unfinished {
             self.item_patch(rt, &id, vec![("state", Some(ItemState::Skipped.into())), ("resultCode", Some(json!(codes.0))), ("eligibleVideo", Some(json!(false)))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
             return Ok(());
         }
@@ -1486,7 +1500,8 @@ impl Service {
         let m = rt.manifest();
         let config = m.config().clone();
         let direct_version = if expected.is_none() { tools::source_version(source) } else { None };
-        let timeline = self.0.o.tools.read_timeline(source, &signal).map_err(Fail::from)?;
+        let timeline = self.0.o.tools.read_timeline(source, &signal)
+            .map_err(|e| Fail::from(tools::original_mdat_error(e, &item.s("sourcePath"))))?;
         let check_missing_reference = || self.check_missing_reference_frames(m.id(), item, timeline.presentation, expected, direct_version, &signal);
         timing.mark("timeline");
         // Probing and service decode state stay outside the pure clip plan.
@@ -2032,10 +2047,11 @@ impl Service {
         // (protected while it converted: kept as it is, as a clip held before it starts)
         let held = e.is("CLIP_HELD") && cleanup.cleaned && !stopped && !terminally;
         let next = if stopped { ItemState::Queued } else if terminally { ItemState::Cancelled } else if folder_blocked || in_use || held {ItemState::Skipped} else { ItemState::Failed };
+        let result = if code == INSPECTION_FAILED && !retryable && next == ItemState::Failed { INSPECTION_INCONCLUSIVE } else { &code };
         let changes: Changes = vec![
             ("state", Some(next.into())),
             ("failure", if stopped || terminally || held { None } else { Some(json!({ "code": code, "retryable": retryable })) }),
-            ("resultCode", if journal_paused { Some(json!("journal-space-low")) } else if memory_paused {Some(json!("gpu-memory-retry"))} else if held {Some(json!("held"))} else if stopped && cleanup.cleaned { None } else { Some(json!(if !cleanup.cleaned && !folder_blocked { "cleanup-pending".to_string() } else { code.clone() })) }),
+            ("resultCode", if journal_paused { Some(json!("journal-space-low")) } else if memory_paused {Some(json!("gpu-memory-retry"))} else if held {Some(json!("held"))} else if stopped && cleanup.cleaned { None } else { Some(json!(if !cleanup.cleaned && !folder_blocked { "cleanup-pending" } else { result })) }),
             ("ownedPaths", if !cleanup.cleaned { Some(Value::Object(own.paths.clone())) } else { None }),
             ("ownedArtifacts", if !cleanup.cleaned { Some(Value::Object(own.arts.clone())) } else { None }),
             ("publicationArtifact", if !cleanup.cleaned { own.publication.clone() } else { None }),

@@ -124,6 +124,21 @@ static FAILURE_DETAILS: Mutex<Option<HashMap<(String, String), String>>> = Mutex
 const MAX_FAILURE_DETAILS: usize = 4096;
 pub const UNSAFE_OWNED_PATH_RESULT: &str = "unsafe-owned-path";
 pub const SOURCE_CHANGED_RESULT: &str = "source-changed";
+
+// The journal accepts only code and retryable in a failure. Distinguish a
+// newly inconclusive inspection from old, detail-free snapshots across a
+// restart without changing the public code or storing ffprobe output.
+pub(crate) const INSPECTION_INCONCLUSIVE: &str = "video-inspection-inconclusive";
+pub(crate) const INSPECTION_FAILED: &str = "video-inspection-failed";
+pub(crate) const INSPECTION_DETAIL: &str = "The Encoder couldn't read the video information for this clip.";
+
+pub(crate) fn legacy_unfinished(item: &Value) -> bool {
+    item["state"] == "failed" && item["kind"] != "asset"
+        && item["resultCode"] == INSPECTION_FAILED && item["failure"]["code"] == INSPECTION_FAILED
+        && item["failure"]["retryable"] == false && item["failure"]["detail"].is_null()
+        && item.get("attempts").is_none_or(|n| n == 0)
+}
+
 /// The failure codes whose refusal says why (logged with the clip's name,
 /// failure.detail in the snapshot), and the name each is logged under.
 pub fn detailed_failure(code: &str) -> Option<&'static str> {
@@ -204,6 +219,12 @@ fn failure_details_of(job: &str) -> HashMap<String, String> {
 /// with_failure_detail, the clip's detail looked up by `detail`
 fn with_detail_from(v: &Value, detail: impl FnOnce(&str) -> Option<String>) -> Option<Value> {
     let code = v.get("failure")?.get("code")?.as_str()?;
+    if code == INSPECTION_FAILED && v["resultCode"] == INSPECTION_INCONCLUSIVE {
+        let mut row = v.clone();
+        row["resultCode"] = json!(INSPECTION_FAILED);
+        row["failure"]["detail"] = json!(INSPECTION_DETAIL);
+        return Some(row);
+    }
     let d = if code == "footage-drive-full" {
         super::staging::message_of("FOOTAGE_DRIVE_FULL").to_owned()
     } else {
@@ -1832,19 +1853,20 @@ impl Service {
             if !matches!(m.state(), JobState::Completed | JobState::Failed) {
                 return Err(service_error("JOB_NOT_RETRYABLE"));
             }
-            if !m.items.iter().any(|i| i.state() == ItemState::Failed) {
+            let retry = |i: &Arc<super::jobstore::Item>| i.state() == ItemState::Failed && !legacy_unfinished(i.value());
+            if !m.items.iter().any(retry) {
                 return Err(service_error("NO_FAILED_ITEMS"));
             }
             let rt = self.live_runtime(id)?;
             self.recheck_run_storage(&rt, m.config())?;
-            for item in m.items.iter().filter(|i| i.state() == ItemState::Failed) {
+            for item in m.items.iter().filter(|i| retry(i)) {
                 if !self.reconcile_item_ownership(&rt, item.id(), Some(ownership_of(item.value())), false)? {
                     log_line(format!("[CONVERTER] Retry failed refused: the files clip {:?} ({id} {}) kept from its failed run could not be cleaned up, so no clip ran again", item.str("relativePath").unwrap_or(""), item.id()));
                     return Err(service_error("RECOVERY_REQUIRED"));
                 }
             }
             self.update(&rt, |s| {
-                let items = s.manifest.items.iter().map(|i| if i.state() == ItemState::Failed {
+                let items = s.manifest.items.iter().map(|i| if retry(i) {
                     ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Queued.into())), ("attempts", Some(json!(0))), ("failure", None), ("resultCode", None)]))
                 } else {
                     ItemIn::Trusted(i.clone())

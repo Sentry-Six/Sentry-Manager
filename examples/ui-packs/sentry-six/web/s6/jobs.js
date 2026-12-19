@@ -1,5 +1,5 @@
 import { countText, plural, size } from './format.js';
-import { keptAndWaitingParts } from './encoderModel.js';
+import { keptAndWaitingParts, legacyUnfinishedCount } from './encoderModel.js';
 export function describeJob(job, snapshot) {
   const status = job.status || 'running',
     r = job.result || {},
@@ -24,10 +24,14 @@ export function describeJob(job, snapshot) {
   if (status === 'failed') outcome = job.error || job.detail || 'Could not finish.';
   // Older rows have only a skip total. The same job's snapshot can still explain it.
   if (['convert', 'conversion'].includes(job.type)) {
-    const reasons = r.itemKeptCounts == null && r.itemFolderWaitCount == null && r.itemInUseCount == null &&
-      snapshot?.id && job.externalId === `converter:${snapshot.id}` ? snapshot : r;
-    outcome = outcome.replace(/(\b[\d,]+ converted), [\d,]+ skipped(?=, [\d,]+ failed\b)/,
-      (_, converted) => [converted, ...keptAndWaitingParts(reasons)].join(', '));
+    const sameJob = snapshot?.id && job.externalId === `converter:${snapshot.id}`;
+    const old = sameJob ? legacyUnfinishedCount(snapshot) : 0;
+    const reasons = sameJob && (old || (r.itemKeptCounts == null && r.itemFolderWaitCount == null && r.itemInUseCount == null)) ? snapshot : r;
+    outcome = outcome.replace(/(\b[\d,]+ converted), [\d,]+ skipped, ([\d,]+) failed\b/,
+      (_, converted, failed) => {
+        const remaining = old ? Math.max(0, Number(failed.replaceAll(',', '')) - old).toLocaleString() : failed;
+        return [converted, ...keptAndWaitingParts(reasons), `${remaining} failed`].join(', ');
+      });
   }
   return {
     icon:

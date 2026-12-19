@@ -4,7 +4,7 @@
 
 import '/web/vehicleEncoding.js';
 import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
-import { clipFailureWhy } from '/web/clipFailure.js';
+import { clipFailureWhy, UNFINISHED_FILE, withKeptOriginals } from '/web/clipFailure.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { api, esc, enc, icon, bytes, plural, pct, duration, meter, chip, emptyState, details, kv, confirmDialog, modal, toast, fail, busy, invoke, store, ago, fin, liveDraw, hourOpts, clockPref } from '../core.js';
 import { state, vehicle, setVehicle, vehiclePicker, vehicleById } from '../state.js';
@@ -165,6 +165,7 @@ async function overview(ctx) {
     const recovery = recoveryText(snap);
     if (recovery) return `<div class="card enc-hero" id="job"><h2>${snap.startupRecovering ? 'Recovering the job' : 'A clip needs attention'}</h2><p role="status">${esc(recovery)}</p></div>`;
     const c = counts(snap);
+    const unfinished = (snap.items || []).filter(i => i.resultCode === 'source-unfinished-file');
     const p = pace.read(snap);
     const v = vehicleForRoot(snap.config?.sourceRoot);
     const frac = c.fraction;
@@ -192,7 +193,7 @@ async function overview(ctx) {
         ${active && power?.all ? `<div class="stat" title="${esc(power.split)}"><span>Power, all servers</span><b>${fin(power.all.totalW) ? `${Math.round(power.all.totalW)} W` : '—'}</b><small class="muted">${esc(power.split)}</small></div>` : ''}
         ${waiting ? `<div class="stat"><span>Waiting on helpers</span><b>${waiting}</b></div>` : ''}
         ${c.failed ? `<div class="stat"><span>Couldn’t convert</span><b style="color:var(--bad)">${c.failed}</b></div>` : ''}
-        ${c.skipped ? `<div class="stat"><span>Skipped (already converted)</span><b>${c.skipped}</b></div>` : ''}
+        ${c.skipped ? `<div class="stat"><span>Skipped</span><b>${c.skipped}</b></div>` : ''}
       </div>
       ${snap.state === 'paused_network' ? `<div class="note note-warn">${icon('network')}<span>The footage share dropped off the network. Converting carries on by itself once it’s back.</span></div>` : ''}
       ${snap.cleanupPendingCount ? `<div class="note note-warn">${icon('info')}<span>${plural(snap.cleanupPendingCount, 'file')} still need a cleanup step. They are safe; the space comes back once it’s done.</span></div>` : ''}
@@ -203,6 +204,7 @@ async function overview(ctx) {
           + `<button class="btn" type="button" data-cmd="cancel">${icon('close')} Stop</button>`
           : `${c.failed ? `<button class="btn" type="button" data-cmd="retryFailed">${icon('refresh')} Try the failed clips again</button>` : ''}<button class="btn btn-primary" type="button" data-cmd="dismissSummary">${icon('check')} Done</button><a class="btn" href="#/encoder/new">Convert more</a>`}
       </div>
+      ${unfinished.length ? details('Kept as recorded', `<p>${esc(UNFINISHED_FILE)}</p><ul class="files">${unfinished.map(i => `<li>${esc(i.relativePath || i.id)}</li>`).join('')}</ul>`) : ''}
       ${details('More details', `${kv([
         ['Footage', `<span class="mono">${esc(snap.config?.sourceRoot || '')}</span>`],
         ['Copies go to', snap.config?.outputMode === 'replace' ? 'Replace the originals after checking' : `<span class="mono">${esc(snap.config?.destinationRoot || '')}</span>`],
@@ -213,7 +215,7 @@ async function overview(ctx) {
         ['New size', summary ? bytes(summary.outputVideoBytes) : bytes(snap.counters?.outputVideoBytes)],
         ['Live encoder', snap.progress?.fps ? `${snap.progress.fps} frames/s` : ''],
         ['Job', `<span class="mono">${esc(snap.id)}</span>`]
-      ])}${c.failedItems.length ? `<h4 style="margin:14px 0 6px">Clips that couldn’t be converted</h4><ul class="files">${c.failedItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(FAIL_WORDS[i.failure?.code] || String(i.failure?.code || 'failed').replace(/[-_]/g, ' '))}</span>${((why) => why ? `<span class="clip-why">${esc(why.plain)}${why.detail ? `<code>${esc(why.detail)}</code>` : ''}</span>` : '')(clipFailureWhy(i.failure))}</li>`).join('')}</ul><p class="muted small">The originals of these clips were kept exactly as they were.</p>` : ''}${c.keptItems?.length ? `<h4 style="margin:14px 0 6px">Kept, though they didn’t shrink as much as chosen</h4><ul class="files">${c.keptItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(`${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`)}</span></li>`).join('')}</ul>` : ''}`)}
+      ])}${c.failedItems.length ? `<h4 style="margin:14px 0 6px">Clips that couldn’t be converted</h4><ul class="files">${c.failedItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(FAIL_WORDS[i.failure?.code] || String(i.failure?.code || 'failed').replace(/[-_]/g, ' '))}</span>${((why) => why ? `<span class="clip-why">${esc(why.plain)}${why.detail ? `<code>${esc(why.detail)}</code>` : ''}</span>` : '')(clipFailureWhy(i))}</li>`).join('')}</ul><p class="muted small">The originals of these clips were kept exactly as they were.</p>` : ''}${c.keptItems?.length ? `<h4 style="margin:14px 0 6px">Kept, though they didn’t shrink as much as chosen</h4><ul class="files">${c.keptItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(`${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`)}</span></li>`).join('')}</ul>` : ''}`)}
     </div>`;
   };
 
@@ -466,7 +468,7 @@ async function overview(ctx) {
   invoke('getAuto').then((a) => { auto = a; draw(); }, () => { auto = false; draw(); });
   let lastState;
   const stop = follow((s, nw) => {
-    snap = s;
+    snap = withKeptOriginals(s);
     nodeWaiting = nw;
     const slot = view.querySelector('#job-slot');
     const phase = !s ? 'none' : ACTIVE.has(s.state) ? 'active' : `${s.id}:${s.state}:${s.summaryDismissed ? 'd' : ''}`;

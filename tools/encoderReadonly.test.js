@@ -1,5 +1,43 @@
 const test=require('node:test'); const assert=require('node:assert/strict');
 const load=()=>import('../examples/ui-packs/sentry-six/web/s6/encoderModel.js');
+const unfinished = "The car stopped recording before this file was finished, so it can't be played. It was left as is.";
+const inspection = 'video-inspection-failed';
+const legacy = {kind:'video', state:'failed', attempts:0, relativePath:'RecentClips/old.mp4',
+  resultCode:inspection, failure:{code:inspection, retryable:false}};
+
+test('unfinished originals and old detail-free failures are kept together without offering Retry', async () => {
+  const {clipFailures, currentRunSummary} = await load();
+  const kept = {...legacy, state:'skipped', resultCode:'source-unfinished-file', failure:null, relativePath:'RecentClips/cut.mp4'};
+  const items = [kept, legacy];
+  for (const snapshot of [{items}, {items, itemStateCounts:{failed:1}, itemKeptCounts:{'source-unfinished-file':1},
+    itemFailureCounts:[{code:inspection, resultCode:inspection, retryable:false, count:1}]}]) {
+    const issues = clipFailures(snapshot);
+    assert.deepEqual(issues.keptGroups, [{reason:unfinished, count:2, paths:items.map(i => i.relativePath)}]);
+    assert.deepEqual([issues.kept, issues.attention, issues.temporary, issues.attentionText], [2, 0, 0, '']);
+    assert.equal(currentRunSummary(snapshot), 'Current run: 0 converted, 2 kept as recorded, 0 failed');
+  }
+  for (const patch of [{failure:{code:inspection, retryable:true}}, {failure:{code:inspection}},
+    {failure:{...legacy.failure, detail:'read error'}}, {kind:'asset'}, {attempts:1}, {resultCode:'cleanup-pending'}]) {
+    const issues = clipFailures({items:[{...legacy,...patch}]});
+    assert.deepEqual([issues.attention, issues.kept], [1, 0]);
+  }
+});
+
+test('hidden legacy rows count once, leaving other failures in attention and the right Activity line', async () => {
+  const {clipFailures} = await load();
+  const {describeJob} = await import('../examples/ui-packs/sentry-six/web/s6/jobs.js');
+  const snapshot = {id:'mixed', itemsTruncated:true, items:[legacy], itemKeptCounts:{'source-nal-boundary':1},
+    itemStateCounts:{failed:302}, itemFailureCounts:[{code:inspection, retryable:false, count:300},
+      {code:inspection, retryable:true, count:1}, {code:inspection, retryable:false, detail:'read error', count:1}]};
+  const issues = clipFailures(snapshot);
+  assert.deepEqual([issues.kept, issues.attention], [301, 2]);
+  assert.match(issues.attentionText, /^2 clips could not be shrunk/);
+  assert.deepEqual(issues.keptGroups[0], {reason:unfinished, count:300, paths:[legacy.relativePath]});
+  const job = {type:'conversion', status:'done', externalId:'converter:mixed', detail:'0 converted, 1 skipped, 302 failed'};
+  assert.equal(describeJob(job, snapshot).outcome, '0 converted, 301 kept as recorded, 2 failed');
+  assert.equal(describeJob(job, {...snapshot, id:'other'}).outcome, '0 converted, 302 failed');
+});
+
 test('read-only skips and proven source defects are not problems; unknown source failures stay failures',async()=>{
  const {clipFailures}=await load();
  const items=['source-duplicate-timestamp','source-nal-boundary','source-unfinished-sample-table','folder-not-writable'].map((resultCode,i)=>({state:'skipped',resultCode,relativePath:`generated-${i}.mp4`,...(i===3?{failure:{code:resultCode,retryable:true}}:{})}));
