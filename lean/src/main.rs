@@ -18,6 +18,7 @@ fn main() {
     // before any thread: as the top of server/index.js, and the supervisor's channel (fd 3)
     sentry_lean::supervisor::link::drop_malloc_arena_max();
     let fd = sentry_lean::supervisor::ipc::take_from_env();
+    sentry_lean::ops::routes::mend_tz();
     // Large blocks (128 KiB and up: a job file being written, a read buffer) get pages of their
     // own, given back when freed. glibc would otherwise raise this threshold to the size of each
     // large block freed (up to 32 MiB) and put the next ones in the heap among small blocks,

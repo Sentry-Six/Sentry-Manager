@@ -185,6 +185,7 @@ impl Viewer {
     fn telemetry(&self, req: &Req) -> Res {
         let p = req.query.get("path").cloned().unwrap_or_default();
         let Some(real) = studio::readable(&*self.ctx).resolve(&p).filter(|r| !studio::hidden_path(r)) else { return error(403, "Outside the vehicle shares.") };
+        let real = self.telemetry.source(&real);
         let (md, key) = match self.telemetry.identity(&real) {
             Ok(x) => x,
             Err(super::telemetry_api::Refused(s, m)) => return error(s, &m),
@@ -464,7 +465,9 @@ impl Viewer {
             }
         }
         let recs = self.ctx.recordings(&v.id).unwrap_or_default();
-        let clips = drives::clips_of(&recs);
+        // (the hour repeated when the clocks go back: its second pass after its first)
+        let later = self.ctx.files(&v.id).map(|f| super::clock_back::later(&f)).unwrap_or_default();
+        let clips = drives::clips_of(&recs, &later);
         let by_day = std::cell::RefCell::new(HashMap::<String, HashMap<String, Stats>>::new());
         let read_day = |day: &str| {
             if !by_day.borrow().contains_key(day) {
@@ -517,12 +520,15 @@ impl Viewer {
             // trips since the drive data was written, from the clips: those from the end of its last
             // drive on (within the gap after it only the ones seen moving: it may have parked there)
             let end = usb.iter().map(|d| d.end_ms).fold(f64::NEG_INFINITY, f64::max) / 1000.0;
-            let since = clips.partition_point(|c| c.t < end);
+            // (on the clips' running clock: an hour on for each repeated hour before them)
+            let ran = |t: f64| clips.iter().rev().find(|c| c.t <= t).map_or(t, |c| t + (c.run - c.t));
+            let end = ran(end);
+            let since = clips.partition_point(|c| c.run < end);
             let newer: Vec<drives::Clip> = clips[since..]
                 .iter()
                 .copied()
                 .filter(|c| {
-                    c.t > end + gap_min * 60.0 || {
+                    c.run > end + gap_min * 60.0 || {
                         read_day(c.day);
                         stats_for(c).is_some_and(|s| s.m > 0)
                     }
@@ -536,11 +542,12 @@ impl Viewer {
                 (Vec::new(), true)
             } else {
                 let start = usb.iter().map(|d| d.start_ms).fold(f64::INFINITY, f64::min) / 1000.0;
-                let older: Vec<drives::Clip> = clips[..clips.partition_point(|c| c.t + drives::CLIP_S <= start)]
+                let start = ran(start);
+                let older: Vec<drives::Clip> = clips[..clips.partition_point(|c| c.run + drives::CLIP_S <= start)]
                     .iter()
                     .copied()
                     .filter(|c| {
-                        c.t + drives::CLIP_S < start - gap_min * 60.0 || {
+                        c.run + drives::CLIP_S < start - gap_min * 60.0 || {
                             read_day(c.day);
                             stats_for(c).is_some_and(|s| s.m > 0)
                         }

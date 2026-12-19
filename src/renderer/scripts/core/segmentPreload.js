@@ -88,7 +88,8 @@ export function preloadNeedsWait(video) {
 /**
  * The file each shown video element plays for one segment: in the
  * multi-camera grid one per slot of the layout (custom camera order applied),
- * else the selected camera. The master is the master camera's slot, or the
+ * else the selected camera (one whose file did not load gives way to another
+ * camera of that minute). The master is the master camera's slot, or the
  * first slot with a file when that camera has none in this segment, or only
  * one that did not load (isBad: a damaged or empty file).
  * @param {{filesByCamera: Map}} group - The segment's clip group
@@ -113,7 +114,8 @@ export function planSegment(group, { multiEnabled, slots = [], masterCamera = 'f
         }
         return { multi: true, targets, masterSlot: masterDef?.slot || null };
     }
-    const entry = files.get(selectedCamera) || files.values().next().value || null;
+    let entry = files.get(selectedCamera) || files.values().next().value || null;
+    if (entry && isBad(entry)) entry = [...files.values()].find(e => !isBad(e)) || entry;
     return { multi: false, targets: [{ slot: 'main', camera: selectedCamera, entry }], masterSlot: 'main' };
 }
 

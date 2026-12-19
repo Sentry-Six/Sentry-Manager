@@ -272,13 +272,29 @@ pub struct TrustFile {
 }
 
 impl TrustFile {
-    fn to_value(&self) -> Value {
-        let mut v = json!({ "v": n(self.v), "pin": self.pin, "newKey": self.new_key, "logs": self.logs });
-        if !self.tombstones.is_empty() || !self.tombstones_v.is_null() {
-            v["tombstones"] = Value::Object(self.tombstones.clone());
-            v["tombstonesV"] = self.tombstones_v.clone();
+    /// The file's text. Written record by record: a car keeps every log's record, so a copy of
+    /// them all first, at each save, was as much work again and twice the memory.
+    fn text(&self) -> String {
+        fn map(out: &mut String, key: &str, m: &Map<String, Value>) {
+            out.push_str(&format!(",\"{key}\":{{"));
+            for (i, (k, v)) in m.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json::stringify(&Value::String(k.clone())));
+                out.push(':');
+                out.push_str(&json::stringify(v));
+            }
+            out.push('}');
         }
-        v
+        let mut out = format!("{{\"v\":{},\"pin\":{},\"newKey\":{}", json::stringify(&n(self.v)), json::stringify(&self.pin), json::stringify(&self.new_key));
+        map(&mut out, "logs", &self.logs);
+        if !self.tombstones.is_empty() || !self.tombstones_v.is_null() {
+            map(&mut out, "tombstones", &self.tombstones);
+            out.push_str(&format!(",\"tombstonesV\":{}", json::stringify(&self.tombstones_v)));
+        }
+        out.push('}');
+        out
     }
 }
 
@@ -378,7 +394,7 @@ impl CanTrust {
         let _ = std::fs::create_dir_all(self.dir.join(key));
         let f = self.file_of(key);
         let tmp = f.with_file_name(format!("trust.json.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, json::stringify(&t.to_value())).is_ok() {
+        if std::fs::write(&tmp, t.text()).is_ok() {
             let _ = std::fs::rename(&tmp, &f);
         }
     }
@@ -387,10 +403,11 @@ impl CanTrust {
     pub fn check(&self, key: &str, name: &str) -> Value {
         let tf = self.load(key);
         let mut t = tf.lock().unwrap();
-        self.check_locked(key, name, &mut t)
+        self.check_locked(key, name, &mut t, true)
     }
 
-    fn check_locked(&self, key: &str, name: &str, t: &mut TrustFile) -> Value {
+    /// `save`: written at once (else by the caller, after many).
+    fn check_locked(&self, key: &str, name: &str, t: &mut TrustFile, save: bool) -> Value {
         let file = self.dir.join(key).join(name);
         let had = t.logs.get(name).and_then(|r| r.as_object()).cloned().unwrap_or_default();
         if std::fs::metadata(&file).is_err() {
@@ -415,7 +432,7 @@ impl CanTrust {
             t.logs.insert(name.to_string(), Value::Object(rec.clone()));
             // (a new log's wait alone is not written: the whole file is, once its sidecar is here
             // moments later, and a log with no record is looked at again anyway)
-            if !had.is_empty() {
+            if !had.is_empty() && save {
                 self.save(key, t);
             }
             return Value::Object(rec);
@@ -430,7 +447,9 @@ impl CanTrust {
                     r.remove("replaced");
                     r.insert("reason".into(), json!(UNREAD));
                     t.logs.insert(name.to_string(), Value::Object(r.clone()));
-                    self.save(key, t);
+                    if save {
+                        self.save(key, t);
+                    }
                     return Value::Object(r);
                 }
                 return Value::Object(had);
@@ -480,7 +499,9 @@ impl CanTrust {
             set(&mut rec, "reason", json!("signed by a key this car is not paired with"));
         }
         t.logs.insert(name.to_string(), Value::Object(rec.clone()));
-        self.save(key, t);
+        if save {
+            self.save(key, t);
+        }
         if rec.get("status").and_then(|s| s.as_str()) == Some("failed") {
             (self.log)("warn", &format!("CAN Bridge {}: {} failed: {}", key, name, rec.get("reason").and_then(|r| r.as_str()).unwrap_or("")));
         }
@@ -839,8 +860,12 @@ impl CanTrust {
         t.new_key = Value::Null;
         self.save(key, &t);
         let names: Vec<String> = t.logs.iter().filter(|(_, r)| r.get("status").and_then(|s| s.as_str()) != Some("verified") && !json::truthy(r.get("deleted"))).map(|(k, _)| k.clone()).collect();
-        for nm in names {
-            self.check_locked(key, &nm, &mut t);
+        // (the whole file once in so many, not once for each log)
+        for some in names.chunks(200) {
+            for nm in some {
+                self.check_locked(key, nm, &mut t, false);
+            }
+            self.save(key, &t);
         }
         Ok(Self::summary_of(key, &t))
     }
@@ -1177,6 +1202,17 @@ fn _unused(_: BTreeSet<i64>) {}
 #[cfg(test)]
 mod saving_tests {
     use super::*;
+
+    #[test]
+    fn the_file_is_the_same_text_as_before() {
+        let rec = json!({ "status": "failed", "reason": "a \"quoted\" one", "length": 12.5, "firstSeen": 1767225600000.0, "index": null });
+        let logs = json!({ "b.log.xz": rec, "a.log.xz": {} }).as_object().unwrap().clone();
+        let mut t = TrustFile { v: 2.0, pin: json!({ "fingerprint": "AB:CD" }), new_key: Value::Null, logs, tombstones: Map::new(), tombstones_v: Value::Null };
+        assert_eq!(t.text(), json::stringify(&json!({ "v": n(2.0), "pin": t.pin, "newKey": null, "logs": t.logs })));
+        t.tombstones.insert("c.log.xz".into(), json!({ "size": 3 }));
+        t.tombstones_v = json!(1);
+        assert_eq!(t.text(), json::stringify(&json!({ "v": n(2.0), "pin": t.pin, "newKey": null, "logs": t.logs, "tombstones": t.tombstones, "tombstonesV": 1 })));
+    }
 
     #[test]
     fn many_deletes_write_the_trust_file_at_the_end_not_once_each() {

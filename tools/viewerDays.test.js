@@ -31,7 +31,7 @@ test('the day picked last is the one loaded, however slow the one before it is',
     gatherFilesForDateElectron: (date) => new Promise((resolve) => waiting.set(date, () => resolve([{ date }]))),
     buildTeslaCamIndex: async (files) => files[0].date,
     mergeIntoLibrary: (built, date) => { merged.push([built, date]); return true; },
-    readsFailed: () => 0, SOME_NOT_READ: 'not all read',
+    readsFailed: () => 0,
     setTimeout: () => {}
   });
   const newest = loadDay('2026-12-18');
@@ -97,4 +97,41 @@ test('a front clip that does not load: another camera leads the minute', async (
   assert.equal(planSegment(group, { ...view, isBad: (e) => bad.has(e) }).masterSlot, 'd');
   // none left: as before
   assert.equal(planSegment(group, { ...view, isBad: () => true }).masterSlot, 'b');
+  // the single view: another camera's file in place of the damaged one
+  const one = (isBad) => planSegment(group, { multiEnabled: false, selectedCamera: 'back', isBad }).targets[0].entry;
+  assert.equal(one(() => false), 'back.mp4');
+  assert.equal(one((e) => e === 'back.mp4'), 'front.mp4');
+  assert.equal(one(() => true), 'back.mp4');
+});
+
+test('the single view switches camera when its file is damaged, and gives up when all are', () => {
+  const files = ['front', 'back'].map((camera) => ({ camera, url: `${camera}.mp4` }));
+  const badFiles = new Set();
+  const video = { loads: 0, load() { this.loads += 1; } };
+  const lead = pick('src/renderer/script.js', 'leadWithAnotherCamera', {
+    badFiles, nativeVideo: { master: video, currentSegmentIdx: 3 }, videoUrls: new Map(), videoBySlot: {}, console: { warn() {} }, onMasterLoaded() {},
+    mediaSourceKey: (e) => e.camera, segmentVideoUrl: (e) => ({ url: e.url }),
+    getSegmentPlan: () => ({ multi: false, targets: [{ slot: 'main', entry: files.find((e) => !badFiles.has(e.camera)) || files[0] }] })
+  });
+  const plan = { multi: false };
+  assert.equal(lead(2, plan, video), false, 'another clip was picked');
+  assert.deepEqual([lead(3, plan, video), video.src, video.loads], [true, 'back.mp4', 1]);
+  assert.deepEqual([lead(3, plan, video), video.loads], [false, 1]);
+});
+
+test('the second pass of the hour repeated when the clocks go back is listed after the first', () => {
+  const inRecordedOrder = pick('src/renderer/scripts/core/teslaCamIndex.js', 'inRecordedOrder');
+  const g = (at, clockBack) => ({ timestampKey: `2026-11-01_${at}`, ...(clockBack ? { clockBack } : {}) });
+  const list = [g('09-00-00', true), g('01-10-30', true), g('01-11-00'), g('00-30-00'), g('01-10-00'), { timestampKey: '2026-11-02_00-01-00' }];
+  assert.deepEqual(list.sort(inRecordedOrder).map((x) => x.timestampKey.slice(8)), ['01_00-30-00', '01_01-10-00', '01_01-11-00', '01_01-10-30', '01_09-00-00', '02_00-01-00']);
+});
+
+test('accelerator presses are counted on cars that record the pedal as 0-1 and as 0-100', async () => {
+  const { groupStoreDataIntoDrives } = await import(pathToFileURL(path.join(root, 'src/renderer/scripts/core/driveGrouper.js')).href);
+  const pushes = (accel) => groupStoreDataIntoDrives({ Routes: [{
+    File: '2026-11-03/2026-11-03_10-00-00-front.mp4', Points: accel.map((_, i) => [41 + i / 1000, -87]),
+    AutopilotStates: accel.map(() => 1), AccelPositions: accel
+  }] }).drives[0].accelPushCount;
+  assert.equal(pushes([0, 0, 0.2, 0, 0, 0.5, 0, 0]), 2);
+  assert.equal(pushes([0, 0, 0.8, 0, 0, 40, 0, 0]), 1, 'a foot resting on the pedal (0.8 %) is no press');
 });

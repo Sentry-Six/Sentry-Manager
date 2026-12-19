@@ -58,11 +58,13 @@ pub struct RuntimeOptions {
     pub moved_folders: Option<super::auto_convert::MovedFolders>,
     /// the free space beside an original (tests; None: asked of its share)
     pub replacement_free_space: Option<super::staging::FreeSpaceFn>,
+    /// a helper server is being benchmarked: automatic conversion starts and resumes nothing
+    pub node_benchmark: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl RuntimeOptions {
     pub fn new(data_path: PathBuf, temp_path: PathBuf, ffmpeg: &str, ffprobe: &str) -> RuntimeOptions {
-        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, power_meter: None, is_cheap_now: None, auto_timer: true, nodes: None, originals_bin: None, read_only: None, moved_folders: None, replacement_free_space: None }
+        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, power_meter: None, is_cheap_now: None, auto_timer: true, nodes: None, originals_bin: None, read_only: None, moved_folders: None, replacement_free_space: None, node_benchmark: None }
     }
 }
 
@@ -115,6 +117,32 @@ fn active_job(service: &Service, manual_only: bool) -> Option<Value> {
     })
 }
 
+/// Once: the copies earlier versions made in a separate folder, from the job records (the newest
+/// job first), so one whose original was replaced since is made again too.
+pub(super) fn remember_earlier_copies(service: &Service, copies: &super::separate_copies::SeparateCopies, jobs: &[Arc<Value>]) {
+    if copies.seeded() {
+        return;
+    }
+    let mut list: Vec<&Arc<Value>> = jobs.iter().filter(|j| j["config"]["outputMode"] == "separate").collect();
+    list.sort_by_key(|j| std::cmp::Reverse(j["updatedAt"].as_i64().unwrap_or(0)));
+    for id in list.iter().filter_map(|j| j["id"].as_str()) {
+        if service.0.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(Some(m)) = service.0.o.store.load(id) else { continue };
+        for item in m.items.iter().filter(|i| i.state() == super::jobstore::states::ItemState::Completed) {
+            let v = item.value();
+            if v["kind"] != "video" || !v["outputPath"].is_string() {
+                continue;
+            }
+            if let (Some(source), Some(size)) = (v["sourceBytes"].as_u64(), v["outputBytes"].as_u64().filter(|n| *n > 0)) {
+                copies.seed(&super::service::output_path(m.config(), &v), source, size);
+            }
+        }
+    }
+    copies.seeding_done();
+}
+
 impl Converter {
     pub fn open(o: RuntimeOptions) -> CResult<Converter> {
         if !o.data_path.is_absolute() || !o.temp_path.is_absolute() {
@@ -162,6 +190,7 @@ impl Converter {
         converted_index.load();
         let mut so = Options::new(store.clone(), staging.clone(), tools);
         so.converted_index = Some(converted_index.clone());
+        so.separate_copies = Some(Arc::new(super::separate_copies::SeparateCopies::new(o.data_path.join("converter-index").join("separate-copies.jsonl"))));
         so.originals_bin = o.originals_bin.clone();
         let d2 = devices.clone();
         so.resolve_device = Some(Arc::new(move |id: &str| d2.resolve_device(id)));
@@ -226,14 +255,19 @@ impl Converter {
         *devices.encoding_now.lock().unwrap() = Some(Arc::new(move || b2.active() || !s2.active_encodes().is_empty()));
         // automatic conversion (its own jobs are not in the way: one per vehicle)
         let mut ao = super::auto_convert::AutoOptions::new(Arc::new(service.clone()), super::auto_convert::real_scanner(), o.data_path.join("converter-auto"));
-        let (s3, b3) = (service.clone(), bench.clone());
-        ao.is_busy = Arc::new(move || b3.active() || has_active_job(&s3, true));
-        let (s5, b5) = (service.clone(), bench.clone());
+        let (b3, node_benchmark) = (bench.clone(), o.node_benchmark.clone());
+        let benchmarking: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || b3.active() || node_benchmark.as_ref().is_some_and(|f| f()));
+        ao.benchmarking = benchmarking.clone();
+        let (s3, b3) = (service.clone(), benchmarking.clone());
+        ao.is_busy = Arc::new(move || b3() || has_active_job(&s3, true));
+        let s5 = service.clone();
         ao.busy_with = Some(Arc::new(move || match active_job(&s5, true) {
-            _ if b5.active() => json!({ "why": "benchmark" }),
+            _ if benchmarking() => json!({ "why": "benchmark" }),
             Some(j) => json!({ "why": "busy", "sourceRoot": j["config"]["sourceRoot"], "state": j["state"] }),
             None => json!({ "why": "busy" }),
         }));
+        let s6 = service.clone();
+        ao.copy_outdated = Some(Arc::new(move |c: &Value, d: &Value| s6.copy_outdated(c, d)));
         ao.devices = Some(auto_devices(devices.clone()));
         let h3 = held.clone();
         ao.hold_discovered = Some(Arc::new(move |c: &Value, d: &Value| h3(c, d)));
@@ -319,6 +353,12 @@ impl Converter {
                 let _ = service.continue_recovery(&id);
             }
             retry_recoveries(&service, retry);
+        });
+        let (service, jobs) = (self.service.clone(), summaries.clone());
+        std::thread::spawn(move || {
+            if let Some(copies) = service.0.o.separate_copies.clone() {
+                remember_earlier_copies(&service, &copies, &jobs);
+            }
         });
         sweep_empty_snapshot_folders(&self.service, &self.bench, &self.temp_path);
         self.sweep_leftover_snapshot_folders(&summaries);
@@ -633,6 +673,7 @@ impl Converter {
         so.staging = staging;
         // (the benchmark converts temporary copies: never in the index)
         so.converted_index = None;
+        so.separate_copies = None;
         so.skip_discovered = None;
         if let Some(d) = device.cloned() {
             // the GPU under test and no other

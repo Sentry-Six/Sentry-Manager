@@ -36,6 +36,7 @@ pub mod process;
 pub mod recovery;
 pub mod runtime;
 pub mod scanner;
+pub mod separate_copies;
 pub mod service;
 pub mod snapshot;
 pub mod staging;

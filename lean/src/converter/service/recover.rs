@@ -450,6 +450,7 @@ impl Service {
                     let cleanup = self.cleanup_ownership(rt, &item_id, Some(&ro), None, false);
                     (r.final_path.clone(), r.output_bytes, if cleanup.cleaned { Own::default() } else { ro }, if cleanup.cleaned { vec![] } else if cleanup.pending.is_empty() { r.cleanup_pending.clone() } else { cleanup.pending })
                 };
+                self.copy_saved(&destination, bytes, bytes, None);
                 let completed = merge(&item, &vec![
                     ("state", Some(ItemState::Completed.into())),
                     ("eligibleVideo", Some(json!(false))),
@@ -485,12 +486,13 @@ impl Service {
             let own = Own { paths: obj(Some(&item_or_job("ownedPaths"))), arts: obj(Some(&item_or_job("ownedArtifacts"))), publication: None };
             let mut op = Op { job_id: id.into(), item_id: item_id.clone(), cancel: Some(&signal), persist: Some(&persist), ..Default::default() };
             op.action = Some(action.clone());
-            op.destination = Some(destination);
+            op.destination = Some(destination.clone());
             op.publication_artifact = publication.as_ref().and_then(|p| serde_json::from_value(p.clone()).ok());
             op.owned_paths = own.paths_typed();
             op.owned_artifacts = own.arts_typed();
             let r = self.0.o.staging.recover_copy(&op).map_err(Fail::from)?;
             let size = publication.as_ref().and_then(|p| p["size"].as_u64()).unwrap_or(0);
+            self.copy_saved(&destination, item["sourceBytes"].as_u64().unwrap_or(0), size, publication.as_ref().and_then(|p| p["sha256"].as_str()));
             complete_recovered(r.final_path.as_deref().unwrap_or(""), size, Own::from_typed(&r.owned_paths, &r.owned_artifacts), r.cleanup_pending.clone())?;
         } else if from == JobState::Replacing {
             let expected = authority_of(item.get("expectedSource"));

@@ -163,7 +163,7 @@ export function forms(page, ctx) {
     return `<div class="card" data-section="updates"><h2>Updates</h2>
       <p>Updates come as a new image. To install one, run ${how} where you set up Sentry Manager. Settings, footage and the Recycle Bin stay as they are.</p>
       <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
-        <dt>Newest</dt><dd${l ? ' class="mono"' : ''}>${latest}${u.checkedAt ? ` <span class="muted">(checked ${when(u.checkedAt)})</span>` : ''}</dd></dl>
+        <dt>Newest</dt><dd${l ? ' class="mono"' : ''}>${latest}${u.checkedAt ? ` <span class="muted">(checked ${when(u.checkedAt)})</span>` : ''}${l && u.error ? `<br>The last check failed: ${esc(u.error)}` : ''}</dd></dl>
       ${u.updateAvailable ? `<div class="note green">${behind ? `${esc(behind)}.` : 'An update is available.'}</div>` : ''}
       ${bl.comingHtml(u)}
       <div class="form-actions"><button class="btn" id="upd-check" type="button">Check now</button>${changelogButton}</div></div>`;

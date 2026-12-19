@@ -828,8 +828,13 @@ impl Can {
             }))
             .ok_or_else(|| he(404, "Not a clip of a vehicle."))?;
         let base = p.rsplit('/').next().unwrap_or(p);
-        let start = prune::start_of(&v, base).ok_or_else(|| he(400, "Not a TeslaCam clip name."))?;
+        let mut start = prune::start_of(&v, base).ok_or_else(|| he(400, "Not a TeslaCam clip name."))?;
         let keys = self.keys_in(&self.route_map()?, &v.id);
+        // (the hour that comes twice when the clocks go back: the one the CAN data fits)
+        if prune::starts_of(&v, base).is_some_and(|s| s.1.is_some()) {
+            let real = self.ctx.resolve_clip(p).filter(|r| !self.ctx.hidden_path(r));
+            start = self.sync.start_for(&v, &keys, base, real.as_deref()).unwrap_or(start);
+        }
         Ok((v, keys, start))
     }
 

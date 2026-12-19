@@ -63,6 +63,8 @@ wrong passwords slow down further attempts, and an address that keeps
 failing is banned for a while (see [Bans](#bans-after-failed-sign-ins)). Cookies are HttpOnly,
 SameSite=Strict, Secure and `__Host-` prefixed, every change must come from
 the page itself, and every page runs under a strict Content-Security-Policy.
+Each server's cookies have a name of their own, so two Sentry Managers at one
+address (on different ports) don't sign each other out.
 
 **Your password again** is needed for changes that could hand someone your
 shares or the server: adding a vehicle or changing its footage source, the

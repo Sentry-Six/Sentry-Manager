@@ -12,8 +12,8 @@ import { createScrubber, attachTimelineTip, timeAfter } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, whenBack } from '/web/camSync.js';
-import { inOrder, indexOfKey, wholeDay, missingText } from '/web/playlist.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack } from '/web/camSync.js';
+import { inOrder, clipOrder, indexOfKey, wholeDay, missingText } from '/web/playlist.js';
 import '/web/units.js';
 
 // mph or km/h: the one choice of every page (web/units.js); the car data under the
@@ -47,8 +47,9 @@ function clipsOf(detail) {
     c.cams[m[2].toLowerCase()] = f.path;
     c.bytes[m[2].toLowerCase()] = f.size;
     c.codecs[m[2].toLowerCase()] = f.codec || null;
+    if (f.clockBack) c.clockBack = true;
   }
-  return [...by.values()].sort((a, b) => a.at - b.at);
+  return [...by.values()].sort(clipOrder);
 }
 
 export default {
@@ -165,7 +166,7 @@ export default {
     const ahead = clipAhead();
     const xp = createExportPanel({
       vehicleId: () => v.id,
-      clips: () => clips.map((c, k) => ({ key: c.key, files: c.cams, len: durations[k], cat: c.rec?.category })),
+      clips: () => clips.map((c, k) => ({ key: c.key, files: c.cams, len: durations[k], cat: c.rec?.category, clockBack: c.clockBack })),
       position: () => ({ index, t: now() }),
       units: () => (opts.unit === 'mph' ? 'mph' : 'kmh'),
       toast
@@ -425,15 +426,19 @@ export default {
         clips = clipsOf(d);
         await loadDayList(day);
       }
-      durations = clips.map((c, k) => (clips[k + 1] ? Math.min(60, Math.max(1, (clips[k + 1].at - c.at) / 1000)) : 60));
+      // (where the clocks went back between two clips an hour passed that their names do not show)
+      const hour = (a, b) => (b.clockBack && !a.clockBack ? 3600 : 0);
+      durations = clips.map((c, k) => (clips[k + 1] ? Math.min(60, Math.max(1, (clips[k + 1].at - c.at) / 1000 + hour(c, clips[k + 1]))) : 60));
       events = [];
       // (every recording's: a minute two of them hold is in the playlist once)
       for (const rec of recs) {
         const at = stampMs(rec.eventAt);
         // (an event whose clips are gone has no place here)
-        if (!fin(at) || !clipsOf(rec).length) continue;
+        const own = clipsOf(rec);
+        if (!fin(at) || !own.length) continue;
+        const again = own[own.length - 1].clockBack;
         let ci = -1;
-        clips.forEach((c, k) => { if (c.at <= at) ci = k; });
+        clips.forEach((c, k) => { if (c.at <= at && (again || !c.clockBack)) ci = k; });
         if (ci >= 0) events.push({ clip: ci, offset: Math.min(durations[ci], (at - clips[ci].at) / 1000), why: rec.event?.reason || '' });
       }
       return clips.length > 0;
@@ -761,7 +766,8 @@ export default {
         const readable = await fileAnswers(src);
         if (dead || mine !== clipSeq || el.getAttribute('src') !== src) return;
         if (!readable) {
-          note(k, '<b>The connection was lost</b><span>The server could not send this video.</span>');
+          const away = shareAway(src);
+          note(k, away ? '<b>The footage share is away</b><span>The server cannot reach it right now.</span>' : '<b>The connection was lost</b><span>The server could not send this video.</span>');
           if (waitBack || !camsHere().every((c) => vids[c].dataset.bad)) return;
           // every camera: the clip waits here and opens again by itself
           const resume = playing || wanted === pauses;
@@ -769,7 +775,8 @@ export default {
           const paused = pauses;
           pendingAt = stoppedAt;
           waitBack = whenBack(src, () => { if (!dead && mine === clipSeq) loadClip(index, now(), resume && pauses === paused); });
-          q('#clipline').textContent = 'The connection was lost: the server could not send this clip. It opens by itself when the connection is back.';
+          q('#clipline').textContent = away ? 'The footage share is away: the server cannot reach it right now. This clip opens by itself when the share is back.'
+            : 'The connection was lost: the server could not send this clip. It opens by itself when the connection is back.';
           return;
         }
         const codec = clips[index]?.codecs[k];

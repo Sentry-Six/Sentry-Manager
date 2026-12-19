@@ -103,7 +103,7 @@ for (const [name, file, refuse] of [
     const hadSource = globalThis.EventSource;
     globalThis.EventSource = class { addEventListener() {} close() {} };
     try {
-      const src = read(file).replace(/^import (\{[^}]*\}) from '\.\/core\.js';$/m, (_, names) => `const ${names} = globalThis.${key};`);
+      const src = read(file).replace(/^import (\{[^}]*\}) from '\.\/core\.js';$/m, (_, names) => `const ${names} = globalThis.${key};`).replace(/^import \{ errorWords \} from '\/web\/clipFailure\.js';$/m, 'const errorWords = String;');
       const { follow } = await import(`data:text/javascript;base64,${Buffer.from(src).toString('base64')}`);
       const told = await new Promise((resolve) => { const stop = follow((...a) => { resolve(a); setTimeout(() => stop(), 0); }); });
       assert.ok(!told[0]);
@@ -276,4 +276,29 @@ test('Dismiss is for admins only, and Took leaves out the idle time, in every in
   }
   const jobs = [app, ...['aurora/web/aurora/pages/jobs', 'daylight/web/dl/pages/jobs', 'flux/web/flux/pages/jobs', 'horizon/web/hz/pages/jobs', 'sentry/web/s6/pages/activity'].map((f) => read(`${PACKS}/${f}.js`))];
   for (const src of jobs) assert.match(src, /j\.tookMs \?\? j\.finishedAt - j\.startedAt/);
+});
+
+test('an interrupted job shows no time taken, in every interface', () => {
+  for (const f of ['web/app.js', ...['aurora/web/aurora/pages/jobs', 'daylight/web/dl/pages/jobs', 'flux/web/flux/pages/jobs', 'horizon/web/hz/pages/jobs', 'sentry/web/s6/pages/activity'].map((d) => `${PACKS}/${d}.js`)]) {
+    const line = read(f).split('\n').find((x) => x.includes('j.tookMs ??'));
+    assert.match(line, /status (===|!==) 'interrupted'/, f);
+  }
+});
+
+test('footage that cannot be read and a failed update check are said, in every interface', () => {
+  for (const f of ['web/app.js', `${PACKS}/aurora/web/aurora/pages/sky.js`, `${PACKS}/flux/web/flux/pages/overview.js`, `${PACKS}/horizon/web/hz/pages/dashboard.js`]) {
+    assert.match(read(f), /(esc|h)\(v\.scanError\)/, f);
+  }
+  for (const f of ['web/app.js', ...['aurora/web/aurora/pages/settings', 'flux/web/flux/pages/settings', 'horizon/web/hz/pages/settings', 'sentry/web/s6/pages/settings/forms'].map((d) => `${PACKS}/${d}.js`)]) {
+    assert.match(read(f), /\$\{l && u\.error \? `[^`]*failed: /, f);
+  }
+});
+
+test('what a conversion into a separate folder made smaller is not called saved', () => {
+  for (const f of ['flux/web/flux/pages/overview', 'horizon/web/hz/pages/dashboard']) {
+    const line = read(`${PACKS}/${f}.js`).split('\n').find((x) => x.includes('e.run?.savedB'));
+    assert.match(line, /smaller/, f);
+    assert.doesNotMatch(line, /saved</, f);
+    assert.doesNotMatch(line, /saved \$/, f);
+  }
 });

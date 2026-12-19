@@ -5,6 +5,7 @@ import { createSelection, longPress } from '../selection.js';
 import { plural, dayLabel, timeLabel, dayKey, size } from '../format.js';
 import { icon } from '../icons.js';
 import { KEPT_SAFE } from '/web/cleanupNotes.js';
+import { filesElsewhere, offTheList } from '/web/footageDays.js';
 async function renderPage(el, ctx) {
   const { api, confirmDialog, toast } = ctx.scope;
   const { current, state, alive } = ctx;
@@ -133,6 +134,7 @@ async function renderPage(el, ctx) {
     let completed = 0;
     let safe = '';
     const failures = [];
+    const elsewhere = []; // (their files are not in this Recycle Bin: only the row can go)
     try {
       for (const id of ids) {
         if (!active()) break;
@@ -159,6 +161,7 @@ async function renderPage(el, ctx) {
         } catch (e) {
           if (!active()) break;
           failures.push(e.message);
+          if (action === 'delete' && filesElsewhere(e)) elsewhere.push(items.find((i) => i.id === id));
         }
       }
     } finally {
@@ -177,6 +180,17 @@ async function renderPage(el, ctx) {
           outcome = `${action === 'restore' ? 'Restored' : 'Deleted'} ${completed.toLocaleString()}; ${failures.length.toLocaleString()} failed${failures.length ? ': ' + [...new Set(failures)].join('; ') : ''}${safe && `.${safe}`}`;
           draw();
           toast(outcome, failures.length > 0);
+          // (the one row that was asked for)
+          if (elsewhere[0] && ids.length === 1) {
+            try {
+              if (await offTheList(elsewhere[0].id, esc(elsewhere[0].label), api, confirmDialog)) {
+                outcome = 'Removed from the list.';
+                await load();
+              }
+            } catch (e) {
+              if (e.name !== 'AbortError') say(e.message, true);
+            }
+          }
         }
       } else if (completed < ids.length) {
         // (the page was left: what was not reached stays in the Recycle Bin)
@@ -199,7 +213,7 @@ async function renderPage(el, ctx) {
             ? 'Recovered'
             : 'Moved by you') +
         ' · ' +
-        dayLabel(dayKey(new Date(i.trashedAt)));
+        (i.dateWrong ? 'on an unknown date' : dayLabel(dayKey(new Date(i.trashedAt))));
       if (!groups.has(group)) groups.set(group, []);
       groups.get(group).push(i);
     }
@@ -218,7 +232,8 @@ async function renderPage(el, ctx) {
         ([g, rows]) =>
           `<h3>${esc(g)}</h3><section class="card">${rows
             .map((i) => {
-              const expiry = expiresIn(i, policy);
+              // (a wrong date does not count: its days go by when a cleanup first met it)
+              const expiry = i.dateWrong && !i.countedFrom ? null : expiresIn({ ...i, trashedAt: i.countedFrom ?? i.trashedAt }, policy);
               return `<div class="recording row" data-bin-row="${esc(i.id)}">${selecting ? `<input data-id="${esc(i.id)}" type="checkbox" aria-label="Select item" ${selection.has(i.id) ? 'checked' : ''}>` : ''}<span class="bin-thumb">${icon(i.category === 'Recent' ? 'videocam' : 'shield')}<img alt="" src="/api/bin/${encodeURIComponent(i.id)}/thumbnail"></span><div class="grow"><b>${i.category === 'Recent' ? 'Driving' : esc(i.category)} · ${dayLabel(i.startAt?.slice(0, 10))}</b><p>${timeLabel(i.startAt, state.h24)} · ${plural(i.fileCount ?? i.files?.length ?? 0, 'file')} · ${size(i.bytes)}</p>${expiry != null ? `<p class="${expiry < 3 ? 'warn' : ''}">Deleted for good in about ${plural(expiry, 'day')}</p>` : ''}</div>${admin ? `<button data-restore="${esc(i.id)}">Restore</button><button data-more="${esc(i.id)}" aria-label="Item actions">⋯</button>` : ''}</div>`;
             })
             .join('')}</section>`,

@@ -767,7 +767,7 @@ logs with their footage" (Nerd settings, *Keeping logs*; on by default):
   than the car's oldest footage, … not linked to footage after 7 days)").
 
 **Logs not linked to footage.** "Delete logs not linked to footage after
-[7] days" (*Keeping logs*, its own switch, on by default, 1 to 365 days): a
+at least [7] days" (*Keeping logs*, its own switch, on by default, 1 to 365 days): a
 log that no footage of its car covers (on the share, in the Recycle Bin or
 protected) is deleted once it is that many days old, counted from its minute
 or from when it arrived when that was later (a bridge that uploads late gets

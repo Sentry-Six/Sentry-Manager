@@ -496,7 +496,8 @@ function buildViewerMap(container, opts = {}) {
       return;
     }
     if (panel !== mine) return; // closed, or another spot searched since
-    const list = data.results || [];
+    // (the minute the file is named for: for one in an event's folder `clip` is the folder's time)
+    const list = (data.results || []).map((x) => ({ ...x, clip: /(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})-[a-z_]+\.mp4$/i.exec(x.path || '')?.[1] || x.clip }));
     const vehiclesShown = new Set(list.map((x) => x.vehicle)).size > 1;
     panel.querySelector('header span').textContent = `${list.length ? `${list.length} clip${list.length === 1 ? '' : 's'}` : 'No clips'} within ${data.radius} m${placeLabel ? ` of ${placeLabel}` : ''}`;
     if (!list.length) {

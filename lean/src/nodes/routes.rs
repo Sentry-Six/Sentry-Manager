@@ -144,6 +144,7 @@ impl NodesApi {
 
     /// On exit (index.js nodeWorker.close()).
     pub fn close(&self) {
+        self.nodes.close();
         self.worker.close();
     }
 

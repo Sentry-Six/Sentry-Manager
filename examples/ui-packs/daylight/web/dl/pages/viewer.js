@@ -13,7 +13,8 @@ import { createScrubber, attachTimelineTip } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras, savedPosition } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, whenBack } from '/web/camSync.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack } from '/web/camSync.js';
+import { clipOrder } from '/web/playlist.js';
 import { pedalScale } from '/web/pedalScale.js';
 import '/web/units.js';
 
@@ -37,10 +38,12 @@ function segmentsOf(files) {
     const m = CLIP_RE.exec(f.rel);
     if (!m) continue;
     const ts = `${m[1]} ${m[2]}:${m[3]}:${m[4]}`;
-    if (!map.has(ts)) map.set(ts, { ts, cams: {} });
-    map.get(ts).cams[m[5].toLowerCase()] = f.path;
+    // (the second pass of the hour repeated when the clocks go back is its own clip, after the first)
+    const k = f.clockBack ? `${ts} again` : ts;
+    if (!map.has(k)) map.set(k, { ts, cams: {}, ...(f.clockBack ? { clockBack: true } : {}) });
+    map.get(k).cams[m[5].toLowerCase()] = f.path;
   }
-  return [...map.values()].sort((a, b) => a.ts.localeCompare(b.ts));
+  return [...map.values()].sort(clipOrder);
 }
 
 // ---------- which recording, and where in it (tools/daylightPlaylist.test.js) ----------
@@ -313,7 +316,7 @@ async function player(ctx, v, day, recId) {
   // Export: mark a start and an end, see the clips, render one video on the server
   const xp = createExportPanel({
     vehicleId: () => v.id,
-    clips: () => segs.map((s, i) => ({ key: s.ts, files: s.cams, len: i === st.seg && master()?.duration > 0 ? master().duration : 60, cat: rec.category })),
+    clips: () => segs.map((s, i) => ({ key: s.ts, files: s.cams, len: i === st.seg && master()?.duration > 0 ? master().duration : 60, cat: rec.category, clockBack: s.clockBack })),
     position: () => ({ index: st.seg, t: master()?.currentTime || 0 }),
     units: () => (st.units === 'mph' ? 'mph' : 'kmh'),
     toast
@@ -607,7 +610,8 @@ async function player(ctx, v, day, recId) {
         if (!ctx.alive() || mine !== loadSeq || vid.getAttribute('src') !== src) return null;
         const note = tiles.get(c).querySelector('.cam-note');
         note.textContent = readable ? 'This video can’t be played. The file may be damaged, or this browser can’t play it: try another browser, or convert it to H.265.'
-          : 'The connection was lost: the server could not send this video.';
+          : shareAway(src) ? 'The footage share is away: the server cannot reach it right now.'
+            : 'The connection was lost: the server could not send this video.';
         note.hidden = false;
         return readable;
       });
@@ -633,7 +637,7 @@ async function player(ctx, v, day, recId) {
         const paused = pauses;
         pendingSeek = stoppedAt;
         waitBack = whenBack(src, () => { if (ctx.alive() && mine === loadSeq) load(st.seg, resume && pauses === paused, pendingSeek); });
-        toast('The connection was lost. The clip opens again by itself when it is back.');
+        toast(`${shareAway(src) ? 'The footage share is away' : 'The connection was lost'}. The clip opens again by itself when it is back.`);
         return;
       }
       pendingSeek = null;

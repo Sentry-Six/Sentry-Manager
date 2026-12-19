@@ -473,6 +473,8 @@ pub struct Options {
     pub on_spawn: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
     /// convertedIndex.js: clips known to be converted (only the real service has one)
     pub converted_index: Option<Arc<super::converted_index::ConvertedIndex>>,
+    /// the copies made in separate folders (only the real service has them)
+    pub separate_copies: Option<Arc<super::separate_copies::SeparateCopies>>,
     /// how long one MP4 header check may take before the clip takes the normal path
     pub header_check_timeout_ms: u64,
     /// resolveDevice(id): a lane's device from the devices the container has
@@ -518,6 +520,7 @@ impl Options {
             skip_discovered: None,
             on_spawn: None,
             converted_index: None,
+            separate_copies: None,
             header_check_timeout_ms: 20_000,
             resolve_device: None,
             default_device: None,

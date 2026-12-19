@@ -88,6 +88,35 @@ test('every interface says the same as the Studio page', async () => {
   assert.equal(clipFailureWhy(undefined), null);
 });
 
+test('every failure code has plain words, the same in every interface, and no code is shown bare', async () => {
+  const fs = require('node:fs');
+  const studio = await load();
+  const shared = await loadShared();
+  const table = (file) => {
+    const src = fs.readFileSync(path.join(__dirname, '..', file), 'utf8').replace(/\r\n/g, '\n');
+    return src.slice(src.indexOf('const CODE_WORDS = ['), src.indexOf('\n];', src.indexOf('const CODE_WORDS = [')));
+  };
+  assert.ok(studio.CODE_WORDS.length > 20);
+  assert.equal(table('web/clipFailure.js'), table('src/renderer/scripts/features/footageConverter.js'));
+  const codes = studio.CODE_WORDS.flatMap(([, , list]) => list.split(' '));
+  assert.equal(new Set(codes).size, codes.length, 'each code once');
+  // the checks a converted clip can fail (verifier.rs)
+  const verifier = fs.readFileSync(path.join(__dirname, '../lean/src/converter/verifier.rs'), 'utf8');
+  const reasons = [...verifier.slice(verifier.indexOf('pub mod reasons'), verifier.indexOf('use reasons')).matchAll(/&str = "([a-z-]+)"/g)].map((m) => m[1]).filter((c) => c !== 'invalid-input');
+  assert.ok(reasons.length > 15);
+  for (const code of [...reasons, 'source-read-only', 'encoder-failed', 'destination-collision', 'insufficient-replacement-space', 'operation-failed']) {
+    assert.ok(shared.codeWords(code), code);
+    assert.equal(studio.codeWords(code), shared.resultText(code), code);
+    assert.equal(shared.codeWords(code.toUpperCase().replace(/-/g, '_')), shared.codeWords(code));
+  }
+  assert.equal(studio.codeWords('source-read-only', (key) => `<${key}>`), '<whyReadOnly>');
+  assert.equal(studio.codeWords('brand-new'), null);
+  assert.equal(shared.errorWords('SOURCE_UNAVAILABLE'), 'The folder can\'t be reached right now; is the share connected?');
+  assert.equal(shared.errorWords('BRAND_NEW'), 'Something went wrong (brand new); the server log has more.');
+  assert.equal(shared.errorWords('This account can only watch footage.'), 'This account can only watch footage.');
+  assert.match(shared.errorWords(undefined), /^Something went wrong/);
+});
+
 test('the clips tables of the other interfaces show a failed clip\'s reason', () => {
   const fs = require('node:fs');
   for (const page of ['flux/web/flux', 'horizon/web/hz', 'aurora/web/aurora', 'daylight/web/dl']) {
@@ -95,6 +124,15 @@ test('the clips tables of the other interfaces show a failed clip\'s reason', ()
     assert.match(src, /import \{ clipFailureWhy \} from '\/web\/clipFailure\.js';/, page);
     assert.match(src, /clipFailureWhy\(i\.failure\)/, page);
   }
+});
+
+test('a converter request refused in the Sentry interface or in Horizon\'s top bar says why in words', () => {
+  const fs = require('node:fs');
+  const pack = (f) => fs.readFileSync(path.join(__dirname, '../examples/ui-packs', f), 'utf8');
+  const core = pack('sentry/web/s6/core.js');
+  assert.equal(core.match(/throw await refused\(out\)/g)?.length, 2);
+  assert.match(core, /new Error\(errorWords\(code\)\), \{ code \}/);
+  assert.match(pack('horizon/web/hz/main.js'), /toast\(errorWords\(r\.error\?\.code\), 'bad'\)/);
 });
 
 test('a cancel that failed for the connection or a sign-out never offers to set the job aside', async () => {

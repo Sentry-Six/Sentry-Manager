@@ -31,14 +31,28 @@ function collectionDeletion(day, options) {
   return undefined;
 }
 
+// When each clip of a list (in the order recorded) starts, in ms after the
+// first. On the night the clocks go back the names alone do not say: from the
+// first clip after the change on (clockBack) one more hour has passed. Those
+// nights count the names without a time zone, as a browser in the car's own
+// zone would count that hour a second time.
+export function segmentStarts(groups) {
+  const back = groups.some(group => group.clockBack);
+  const read = back ? clipStampMs : timestampKeyToEpochMs;
+  const start = read(groups[0]?.timestampKey) ?? 0;
+  let hour = 0;
+  return groups.map(group => {
+    if (group.clockBack && !groups[0].clockBack) hour = 3600000;
+    return Math.max(0, (read(group.timestampKey) ?? start) - start + hour);
+  });
+}
+
 function buildCollection(id, day, clipType, groups, options) {
   const profile = getDashcamProfile(options.profileId);
   const startEpochMs = timestampKeyToEpochMs(groups[0]?.timestampKey) ?? 0;
-  const lastStart = timestampKeyToEpochMs(
-    groups[groups.length - 1]?.timestampKey
-  ) ?? startEpochMs;
-  const endEpochMs =
-    lastStart + profile.defaultSegmentDurationSeconds * 1000;
+  const segmentStartsMs = segmentStarts(groups);
+  const endEpochMs = startEpochMs + (segmentStartsMs[groups.length - 1] ?? 0)
+    + profile.defaultSegmentDurationSeconds * 1000;
   const deletion = collectionDeletion(day, options);
 
   const collection = {
@@ -53,10 +67,7 @@ function buildCollection(id, day, clipType, groups, options) {
     groups,
     meta: null,
     durationMs: Math.max(1, endEpochMs - startEpochMs),
-    segmentStartsMs: groups.map(group => {
-      const timestamp = timestampKeyToEpochMs(group.timestampKey) ?? startEpochMs;
-      return Math.max(0, timestamp - startEpochMs);
-    }),
+    segmentStartsMs,
     anchorMs: 0,
     anchorGroupId: groups[0]?.id || null,
     sortEpoch: endEpochMs
@@ -137,8 +148,16 @@ export function segmentAtTime(groups, timeMs, durationsSec = [], fallbackSec = 6
   return { segIdx, localSec: Math.max(0, length - 1) };
 }
 
-const byTimestampKey = (a, b) =>
-  String(a.timestampKey || '').localeCompare(String(b.timestampKey || ''));
+// The order clips were recorded in: by name, but the clips from after the clocks
+// went back (clockBack) follow all of that day's from before it, whose names come
+// again (as inRecordedOrder in teslaCamIndex.js).
+const byTimestampKey = (a, b) => {
+  const [x, y] = [a, b].map(group => String(group.timestampKey || ''));
+  if (Boolean(a.clockBack) !== Boolean(b.clockBack) && x.slice(0, 10) === y.slice(0, 10)) {
+    return a.clockBack ? 1 : -1;
+  }
+  return x.localeCompare(y);
+};
 
 // events: the event clips of the same day by their own stamps, { saved, sentry }
 function fillRecentHoles(recent, events) {
@@ -265,9 +284,7 @@ export function buildDashcamCollections(groups, options = {}) {
   }
 
   const collections = new Map();
-  const sortGroups = list => list.sort((a, b) =>
-    String(a.timestampKey || '').localeCompare(String(b.timestampKey || ''))
-  );
+  const sortGroups = list => list.sort(byTimestampKey);
 
   for (const [day, dayData] of byDay) {
     if (dayData.recent.length) {

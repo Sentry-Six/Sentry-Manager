@@ -39,7 +39,7 @@ import { initDashboardVisibility, updateDashboardVisibility, setDashboardParked,
 import { hasValidGps, extractSeiFromEntry, findSeiAtTime } from './scripts/core/seiExtractor.js';
 import { createSegmentPreloader, planKey, planSegment, preloadAllowed, preloadNeedsWait, shouldStartPreload, RETIRE_DELAY_MS } from './scripts/core/segmentPreload.js';
 import { 
-    getRootFolderNameFromWebkitRelativePath, cameraLabel, buildTeslaCamIndex, buildDayCollections
+    getRootFolderNameFromWebkitRelativePath, cameraLabel, buildTeslaCamIndex, buildDayCollections, inRecordedOrder
 } from './scripts/core/teslaCamIndex.js';
 import { initMultiCamFocus, clearMultiFocus, toggleMultiFocus, scheduleResync, syncMultiVideos } from './scripts/ui/multiCamFocus.js';
 import {
@@ -54,7 +54,7 @@ import {
     getDashcamProfile,
     parseDashcamFilename
 } from '../shared/dashcamProfiles.mjs';
-import { segmentAtTime } from '../shared/dashcamCollections.mjs';
+import { segmentAtTime, segmentStarts } from '../shared/dashcamCollections.mjs';
 import { discoverGmcSource } from '../shared/dashcamSourceDiscovery.mjs';
 import {
     createInitialSegmentDurations,
@@ -1677,7 +1677,7 @@ async function selectDriveCollection(drive) {
     const driveKeys = new Set(drive.routeTimestampKeys);
     const matchingGroups = library.clipGroups
         .filter(g => g.timestampKey && driveKeys.has(g.timestampKey))
-        .sort((a, b) => (a.timestampKey || '').localeCompare(b.timestampKey || ''));
+        .sort(inRecordedOrder);
 
     if (matchingGroups.length === 0) {
         notify('No matching clips found for this drive.', { type: 'info' });
@@ -1687,11 +1687,8 @@ async function selectDriveCollection(drive) {
     // Build a virtual collection with the same shape as buildCollectionFromGroups
     const startEpochMs = parseTimestampKeyToEpochMs(matchingGroups[0].timestampKey) ?? 0;
     const lastStart = parseTimestampKeyToEpochMs(matchingGroups[matchingGroups.length - 1].timestampKey) ?? startEpochMs;
-    const durationMs = Math.max(1, lastStart + 60_000 - startEpochMs);
-    const segmentStartsMs = matchingGroups.map(g => {
-        const t = parseTimestampKeyToEpochMs(g.timestampKey) ?? startEpochMs;
-        return Math.max(0, t - startEpochMs);
-    });
+    const segmentStartsMs = segmentStarts(matchingGroups);
+    const durationMs = segmentStartsMs[segmentStartsMs.length - 1] + 60_000;
 
     // Drive GPS points/FSD events are fetched lazily: the drive-list IPC reply
     // omits them so loading 800+ drives doesn't ship hundreds of MB over IPC
@@ -2442,7 +2439,7 @@ async function readFolderElectron(dirPath) {
     
     const missed = readsFailed() > failedBefore;
     if (!folderStructure.dates.size) {
-        notify(missed ? SOME_NOT_READ : t('ui.notifications.noDashcamClipsFound'), { type: 'warn' });
+        notify(missed ? t('ui.notifications.someNotRead') : t('ui.notifications.noDashcamClipsFound'), { type: 'warn' });
         return;
     }
     
@@ -2479,7 +2476,7 @@ async function readFolderElectron(dirPath) {
         if (folderStructure !== structure) return;
     }
     
-    if (missed) notify(SOME_NOT_READ, { type: 'warn' });
+    if (missed) notify(t('ui.notifications.someNotRead'), { type: 'warn' });
     else notify(t('ui.notifications.foundDatesWithClips', { count: sortedDates.length }), { type: 'success' });
 }
 
@@ -2658,7 +2655,8 @@ async function gatherFilesForDateElectron(date) {
                     name: entry.name,
                     path: entry.path,
                     webkitRelativePath: `${folderStructure.root.name}/RecentClips/${entry.name}`,
-                    isElectronFile: true
+                    isElectronFile: true,
+                    clockBack: entry.clockBack
                 });
             }
         } catch (err) {
@@ -2676,7 +2674,8 @@ async function gatherFilesForDateElectron(date) {
                     name: entry.name,
                     path: entry.path,
                     webkitRelativePath: `${folderStructure.root.name}/SentryClips/${eventId}/${entry.name}`,
-                    isElectronFile: true
+                    isElectronFile: true,
+                    clockBack: entry.clockBack
                 });
             }
         } catch (err) {
@@ -2694,7 +2693,8 @@ async function gatherFilesForDateElectron(date) {
                     name: entry.name,
                     path: entry.path,
                     webkitRelativePath: `${folderStructure.root.name}/SavedClips/${eventId}/${entry.name}`,
-                    isElectronFile: true
+                    isElectronFile: true,
+                    clockBack: entry.clockBack
                 });
             }
         } catch (err) {
@@ -2717,7 +2717,8 @@ async function gatherFilesForDateElectron(date) {
                 path: entry.path,
                 webkitRelativePath: `${folderStructure.root.name}/${relPathPrefix}${entry.name}`,
                 isElectronFile: true,
-                isLooseClip: true
+                isLooseClip: true,
+                clockBack: entry.clockBack
             });
         };
         try {
@@ -2757,7 +2758,6 @@ async function gatherFilesForDateElectron(date) {
 function readsFailed() {
     return window.electronAPI?.readsFailed?.() || 0;
 }
-const SOME_NOT_READ = 'Some folders could not be read, so footage may be missing here. Reload the page to try again.';
 
 // Load date content using Electron fs
 async function loadDateContentElectron(date) {
@@ -2787,7 +2787,7 @@ async function loadDateContentElectron(date) {
 
     const missed = readsFailed() > failedBefore;
     if (files.length === 0) {
-        if (missed) notify(SOME_NOT_READ, { type: 'warn' });
+        if (missed) notify(t('ui.notifications.someNotRead'), { type: 'warn' });
         else notify(t('ui.notifications.noClipsFoundForDate', { date: date }), { type: 'info' });
         return;
     }
@@ -2801,7 +2801,7 @@ async function loadDateContentElectron(date) {
     // Update export button state after collection loads
     setTimeout(updateExportButtonState, 100);
 
-    if (missed) notify(SOME_NOT_READ, { type: 'warn' });
+    if (missed) notify(t('ui.notifications.someNotRead'), { type: 'warn' });
     else notify(t('ui.notifications.loadedFilesForDate', { count: files.length, date: formatDateDisplay(date) }), { type: 'success' });
 }
 
@@ -4914,7 +4914,21 @@ function getSegmentPlan(segIdx) {
 // camera that has not failed leads the minute. false when none is left, or
 // when the page went on to something else meanwhile.
 function leadWithAnotherCamera(segIdx, plan, failed) {
-    if (!plan?.multi || failed !== nativeVideo.master || segIdx !== nativeVideo.currentSegmentIdx) return false;
+    if (!plan || failed !== nativeVideo.master || segIdx !== nativeVideo.currentSegmentIdx) return false;
+    if (!plan.multi) {
+        // the single view: another camera's file of the same minute in its place
+        const shown = getSegmentPlan(segIdx)?.targets[0]?.entry;
+        if (!shown) return false;
+        badFiles.add(mediaSourceKey(shown));
+        const entry = getSegmentPlan(segIdx)?.targets[0]?.entry;
+        const urlData = entry && !badFiles.has(mediaSourceKey(entry)) ? segmentVideoUrl(entry) : null;
+        if (!urlData) return false;
+        console.warn('The selected camera did not load, going on with', entry.camera);
+        videoUrls.set(failed, urlData.url);
+        failed.src = urlData.url;
+        failed.load();
+        return true;
+    }
     for (const { slot, entry } of plan.targets) {
         if (entry && (videoBySlot[slot] === failed || videoBySlot[slot]?.error)) badFiles.add(mediaSourceKey(entry));
     }
@@ -5363,6 +5377,24 @@ async function serverAnswer() {
     }
 }
 
+// Whether the share a clip's file is on does not answer (the server then says so for its folder)
+async function shareAway(file) {
+    const c = new AbortController();
+    const timer = setTimeout(() => c.abort(), 8000);
+    try {
+        const res = await fetch('/api/studio/readDir', {
+            method: 'POST', credentials: 'same-origin', signal: c.signal,
+            headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'sentry-six-manager' },
+            body: JSON.stringify({ path: file })
+        });
+        return res.status === 503;
+    } catch {
+        return false;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 // The next clip did not load while playing on. A damaged one is skipped, up to 3 in a row
 // (as in the interface packs); with the connection or the sign-in gone nothing is skipped:
 // it waits at that clip, and plays on once the server answers again.
@@ -5377,13 +5409,15 @@ async function skipOrWait(segIdx, failed) {
     nativeVideo.waiting = waiting;
     try {
         for (;;) {
-            const answer = await serverAnswer();
+            let answer = await serverAnswer();
+            const file = coll.groups[segIdx]?.filesByCamera?.values().next().value?.file?.path;
+            if (answer === 'ok' && file && await shareAway(file)) answer = 'away';
             // another day or clip was picked meanwhile
             if (!here()) return;
             if (answer === 'ok') break;
             if (answer !== told) {
                 told = answer;
-                notify(answer === 'offline' ? 'The connection to the server was lost. The footage plays on once it is back.' : 'You are signed out. Sign in again (another tab will do) and the footage plays on.', { type: 'error' });
+                notify(t(answer === 'away' ? 'ui.notifications.shareAway' : answer === 'offline' ? 'ui.notifications.connectionLost' : 'ui.notifications.signedOut'), { type: 'error' });
             }
             await new Promise(resolve => setTimeout(resolve, 5000));
             if (!here()) return;
@@ -5396,7 +5430,7 @@ async function skipOrWait(segIdx, failed) {
         badFiles.clear();
         playSegment(segIdx, failed - 1);
     } else if (failed >= MAX_SKIPPED && segIdx + 1 < coll.groups.length) {
-        notify(`${failed} clips in a row could not be played, so it stopped here. Pick a later time on the timeline to go on.`, { type: 'error' });
+        notify(t('ui.notifications.manyFailed', { count: failed }), { type: 'error' });
     } else if (segIdx + 1 < coll.groups.length) {
         onMasterEnded(failed);
     } else {
@@ -5773,18 +5807,21 @@ async function loadNativeSegment(segIdx) {
     });
     // A master that does not load hands over to the next camera: the minute is
     // lost only when no camera of it plays.
+    let ledBy = null; // the single view: the camera shown in place of a damaged one
     for (let first = true; ; first = false) {
         const master = nativeVideo.master;
         try {
             // A preloaded master (or the next camera) that failed already fails
             // as an error event would
             if ((preloaded || !first) && master.error) throw new Error(describeMediaError(master));
-            if (preloaded ? preloadNeedsWait(master) : (first || master.readyState < 3)) await masterReady(master);
+            if (preloaded && !ledBy ? preloadNeedsWait(master) : (first || master.readyState < 3)) await masterReady(master);
             break;
         } catch (err) {
             if (!leadWithAnotherCamera(segIdx, plan, master)) throw err;
+            if (!plan.multi) ledBy = getSegmentPlan(segIdx).targets[0].entry.camera;
         }
     }
+    if (ledBy) notify(t('ui.notifications.cameraDamaged', { camera: cameraLabel(ledBy, library.profileId) }), { type: 'info' });
     
     // Wait for ALL non-master multi-cam videos to also reach canplay
     // This prevents desync where master is ready but other cameras are still loading

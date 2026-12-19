@@ -2,6 +2,7 @@
 // shared by every page that wants it; snapshots are merged as they arrive.
 
 import { invoke, clientId } from './core.js';
+import { errorWords } from '/web/clipFailure.js';
 
 export const ACTIVE = new Set(['discovering', 'waiting', 'staging', 'encoding', 'writing-telemetry', 'verifying', 'copying', 'replacing', 'paused', 'paused_network']);
 export const PAUSED = new Set(['paused', 'paused_network']);
@@ -21,7 +22,7 @@ export const STATE_WORDS = {
   failed: 'Stopped because of a problem'
 };
 export const CODEC_WORD = { h265: 'H.265', av1: 'AV1' };
-export const PROFILE_WORD = { conservative: 'Light (about 5% smaller)', balanced: 'Balanced (about 20% smaller)', aggressive: 'Strong (about 50% smaller)', quality: 'Constant quality', custom: 'Custom bitrate' };
+export const PROFILE_WORD = { conservative: 'Light (about 5% smaller)', balanced: 'Balanced (about 20% smaller)', aggressive: 'Strong (about 50% smaller)', quality: 'Constant quality', custom: 'Custom bitrate', smallest: 'Smallest (CPU only)' };
 export const GROUP_WORD = { RecentClips: 'Drives', SavedClips: 'Saved clips', SentryClips: 'Sentry events' };
 export const GROUPS = ['RecentClips', 'SavedClips', 'SentryClips'];
 export const ERROR_WORDS = {
@@ -48,7 +49,7 @@ export const ERROR_WORDS = {
 };
 export const describe = (err) => {
   if (err?.code === 'DEVICE_UNSUPPORTED' && err.details?.device) return `${err.details.device} can’t encode ${CODEC_WORD[err.details.codec] || err.details.codec}. Set it to Off or pick another format.`;
-  return ERROR_WORDS[err?.code] || (typeof err?.code === 'string' && /\s/.test(err.code) ? err.code : err?.code ? `The converter said: ${String(err.code).toLowerCase().replace(/_/g, ' ')}.` : err?.message || 'Something went wrong.');
+  return ERROR_WORDS[err?.code] || (err?.code || !err?.message ? errorWords(err?.code) : err.message);
 };
 
 /** Counts of a snapshot, whether its item list is complete or trimmed. */

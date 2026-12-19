@@ -279,6 +279,21 @@ fn no_answer(e: &std::io::Error) -> bool {
     !matches!(e.raw_os_error(), None | Some(libc::ENOENT) | Some(libc::ENOTDIR) | Some(libc::EACCES) | Some(libc::EPERM) | Some(libc::ELOOP) | Some(libc::ENAMETOOLONG))
 }
 
+/// The clips of a folder recorded after the clocks went back on their day say so (clockBack), so
+/// the Viewer plays the second pass of the repeated hour after the first. No other day has any.
+fn mark_clock_back(ctx: &dyn Ctx, dir: &Path, list: &mut [Value]) {
+    for v in ctx.vehicles() {
+        let Some(later) = ctx.files(&v.id).map(|f| super::clock_back::later(&f)).filter(|l| !l.is_empty()) else { continue };
+        let root = std::fs::canonicalize(&v.root).unwrap_or(v.root);
+        let Ok(below) = dir.strip_prefix(&root) else { continue };
+        for e in list.iter_mut() {
+            if e["isFile"] == json!(true) && later.contains(&*below.join(e["name"].as_str().unwrap_or("")).to_string_lossy()) {
+                e["clockBack"] = json!(true);
+            }
+        }
+    }
+}
+
 pub fn read_dir_route(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String)> {
     let away = || (503, "The folder could not be read: its share does not answer right now.".to_string());
     // (a vehicle's folder while its share is down: never told as empty, or as outside the shares)
@@ -292,7 +307,10 @@ pub fn read_dir_route(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String
         Err(e) => return Err(e),
     };
     match read_dir(&real) {
-        Ok(list) if !list.is_empty() => Ok(Value::Array(list)),
+        Ok(mut list) if !list.is_empty() => {
+            mark_clock_back(ctx, &real, &mut list);
+            Ok(Value::Array(list))
+        }
         Err(e) if no_answer(&e) => Err(away()),
         _ if down() => Err(away()),
         _ => Ok(json!([])),
@@ -749,6 +767,33 @@ mod tests {
         assert_eq!((read(&at("empty")), read(&at("gone")), read("/etc")), (Ok(json!([])), Err(403), Err(403)));
         car.ctx.share_down.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!((read(&at("empty")), read(&at("gone")), read("/etc")), (Err(503), Err(503), Err(403)));
+    }
+
+    #[test]
+    fn the_clips_after_the_clocks_went_back_say_so_in_their_folder() {
+        use crate::viewer::clock_back::{tests::{SUMMER, WINTER}, HOUR};
+        let car = Car::new("readdir-clock-back");
+        let dir = car.root.join("TeslaCam/RecentClips");
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |stamp: &str, lag: f64| {
+            let f = std::fs::File::create(dir.join(format!("{stamp}-front.mp4"))).unwrap();
+            std::io::Write::write_all(&mut &f, b"x").unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs_f64(js::stamp_seconds(stamp) + lag)).unwrap();
+        };
+        put("2026-11-01_01-10-00", SUMMER);
+        put("2026-11-01_01-10-30", WINTER);
+        put("2026-11-01_01-11-00", SUMMER);
+        let marks = || -> Vec<bool> {
+            let list = read_dir_route(&*car.ctx, &json!({ "path": dir.to_string_lossy() })).unwrap();
+            list.as_array().unwrap().iter().map(|e| e.get("clockBack") == Some(&json!(true))).collect()
+        };
+        assert_eq!(marks(), [false, false, false], "not scanned yet");
+        car.scan();
+        assert_eq!(marks(), [false, true, false]);
+        // its time is not that of the pass it would be in: all stay as their names say
+        put("2026-11-01_01-10-30", WINTER + HOUR);
+        car.scan();
+        assert_eq!(marks(), [false, false, false]);
     }
 
     #[test]

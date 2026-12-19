@@ -2,6 +2,7 @@
 // shared by every page that wants it; snapshots are merged as they arrive.
 
 import { scope, clientId } from './core.js';
+import { errorWords } from '/web/clipFailure.js';
 
 export const ACTIVE = new Set([
   'discovering',
@@ -38,6 +39,7 @@ export const PROFILE_WORD = {
   aggressive: 'Strong (about 50% smaller)',
   quality: 'Constant quality',
   custom: 'Custom bitrate',
+  smallest: 'Smallest (CPU only)',
 };
 export const GROUP_WORD = {
   RecentClips: 'Drives',
@@ -74,14 +76,9 @@ export const ERROR_WORDS = {
 export const describe = (err) => {
   if (err?.code === 'DEVICE_UNSUPPORTED' && err.details?.device)
     return `${err.details.device} can’t encode ${CODEC_WORD[err.details.codec] || err.details.codec}. Set it to Off or pick another format.`;
-  return (
-    ERROR_WORDS[err?.code] ||
-    (typeof err?.code === 'string' && /\s/.test(err.code)
-      ? err.code
-      : err?.code
-        ? `The converter said: ${String(err.code).toLowerCase().replace(/_/g, ' ')}.`
-        : err?.message || 'Something went wrong.')
-  );
+  // (an error of core.js has its code as its message)
+  const code = err?.code || (/^[A-Z][A-Z0-9_]+$/.test(err?.message) ? err.message : '');
+  return ERROR_WORDS[code] || (code || !err?.message ? errorWords(code) : err.message);
 };
 
 /** Counts of a snapshot, whether its item list is complete or trimmed. */

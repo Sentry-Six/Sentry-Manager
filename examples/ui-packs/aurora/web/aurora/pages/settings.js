@@ -329,7 +329,7 @@ async function updates(box) {
     ${behind ? `<p><b>${esc(behind)}.</b></p>` : ''}
     ${comingHtml(u)}
     <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
-      ${u.enabled ? `<dt>Newest</dt><dd>${l ? `<span class="mono"${latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${esc(latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet'}${u.checkedAt ? ` <span class="muted">(checked ${esc(whenFull(u.checkedAt))})</span>` : ''}</dd>` : ''}</dl>
+      ${u.enabled ? `<dt>Newest</dt><dd>${l ? `<span class="mono"${latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${esc(latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet'}${u.checkedAt ? ` <span class="muted">(checked ${esc(whenFull(u.checkedAt))})</span>` : ''}${l && u.error ? `<br>The last check failed: ${esc(u.error)}` : ''}</dd>` : ''}</dl>
     <div class="actions start">${u.enabled ? `<button class="btn" type="button" id="upd">${icon('refresh')} Check now</button>` : ''}<button class="btn" type="button" id="changelog">${icon('sparkle')} Changelog</button></div></section>`;
   // every build's changes, any time (../whatsnew.js)
   $('#changelog', box).addEventListener('click', () => import('../whatsnew.js').then((w) => w.showWhatsNew(null, { all: true })).catch((err) => toast(err.message, 'bad')));

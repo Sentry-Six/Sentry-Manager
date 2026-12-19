@@ -9,8 +9,8 @@ import { createScrubber, attachTimelineTip, timeAfter } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, whenBack } from '/web/camSync.js';
-import { inOrder, indexOfKey, eventsOf, wholeDay, missingText } from '/web/playlist.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack } from '/web/camSync.js';
+import { inOrder, clipOrder, indexOfKey, eventsOf, wholeDay, missingText } from '/web/playlist.js';
 import '/web/units.js';
 
 // mph or km/h: the one choice of every page (web/units.js); the car data under the
@@ -36,8 +36,9 @@ function clipsOf(d) {
     by.get(m[1]).files[m[2].toLowerCase()] = f.path;
     by.get(m[1]).bytes[m[2].toLowerCase()] = f.size;
     by.get(m[1]).codecs[m[2].toLowerCase()] = f.codec || null;
+    if (f.clockBack) by.get(m[1]).clockBack = true;
   }
-  return [...by.values()].sort((a, b) => a.key.localeCompare(b.key));
+  return [...by.values()].sort(clipOrder);
 }
 
 export default {
@@ -152,7 +153,7 @@ export default {
     const ahead = clipAhead();
     const xp = createExportPanel({
       vehicleId: () => v.id,
-      clips: () => st.clips.map((c) => ({ key: c.key, files: c.files, len: lenOf(c), cat: c.cat })),
+      clips: () => st.clips.map((c) => ({ key: c.key, files: c.files, len: lenOf(c), cat: c.cat, clockBack: c.clockBack })),
       position: () => ({ index: st.i, t: master()?.currentTime || 0 }),
       units: () => (st.units === 'mph' ? 'mph' : 'kmh'),
       toast,
@@ -553,7 +554,8 @@ export default {
         const readable = await fileAnswers(src);
         if (mine !== loadSeq || !alive) return;
         if (!readable) {
-          say('<b>The connection was lost.</b><span>The server could not send this clip. It opens by itself when the connection is back.</span>');
+          say(shareAway(src) ? '<b>The footage share is away.</b><span>The server cannot reach it right now, so this clip cannot play. It opens by itself when the share is back.</span>'
+            : '<b>The connection was lost.</b><span>The server could not send this clip. It opens by itself when the connection is back.</span>');
           setPlaying(false);
           waitBack = whenBack(src, () => { if (mine === loadSeq && alive) open(i, here(), autoplay && pauses === pausedBefore); });
           return;
@@ -593,7 +595,27 @@ export default {
       await readyTogether(active());
       if (mine !== loadSeq || !alive || pauses !== pausedBefore) return;
       ahead.clear();
-      play();
+      if (master().error) stoppedMidway(master()); else play();
+    }
+
+    // Every camera stopped in the middle of the clip: it is opened again at that second, and waits
+    // there while the connection or the share is away. Stopped there once more with the file
+    // readable, it is damaged from there on: the next clip, never the same second over and over.
+    let stoppedAt = null;
+    async function stoppedMidway(m) {
+      const c = st.clips[st.i];
+      const at = m.currentTime || 0;
+      const again = stoppedAt?.c === c && Math.abs(at - stoppedAt.at) < 1;
+      const [mine, paused] = [loadSeq, pauses];
+      setPlaying(false);
+      if (again && await fileAnswers(m.dataset.src)) {
+        if (mine !== loadSeq || !alive || pauses !== paused) return;
+        if (!skip(c, 'the file is damaged from there on.')) say(cantPlay(m.error));
+        return;
+      }
+      if (mine !== loadSeq || !alive || pauses !== paused) return;
+      stoppedAt = { c, at };
+      open(st.i, at, true);
     }
 
     function setPlaying(on) {
@@ -661,6 +683,7 @@ export default {
       if (!alive) return;
       const m = master();
       if (m && st.playing) {
+        if (m.error) { stoppedMidway(m); return; } // (every camera: another one leads while it plays)
         for (const x of active()) {
           if (x === m || x.seeking || x.readyState < 2 || x.error) continue;
           syncTo(m, x, st.speed);

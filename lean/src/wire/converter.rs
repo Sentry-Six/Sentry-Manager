@@ -760,6 +760,9 @@ pub fn spawn(srv: &Arc<Server>) {
                 o.hold_discovered = Some(Arc::new(move |_config: &Value, discovered: &Value| {
                     w.upgrade().is_some_and(|srv| super::arrival::holds(&srv, discovered["sourcePath"].as_str().unwrap_or("")))
                 }));
+                // a helper server being benchmarked: no automatic conversion starts or resumes meanwhile
+                let w = Arc::downgrade(&s);
+                o.node_benchmark = Some(Arc::new(move || w.upgrade().is_some_and(|srv| srv.nodes().is_some_and(|n| n.bench.busy()))));
                 o.power_meter = Some(meter.clone());
                 o.originals_bin = Some(Arc::new(OriginalsBin { srv: Arc::downgrade(&s) }));
                 o.is_cheap_now = Some(cheap_now(st.db.clone(), st.logger.scope("converter")));

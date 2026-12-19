@@ -24,6 +24,25 @@ test('a saved copy of minutes already in Recent does not play them again', async
   assert.deepEqual(marked.map((c) => c.key), ['2026-12-12_20-09-00']);
 });
 
+test('the night the clocks go back: the second pass of the hour plays after the first, and no clip is lost', async () => {
+  const { inOrder, clipOrder } = await load();
+  const again = (c) => ({ ...c, clockBack: true });
+  const one = [clip(50, 'recent'), clip(51, 'recent'), clip(52, 'recent')];
+  const two = [again({ ...clip(51, 'other'), files: { front: 'second/51-front' } }), again({ ...clip(5, 'recent'), key: '2026-12-12_21-05-00', at: Date.UTC(2026, 11, 12, 21, 5) })];
+  const early = again(clip(10, 'recent')); // (its name is before every one of the first pass)
+  const next = { ...clip(0, 'recent'), key: '2026-12-13_00-00-00', at: Date.UTC(2026, 11, 13) };
+  const out = inOrder([...two, next, ...one, early]);
+  assert.deepEqual(out.map((c) => `${c.key.slice(8, 16)}${c.clockBack ? ' again' : ''}`), ['12_20-50', '12_20-51', '12_20-52', '12_20-10 again', '12_20-51 again', '12_21-05 again', '13_00-00']);
+  assert.equal(out[4].files.front, 'second/51-front', 'not a copy of the first pass');
+  // Daylight's clips are named by ts
+  assert.equal(clipOrder({ ts: '2026-11-01 01:10:00', clockBack: true }, { ts: '2026-11-01 01:50:00' }), 1);
+  for (const f of ['aurora/web/aurora', 'flux/web/flux', 'horizon/web/hz', 'daylight/web/dl']) {
+    const js = pack(`${f}/pages/viewer.js`);
+    assert.match(js, /f\.clockBack/, f);
+    assert.match(js, /\.sort\(clipOrder\)/, f);
+  }
+});
+
 test('the copy with more cameras is played, under the name and event of the saved one', async () => {
   const { inOrder } = await load();
   const at = Date.UTC(2026, 11, 12, 20, 9, 30);
@@ -177,12 +196,12 @@ for (const [name, file] of [['flux', 'flux/web/flux/pages/footage.js'], ['horizo
 
 test('the built-in Footage page does not draw over the page opened after it', async () => {
   const js = fs.readFileSync(path.join(root, 'web/app.js'), 'utf8');
-  const body = part(js, 'pages.footage = async () => {', '    const sel = [...f.selected];');
+  const body = part(js, 'pages.footage = async () => {', '    const sel = [...f.selected];').replace("import('/web/footageDays.js')", 'Promise.resolve({})');
   for (const then of ['answer', 'fail', 'stay']) {
     const { api, asked } = heldApi();
     const page = { innerHTML: 'before' };
     const app = new Function('api', 'page', `
-      const pages = {}; let renderSeq = 1; const DAYS_PER_PAGE = 30; const esc = String; const head = () => ''; const pills = () => '';
+      const pages = {}; let footDays = null; let renderSeq = 1; const DAYS_PER_PAGE = 30; const esc = String; const head = () => ''; const pills = () => '';
       const current = () => ({ id: 'car' }); const state = { footage: { open: new Set(['d']), vehicleId: 'car', category: 'all', offset: 0 } };
       ${body} page.innerHTML = 'footage'; };
       return { open: () => pages.footage(), leave() { renderSeq++; page.innerHTML = 'policies'; } };`)(api, page);

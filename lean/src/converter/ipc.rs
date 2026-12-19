@@ -913,12 +913,19 @@ impl Bridge {
             }
             "pause" => {
                 let id = job_id(p)?;
-                let snap = self.answer("pause", &id, &Value::Null, |s, id| s.pause(id))?;
-                // paused by the owner: automatic conversion does not resume it when its devices are back
-                if let Some(auto) = self.extras().auto {
-                    auto.owner_paused(&id);
+                // paused by the owner: automatic conversion does not resume it when the hours start or
+                // its devices are back (said first, so it does not resume it just then)
+                let auto = self.extras().auto;
+                let noted = auto.as_ref().is_some_and(|a| a.owner_pauses(&id));
+                let answer = self.answer("pause", &id, &Value::Null, |s, id| s.pause(id));
+                if let Some(auto) = auto {
+                    match &answer {
+                        Ok(_) => auto.owner_paused(&id),
+                        Err(_) if noted => auto.pause_refused(&id),
+                        Err(_) => {}
+                    }
                 }
-                snap.sanitized()
+                answer?.sanitized()
             }
             "setConcurrency" => {
                 let m = p.and_then(Value::as_object);
@@ -997,7 +1004,12 @@ impl Bridge {
             "retryFailed" => {
                 let id = job_id(p)?;
                 self.not_during_a_benchmark()?;
-                self.answer("retryFailed", &id, &Value::Null, |s, id| s.retry_failed(id))?.sanitized()
+                let snap = self.answer("retryFailed", &id, &Value::Null, |s, id| s.retry_failed(id))?;
+                // (a Pause from before the job ended does not count for this run)
+                if let Some(auto) = self.extras().auto {
+                    auto.forget_pause(&id);
+                }
+                snap.sanitized()
             }
             "dismissSummary" => self.answer("dismissSummary", &job_id(p)?, &Value::Null, |s, id| s.dismiss_summary(id))?.sanitized(),
             "getCapabilities" => {

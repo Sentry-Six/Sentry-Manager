@@ -414,9 +414,9 @@ pub fn summarize_days(recs: &[&Recording], codecs: &Codecs) -> Vec<Map<String, V
         .collect()
 }
 
-/// The days with any recording, oldest first.
+/// The days with any footage, oldest first (one that runs past midnight counts for both its days).
 pub fn footage_days(recs: &[Recording]) -> Vec<String> {
-    recs.iter().map(|r| r.day.clone()).filter(|d| !d.is_empty()).collect::<BTreeSet<_>>().into_iter().collect()
+    recs.iter().flat_map(|r| [r.day.clone(), r.last_day.clone()]).filter(|d| !d.is_empty()).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 /// inventory.js totals

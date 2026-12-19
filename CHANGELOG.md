@@ -6,6 +6,53 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): The left-out list: midnight drives, sign-in and pauses
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Fixed
+
+- Deleting a day can now also take that day's minutes of a drive that runs past midnight: the question shows how many there are, you choose, and the evening before is never touched.
+- Selecting a whole day no longer takes a drive that runs on into the next day; you are told, and can still select it yourself.
+- Every interface has a Protected filter that also filters the list of days, and can show only protected recordings without a star, so leftovers of a lost star are easy to find and release.
+- Adding a share again under another name or the address of the same NAS brings back the protection of the recordings that were protected before. Shares already added that way are put right at the next start.
+- The number of days of footage counts both days of a drive that runs past midnight.
+- A Recycle Bin item whose files are in an earlier folder or share can be removed from the list. No file is deleted.
+- Recycle Bin items moved while the server's clock was wrong no longer show a wrong date, and the days until they are emptied count from when a cleanup first met them.
+- Horizon and Flux show the exact size of all days, also when not every day is loaded.
+- The built-in interface and Aurora say when days or recordings could not be loaded, with a Try again button, instead of showing nothing.
+- The button that says a drive is gone for good is now in every interface.
+- With a separate folder, a clip whose original was later replaced by another file of a different size is now converted again. The old copy is only removed once the new one is verified and saved, and files the app did not make are never touched.
+- A conversion you paused now stays paused until you resume it, also when it was already waiting for the conversion hours or for its devices, and after a restart.
+- A pause for the conversion hours or for busy devices is no longer lost in a power cut: it is asked again when the server starts.
+- Automatic conversion no longer starts or resumes jobs while a node is being benchmarked, so the results are not disturbed.
+- Daylight: changing one automatic conversion setting keeps the vehicle's other settings, such as quality level, check, folder and devices. Custom bitrate and Smallest are now shown by their own name.
+- The Encoder pages of every interface now explain in plain words why a clip could not be converted, instead of showing a code.
+- Newer Encoder and Viewer messages, such as why a clip failed and the question before deleting a day, are now shown in your language.
+- Two Sentry Managers at one address on different ports no longer sign each other out. Nobody is signed out by this update.
+- Restoring a database snapshot no longer brings back CAN Bridge tokens, paired main servers, the Stream Deck link or the metrics token you revoked since. If the old database cannot tell, the log says which ones work again.
+- A server time zone written in other letters, such as america/chicago, now works for logs and schedules.
+- The Sentry USB page keeps the last good status when its files cannot be read for a moment.
+- Car data for clips from the hour that repeats when the clocks go back is now taken from the right hour where the CAN data can tell.
+- The support bundle now also hides the old names of renamed or removed vehicles in other log lines.
+- A helper server that is off stays in the energy totals after this server restarts.
+- Saving the check results of CAN logs is lighter on servers with many logs, and trusting a new CAN Bridge key is faster.
+- On the night the clocks go back, the hour that is recorded twice is no longer mixed up: in the Viewers, exports and drives worked out from your clips, its second pass comes after the first whenever the files' own times show which is which.
+- The accelerator pedal is shown correctly in Studio exports, and accelerator presses are counted correctly, for cars that record the pedal as 0 to 100.
+- When the front camera's file of a minute is damaged, the Viewer takes the speed, map and driving data from another camera's file of that minute if it has them.
+- In the built-in Viewer, the single-camera view switches to another camera when that minute's file is damaged, and tells you which one it shows.
+- Horizon and Flux go on by themselves at the same second after the connection was lost in the middle of a clip, and no longer get stuck on a file that is damaged partway.
+- When the footage share is away, the Viewers now say so and wait for it, instead of calling the clips damaged.
+- Find moments and search by place in the interfaces' Viewers now open the right minute when it exists only in a Sentry or Saved event.
+- The Activity page of the Sentry interface has the download links of finished exports.
+- The Account page asks before two-step sign-in is turned off.
+- A cleanup policy that is on but has not run yet now says when its first run is.
+- The Flux overview and the Horizon dashboard no longer call a running conversion's smaller copies in a separate folder saved space: they say how much smaller the converted clips are.
+- The Original, Aurora, Flux and Horizon overviews now say when a vehicle's footage cannot be read, for example because its drive is not mounted, instead of showing it as connected.
+- Settings > Updates now says when the last check for updates failed, also when a newest build is already known.
+- The Aurora, Flux and Horizon sign-in pages no longer lose a sign-in that was sent before the server had answered.
+- Sentry: an interrupted job no longer shows a time it took, and Run now no longer says 0 recordings will move when it only empties old items from the Recycle Bin.
+
 ## Build 188: Node numbers that stay, and schedule and share fixes
 
 _December 19, 2026_

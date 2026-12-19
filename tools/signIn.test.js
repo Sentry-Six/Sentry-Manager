@@ -102,3 +102,24 @@ test('Unban redraws only the ban list, not the settings being edited', async () 
     Object.assign(globalThis, was);
   }
 });
+
+test('a sign-in sent before the server answered is kept and sent, on every page with a script of its own', async () => {
+  const own = PACKS.filter((d) => fs.existsSync(path.join(ROOT, d, 'login.js')) && !d.includes('daylight'));
+  assert.equal(own.length, 3);
+  for (const d of own) {
+    const src = read(`${d}/login.js`);
+    const asked = src.indexOf("await fetch('/api/auth/me'");
+    const held = src.indexOf("addEventListener('submit', hold)");
+    const real = src.indexOf("addEventListener('submit', async");
+    const sent = src.indexOf('if (early) form.requestSubmit();');
+    assert.ok(held > 0 && held < asked && asked < real && real < sent, d);
+    assert.match(src, /const hold = \(e\) => \{ e\.preventDefault\(\); early = true; \};/, d);
+  }
+});
+
+test('two-step sign-in is turned off only after a yes', () => {
+  const src = read('web/account.js');
+  const off = src.slice(src.indexOf("t.closest('[data-2fa-off]')"));
+  const asked = off.indexOf('if (!confirm(');
+  assert.ok(asked > 0 && asked < off.indexOf('/api/auth/2fa/disable'));
+});

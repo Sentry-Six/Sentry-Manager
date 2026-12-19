@@ -9,7 +9,7 @@
 //
 //   const xp = createExportPanel({
 //     vehicleId: () => id,
-//     clips: () => [{ key, files: { front: path, ... }, len, cat }],  // playing order
+//     clips: () => [{ key, files: { front: path, ... }, len, cat, clockBack }],  // playing order
 //     position: () => ({ index, t }),   // the clip on screen and seconds into it
 //     units: () => 'mph' | 'kmh',
 //     seek: ({ index, t }) => ...,      // optional: show that moment (paused); adds "Go to"
@@ -184,7 +184,8 @@ export function follows(clips, i) {
   const a = clips[i];
   const b = clips[i + 1];
   if (!a || !b) return false;
-  const gap = keyMs(b.key) - keyMs(a.key) - lenOf(a) * 1000;
+  // (an hour passed that the names do not show where the clocks went back between the two)
+  const gap = keyMs(b.key) - keyMs(a.key) - lenOf(a) * 1000 + (b.clockBack && !a.clockBack ? 3600000 : 0);
   return !Number.isFinite(gap) || gap <= 5000;
 }
 

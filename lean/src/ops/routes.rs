@@ -581,6 +581,27 @@ fn former_names<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Swap> {
                 add("folder", re!(r"(?:^|changed: |added, |untouched\), )folder (/.+?)(?:, new password: |: |$)").group(part, 1), false);
             }
         }
+        // the other lines that name a vehicle: one renamed or removed may be in these alone
+        if line.contains(" recording") {
+            add("vehicle", re!(r"^(.+?): [0-9]+ recording(?:s, |\(s\) )").group(line, 1), true);
+        }
+        if line.contains(" of \"") {
+            add("vehicle", re!(r#"^(?:Space saved|Checksum record|The checksum record setting) of "(.+?)"(?: reset|: older| was not)"#).group(line, 1), true);
+        }
+        if line.starts_with("Policy for ") {
+            add("vehicle", re!(r"^Policy for (.+?)(?:: | could not be read| did not run)").group(line, 1), true);
+        }
+        if line.starts_with("CAN ") || line.starts_with("Moving ") {
+            add("vehicle", re!(r"^CAN logs of (.+?)(?:: | not deleted )").group(line, 1), true);
+            add("vehicle", re!(r"^CAN logs.* \(car (.+?)\)(?:$|: [0-9])").group(line, 1), true);
+            add("vehicle", re!(r"^(?:CAN data with|Moving) (.+?)'s footage").group(line, 1), true);
+        }
+        if line.contains(" read the same SMB share") {
+            if let Some(c) = re!(r"^(.+?) and (.+?) read the same SMB share").caps(line) {
+                add("vehicle", c[1].clone(), true);
+                add("vehicle", c[2].clone(), true);
+            }
+        }
     }
     let hosts: Vec<String> = out.iter().filter_map(|s| re!(r"^[/\\]{2}([^/\\]{3,})[/\\]").group(&s.0, 1)).collect();
     for h in hosts {
@@ -671,10 +692,27 @@ fn tz_in_use(tz: &str) -> bool {
     [now, now + 182 * 86_400_000].into_iter().all(|ms| Local.timestamp_millis_opt(ms).single().is_some_and(|t| t.offset().fix().local_minus_utc() as i64 == zones::offset_secs(ms, z)))
 }
 
+/// A zone's name with its own capital letters, when `tz` is one written in others (america/chicago)
+/// and has no file here: the clock finds a zone by its file's name.
+fn tz_name(tz: &str) -> Option<&'static str> {
+    match crate::footage::tz::zone(tz)? {
+        crate::footage::tz::Zone::Named(z) if z.name() != tz && !std::path::Path::new("/usr/share/zoneinfo").join(tz).is_file() => Some(z.name()),
+        _ => None,
+    }
+}
+
+/// TZ in the wrong letter case is put right. Only at the very start: nothing else may read or
+/// change the environment meanwhile.
+pub fn mend_tz() {
+    if let Some(name) = std::env::var("TZ").ok().and_then(|tz| tz_name(&tz)) {
+        std::env::set_var("TZ", name);
+    }
+}
+
 /// The line logged at start when TZ names a zone the server's clock does not go by.
 pub fn tz_warning() -> Option<String> {
     let tz = std::env::var("TZ").ok().filter(|s| !s.is_empty() && !tz_in_use(s))?;
-    Some(format!("TZ \"{tz}\" is not a time zone this server can use: its schedules run in {} time. Set a name such as America/Chicago (with its capital letters).", local_zone()))
+    Some(format!("TZ \"{tz}\" is not a time zone this server can use: its schedules run in {} time. Set a name such as America/Chicago.", local_zone()))
 }
 
 /// Intl.DateTimeFormat().resolvedOptions().timeZone without TZ: /etc/timezone or the zoneinfo link.
@@ -712,6 +750,15 @@ mod tests {
         let q: HashMap<String, String> = query.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         let caller = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), confirmed, https: true };
         o.handle(&Request { method, path, query: &q, body: &body, caller: &caller, authorization: None }).expect("a route of this area")
+    }
+
+    #[test]
+    fn a_tz_in_other_letters_gets_its_own_name() {
+        assert_eq!(tz_name("america/chicago"), Some("America/Chicago"));
+        assert_eq!(tz_name("EUROPE/BERLIN"), Some("Europe/Berlin"));
+        for as_it_is in ["America/Chicago", "UTC", "+05:30", "CET-1CEST,M3.5.0,M10.5.0", "Foo/Bar", "localtime", ""] {
+            assert_eq!(tz_name(as_it_is), None, "{as_it_is}");
+        }
     }
 
     #[test]
@@ -861,6 +908,31 @@ mod tests {
             assert!(!out.contains(gone), "{gone}: {out}");
         }
         for kept in ["Mounting <former-share-1> at /mnt/x (SMB 3.1.1, encrypted, user <former-share-user-2>)", "SMB connection test of <former-share-", "https://github.com/a/b and /data//cache/x", "/TeslaCam and <share>"] {
+            assert!(out.contains(kept), "{kept}: {out}");
+        }
+    }
+
+    #[test]
+    fn the_support_bundle_hides_a_former_vehicle_name_whatever_line_it_is_in() {
+        let logs = [
+            "Anna Car: 12 recordings, 72 files (0.4s)",
+            "Berta: 3 recording(s) moved to the Recycle Bin (by hand)",
+            "Space saved of \"Cecilia\" reset (was 1 GB, 2 clips): admin from 10.0.0.2",
+            "Checksum record of \"Dora X\": older clips on: admin from 10.0.0.2",
+            "Policy for Emma: changed while it ran, so the run stopped",
+            "CAN logs of Frida: not looked at now: the share is off",
+            "CAN logs: removed 2 (2 old) (car Greta)",
+            "CAN logs deleted (car Hanna): 2 (2 old), a.log.xz: automatic (Nerd settings, Keeping logs)",
+            "Moving Ida's footage to the Recycle Bin failed: no room",
+            "Jana and Karla read the same SMB share, so its footage is counted twice",
+            "Anna Car, Berta, Cecilia, Dora X, Emma, Frida, Greta, Hanna, Ida, Jana, Karla",
+            "Encoding: 3 clips left",
+        ];
+        let out = bundle_swaps(former_names(logs.iter().copied()))(&logs.join("\n"));
+        for gone in ["Anna", "Berta", "Cecilia", "Dora", "Emma", "Frida", "Greta", "Hanna", "Ida", "Jana", "Karla"] {
+            assert!(!out.contains(gone), "{gone}: {out}");
+        }
+        for kept in ["Encoding: 3 clips left", "Policy for <former-vehicle-", "12 recordings, 72 files", "CAN logs: removed 2 (2 old)"] {
             assert!(out.contains(kept), "{kept}: {out}");
         }
     }

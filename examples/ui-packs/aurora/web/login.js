@@ -17,6 +17,10 @@
       return '/';
     }
   })();
+  // a sign-in sent before the server answered waits for the handler below
+  let early = false;
+  const hold = (e) => { e.preventDefault(); early = true; };
+  form.addEventListener('submit', hold);
   let me = {};
   try {
     me = await fetch('/api/auth/me', { credentials: 'same-origin' }).then((r) => r.json());
@@ -113,4 +117,6 @@
     err.textContent = data.error || 'Could not reach Sentry Manager.';
     form.password.select();
   });
+  form.removeEventListener('submit', hold);
+  if (early) form.requestSubmit();
 })();

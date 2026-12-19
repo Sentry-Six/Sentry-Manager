@@ -7,6 +7,7 @@
 
 import { advancedEditorState, parseTileId } from './state.js';
 import { filePathToUrl } from '../../lib/utils.js';
+import { onePedalScale } from '../../core/seiExtractor.js';
 import { parseTimestampKeyToEpochMs } from '../../core/clipBrowser.js';
 import { translateMessage, showExportCompletePanel, openExportModal, setSimpleModalAeMode, wallMsToContiguousSec } from '../../features/exportVideo.js';
 import { notify } from '../notifications.js';
@@ -452,6 +453,8 @@ async function extractSeiAndMapPath({ groups, cumStarts, nativeVideo, startTimeM
 
             const mp4 = new DashcamMP4(buffer);
             const frames = mp4.parseFrames(SeiMetadata);
+            // (the pedal as 0-1, whichever scale this car records)
+            await onePedalScale(frames.flatMap(f => DashcamMP4.recordsOf(f).map(([, sei]) => ({ sei }))), entry.file.path || entry.file.webkitRelativePath || entry.file.name);
             for (const f of frames) {
                 for (const [t, sei] of DashcamMP4.recordsOf(f)) {
                     allSei.push({ timestampMs: segStartMs + t, sei });

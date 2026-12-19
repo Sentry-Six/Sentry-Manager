@@ -830,6 +830,8 @@ impl SentryUsb {
                             error = Some("not a schema 1 info file".into());
                         }
                     }
+                    // (there, but the share did not give it: what was read last stays)
+                    Err(_) if before.is_some() => return before,
                     Err(_) => error = Some("unreadable".into()),
                 }
             }
@@ -854,6 +856,7 @@ impl SentryUsb {
             match std::fs::read(&file) {
                 Ok(b) if b.len() as u64 > CAR_FILES_MAX => error = Some("too large".into()),
                 Ok(b) => list = Some(Arc::new(parse_car_files(&String::from_utf8_lossy(&b)))),
+                Err(_) if before.is_some() => return before.cloned(),
                 Err(_) => error = Some("unreadable".into()),
             }
         }
@@ -899,6 +902,7 @@ impl SentryUsb {
                 Some(b) => Read { read_at: now, ..b.clone() },
                 None => {
                     let (mut status, mut error) = (None, None);
+                    let mut last = None;
                     if st.len() > MAX_BYTES {
                         error = Some("too large".into());
                     } else {
@@ -909,10 +913,15 @@ impl SentryUsb {
                                     error = Some("not a schema 1 status file".into());
                                 }
                             }
-                            Err(_) => error = Some("unreadable".into()),
+                            // (there, but the share did not give it: what was read last stays, and
+                            // it is read again at the next look)
+                            Err(_) => match before.as_ref().filter(|b| b.status.is_some()) {
+                                Some(b) => last = Some(Read { read_at: now, ..b.clone() }),
+                                None => error = Some("unreadable".into()),
+                            },
                         }
                     }
-                    Read { file: Some(f.clone()), size: Some(st.len()), mtime: Some(mtime_ms(st)), status, error, read_at: now }
+                    last.unwrap_or(Read { file: Some(f.clone()), size: Some(st.len()), mtime: Some(mtime_ms(st)), status, error, read_at: now })
                 }
             },
         };
@@ -1211,6 +1220,22 @@ mod poll_tests {
 mod down_tests {
     use super::poll_tests::{write_state, OneCar};
     use super::*;
+
+    #[test]
+    fn what_was_read_last_stays_when_the_files_are_there_but_cannot_be_read() {
+        let root = std::env::temp_dir().join(format!("sentry-usb-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        write_state(&root, "idle");
+        let usb = SentryUsb::new(Arc::new(OneCar { root: root.clone(), healthy: true.into() }));
+        usb.refresh("car1");
+        // (not text: the read of it fails, as one the share breaks off does)
+        std::fs::write(root.join(DIR).join(FILE), [0xff, 0xfe, 0xfd]).unwrap();
+        assert_eq!(usb.refresh("car1").map(|s| s.state), Some("idle"));
+        assert_eq!(usb.api("car1")["present"], true);
+        write_state(&root, "transferring");
+        assert_eq!(usb.refresh("car1").map(|s| s.state), Some("transferring"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn what_was_read_last_stays_while_the_share_is_down() {

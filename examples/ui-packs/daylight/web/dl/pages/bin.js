@@ -3,6 +3,7 @@
 import { api, esc, enc, icon, bytes, plural, when, emptyState, confirmDialog, toast, fail, busy, chip, CATEGORY, liveDraw } from '../core.js';
 import { state, vehiclePicker, vehicleById, loadVehicles } from '../state.js';
 import { readBinNote, KEPT_SAFE } from '/web/cleanupNotes.js';
+import { movedWhen, filesElsewhere, offTheList } from '/web/footageDays.js';
 
 let filter = null; // a vehicle id, or null for all
 
@@ -42,7 +43,7 @@ export async function render(ctx) {
             const cat = CATEGORY[i.category] || CATEGORY.Other;
             const vname = state.vehicles.length > 1 ? vehicleById(i.vehicleId)?.name : '';
             return `<li class="list-item" data-item="${esc(i.id)}"><div class="grow"><b>${esc(cat.word)} · ${esc(i.startAt || i.label)}</b>
-              <div class="row" style="margin-top:6px">${chip(i.reason === 'policy' ? 'Moved by a cleanup rule' : 'Moved by you', i.reason === 'policy' ? 'violet' : 'grey')}<span class="muted small">${esc(vname ? `${vname} · ` : '')}${bytes(i.bytes)} · ${plural(i.files.length, 'file')} · moved ${esc(when(i.trashedAt))}</span></div>
+              <div class="row" style="margin-top:6px">${chip(i.reason === 'policy' ? 'Moved by a cleanup rule' : 'Moved by you', i.reason === 'policy' ? 'violet' : 'grey')}<span class="muted small">${esc(vname ? `${vname} · ` : '')}${bytes(i.bytes)} · ${plural(i.files.length, 'file')} · moved ${esc(movedWhen(i, when))}</span></div>
               ${i.files.some((f) => f.conflict) ? '<p class="small" style="color:var(--warn);margin-top:6px">Some files couldn’t be put back because a file with the same name is there now.</p>' : ''}</div>
               <div class="item-actions"><button class="btn btn-primary btn-sm" type="button" data-restore>${icon('restore')} Restore</button>
               <button class="btn btn-ghost btn-sm" type="button" data-delete>Delete forever</button></div></li>`;
@@ -84,7 +85,10 @@ export async function render(ctx) {
           try {
             await api(`/api/bin/${enc(item.id)}/delete`, { body: { confirm: true } });
             toast(`Deleted. ${bytes(item.bytes)} freed.`, { kind: 'good' });
-          } catch (err) { fail(err); }
+          } catch (err) {
+            if (!filesElsewhere(err)) fail(err);
+            else await offTheList(item.id, esc(item.label), api, confirmDialog).then((off) => off && toast('Removed from the list.', { kind: 'good' }), fail);
+          }
         });
         await loadVehicles().catch(() => {});
         refresh();

@@ -138,6 +138,15 @@ fn filtered<'a>(recs: &'a [Recording], q: &HashMap<String, String>) -> Vec<&'a R
     list
 }
 
+/// filtered, and with protected=nostar only the protected ones no star marks.
+fn asked<'a>(app: &App, v: &Vehicle, recs: &'a [Recording], q: &HashMap<String, String>) -> Result<Vec<&'a Recording>, String> {
+    let list = filtered(recs, q);
+    if q.get("protected").is_some_and(|p| p == "nostar") {
+        return crate::footage::stars::without_a_star(app, &v.id, list).map_err(|e| e.to_string());
+    }
+    Ok(list)
+}
+
 fn paging(q: &HashMap<String, String>, max: f64, default: f64) -> (f64, f64) {
     let or = |x: Option<f64>, d: f64| x.filter(|v| !v.is_nan() && *v != 0.0).unwrap_or(d);
     let offset = or(js_number(q.get("offset")), 0.0).max(0.0);
@@ -189,7 +198,10 @@ fn days(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
     let empty = Arc::new(Vec::new());
     let recs = st.as_ref().map_or(empty, |s| s.recordings.clone());
     let codecs = st.as_ref().map(|s| s.codecs.clone()).unwrap_or_default();
-    let list = filtered(&recs, q);
+    let list = match asked(app, v, &recs, q) {
+        Ok(l) => l,
+        Err(e) => return failed(app, &format!("GET /api/vehicles/{}/days", v.id), &e),
+    };
     let (offset, limit) = paging(q, 100.0, 30.0);
     let (mut shown, total, recordings) = day_page(&list, &codecs, offset, offset + limit);
     let wanted: Vec<String> = shown.iter().map(|d| d["day"].as_str().unwrap_or("").to_string()).collect();
@@ -227,6 +239,10 @@ fn days(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
     out.insert("sentryUsb".into(), app.core.sentry_usb(&v.id));
     out.insert("total".into(), json!(total));
     out.insert("recordings".into(), json!(recordings));
+    // (the size of every day asked for, shown or not: only when asked)
+    if q.get("sum").is_some_and(|s| s == "1") {
+        out.insert("bytes".into(), json!(list.iter().map(|r| r.bytes).sum::<u64>()));
+    }
     out.insert("offset".into(), num(offset));
     out.insert("limit".into(), num(limit));
     state_fields(st.as_ref(), &mut out);
@@ -240,7 +256,10 @@ fn recordings(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
     let empty = Arc::new(Vec::new());
     let recs = st.as_ref().map_or(empty, |s| s.recordings.clone());
     let codecs = st.as_ref().map(|s| s.codecs.clone()).unwrap_or_default();
-    let list = filtered(&recs, q);
+    let list = match asked(app, v, &recs, q) {
+        Ok(l) => l,
+        Err(e) => return failed(app, &format!("GET /api/vehicles/{}/recordings", v.id), &e),
+    };
     let (offset, limit) = paging(q, 500.0, 100.0);
     let page = slice(&list, offset, offset + limit);
     let mut out = Map::new();
@@ -398,12 +417,17 @@ fn recording(app: &App, v: &Vehicle, rid: &str) -> Res {
         return error(StatusCode::NOT_FOUND, "Recording not found (it may have moved; refresh the inventory).");
     };
     let mut out = inventory::public(rec, &st.codecs);
+    // (the clips from after the clocks went back that day say so: the Viewers play them after the rest)
+    let later = crate::viewer::clock_back::later(&st.file_list);
     let files: Vec<Value> = rec
         .files()
         .map(|(rel, size)| {
             let mut f = json!({ "rel": rel, "path": join(&v.root, rel), "size": size });
             if rel.to_lowercase().ends_with(".mp4") {
                 f["codec"] = json!(st.codecs.get(rel).flatten());
+            }
+            if later.contains(rel) {
+                f["clockBack"] = json!(true);
             }
             f
         })
@@ -602,6 +626,36 @@ mod tests {
         // a thumb.png with something in it is sent as it is
         std::fs::write(ev.join("thumb.png"), b"png").unwrap();
         assert_eq!(get().headers()[header::CONTENT_TYPE].to_str().unwrap(), "image/png");
+    }
+
+    #[test]
+    fn a_recording_says_which_clips_are_from_after_the_clocks_went_back() {
+        let f = crate::footage::testing::on_core("api-clock-back");
+        let clips = f.dir.join("footage/car/TeslaCam/RecentClips");
+        std::fs::create_dir_all(&clips).unwrap();
+        // 01:10 and 01:11 in summer time (UTC-4), then the same minutes again (UTC-5)
+        // (2024-11-03 01:10:00 as if UTC)
+        const AT: u64 = 1_730_596_200;
+        for (name, after, offset) in [("01-10-00", 0, 4), ("01-11-00", 60, 4), ("01-10-30", 30, 5), ("01-11-30", 90, 5)] {
+            let p = clips.join(format!("2024-11-03_{name}-front.mp4"));
+            std::fs::write(&p, b"clip").unwrap();
+            let written = std::time::UNIX_EPOCH + std::time::Duration::from_secs(AT + after + offset * 3600 + 60);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(written).unwrap();
+        }
+        f.app.scan_now("car", false).unwrap();
+        let v = f.app.vehicle("car").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut told: Vec<(String, Option<Value>)> = Vec::new();
+        for r in f.app.state_of("car").unwrap().recordings.iter() {
+            let body = rt.block_on(axum::body::to_bytes(recording(&f.app, &v, &r.id).into_body(), usize::MAX)).unwrap();
+            let answer: Value = serde_json::from_slice(&body).unwrap();
+            for x in answer["files"].as_array().unwrap() {
+                told.push((x["rel"].as_str().unwrap().rsplit('/').next().unwrap()[11..19].to_string(), x.get("clockBack").cloned()));
+            }
+        }
+        told.sort_by(|a, b| a.0.cmp(&b.0));
+        let want = [("01-10-00", None), ("01-10-30", Some(json!(true))), ("01-11-00", None), ("01-11-30", Some(json!(true)))];
+        assert_eq!(told, want.map(|(n, c)| (n.to_string(), c)));
     }
 
     #[test]

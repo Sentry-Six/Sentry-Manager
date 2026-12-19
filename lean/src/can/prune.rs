@@ -246,6 +246,12 @@ pub fn start_of(v: &Car, name: &str) -> Option<f64> {
     let ([y, mo, d, h, mi, s], zone) = wall_of(v, name)?;
     Some(tz::zoned_to_utc(y, mo, d, h, mi, s, zone) as f64)
 }
+/// start_of, and the other time of that name in the hour that comes twice when the clocks go back.
+pub fn starts_of(v: &Car, name: &str) -> Option<(f64, Option<f64>)> {
+    let ([y, mo, d, h, mi, s], zone) = wall_of(v, name)?;
+    let (one, other) = tz::zoned_to_utc_both(y, mo, d, h, mi, s, zone);
+    Some((one as f64, other.map(|t| t as f64)))
+}
 fn clip_start(v: &Car, rel: &str) -> Option<f64> {
     start_of(v, rel.rsplit('/').next().unwrap_or(rel))
 }
@@ -253,8 +259,7 @@ fn clip_start(v: &Car, rel: &str) -> Option<f64> {
 /// clocks go back, so the logs of neither are taken for logs with no footage. (What is asked to
 /// be deleted goes by `clip_start` alone.)
 fn stay_starts(v: &Car, rel: &str) -> std::iter::Flatten<std::array::IntoIter<Option<f64>, 2>> {
-    let both = wall_of(v, rel.rsplit('/').next().unwrap_or(rel)).map(|([y, mo, d, h, mi, s], zone)| tz::zoned_to_utc_both(y, mo, d, h, mi, s, zone));
-    let (one, other) = both.map_or((None, None), |(a, b)| (Some(a as f64), b.map(|t| t as f64)));
+    let (one, other) = starts_of(v, rel.rsplit('/').next().unwrap_or(rel)).map_or((None, None), |(a, b)| (Some(a), b));
     [one, other].into_iter().flatten()
 }
 fn is_mp4(rel: &str) -> bool {

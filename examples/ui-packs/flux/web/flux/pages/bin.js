@@ -2,6 +2,7 @@
 import { esc, api, state, current, bytes, plural, isoish, icon, toast, confirmDialog, busy, loadVehicles, debounce, liveDraw } from '../core.js';
 import { seg, wireSeg, empty, chip } from '../ui.js';
 import { readBinNote, KEPT_SAFE } from '/web/cleanupNotes.js';
+import { movedWhen, filesElsewhere, offTheList } from '/web/footageDays.js';
 
 export default {
   async mount(el) {
@@ -75,7 +76,7 @@ export default {
         ${rows.map((i) => `<tr data-item="${esc(i.id)}" class="${sel.has(i.id) ? 'sel' : ''}"><td class="cb"><label class="cbl"><input type="checkbox" aria-label="Select ${esc(i.label)}"${sel.has(i.id) ? ' checked' : ''}></label></td>
           <td><b>${esc(i.label)}</b><div class="faint small">${plural(i.files?.length || 0, 'file')}${(i.files || []).some((f) => f.conflict) ? ' · some files could not be restored (name taken)' : ''}</div></td>
           ${scope === 'all' ? `<td>${esc(name(i.vehicleId))}</td>` : ''}
-          <td class="r num">${bytes(i.bytes)}</td><td class="num small nowrap">${esc(isoish(i.trashedAt))}</td><td>${chip(i.reason === 'policy' ? 'policy' : 'you', i.reason === 'policy' ? 'violet' : '')}</td>
+          <td class="r num">${bytes(i.bytes)}</td><td class="num small nowrap">${esc(movedWhen(i, isoish))}</td><td>${chip(i.reason === 'policy' ? 'policy' : 'you', i.reason === 'policy' ? 'violet' : '')}</td>
           <td class="r nowrap"><button class="btn sm" type="button" data-restore>${icon('refresh')}Restore</button><button class="btn sm danger" type="button" data-del>Delete forever</button></td></tr>`).join('') || `<tr><td colspan="7">${empty(items.length ? 'Nothing matches.' : 'The Recycle Bin is empty.')}</td></tr>`}</tbody>`;
     }
     async function restore(ids) {
@@ -121,7 +122,15 @@ export default {
       if (e.target.closest('[data-restore]')) { await busy(e.target.closest('button'), () => restore([id])); return; }
       if (e.target.closest('[data-del]')) {
         if (!(await confirmDialog({ title: 'Delete forever?', body: `<p><b>${esc(item.label)}</b> (${bytes(item.bytes)}) is permanently deleted from the share. This cannot be undone.</p>`, ok: 'Delete forever', danger: true }))) return;
-        await busy(null, async () => { await api(`/api/bin/${encodeURIComponent(id)}/delete`, { body: { confirm: true } }); toast('Deleted.'); });
+        await busy(null, async () => {
+          try {
+            await api(`/api/bin/${encodeURIComponent(id)}/delete`, { body: { confirm: true } });
+            toast('Deleted.');
+          } catch (err) {
+            if (!filesElsewhere(err)) throw err;
+            if (await offTheList(id, esc(item.label), api, confirmDialog)) toast('Removed from the list.');
+          }
+        });
         await loadVehicles().catch(() => {});
         await load();
       }

@@ -148,6 +148,7 @@ export function createAccountPage(el, { scope } = {}) {
       const setup = await guarded(() => api('/api/auth/2fa/start', { method: 'POST' }));
       if (setup) draw2fa(setup);
     } else if (t.closest('[data-2fa-off]')) {
+      if (!confirm('Turn two-step sign-in off? Signing in then needs only the password, and the recovery codes stop working.')) return;
       if (await guarded(() => api('/api/auth/2fa/disable', { method: 'POST' }))) draw2fa();
     } else if (t.closest('[data-done]')) {
       draw2fa();

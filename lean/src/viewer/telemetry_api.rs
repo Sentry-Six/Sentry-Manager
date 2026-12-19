@@ -142,6 +142,26 @@ impl Telemetry {
         js::sha1_hex(format!("t2|{}|{}|{}", real.to_string_lossy(), md.size(), js::num(m)).as_bytes())
     }
 
+    /// The file a clip's records are read from: itself, but for a front camera's file that does
+    /// not open (the car lost power while writing it) the first of the same moment's other
+    /// cameras that opens and has records, when any does.
+    pub fn source(&self, real: &Path) -> PathBuf {
+        let opens = |p: &Path| std::fs::File::open(p).is_ok_and(|f| crate::mp4::open_tree(&f).is_ok());
+        let own = || real.to_path_buf();
+        let Some(stem) = real.to_str().and_then(|p| p.strip_suffix("-front.mp4")) else { return own() };
+        let Ok((_, key)) = self.identity(real) else { return own() };
+        // (records read from it before: it is fine)
+        let none = body_of(&[]).len() as u64;
+        if std::fs::metadata(self.dir.join(format!("{key}.json"))).is_ok_and(|m| m.len() > none) || opens(real) {
+            return own();
+        }
+        ["back", "left_repeater", "right_repeater", "left_pillar", "right_pillar"]
+            .iter()
+            .map(|cam| PathBuf::from(format!("{stem}-{cam}.mp4")))
+            .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) && opens(p) && self.for_file(p).is_ok_and(|(_, body)| body.len() as u64 > none))
+            .unwrap_or_else(own)
+    }
+
     /// (key, body) for a clip; real must already be checked.
     pub fn for_file(&self, real: &Path) -> Result<(String, Bytes), Refused> {
         let (md, key) = self.identity(real)?;
@@ -249,6 +269,27 @@ mod tests {
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(&[0xff, 0xfe, 0xfd, 0x00]), "//79AA==");
         assert_eq!(body_of(&[(0.0, vec![8, 1]), (83.33333333333333, vec![1])]), r#"{"v":1,"frames":[[0,"CAE="],[83.33333333333333,"AQ=="]]}"#);
+    }
+    #[test]
+    fn a_damaged_front_files_records_are_read_from_another_camera_that_has_them() {
+        use crate::viewer::testkit::{clip, drive, tmp};
+        let dir = tmp("telemetry-source");
+        let t = Telemetry::new(dir.join("cache"), Limiter::new(|| 2));
+        let cam = |c: &str| dir.join(format!("2026-12-12_20-00-00-{c}.mp4"));
+        std::fs::write(cam("front"), b"\0\0\0\x18ftypmp42 and nothing more").unwrap();
+        // none of the others has any: the front file's own (empty) answer, kept
+        clip(&cam("back"), 4, &[None; 8], 4);
+        std::fs::write(cam("left_repeater"), b"").unwrap();
+        assert_eq!(t.source(&cam("front")), cam("front"));
+        assert_eq!(&t.for_file(&cam("front")).unwrap().1[..], body_of(&[]).as_bytes());
+        // one has: its records, also after the empty answer was kept
+        drive(&cam("right_repeater"), &[10.0, 11.0], 41.0, -87.0);
+        assert_eq!(t.source(&cam("front")), cam("right_repeater"));
+        // only a front file that does not open: never one that opens, nor another camera's
+        assert_eq!(t.source(&cam("left_repeater")), cam("left_repeater"));
+        clip(&cam("front"), 4, &[None; 8], 4);
+        assert_eq!(t.source(&cam("front")), cam("front"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn a_limiter_lets_max_at_once() {

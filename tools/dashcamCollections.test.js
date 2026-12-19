@@ -177,6 +177,23 @@ test('daylight saving changes do not move the gaps', async () => {
   assert.deepEqual(recentKeys(forward, '2025-03-09'), ['RecentClips:03-00-00', 'RecentClips:03-20-00']);
 });
 
+test('the night the clocks go back: the hour recorded twice plays one pass after the other', async () => {
+  const { buildDashcamCollections } = await load();
+  const again = (key) => ({ ...recent(key), id: `again-${key}`, clockBack: true });
+  const d = '2025-11-02';
+  const night = buildDashcamCollections([
+    again(`${d}_02-05-00`), recent(`${d}_01-50-00`), again(`${d}_01-10-00`), recent(`${d}_01-10-00`), again(`${d}_01-50-00`)
+  ]).collections.get(`recent:${d}`);
+  assert.deepEqual(night.groups.map(g => `${g.timestampKey.slice(11)}${g.clockBack ? ' again' : ''}`),
+    ['01-10-00', '01-50-00', '01-10-00 again', '01-50-00 again', '02-05-00 again']);
+  // the true minutes, also in a browser whose zone has the same change
+  assert.deepEqual(night.segmentStartsMs.map(ms => ms / 60000), [0, 40, 60, 100, 115]);
+  assert.equal(night.durationMs / 60000, 116);
+  // only clips from after the change: nothing to add
+  const late = buildDashcamCollections([again(`${d}_01-10-00`), again(`${d}_02-05-00`)]).collections.get(`recent:${d}`);
+  assert.deepEqual(late.segmentStartsMs.map(ms => ms / 60000), [0, 55]);
+});
+
 test('collectionUsesFolder: files inside the folder, whatever the separators', async () => {
   const { collectionUsesFolder } = await load();
   const group = (...paths) => ({ filesByCamera: new Map(paths.map((p, i) => [`cam${i}`, { file: { path: p } }])) });

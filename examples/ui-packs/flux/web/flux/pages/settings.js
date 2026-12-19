@@ -253,7 +253,7 @@ async function updates(box) {
     ${behind ? `<p class="small">${esc(behind)}.</p>` : ''}
     ${comingHtml(u, { list: 'small' })}
     <dl class="kv"><dt>running</dt><dd class="mono" title="${esc(buildTip(cur, u.tag))}">${esc(running)}</dd>${u.image ? `<dt>image</dt><dd class="mono">${esc(u.image)}</dd>` : ''}
-      ${u.enabled ? `<dt>newest</dt><dd class="mono"${l && latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${l ? esc(latestText(l)) : esc(u.error || 'not checked yet')}</dd><dt>checked</dt><dd>${esc(isoish(u.checkedAt))}</dd>` : ''}</dl>
+      ${u.enabled ? `<dt>newest</dt><dd class="mono"${l && latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${l ? esc(latestText(l)) : esc(u.error || 'not checked yet')}</dd><dt>checked</dt><dd>${esc(isoish(u.checkedAt))}${l && u.error ? ` · failed: ${esc(u.error)}` : ''}</dd>` : ''}</dl>
     <div class="row-actions">${u.enabled ? `<button class="btn" type="button" id="upd-check">${icon('refresh')}Check now</button>` : ''}<button class="btn" type="button" id="upd-log">${icon('bolt')}Changelog</button></div></section>`;
   // every build's changes, any time (the window that comes up once after an update)
   box.querySelector('#upd-log').addEventListener('click', openChangelog);

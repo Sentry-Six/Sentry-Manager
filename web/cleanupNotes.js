@@ -52,6 +52,12 @@ export const KEPT_SAFE = ' What came back is protected now, so cleanup leaves it
 /** Why a cleanup left old items in the Recycle Bin (its lastResult.binWaits), after its last run. */
 export const BIN_WAITS = ' Old items in the Recycle Bin wait: the server was off for days or its date jumped, so they are deleted once it has run for a day.';
 
+/** A policy that is on and has not run yet: when it first does, as plain text ('' for any other). */
+export function firstRunText(policy) {
+  if (!policy?.enabled || policy.lastRunAt || policy.lastResult?.error) return '';
+  return `It has not run yet: the first run is the next time the server's clock reaches ${policy.runAt}.`;
+}
+
 /** "Delete through this date" with nothing to move but recordings that came later (arrivedLater). */
 export const CAME_LATER = 'What is there came after that day, from before the car set its clock, so it stays.';
 

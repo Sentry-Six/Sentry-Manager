@@ -302,7 +302,7 @@ async function updates(box) {
     ${behind ? `<p class="small">${h(behind)}.</p>` : ''}
     ${comingHtml(u, { details: 'arch', list: 'small' })}
     <dl class="kv" style="margin-top:12px"><dt>Running</dt><dd class="mono" title="${h(buildTip(cur, u.tag))}">${h(running)}</dd>${u.image ? `<dt>Image</dt><dd class="mono">${h(u.image)}</dd>` : ''}
-      ${u.enabled ? `<dt>Newest</dt><dd class="mono"${l && latestTip(l) ? ` title="${h(latestTip(l))}"` : ''}>${l ? h(latestText(l)) : h(u.error || 'not checked yet')}</dd><dt>Checked</dt><dd>${h(stampFull(u.checkedAt))}</dd>` : ''}</dl>
+      ${u.enabled ? `<dt>Newest</dt><dd class="mono"${l && latestTip(l) ? ` title="${h(latestTip(l))}"` : ''}>${l ? h(latestText(l)) : h(u.error || 'not checked yet')}</dd><dt>Checked</dt><dd>${h(stampFull(u.checkedAt))}${l && u.error ? ` · failed: ${h(u.error)}` : ''}</dd>` : ''}</dl>
     <div class="row" style="margin-top:12px">${u.enabled ? `<button class="btn" type="button" id="upd">${ico('refresh')}Check now</button>` : ''}<button class="btn" type="button" id="changelog">${ico('info')}Changelog</button></div></section>`;
   // every build's changes, any time (the same window as after an update)
   box.querySelector('#changelog').onclick = () => whatsNew();

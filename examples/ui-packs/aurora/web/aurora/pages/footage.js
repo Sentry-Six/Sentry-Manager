@@ -8,6 +8,7 @@ import {
 } from '../core.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
+import { ofOneDay, leftText, crossingHtml, crossingChecked, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
 
 // "Also delete its CAN data" in a footage delete confirmation: shown only when a CAN Bridge key is
 // mapped to the car (can: the server's count, null otherwise), unticked; those logs go for good, now
@@ -158,10 +159,11 @@ export default {
 
     body.innerHTML = `<div class="foot-bar">
         <div class="field"><span>Show</span><div class="seg" role="group" aria-label="Category">${CATS.map(([k, label]) => `<button type="button" data-cat="${k}" aria-pressed="${keep.category === k}">${label}</button>`).join('')}</div></div>
-        <label class="check" style="align-self:flex-end"><input type="checkbox" id="prot"${keep.protectedOnly ? ' checked' : ''}> Protected only</label>
+        <label class="field" title="${esc(PROTECTED_HELP)}">Protected<select class="input" id="prot">${protectedOptions(keep.protectedOnly)}</select></label>
         <label class="field" style="margin-left:auto">Jump to a date<input class="input" type="date" id="jump"></label>
       </div>
       <p class="muted small" id="foot-sum"></p>
+      <div class="note warn" id="foot-gone" hidden></div>
       <div id="foot-usb" hidden></div>
       <div class="filmstrip-wrap">
         <button class="btn icon strip-nav l glass" type="button" data-strip="-1" aria-label="Scroll to newer days">${icon('left')}</button>
@@ -173,7 +175,19 @@ export default {
     const dayBox = $('#day', body);
     const usb = mountSentryUsb($('#foot-usb', body), v, { tagClass: (tone) => USB_TAG[tone], h24: () => hourOpts().hour12 === false });
 
-    const q = (extra = {}) => new URLSearchParams({ category: keep.category, ...extra });
+    const q = (extra = {}) => new URLSearchParams({ category: keep.category, ...(keep.protectedOnly ? { protected: keep.protectedOnly } : {}), ...extra });
+    // the strip of days could not be read: said, with a retry (the days read before stay)
+    const reload = async () => {
+      try {
+        await loadDays();
+      } catch (err) {
+        if (dead) return;
+        if (days.length) toast(err.message, 'bad');
+        else dayBox.innerHTML = `<div class="note bad"><p>${esc(err.message)}</p><button class="btn sm" type="button" data-strip-retry>Try again</button></div>`;
+        return;
+      }
+      await loadDay();
+    };
 
     // One read of older days at a time (a second press shares it), and never across a full
     // read: both would start from the same place and list the same days twice.
@@ -226,6 +240,10 @@ export default {
       $('#foot-sum', body).textContent = `${plural(total, 'day')} · ${plural(meta?.recordings || 0, 'recording')}${meta?.scanning ? ' · scanning…' : ''} · times in the vehicle’s time zone (${v.timezone || 'UTC'})`;
       const jump = $('#jump', body);
       if (dates.length) { jump.min = dates[dates.length - 1]; jump.max = dates[0]; }
+      // scans wait for a drive the footage was on: someone can say it is not coming back
+      const gone = $('#foot-gone', body);
+      gone.hidden = !driveGone(meta?.error);
+      gone.innerHTML = gone.hidden ? '' : `<p>${esc(meta.error)}</p><button class="btn sm" type="button" data-drive-gone>${DRIVE_GONE.button}</button>`;
       if (!days.length) {
         strip.innerHTML = '';
         dayBox.innerHTML = empty(meta?.error ? 'The footage can’t be read' : meta?.scanning ? 'Scanning…' : 'No footage here', meta?.error ? esc(meta.error) : keep.category !== 'all' || keep.protectedOnly ? 'Try another filter.' : 'Recordings show up here once the vehicle has some.');
@@ -251,7 +269,6 @@ export default {
       dayBox.dataset.day = day;
       try {
         const extra = { date: day, limit: '500' };
-        if (keep.protectedOnly) extra.protected = '1';
         const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?${q(extra)}`);
         if (late()) return;
         recs = out.recordings.sort((a, b) => String(a.start).localeCompare(String(b.start)));
@@ -333,24 +350,26 @@ export default {
       const req = { day, through, category };
       let pre;
       try {
-        pre = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { ...req, preview: true } });
+        pre = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { ...req, preview: true, crossing: true } });
       } catch (err) { toast(err.message, 'bad'); return; }
-      if (!pre.recordings) {
+      if (!pre.recordings && !pre.crossing) {
         toast(pre.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : pre.arrivedLater ? CAME_LATER : pre.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.');
         return;
       }
       const what = `${through ? `${esc(dayTitle(day))} and every older day` : esc(dayTitle(day))} of ${esc(v.name)}`;
       if (!(await confirmDialog({
         title: through ? 'Delete through this date?' : 'Delete this day?',
-        body: `<p>${plural(pre.recordings, 'recording')} from ${what}${category === 'all' ? '' : ` (${esc(category)} only)`}, ${esc(bytes(pre.bytes))}${through && pre.days > 1 ? ` over ${plural(pre.days, 'day')}` : ''}, move to the Recycle Bin.</p>
-          <p class="muted">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${pre.protected ? ` ${plural(pre.protected, 'protected recording')} stay${pre.protected === 1 ? 's' : ''}.` : ''}${pre.continuing ? ` ${plural(pre.continuing, 'recording')} that run${pre.continuing === 1 ? 's' : ''} on into the next day stay${pre.continuing === 1 ? 's' : ''}.` : ''}${laterText(pre.arrivedLater)}</p>${canWithHtml(pre.can, through)}`,
+        body: `${pre.recordings ? `<p>${plural(pre.recordings, 'recording')} from ${what}${category === 'all' ? '' : ` (${esc(category)} only)`}, ${esc(bytes(pre.bytes))}${through && pre.days > 1 ? ` over ${plural(pre.days, 'day')}` : ''}, move to the Recycle Bin.</p>` : ''}${crossingHtml(pre, through, bytes)}
+          <p class="muted">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${pre.protected ? ` ${plural(pre.protected, 'protected recording')} stay${pre.protected === 1 ? 's' : ''}.` : ''}${pre.continuing && !pre.crossing ? ` ${plural(pre.continuing, 'recording')} that run${pre.continuing === 1 ? 's' : ''} on into the next day stay${pre.continuing === 1 ? 's' : ''}.` : ''}${laterText(pre.arrivedLater)}</p>${canWithHtml(pre.can || (!pre.recordings && pre.crossing?.can), through)}`,
         ok: through ? 'Delete through this date' : 'Delete this day',
         danger: true
       }))) return;
       const withCan = withCanChecked();
+      const crossing = crossingChecked();
+      if (!pre.recordings && !crossing) { toast('Nothing was moved.'); return; }
       try {
-        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { ...req, ...(withCan ? { withCan: true } : {}) } });
-        toast(`Moving ${plural(out.recordings, 'recording')} (${bytes(out.bytes)}) to the Bin${withCan ? ', and deleting its CAN data' : ''}. Jobs shows the progress.`);
+        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { ...req, ...(withCan ? { withCan: true } : {}), ...(crossing ? { crossing: true } : {}) } });
+        toast(`Moving ${movingText(out, bytes)} to the Bin${withCan ? ', and deleting its CAN data' : ''}. Jobs shows the progress.`);
         selected.clear();
       } catch (err) { toast(err.message, 'bad'); }
     }
@@ -372,13 +391,17 @@ export default {
     body.addEventListener('click', async (e) => {
       const t = e.target;
       if (t.closest('[data-day-retry]')) { dayBox.innerHTML = ''; loadDay(); return; }
+      if (t.closest('[data-strip-retry]')) { dayBox.innerHTML = '<p class="loading">Loading…</p>'; reload(); return; }
+      if (t.closest('[data-drive-gone]')) {
+        sayDriveGone(v.id, api, confirmDialog).then((said) => said && toast('Looking through the footage again…'), (err) => toast(err.message, 'bad'));
+        return;
+      }
       const cat = t.closest('[data-cat]');
       if (cat) {
         keep.category = cat.dataset.cat;
         $$('[data-cat]', body).forEach((b) => b.setAttribute('aria-pressed', String(b === cat)));
         selected.clear();
-        await loadDays();
-        await loadDay();
+        await reload();
         return;
       }
       const fr = t.closest('.frame[data-day]');
@@ -391,7 +414,14 @@ export default {
       }
       const nav = t.closest('[data-strip]');
       if (nav) { strip.scrollBy({ left: Number(nav.dataset.strip) * strip.clientWidth * 0.8, behavior: 'smooth' }); return; }
-      if (t.closest('[data-select-all]')) { recs.forEach((r) => selected.add(r.id)); drawDay(); return; }
+      if (t.closest('[data-select-all]')) {
+        // (never clips of the next day with it)
+        const { list, left } = ofOneDay(recs);
+        list.forEach((r) => selected.add(r.id));
+        if (left) toast(leftText(left));
+        drawDay();
+        return;
+      }
       const td = t.closest('[data-trash-day]');
       if (td) { trashDays(td.dataset.trashDay === 'through'); return; }
       const bulk = t.closest('[data-bulk]');
@@ -416,7 +446,7 @@ export default {
     });
     body.addEventListener('change', async (e) => {
       const t = e.target;
-      if (t.id === 'prot') { keep.protectedOnly = t.checked; await loadDay(); return; }
+      if (t.id === 'prot') { keep.protectedOnly = t.value; selected.clear(); await reload(); return; }
       if (t.id === 'jump' && t.value) {
         const want = t.value;
         const has = dates.includes(want) ? want : dates.find((d) => d <= want) || dates[dates.length - 1];
@@ -451,17 +481,12 @@ export default {
       } catch (err) { toast(err.message, 'bad'); }
     });
 
-    await loadDays();
-    if (chosen) {
-      const f = $(`.frame[data-day="${CSS.escape(chosen)}"]`, strip);
-      f?.scrollIntoView({ block: 'nearest', inline: 'center' });
-      await loadDay();
-    }
+    await reload();
+    if (chosen) $(`.frame[data-day="${CSS.escape(chosen)}"]`, strip)?.scrollIntoView({ block: 'nearest', inline: 'center' });
     return {
       async refresh() {
         usb.refresh();
-        await loadDays();
-        await loadDay();
+        await reload();
       },
       destroy() { dead = true; usb.destroy(); }
     };

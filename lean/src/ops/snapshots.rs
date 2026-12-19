@@ -37,12 +37,76 @@ fn snapshot_day(name: &str) -> Option<&str> {
 /// Why a restored cleanup policy is off (its last result, which the Policies pages show).
 const HELD: &str = "Cleanup was turned off because the database was restored from a snapshot. Check the rule, then turn it on again.";
 
+/// The settings whose tokens let another device in without an account: its key, the list in it
+/// and the token's hash in an entry (or in the setting itself: one token).
+const LINKS: [(&str, &str, &str, &str); 4] = [
+    ("can", "tokens", "hash", "CAN Bridge tokens"),
+    ("can-now", "", "tokenHash", "the Stream Deck link"),
+    ("nodeWorker", "mains", "tokenHash", "paired main servers"),
+    ("metrics", "", "tokenHash", "the metrics token"),
+];
+
+/// The setting as it is stored; None when there is none or it cannot be read.
+fn setting(db: &rusqlite::Connection, key: &str) -> Option<Value> {
+    let text: String = db.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The token hashes a link setting holds (a `can` from before its list: one token).
+fn hashes(v: &Value, list: &str, hash: &str) -> Vec<String> {
+    let one = v["tokenHash"].as_str().map(String::from);
+    v[list].as_array().into_iter().flatten().filter_map(|t| t[hash].as_str().map(String::from)).chain(one).collect()
+}
+
+/// What is true now, in the database a snapshot replaces.
+#[derive(Default)]
+struct Today {
+    /// the devices signed in; none when the database cannot be read (then everyone signs in again)
+    signed_in: Vec<String>,
+    /// for each of LINKS, the tokens that work now; None when this database never had that
+    /// setting or cannot be read: nothing then says that one was revoked, so the snapshot's stay
+    links: [Option<Vec<String>>; 4],
+    /// the letters in this server's cookie names: the snapshot's would sign everyone out
+    cookie_name: Option<Value>,
+}
+
+fn today(db_file: &Path) -> Today {
+    let Ok(db) = rusqlite::Connection::open_with_flags(db_file, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE) else { return Today::default() };
+    Today {
+        signed_in: tokens(&db).unwrap_or_default(),
+        links: LINKS.map(|(key, list, hash, _)| setting(&db, key).map(|v| hashes(&v, list, hash))),
+        cookie_name: setting(&db, crate::core::auth::COOKIE_KEY),
+    }
+}
+
+/// A link setting of a snapshot without the tokens that do not work now; None when all still do.
+fn without_revoked(v: &Value, list: &str, hash: &str, now: &[String]) -> Option<Value> {
+    let works = |h: &Value| h.as_str().is_some_and(|h| now.iter().any(|x| x == h));
+    if hashes(v, list, hash).iter().all(|h| now.contains(h)) {
+        return None;
+    }
+    let mut v = v.clone();
+    if let Some(a) = v.get_mut(list).and_then(Value::as_array_mut) {
+        a.retain(|t| works(&t[hash]));
+    }
+    if !works(&v["tokenHash"]) {
+        if let Some(o) = v.as_object_mut() {
+            // (one token is the whole setting: without it, it is off; a list keeps its switch)
+            if o.remove("tokenHash").is_some() {
+                o.insert("enabled".into(), json!(false));
+            }
+        }
+    }
+    Some(v)
+}
+
 /// Turn off the cleanup policies in a snapshot about to be restored: their rules and the protected
 /// clips are of an earlier day, and one that runs a minute after the start could move footage, or
 /// empty the Recycle Bin of it, before anyone has looked. How many were on.
-/// Its sessions are cleaned too: only those `signed_in` now (in the database it replaces) stay, so
-/// a device signed out since the snapshot (a lost phone) is not signed in again.
-fn hold_policies(file: &Path, signed_in: &[String]) -> rusqlite::Result<usize> {
+/// Its sessions are cleaned too: only those signed in now (in the database it replaces) stay, so
+/// a device signed out since the snapshot (a lost phone) is not signed in again. The same for
+/// the tokens of LINKS: one revoked since stays revoked.
+fn hold_policies(file: &Path, now: &Today) -> rusqlite::Result<usize> {
     let mut db = rusqlite::Connection::open(file)?;
     let tx = db.transaction()?;
     let mut held = 0;
@@ -62,9 +126,18 @@ fn hold_policies(file: &Path, signed_in: &[String]) -> rusqlite::Result<usize> {
             tx.execute("UPDATE settings SET value = ? WHERE key = ?", [Value::Object(policy).to_string(), key])?;
             held += 1;
         }
+        for ((key, list, hash, _), works) in LINKS.iter().zip(&now.links) {
+            let (Some(works), Some(v)) = (works, setting(&tx, key)) else { continue };
+            if let Some(v) = without_revoked(&v, list, hash, works) {
+                tx.execute("UPDATE settings SET value = ? WHERE key = ?", [v.to_string(), key.to_string()])?;
+            }
+        }
+        if let Some(name) = &now.cookie_name {
+            tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", [crate::core::auth::COOKIE_KEY.to_string(), name.to_string()])?;
+        }
     }
     if tx.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sessions'", [], |r| r.get::<_, i64>(0))? > 0 {
-        for token in tokens(&tx)?.iter().filter(|t| !signed_in.contains(t)) {
+        for token in tokens(&tx)?.iter().filter(|t| !now.signed_in.contains(t)) {
             tx.execute("DELETE FROM sessions WHERE token_hash = ?", [token])?;
         }
     }
@@ -80,21 +153,16 @@ fn tokens(db: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
     rows
 }
 
-/// The sessions signed in now; none when the database cannot be read (then everyone signs in again).
-fn signed_in_now(db_file: &Path) -> Vec<String> {
-    rusqlite::Connection::open_with_flags(db_file, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(|db| tokens(&db)).unwrap_or_default()
-}
-
 /// Before the database is opened: put a snapshot chosen for restoring in place, its cleanup
 /// policies turned off (one whose policies cannot be is not restored: the database stays as it is)
-/// and every device signed out since the snapshot still signed out.
+/// and every device signed out, and every token revoked, since the snapshot still so.
 /// Returns whether one was (the caller logs the warning line).
 pub fn apply_pending_restore(db_file: &Path) -> std::io::Result<bool> {
     let pending = PathBuf::from(format!("{}.restore", db_file.display()));
     if !pending.exists() {
         return Ok(false);
     }
-    hold_policies(&pending, &signed_in_now(db_file)).map_err(|e| std::io::Error::other(format!("its cleanup policies could not be turned off, so it was not restored: {e}")))?;
+    hold_policies(&pending, &today(db_file)).map_err(|e| std::io::Error::other(format!("its cleanup policies could not be turned off, so it was not restored: {e}")))?;
     for ext in ["", "-wal", "-shm"] {
         let _ = fs::rename(format!("{}{ext}", db_file.display()), format!("{}.before-restore{ext}", db_file.display()));
     }
@@ -104,9 +172,14 @@ pub fn apply_pending_restore(db_file: &Path) -> std::io::Result<bool> {
 
 /// The warning apply_pending_restore's caller logs.
 pub fn restored_line(db_file: &Path) -> String {
+    let before = today(&PathBuf::from(format!("{}.before-restore", db_file.display())));
+    let here = today(db_file);
+    // (brought back without knowing whether they were revoked since: the owner looks)
+    let unsure: Vec<&str> = LINKS.iter().zip(before.links.iter().zip(&here.links)).filter(|(_, (b, h))| b.is_none() && h.as_ref().is_some_and(|h| !h.is_empty())).map(|(l, _)| l.3).collect();
     format!(
-        "Database restored from a snapshot, with its cleanup policies turned off (devices signed out since then stay signed out); the one it replaced is kept as {}.before-restore",
-        db_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        "Database restored from a snapshot, with its cleanup policies turned off (devices signed out and tokens revoked since then stay so); the one it replaced is kept as {}.before-restore{}",
+        db_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        if unsure.is_empty() { String::new() } else { format!(". The database it replaced did not tell whether any of these were revoked since, so they work again as in the snapshot: {}. Revoke what you no longer use", unsure.join(", ")) }
     )
 }
 
@@ -370,6 +443,54 @@ mod tests {
         snaps.prepare_restore("manager-2026-11-01.db").unwrap();
         assert!(apply_pending_restore(&db_file).unwrap());
         assert!(left().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_token_revoked_since_the_snapshot_stays_revoked_after_a_restore() {
+        let dir = std::env::temp_dir().join(format!("lean-snap-links-{}-{}", std::process::id(), store::now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("manager.db");
+        let db = Connection::open(&db_file).unwrap();
+        store::ensure_schema(&db).unwrap();
+        let can = |ids: &[&str]| json!({ "enabled": true, "at": 1, "tokens": ids.iter().map(|i| json!({ "id": i, "hash": format!("h{i}"), "key": "abcdef123456" })).collect::<Vec<_>>() });
+        let worker = |ids: &[&str]| json!({ "enabled": true, "slots": 2, "mains": ids.iter().map(|i| json!({ "id": i, "name": i, "tokenHash": format!("h{i}") })).collect::<Vec<_>>() });
+        store::set(&db, "can", &can(&["a", "b"])).unwrap();
+        store::set(&db, "nodeWorker", &worker(&["x", "y"])).unwrap();
+        store::set(&db, "can-now", &json!({ "tokenHash": "deck1", "at": 1 })).unwrap();
+        store::set(&db, "metrics", &json!({ "enabled": true, "tokenHash": "m1", "at": 1 })).unwrap();
+        store::set(&db, crate::core::auth::COOKIE_KEY, &json!("aaaaaaaa")).unwrap();
+        let snaps = Snapshots { db_file: db_file.clone(), dir: dir.join("snapshots"), keep: KEEP };
+        snaps.take(&vac(&db), "2026-11-01", false).unwrap();
+        // since then: one bridge, one main server and the Stream Deck link revoked, a bridge added
+        store::set(&db, "can", &can(&["b", "c"])).unwrap();
+        store::set(&db, "nodeWorker", &worker(&["y"])).unwrap();
+        store::set(&db, "can-now", &Value::Null).unwrap();
+        store::set(&db, crate::core::auth::COOKIE_KEY, &json!("bbbbbbbb")).unwrap();
+        drop(db);
+        snaps.prepare_restore("manager-2026-11-01.db").unwrap();
+        assert!(apply_pending_restore(&db_file).unwrap());
+        let get = |k: &str| store::get(&Connection::open(&db_file).unwrap(), k).unwrap().unwrap();
+        assert_eq!(get("can"), can(&["b"]), "the revoked one stays so, the other as it was");
+        assert_eq!(get("nodeWorker"), worker(&["y"]));
+        assert_eq!((&get("can-now")["tokenHash"], &get("can-now")["at"]), (&Value::Null, &json!(1)));
+        assert_eq!(get("metrics"), json!({ "enabled": true, "tokenHash": "m1", "at": 1 }));
+        assert_eq!(get(crate::core::auth::COOKIE_KEY), "bbbbbbbb");
+        assert!(!restored_line(&db_file).contains("did not tell"), "{}", restored_line(&db_file));
+        // the database it replaces cannot be read: the bridges are not cut off, and the log says so
+        for ext in ["-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{ext}", db_file.display()));
+        }
+        fs::write(&db_file, vec![b'x'; 4096]).unwrap();
+        snaps.prepare_restore("manager-2026-11-01.db").unwrap();
+        assert!(apply_pending_restore(&db_file).unwrap());
+        assert_eq!((get("can"), get("nodeWorker")), (can(&["a", "b"]), worker(&["x", "y"])));
+        let line = restored_line(&db_file);
+        assert!(line.contains("CAN Bridge tokens, the Stream Deck link, paired main servers"), "{line}");
+        // a token from before there was a list of them
+        let old = json!({ "enabled": true, "tokenHash": "h1" });
+        assert_eq!(without_revoked(&old, "tokens", "hash", &["h1".into()]), None);
+        assert_eq!(without_revoked(&old, "tokens", "hash", &[]), Some(json!({ "enabled": false })));
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -4,6 +4,7 @@
 
 import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
+import { resultText } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
 import { autoWhy, checkedNow } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
@@ -214,7 +215,7 @@ async function overview(ctx) {
         ['New size', summary ? bytes(summary.outputVideoBytes) : bytes(snap.counters?.outputVideoBytes)],
         ['Live encoder', snap.progress?.fps ? `${snap.progress.fps} frames/s` : ''],
         ['Job', `<span class="mono">${esc(snap.id)}</span>`]
-      ])}${c.failedItems.length ? `<h4 style="margin:14px 0 6px">Clips that couldn’t be converted</h4><ul class="files">${c.failedItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(FAIL_WORDS[i.failure?.code] || String(i.failure?.code || 'failed').replace(/[-_]/g, ' '))}</span>${((why) => why ? `<span class="clip-why">${esc(why.plain)}${why.detail ? `<code>${esc(why.detail)}</code>` : ''}</span>` : '')(clipFailureWhy(i.failure))}</li>`).join('')}</ul><p class="muted small">The originals of these clips were kept exactly as they were.</p>` : ''}${c.keptItems?.length ? `<h4 style="margin:14px 0 6px">Kept, though they didn’t shrink as much as chosen</h4><ul class="files">${c.keptItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(`${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`)}</span></li>`).join('')}</ul>` : ''}`)}
+      ])}${c.failedItems.length ? `<h4 style="margin:14px 0 6px">Clips that couldn’t be converted</h4><ul class="files">${c.failedItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(FAIL_WORDS[i.failure?.code] || resultText(i.failure?.code || 'operation-failed'))}</span>${((why) => why ? `<span class="clip-why">${esc(why.plain)}${why.detail ? `<code>${esc(why.detail)}</code>` : ''}</span>` : '')(clipFailureWhy(i.failure))}</li>`).join('')}</ul><p class="muted small">The originals of these clips were kept exactly as they were.</p>` : ''}${c.keptItems?.length ? `<h4 style="margin:14px 0 6px">Kept, though they didn’t shrink as much as chosen</h4><ul class="files">${c.keptItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(`${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`)}</span></li>`).join('')}</ul>` : ''}`)}
     </div>`;
   };
 
@@ -271,7 +272,11 @@ async function overview(ctx) {
     const mine = v ? s.configs.find((c) => c.sourceRoot === footageOf(v) || vehicleForRoot(c.sourceRoot)?.id === v.id) : null;
     const on = Boolean(s.enabled && mine);
     const others = s.configs.filter((c) => c !== mine).map((c) => vehicleForRoot(c.sourceRoot)?.name || c.sourceRoot);
-    const ch = mine ? { codec: mine.codec, profile: mine.profileId, quality: mine.qualityLevel || 'balanced', keepOffTarget: mine.keepOffTarget === true, keepLarger: mine.keepLarger === true, groups: mine.includedGroups, mode: mine.outputMode, verify: mine.verifyMode || 'quick' } : { ...lastChoices(), mode: canReplace() ? lastChoices().mode : 'separate' };
+    const ch = mine ? { codec: mine.codec, profile: mine.profileId, quality: mine.qualityLevel || 'balanced', keepOffTarget: mine.keepOffTarget === true, keepLarger: mine.keepLarger === true, groups: mine.includedGroups, mode: mine.outputMode, verify: mine.verifyMode || 'full' } : { ...lastChoices(), mode: canReplace() ? lastChoices().mode : 'separate' };
+    // (a size this form does not offer, set under Encoding per vehicle, is shown and kept)
+    const profiles = ['conservative', 'balanced', 'aggressive', 'quality', ...(['custom', 'smallest'].includes(mine?.profileId) ? [mine.profileId] : [])];
+    const profileWord = (p) => (p === 'custom' ? `Custom bitrate (${Number(mine.bitrateKbps) / 1000} Mbps)` : PROFILE_WORD[p]);
+    const verifies = [['quick', 'Quick (length, frames and driving data)'], ['full', 'Full (also plays every frame, slower)'], ...(ch.verify === 'off' ? [['off', 'Off (no checks)']] : [])];
     const win = s.window?.follow === 'off-peak' ? 'offpeak' : s.window ? 'hours' : 'any';
     const hours = Array.from({ length: 24 }, (_, h) => h);
     const hourName = (h) => new Date(2000, 0, 1, h).toLocaleTimeString([], hourOpts(clockPref.h24 ? { minute: '2-digit' } : {}));
@@ -295,11 +300,14 @@ async function overview(ctx) {
         <label class="field" data-hours${win === 'hours' ? '' : ' hidden'}><span>Until</span><select class="input" name="end">${hours.map((h) => `<option value="${h}"${(s.window?.endHour ?? 6) === h ? ' selected' : ''}>${hourName(h)}</option>`).join('')}</select></label>
         <label class="check full" data-window${win === 'any' ? ' hidden' : ''}><input type="checkbox" name="hold"${s.holdManual ? ' checked' : ''}> <span>Pause conversions I start myself outside these times too</span></label>
         <label class="field"><span>Format</span><select class="input" name="codec"><option value="h265"${ch.codec === 'h265' ? ' selected' : ''}>H.265 (plays everywhere)</option><option value="av1"${ch.codec === 'av1' ? ' selected' : ''}>AV1 (smallest, slower)</option></select></label>
-        <label class="field"><span>How much smaller</span><select class="input" name="profile">${['conservative', 'balanced', 'aggressive', 'quality'].map((p) => `<option value="${p}"${ch.profile === p ? ' selected' : ''}>${esc(PROFILE_WORD[p])}</option>`).join('')}</select></label>
+        <label class="field"><span>How much smaller</span><select class="input" name="profile">${profiles.map((p) => `<option value="${p}"${ch.profile === p ? ' selected' : ''}>${esc(profileWord(p))}</option>`).join('')}</select></label>
+        <label class="field" data-quality${ch.profile === 'quality' ? '' : ' hidden'}><span>Quality level</span><select class="input" name="quality">${Object.entries(QUALITY_WORD).map(([q, t]) => `<option value="${q}"${ch.quality === q ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
+        <label class="field"><span>Check each copy</span><select class="input" name="verify">${verifies.map(([k, t]) => `<option value="${k}"${ch.verify === k ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
         <label class="check full"><input type="checkbox" name="offtarget"${ch.keepOffTarget ? ' checked' : ''}> <span>Keep clips that can’t shrink quite that much, as long as they’re still smaller than the original and pass every check</span></label>
         <label class="check full"><input type="checkbox" name="keeplarger"${ch.keepLarger ? ' checked' : ''}> <span>With constant quality: always convert, even a clip that comes out a little larger</span></label>
         <label class="field"><span>Originals</span><select class="input" name="mode"><option value="replace"${ch.mode === 'replace' ? ' selected' : ''}${canReplace() ? '' : ' disabled'}>Replace them once each copy checks out</option><option value="separate"${ch.mode === 'separate' ? ' selected' : ''}>Keep them; put copies in the converted folder</option></select></label>
         <fieldset class="full" style="border:0;padding:0;margin:0"><legend class="field" style="margin-bottom:6px">Which footage</legend><div class="row">${GROUPS.map((g) => `<label class="check"><input type="checkbox" name="group" value="${g}"${ch.groups.includes(g) ? ' checked' : ''}> ${GROUP_WORD[g]}</label>`).join('')}</div></fieldset>
+        ${mine ? `<p class="full muted small">${mine.outputMode === 'separate' && mine.destinationRoot ? `Copies go to ${esc(mine.destinationRoot)}. ` : ''}Devices: ${esc(window.SentryVehicleEncoding.devicesWords(mine, info.answer?.devices || info.devices?.lanes))}. These stay as they are when you save here; change them under <a href="#/policies/per-car">Encoding per vehicle</a>.</p>` : ''}
         <div class="full row"><button class="btn btn-primary" type="submit">Save options</button><button class="btn" type="button" id="auto-check"${s.enabled ? '' : ' disabled'}>${icon('refresh')} Check now</button></div>
       </form></div></details></div>`;
   };
@@ -410,6 +418,7 @@ async function overview(ctx) {
         form.querySelectorAll('[data-hours]').forEach((x) => { x.hidden = form.window.value !== 'hours'; });
         form.querySelector('[data-window]').hidden = form.window.value === 'any';
       };
+      form.profile.onchange = () => { form.querySelector('[data-quality]').hidden = form.profile.value !== 'quality'; };
       form.onsubmit = (e) => { e.preventDefault(); saveAuto(view.querySelector('#auto-on').checked, e.submitter); };
       view.querySelector('#auto-on').onchange = (e) => saveAuto(e.target.checked, e.target);
       view.querySelector('#auto-check').onclick = (e) => busy(e.currentTarget, async () => {
@@ -436,25 +445,48 @@ async function overview(ctx) {
     };
     const groups = f.getAll('group');
     if (!groups.length) return toast('Pick at least one kind of footage.', { kind: 'bad' });
-    const ch = { mode: f.get('mode') === 'replace' && canReplace() ? 'replace' : 'separate', codec: f.get('codec'), profile: f.get('profile'), quality: 'balanced', keepOffTarget: f.get('offtarget') === 'on', keepLarger: f.get('keeplarger') === 'on', groups, verify: 'quick', destination: '' };
     const mine = auto.settings.configs.find((c) => c.sourceRoot === footageOf(v) || vehicleForRoot(c.sourceRoot)?.id === v.id);
+    const ch = { mode: f.get('mode') === 'replace' && canReplace() ? 'replace' : 'separate', codec: f.get('codec'), profile: f.get('profile'), quality: f.get('quality') || mine?.qualityLevel || 'balanced', keepOffTarget: f.get('offtarget') === 'on', keepLarger: f.get('keeplarger') === 'on', groups, verify: f.get('verify') || (mine ? mine.verifyMode || 'full' : 'quick'), destination: '' };
+    if (ch.profile === 'smallest' && ch.codec !== 'h265') return toast('Smallest (CPU only) makes H.265 only. Pick H.265 or another size.', { kind: 'bad' });
+    // what the form does not show of a vehicle's own settings (folder, devices, order, bitrate) stays as it is
+    const changed = () => {
+      const { nodesOff, profileId, bitrateKbps, qualityLevel, keepOffTarget, keepLarger, ...own } = mine;
+      const target = ['conservative', 'balanced', 'aggressive'].includes(ch.profile);
+      return {
+        ...own,
+        // (Smallest has no devices of its own to go on with)
+        ...(profileId === 'smallest' && ch.profile !== 'smallest' ? parallelConfig() : {}),
+        destinationRoot: ch.mode === 'replace' ? null : (mine.destinationRoot || defaultDestination(v)),
+        codec: ch.codec,
+        profileId: ch.profile,
+        ...(ch.profile === 'custom' ? { bitrateKbps } : {}),
+        ...(ch.profile === 'quality' ? { qualityLevel: ch.quality } : {}),
+        ...(ch.keepOffTarget && target ? { keepOffTarget: true } : {}),
+        ...(ch.keepLarger && !target ? { keepLarger: true } : {}),
+        outputMode: ch.mode,
+        includedGroups: GROUPS.filter((g) => groups.includes(g)),
+        replacementConfirmed: ch.mode === 'replace',
+        verifyMode: ch.verify
+      };
+    };
     // the form still as it was drawn from the vehicle's settings: only the schedule is saved
-    const unchanged = mine && ch.codec === mine.codec && ch.profile === (['balanced', 'aggressive', 'quality'].includes(mine.profileId) ? mine.profileId : 'conservative')
+    const unchanged = mine && ch.codec === mine.codec && ch.profile === mine.profileId
+      && (ch.profile !== 'quality' || ch.quality === (mine.qualityLevel || 'balanced')) && ch.verify === (mine.verifyMode || 'full')
       && ch.keepOffTarget === (mine.keepOffTarget === true) && ch.keepLarger === (mine.keepLarger === true)
       && ch.mode === (mine.outputMode === 'replace' && canReplace() ? 'replace' : 'separate') && GROUPS.every((g) => groups.includes(g) === mine.includedGroups.includes(g));
     return busy(btn, async () => {
       try {
         if (turnOn) {
-          if (ch.mode === 'replace' && !mine && !(await confirmDialog({ title: 'Replace originals automatically?', body: `<p>New clips of ${esc(v.name)} will be converted and each original replaced once its smaller copy has been checked (picture, length, frames and driving data).</p>`, ok: 'Turn it on' }))) {
+          if (ch.mode === 'replace' && mine?.outputMode !== 'replace' && !(await confirmDialog({ title: 'Replace originals automatically?', body: `<p>New clips of ${esc(v.name)} will be converted and each original replaced once its smaller copy has been checked (picture, length, frames and driving data).</p>`, ok: 'Turn it on' }))) {
             draw();
             return;
           }
-          let config = unchanged ? null : configFrom(ch, v);
+          let config = unchanged ? null : mine ? changed() : configFrom(ch, v);
           // (other numbers under Clips at once than the vehicle converts with: the owner says whether they count here too)
-          if (unchanged && info.devices) {
-            const { nodesOff, lanes, ...own } = mine;
+          if (mine && info.devices && ch.profile !== 'smallest') {
+            const { nodesOff, lanes, ...own } = config || mine;
             const above = { ...own, ...parallelConfig() };
-            if (!window.SentryVehicleEncoding.sameSettings(mine, above) && await confirmDialog({ title: `Use these clips at once for ${v.name} too?`, body: `<p>The numbers under Clips at once differ from the ones ${esc(v.name)} is converted with automatically.</p>`, ok: 'Use the new numbers', cancel: 'Keep its numbers' })) config = above;
+            if (!window.SentryVehicleEncoding.sameSettings(config || mine, above) && await confirmDialog({ title: `Use these clips at once for ${v.name} too?`, body: `<p>The numbers under Clips at once differ from the ones ${esc(v.name)} is converted with automatically.</p>`, ok: 'Use the new numbers', cancel: 'Keep its numbers' })) config = above;
           }
           auto = await invoke('setAuto', { enabled: true, ...common, ...(config ? { config } : {}) });
           toast(unchanged ? 'Options saved.' : `Automatic conversion is on for ${v.name}.`, { kind: 'good' });

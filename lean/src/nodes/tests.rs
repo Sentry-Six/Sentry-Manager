@@ -1332,6 +1332,29 @@ fn a_nodes_gpus_and_cpu_a_lane_each_slots_per_device_a_real_encode_on_each() {
 }
 
 #[test]
+fn what_a_node_that_is_off_used_stays_counted_after_a_restart() {
+    let dir = tmp("last-power");
+    let (nodes, ctx) = main_nodes(&dir);
+    // (nothing listens there: the node is off)
+    ctx.set("nodes", json!([{ "id": "n1", "name": "Garage", "host": "127.0.0.1", "port": 1, "token": "t" }]));
+    nodes.note_power("n1", &json!({ "power": { "cpuW": 20, "totalW": 200, "todayWh": 250, "weekWh": 1000 } }));
+    nodes.close();
+    let restarted = Nodes::new(ctx.clone(), Some("main-nas".into()), Some(100));
+    let row = &restarted.power()[0];
+    assert_eq!((&row["online"], &row["power"]["last"], &row["power"]["weekWh"], row["power"].get("totalW")), (&json!(false), &json!(true), &json!(1000), None));
+    // nothing new: nothing written
+    ctx.writes_fail.store(true, Ordering::SeqCst);
+    restarted.close();
+    assert!(ctx.logs.lock().unwrap().iter().all(|l| !l.contains("was not kept")));
+    ctx.writes_fail.store(false, Ordering::SeqCst);
+    // a node removed goes from it too
+    restarted.remove("n1").unwrap();
+    restarted.close();
+    assert_eq!(ctx.get("nodes-last-power"), json!({}));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn an_older_node_is_one_lane_and_gets_the_old_single_number() {
     if !has_tools() {
         eprintln!("skipped: needs openssl and ffmpeg");

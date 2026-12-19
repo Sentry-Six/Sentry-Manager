@@ -215,6 +215,13 @@ export const act = (fn) => async (e) => {
   }
 };
 
+// a refused converter request, in plain words (the words are loaded when first needed)
+async function refused(out) {
+  const code = out?.error?.code;
+  const { errorWords } = await import('/web/clipFailure.js');
+  return Object.assign(new Error(errorWords(code)), { code });
+}
+
 export const clientId = crypto.randomUUID();
 export async function invoke(name, payload) {
   const out = await api('/api/converter/invoke/' + name, {
@@ -222,7 +229,7 @@ export async function invoke(name, payload) {
     body: payload,
     headers: { 'X-Client-Id': clientId },
   });
-  if (!out?.ok) throw new Error(out?.error?.code || 'Converter request failed');
+  if (!out?.ok) throw await refused(out);
   return out.value;
 }
 
@@ -310,7 +317,7 @@ export function scope(keyParts = () => [], { signal, alive = () => true } = {}) 
         body: payload,
         headers: { 'X-Client-Id': clientId },
       });
-      if (!out?.ok) throw new Error(out?.error?.code || 'Converter request failed');
+      if (!out?.ok) throw await refused(out);
       return out.value;
     },
   };

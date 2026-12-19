@@ -60,6 +60,16 @@ test('Run now says what it deletes for good', async () => {
   assert.equal(ranText(2, 7, true), '2 recordings moved to the Recycle Bin.');
 });
 
+test('a cleanup policy that has not run yet says when it first does, in every interface', async () => {
+  const { firstRunText } = await notes();
+  const p = { enabled: true, runAt: '03:30', lastRunAt: null, lastResult: null };
+  assert.match(firstRunText(p), /first run .* 03:30\.$/);
+  for (const x of [{ enabled: false }, { lastRunAt: 5 }, { lastResult: { error: 'x' } }]) assert.equal(firstRunText({ ...p, ...x }), '', JSON.stringify(x));
+  for (const f of ['web/app.js', ...['horizon/web/hz/pages/policies', 'flux/web/flux/pages/policies', 'aurora/web/aurora/pages/policies', 'daylight/web/dl/pages/policies', 'sentry/web/s6/pages/settings/cleanup'].map((d) => `${PACKS}/${d}.js`)]) {
+    assert.match(read(f), /did not run: [^\n]*: firstRunText\(/, f);
+  }
+});
+
 test('Delete through this date says what came later and stays', async () => {
   const { laterText } = await notes();
   assert.equal(laterText(undefined), '');
@@ -121,7 +131,7 @@ async function binPage(pack) {
   };
   const ui = { seg: none, wireSeg() {}, empty: (a, b = '') => a + b, chip: none };
   const key = `binPage_${pack}_${Math.random().toString(36).slice(2)}`;
-  globalThis[key] = { '../core.js': core, '../ui.js': ui, '/web/cleanupNotes.js': await notes() };
+  globalThis[key] = { '../core.js': core, '../ui.js': ui, '/web/cleanupNotes.js': await notes(), '/web/footageDays.js': await import(pathToFileURL(path.join(ROOT, 'web/footageDays.js')).href) };
   const file = pack === 'horizon' ? `${PACKS}/horizon/web/hz/pages/bin.js` : `${PACKS}/flux/web/flux/pages/bin.js`;
   const src = read(file).replace(/^import (\{[^}]*\}) from '([^']+)';$/gm, (_, names, from) => `const ${names} = globalThis.${key}['${from}'];`);
   const page = (await import(`data:text/javascript;base64,${Buffer.from(src).toString('base64')}`)).default;

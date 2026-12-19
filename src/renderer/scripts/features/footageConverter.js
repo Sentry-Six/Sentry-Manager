@@ -289,6 +289,49 @@ const NO_DETAIL_REASONS = {
     'source-read-only': ['failedSourceReadOnly', 'This server cannot write to the clip\'s folder, so its original could not be replaced and was kept as it is. Give the server write access to the folder, then use Retry failed, or convert to a separate folder.'],
 };
 
+// every code a clip fails with, and the codes of a check or a button that did not work, in a few
+// words: [key, words, codes] (web/clipFailure.js has the same table for the other interfaces)
+const CODE_WORDS = [
+    ['whyEncode', 'the encode failed', 'encoder-failed node-encode-failed'],
+    ['whyNoEncoder', 'no working encoder was found for it', 'encoder-unavailable node-no-encoder unsupported device-unsupported'],
+    ['whyCheck', 'the new file did not pass its check', 'verification-failed decode-failed probe-failed container-invalid codec-mismatch dimension-mismatch duration-mismatch frame-count-mismatch empty-output candidate-unreadable candidate-changed snapshot-failed snapshot-cleanup-failed snapshot-transfer-failed node-picture-mismatch invalid-publication-artifact publication-artifact-changed final-validation-failed destination-validation-failed'],
+    ['whyTelemetry', 'the driving data could not be carried over', 'telemetry-invalid telemetry-mismatch source-timeline-mismatch'],
+    ['whySize', 'the new file missed its size target', 'profile-size'],
+    ['whyNotSmaller', 'the new file was not smaller', 'not-smaller no-savings keep-original'],
+    ['whyUnreadable', 'the original could not be read; it may be damaged', 'source-unreadable source-invalid video-inspection-failed'],
+    ['whyNotVideo', 'not a kind of video the Encoder converts', 'unsupported-codec unsupported-container'],
+    ['whyMissing', 'the original is no longer there', 'source-missing enoent'],
+    ['whyChanged', 'the original changed meanwhile', 'source-changed'],
+    ['whySafety', 'a safety check stopped it', 'unsafe-owned-path unsafe-destination-path source-outside-root'],
+    ['whyFull', 'not enough free space', 'insufficient-staging-space insufficient-replacement-space enospc edquot'],
+    ['whySave', 'the new file could not be saved', 'destination-write-failed replacement-failed staging-failed atomic-promotion-unsupported replacement-space-unavailable transaction-state-persist-failed checksum-record-failed'],
+    ['whyExists', 'another file has its name already', 'destination-collision replacement-collision partial-collision'],
+    ['whyCleanup', 'temporary files are still to be removed', 'cleanup-pending completed-cleanup-pending converted-cleanup-pending owned-cleanup-failed'],
+    ['whyRecovery', 'stopped while a file was being saved; resume the job', 'recovery-required manual-intervention recovery-failed rollback-failed replacement-record-stale'],
+    ['whyStopped', 'stopped before it was done', 'cancelled interrupted node-withdrawn'],
+    ['whyShare', 'the share did not answer', 'enotconn enetdown ehostunreach econnreset etimedout eio ehostdown estale eagain econnaborted enetunreach'],
+    ['whyReadOnly', 'its folder is read-only', 'source-read-only erofs'],
+    ['whyMemory', 'the server ran out of memory', 'out-of-memory'],
+    ['whyKilled', 'something outside the app stopped the encode', 'encoder-killed'],
+    ['whyStarting', 'the Encoder is starting or stopping; try again in a moment', 'converter-starting service-shutdown auto-unavailable devices-unavailable benchmark-unavailable'],
+    ['whyUnreachable', 'the folder can\'t be reached right now; is the share connected?', 'source-unavailable path-unavailable'],
+    ['whyDenied', 'this server has no permission to use the folder', 'eacces eperm'],
+    ['whyNotAllowed', 'the folder is outside the vehicle shares and output folders', 'path-not-allowed'],
+    ['whyOverlap', 'the output folder can\'t be inside the footage folder, or the other way round', 'path-overlap'],
+    ['whyBadSetting', 'one of the settings can\'t be used; reload the page and set it again', 'invalid-path invalid-bitrate invalid-codec invalid-profile invalid-quality invalid-lanes invalid-concurrency invalid-verify-mode invalid-network-mode invalid-output-mode invalid-group-selection invalid-group-order invalid-keep-larger invalid-keep-off-target invalid-auto-settings invalid-auto-window auto-config-required'],
+    ['whyJobGone', 'the job is gone or its state has changed; reload the page', 'job-not-found job-not-paused job-not-active job-not-completed job-not-retryable no-failed-items'],
+    ['whyJobActive', 'another conversion is running; finish or cancel it first', 'job-active'],
+    ['whyNetwork', 'the server can\'t be reached', 'network-error timeout'],
+    ['whyOther', 'something went wrong; the server log has more', 'operation-failed auto-check-failed worker-panicked producer-panicked benchmark-failed discovery-failed invalid-transaction-input invalid-request']
+];
+
+/** The words for a converter code, or null when it has none. */
+function codeWords(code, message = (_key, fallback) => fallback) {
+    const c = String(code || '').toLowerCase().replace(/_/g, '-');
+    const hit = CODE_WORDS.find(([, , codes]) => c && codes.split(' ').includes(c));
+    return hit ? message(hit[0], hit[1]) : null;
+}
+
 // replacing originals in a folder this server cannot write to
 const SOURCE_READ_ONLY_WORDS = ['errorSourceReadOnly', 'This folder is read-only for this server, so its originals can\'t be replaced. Give the server write access to it, or choose a separate folder.'];
 
@@ -1336,6 +1379,9 @@ function createFootageConverterController(options = {}) {
         return String(fallback).replace(/\{(\w+)\}/g, (match, name) => params?.[name] ?? match);
     }
 
+    // a code in plain words (the bare code when it has none)
+    const words = (code) => codeWords(code, message) || String(code);
+
     function setChecked(optionsList, dataKey, value) {
         for (const entry of optionsList) entry.checked = entry.dataset?.[dataKey] === value;
     }
@@ -1603,7 +1649,7 @@ function createFootageConverterController(options = {}) {
             }));
         }
         renderBackupCleanup(elements.backupCleanup, snapshot?.backupCleanup, message);
-        renderRows(elements.errorRows, failedItems.map((item) => [item.relativePath || item.id, item.failure?.code || 'operation-failed', refusalWhy(item.failure, message)]));
+        renderRows(elements.errorRows, failedItems.map((item) => [item.relativePath || item.id, words(item.failure?.code || 'operation-failed'), refusalWhy(item.failure, message)]));
         setHidden(elements.errorRows, failedItems.length === 0);
         // clips kept off their size target (the option under Compression profile)
         const offTargetItems = items.filter((item) => item.state === 'completed' && item.offTarget);
@@ -1648,7 +1694,7 @@ function createFootageConverterController(options = {}) {
         if (code === 'CANCELLED') return message('benchmarkCancelled', 'Benchmark cancelled.');
         if (code === 'BENCHMARK_ACTIVE') return message('benchmarkBusy', 'A benchmark is already running.');
         if (code === 'BENCHMARK_SOURCE_REQUIRED') return message('benchmarkSourceRequired', 'No original (H.264) Tesla clips were found in the source folder, and the benchmark needs some: every clip there may already be converted. Choose a folder that still has originals.');
-        return message('benchmarkFailed', 'Benchmark failed: {code}', { code });
+        return message('benchmarkFailed', 'Benchmark failed: {code}', { code: words(code) });
     }
 
     const formatRate = (value) => String(value >= 100 ? Math.round(value) : value);
@@ -1767,7 +1813,7 @@ function createFootageConverterController(options = {}) {
                 add(deviceName
                     ? message('benchmarkDeviceCodecUnsupported', "{codec}: this GPU can't encode it, so it was not tested", { codec })
                     : message('benchmarkCodecUnsupported', '{codec}: not supported on this computer', { codec }));
-            } else if (run.error) add(message('benchmarkCodecFailed', '{codec}: benchmark failed ({code})', { codec, code: run.error }));
+            } else if (run.error) add(message('benchmarkCodecFailed', '{codec}: benchmark failed ({code})', { codec, code: words(run.error) }));
             else if (run.best) {
                 const saved = run.results.find((entry) => entry.level === run.best.level)?.savedPercent;
                 add(message('benchmarkCodecBest', '{codec}: fastest at {count} at once — {rate} files/min, saves {saved}', {
@@ -1782,13 +1828,13 @@ function createFootageConverterController(options = {}) {
                     }));
                 }
             } else if (Array.isArray(run.results) && run.results.length) {
-                const codes = [...new Set(run.results.flatMap((entry) => entry.failures || []))];
+                const codes = [...new Set(run.results.flatMap((entry) => entry.failures || []).map(words))];
                 add(message('benchmarkCodecAllFailed', '{codec}: no setting finished ({codes})', { codec, codes: codes.join(', ') || '—' }));
             }
             if (Array.isArray(run.skipped) && run.skipped.length) {
                 add(message('benchmarkCodecSkipped', '{codec}: left out {count} clip(s) that fail on their own: {clips}', {
                     codec, count: run.skipped.length,
-                    clips: run.skipped.map((entry) => `${entry.name} (${entry.code})`).join(', ')
+                    clips: run.skipped.map((entry) => `${entry.name} (${words(entry.code)})`).join(', ')
                 }));
             }
         }
@@ -2227,7 +2273,7 @@ function createFootageConverterController(options = {}) {
             const last = status.sources?.[source] || {};
             const why = autoBlocked(status, source, last);
             if (why) parts.push(why);
-            if (last.error) parts.push(message('autoError', 'Last check failed: {code}', { code: last.error === 'SOURCE_READ_ONLY' ? message(...SOURCE_READ_ONLY_WORDS) : last.error }));
+            if (last.error) parts.push(message('autoError', 'Last check failed: {code}', { code: last.error === 'SOURCE_READ_ONLY' ? message(...SOURCE_READ_ONLY_WORDS) : words(last.error) }));
             else if (Number.isSafeInteger(last.lastNewFiles)) {
                 parts.push(last.lastNewFiles === 0
                     ? message('autoNoneNew', 'No new clips at {time}', { time: clockTime(last.lastCheckAt) })
@@ -2317,7 +2363,7 @@ function createFootageConverterController(options = {}) {
                 updateOutputMode();
             }
         } catch (error) {
-            notify(message('folderSelectionFailed', 'Folder selection failed: {code}', { code: error.code || 'OPERATION_FAILED' }), { type: 'error' });
+            notify(message('folderSelectionFailed', 'Folder selection failed: {code}', { code: words(error.code || 'OPERATION_FAILED') }), { type: 'error' });
         }
     }
 
@@ -2389,7 +2435,7 @@ function createFootageConverterController(options = {}) {
         if (error?.code === 'LANES_TOO_MANY') return message(...labels.LANES_TOO_MANY, { max: MAX_CONCURRENCY });
         return labels[error?.code]
             ? message(...labels[error.code])
-            : message('errorActionFailed', 'Converter action failed: {code}', { code: error?.code || 'OPERATION_FAILED' });
+            : message('errorActionFailed', 'Converter action failed: {code}', { code: words(error?.code || 'OPERATION_FAILED') });
     }
 
     async function start() {
@@ -2725,5 +2771,7 @@ export {
     initFootageConverter,
     cpuLimitLine,
     refusalWhy,
+    codeWords,
+    CODE_WORDS,
     withNodeCounts
 };

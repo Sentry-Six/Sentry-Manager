@@ -48,6 +48,15 @@ fn holds_clip(r: &Recording, clip: &str) -> bool {
     !clip.is_empty() && r.clip_rels().any(|rel| super::inventory::basename(rel).starts_with(clip))
 }
 
+/// The protected recordings of a vehicle that no star marks: protected by hand, or by a star that
+/// was lost. Which of the two cannot be told, so the owner decides (Footage, "Protected, no star").
+pub fn without_a_star<'a>(app: &App, vid: &str, list: Vec<&'a Recording>) -> DbResult<Vec<&'a Recording>> {
+    let clips: std::collections::HashSet<String> =
+        star_list(app)?.iter().filter(|x| x.get("vehicle").map(js::string).as_deref() == Some(vid)).filter_map(|x| x.get("clip").and_then(Value::as_str).map(String::from)).collect();
+    let starred = |r: &Recording| r.clip_rels().any(|rel| super::inventory::basename(rel).get(..19).is_some_and(|key| clips.contains(key)));
+    Ok(list.into_iter().filter(|r| r.protected && !starred(r)).collect())
+}
+
 /// every recording holding the clip: a RecentClips drive and an event can both have it
 fn recordings_of_clip(app: &App, vid: &str, clip: &str) -> Vec<Recording> {
     app.state_of(vid).map(|s| s.recordings.iter().filter(|r| holds_clip(r, clip)).cloned().collect()).unwrap_or_default()
@@ -315,6 +324,26 @@ mod tests {
         assert_eq!(remove(&f.app, &who, &id).unwrap_err().status, 0);
         assert_eq!(list(&f.app, None).unwrap_err().status, 0, "not an empty list");
         assert_eq!(f.kept("stars"), before);
+    }
+
+    #[test]
+    fn protected_recordings_without_a_star_are_told_apart() {
+        let f = crate::footage::testing::on_core("stars-none");
+        let dir = f.dir.join("footage/car/RecentClips");
+        std::fs::create_dir_all(&dir).unwrap();
+        for c in ["2025-03-01_08-00-00", "2025-03-01_10-00-00", "2025-03-01_12-00-00"] {
+            std::fs::write(dir.join(format!("{c}-front.mp4")), b"x").unwrap();
+        }
+        f.app.scan_now("car", false).unwrap();
+        let who = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        add(&f.app, &who, &json!({ "vehicle": "car", "clip": "2025-03-01_08-00-00", "second": 3 })).unwrap();
+        super::super::bin::set_protected(&f.app, "car", &["RecentClips/2025-03-01_10-00-00-front.mp4".to_string()], true).unwrap();
+        f.app.rebuild("car", None);
+        let recs = f.app.state_of("car").unwrap().recordings.clone();
+        let found = without_a_star(&f.app, "car", recs.iter().collect()).unwrap();
+        assert_eq!(found.iter().map(|r| r.start_key.as_deref().unwrap()).collect::<Vec<_>>(), ["2025-03-01_10-00-00"]);
+        f.db.fail_setting_reads("stars");
+        assert!(without_a_star(&f.app, "car", recs.iter().collect()).is_err(), "not every one of them");
     }
 
     fn protected_of(f: &crate::footage::testing::OnCore) -> Vec<(String, bool)> {

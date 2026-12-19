@@ -81,12 +81,25 @@ header). For the whole day:
 - **Delete this day** and **Delete through this date** (that day and every
   older one) move its recordings to the Recycle Bin. You see how many and
   how big first; protected recordings stay, and nothing is deleted for good
-  until you empty the Recycle Bin.
+  until you empty the Recycle Bin, or until a cleanup policy that empties it
+  after some days does. A drive that runs past midnight is listed under the
+  day it began: when it has minutes of the day you delete, the question has a
+  box for them, with how many there are. Ticked, only those minutes move; the
+  rest of the drive stays where it is.
+
+The **Protected** filter shows only protected recordings, or only those
+*without a star*: protected by hand, or by a star that is no longer there.
+Which of the two it was cannot be told, so they stay protected until you
+unprotect them.
 
 Open a day to see its recordings: play one, show its files, protect it, or
 move it to the Recycle Bin. A day stays open until you close it, and picking
-a date in the filter opens that day. The checkbox on a day selects all of
-its recordings.
+a date in the filter opens that day. The checkbox on a day selects its
+recordings, except one that runs on into the next day (you are told): select
+that one itself to take all of it.
+
+When a drive the footage was on is not mounted, the page says so, and **This
+drive is gone for good** (in every interface) stops the list waiting for it.
 
 Moving the mouse across a recording's or day's picture flips through it,
 start to end, from the Viewer's timeline previews (made the first time a

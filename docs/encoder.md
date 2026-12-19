@@ -88,7 +88,13 @@ the vehicles, with *Remove*.
   vehicle's share). A vehicle whose folder is read-only for this server can
   only be converted this way: replacing its originals is refused at the
   start. Run it again and the clips already at the
-  destination are skipped; nothing there is ever overwritten.
+  destination are skipped. When an original was since replaced by another
+  file of the same name (with another size), its copy is made again, in
+  automatic conversion too: the old copy is set aside as
+  `<name>.older-copy` and only removed once the new one is verified and
+  saved; if that fails, it is put back. Only a copy the app made itself and
+  nobody changed since is replaced. Any other file there is never
+  overwritten.
 - **Time remaining covers every clip.** The scan finds the whole archive
   (up to 50,000 clips per job) while the first clips convert; until it
   reaches the end, Discovered shows a `+` and the time remaining reads
@@ -99,6 +105,11 @@ the vehicles, with *Remove*.
   back. An encode that reports no progress for 10 minutes (a stuck GPU or
   share) is stopped and redone the slower way, or fails. The automatic
   window resumes its job even when the pause had not taken effect yet.
+- **Your Pause stays yours.** A job you paused waits until you resume it,
+  also when the app had already paused it for the hours or for its devices,
+  and also after a restart. A pause by the app that a power cut lost is
+  asked again at the next start. While a node is being benchmarked,
+  automatic conversion starts and resumes nothing.
 - **Unusual Tesla clips convert too.** Some clips start partway into a
   group of frames, have a frame Tesla's encoder skipped, have a frame
   that lasts no time (two frames at the same moment), or have a frame that

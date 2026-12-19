@@ -11,6 +11,14 @@ you to confirm (and for your password, unless you entered it in the last 10
 minutes). Protected recordings, and recordings the converter is working on,
 can't be trashed.
 
+An item whose files are not in the Recycle Bin of the vehicle's current
+folder or share (it was changed since) cannot be restored or deleted here.
+**Delete forever** then offers to **remove it from the list**: no file is
+deleted, and setting the vehicle back to the earlier folder lists it again.
+An item moved while the server's clock was wrong shows an unknown date, and
+its days for *Empty the Recycle Bin after* count from when a cleanup first
+met it.
+
 CAN Bridge logs go with their footage: when footage is deleted for good, the
 logs of the same car and minutes go too (while it is only in the Recycle Bin
 they stay). Logs that no footage covers 7 days after they were recorded are

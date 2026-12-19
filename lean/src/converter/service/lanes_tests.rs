@@ -977,6 +977,50 @@ fn a_second_run_to_a_separate_folder_skips_what_is_there_and_copies_h265_clips()
 }
 
 #[test]
+fn a_separate_copy_is_made_again_when_its_original_was_replaced_and_a_file_not_the_apps_stays() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    let h = Harness::new(HarnessOptions { clips: 2, hold: false, verify_ok: true, ..Default::default() });
+    let (rc, out) = (h.dir.path().join("footage/RecentClips"), h.dir.path().join("out/RecentClips"));
+    // the second clip has a file at its place already that the app did not make
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join(clip_name(1)), b"the owner's own").unwrap();
+    let id = h.service().start(&h.config(json!({}))).unwrap();
+    assert_eq!(results(&h.finish_job(&id)), vec!["completed:converted", "skipped:already-in-destination"]);
+    // both originals are replaced by other files of the same name
+    for i in 0..2 {
+        fs::write(rc.join(clip_name(i)), vec![1u8; 5000]).unwrap();
+    }
+    let id = h.service().start(&h.config(json!({}))).unwrap();
+    assert_eq!(results(&h.finish_job(&id)), vec!["completed:converted", "skipped:already-in-destination"]);
+    assert_eq!(h.spawned().len(), 2);
+    assert_eq!(fs::read(out.join(clip_name(1))).unwrap(), b"the owner's own");
+    let mut names: Vec<String> = fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    names.sort();
+    assert_eq!(names, vec![clip_name(0), clip_name(1)], "the older copy is gone");
+    // an encode that fails leaves the copy that is there
+    fs::write(rc.join(clip_name(0)), vec![2u8; 6000]).unwrap();
+    fs::write(h.ctl.join("fail-if"), clip_name(0)).unwrap();
+    let id = h.service().start(&h.config(json!({}))).unwrap();
+    assert!(results(&h.finish_job(&id))[0].starts_with("failed:"));
+    assert_eq!(fs::read(out.join(clip_name(0))).unwrap(), b"encoded");
+    fs::remove_file(h.ctl.join("fail-if")).unwrap();
+    // an original converted itself since: its copy stays
+    fs::write(rc.join(clip_name(0)), b"hevc now").unwrap();
+    let id = h.service().start(&h.config(json!({}))).unwrap();
+    assert_eq!(results(&h.finish_job(&id)), vec!["skipped:already-in-destination"; 2]);
+    assert_eq!(fs::read(out.join(clip_name(0))).unwrap(), b"encoded");
+    // the copies an earlier version made are known from its job records
+    let copies = crate::converter::separate_copies::SeparateCopies::new(h.dir.path().join("earlier.jsonl"));
+    crate::converter::runtime::remember_earlier_copies(h.service(), &copies, &h.conv.store.summaries().unwrap());
+    let of = |i: usize| h.conv.service.list().unwrap().iter().flat_map(|j| j["items"].as_array().cloned().unwrap_or_default()).find_map(|v| (v["state"] == "completed" && v["relativePath"].as_str().is_some_and(|r| r.ends_with(&clip_name(i)))).then(|| v["outputPath"].as_str().unwrap().to_string()));
+    let first = of(0).unwrap();
+    assert!(copies.seeded() && copies.outdated(&first, Some(9000)) && !copies.outdated(&first, Some(5000)), "by the newest job's original");
+    assert!(of(1).is_none() && !copies.outdated(&out.join(clip_name(1)).to_string_lossy(), Some(9000)));
+}
+
+#[test]
 fn a_clip_still_being_copied_when_found_is_converted_by_the_size_it_has_then() {
     if !ok_ffmpeg() {
         return;

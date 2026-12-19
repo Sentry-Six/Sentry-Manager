@@ -40,7 +40,8 @@
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const label = (list, id) => (list.find((x) => x[0] === id) || [])[1];
-  const errorText = (err) => ERRORS[err?.code] || err?.message || 'That didn’t work.';
+  // (a code without words of its own is never shown bare)
+  const errorText = (err) => ERRORS[err?.code] || (err?.code && err.message === err.code ? `That didn’t work (${String(err.code).toLowerCase().replace(/_/g, ' ')}). The server log has more.` : err?.message) || 'That didn’t work.';
   const hour = (h) => `${String(h).padStart(2, '0')}:00`;
 
   // ---------- plain words ----------
@@ -631,7 +632,7 @@
     return changed ? next : null;
   }
 
-  const api = { formFields, withNodeCounts, describe, summary, sameSettings, scheduleChanged, savedFor, unusedFolders, save, remove, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
+  const api = { formFields, withNodeCounts, sizeWords, devicesWords, describe, summary, sameSettings, scheduleChanged, savedFor, unusedFolders, save, remove, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
   root.SentryVehicleEncoding = api;
   if (typeof module === 'object' && module && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

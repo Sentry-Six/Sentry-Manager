@@ -86,7 +86,23 @@ test('daylight: the schedule goes without settings, unless the settings were cha
   const fields = { interval: '180', window: 'any', codec: 'av1', profile: 'quality', mode: 'replace', group: ['SentryClips'] };
   let sent = await save({ turnOn: true, configs: [car('/a')], fields });
   assert.deepEqual([sent.length, sent[0].enabled, sent[0].intervalMinutes, 'config' in sent[0]], [1, true, 180, false]);
+  // a setting changed: only that one changes, the vehicle's level, check, order and clips at once stay
   sent = await save({ turnOn: true, configs: [car('/a')], fields: { ...fields, codec: 'h265' } });
+  assert.deepEqual(sent[0].config, { ...car('/a'), codec: 'h265' });
+  sent = await save({ turnOn: true, configs: [car('/a')], fields: { ...fields, quality: 'small', verify: 'quick' } });
+  assert.deepEqual(sent[0].config, { ...car('/a'), qualityLevel: 'small', verifyMode: 'quick' });
+  // a custom bitrate and a folder of its own are kept, and Smallest too
+  const { qualityLevel, ...noLevel } = car('/a', { outputMode: 'separate', destinationRoot: '/out/mine', replacementConfirmed: false, networkMode: 'auto' });
+  for (const size of [{ profileId: 'custom', bitrateKbps: 4000 }, { codec: 'h265', profileId: 'smallest' }]) {
+    const mine = { ...noLevel, ...size };
+    const shown = { ...fields, codec: mine.codec, profile: mine.profileId, mode: 'separate' };
+    sent = await save({ turnOn: true, configs: [mine], fields: shown });
+    assert.deepEqual([sent.length, 'config' in sent[0]], [1, false], mine.profileId);
+    sent = await save({ turnOn: true, configs: [mine], fields: { ...shown, group: ['RecentClips', 'SentryClips'] } });
+    assert.deepEqual(sent[0].config, { ...mine, includedGroups: ['RecentClips', 'SentryClips'] });
+  }
+  // a vehicle that is not automatic yet goes by the form
+  sent = await save({ turnOn: true, configs: [], fields });
   assert.equal(sent[0].config, 'the form');
   // only the clips at once differ: the owner is asked, and everything else stays the vehicle's own
   const above = { concurrency: 4, lanes: [{ device: 'cpu', concurrency: 4 }] };
@@ -114,6 +130,26 @@ test('aurora: every schedule choice is saved at once, without settings', () => {
     assert.equal(sent.length, 1, id);
     assert.deepEqual([sent[0].enabled, sent[0].intervalMinutes, sent[0].window, 'config' in sent[0], 'removeSource' in sent[0]], [true, 180, { follow: 'off-peak' }, false, false]);
   }
+});
+
+test('aurora: Turn off takes every vehicle out of automatic conversion, and stops at an error', async () => {
+  const src = read('examples/ui-packs/aurora/web/aurora/pages/encoder.js');
+  const code = between(src, "      const offBtn = t.closest('#a-off');", "      if (t.closest('#a-check'))");
+  const payload = between(src, '    function autoPayload(', '    async function setAuto(');
+  const press = async (answer) => {
+    const sent = [];
+    const told = [];
+    const button = { disabled: false };
+    const run = new Function('t', 'auto', 'invoke', 'toast', 'explain', 'drawAuto', '$', 'body', `${payload}\nreturn (async () => { ${code} })();`);
+    await run({ closest: (sel) => (sel === '#a-off' ? button : null) }, { settings: settings(car('/a'), car('/b')) },
+      async (name, body) => { sent.push([name, body]); return answer(sent.length); }, (text) => told.push(text), (e) => e.code, () => {}, () => null, null);
+    return { sent, told, button };
+  };
+  const done = await press(() => ({ ok: true, value: { settings: settings() } }));
+  assert.deepEqual(done.sent.map(([name, b]) => [name, b.enabled, b.removeSource, 'config' in b]), [['setAuto', false, '/a', false], ['setAuto', false, '/b', false]]);
+  assert.deepEqual([done.told, done.button.disabled], [['Automatic conversion is off.'], true]);
+  const failed = await press(() => ({ ok: false, error: { code: 'EIO' } }));
+  assert.deepEqual([failed.sent.length, failed.told], [1, ['EIO']]);
 });
 
 test('the original page: a schedule control sends the schedule only', async () => {

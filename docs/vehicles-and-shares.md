@@ -15,6 +15,10 @@ yours already do (older versions let you add a share twice), what is protected
 in one is kept in both. Remove one of them: its footage is not touched, and
 what it protected stays protected in the other.
 
+Add a share again after you removed its vehicle, also under another name or the
+address of the same NAS, and the recordings protected before are protected
+again.
+
 You can point a vehicle one folder higher or lower (for example from
 `//nas/cam` to `//nas/cam/TeslaCam`): its protected recordings stay protected.
 So does a protected Sentry or Saved event whose folder you rename on the NAS,

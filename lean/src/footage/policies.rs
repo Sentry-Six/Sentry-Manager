@@ -434,15 +434,30 @@ pub fn undated_key(vid: &str) -> String {
     format!("bin-undated:{vid}")
 }
 
-/// When each item whose date is wrong (FIRST_BIN_MS) was first met: its days in the bin count from
+/// Whether an item's date cannot be when it was moved to the bin: before any version did that,
+/// more than a day ahead, or more than two days before its own newest clip (the server's clock was
+/// wrong; a car's that ran ahead looks the same, and only makes its days count from later).
+pub(super) fn wrong_date(item: &super::mdb::BinItem, now_ms: f64) -> bool {
+    let at = item.trashed_at;
+    at < FIRST_BIN_MS
+        || at > now_ms + DAY_MS
+        || item.files.iter().filter_map(|f| crate::footage::ts_from(super::inventory::basename(&f.rel))).map(crate::footage::key_seconds).max().is_some_and(|newest| at + 2.0 * DAY_MS < newest as f64 * 1000.0)
+}
+
+/// Whether a time kept by `undated` can be one: noted while the clock itself was wrong, it is not.
+pub(super) fn met_in_time(t: &Value, now_ms: f64) -> bool {
+    t.as_f64().is_some_and(|t| t >= FIRST_BIN_MS && t <= now_ms + DAY_MS)
+}
+
+/// When each item whose date is wrong (wrong_date) was first met: its days in the bin count from
 /// then. (One without files has nothing to lose: it goes by its date.)
 fn undated(app: &App, vid: &str, items: &[super::mdb::BinItem], now_ms: f64) -> Res<Map<String, Value>> {
     let (db, key) = (app.core.db(), undated_key(vid));
     let was = db.get(&key)?.and_then(|v| v.as_object().cloned()).unwrap_or_default();
     let met: Map<String, Value> = items
         .iter()
-        .filter(|i| i.trashed_at < FIRST_BIN_MS && !i.files.is_empty())
-        .map(|i| (i.id.clone(), was.get(&i.id).filter(|t| t.is_number()).cloned().unwrap_or(json!(now_ms as i64))))
+        .filter(|i| !i.files.is_empty() && wrong_date(i, now_ms))
+        .map(|i| (i.id.clone(), was.get(&i.id).filter(|t| met_in_time(t, now_ms)).cloned().unwrap_or(json!(now_ms as i64))))
         .collect();
     if met != was {
         if met.is_empty() { db.del(&key)? } else { db.set(&key, &Value::Object(met.clone()))? }
@@ -766,6 +781,31 @@ mod tests {
         assert!(!odd.exists() && !new.exists());
         assert_eq!(empty(now + 31.1 * DAY_MS), 0);
         assert_eq!(f.kept(&undated_key("car")), None);
+    }
+
+    #[test]
+    fn an_item_moved_while_the_clock_was_wrong_counts_its_days_from_when_it_was_met() {
+        use super::super::mdb::{BinFile, BinItem};
+        let now = js::day_ms("2026-12-19");
+        let item = |clip: &str, at: f64| {
+            let files = vec![BinFile { rel: format!("TeslaCam/RecentClips/{clip}-front.mp4"), bin_rel: "b".into(), size: 4, pending: false, conflict: false }];
+            BinItem { id: "it-00000000".into(), vehicle_id: "car".into(), label: "x".into(), category: "Recent".into(), start_at: None, bytes: 4, files, trashed_at: at, reason: "manual".into() }
+        };
+        let day = |d: &str| js::day_ms(d);
+        assert!(!wrong_date(&item("2026-11-01_08-00-00", day("2026-11-20")), now));
+        assert!(!wrong_date(&item("2026-11-20_08-00-00", day("2026-11-19")), now), "the car's own time zone");
+        assert!(wrong_date(&item("2026-11-01_08-00-00", day("2026-03-01")), now), "before its own clip");
+        assert!(wrong_date(&item("2026-11-01_08-00-00", day("2027-03-01")), now), "ahead");
+        assert!(wrong_date(&item("2020-11-01_08-00-00", day("2015-03-01")), now));
+        // kept from when it was met; a time noted by a wrong clock is not one
+        let f = crate::footage::testing::on_core("policy-met");
+        let one = [item("2026-11-01_08-00-00", day("2026-03-01"))];
+        let met = |at: f64| undated(&f.app, "car", &one, at).unwrap()["it-00000000"].as_f64().unwrap();
+        assert_eq!((met(day("2015-06-01")), met(now), met(now + 5.0 * DAY_MS)), (day("2015-06-01"), now, now));
+        // and the list says so
+        f.app.core.db().add_bin_item(&one[0]).unwrap();
+        let listed = super::super::bin::list(&f.app, Some("car")).unwrap();
+        assert_eq!(listed[0]["dateWrong"], true);
     }
 
     #[test]

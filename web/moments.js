@@ -76,6 +76,9 @@ const timeoutSignal = (ms) => {
   setTimeout(() => c.abort(new DOMException('The operation timed out.', 'TimeoutError')), ms);
   return c.signal;
 };
+// a moment's clip is the minute its file is named for: for a minute in an event's folder the
+// server's `clip` is the folder's time, which is no clip of the playlist
+const inMinute = (m) => ({ ...m, clip: /(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})-[a-z_]+\.mp4$/i.exec(m.path || '')?.[1] || m.clip });
 const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const defaultClock = (hms) => {
   const [h, m, s] = hms.split('-').map(Number);
@@ -133,7 +136,7 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
 
   function draw(data) {
     last = data;
-    items = data.moments || [];
+    items = (data.moments || []).map(inMinute);
     const sum = data.summary;
     sumEl.hidden = !(sum && sum.distance > 0);
     if (sum && sum.distance > 0) sumEl.innerHTML = `<span><b>${esc(distance(sum.distance))}</b> driven</span><span><b>${esc(duration(sum.driving))}</b> moving</span><span>top <b>${esc(speed(sum.top))}</b></span>`;

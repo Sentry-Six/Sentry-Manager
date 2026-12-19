@@ -27,6 +27,6 @@ test('Check now says what keeps clips from converting', async () => {
   assert.match(autoWhy(auto({ sources: { [ROOT]: { stoppedByOwner: true } } }), ROOT), /You cancelled its conversion.*Check now/);
   assert.match(autoWhy(auto({}, false), ROOT), /is off/);
   assert.match(autoWhy(auto(), '/cars/b'), /off for this vehicle/);
-  assert.equal(checkedNow(auto({ sources: { [ROOT]: { error: 'EACCES' } } }), ROOT), 'The check did not work: EACCES');
+  assert.equal(checkedNow(auto({ sources: { [ROOT]: { error: 'EACCES' } } }), ROOT), 'The check did not work: This server has no permission to use the folder.');
   assert.match(checkedNow(auto({ sources: { [ROOT]: { error: 'SOURCE_READ_ONLY' } } }), ROOT), /folder is read-only for this server/);
 });

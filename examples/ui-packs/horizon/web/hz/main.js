@@ -2,6 +2,7 @@
 // bar and quick-action button, routing, keyboard, live updates and badges.
 import { qs, qsa, h, ico, api, conv, app, car, pickCar, loadCars, loadNotes, bus, toast, sheet, act, clockPref, whatsNew } from './core.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
+import { errorWords } from '/web/clipFailure.js';
 
 export const PAGES = [
   { id: 'dashboard', label: 'Dashboard', short: 'Dash', icon: 'dash' },
@@ -312,7 +313,7 @@ async function quick() {
             const id = cur.ok ? cur.value?.id : null;
             if (!id) return;
             const r = await conv(a, { jobId: id });
-            if (r.ok) { toast(a === 'pause' ? 'Conversion paused.' : 'Conversion resumed.'); converterState(r.value?.state || (a === 'pause' ? 'paused' : 'encoding')); bus.emit('converter-refresh'); } else toast(`Converter: ${r.error?.code || 'failed'}`, 'bad');
+            if (r.ok) { toast(a === 'pause' ? 'Conversion paused.' : 'Conversion resumed.'); converterState(r.value?.state || (a === 'pause' ? 'paused' : 'encoding')); bus.emit('converter-refresh'); } else toast(errorWords(r.error?.code), 'bad');
           }
         };
       });

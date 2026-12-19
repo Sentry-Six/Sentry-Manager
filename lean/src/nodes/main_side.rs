@@ -24,6 +24,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 pub const SETTINGS_KEY: &str = "nodes";
+/// What each node had used when it last answered: written when one stops answering and when this
+/// server stops, so one that is off stays in the totals after a restart.
+pub const POWERS_KEY: &str = "nodes-last-power";
 pub const MAX_NODES: usize = 8;
 pub const INFO_TTL_MS: i64 = 30_000;
 const POWER_STALE_MS: i64 = 2 * INFO_TTL_MS + 15_000;
@@ -500,13 +503,15 @@ fn valid_job_id(v: &Value) -> Option<String> {
 impl Nodes {
     pub fn new(ctx: Arc<dyn NodesCtx>, name: Option<String>, poll_ms: Option<u64>) -> Nodes {
         let name = name.unwrap_or_else(|| ctx.hostname());
+        let kept = ctx.setting(POWERS_KEY).ok().flatten().unwrap_or(Value::Null);
+        let powers = kept.as_object().into_iter().flatten().filter_map(|(id, p)| Some((id.clone(), (p["at"].as_i64()?, p.clone())))).collect();
         Nodes(Arc::new(NInner {
             ctx,
             name,
             poll_ms: poll_ms.unwrap_or(POLL_MS),
             info: Mutex::new(HashMap::new()),
             last_moved: Mutex::new(HashMap::new()),
-            powers: Mutex::new(HashMap::new()),
+            powers: Mutex::new(powers),
             working: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashMap::new()),
             saving: Mutex::new(()),
@@ -587,7 +592,32 @@ impl Nodes {
         }
     }
 
-    fn note_power(&self, id: &str, json: &Value) {
+    /// Writes what each node used (see POWERS_KEY), when that changed. (under `saving`)
+    fn keep_powers(&self) {
+        let now: Map<String, Value> = {
+            let p = self.0.powers.lock().unwrap();
+            let mut ids: Vec<&String> = p.keys().collect();
+            ids.sort();
+            ids.into_iter().map(|id| (id.clone(), json!({ "at": p[id].0, "todayWh": p[id].1["todayWh"], "weekWh": p[id].1["weekWh"] }))).collect()
+        };
+        let now = Value::Object(now);
+        // (a figure for the totals only: not kept, it is missing after a restart, as before)
+        if let Ok(had) = self.0.ctx.setting(POWERS_KEY) {
+            if had.unwrap_or_else(|| json!({})) != now {
+                if let Err(e) = self.0.ctx.set_setting(POWERS_KEY, &now) {
+                    self.0.ctx.log(Level::Warn, &format!("What the nodes used last was not kept: {e}"));
+                }
+            }
+        }
+    }
+
+    /// This server stops.
+    pub fn close(&self) {
+        let _g = self.0.saving.lock().unwrap();
+        self.keep_powers();
+    }
+
+    pub(super) fn note_power(&self, id: &str, json: &Value) {
         let power = clean_report(&json["power"]);
         if power.is_null() {
             self.0.powers.lock().unwrap().remove(id);
@@ -667,10 +697,14 @@ impl Nodes {
             Err(e) => {
                 // offline: its devices as last known, so their lanes stay
                 let known = before.as_ref().and_then(|b| b.devices.clone()).or_else(|| self.by_id(&id).ok().flatten().and_then(|n| stored_devices(&n)));
+                let stopped = before.as_ref().is_some_and(|b| b.online);
                 let info = Info { at: self.now(), online: false, error: Some(e.message), name: None, encoders: json!({}), slots: None, busy: None, encoding: None, devices: known, hardware: before.map(|b| b.hardware).unwrap_or(Value::Null) };
                 let _g = self.0.saving.lock().unwrap();
                 if still_listed() {
                     self.0.info.lock().unwrap().insert(id.clone(), info.clone());
+                    if stopped {
+                        self.keep_powers();
+                    }
                 }
                 info
             }

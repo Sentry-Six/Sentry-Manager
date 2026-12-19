@@ -11,17 +11,15 @@ use super::server::BANNED_TEXT;
 use axum::http::{header, Method, Response};
 use serde_json::{json, Map, Value};
 
-const PENDING_COOKIE: &str = "sm_pending";
-
 fn pending_token(c: &Ctx) -> Option<String> {
     super::auth::parse_cookies(c.header("cookie"))
-        .get(PENDING_COOKIE)
+        .get(&c.state.auth.pending_cookie_name())
         .filter(|t| (20..=80).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
         .cloned()
 }
 
 fn pending_cookie(c: &Ctx, value: &str, max_age: i64) -> String {
-    format!("{PENDING_COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{}", if c.secure { "; Secure" } else { "" })
+    format!("{}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{}", c.state.auth.pending_cookie_name(), if c.secure { "; Secure" } else { "" })
 }
 
 fn banned() -> HttpError {

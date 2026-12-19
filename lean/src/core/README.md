@@ -10,7 +10,7 @@ specification.
 | --- | --- | --- |
 | `config.rs` | `process.env` reads | `Config`: every variable Node reads, its default, the DATA layout (`db_file`, `log_file`, `tls_dir`, `setup_file`, ...) and `var()` for the rest |
 | `db.rs` | db.js, catalog.js schema | `Db`: the same `manager.db` (WAL, same schema, the same `ALTER TABLE sessions` columns, catalog tables): settings `get/get_or/get_as/set/del`, users, sessions, protected, bin items, jobs, notifications; `conn()` and `tx()` for an area's own queries. Every read and write returns `DbResult`: a `DbError` is the database failing (busy, read-only, full, damaged), never a missing row or a write that was kept |
-| `auth.rs` | auth.js | scrypt hashes (N 16384, r 8, p 1, 64 bytes, hex salt as text: Node's hashes verify), cookies (`__Host-sm_session` over HTTPS, `sm_session` on plain HTTP), setup code, sign-in throttle, the two-at-once check limiter, the 10-minute password window |
+| `auth.rs` | auth.js | scrypt hashes (N 16384, r 8, p 1, 64 bytes, hex salt as text: Node's hashes verify), cookies (`__Host-sm_session_<letters>` over HTTPS, `sm_session_<letters>` on plain HTTP; the letters are this server's own, and the names without them still count), setup code, sign-in throttle, the two-at-once check limiter, the 10-minute password window |
 | `accounts.rs` | accounts.js | roles (admin, viewer), TOTP and recovery codes, pending sign-ins, `viewer_may` |
 | `access.rs` | access.js | bans, two-step rules, admin only at home, the home network |
 | `client_addr.rs` | clientAddress.js | the client address (TRUST_PROXY, TRUSTED_PROXIES), ban keys, home matcher |

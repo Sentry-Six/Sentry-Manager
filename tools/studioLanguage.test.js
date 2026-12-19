@@ -40,3 +40,32 @@ test('a language a person picks is saved, and shown at the next open', async () 
   await next.initI18n();
   assert.equal(next.getCurrentLanguage(), 'fr');
 });
+
+// The newer Encoder and Viewer messages, in every language.
+const table = fs.readFileSync(path.join(__dirname, '../src/renderer/scripts/data/translations.js'), 'utf8');
+const { translations } = vm.runInNewContext(`${table.replace(/^export /gm, '')}\n({ translations });`, {});
+const page = fs.readFileSync(path.join(__dirname, '../src/renderer/scripts/features/footageConverter.js'), 'utf8');
+const codeWords = vm.runInNewContext(page.match(/const CODE_WORDS = (\[\n[\s\S]*?\n\]);/)[1], {});
+
+test('the newer messages are there in every language, with the same places to fill in', () => {
+  const groups = {
+    converter: ['autoDetail', 'errorSourceReadOnly', 'failedSourceReadOnly', ...codeWords.map(([key]) => key)],
+    clipBrowser: ['deleteConfirmDay', 'deleteFinalConfirmDay'],
+    notifications: ['someNotRead', 'shareAway', 'connectionLost', 'signedOut', 'manyFailed', 'cameraDamaged']
+  };
+  const places = text => (text.match(/\{\w+\}/g) || []).sort().join();
+  for (const [group, keys] of Object.entries(groups)) for (const key of keys) {
+    const english = translations.en.ui[group][key];
+    assert.ok(english, `en ${group}.${key}`);
+    for (const [lang, all] of Object.entries(translations)) {
+      if (lang === 'en') continue;
+      const text = all.ui[group][key];
+      assert.ok(text && text !== english, `${lang} ${group}.${key}`);
+      assert.equal(places(text), places(english), `${lang} ${group}.${key}`);
+    }
+  }
+});
+
+test('the Encoder page and the language table say the same for a failure code', () => {
+  for (const [key, words] of codeWords) assert.equal(translations.en.ui.converter[key], words, key);
+});

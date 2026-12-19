@@ -6,6 +6,7 @@ import { state, vehicle, setVehicle, vehiclePicker, loadVehicles } from '../stat
 import { go } from '../app.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
 import { missingText, CAME_LATER, laterText, KEPT_SAFE } from '/web/cleanupNotes.js';
+import { ofOneDay, leftText, crossingHtml, crossingChecked, movingText, driveGone, DRIVE_GONE, sayDriveGone, PROTECTED_HELP } from '/web/footageDays.js';
 
 /** A recording's place tag: at the saved place it started and ended at, else from one and/or to one. */
 const placeText = (r) => (r.place ? `at ${r.place}` : r.from && r.to ? `${r.from} → ${r.to}` : r.from ? `from ${r.from}` : r.to ? `to ${r.to}` : '');
@@ -51,7 +52,8 @@ const CATS = [['all', 'Everything'], ['Recent', 'Drives'], ['Sentry', 'Sentry'],
 
 // a live update waits while something is being typed or picked
 const typing = () => Boolean(document.activeElement?.matches?.('input:not([type=checkbox]), select, textarea') || document.querySelector('dialog[open]'));
-const view$ = { category: 'all', onlyProtected: false, month: null };
+// onlyProtected: '' (any), '1' or 'nostar' (protected, but no star marks it)
+const view$ = { category: 'all', onlyProtected: '', month: null };
 
 function catChips(d) {
   return Object.entries(d.byCategory || {}).map(([c, n]) => chip(plural(n, (CATEGORY[c] || CATEGORY.Other).word, (CATEGORY[c] || CATEGORY.Other).many), (CATEGORY[c] || CATEGORY.Other).tone)).join('');
@@ -150,24 +152,26 @@ async function trashDays(v, day, through) {
   const body = { day, through, category: view$.category };
   let preview;
   try {
-    preview = await api(`/api/vehicles/${enc(v.id)}/trash-days`, { body: { ...body, preview: true } });
+    preview = await api(`/api/vehicles/${enc(v.id)}/trash-days`, { body: { ...body, preview: true, crossing: true } });
   } catch (err) { return fail(err); }
-  if (!preview.recordings) {
+  if (!preview.recordings && !preview.crossing) {
     toast(preview.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : preview.arrivedLater ? CAME_LATER : preview.protected ? 'Everything there is protected, so nothing needs moving.' : 'There’s nothing to move.');
     return false;
   }
   const what = through ? `${esc(dayTitle(day))} and every day before it` : esc(dayTitle(day));
   const ok = await confirmDialog({
     title: through ? 'Clear out this day and older?' : 'Move this whole day to the Recycle Bin?',
-    body: `<p>${plural(preview.recordings, 'recording')} from ${what}${view$.category !== 'all' ? ` (${esc(CATS.find((c) => c[0] === view$.category)?.[1] || '')} only)` : ''}, ${bytes(preview.bytes)}${through && preview.days > 1 ? ` across ${plural(preview.days, 'day')}` : ''}, will move to the Recycle Bin.</p>
-      <p class="muted">You can restore it from there until you empty the Recycle Bin, or until your cleanup rule does if it is set to.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} will stay.` : ''}${preview.continuing ? ` ${plural(preview.continuing, 'recording')} that run${preview.continuing === 1 ? 's' : ''} on into the next day stay${preview.continuing === 1 ? 's' : ''}.` : ''}${laterText(preview.arrivedLater)}</p>${canWithHtml(preview.can, through)}`,
+    body: `${preview.recordings ? `<p>${plural(preview.recordings, 'recording')} from ${what}${view$.category !== 'all' ? ` (${esc(CATS.find((c) => c[0] === view$.category)?.[1] || '')} only)` : ''}, ${bytes(preview.bytes)}${through && preview.days > 1 ? ` across ${plural(preview.days, 'day')}` : ''}, will move to the Recycle Bin.</p>` : ''}${crossingHtml(preview, through, bytes)}
+      <p class="muted">You can restore it from there until you empty the Recycle Bin, or until your cleanup rule does if it is set to.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} will stay.` : ''}${preview.continuing && !preview.crossing ? ` ${plural(preview.continuing, 'recording')} that run${preview.continuing === 1 ? 's' : ''} on into the next day stay${preview.continuing === 1 ? 's' : ''}.` : ''}${laterText(preview.arrivedLater)}</p>${canWithHtml(preview.can || (!preview.recordings && preview.crossing?.can), through)}`,
     ok: 'Move to Recycle Bin', danger: through
   });
   if (!ok) return false;
   const withCan = withCanChecked();
+  const crossing = crossingChecked();
+  if (!preview.recordings && !crossing) { toast('Nothing was moved.'); return false; }
   try {
-    const out = await api(`/api/vehicles/${enc(v.id)}/trash-days`, { body: { ...body, ...(withCan ? { withCan: true } : {}) } });
-    toast(`Moving ${plural(out.recordings, 'recording')} (${bytes(out.bytes)}) to the Recycle Bin${withCan ? ', and deleting its CAN data' : ''}. Activity shows the progress.`, { kind: 'good', action: { label: 'Open Recycle Bin', run: () => go('#/bin') } });
+    const out = await api(`/api/vehicles/${enc(v.id)}/trash-days`, { body: { ...body, ...(withCan ? { withCan: true } : {}), ...(crossing ? { crossing: true } : {}) } });
+    toast(`Moving ${movingText(out, bytes)} to the Recycle Bin${withCan ? ', and deleting its CAN data' : ''}. Activity shows the progress.`, { kind: 'good', action: { label: 'Open Recycle Bin', run: () => go('#/bin') } });
     return true;
   } catch (err) { fail(err); return false; }
 }
@@ -274,7 +278,7 @@ async function renderDays(ctx, v) {
   const load = async () => {
     const q = new URLSearchParams({ category: view$.category, offset: '0', limit: String(Math.min(100, shown)) });
     // "protected only": the days that hold a protected recording, older ones than the newest 100 too
-    if (view$.onlyProtected) q.set('protected', '1');
+    if (view$.onlyProtected) q.set('protected', view$.onlyProtected);
     const data = await api(`/api/vehicles/${enc(v.id)}/days?${q}`);
     // (a server from before protected=1 sends every day)
     if (view$.onlyProtected) data.days = data.days.filter((d) => d.protected > 0);
@@ -304,7 +308,9 @@ async function renderDays(ctx, v) {
       <div id="dl-usb" hidden></div>
       <div class="toolbar"><div class="filter-chips" role="group" aria-label="Show">
         ${CATS.map(([k, label]) => `<button type="button" class="filter-chip" data-cat="${k}" aria-pressed="${view$.category === k}">${label}</button>`).join('')}
-        <button type="button" class="filter-chip" id="only-prot" aria-pressed="${view$.onlyProtected}">${icon('lock')} Protected</button></div></div>
+        <button type="button" class="filter-chip" id="only-prot" aria-pressed="${Boolean(view$.onlyProtected)}">${icon('lock')} Protected</button>
+        ${view$.onlyProtected ? `<button type="button" class="filter-chip" id="no-star" aria-pressed="${view$.onlyProtected === 'nostar'}" title="${esc(PROTECTED_HELP)}">Without a star</button>` : ''}</div></div>
+      ${driveGone(data.error) ? `<div class="note note-warn">${icon('alert')}<span>${esc(data.error)} <button class="btn btn-sm" type="button" id="drive-gone">${DRIVE_GONE.button}</button></span></div>` : ''}
       <div class="footage-layout">
         <div>${data.dates.length ? calendar(data.dates, month, null) : ''}
           <div class="card" style="margin-top:16px"><h3>Save space</h3><p class="muted small" style="margin:6px 0 12px">Convert this car’s footage to a smaller format. Every clip stays watchable.</p><a class="btn btn-soft btn-block" href="#/encoder?vehicle=${enc(v.id)}">Review conversion</a></div></div>
@@ -330,8 +336,10 @@ async function renderDays(ctx, v) {
   const wire = () => {
     view.querySelector('#vehicle-pick')?.addEventListener('change', (e) => { setVehicle(e.target.value); go(`#/footage?vehicle=${enc(e.target.value)}`); });
     view.querySelectorAll('[data-cat]').forEach((b) => { b.onclick = () => { view$.category = b.dataset.cat; refresh(); }; });
-    view.querySelector('#only-prot').onclick = () => { view$.onlyProtected = !view$.onlyProtected; refresh(); };
-    view.querySelector('#reset-filter')?.addEventListener('click', () => { view$.category = 'all'; view$.onlyProtected = false; refresh(); });
+    view.querySelector('#only-prot').onclick = () => { view$.onlyProtected = view$.onlyProtected ? '' : '1'; refresh(); };
+    view.querySelector('#no-star')?.addEventListener('click', () => { view$.onlyProtected = view$.onlyProtected === 'nostar' ? '1' : 'nostar'; refresh(); });
+    view.querySelector('#drive-gone')?.addEventListener('click', () => { sayDriveGone(v.id, api, confirmDialog).then((said) => said && toast('Looking for new footage…'), fail); });
+    view.querySelector('#reset-filter')?.addEventListener('click', () => { view$.category = 'all'; view$.onlyProtected = ''; refresh(); });
     const scan = (b) => busy(b, () => api(`/api/vehicles/${enc(v.id)}/scan`, { body: {} }).then(() => toast('Looking for new footage…'), fail));
     view.querySelector('#scan').onclick = (e) => scan(e.currentTarget);
     view.querySelector('#speed-index').onclick = (e) => followIndex(e.currentTarget, true);
@@ -383,7 +391,7 @@ async function renderDay(ctx, v, day) {
   let carFiles = null; // what Sentry USB's list says the car wrote that day
   const selected = new Set();
   const load = async () => {
-    const q = new URLSearchParams({ date: day, category: view$.category, limit: '500' });
+    const q = new URLSearchParams({ date: day, category: view$.category, limit: '500', ...(view$.onlyProtected ? { protected: view$.onlyProtected } : {}) });
     const [out, gaps] = await Promise.all([
       api(`/api/vehicles/${enc(v.id)}/recordings?${q}`),
       api(`/api/vehicles/${enc(v.id)}/archive-gaps`).catch(() => null)
@@ -404,7 +412,7 @@ async function renderDay(ctx, v, day) {
     view.innerHTML = `<div class="page">
       <a class="back-link" href="#/footage?vehicle=${enc(v.id)}">${icon('back')} All days</a>
       <div class="day-hero"><div><p class="eyebrow">${esc(v.name)}</p><h1>${esc(dayTitle(day, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }))}</h1>
-        <p class="lede muted">${plural(recs.length, 'recording')} · ${footMinutes(minutes)} of video · ${bytes(totalBytes)}${view$.category !== 'all' ? ` · ${esc(CATS.find((c) => c[0] === view$.category)?.[1])} only` : ''}</p></div>
+        <p class="lede muted">${plural(recs.length, 'recording')} · ${footMinutes(minutes)} of video · ${bytes(totalBytes)}${view$.category !== 'all' ? ` · ${esc(CATS.find((c) => c[0] === view$.category)?.[1])} only` : ''}${view$.onlyProtected === 'nostar' ? ' · protected without a star' : view$.onlyProtected ? ' · protected only' : ''}${view$.onlyProtected ? ' <button class="btn btn-ghost btn-sm" type="button" id="show-all">Show all</button>' : ''}</p></div>
         <div class="head-actions row">
           ${recs.length ? `<a class="btn btn-primary" href="#/viewer/${enc(v.id)}?day=${enc(day)}">${icon('play')} Play this day</a>` : ''}
           ${recs.length ? `<button class="btn" type="button" id="select-mode" aria-pressed="${selecting}">${icon('select')} ${selecting ? 'Done selecting' : 'Select'}</button>` : ''}
@@ -412,13 +420,14 @@ async function renderDay(ctx, v, day) {
       ${archiveNote(gap)}
       ${carFilesNote(carFiles)}
       ${recs.length ? `<div class="rec-list">${sorted.map((r) => recCard(v, r, selecting, selected.has(r.id))).join('')}</div>`
+        : view$.onlyProtected ? emptyState({ art: 'film', title: 'Nothing protected here', text: 'No recording of this day matches the Protected filter.' })
         : emptyState({ art: 'film', title: 'Nothing left on this day', text: 'It may have moved to the Recycle Bin.', action: '<a class="btn btn-soft" href="#/bin">Open Recycle Bin</a>' })}
       ${recs.length ? `<div class="card" style="margin-top:22px"><h3>Tidy up this day</h3>
         <p class="muted small" style="margin:6px 0 12px">Protected recordings always stay. Everything else goes to the Recycle Bin, where you can restore it.</p>
         <div class="row"><button class="btn" type="button" id="trash-day">${icon('trash')} Move this day to Recycle Bin</button>
         <button class="btn btn-ghost" type="button" id="trash-through">Move this day and everything older…</button></div></div>` : ''}
       ${selecting ? `<div class="selbar" role="region" aria-label="Selected recordings"><b>${selected.size} selected</b><span class="spacer"></span>
-        <button class="btn btn-sm" type="button" id="sel-all">${selected.size === recs.length ? 'Select none' : 'Select all'}</button>
+        <button class="btn btn-sm" type="button" id="sel-all">${allPicked() ? 'Select none' : 'Select all'}</button>
         <button class="btn btn-sm" type="button" id="sel-protect"${selected.size ? '' : ' disabled'}>${icon('lock')} Protect</button>
         <button class="btn btn-sm" type="button" id="sel-unprotect"${recs.some((r) => selected.has(r.id) && r.protected) ? '' : ' disabled'}>${icon('unlock')} Unprotect</button>
         <button class="btn btn-primary btn-sm" type="button" id="sel-trash"${selected.size ? '' : ' disabled'}>${icon('trash')} Move to Recycle Bin</button></div>` : ''}
@@ -431,6 +440,8 @@ async function renderDay(ctx, v, day) {
     return undefined;
   };
   const byId = (id) => recs.find((r) => r.id === id);
+  // ("Select all" never takes one that has clips of the next day too)
+  const allPicked = () => selected.size > 0 && ofOneDay(recs).list.every((r) => selected.has(r.id));
   const wire = () => {
     view.querySelector('#select-mode')?.addEventListener('click', () => { selecting = !selecting; if (!selecting) selected.clear(); draw(); });
     view.querySelectorAll('.rec-card').forEach((el) => {
@@ -449,7 +460,16 @@ async function renderDay(ctx, v, day) {
     });
     view.querySelector('#trash-day')?.addEventListener('click', (e) => busy(e.currentTarget, async () => { if (await trashDays(v, day, false)) setTimeout(refresh, 800); }));
     view.querySelector('#trash-through')?.addEventListener('click', (e) => busy(e.currentTarget, async () => { if (await trashDays(v, day, true)) setTimeout(refresh, 800); }));
-    view.querySelector('#sel-all')?.addEventListener('click', () => { if (selected.size === recs.length) selected.clear(); else recs.forEach((r) => selected.add(r.id)); draw(); });
+    view.querySelector('#show-all')?.addEventListener('click', () => { view$.onlyProtected = ''; refresh(); });
+    view.querySelector('#sel-all')?.addEventListener('click', () => {
+      if (allPicked()) selected.clear();
+      else {
+        const { list, left } = ofOneDay(recs);
+        list.forEach((r) => selected.add(r.id));
+        if (left) toast(leftText(left));
+      }
+      draw();
+    });
     view.querySelector('#sel-protect')?.addEventListener('click', (e) => busy(e.currentTarget, async () => { if (await setProtected(v, [...selected], true)) refresh(); }));
     view.querySelector('#sel-unprotect')?.addEventListener('click', (e) => busy(e.currentTarget, async () => { if (await setProtected(v, [...selected], false)) refresh(); }));
     view.querySelector('#sel-trash')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {

@@ -264,6 +264,62 @@ for (const name of ['horizon', 'flux']) {
   });
 }
 
+for (const name of ['horizon', 'flux']) {
+  test(`${name}: stopped in the middle of a clip, it goes on there by itself, and never loops on a damaged second`, async () => {
+    const p = await player(name);
+    const stop = async (at) => {
+      p.front.currentTime = at;
+      p.rear.currentTime = at;
+      await p.fail();
+      p.tick();
+      await settle();
+    };
+    p.open(1, 0, true);
+    await p.ready();
+    // one camera stops: the other leads on
+    p.front.fail();
+    p.tick();
+    assert.equal(p.st.playing, true);
+    // all of them, with the connection gone: the same second once it is back
+    p.seen.readable = false;
+    await stop(12);
+    await p.fail();
+    assert.match(p.seen.said, /connection was lost/);
+    p.seen.readable = true;
+    p.seen.back();
+    await p.ready();
+    assert.deepEqual([p.index(), p.front.currentTime, p.front.paused, p.seen.skips], [1, 12, false, 0]);
+    // further on it is tried once more, and a second stop at the same place is a damaged file
+    await stop(30);
+    await p.ready();
+    assert.deepEqual([p.front.currentTime, p.front.paused, p.seen.skips], [30, false, 0]);
+    await stop(30.4);
+    assert.equal(p.seen.skips, 1);
+    assert.match(p.seen.said, /damaged/);
+    assert.equal(p.st.playing, false);
+  });
+}
+
+test('a file of a share that is away is not called damaged, nor a lost connection', async (t) => {
+  const { fileAnswers, shareAway } = await load('web/camSync.js');
+  const old = globalThis.fetch;
+  t.after(() => { globalThis.fetch = old; });
+  const url = '/api/media?path=%2Ffootage%2Fa%20car%2Fx-front.mp4';
+  let folder = 503;
+  const asked = [];
+  globalThis.fetch = async (u, o = {}) => {
+    if (u !== '/api/studio/readDir') return { status: 403 };
+    asked.push(JSON.parse(o.body).path);
+    return { status: folder };
+  };
+  assert.deepEqual([await fileAnswers(url), shareAway(url)], [false, true]);
+  assert.deepEqual(asked, ['/footage/a car/x-front.mp4']);
+  // the share is there: the file is gone, which waiting does not bring back
+  folder = 200;
+  assert.deepEqual([await fileAnswers(url), shareAway(url)], [true, false]);
+  for (const name of Object.keys(PACKS)) assert.match(viewer(name), /shareAway\(src\) \?|away = shareAway\(src\)/, name);
+});
+
 test('the server is asked before a file is called damaged', async (t) => {
   const { fileAnswers, syncTo, pastEnd } = await load('web/camSync.js');
   const old = globalThis.fetch;

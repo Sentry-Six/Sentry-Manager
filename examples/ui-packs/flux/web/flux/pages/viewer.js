@@ -8,8 +8,8 @@ import { createScrubber, attachTimelineTip, timeAfter } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, whenBack } from '/web/camSync.js';
-import { inOrder, indexOfKey, eventsOf, wholeDay, missingText } from '/web/playlist.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack } from '/web/camSync.js';
+import { inOrder, clipOrder, indexOfKey, eventsOf, wholeDay, missingText } from '/web/playlist.js';
 import { TimeChart, C } from '../charts.js';
 import { split, seg, wireSeg, empty } from '../ui.js';
 import '/web/units.js';
@@ -46,8 +46,9 @@ function segmentsOf(detail) {
     by.get(key).files[m[2].toLowerCase()] = f.path;
     by.get(key).bytes[m[2].toLowerCase()] = f.size;
     by.get(key).codecs[m[2].toLowerCase()] = f.codec || null;
+    if (f.clockBack) by.get(key).clockBack = true;
   }
-  return [...by.values()].sort((a, b) => a.key.localeCompare(b.key));
+  return [...by.values()].sort(clipOrder);
 }
 
 export default {
@@ -197,7 +198,7 @@ export default {
     const ahead = clipAhead();
     const xp = createExportPanel({
       vehicleId: () => v.id,
-      clips: () => st.segs.map((s) => ({ key: s.key, files: s.files, len: durOf(s), cat: s.category })),
+      clips: () => st.segs.map((s) => ({ key: s.key, files: s.files, len: durOf(s), cat: s.category, clockBack: s.clockBack })),
       position: () => ({ index: st.idx, t: master()?.currentTime || 0 }),
       units: () => (st.units === 'mph' ? 'mph' : 'kmh'),
       toast
@@ -480,7 +481,8 @@ export default {
         if (!readable) {
           setPlaying(false);
           loadTelemetry(s);
-          msg('The connection was lost: the server could not send this clip. It opens by itself when the connection is back.');
+          msg(shareAway(src) ? 'The footage share is away: the server cannot reach it right now. This clip opens by itself when the share is back.'
+            : 'The connection was lost: the server could not send this clip. It opens by itself when the connection is back.');
           waitBack = whenBack(src, () => { if (seq === loadSeq && alive) loadSeg(i, here(), autoplay && pauses === pausedBefore); });
           return;
         }
@@ -521,7 +523,27 @@ export default {
       await readyTogether(activeVideos());
       if (seq !== loadSeq || !alive || pauses !== pausedBefore) return;
       ahead.clear();
-      play();
+      if (master().error) stoppedMidway(master()); else play();
+    }
+
+    // Every camera stopped in the middle of the clip: it is opened again at that second, and waits
+    // there while the connection or the share is away. Stopped there once more with the file
+    // readable, it is damaged from there on: the next clip, never the same second over and over.
+    let stoppedAt = null;
+    async function stoppedMidway(m) {
+      const s = st.segs[st.idx];
+      const at = m.currentTime || 0;
+      const again = stoppedAt?.s === s && Math.abs(at - stoppedAt.at) < 1;
+      const [seq, paused] = [loadSeq, pauses];
+      setPlaying(false);
+      if (again && await fileAnswers(m.dataset.src)) {
+        if (seq !== loadSeq || !alive || pauses !== paused) return;
+        if (!skip(s, 'the file is damaged from there on.')) msg('This clip can\'t be played further: the file is damaged from here on.');
+        return;
+      }
+      if (seq !== loadSeq || !alive || pauses !== paused) return;
+      stoppedAt = { s, at };
+      loadSeg(st.idx, at, true);
     }
 
     function setPlaying(on) {
@@ -587,6 +609,7 @@ export default {
       if (!alive) return;
       const m = master();
       if (m && st.playing) {
+        if (m.error) { stoppedMidway(m); return; } // (every camera: another one leads while it plays)
         // keep the other cameras within a frame or two of the master
         for (const x of activeVideos()) {
           if (x === m || x.seeking || x.readyState < 2 || x.error) continue;

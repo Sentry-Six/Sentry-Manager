@@ -204,7 +204,7 @@ async function script(server, password, clip) {
   {
     const other = await fresh();
     const res = await other.request('POST', '/api/auth/logout', { body: {} });
-    note('POST /api/auth/logout', 'logout', { ...snap(res), cookie: [].concat(res.headers['set-cookie'] || []).map((x) => x.replace(/=[^;]*/, '=<value>')) });
+    note('POST /api/auth/logout', 'logout', { ...snap(res), cookie: [].concat(res.headers['set-cookie'] || []).map((x) => x.replace(/^([^=;]*sm_session)[^=;]*=[^;]*/, '$1=<value>')) });
     note('POST /api/auth/logout', 'after', snap(await other.request('GET', '/api/auth/me')));
     note('POST /api/auth/logout', 'others stay', (await c.request('GET', '/api/auth/me')).status);
   }

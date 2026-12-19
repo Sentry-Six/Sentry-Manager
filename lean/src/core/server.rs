@@ -477,7 +477,7 @@ async fn handle(state: Arc<AppState>, req: Request<Body>, conn: ConnInfo) -> Res
         return r;
     }
     if user.is_none() && !public_static {
-        let pending = super::auth::parse_cookies(&cookie_header).get("sm_pending").cloned().filter(|t| (20..=80).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+        let pending = super::auth::parse_cookies(&cookie_header).get(&state.auth.pending_cookie_name()).cloned().filter(|t| (20..=80).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
         let to = if state.accounts.pending_user(pending.as_deref()).is_some() { "/login/code" } else { "/login" };
         let search = raw_query.as_ref().filter(|q| !q.is_empty()).map(|q| format!("?{q}")).unwrap_or_default();
         let next = if p == "/" { String::new() } else { format!("?next={}", encode_uri_component(&format!("{p}{search}"))) };

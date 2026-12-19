@@ -293,6 +293,8 @@ pub struct AutoOptions {
     pub is_busy: Arc<dyn Fn() -> bool + Send + Sync>,
     /// what is_busy is about, for status.blocked: { why: 'benchmark' } or { why: 'busy', sourceRoot, state }
     pub busy_with: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+    /// a benchmark runs (this server's or a helper server's): no job is resumed meanwhile
+    pub benchmarking: Arc<dyn Fn() -> bool + Send + Sync>,
     pub tick_ms: u64,
     /// false: no ticks of its own (tests call tick; configure ticks before it answers)
     pub timer: bool,
@@ -311,6 +313,8 @@ pub struct AutoOptions {
     pub moved_folders: Option<MovedFolders>,
     /// whether a clip is H.265 or AV1 already (None: not known now)
     pub already_converted: Arc<dyn Fn(&Value) -> Option<bool> + Send + Sync>,
+    /// (config, clip): its copy in the separate folder was made from another file than the original is now
+    pub copy_outdated: Option<Arc<dyn Fn(&Value, &Value) -> bool + Send + Sync>>,
 }
 
 pub type MovedFolders = Arc<dyn Fn(&dyn Fn(&str, &str) -> bool) + Send + Sync>;
@@ -338,6 +342,7 @@ impl AutoOptions {
             }),
             is_busy: Arc::new(|| false),
             busy_with: None,
+            benchmarking: Arc::new(|| false),
             tick_ms: 30_000,
             timer: true,
             on_change: None,
@@ -348,6 +353,7 @@ impl AutoOptions {
             read_only: None,
             moved_folders: None,
             already_converted: Arc::new(already_converted),
+            copy_outdated: None,
         }
     }
 }
@@ -372,8 +378,8 @@ struct Inner {
     indexes: std::collections::HashMap<String, Index>,
     /// jobs the owner resumed outside the hours: left running until the hours start again
     let_run: Vec<String>,
-    /// automatic jobs the owner paused (the pause may still wait for the clips in hand): only
-    /// they resume them
+    /// jobs the owner paused (the pause may still wait for the clips in hand): only they resume
+    /// them, also after a restart
     owner_paused: Vec<String>,
     /// the vehicles whose automatic job the owner cancelled, until the clips there then are
     /// put aside (Index::stopped)
@@ -579,6 +585,7 @@ impl Auto {
     /// Whether the index of `key` settles this clip. One given up because its folder could not
     /// be written is tried again once it can be.
     fn known(&self, key: &str, d: &Value, config: &Value) -> bool {
+        let mut listed = false;
         let refused = {
             let s = self.lock();
             let Some(ix) = s.indexes.get(key) else { return false };
@@ -586,11 +593,19 @@ impl Auto {
                 return false;
             }
             let rel = d["relativePath"].as_str().unwrap_or("");
+            listed |= ix.files.contains_key(rel) && !ix.stopped.contains_key(rel);
             let why = if ix.files.contains_key(rel) { None } else { ix.gave_up.get(rel).and_then(|g| g.get(3)).and_then(Value::as_str) };
             why == Some(READ_ONLY_RESULT)
         };
         // (looked at outside the lock: it may be on a share)
+        if listed && self.outdated(config, d) {
+            return false;
+        }
         !refused || Self::folder_refuses(d)
+    }
+
+    fn outdated(&self, config: &Value, d: &Value) -> bool {
+        config["outputMode"] == "separate" && self.o.copy_outdated.as_ref().is_some_and(|f| f(config, d))
     }
 
     /// The clip's folder may not be written by this server now.
@@ -661,7 +676,7 @@ impl Auto {
                 }
                 return true;
             }
-            if Self::destination_exists(config, &d) {
+            if Self::destination_exists(config, &d) && !self.outdated(config, &d) {
                 if let Some(ix) = self.lock().indexes.get_mut(&key) {
                     Self::remember(ix, d["relativePath"].as_str().unwrap_or(""), d["sourceBytes"].clone(), d["mtimeMs"].clone());
                 }
@@ -778,6 +793,9 @@ impl Auto {
             if !s.let_run.is_empty() {
                 body["ownerResumedJobIds"] = json!(s.let_run);
             }
+            if !s.owner_paused.is_empty() {
+                body["ownerPausedJobIds"] = json!(s.owner_paused);
+            }
             if !s.owner_cancelled.is_empty() {
                 body["ownerCancelled"] = json!(s.owner_cancelled);
             }
@@ -787,14 +805,31 @@ impl Auto {
     }
 
     fn resume_job(&self, id: &str) -> Result<(), String> {
-        match self.o.service.resume(id) {
-            Ok(_) => Ok(()),
+        match self.resume_unless_owners(id) {
+            Ok(()) => Ok(()),
             Err(e) if e.is("JOB_NOT_PAUSED") => Ok(()),
             Err(e) => Err(code_of(&e)),
         }
     }
 
-    fn follow_active_jobs(&self, inside: bool) -> Result<(), String> {
+    fn is_owner_paused(&self, id: &str) -> bool {
+        self.lock().owner_paused.iter().any(|x| x == id)
+    }
+
+    /// Resume a job automatic conversion held. One the owner paused stays paused, also when they
+    /// press Pause while this resumes it.
+    fn resume_unless_owners(&self, id: &str) -> Result<(), super::service::Fail> {
+        if self.is_owner_paused(id) {
+            return Ok(());
+        }
+        self.o.service.resume(id)?;
+        if self.is_owner_paused(id) {
+            self.o.service.pause(id)?;
+        }
+        Ok(())
+    }
+
+    fn follow_active_jobs(&self, inside: bool, benchmarking: bool) -> Result<(), String> {
         let entries: Vec<(String, Value)> = self.lock().status["active"].as_object().cloned().unwrap_or_default().into_iter().collect();
         for (root, mut entry) in entries {
             let id = entry["jobId"].as_str().unwrap_or("").to_string();
@@ -829,7 +864,7 @@ impl Auto {
             };
             // (its vehicle's automatic conversion was turned off: no plan gives it devices again,
             // so the job goes on with those it has and ends)
-            if !listed && entry["pausedForDevices"] == true && (inside || !enabled) {
+            if !listed && entry["pausedForDevices"] == true && (inside || !enabled) && !benchmarking {
                 if entry["pausedForWindow"] != true && self.resume_job(&id).is_err() {
                     continue;
                 }
@@ -859,7 +894,7 @@ impl Auto {
                     self.save_state();
                     self.changed();
                 }
-            } else if inside && paused_window {
+            } else if inside && paused_window && !benchmarking {
                 // (first resumed, then no longer held: one that fails is tried again at the next tick)
                 if entry["pausedForDevices"] != true {
                     if let Err(e) = self.resume_job(&id) {
@@ -896,7 +931,7 @@ impl Auto {
         self.o.service.get(id).is_ok_and(|j| !j.is_null() && !terminal(&j["state"]))
     }
 
-    fn hold_manual_jobs(&self, inside: bool) {
+    fn hold_manual_jobs(&self, inside: bool, benchmarking: bool) {
         let (active, held, handled) = {
             let s = self.lock();
             (!s.settings["window"].is_null() && s.settings["holdManual"] == true, s.status["heldManual"].clone(), s.status["handledManual"].clone())
@@ -904,11 +939,12 @@ impl Auto {
         let ids = |v: &Value| v.as_array().cloned().unwrap_or_default().into_iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>();
         let (held, handled) = (ids(&held), ids(&handled));
         if inside || !active {
-            if held.is_empty() && handled.is_empty() {
+            // (a benchmark runs: they resume once it is done)
+            if (held.is_empty() && handled.is_empty()) || benchmarking {
                 return;
             }
             // (one whose resume fails stays held, and is tried again at the next tick)
-            let kept: Vec<String> = held.iter().filter(|id| self.o.service.resume(id).is_err_and(|e| !e.is("JOB_NOT_PAUSED") && self.still_paused(id))).cloned().collect();
+            let kept: Vec<String> = held.iter().filter(|id| self.resume_unless_owners(id).is_err_and(|e| !e.is("JOB_NOT_PAUSED") && self.still_paused(id))).cloned().collect();
             if !kept.is_empty() && kept == held && kept == handled {
                 return;
             }
@@ -935,6 +971,7 @@ impl Auto {
         // (one still running has its pause pending, until the clips in hand are done: it stays held.
         // Only its end, or the owner's Resume (owner_resumed), takes it off the list)
         let ended: Vec<&str> = jobs.iter().filter(|j| terminal(&j["state"])).filter_map(|j| j["id"].as_str()).collect();
+        self.lock().owner_paused.retain(|id| !ended.contains(&id.as_str()));
         let mut held: Vec<String> = held;
         let before = held.len();
         held.retain(|id| !ended.contains(&id.as_str()));
@@ -949,7 +986,8 @@ impl Auto {
                 continue;
             }
             let id = job["id"].as_str().unwrap_or("").to_string();
-            if handled.contains(&id) {
+            // (a pause of the owner's that waits for the clips in hand is theirs, not one for the hours)
+            if handled.contains(&id) || self.is_owner_paused(&id) {
                 continue;
             }
             if self.o.service.pause(&id).is_ok() {
@@ -961,6 +999,8 @@ impl Auto {
         if changed {
             {
                 let mut s = self.lock();
+                // (not one the owner paused meanwhile)
+                held.retain(|id| !s.owner_paused.contains(id));
                 s.status["heldManual"] = json!(held);
                 s.status["handledManual"] = json!(handled);
             }
@@ -1377,8 +1417,9 @@ impl Auto {
                 self.save_state();
             }
         }
-        self.hold_manual_jobs(inside);
-        self.follow_active_jobs(inside)?;
+        let benchmarking = (self.o.benchmarking)();
+        self.hold_manual_jobs(inside, benchmarking);
+        self.follow_active_jobs(inside, benchmarking)?;
         if self.lock().settings["enabled"] != true {
             self.set_blocked(None);
             return Ok(());
@@ -1505,9 +1546,17 @@ impl Auto {
             self.load_index(c);
         }
         let mut parked: Vec<Value> = vec![];
+        // the jobs whose pause was still waiting for the clips in hand: a power cut lost it
+        let mut lost: Vec<String> = vec![];
+        let st = self.read_json(STATE_FILE).unwrap_or(Value::Null);
+        let of_owner = st["ownerPausedJobIds"].as_array().cloned().unwrap_or_default();
         if let Ok(jobs) = self.o.service.list_summaries() {
-            parked = jobs.iter().filter(|j| j["config"]["autoConvert"] != true && j["state"] == "paused" && !super::jobstore::normalize::truthy(&j["recovery"])).map(|j| j["id"].clone()).collect();
-            let st = self.read_json(STATE_FILE).unwrap_or(Value::Null);
+            let at_rest = |j: &Value| j["state"] == "paused" && !super::jobstore::normalize::truthy(&j["recovery"]);
+            parked = jobs.iter().filter(|j| j["config"]["autoConvert"] != true && at_rest(j)).map(|j| j["id"].clone()).collect();
+            let going = |j: &&Value| !terminal(&j["state"]) && j["id"].is_string();
+            self.lock().owner_paused = jobs.iter().filter(going).filter(|j| of_owner.contains(&j["id"])).filter_map(|j| j["id"].as_str().map(str::to_string)).collect();
+            let held = [&st["ownerPausedJobIds"], &st["pausedForDevicesJobIds"], &st["heldManual"]];
+            lost = jobs.iter().filter(going).filter(|j| !at_rest(j) && held.iter().any(|l| l.as_array().is_some_and(|l| l.contains(&j["id"])))).filter_map(|j| j["id"].as_str().map(str::to_string)).collect();
             let mut paused: Vec<Value> = st["pausedForWindowJobIds"].as_array().cloned().unwrap_or_default();
             if super::jobstore::normalize::truthy(&st["pausedForWindowJobId"]) {
                 paused.push(st["pausedForWindowJobId"].clone());
@@ -1518,7 +1567,7 @@ impl Auto {
                     continue;
                 }
                 self.load_index(&running["config"]);
-                let is_paused = running["state"] == "paused";
+                let is_paused = running["state"] == "paused" && !of_owner.contains(&running["id"]);
                 let root = running["config"]["sourceRoot"].as_str().unwrap().to_string();
                 self.lock().status["active"][&root] = json!({
                     "jobId": running["id"], "lanes": running["config"].get("lanes").cloned().unwrap_or(Value::Null),
@@ -1528,7 +1577,10 @@ impl Auto {
             }
             self.changed();
         }
-        let st = self.read_json(STATE_FILE).unwrap_or(Value::Null);
+        // (asked again here, before the jobs go on and before the owner can press Resume)
+        for id in &lost {
+            let _ = self.o.service.pause(id);
+        }
         let ids = |v: &Value| v.as_array().cloned().unwrap_or_default().into_iter().filter(Value::is_string).take(64).collect::<Vec<_>>();
         {
             let mut s = self.lock();
@@ -1552,7 +1604,7 @@ impl Auto {
             // held again, so it resumes when the hours start)
             let mut held = s.status["heldManual"].as_array().cloned().unwrap_or_default();
             for id in s.status["handledManual"].as_array().into_iter().flatten() {
-                if parked.contains(id) && !held.contains(id) && !s.let_run.iter().any(|x| id == x.as_str()) {
+                if parked.contains(id) && !held.contains(id) && !of_owner.contains(id) && !s.let_run.iter().any(|x| id == x.as_str()) {
                     held.push(id.clone());
                 }
             }
@@ -1664,16 +1716,43 @@ impl Auto {
         Ok(self.get_state())
     }
 
-    /// An automatic job the owner paused: it is theirs to resume, also when it was paused because
-    /// its devices were away, or goes on with the clips in hand while they go away.
+    /// The owner pauses a job (said before the job service does it, so nothing here resumes it
+    /// meanwhile). True: noted now (pause_refused takes it back).
+    pub fn owner_pauses(&self, id: &str) -> bool {
+        let mut s = self.lock();
+        if s.owner_paused.iter().any(|x| x == id) {
+            return false;
+        }
+        s.owner_paused.push(id.to_string());
+        true
+    }
+
+    /// The Pause that owner_pauses noted did not work.
+    pub fn pause_refused(&self, id: &str) {
+        self.lock().owner_paused.retain(|x| x != id);
+    }
+
+    /// The owner starts a finished job's failed clips again: a Pause from before its end is over.
+    pub fn forget_pause(&self, id: &str) {
+        if self.is_owner_paused(id) {
+            self.pause_refused(id);
+            self.save_state();
+        }
+    }
+
+    /// A job the owner paused: it is theirs to resume, also when it was held for the hours or
+    /// because its devices were away, or goes on with the clips in hand while those end.
     pub fn owner_paused(&self, id: &str) {
+        self.owner_pauses(id);
         {
             let mut s = self.lock();
-            let Some(root) = s.status["active"].as_object().and_then(|m| m.iter().find(|(_, e)| e["jobId"] == id).map(|(r, _)| r.clone())) else { return };
-            if !s.owner_paused.iter().any(|x| x == id) {
-                s.owner_paused.push(id.to_string());
+            if let Some(root) = Self::root_of(&s, id) {
+                s.status["active"][root.as_str()]["pausedForDevices"] = json!(false);
+                s.status["active"][root.as_str()]["pausedForWindow"] = json!(false);
             }
-            s.status["active"][root.as_str()]["pausedForDevices"] = json!(false);
+            let held: Vec<Value> = s.status["heldManual"].as_array().into_iter().flatten().filter(|x| *x != id).cloned().collect();
+            s.status["heldManual"] = Value::Array(held);
+            s.let_run.retain(|x| x != id);
         }
         self.save_state();
         self.changed();
@@ -1718,6 +1797,7 @@ impl Auto {
         let inside = !held_back && self.inside_window_at((self.o.now)());
         let automatic = {
             let mut s = self.lock();
+            let theirs = s.owner_paused.iter().any(|x| x == id);
             s.owner_paused.retain(|x| x != id);
             let list = s.status["heldManual"].as_array().cloned().unwrap_or_default();
             let held = list.iter().any(|x| x == id);
@@ -1727,11 +1807,19 @@ impl Auto {
             } else if let Some(r) = &root {
                 s.status["active"][r.as_str()]["pausedForWindow"] = json!(false);
             } else if inside {
+                drop(s);
+                if theirs {
+                    self.save_state();
+                }
                 return;
             } else if Self::root_of(&s, id).is_none() {
                 // (one of their own jobs, paused by them before the hours ended: not held now)
                 let mut handled = s.status["handledManual"].as_array().cloned().unwrap_or_default();
                 if s.settings["holdManual"] != true || handled.iter().any(|x| x == id) {
+                    drop(s);
+                    if theirs {
+                        self.save_state();
+                    }
                     return;
                 }
                 handled.push(json!(id));

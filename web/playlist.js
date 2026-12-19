@@ -45,15 +45,26 @@ const TWIN_MS = 2000;
 /** A clip's recording: its id, or a recording with one. */
 const recOf = (c) => c.rec?.id ?? c.rec;
 
+/**
+ * The order clips were recorded in, by key (or ts). The night the clocks go back an hour's names
+ * come twice: the clips from after the change (clockBack, told by the server from the files' own
+ * times) follow all of that day's from before it.
+ */
+export function clipOrder(a, b) {
+  const [x, y] = [a, b].map((c) => String(c.key ?? c.ts ?? ''));
+  if (Boolean(a.clockBack) !== Boolean(b.clockBack) && x.slice(0, 10) === y.slice(0, 10)) return a.clockBack ? 1 : -1;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
 /** Whether b holds copies of a's minute: started with it, and no recording is in both (its own clips are never copies). */
 function twins(a, b) {
-  if (!(Math.abs(b[0].at - a[0].at) <= TWIN_MS)) return false;
+  if (!(Math.abs(b[0].at - a[0].at) <= TWIN_MS) || Boolean(a[0].clockBack) !== Boolean(b[0].clockBack)) return false;
   const recs = new Set(a.map(recOf));
   return !recs.has(undefined) && b.every((c) => recOf(c) !== undefined && !recs.has(recOf(c)));
 }
 
 /**
- * clips ({ key, at, rec, files or cams, bytes?, eventAt? }) in the order they
+ * clips ({ key, at, rec, files or cams, bytes?, eventAt?, clockBack? }) in the order they
  * were recorded, each minute once. Two copies of a minute make one clip: the
  * video (and the start) of the better copy, and the recording (its name, kind
  * and event) of the copy with an event, with every event in that minute in
@@ -61,9 +72,12 @@ function twins(a, b) {
  */
 export function inOrder(clips) {
   const by = new Map();
-  for (const c of clips) by.set(c.key, [...(by.get(c.key) || []), c]);
+  for (const c of clips) {
+    const k = `${c.key}${c.clockBack ? ' again' : ''}`;
+    by.set(k, [...(by.get(k) || []), c]);
+  }
   const groups = [];
-  for (const copies of [...by.values()].sort((a, b) => (a[0].key < b[0].key ? -1 : 1))) {
+  for (const copies of [...by.values()].sort((a, b) => clipOrder(a[0], b[0]))) {
     const last = groups[groups.length - 1];
     if (last && twins(last, copies)) last.push(...copies);
     else groups.push([...copies]);
@@ -83,7 +97,7 @@ export function inOrder(clips) {
     }
     return clip;
   });
-  return out.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return out.sort(clipOrder);
 }
 
 /** Where the clip named key is in the playlist, also by the name of a copy that is not played; -1 when it is not there. */

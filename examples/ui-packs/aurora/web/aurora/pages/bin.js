@@ -2,6 +2,7 @@
 
 import { $, esc, icon, api, state, bytes, plural, whenFull, toast, confirmDialog, empty, loadVehicles, store } from '../core.js';
 import { readBinNote, KEPT_SAFE } from '/web/cleanupNotes.js';
+import { movedWhen, filesElsewhere, offTheList } from '/web/footageDays.js';
 
 export default {
   title: 'Recycle Bin',
@@ -34,7 +35,7 @@ export default {
       $('#b-empty', actions).disabled = !items.length;
       ctx.sub(items.length ? `${plural(items.length, 'item')} · ${bytes(total)}` : '');
       body.innerHTML = `<p class="note ${note.auto ? 'warn' : 'ok'}" style="margin-bottom:18px">${icon('shield', 'ico-sm')} ${esc(note.text)}</p>
-        ${items.length ? items.map((i) => `<div class="bin-item" data-item="${esc(i.id)}"><div><b>${esc(i.label)}</b><br><span class="muted small">${plural(i.files?.length || 0, 'file')} · ${bytes(i.bytes)} · moved ${esc(whenFull(i.trashedAt))} by ${i.reason === 'policy' ? 'a policy' : 'you'}${scope === 'all' && name(i.vehicleId) ? ` · ${esc(name(i.vehicleId))}` : ''}${(i.files || []).some((f) => f.conflict) ? ' · some files could not be restored (name taken)' : ''}</span></div>
+        ${items.length ? items.map((i) => `<div class="bin-item" data-item="${esc(i.id)}"><div><b>${esc(i.label)}</b><br><span class="muted small">${plural(i.files?.length || 0, 'file')} · ${bytes(i.bytes)} · moved ${esc(movedWhen(i, whenFull))} by ${i.reason === 'policy' ? 'a policy' : 'you'}${scope === 'all' && name(i.vehicleId) ? ` · ${esc(name(i.vehicleId))}` : ''}${(i.files || []).some((f) => f.conflict) ? ' · some files could not be restored (name taken)' : ''}</span></div>
           <div class="row"><button class="btn sm" type="button" data-restore>${icon('refresh')} Restore</button><button class="btn sm danger" type="button" data-delete>Delete forever</button></div></div>`).join('')
           : empty('The Recycle Bin is empty', 'Recordings you move here, or that a policy moves, wait here until you restore or delete them.')}`;
     }
@@ -82,7 +83,10 @@ export default {
         try {
           await api(`/api/bin/${encodeURIComponent(item.id)}/delete`, { body: { confirm: true } });
           toast('Deleted.');
-        } catch (err) { toast(err.message, 'bad'); }
+        } catch (err) {
+          if (!filesElsewhere(err)) toast(err.message, 'bad');
+          else await offTheList(item.id, esc(item.label), api, confirmDialog).then((off) => off && toast('Removed from the list.'), (x) => toast(x.message, 'bad'));
+        }
       } else return;
       await loadVehicles().catch(() => {});
       load();

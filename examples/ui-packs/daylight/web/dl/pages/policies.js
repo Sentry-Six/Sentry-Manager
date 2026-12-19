@@ -3,7 +3,7 @@
 // Per car (Encoding per vehicle) is its sub-tab (Cleanup rules | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
-import { emptyLine, ranText, BIN_WAITS } from '/web/cleanupNotes.js';
+import { emptyLine, firstRunText, ranText, BIN_WAITS } from '/web/cleanupNotes.js';
 import * as perCar from './vehicles.js';
 import { api, esc, enc, icon, bytes, plural, when, emptyState, confirmDialog, toast, fail, busy, CATEGORY } from '../core.js';
 import { vehicle, setVehicle, vehiclePicker } from '../state.js';
@@ -38,7 +38,7 @@ async function renderRetention(ctx) {
           <label class="field"><span>Empty the Recycle Bin after</span><input class="input" type="number" inputmode="numeric" min="1" max="365" name="binDays" value="${esc(policy.binDays ?? '')}" placeholder="Never"><span class="hint">Days in the bin before it is deleted for good. Empty: only when you empty it.</span></label>
           <label class="field"><span>Keep the footage under</span><input class="input" type="number" inputmode="decimal" min="1" step="any" name="maxGB" value="${esc(policy.maxGB ?? '')}" placeholder="No limit"><span class="hint">GB. Past it, the oldest recordings move to the Recycle Bin (protected ones stay).</span></label></div>
         <div class="note ${preview.recordings || preview.known === false ? 'note-warn' : 'note-good'}">${icon(preview.recordings || preview.known === false ? 'info' : 'checkCircle')}<span>${preview.recordings ? `With these rules, the next run moves <b>${plural(preview.recordings, 'recording')}</b> (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage couldn’t be read yet, so we don’t know what would move.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these rules, nothing would be moved right now.'}
-          ${policy.lastTryAt && policy.lastResult?.error ? `<br><span class="small">The last try, ${esc(when(policy.lastTryAt))}, did not run: ${esc(policy.lastResult.error)}</span>` : policy.lastRunAt ? `<br><span class="muted small">Last run ${esc(when(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} kept`}.${policy.lastResult?.binWaits ? BIN_WAITS : ''}</span>` : policy.lastResult?.error ? `<br><span class="small">The last try did not run: ${esc(policy.lastResult.error)}</span>` : ''}</span></div>
+          ${policy.lastTryAt && policy.lastResult?.error ? `<br><span class="small">The last try, ${esc(when(policy.lastTryAt))}, did not run: ${esc(policy.lastResult.error)}</span>` : policy.lastRunAt ? `<br><span class="muted small">Last run ${esc(when(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} kept`}.${policy.lastResult?.binWaits ? BIN_WAITS : ''}</span>` : policy.lastResult?.error ? `<br><span class="small">The last try did not run: ${esc(policy.lastResult.error)}</span>` : firstRunText(policy) ? `<br><span class="muted small">${esc(firstRunText(policy))}</span>` : ''}</span></div>
         <div class="row"><button class="btn btn-primary" type="submit">Save rules</button><button class="btn" type="button" id="run">${icon('play')} Run now</button></div>
       </form></div>`;
     wire();

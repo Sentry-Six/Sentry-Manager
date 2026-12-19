@@ -2,6 +2,7 @@
 // by whoever listens; full snapshots and progress-only updates merge here.
 
 import { invoke, CLIENT_ID } from './core.js';
+import { errorWords } from '/web/clipFailure.js';
 
 export const ACTIVE = new Set(['discovering', 'waiting', 'staging', 'encoding', 'writing-telemetry', 'verifying', 'copying', 'replacing', 'paused', 'paused_network']);
 export const PAUSED = new Set(['paused', 'paused_network']);
@@ -43,7 +44,7 @@ const ERRORS = {
 };
 export function explain(err) {
   if (err?.code === 'DEVICE_UNSUPPORTED' && err.details?.device) return `${err.details.device} can’t encode ${CODEC[err.details.codec] || err.details.codec}. Set it to 0 or pick another codec.`;
-  return ERRORS[err?.code] || (typeof err?.code === 'string' && /\s/.test(err.code) ? err.code : err?.code ? `The converter said: ${String(err.code).toLowerCase().replace(/_/g, ' ')}.` : 'Something went wrong.');
+  return ERRORS[err?.code] || errorWords(err?.code);
 }
 
 /** Counts of a snapshot, whether its item list is complete or trimmed. */

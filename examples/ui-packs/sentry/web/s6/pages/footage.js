@@ -16,6 +16,7 @@ import {
 import { createSelection, longPress, changeScope } from '../selection.js';
 import { open as datepicker } from './datepicker.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
+import { ofOneDay, leftText, crossingHtml, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
 const RUNS_ON =
   'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.';
 /** The day a recording's last clip is of (its own day when the end is not known). */
@@ -69,6 +70,7 @@ async function renderPage(el, ctx) {
   if (!f) {
     f = {
       category: 'all',
+      prot: '',
       from: '',
       to: '',
       offset: 0,
@@ -98,6 +100,7 @@ async function renderPage(el, ctx) {
   const params = (extra) =>
     new URLSearchParams({
       category: f.category,
+      ...(f.prot ? { protected: f.prot } : {}),
       ...(f.from ? { from: f.from } : {}),
       ...(f.to ? { to: f.to } : {}),
       ...extra,
@@ -106,6 +109,12 @@ async function renderPage(el, ctx) {
     const generation = f.selection.generation();
     const rows = await load();
     if (valid() && generation === f.selection.generation()) f.selection.add(rows.map((r) => r.id));
+  }
+  // "Select this day" never takes a recording that has clips of the next day too
+  async function oneDay(day) {
+    const { list, left } = ofOneDay(await records(day));
+    if (left && valid()) toast(leftText(left));
+    return list;
   }
   async function allRecords(extra = {}) {
     const all = [],
@@ -131,7 +140,7 @@ async function renderPage(el, ctx) {
   const cancelAction = () => pendingAction?.abort();
   const unsubscribeSelection = f.selection.subscribe(cancelAction);
   const scopeToken = () =>
-    JSON.stringify([current()?.id, f.category, f.from, f.to, f.selection.generation()]);
+    JSON.stringify([current()?.id, f.category, f.prot, f.from, f.to, f.selection.generation()]);
   // moving: to the Recycle Bin, where a recording that runs past midnight goes by its last day
   // (as the server's trash-days); how many stay for that is `continuing`, and `later` how many came after that day
   async function targets(ids, day, through, explicit, moving = false) {
@@ -194,20 +203,31 @@ async function renderPage(el, ctx) {
   async function move(ids, day, through = false, explicit = false) {
     const flow = await targets(ids, day, through, explicit || !!day, true);
     if (!flow?.active()) return;
-    if (!flow.ids.length) {
+    // the day's minutes in drives that run past midnight: counted by the server, moved only when
+    // ticked (not with a filter that shows only some recordings of the days asked for)
+    const ofDay = { day, through, category: f.category, crossing: 'only' };
+    const crossing =
+      day && !f.prot && !f.from && !f.to
+        ? (await api(base + '/trash-days', { body: { ...ofDay, preview: true }, signal: flow.signal })).crossing
+        : null;
+    if (!flow.active()) return;
+    if (!flow.ids.length && !crossing) {
       if (flow.continuing) toast(RUNS_ON);
       else if (flow.later) toast(CAME_LATER);
       return;
     }
     const body = { ids: flow.ids };
-    const preview = await api(base + '/trash-preview', {
-      body,
-      signal: flow.signal,
-    });
+    const preview = flow.ids.length
+      ? await api(base + '/trash-preview', {
+          body,
+          signal: flow.signal,
+        })
+      : { recordings: 0, can: null };
     if (!flow.active()) return;
-    let withCan = false;
-    const can = preview.can;
-    if (!preview.recordings) {
+    let withCan = false,
+      withCrossing = false;
+    const can = preview.recordings ? preview.can : null;
+    if (!preview.recordings && !crossing) {
       toast(
         flow.continuing
           ? RUNS_ON
@@ -219,24 +239,33 @@ async function renderPage(el, ctx) {
     }
     const yes = await confirmDialog({
       title: through ? 'Move this day and older?' : 'Move to Recycle Bin?',
-      body: `<p>${plural(flow.ids.length, 'selected recording')} submitted; ${plural(preview.recordings, 'recording')} move to the Recycle Bin. Protected recordings stay.${flow.continuing ? ` ${plural(flow.continuing, 'recording')} that run${flow.continuing === 1 ? 's' : ''} on into the next day stay${flow.continuing === 1 ? 's' : ''}.` : ''}${laterText(flow.later)} You can restore the footage until you empty the bin, or until your cleanup rule does if it is set to.</p>${can ? `<label><input type="checkbox" name="withCan" ${can.skip ? 'disabled' : ''}> Also delete its CAN data (${Number(can.logs || 0).toLocaleString()} logs)</label><p class="danger">${can.skip ? esc(can.skip) : 'CAN data is permanently deleted now. It does not come back if you restore the footage.'}</p>` : ''}`,
+      body: `<p>${preview.recordings ? `${plural(flow.ids.length, 'selected recording')} submitted; ${plural(preview.recordings, 'recording')} move to the Recycle Bin. ` : ''}Protected recordings stay.${flow.continuing && !crossing ? ` ${plural(flow.continuing, 'recording')} that run${flow.continuing === 1 ? 's' : ''} on into the next day stay${flow.continuing === 1 ? 's' : ''}.` : ''}${laterText(flow.later)} You can restore the footage until you empty the bin, or until your cleanup rule does if it is set to.</p>${crossingHtml({ recordings: preview.recordings, crossing: crossing && { ...crossing, can: null } }, through, size)}${can ? `<label><input type="checkbox" name="withCan" ${can.skip ? 'disabled' : ''}> Also delete its CAN data (${Number(can.logs || 0).toLocaleString()} logs)</label><p class="danger">${can.skip ? esc(can.skip) : 'CAN data is permanently deleted now. It does not come back if you restore the footage.'}</p>` : ''}`,
       ok: 'Move to Recycle Bin',
       danger: true,
       signal: flow.signal,
       onConfirm: (form) => {
         withCan = !!form.elements.withCan?.checked;
+        withCrossing = !!form.querySelector('[data-crossing]')?.checked;
       },
     });
     if (!flow.active() || !yes) return;
+    if (!preview.recordings) {
+      if (!withCrossing) return;
+      const part = await api(base + '/trash-days', { body: ofDay, signal: flow.signal });
+      toast(`Moving ${movingText(part, size)} to the Recycle Bin. Activity shows the progress.`);
+      return;
+    }
     const out = await api(base + '/trash', {
       body: { ...body, withCan },
       signal: flow.signal,
     });
+    // (asked for in the same question: it goes on although the list below may change by now)
+    const part = withCrossing ? await api(base + '/trash-days', { body: ofDay }) : null;
     if (!flow.active()) return;
     f.selection.clear();
     f.dayRecs.clear();
     toast(
-      `${plural(out.moved?.length, 'recording')} moved to the Recycle Bin.${out.skipped?.length ? ' ' + out.skipped.length + ' skipped.' : ''}${out.can?.skip ? ' CAN data was not deleted: ' + out.can.skip : out.can ? ' ' + out.can.removed + ' CAN logs permanently deleted.' : ''}`,
+      `${part ? `Moving ${movingText(part, size)} too. ` : ''}${plural(out.moved?.length, 'recording')} moved to the Recycle Bin.${out.skipped?.length ? ' ' + out.skipped.length + ' skipped.' : ''}${out.can?.skip ? ' CAN data was not deleted: ' + out.can.skip : out.can ? ' ' + out.can.removed + ' CAN logs permanently deleted.' : ''}`,
     );
     await draw();
   }
@@ -283,10 +312,11 @@ async function renderPage(el, ctx) {
     if (!valid() || ticket !== drawSeq) return;
     const pager = () =>
       `<div class="row pager"><span class="grow">Days ${(d.total ? f.offset + 1 : 0).toLocaleString()}–${Math.min(f.offset + 30, d.total).toLocaleString()} of ${d.total.toLocaleString()}</span><button data-prev ${f.offset === 0 ? 'disabled' : ''} aria-label="Previous days">‹</button><button data-next ${f.offset + 30 >= d.total ? 'disabled' : ''} aria-label="Next days">›</button></div>`;
-    el.innerHTML = `${!v.share?.healthy ? `<div class="card bad">Can't reach your footage share. ${esc(v.share?.lastError || '')}</div>` : ''}<div class="toolbar footage-actions"><a class="index-pill index-desktop" data-index href="#/activity" hidden></a><div class="grow"></div><a class="trips-link" href="#/drives">Trips & map</a>${f.selecting ? `<button data-all>Select all</button><b class="selected-count">${f.selection.count().toLocaleString()} selected</b>` : ''}${admin ? `<button data-select>${f.selecting ? 'Done' : 'Select'}</button>` : ''}</div><div class="toolbar footage-filters"><div class="segments">${['all', 'Recent', 'Sentry', 'Saved', ...(v.inventory?.byCategory?.Other ? ['Other'] : [])].map((k) => `<button data-category="${k}" class="${f.category === k ? 'active' : ''}">${k === 'all' ? 'All' : k === 'Recent' ? 'Driving' : k} <small>${Number(k === 'all' ? v.inventory?.recordings || 0 : v.inventory?.byCategory?.[k]?.recordings || 0).toLocaleString()}</small></button>`).join('')}</div><button data-date>${f.from || f.to ? esc((f.from ? dayLabel(f.from) : 'Any start') + ' – ' + (f.to ? dayLabel(f.to) : 'Any end')) : 'Any date'}</button>${f.from || f.to ? '<button data-clear-date aria-label="Clear date range">×</button>' : ''}${pager()}</div><a class="index-pill index-phone" data-index href="#/activity" hidden></a>${d.days.length ? '' : '<div class="empty">No footage matches these filters.</div>'}${d.days
+    el.innerHTML = `${!v.share?.healthy ? `<div class="card bad">Can't reach your footage share. ${esc(v.share?.lastError || '')}</div>` : ''}<div class="toolbar footage-actions"><a class="index-pill index-desktop" data-index href="#/activity" hidden></a><div class="grow"></div><a class="trips-link" href="#/drives">Trips & map</a>${f.selecting ? `<button data-all>Select all</button><b class="selected-count">${f.selection.count().toLocaleString()} selected</b>` : ''}${admin ? `<button data-select>${f.selecting ? 'Done' : 'Select'}</button>` : ''}</div><div class="toolbar footage-filters"><div class="segments">${['all', 'Recent', 'Sentry', 'Saved', ...(v.inventory?.byCategory?.Other ? ['Other'] : [])].map((k) => `<button data-category="${k}" class="${f.category === k ? 'active' : ''}">${k === 'all' ? 'All' : k === 'Recent' ? 'Driving' : k} <small>${Number(k === 'all' ? v.inventory?.recordings || 0 : v.inventory?.byCategory?.[k]?.recordings || 0).toLocaleString()}</small></button>`).join('')}</div><button data-date>${f.from || f.to ? esc((f.from ? dayLabel(f.from) : 'Any start') + ' – ' + (f.to ? dayLabel(f.to) : 'Any end')) : 'Any date'}</button><select data-prot aria-label="Protected" title="${esc(PROTECTED_HELP)}">${protectedOptions(f.prot)}</select>${f.from || f.to ? '<button data-clear-date aria-label="Clear date range">×</button>' : ''}${pager()}</div><a class="index-pill index-phone" data-index href="#/activity" hidden></a>${driveGone(d.error) ? `<div class="card bad">${esc(d.error)}${admin ? ` <button data-drive-gone>${DRIVE_GONE.button}</button>` : ''}</div>` : ''}${d.days.length ? '' : `<div class="empty">${d.error && !driveGone(d.error) ? esc(d.error) : 'No footage matches these filters.'}</div>`}${d.days
       .map((day) => {
         const recs = f.dayRecs.get(day.day) || [],
-          ids = recs.map((r) => r.id),
+          one = ofOneDay(recs).list,
+          ids = (one.length ? one : recs).map((r) => r.id),
           selected = f.selection.dayState(ids),
           limit = f.limits.get(day.day) || 5;
         return `<article class="card day" data-day="${day.day}"><div class="row day-summary">${f.selecting ? `<input type="checkbox" data-day-check="${day.day}" data-mixed="${selected === 'some'}" ${selected === 'all' ? 'checked' : ''} aria-label="Select ${esc(dayLabel(day.day))}">` : ''}<button class="thumb-play day-thumb" data-play-day="${day.day}" aria-label="Play day"><img alt="" src="${base}/recordings/${encodeURIComponent(day.thumbId)}/thumbnail"><span aria-hidden="true">${icon('play_fill')}</span></button><button class="grow day-toggle" data-expand="${day.day}" aria-expanded="${f.expanded.has(day.day)}"><b>${esc(dayLabel(day.day))}</b><p>${categoryEntries(
@@ -319,7 +349,11 @@ async function renderPage(el, ctx) {
       if (!b) return;
       const has = (k) => b.hasAttribute('data-' + k),
         day = b.dataset.expand || b.dataset.playDay || b.dataset.menuDay || b.dataset.showMore;
-      if (!admin && ['select', 'all', 'deselect', 'protect', 'unprotect', 'move'].some(has)) return;
+      if (!admin && ['select', 'all', 'deselect', 'protect', 'unprotect', 'move', 'drive-gone'].some(has)) return;
+      if (has('drive-gone')) {
+        if (await sayDriveGone(v.id, api, confirmDialog)) toast('Looking through the footage again…');
+        return;
+      }
       if (has('select')) {
         f.selecting = !f.selecting;
         if (!f.selecting) f.selection.clear();
@@ -345,6 +379,7 @@ async function renderPage(el, ctx) {
                 '/days?' +
                 new URLSearchParams({
                   category: f.category,
+                  ...(f.prot ? { protected: f.prot } : {}),
                   ...range,
                   limit: 1,
                 }),
@@ -371,7 +406,7 @@ async function renderPage(el, ctx) {
                   'Select this day',
                   async () => {
                     f.selecting = true;
-                    await selectRecords(() => records(day));
+                    await selectRecords(() => oneDay(day));
                     await draw();
                   },
                 ],
@@ -419,11 +454,13 @@ async function renderPage(el, ctx) {
       const x = e.target;
       if (x.dataset.dayCheck) {
         const generation = f.selection.generation();
-        const ids = (await records(x.dataset.dayCheck)).map((r) => r.id);
+        const ids = (await (x.checked ? oneDay : records)(x.dataset.dayCheck)).map((r) => r.id);
         if (!valid() || generation !== f.selection.generation()) return;
         x.checked ? f.selection.add(ids) : f.selection.remove(ids);
       } else if (x.dataset.rec) {
         x.checked ? f.selection.add([x.dataset.rec]) : f.selection.remove([x.dataset.rec]);
+      } else if (x.dataset.prot !== undefined) {
+        changeScope(f, { prot: x.value });
       } else return;
       await draw();
     });
@@ -456,7 +493,7 @@ async function renderPage(el, ctx) {
   const stopPress = longPress(el, '[data-day]', (row) => {
     if (!admin) return;
     f.selecting = true;
-    selectRecords(() => records(row.dataset.day))
+    selectRecords(() => oneDay(row.dataset.day))
       .then(() => {
         return draw();
       })

@@ -2,6 +2,8 @@
 // pages (status.blocked and status.sources[root].heldFiles and .stoppedByOwner of getAuto /
 // checkAutoNow).
 
+import { errorWords } from './clipFailure.js';
+
 const n = (x, w) => `${Number(x).toLocaleString('en-US')} ${w}${x === 1 ? '' : 's'}`;
 const HOURS = 'Not converting now: it is outside the hours set for it';
 const OFF_PEAK = 'Not converting now: it waits for off-peak electricity';
@@ -51,7 +53,7 @@ export function checkedNow(auto, root, nameOf) {
   const mine = st.sources?.[root];
   // (a check that failed for another vehicle is not this one's)
   const error = mine ? mine.error : st.error;
-  if (error) return `The check did not work: ${Object.hasOwn(ERRORS, error) ? ERRORS[error] : error}`;
+  if (error) return `The check did not work: ${Object.hasOwn(ERRORS, error) ? ERRORS[error] : errorWords(error)}`;
   if (st.checking) return 'Checking for new clips…';
   if (st.pending?.[root] > 0) return `${n(st.pending[root], 'new clip')} waiting for the conversion that is running.`;
   return 'Checked: no new clips to convert.';

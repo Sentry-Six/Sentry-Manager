@@ -3,6 +3,7 @@
 import { h, ico, api, car, size, count, since, dayName, words, wall, wallDay, toast, ask, sheet, act, local, segs, onSegs, pill, debounce, CAMS, CAM_NAME, CAM_TAG, CODEC_NAME, paint, liveDraw, footMinutes, trackLength, hourOpts } from '../core.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
+import { ofOneDay, leftText, crossingHtml, crossingChecked, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
 
 /** A recording's place tag: at the saved place it started and ended at, else from one and/or to one. */
 const placeText = (r) => (r.place ? `at ${r.place}` : r.from && r.to ? `${r.from} → ${r.to}` : r.from ? `from ${r.from}` : r.to ? `to ${r.to}` : '');
@@ -82,7 +83,7 @@ export default {
       el.innerHTML = `<section class="ptitle hud"><div><h1 class="chrome">Footage</h1></div></section><section class="panel hud"><div class="blank">${ico('car', 'i big')}<p>No vehicle yet. Add one to see its footage.</p><a class="btn go" href="#/settings/vehicles?add=1">${ico('plus')}Add a vehicle</a></div></section>`;
       return {};
     }
-    const f = { cat: local.get('ft.cat', 'all'), day: params.get('day') || '', prot: false, conv: local.get('ft.conv', 'all'), q: '', sel: new Set(), cur: 0 };
+    const f = { cat: local.get('ft.cat', 'all'), day: params.get('day') || '', prot: '', conv: local.get('ft.conv', 'all'), q: '', sel: new Set(), cur: 0 };
     let days = { days: [] };
     let recs = [];
     let total = 0;
@@ -100,7 +101,7 @@ export default {
         <div class="row">
           ${segs('cat', [['all', 'All'], ['Recent', 'Recent'], ['Sentry', 'Sentry'], ['Saved', 'Saved'], ['Other', 'Other']], f.cat, 'Category')}
           ${segs('conv', [['all', 'Any codec'], ['no', 'Not converted'], ['yes', 'Converted']], f.conv, 'Conversion')}
-          <label class="chk"><input type="checkbox" id="ft-prot"> Protected only</label>
+          <select class="in" id="ft-prot" aria-label="Protected" title="${h(PROTECTED_HELP)}">${protectedOptions(f.prot)}</select>
           <input class="in grow" type="search" id="ft-q" placeholder="Search time, event, place, camera" aria-label="Search recordings">
         </div>
       </section>
@@ -122,13 +123,13 @@ export default {
     let dayWant = 100;
     let daySeq = 0;
     async function loadDays(live = false) {
-      const { cat } = f;
+      const { cat, prot } = f;
       const mine = ++daySeq;
-      const late = () => !alive || cat !== f.cat || mine !== daySeq;
+      const late = () => !alive || cat !== f.cat || prot !== f.prot || mine !== daySeq;
       let out = { days: [], total: 0 };
       try {
         for (;;) {
-          const got = await api(`/api/vehicles/${encodeURIComponent(v.id)}/days?${new URLSearchParams({ category: cat, offset: String(out.days.length), limit: '100' })}`);
+          const got = await api(`/api/vehicles/${encodeURIComponent(v.id)}/days?${new URLSearchParams({ category: cat, offset: String(out.days.length), limit: '100', sum: '1', ...(prot ? { protected: prot } : {}) })}`);
           if (late()) return;
           const have = new Set(out.days.map((d) => d.day));
           const more = got.days.filter((d) => !have.has(d.day));
@@ -145,7 +146,7 @@ export default {
     function recQuery() {
       const q = new URLSearchParams({ category: f.cat, limit: '500' });
       if (f.day) q.set('date', f.day);
-      if (f.prot) q.set('protected', '1');
+      if (f.prot) q.set('protected', f.prot);
       return q;
     }
     let recSeq = 0;
@@ -190,11 +191,13 @@ export default {
     function drawDays() {
       const list = days.days || [];
       $('#ft-dayn').textContent = count(days.total || 0, 'day');
-      const all = list.reduce((n, d) => n + d.bytes, 0);
+      // (the server's sum of every day, also those not loaded)
+      const exact = typeof days.bytes === 'number';
+      const all = exact ? days.bytes : list.reduce((n, d) => n + d.bytes, 0);
       paint($('#ft-days'), `<button type="button" class="album${f.day ? '' : ' on'}" data-day="" aria-pressed="${!f.day}">
           <span class="album-art all" aria-hidden="true">${ico('horizon')}</span>
-          <span class="album-t"><b>All days</b><span class="small dim">${count(days.recordings || 0, 'track')} · ${list.length < days.total ? 'over ' : ''}${size(all)}</span></span></button>
-        ${days.error ? `<p class="small badtx">${h(days.error)}</p>` : ''}
+          <span class="album-t"><b>All days</b><span class="small dim">${count(days.recordings || 0, 'track')} · ${!exact && list.length < days.total ? 'over ' : ''}${size(all)}</span></span></button>
+        ${days.error ? `<p class="small badtx">${h(days.error)}</p>${driveGone(days.error) ? `<button class="btn sm" type="button" data-drive-gone>${DRIVE_GONE.button}</button>` : ''}` : ''}
         ${list.map((d) => {
           const cats = Object.entries(d.byCategory || {});
           const enc = d.clips ? Math.round((d.encoded / d.clips) * 100) : 0;
@@ -219,6 +222,10 @@ export default {
         loadDays().finally(() => { older.disabled = false; });
         return;
       }
+      if (e.target.closest('[data-drive-gone]')) {
+        sayDriveGone(v.id, api, (x) => ask({ ...x, yes: x.ok })).then((said) => said && toast('Refreshing the inventory…'), (err) => toast(err.message, 'bad'));
+        return;
+      }
       const b = e.target.closest('[data-day]');
       if (b) pickDay(b.dataset.day);
     });
@@ -240,7 +247,7 @@ export default {
         <div class="pl-info">
           <span class="tiny faint pl-kind">${f.day ? 'DAY' : 'LIBRARY'} · ${h(v.name)}</span>
           <h2 class="chrome pl-title">${h(f.day ? dayName(f.day, true) : 'All days')}</h2>
-          <p class="small dim">${count(total, 'track')} · ${footMinutes(mins)} · ${size(b)}${f.cat !== 'all' ? ` · ${h(f.cat)} only` : ''}${f.prot ? ' · protected only' : ''}</p>
+          <p class="small dim">${count(total, 'track')} · ${footMinutes(mins)} · ${size(b)}${f.cat !== 'all' ? ` · ${h(f.cat)} only` : ''}${f.prot === 'nostar' ? ' · protected without a star' : f.prot ? ' · protected only' : ''}</p>
           ${d?.archive ? `<p class="note small gap-note${d.archive.state === 'partial' ? ' org' : d.archive.state === 'waiting' || d.archive.state === 'car' ? ' slate' : ''}">${h(d.archive.summary)}${d.archive.state === 'partial' ? ` ${h(d.archive.advice || ARCHIVE_ADVICE)}` : ''}</p>` : ''}
           ${carFilesNote(d?.carFiles)}
           <div class="row">
@@ -339,7 +346,13 @@ export default {
       if (b === 'protect') protect(ids, true);
       if (b === 'unprotect') protect(ids, false);
       if (b === 'trash') trash(ids);
-      if (b === 'all') { shown.forEach((r) => f.sel.add(r.id)); drawTracks(); }
+      if (b === 'all') {
+        // (on a day's list, never one that has clips of the next day too)
+        const { list, left } = f.day ? ofOneDay(shown) : { list: shown, left: 0 };
+        list.forEach((r) => f.sel.add(r.id));
+        if (left) toast(leftText(left));
+        drawTracks();
+      }
       if (b === 'clear') { f.sel.clear(); drawTracks(); }
     });
 
@@ -373,18 +386,20 @@ export default {
     async function trashDays(day, through) {
       let pv;
       try {
-        pv = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { day, through, category: f.cat, preview: true } });
+        pv = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { day, through, category: f.cat, preview: true, crossing: true } });
       } catch (err) { toast(err.message, 'bad'); return; }
-      if (!pv.recordings) { toast(pv.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : pv.arrivedLater ? CAME_LATER : pv.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.'); return; }
+      if (!pv.recordings && !pv.crossing) { toast(pv.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : pv.arrivedLater ? CAME_LATER : pv.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.'); return; }
       if (!(await ask({
         title: through ? 'Move this day and every older day to the Bin?' : 'Move this day to the Recycle Bin?',
-        body: `<p><b>${count(pv.recordings, 'recording')}</b> · <b>${size(pv.bytes)}</b> from ${h(dayName(day, true))}${through ? ` and older${pv.days > 1 ? ` (${pv.days} days, the oldest ${h(pv.oldest)})` : ''}` : ''}${f.cat === 'all' ? '' : ` (${h(f.cat)} only, as filtered)`}.</p><p class="dim">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${pv.protected ? ` ${count(pv.protected, 'protected recording')} stay.` : ''}${pv.continuing ? ` ${count(pv.continuing, 'recording')} that run${pv.continuing === 1 ? 's' : ''} on into the next day stay${pv.continuing === 1 ? 's' : ''}.` : ''}${laterText(pv.arrivedLater)}</p>${canWithHtml(pv.can, through)}`,
+        body: `${pv.recordings ? `<p><b>${count(pv.recordings, 'recording')}</b> · <b>${size(pv.bytes)}</b> from ${h(dayName(day, true))}${through ? ` and older${pv.days > 1 ? ` (${pv.days} days, the oldest ${h(pv.oldest)})` : ''}` : ''}${f.cat === 'all' ? '' : ` (${h(f.cat)} only, as filtered)`}.</p>` : ''}${crossingHtml(pv, through, size, { box: 'chk', note: 'dim' })}<p class="dim">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${pv.protected ? ` ${count(pv.protected, 'protected recording')} stay.` : ''}${pv.continuing && !pv.crossing ? ` ${count(pv.continuing, 'recording')} that run${pv.continuing === 1 ? 's' : ''} on into the next day stay${pv.continuing === 1 ? 's' : ''}.` : ''}${laterText(pv.arrivedLater)}</p>${canWithHtml(pv.can || (!pv.recordings && pv.crossing?.can), through)}`,
         yes: through ? 'Move day and older' : 'Move day', danger: true
       }))) return;
       const withCan = withCanChecked();
+      const crossing = crossingChecked();
+      if (!pv.recordings && !crossing) { toast('Nothing was moved.'); return; }
       await act(null, async () => {
-        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { day, through, category: f.cat, ...(withCan ? { withCan: true } : {}) } });
-        toast(`Moving ${count(out.recordings, 'recording')} (${size(out.bytes)}) to the Recycle Bin${withCan ? ', and deleting its CAN data' : ''}. Jobs shows the progress.`);
+        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { day, through, category: f.cat, ...(withCan ? { withCan: true } : {}), ...(crossing ? { crossing: true } : {}) } });
+        toast(`Moving ${movingText(out, size)} to the Recycle Bin${withCan ? ', and deleting its CAN data' : ''}. Jobs shows the progress.`);
       });
     }
     async function info(r) {
@@ -416,7 +431,7 @@ export default {
     // ---------- filters ----------
     onSegs(el, 'cat', (c) => { f.cat = c; local.set('ft.cat', c); loadDays(); loadRecs(); });
     onSegs(el, 'conv', (c) => { f.conv = c; local.set('ft.conv', c); drawTracks(); });
-    $('#ft-prot').onchange = (e) => { f.prot = e.target.checked; loadRecs(); };
+    $('#ft-prot').onchange = (e) => { f.prot = e.target.value; loadDays(); loadRecs(); };
     $('#ft-q').addEventListener('input', debounce((e) => { f.q = e.target.value; f.cur = 0; drawTracks(); }, 120));
     $('#ft-scan').onclick = (e) => act(e.currentTarget, async () => { await api(`/api/vehicles/${encodeURIComponent(v.id)}/scan`, { body: {} }); toast('Refreshing the inventory. Jobs shows the progress.'); });
     $('#ft-index').onclick = (e) => followIndex(e.currentTarget, true);

@@ -365,7 +365,7 @@ impl App {
             Ok(None) => {}
             Ok(Some(at)) => {
                 let which = if at.is_empty() { "The drive the footage folder is on".to_string() } else { format!("The drive mounted at {at}") };
-                let msg = format!("{which} is not mounted. If it is unplugged or not mounted yet, plug it in: what it held is kept until it is back. If it is gone for good, say so on the Footage page of the built-in interface.");
+                let msg = format!("{which} is not mounted. If it is unplugged or not mounted yet, plug it in: what it held is kept until it is back. If it is gone for good, say so on the Footage page.");
                 return self.unseen(vid, &v.name, &key, &lock, &prev, msg);
             }
             Err(e) => {

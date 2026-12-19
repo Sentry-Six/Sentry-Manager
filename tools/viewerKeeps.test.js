@@ -247,6 +247,9 @@ test('Play on a drive names its day and first clip; an event opens its folder', 
   assert.deepEqual(opened, { folder: '/car/RecentClips', date: '2026-11-10', at: '2026-11-10_08-00-00~0' });
 });
 
+// the messages of the built-in Viewer's waiting, as t() gives them
+const viewerWords = (key) => ({ 'ui.notifications.shareAway': 'share is away', 'ui.notifications.connectionLost': 'connection was lost', 'ui.notifications.signedOut': 'signed out' }[key] || key);
+
 /** The built-in Viewer's step to the next clip. loads(i): whether clip i plays; answers: what /api/auth/me says in turn. */
 async function playOn({ loads, answers = [], clips = 10 }) {
   const src = between(read('src/renderer/script.js'), 'async function serverAnswer()', '// Load a segment using native video elements');
@@ -256,7 +259,7 @@ async function playOn({ loads, answers = [], clips = 10 }) {
   const played = [];
   const { onMasterEnded } = run(src, 'onMasterEnded', {
     nativeVideo, state: { collection: { active: { groups: Array(clips).fill({}) } }, ui: { nativeVideoMode: true } },
-    badFiles: new Set(), updatePlayButton() {}, notify: (t) => told.push(t), console: { log() {}, error() {} },
+    badFiles: new Set(), updatePlayButton() {}, t: viewerWords, notify: (text) => told.push(text), console: { log() {}, error() {} },
     loadNativeSegment: async (i) => { tried.push(i); nativeVideo.currentSegmentIdx = i; if (!loads(i, tried)) throw new Error('no'); },
     playNative: () => { nativeVideo.playing = true; played.push(nativeVideo.currentSegmentIdx); },
     fetch: async () => { const a = answers.length ? answers.shift() : 200; if (!a) throw new TypeError('Failed to fetch'); return { status: a }; },
@@ -295,7 +298,7 @@ test('Play while a clip waits for the connection does not end the waiting; a cli
     const nativeVideo = { currentSegmentIdx: idx, master, playing: false, isTransitioning: false, waiting: null };
     const page = run(src, 'skipOrWait, playNative', {
       nativeVideo, state: { collection: { active: { groups: Array(5).fill({}) } }, ui: { nativeVideoMode: true } }, player: {}, dayDrag: null,
-      badFiles: new Set(), updatePlayButton() {}, notify() {}, describeMediaError: () => 'no', console: { log() {}, error() {} },
+      badFiles: new Set(), updatePlayButton() {}, t: viewerWords, notify() {}, describeMediaError: () => 'no', console: { log() {}, error() {} },
       multi: { enabled: false }, videoBySlot: {}, segmentPreloader: { wake() {} }, syncMultiVideos() {}, startFollowingMaster() {}, pauseNative() {},
       loadNativeSegment: async (i) => { tried.push(i); nativeVideo.currentSegmentIdx = i; master.error = null; master.currentTime = 0; },
       fetch: async () => { if (!up) throw new TypeError('Failed to fetch'); return { status: 200 }; },
@@ -355,7 +358,7 @@ test('a day with a folder that could not be read does not say it loaded', async 
     let failed = 0;
     const told = [];
     const { loadDateContentElectron } = run(src, 'loadDateContentElectron', {
-      dayLoadSeq: 0, dayLoading: 0, folderStructure: { dateHandles: new Map([['2026-12-18', {}]]) }, SOME_NOT_READ: 'missing',
+      dayLoadSeq: 0, dayLoading: 0, folderStructure: { dateHandles: new Map([['2026-12-18', {}]]) },
       readsFailed: () => failed, gatherFilesForDateElectron: async () => { failed += misses; return files; },
       notify: (t, o) => told.push([t, o.type]), t: (k) => k, formatDateDisplay: String, showLoading() {}, hideLoading() {},
       buildTeslaCamIndex: async () => ({}), mergeIntoLibrary: () => true, reportIgnoredDashcamFiles() {}, updateExportButtonState() {}, setTimeout() {}
@@ -363,9 +366,37 @@ test('a day with a folder that could not be read does not say it loaded', async 
     await loadDateContentElectron('2026-12-18');
     return told;
   };
-  assert.deepEqual(await says([{}], 1), [['missing', 'warn']]);
-  assert.deepEqual(await says([], 1), [['missing', 'warn']]);
+  assert.deepEqual(await says([{}], 1), [['ui.notifications.someNotRead', 'warn']]);
+  assert.deepEqual(await says([], 1), [['ui.notifications.someNotRead', 'warn']]);
   assert.deepEqual(await says([{}], 0), [['ui.notifications.loadedFilesForDate', 'success']]);
+});
+
+test('a moment of a minute in an event folder opens that minute, not the folder\'s time', () => {
+  const { inMinute } = run(between(read('web/moments.js'), 'const inMinute', 'const esc'), 'inMinute', {});
+  const folder = { clip: '2026-12-18_08-10-00', second: 3, path: '/car/SentryClips/2026-12-18_08-10-00/2026-12-18_08-02-00-left_repeater.mp4' };
+  assert.deepEqual(inMinute(folder), { ...folder, clip: '2026-12-18_08-02-00' });
+  assert.equal(inMinute({ clip: '2026-12-18_08-10-00' }).clip, '2026-12-18_08-10-00');
+});
+
+test('playing on waits for a share that is away, and does not skip its clips', async () => {
+  const src = between(read('src/renderer/script.js'), 'async function serverAnswer()', '// Load a segment using native video elements');
+  const tried = [];
+  const told = [];
+  const folder = [503, 503, 200];
+  const nativeVideo = { currentSegmentIdx: 0, playing: true, isTransitioning: false };
+  const file = { filesByCamera: new Map([['front', { file: { path: '/car/x-front.mp4' } }]]) };
+  const { onMasterEnded } = run(src, 'onMasterEnded', {
+    nativeVideo, state: { collection: { active: { groups: Array(4).fill(file) } }, ui: { nativeVideoMode: true } },
+    badFiles: new Set(), updatePlayButton() {}, t: viewerWords, notify: (text) => told.push(text), console: { log() {}, error() {} },
+    loadNativeSegment: async (i) => { tried.push(i); nativeVideo.currentSegmentIdx = i; if (tried.length === 1) throw new Error('no'); },
+    playNative: () => { nativeVideo.playing = true; }, AbortController,
+    fetch: async (url) => ({ status: url === '/api/studio/readDir' ? folder.shift() : 200 }),
+    setTimeout: (fn, ms) => { if (ms === 5000) setImmediate(fn); return 0; }, clearTimeout() {}
+  });
+  onMasterEnded();
+  for (let i = 0; i < 4; i++) await settle();
+  assert.deepEqual([tried, nativeVideo.playing, told.length], [[1, 1], true, 1]);
+  assert.match(told[0], /share is away/);
 });
 
 test('export lengths never say 60 minutes or 60 seconds', () => {

@@ -30,17 +30,40 @@ export function pastEnd(master, x) {
   return x !== master && x.duration > 0 && master.currentTime >= x.duration - 0.05;
 }
 
+// the files last found on a share that is away
+const awayFiles = new Set();
+/** Whether the file fileAnswers() just found unreadable is on a footage share that is away (not a lost connection). */
+export const shareAway = (url) => awayFiles.has(url);
+
+/** A file the server does not have: whether only its share is away (the server then answers its folder's place with 503). */
+async function onAwayShare(url, signal) {
+  const path = /[?&]path=([^&]+)/.exec(url)?.[1];
+  if (!path) return false;
+  const res = await fetch('/api/studio/readDir', {
+    method: 'POST', credentials: 'same-origin', signal,
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'sentry-six-manager' },
+    body: JSON.stringify({ path: decodeURIComponent(path) })
+  });
+  return res.status === 503;
+}
+
 /**
  * Whether the server can send this file now: asked when a video could not be
  * opened, before the file is called damaged. False with the connection lost,
- * the server restarting, the share not answering or the sign-in ended.
+ * the server restarting, the share away (shareAway() is then true) or not
+ * answering, or the sign-in ended.
  */
 export async function fileAnswers(url, ms = 8000) {
+  awayFiles.delete(url);
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), ms);
   try {
     const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store', headers: { Range: 'bytes=0-1' }, signal: stop.signal });
     if (res.status === 206) await res.arrayBuffer();
+    if ((res.status === 403 || res.status === 404) && await onAwayShare(url, stop.signal)) {
+      awayFiles.add(url);
+      return false;
+    }
     return res.status < 500 && res.status !== 401;
   } catch {
     return false;

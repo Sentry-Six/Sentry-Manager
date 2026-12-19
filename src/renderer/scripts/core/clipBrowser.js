@@ -8,6 +8,7 @@ import { formatEventTime } from '../ui/clipListHelpers.js';
 import { t } from '../lib/i18n.js';
 import { notify } from '../ui/notifications.js';
 import { collectionUsesFolder } from '../../../shared/dashcamCollections.mjs';
+import { inRecordedOrder } from './teslaCamIndex.js';
 
 // Dependencies injected at init
 let getState = null;
@@ -277,7 +278,7 @@ export function buildDisplayItems(eventMetaByKey = new Map()) {
     }
 
     for (const [key, groups] of sentryBuckets.entries()) {
-        groups.sort((a, b) => (a.timestampKey || '').localeCompare(b.timestampKey || ''));
+        groups.sort(inRecordedOrder);
         const [tag, eventId] = key.split('/');
         const id = `sentry:${key}`;
 

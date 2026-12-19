@@ -34,8 +34,8 @@ or press **e** in any of them.
    files**, or one camera, and mph or km/h, then press **Export video**.
 6. The bar shows the progress (**Jobs** shows it too). When it is done,
    press **Download video** (or, for separate files, the download for each
-   camera). **Jobs** has the same downloads on the finished export, for as
-   long as the server keeps it.
+   camera). **Jobs** (**Activity** in the Sentry interface) has the same
+   downloads on the finished export, for as long as the server keeps it.
 
 ## What you get
 
