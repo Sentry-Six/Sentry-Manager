@@ -3114,3 +3114,29 @@ dialog.whatsnew[open] {
     padding: 4px 18px 22px;
   }
 }
+
+/* An open day by the hour (web/dayHours.js), in the family's colours */
+.day-recs {
+  --dh-fg: #e6e9ef;
+  --dh-muted: #a9b1bf;
+  --dh-line: var(--border);
+  --dh-field: rgba(255, 255, 255, 0.04);
+  --dh-radius: 16px;
+  --dh-have: var(--driving);
+  --dh-gap: rgba(255, 255, 255, 0.12);
+  --dh-accent: var(--accent);
+  --dh-accent-fg: #07090c;
+  --dh-sentry: var(--sentry);
+  --dh-saved: var(--saved);
+}
+.day-view {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin: 14px 0 10px;
+}
+.day-view small {
+  color: var(--muted);
+  font-family: inherit;
+}

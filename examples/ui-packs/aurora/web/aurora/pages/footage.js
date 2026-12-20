@@ -1,12 +1,14 @@
 // Footage: a filmstrip of days (thumbnails, newest first, scroll sideways),
-// and under it the recordings of the chosen day as glass cards: play, protect,
+// and under it the chosen day by the hour (web/dayHours.js: a bar of each
+// hour's minutes, Play, Export) or its recordings as glass cards: play, protect,
 // move to the Recycle Bin (one, several, the day, or "through this date"),
 // and the files of each with their codecs and downloads.
 
 import {
-  $, $$, esc, icon, api, current, vehiclePicker, bytes, plural, dayParts, dayTitle, timeOf, humanize, toast, confirmDialog, empty, loadVehicles, footMinutes, hourOpts
+  $, $$, esc, icon, api, current, vehiclePicker, bytes, plural, dayParts, dayTitle, timeOf, humanize, toast, confirmDialog, empty, loadVehicles, footMinutes, hourOpts, clockPref
 } from '../core.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
+import { addHoursCss, dayView, viewSwitchHtml, hoursHtml, wireHours } from '/web/dayHours.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
 import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
 
@@ -108,6 +110,10 @@ function encodedChip(r) {
   return `<span class="chip violet">${e.encoded === e.clips ? `${esc(names)}` : `${e.encoded}/${e.clips} encoded`}</span>`;
 }
 
+// an hour's tags in this pack's chips (web/dayHours.js)
+const HOUR_CHIP = { sentry: 'magenta', saved: 'green', can: 'can', encoded: 'violet', protected: 'green' };
+const hourTag = (t) => `<span class="chip ${HOUR_CHIP[t.kind] || ''}"${t.kind === 'can' ? ` title="${esc(CAN_TITLE)}"` : ''}>${t.kind === 'protected' ? icon('lock') : ''}${esc(t.text)}</span>`;
+
 function card(v, r, selected, open) {
   const range = r.end && r.end !== r.start ? `${timeOf(r.start)}–${timeOf(r.end)}` : timeOf(r.start);
   return `<article class="rec${selected ? ' sel' : ''}" data-id="${esc(r.id)}">
@@ -150,6 +156,10 @@ export default {
     let dates = [];
     let chosen = ctx.params[0] || null;
     let recs = [];
+    let view = dayView(); // 'hours' or 'recordings', remembered in this browser
+    let shown = ''; // the view whose answer is here
+    let byHour = []; // the day's hours with footage
+    addHoursCss();
     const selected = new Set();
     const open = new Set();
     let dead = false;
@@ -264,42 +274,59 @@ export default {
       const day = chosen;
       // an answer counts only while the page still asks for the same day and filters
       const { category, protectedOnly } = keep;
-      const late = () => dead || day !== chosen || category !== keep.category || protectedOnly !== keep.protectedOnly;
+      const asked = view;
+      const late = () => dead || day !== chosen || asked !== view || category !== keep.category || protectedOnly !== keep.protectedOnly;
       if (!dayBox.querySelector('.day-head') || dayBox.dataset.day !== day) { dayBox.innerHTML = '<p class="loading">Loading the recordings…</p>'; dayHtml = ''; }
       dayBox.dataset.day = day;
       try {
-        const extra = { date: day, limit: '500' };
-        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?${q(extra)}`);
-        if (late()) return;
-        recs = out.recordings.sort((a, b) => String(a.start).localeCompare(String(b.start)));
+        if (asked === 'hours') {
+          const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/hours?${q({ date: day })}`);
+          if (late()) return;
+          byHour = out.hours;
+        } else {
+          const extra = { date: day, limit: '500' };
+          const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?${q(extra)}`);
+          if (late()) return;
+          recs = out.recordings.sort((a, b) => String(a.start).localeCompare(String(b.start)));
+        }
+        shown = asked;
       } catch (err) {
         if (late()) return;
-        dayBox.innerHTML = `<div class="note bad"><p>${esc(err.message)}</p><button class="btn sm" type="button" data-day-retry>Try again</button></div>`;
+        dayBox.innerHTML = `<div class="note bad"><p>${esc(err.message)}</p><button class="btn sm" type="button" data-day-retry>Try again</button></div><div class="day-view">${viewSwitchHtml(view, { button: 'btn sm' })}</div>`;
         return;
       }
       drawDay();
     }
 
+    // the day by the hour, earliest first as its recordings are
+    function hoursPart() {
+      if (!byHour.length) return empty('Nothing that day', keep.protectedOnly || keep.category !== 'all' ? 'No footage matches this filter.' : 'No footage that day.');
+      const open = (h) => `#/viewer/${encodeURIComponent(v.id)}/day/${encodeURIComponent(chosen)}?hour=${String(h).padStart(2, '0')}`;
+      return hoursHtml(byHour, { latestFirst: false, vehicleId: v.id, h24: clockPref.h24, bytes, play: open, export: (h) => `${open(h)}&export=1`, link: 'btn sm', tag: hourTag });
+    }
+
     function drawDay() {
+      const hourly = shown === 'hours';
       const d = days.find((x) => x.day === chosen);
       const sel = recs.filter((r) => selected.has(r.id));
       const html = `<div class="day-head"><div><p class="muted small">${d ? `${plural(d.recordings, 'recording')} · ${footMinutes(d.minutes)} · ${esc(bytes(d.bytes))}` : ''}</p><h2>${esc(dayTitle(chosen))}</h2></div>
         <div class="row"><a class="btn primary" href="#/viewer/${encodeURIComponent(v.id)}/day/${encodeURIComponent(chosen)}">${icon('play')} Play day</a>
-          <button class="btn" type="button" data-select-all>${icon('select')} Select all</button>
+          ${hourly ? '' : `<button class="btn" type="button" data-select-all>${icon('select')} Select all</button>`}
           <button class="btn" type="button" data-trash-day="day">${icon('trash')} Delete this day</button>
           <button class="btn" type="button" data-trash-day="through">Delete through this date</button></div></div>
         ${d?.archive ? `<p class="gap-note${d.archive.state === 'partial' ? ' amber' : d.archive.state === 'waiting' || d.archive.state === 'car' ? ' slate' : ''}">${esc(d.archive.summary)}${d.archive.state === 'partial' ? ` ${esc(d.archive.advice || ADVICE)}` : ''}</p>` : ''}
         ${carFilesNote(d?.carFiles)}
-        ${selected.size ? `<div class="selbar" role="region" aria-label="Selection"><b>${selected.size} selected</b><span class="spacer"></span>
+        <div class="day-view">${viewSwitchHtml(view, { button: 'btn sm' })}${hourly ? `<p class="muted small">The bar is the hour's 60 minutes, filled where there is footage. <span class="day-key"><i class="cat-Sentry"></i>Sentry</span> <span class="day-key"><i class="cat-Saved"></i>Saved</span> To protect, delete or download one recording, use By recording.</p>` : ''}</div>
+        ${selected.size && !hourly ? `<div class="selbar" role="region" aria-label="Selection"><b>${selected.size} selected</b><span class="spacer"></span>
           <button class="btn sm" type="button" data-bulk="protect">${icon('lock')} Protect</button>
           <button class="btn sm" type="button" data-bulk="unprotect"${sel.some((r) => r.protected) ? '' : ' disabled'}>${icon('unlock')} Unprotect</button>
           <button class="btn sm danger" type="button" data-bulk="trash">${icon('trash')} Move to Bin</button>
           <button class="btn sm ghost" type="button" data-bulk="clear">Clear</button></div>` : ''}
-        ${recs.length ? `<div class="recs">${recs.map((r) => card(v, r, selected.has(r.id), open.has(r.id))).join('')}</div>` : empty('Nothing that day', keep.protectedOnly ? 'No protected recordings that day.' : 'No recordings match this filter.')}`;
+        ${hourly ? hoursPart() : recs.length ? `<div class="recs">${recs.map((r) => card(v, r, selected.has(r.id), open.has(r.id))).join('')}</div>` : empty('Nothing that day', keep.protectedOnly ? 'No protected recordings that day.' : 'No recordings match this filter.')}`;
       if (html === dayHtml && dayBox.querySelector('.day-head')) return;
       dayHtml = html;
       dayBox.innerHTML = html;
-      for (const id of open) loadFiles(id);
+      if (!hourly) for (const id of open) loadFiles(id);
     }
 
     async function loadFiles(id) {
@@ -373,6 +400,16 @@ export default {
         selected.clear();
       } catch (err) { toast(err.message, 'bad'); }
     }
+
+    const offHours = wireHours(dayBox, {
+      async onView(to) {
+        view = to;
+        selected.clear();
+        await loadDay();
+        // (drawn again: the keyboard stays on the switch)
+        if (!dead && document.activeElement === document.body) $(`[data-dh-view="${view}"]`, dayBox)?.focus({ preventScroll: true });
+      }
+    });
 
     const choose = (day, scroll = true) => {
       if (!day || day === chosen) return;
@@ -488,7 +525,7 @@ export default {
         usb.refresh();
         await reload();
       },
-      destroy() { dead = true; usb.destroy(); }
+      destroy() { dead = true; offHours(); usb.destroy(); }
     };
   }
 };

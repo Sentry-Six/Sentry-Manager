@@ -32,6 +32,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A keyframe sample larger than this is not read (a damaged sample table)
 const MAX_PICK_BYTES: u32 = 16 << 20;
 const SETTLE_MS: f64 = 2.0 * 60_000.0;
+/// A clip whose grid could not be made is not tried again for this long when it is asked for
+/// (a page asks each time the pointer passes it, and one try can take a minute)
+const FAILED_FOR: Duration = Duration::from_secs(120);
+/// The next clip is prepared with the one opened only while fewer than this many wait in line
+const AHEAD_LINE: usize = 8;
 /// How often a clip's preview is tried ahead before it is left to when the clip is opened.
 const TRIES: u32 = 3;
 /// What follows the filters in every grid's ffmpeg: one JPEG at -q:v 6, made with one encoder
@@ -288,6 +293,48 @@ fn random_hex(n: usize) -> String {
 
 type Waiter = Arc<(Mutex<Option<Option<PathBuf>>>, Condvar)>;
 
+/// Set once whoever asked for a grid is gone (its request dropped: the browser closed it).
+#[derive(Clone, Default)]
+pub struct Gone(Arc<std::sync::atomic::AtomicBool>);
+
+/// Says so when it is dropped.
+pub struct Here(Gone);
+
+impl Gone {
+    /// Held by the request while its answer is waited for.
+    pub fn held(&self) -> Here {
+        Here(self.clone())
+    }
+
+    fn is(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for Here {
+    fn drop(&mut self) {
+        self.0 .0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    /// who the request this thread answers is from
+    static ASKED_BY: std::cell::RefCell<Option<Gone>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Answer a request of `gone`: a grid it asks for (`get`, urgent) leaves the line when it is gone.
+pub fn asked_by<T>(gone: Gone, f: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            ASKED_BY.with(|a| *a.borrow_mut() = None);
+        }
+    }
+    ASKED_BY.with(|a| *a.borrow_mut() = Some(gone));
+    let _clear = Clear;
+    f()
+}
+
 struct Job {
     video: PathBuf,
     target: PathBuf,
@@ -312,6 +359,8 @@ pub struct ScrubFrames {
     probe_limit: Duration,
     most: Box<dyn Fn() -> usize + Send + Sync>,
     q: Mutex<Queue>,
+    /// clips whose grid could not be made (by its cache file), and when
+    failed: Mutex<HashMap<PathBuf, Instant>>,
     /// folders' clip names as listed lately (next_clip_of), by folder
     listings: Mutex<HashMap<PathBuf, Listing>>,
 }
@@ -354,7 +403,7 @@ fn is_clip_name(name: &str) -> Option<String> {
 
 impl ScrubFrames {
     pub fn new(dir: PathBuf, ffmpeg: String, ffprobe: Option<String>, most: impl Fn() -> usize + Send + Sync + 'static) -> Arc<ScrubFrames> {
-        Arc::new(ScrubFrames { dir, ffmpeg, ffprobe, run_limit: TIMEOUT, probe_limit: PROBE_TIMEOUT, most: Box::new(most), q: Mutex::new(Queue::default()), listings: Mutex::default() })
+        Arc::new(ScrubFrames { dir, ffmpeg, ffprobe, run_limit: TIMEOUT, probe_limit: PROBE_TIMEOUT, most: Box::new(most), q: Mutex::new(Queue::default()), failed: Mutex::default(), listings: Mutex::default() })
     }
 
     fn prune(&self) {
@@ -496,6 +545,13 @@ impl ScrubFrames {
             let me = self.clone();
             std::thread::spawn(move || {
                 let out = me.generate(&job.video, &job.target, job.ahead);
+                {
+                    let mut failed = me.failed.lock().unwrap();
+                    failed.retain(|_, at| at.elapsed() < FAILED_FOR);
+                    if out.is_none() {
+                        failed.insert(job.target.clone(), Instant::now());
+                    }
+                }
                 let w = {
                     let mut q = me.q.lock().unwrap();
                     q.running -= 1;
@@ -574,7 +630,9 @@ impl ScrubFrames {
             }
         }
         let target = self.cache_path_for(video)?;
-        if next {
+        // (a long line is of clips passed on the timeline: what comes after each of them is not
+        // where the pointer stops)
+        if next && self.q.lock().unwrap().jobs.len() < AHEAD_LINE {
             if let Some(n) = self.next_clip_of(video) {
                 let me = self.clone();
                 std::thread::spawn(move || {
@@ -588,6 +646,10 @@ impl ScrubFrames {
             }
             return Some(target);
         }
+        if touch && self.failed.lock().unwrap().get(&target).is_some_and(|at| at.elapsed() < FAILED_FOR) {
+            return None;
+        }
+        let gone = if urgent { ASKED_BY.with(|a| a.borrow().clone()) } else { None };
         let waiter = {
             let mut q = self.q.lock().unwrap();
             match q.in_flight.get(&target).cloned() {
@@ -630,11 +692,20 @@ impl ScrubFrames {
             let (got, timed_out) = waiter.1.wait_timeout(r, (deadline - now).min(look)).unwrap();
             r = got;
             if r.is_none() && timed_out.timed_out() {
-                // (still in line: the time starts again)
+                // (still in line: the time starts again; or, when whoever asked is gone and nobody
+                // else waits for it, out of the line: it would hold up the grid asked for now)
                 drop(r);
-                if self.q.lock().unwrap().jobs.iter().any(|j| j.target == target) {
+                let mut q = self.q.lock().unwrap();
+                if let Some(i) = q.jobs.iter().position(|j| j.target == target) {
+                    // (one is the line's own, one is this: others are taken under this lock)
+                    if gone.as_ref().is_some_and(Gone::is) && Arc::strong_count(&waiter) <= 2 {
+                        q.jobs.remove(i);
+                        q.in_flight.remove(&target);
+                        return None;
+                    }
                     deadline = Instant::now() + limit;
                 }
+                drop(q);
                 r = waiter.0.lock().unwrap();
             }
         }
@@ -964,6 +1035,50 @@ mod tests {
         for (i, a) in asks.into_iter().enumerate() {
             assert!(a.join().unwrap().is_some(), "ask {i} after {:?}", began.elapsed());
         }
+    }
+
+    #[test]
+    fn a_grid_nobody_waits_for_any_more_leaves_the_line() {
+        let dir = testkit::tmp("scrub-gone");
+        let log = dir.join("runs.log");
+        let ffmpeg = script(&dir.join("ffmpeg"), &format!("for a; do last=$a; done\necho run >> '{}'\nsleep 2\necho x > \"$last\"\n", log.display()));
+        let frames = ScrubFrames::new(dir.join("scrub"), ffmpeg, None, || 1);
+        let clip = |i: u32| {
+            let p = dir.join(format!("2026-10-01_10-0{i}-00-front.mp4"));
+            std::fs::write(&p, b"not parsed").unwrap();
+            p
+        };
+        let (first, passed, kept) = (clip(0), clip(1), clip(2));
+        let ask = |c: &Path, gone: &Gone| {
+            let (f, c, gone) = (frames.clone(), c.to_path_buf(), gone.clone());
+            std::thread::spawn(move || asked_by(gone, || f.get(&c, true, false, true)))
+        };
+        let (stays, leaves) = (Gone::default(), Gone::default());
+        let here = leaves.held();
+        let a = ask(&first, &stays);
+        std::thread::sleep(Duration::from_millis(300));
+        let b = ask(&passed, &leaves);
+        // (one clip asked for by two: the one who stays gets it)
+        let (c, d) = (ask(&kept, &leaves), ask(&kept, &stays));
+        drop(here);
+        assert!(b.join().unwrap().is_none(), "the pointer went on");
+        assert!(a.join().unwrap().is_some());
+        assert!(d.join().unwrap().is_some());
+        let _ = c.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2, "the clip passed was never read");
+    }
+
+    #[test]
+    fn a_clip_that_gives_no_grid_is_not_read_again_each_time_it_is_asked_for() {
+        let dir = testkit::tmp("scrub-failed");
+        let log = dir.join("runs.log");
+        let frames = ScrubFrames::new(dir.join("scrub"), script(&dir.join("ffmpeg"), &format!("echo run >> '{}'\nexit 1\n", log.display())), None, || 1);
+        let clip = dir.join("2026-10-01_10-00-00-front.mp4");
+        std::fs::write(&clip, b"not parsed").unwrap();
+        for _ in 0..4 {
+            assert!(frames.get(&clip, true, false, true).is_none());
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
     }
 
     /// An ffmpeg that writes its arguments, one a line, to `log` and a byte to its output.

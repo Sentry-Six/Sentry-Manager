@@ -1,6 +1,7 @@
 // Footage as a music library: days are albums, recordings are the tracks of a
 // playlist, each with a play button and a duration.
-import { h, ico, api, car, size, count, since, dayName, words, wall, wallDay, toast, ask, sheet, act, local, segs, onSegs, pill, debounce, CAMS, CAM_NAME, CAM_TAG, CODEC_NAME, paint, liveDraw, footMinutes, trackLength, hourOpts } from '../core.js';
+import { h, ico, api, car, size, count, since, dayName, words, wall, wallDay, toast, ask, sheet, act, local, segs, onSegs, pill, debounce, CAMS, CAM_NAME, CAM_TAG, CODEC_NAME, paint, liveDraw, footMinutes, trackLength, hourOpts, clockPref } from '../core.js';
+import { addHoursCss, dayView, hourShort, hoursHtml, viewSwitchHtml, wireHours } from '/web/dayHours.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
 import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
@@ -72,6 +73,8 @@ async function followIndex(b, start) {
 const CAT_TONE = { Recent: 'cyan', Sentry: 'org', Saved: 'grn', Other: '' };
 const thumbUrl = (vid, rid) => `/api/vehicles/${encodeURIComponent(vid)}/recordings/${encodeURIComponent(rid)}/thumbnail`;
 const dur = (min) => trackLength(Math.floor(min) * 60);
+// an hour row's tags, as the tracks have theirs
+const HOUR_TONE = { sentry: 'org', saved: 'grn', can: 'can', encoded: 'mag' };
 
 // what to check when a day looks only partly archived (the server sends its own words too)
 const ARCHIVE_ADVICE = 'Check the Sentry USB: its Logs page, its archive settings and its Wi-Fi to the NAS. Clips it recycles before copying them are lost.';
@@ -90,6 +93,7 @@ export default {
     let shown = [];
     let alive = true;
     let meta = {};
+    addHoursCss();
 
     el.innerHTML = `
       <section class="ptitle hud">
@@ -110,6 +114,8 @@ export default {
         <section class="playlist hud" aria-label="Track list">
           <div class="pl-head" id="ft-head"></div>
           <div class="bulk" id="ft-bulk" hidden></div>
+          <div class="ft-view" id="ft-view" hidden></div>
+          <div class="ft-hours" id="ft-hours" hidden></div>
           <ol class="tracks" id="ft-tracks" aria-label="Recordings"></ol>
           <p class="pl-foot small faint" id="ft-foot"></p>
         </section>
@@ -235,6 +241,8 @@ export default {
       history.replaceState(null, '', day ? `#/footage?day=${day}` : '#/footage');
       drawDays();
       loadRecs();
+      loadHours();
+      if (byHour()) drawTracks(); // (the hours of the day before go at once)
       if (matchMedia('(max-width: 1023px)').matches) $('#ft-head').scrollIntoView({ block: 'start', behavior: 'smooth' });
     }
 
@@ -251,7 +259,7 @@ export default {
           ${d?.archive ? `<p class="note small gap-note${d.archive.state === 'partial' ? ' org' : d.archive.state === 'waiting' || d.archive.state === 'car' ? ' slate' : ''}">${h(d.archive.summary)}${d.archive.state === 'partial' ? ` ${h(d.archive.advice || ARCHIVE_ADVICE)}` : ''}</p>` : ''}
           ${carFilesNote(d?.carFiles)}
           <div class="row">
-            <button class="btn go" type="button" id="ft-playall"${recs.length ? '' : ' disabled'}>${ico('play')}${f.day ? 'Play day' : 'Play newest day'}</button>
+            <button class="btn go" type="button" id="ft-playall"${recs.length || hoursHere()?.length ? '' : ' disabled'}>${ico('play')}${f.day ? 'Play day' : 'Play newest day'}</button>
             ${f.day ? `<button class="btn danger" type="button" id="ft-delday">${ico('bin')}Move day to Bin</button><button class="btn danger" type="button" id="ft-delthru">${ico('bin')}This day and older</button>` : ''}
           </div>
         </div>`;
@@ -265,6 +273,72 @@ export default {
       $('#ft-sum').textContent = `${v.name} · ${count(days.recordings || 0, 'recording')} on ${count(days.total || 0, 'day')} · ${inv} · times are the car's (${v.timezone || 'local'})`;
       status(`${count(total, 'track')}${f.day ? ` · ${dayName(f.day)}` : ''}`);
     }
+
+    // ---------- a day by its hours (web/dayHours.js) ----------
+    // The server filters the hours by category and protection. Search and the codec filter go by
+    // recording, so with one of those the day shows its recordings.
+    const perTrack = () => Boolean(f.q.trim()) || f.conv !== 'all';
+    const byHour = () => Boolean(f.day) && dayView() === 'hours' && !perTrack();
+    const hourQuery = () => String(new URLSearchParams({ date: f.day, ...(f.cat !== 'all' ? { category: f.cat } : {}), ...(f.prot ? { protected: f.prot } : {}) }));
+    let hours = null; // { of: the question, rows, error }
+    let hourSeq = 0;
+    let hoursAsked = ''; // the question on its way
+    /** The rows of the day and filters on the page, null until they are read. */
+    const hoursHere = () => (hours && f.day && hours.of === hourQuery() ? hours.rows : null);
+    async function loadHours(live = false) {
+      const mine = ++hourSeq;
+      if (!byHour()) { hours = null; hoursAsked = ''; return; } // (read again when they are shown next)
+      const of = hourQuery();
+      hoursAsked = of;
+      let got;
+      try {
+        const a = await api(`/api/vehicles/${encodeURIComponent(v.id)}/hours?${of}`);
+        got = { of, rows: a.hours || [], error: a.error || '' };
+      } catch (err) {
+        got = { of, rows: [], error: err.message };
+      }
+      if (!alive || mine !== hourSeq) return;
+      hours = got;
+      hoursAsked = '';
+      const show = () => {
+        if (byHour()) drawTracks();
+        const all = $('#ft-playall');
+        if (all && hoursHere()?.length) all.disabled = false; // (only a drive from the night before)
+      };
+      if (live) liveDraw(el, show, 'hz:ft-hours'); else show();
+    }
+    function drawSwitch() {
+      const box = $('#ft-view');
+      box.hidden = !f.day;
+      if (!f.day) return;
+      const was = document.activeElement?.closest?.('#ft-view [data-dh-view]')?.dataset.dhView;
+      const changed = paint(box, `${viewSwitchHtml(byHour() ? 'hours' : 'recordings', { button: 'btn sm' })}<p class="small faint" role="status">${byHour() ? 'Protect, delete and details are under By recording.' : perTrack() ? 'Search and the codec filter go by recording. By hour clears them.' : ''}</p>`);
+      if (changed && was) box.querySelector(`[data-dh-view="${was}"]`)?.focus({ preventScroll: true });
+    }
+    function drawHours() {
+      const rows = hoursHere();
+      const link = (hour, more = '') => `#/viewer?${new URLSearchParams({ day: f.day, hour: String(hour).padStart(2, '0') })}${more}`;
+      paint($('#ft-hours'), !rows ? '<p class="blank" role="status">Reading the day\'s hours…</p>'
+        : rows.length ? hoursHtml(rows, { latestFirst: true, vehicleId: v.id, h24: clockPref.h24, bytes: size, link: 'btn', play: (x) => link(x), export: (x) => link(x, '&export=1'), tag: (t) => pill(t.text, HOUR_TONE[t.kind] || '') })
+          : `<p class="blank">${hours.error ? h(hours.error) : 'No footage of this day matches these filters.'}</p>`);
+      $('#ft-foot').textContent = rows?.length ? `${count(rows.length, 'hour')} with footage, ${hourShort(rows[0].hour, clockPref.h24)} to ${hourShort(rows[rows.length - 1].hour + 1, clockPref.h24)} · keyboard: j / k move · Enter play` : '';
+    }
+    const offHours = wireHours($('#ft-hours').parentElement, {
+      onView: (view) => {
+        if (view === 'hours') {
+          f.sel.clear(); // (nothing stays selected out of sight)
+          if (perTrack()) {
+            f.q = '';
+            $('#ft-q').value = '';
+            f.conv = 'all';
+            local.set('ft.conv', 'all');
+            el.querySelectorAll('[data-segs="conv"] [data-v]').forEach((b) => { b.classList.toggle('on', b.dataset.v === 'all'); b.setAttribute('aria-checked', String(b.dataset.v === 'all')); });
+          }
+          loadHours();
+        }
+        drawTracks();
+      }
+    });
 
     // ---------- tracks ----------
     function filtered() {
@@ -283,6 +357,17 @@ export default {
       return pill(`${(e.codecs || []).map((c) => CODEC_NAME[c] || c).join('+') || 'converted'}${e.encoded < e.clips ? ` ${e.encoded}/${e.clips}` : ''}`, 'mag');
     }
     function drawTracks() {
+      const hourly = byHour();
+      $('#ft-hours').hidden = !hourly;
+      $('#ft-tracks').hidden = hourly;
+      drawSwitch();
+      if (hourly) {
+        shown = []; // (no track is under the keys)
+        if (!hoursHere() && hoursAsked !== hourQuery()) loadHours();
+        drawHours();
+        drawBulk();
+        return;
+      }
       shown = filtered();
       f.cur = Math.max(0, Math.min(f.cur, shown.length - 1));
       paint($('#ft-tracks'), shown.map((r, i) => {
@@ -365,7 +450,7 @@ export default {
         const n = ids.length - (out.missing || 0);
         toast(`${on ? `Protected ${count(n, 'recording')}: policies and the Bin skip ${n === 1 ? 'it' : 'them'}.` : 'Protection removed.'}${missingText(out.missing)}`, out.missing ? 'bad' : 'ok');
       });
-      await loadRecs();
+      await Promise.all([loadRecs(), loadHours()]);
     }
     async function trash(ids) {
       const list = recs.filter((r) => ids.includes(r.id));
@@ -381,7 +466,7 @@ export default {
         toast(`${count(out.moved.length, 'recording')} moved to the Recycle Bin (${size(out.bytes)}).${why}${canToast(out.can)}`, out.skipped?.length && !out.moved.length ? 'bad' : 'ok');
         movable.forEach((r) => f.sel.delete(r.id));
       });
-      await Promise.all([loadRecs(), loadDays()]);
+      await Promise.all([loadRecs(), loadDays(), loadHours()]);
     }
     async function trashDays(day, through) {
       let pv;
@@ -429,15 +514,15 @@ export default {
     }
 
     // ---------- filters ----------
-    onSegs(el, 'cat', (c) => { f.cat = c; local.set('ft.cat', c); loadDays(); loadRecs(); });
+    onSegs(el, 'cat', (c) => { f.cat = c; local.set('ft.cat', c); loadDays(); loadRecs(); loadHours(); });
     onSegs(el, 'conv', (c) => { f.conv = c; local.set('ft.conv', c); drawTracks(); });
-    $('#ft-prot').onchange = (e) => { f.prot = e.target.value; loadDays(); loadRecs(); };
+    $('#ft-prot').onchange = (e) => { f.prot = e.target.value; loadDays(); loadRecs(); loadHours(); };
     $('#ft-q').addEventListener('input', debounce((e) => { f.q = e.target.value; f.cur = 0; drawTracks(); }, 120));
     $('#ft-scan').onclick = (e) => act(e.currentTarget, async () => { await api(`/api/vehicles/${encodeURIComponent(v.id)}/scan`, { body: {} }); toast('Refreshing the inventory. Jobs shows the progress.'); });
     $('#ft-index').onclick = (e) => followIndex(e.currentTarget, true);
     followIndex($('#ft-index'), false);
 
-    await Promise.all([loadDays(), loadRecs()]);
+    await Promise.all([loadDays(), loadRecs(), loadHours()]);
 
     const row = (i) => $(`#ft-tracks li[data-i="${i}"]`);
     function move(i) {
@@ -450,13 +535,23 @@ export default {
       r?.querySelector('.tk-play')?.focus({ preventScroll: true });
     }
     return {
-      unmount() { alive = false; usb.destroy(); },
+      unmount() { alive = false; offHours(); usb.destroy(); },
       onTopics(t) {
         if (t.includes('inventory')) usb.refresh();
-        if (t.includes('inventory') || t.includes('bin')) { loadDays(true); loadRecs(true); }
+        if (t.includes('inventory') || t.includes('bin')) { loadDays(true); loadRecs(true); loadHours(true); }
       },
-      keys: [['j / k', 'Next / previous track'], ['Enter', 'Play the track'], ['x', 'Select the track'], ['p', 'Protect / unprotect'], ['Delete', 'Move to the Recycle Bin'], ['i', 'Track details'], ['/', 'Search']],
+      keys: [['j / k', 'Next / previous track or hour'], ['Enter', 'Play it'], ['x', 'Select the track'], ['p', 'Protect / unprotect'], ['Delete', 'Move to the Recycle Bin'], ['i', 'Track details'], ['/', 'Search']],
       onKey(e) {
+        if (byHour()) {
+          const step = { j: 1, ArrowDown: 1, k: -1, ArrowUp: -1 }[e.key];
+          if (step) {
+            const all = [...el.querySelectorAll('#ft-hours .dh-row')];
+            const at = all.findIndex((x) => x.contains(document.activeElement));
+            all[at < 0 ? 0 : Math.max(0, Math.min(all.length - 1, at + step))]?.querySelector('[data-dh-play]')?.focus();
+            return all.length > 0;
+          }
+          if (e.key !== '/') return false; // (the other keys act on a track)
+        }
         const r = shown[f.cur];
         switch (e.key) {
           case 'j': case 'ArrowDown': move(f.cur + 1); return true;

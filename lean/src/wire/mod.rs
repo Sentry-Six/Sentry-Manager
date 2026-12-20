@@ -433,7 +433,11 @@ fn register(srv: &Arc<Server>, r: &mut Router) {
             if c.method != Method::HEAD {
                 c.method = Method::GET;
             }
-            tokio::task::spawn_blocking(move || viewer::scrub(&s, &c)).await.unwrap_or_else(|_| internal())
+            // (this is dropped when the browser closes the request, as it does for a clip the
+            // pointer passed: its grid is then not made in front of the one it stopped at)
+            let gone = crate::viewer::scrub::Gone::default();
+            let _here = gone.held();
+            tokio::task::spawn_blocking(move || crate::viewer::scrub::asked_by(gone, || viewer::scrub(&s, &c))).await.unwrap_or_else(|_| internal())
         })
     });
     let s = srv.clone();

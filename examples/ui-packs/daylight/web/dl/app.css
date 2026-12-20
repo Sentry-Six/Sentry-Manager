@@ -305,6 +305,23 @@ dialog.dlg.dlg-news { width: min(640px, calc(100vw - 24px)); }
 
 .day-hero { display: flex; gap: 14px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; margin-bottom: 20px; }
 .rec-list { display: flex; flex-direction: column; gap: 14px; }
+/* a day by the hour (web/dayHours.js) in Daylight's look, light or dark */
+.dh-list, .dh-switch, .dh-hours {
+  --dh-fg: var(--text); --dh-muted: var(--muted); --dh-line: var(--border-strong); --dh-field: var(--surface); --dh-radius: var(--radius); --dh-font: var(--font);
+  --dh-have: #0d6b6b; --dh-gap: var(--surface-3); --dh-accent: var(--accent); --dh-accent-fg: var(--accent-ink); --dh-sentry: #e58a00; --dh-saved: #9a86ff;
+}
+/* (the event marks stay apart from the minutes under them in the dark too) */
+:root[data-theme="dark"] :is(.dh-list, .dh-switch, .dh-hours) { --dh-have: #2f8f89; --dh-sentry: #f0b860; --dh-saved: #c3b9ff; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) :is(.dh-list, .dh-switch, .dh-hours) { --dh-have: #2f8f89; --dh-sentry: #f0b860; --dh-saved: #c3b9ff; } }
+.dh-row { border-color: var(--border); box-shadow: var(--shadow-1); padding: 12px; }
+.dh-h { font-size: 18px; }
+.dh-meta { font-size: 15px; }
+.dh-ticks, .dh-nopic { font-size: 12px; }
+.dh-b { min-height: 44px; border-radius: 999px; font-size: 15px; }
+/* (links change colour under the mouse: not on the filled button) */
+.dh-b.dh-go:hover { background: var(--accent-hover); color: var(--accent-ink); }
+.day-view { display: flex; gap: 8px 14px; align-items: center; flex-wrap: wrap; margin: 0 0 14px; }
+#hour-row { margin: 0 0 12px; }
 .rec-card { display: grid; grid-template-columns: 220px 1fr; gap: 18px; padding: 14px; align-items: start; }
 .rec-card.selected { outline: 3px solid var(--accent); outline-offset: -1px; }
 .rec-card .thumb { aspect-ratio: 16 / 9; border-radius: 12px; cursor: pointer; border: 0; padding: 0; width: 100%; }
@@ -540,7 +557,7 @@ dialog.dlg.dlg-news { width: min(640px, calc(100vw - 24px)); }
   body[data-player] .topbar, body[data-player] .tabbar { display: none; }
   body[data-player] .main { padding-bottom: env(safe-area-inset-bottom); }
   body[data-player] .viewer-page { padding: 8px max(10px, env(safe-area-inset-right)) 24px max(10px, env(safe-area-inset-left)); }
-  body[data-player] .viewer-title { display: none; }
+  body[data-player] .viewer-title, body[data-player] #hour-row { display: none; }
   .player { border-radius: 14px; padding: 6px; }
   .cams { grid-template-columns: repeat(3, 1fr); }
   .cam { aspect-ratio: 16 / 9; }

@@ -1226,6 +1226,7 @@
   // for the whole day. A day the reader opens lists its recordings and stays
   // open (live updates, filters, paging, coming back to the page) until they
   // close it or pick another vehicle; picking a date in the filter opens it.
+  // An open day shows its hours at first, or its recordings (web/dayHours.js).
   pages.footage = async () => {
     const v = current();
     const f = state.footage;
@@ -1259,6 +1260,10 @@
     f.dayRecs = new Map(loaded);
     f.data = { recordings: loaded.flatMap(([, list]) => list || []) };
     const sel = [...f.selected];
+    // (the recordings are there beside the hours: ticking the day selects those)
+    const byHour = await hoursOfDays(v, data.days.map((d) => d.day).filter((day) => f.open.has(day)));
+    if (seq !== renderSeq) return;
+    f.dayHours = byHour;
     const selRecs = f.data.recordings.filter((r) => f.selected.has(r.id));
     html += `<div class="filters">
         <label class="field">Category<select class="input" id="f-cat">
@@ -1366,6 +1371,44 @@
   }
 
   let footDays = null; // web/footageDays.js, once the Footage page has loaded it
+  let dayHours = null; // web/dayHours.js, the same
+  let dayHoursLoad = null;
+  const isDay = (day) => /^\d{4}-\d\d-\d\d$/.test(day);
+  /** The open days by the hour: day -> GET …/hours, null for one that could not be read. Empty in the recordings view. */
+  async function hoursOfDays(v, days) {
+    dayHoursLoad ||= import('/web/dayHours.js').then((m) => {
+      m.addHoursCss();
+      m.wireHours(page, { onView: dayViewPicked });
+      dayHours = m;
+    }, () => { dayHoursLoad = null; }); // (without it: the recordings, and asked for again next time)
+    await dayHoursLoad;
+    if (dayHours?.dayView() !== 'hours') return new Map();
+    const f = state.footage;
+    const q = (day) => new URLSearchParams({ date: day, ...(f.category === 'all' ? {} : { category: f.category }), ...(f.prot ? { protected: f.prot } : {}) });
+    return new Map(await Promise.all(days.filter(isDay).map((day) => api(`/api/vehicles/${v.id}/hours?${q(day)}`).then((x) => [day, x], () => [day, null]))));
+  }
+  /** "By hour" or "By recording" picked: the page again, the focus back on the switch of that day. */
+  async function dayViewPicked(view) {
+    const day = document.activeElement?.closest?.('.day')?.dataset.day;
+    await render();
+    if (day) page.querySelector(`.day[data-day="${CSS.escape(day)}"] [data-dh-view="${view}"]`)?.focus({ preventScroll: true });
+  }
+  const HOUR_CHIP = { sentry: 'amber', saved: 'green', can: 'can', encoded: 'blue', protected: 'green' };
+  /** What an open day shows: its hours or its recordings, under the switch between them. */
+  function dayBody(v, d, recs, failed) {
+    const unread = (what) => `<p class="muted">The ${what} of this day could not be read. <button class="btn sm" type="button" data-day-retry>Try again</button></p>`;
+    const byHour = state.footage.dayHours;
+    const head = dayHours && isDay(d.day) ? `<div class="day-view">${dayHours.viewSwitchHtml()}${byHour.has(d.day) ? '<span class="muted small">To protect, delete or look into one recording, pick By recording.</span>' : ''}</div>` : '';
+    if (!byHour.has(d.day)) return `${head}${failed ? unread('recordings') : recs.map((r) => recCard(v, r)).join('') || '<p class="muted">No recordings.</p>'}`;
+    const hours = byHour.get(d.day);
+    if (!hours) return `${head}${unread('hours')}`;
+    if (!hours.hours.length) return `${head}<p class="muted">No footage by the hour on this day.</p>`;
+    const viewer = (hour, more = {}) => `#/viewer?${new URLSearchParams({ vehicle: v.id, day: d.day, hour: String(hour).padStart(2, '0'), ...more })}`;
+    return `${head}${dayHours.hoursHtml(hours.hours, {
+      vehicleId: v.id, h24: clockPref.h24, bytes, play: (h) => viewer(h), export: (h) => viewer(h, { export: '1' }),
+      tag: (t) => `<span class="chip ${HOUR_CHIP[t.kind] || ''}">${esc(t.text)}</span>`
+    })}`;
+  }
   const DAYS_PER_PAGE = 30;
   const CODEC_NAMES = { h265: 'H.265', av1: 'AV1', h264: 'H.264' };
   // footMinutes of web/duration.js (app.js is not a module; test/duration.test.js checks the two agree)
@@ -1506,10 +1549,10 @@
           <button class="btn" data-delete-through>Delete through this date</button>
         </div>
       </div>
-      <button class="day-toggle" type="button" data-toggle aria-expanded="${open}">${open ? '▾ Hide recordings' : `▸ Show ${plural(d.recordings, 'recording')}`}</button>
+      <button class="day-toggle" type="button" data-toggle aria-expanded="${open}">${open ? `▾ Hide ${f.dayHours.has(d.day) ? 'hours' : 'recordings'}` : `▸ Show ${plural(d.recordings, 'recording')}${dayHours?.dayView() === 'hours' && isDay(d.day) ? ' by the hour' : ''}`}</button>
       ${open ? dayArchiveNote(d) : ''}
       ${open ? dayCarFilesNote(d) : ''}
-      ${open ? `<div class="recs">${failed ? '<p class="muted">The recordings of this day could not be read. <button class="btn sm" type="button" data-day-retry>Try again</button></p>' : recs.map((r) => recCard(v, r)).join('') || '<p class="muted">No recordings.</p>'}</div>` : ''}
+      ${open ? `<div class="recs">${dayBody(v, d, recs, failed)}</div>` : ''}
     </article>`;
   }
 
@@ -1770,7 +1813,8 @@
   pages.viewer = () => {
     page.innerHTML = '';
     // a link to a moment, as the other interfaces take it (the Nerd panel's
-    // CAN search): #/viewer?day=YYYY-MM-DD&at=<clip>~<second>
+    // CAN search): #/viewer?day=YYYY-MM-DD&at=<clip>~<second>, or to an hour of
+    // a day (Footage > By hour): &hour=HH, with &export=1 for the Export panel
     const q = new URLSearchParams(location.hash.split('?')[1] || '');
     if (q.get('day') || q.get('at')) {
       if (q.get('vehicle') && q.get('vehicle') !== state.vehicleId && state.vehicles.some((v) => v.id === q.get('vehicle'))) {
@@ -1780,7 +1824,7 @@
         state.footage.offset = 0;
         state.footage.selected.clear();
       }
-      const url = studioUrl('viewer', { ...(q.get('day') ? { date: q.get('day') } : {}), ...(q.get('at') ? { at: q.get('at') } : {}) });
+      const url = studioUrl('viewer', { ...(q.get('day') ? { date: q.get('day') } : {}), ...Object.fromEntries(['at', 'hour', 'export'].filter((k) => q.get(k)).map((k) => [k, q.get(k)])) });
       if (frames.viewer?.dataset.src === url) { frames.viewer.remove(); delete frames.viewer; } // the same moment again: seek again
       pendingFrame.viewer = url;
       history.replaceState(null, '', '#/viewer');
@@ -3176,7 +3220,7 @@
 })();
 
 // Footage thumbnails flip through their recording under the mouse (web/scrub.js)
-import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.day-thumb, .thumb')).catch(() => {});
+import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.day-thumb, .thumb, .dh-pic')).catch(() => {});
 // saved by converting, month by month, wherever a page puts a placeholder (web/savingsChart.js)
 import('/web/savingsChart.js').then((m) => m.watchSavingsCharts(document.body)).catch(() => {});
 // the hidden Nerd settings: tap Version seven times on the Settings page (web/nerd.js)

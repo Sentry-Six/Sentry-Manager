@@ -84,4 +84,5 @@ export function changeScope(f, next) {
   Object.assign(f, next, { offset: 0, selecting: false });
   f.selection.clear();
   f.dayRecs.clear();
+  f.dayHours?.clear();
 }

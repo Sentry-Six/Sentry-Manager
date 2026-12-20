@@ -25,6 +25,8 @@ Install: Settings → Interface → Upload a pack, pick `daylight.zip`
   footage, and picture cards for each day. Tap a day to see its drives,
   Sentry events and saved clips: play, protect, move to the Recycle Bin (with
   **Undo**), or tidy up the whole day ("this day" / "this day and older").
+  A day opens by the hour: a bar of each hour's minutes, with Play and Export;
+  "By recording" shows the recordings, to protect, move or look inside.
 - **A big, simple Viewer** (its own code, no Studio). All six cameras laid
   out like the car, played in sync from `/api/media`; tap a camera to make it
   big, tap again for the grid. Large play controls, a scrubber, clip buttons,
@@ -61,7 +63,7 @@ and the electricity price).
 | J / L | Back / forward 10 seconds |
 | , / . | One frame back / forward (pauses) |
 | [ / ] | Previous / next clip |
-| P / N | Earlier / later recording that day |
+| P / N | Earlier / later recording that day (or hour, with one hour open) |
 | 1 – 6 | Make a camera big (front, rear, left side, right side, left pillar, right pillar) |
 | 0, G or Esc | All cameras |
 | − / + | Slower / faster |

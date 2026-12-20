@@ -206,6 +206,82 @@ test('marks stay on the footage they were made on, and never carry over to anoth
   panel.destroy();
 });
 
+test('a time of day as typed', async () => {
+  const { readTime } = await load('web/exportPanel.js');
+  const h = (a, b = 0, c = 0) => a * 3600 + b * 60 + c;
+  const cases = { '15:20': h(15, 20), '3:20:05 pm': h(15, 20, 5), '3 PM': h(15), '12:00 am': 0, '12:30 p.m.': h(12, 30), 1520: h(15, 20), '07:05': h(7, 5), ' 3:20:00 PM ': h(15, 20) };
+  for (const [text, want] of Object.entries(cases)) assert.equal(readTime(text), want, text);
+  for (const text of ['', '15', '24:00', '13 PM', '3:60', 'noon', '3:20:99', null]) assert.ok(Number.isNaN(readTime(text)), String(text));
+});
+
+test('a time of day finds its clip, past midnight, in a gap and in the hour that comes twice', async () => {
+  const { marksAt } = await load('web/exportPanel.js');
+  const h = (a, b = 0, c = 0) => a * 3600 + b * 60 + c;
+  const clips = (...keys) => keys.map((key) => ({ key, len: 60 }));
+  const day = clips('2026-11-03_10-00-00', '2026-11-03_10-00-59', '2026-11-03_12-00-00');
+  assert.deepEqual(marksAt(day, h(10, 0, 30)), { marks: [{ index: 0, t: 30 }], exact: true });
+  assert.deepEqual(marksAt(day, h(10, 0, 59)), { marks: [{ index: 1, t: 0 }], exact: true }, 'two clips overlap by a second: the later');
+  assert.deepEqual(marksAt(day, h(10, 10)), { marks: [{ index: 1, t: 60 }], exact: false });
+  assert.deepEqual(marksAt(day, h(11, 50)), { marks: [{ index: 2, t: 0 }], exact: false });
+  assert.deepEqual(marksAt(day, h(9)), { marks: [{ index: 0, t: 0 }], exact: false });
+  // a drive past midnight, also where only its last clip runs over
+  const night = clips('2026-11-03_23-59-30', '2026-11-04_00-00-30');
+  assert.deepEqual(marksAt(night, h(0, 0, 10)), { marks: [{ index: 0, t: 40 }], exact: true });
+  assert.deepEqual(marksAt(night, h(0, 1)), { marks: [{ index: 1, t: 30 }], exact: true });
+  assert.deepEqual(marksAt(night.slice(0, 1), h(0, 0, 10)), { marks: [{ index: 0, t: 40 }], exact: true });
+  // the same time on two days, and in the hour the clocks went back over
+  assert.deepEqual(marksAt(clips('2026-11-03_08-00-00', '2026-11-04_08-00-00'), h(8, 0, 5)).marks, [{ index: 0, t: 5 }, { index: 1, t: 5 }]);
+  const back = [...clips('2026-11-01_01-10-00'), { key: '2026-11-01_01-09-50', len: 60, clockBack: true }];
+  assert.deepEqual(marksAt(back, h(1, 10, 5)), { marks: [{ index: 0, t: 5 }, { index: 1, t: 15 }], exact: true });
+  assert.equal(marksAt([], 5), null);
+});
+
+test('an hour a few seconds over the most an export can be is cut to it; a longer stretch is not', async () => {
+  const { fitted } = await load('web/exportPanel.js');
+  const parts = (n, s) => Array.from({ length: n }, (_, i) => ({ i, from: 0, to: s }));
+  const hour = fitted(parts(61, 60));
+  assert.deepEqual([hour.parts.length, Math.round(hour.secs), hour.cut], [60, 3600, true]);
+  assert.ok(hour.secs <= 3600);
+  const some = fitted(parts(60, 60.5));
+  assert.equal(some.cut, true);
+  assert.ok(some.secs <= 3600 && some.secs > 3599.9);
+  assert.equal(some.parts.at(-1).to.toFixed(2), '30.45');
+  assert.deepEqual([fitted(parts(70, 60)).cut, fitted(parts(70, 60)).secs], [false, 4200]);
+  assert.equal(fitted(parts(3, 60)).cut, false);
+});
+
+test('the start and the end typed, and an hour opened with both set', async (t) => {
+  const twice = [at('2026-11-01_01-10-00'), at('2026-11-01_01-11-00'), { ...at('2026-11-01_01-10-30'), clockBack: true }, at('2026-11-01_03-00-00')];
+  const view = { clips: twice };
+  const page = await panelOn(t, (method) => (method === 'POST' ? exported('done') : { exports: [exported('done')] }), view);
+  const { panel, $, click } = await page.open();
+  const type = async (which, text) => { $(`${which}-time`).value = text; await click('type', { which }); };
+  assert.equal($('start-time').value, '1:10:00 AM');
+  await type('end', '1:11:20 am');
+  assert.match($('end').textContent, /^1:11:20 AM/);
+  assert.match($('note').innerHTML, /clocks went back, so this time is here twice: the first is used/);
+  await click('other');
+  assert.match($('note').innerHTML, /the second is used/);
+  await click('go');
+  const sent = () => page.asked.filter(([method]) => method === 'POST').at(-1)[2].clips.map((c) => [c.key, c.from, c.to]);
+  assert.deepEqual(sent(), [['2026-11-01_01-10-00', 0, 60], ['2026-11-01_01-11-00', 0, 60], ['2026-11-01_01-10-30', 0, 50]]);
+  // a gap: the nearest footage, said; the same box pressed again does not hide it
+  await type('end', '2:30');
+  assert.match($('note').innerHTML, /no footage at 2:30\. The nearest is 3:00:00 AM/);
+  await click('type', { which: 'end' });
+  assert.match($('note').innerHTML, /no footage at 2:30/);
+  await type('end', 'later');
+  assert.match($('err').textContent, /Type the end as a time of day, like 3:20 PM/);
+  // an hour from the Footage page: all of what is loaded
+  await panel.openWith();
+  assert.match($('start').textContent, /^1:10:00 AM/);
+  assert.match($('end').textContent, /^3:01:00 AM/);
+  await panel.openWith({ index: 1, t: 5 }, { index: 1, t: 25 });
+  assert.equal($('end-time').value, '1:11:25 AM');
+  assert.equal($('err').hidden, true);
+  panel.destroy();
+});
+
 test('a cancel that comes too late shows the finished video, and one that fails keeps following', async (t) => {
   let late = false;
   const page = await panelOn(t, (method, url) => {

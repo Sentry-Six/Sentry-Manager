@@ -1,9 +1,10 @@
-// Footage: days on the left, a dense sortable/filterable recordings table on the right,
-// keyboard bulk selection and a raw-JSON inspector drawer.
+// Footage: days on the left; on the right the chosen day by the hour (web/dayHours.js), or a
+// dense sortable/filterable recordings table with keyboard bulk selection and a raw-JSON inspector drawer.
 import { esc, api, state, current, bytes, plural, dayTitle, ago, icon, toast, confirmDialog, busy, jsonHtml, debounce, store, CAMERAS, CAMERA_LABEL, CAMERA_SHORT, humanize, liveDraw, wall, wallDay, footMinutes, trackLength, hourOpts } from '../core.js';
 import { split, seg, wireSeg, drawer, empty, chip } from '../ui.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
+import { addHoursCss, dayView, viewSwitchHtml, hoursHtml, wireHours } from '/web/dayHours.js';
 import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
 
 /** A recording's place tag: at the saved place it started and ended at, else from one and/or to one. */
@@ -69,6 +70,10 @@ async function followIndex(b, start) {
   }
 }
 
+// an hour's tags in this pack's own (web/dayHours.js says which)
+const HOUR_TAG = { sentry: 'cat Sentry', saved: 'cat Saved', can: 'cat can', encoded: 'tag enc', protected: 'prot small' };
+const hourTag = (t) => `<span class="${HOUR_TAG[t.kind] || 'cat'}">${t.kind === 'protected' ? `${icon('lock', 'ico xs')} ` : ''}${esc(t.text)}</span>`;
+
 const CODEC = { h264: 'H.264', h265: 'H.265', av1: 'AV1', hevc: 'H.265' };
 const COLS = [
   ['start', 'Start'], ['category', 'Type'], ['minutes', 'Dur'], ['cameras', 'Cams'], ['fileCount', 'Files'], ['bytes', 'Size'], ['enc', 'Codec'], ['protected', '']
@@ -100,6 +105,11 @@ export default {
     let total = 0;
     let shown = [];
     let alive = true;
+    // One day: by the hour at first, or by recording (remembered in this browser). The search and the
+    // codec filter are about recordings, so with one of them set the day is shown by recording.
+    let view = dayView();
+    const hourly = () => Boolean(f.date) && view === 'hours' && f.conv === 'all' && !f.text.trim();
+    addHoursCss();
 
     el.innerHTML = `
       <div class="phead">
@@ -119,10 +129,14 @@ export default {
       </div>
       <div id="fo-split">
         <section class="days-pane" aria-label="Days"><div class="pane-title"><span>Days</span><span class="faint small" id="fo-days-n"></span></div><div class="days" id="fo-days"></div></section>
-        <section class="recs-pane" aria-label="Recordings">
-          <div class="bulk" id="fo-bulk"></div>
-          <div class="tscroll" id="fo-tbox"><table class="dtable recs" id="fo-table" aria-label="Recordings" aria-multiselectable="true"></table></div>
-          <div class="table-foot" id="fo-foot"></div>
+        <section class="recs-pane" aria-label="Recordings" id="fo-pane">
+          <div class="day-view" id="fo-view" hidden></div>
+          <div id="fo-hours" hidden></div>
+          <div id="fo-recs">
+            <div class="bulk" id="fo-bulk"></div>
+            <div class="tscroll" id="fo-tbox"><table class="dtable recs" id="fo-table" aria-label="Recordings" aria-multiselectable="true"></table></div>
+            <div class="table-foot" id="fo-foot"></div>
+          </div>
         </section>
       </div>`;
     split(el.querySelector('#fo-split'), { id: 'footage', initial: 260, min: 230, max: 520 });
@@ -203,7 +217,109 @@ export default {
       if (live) liveDraw([$('#fo-sum'), $('#fo-table')], show, 'flux:fo-recs'); else show();
     }
 
-    // ---------- days ----------
+    // ---------- days by the hour ----------
+    let hourSeq = 0;
+    let hourDrawn = 0;
+    let hoursNow = ''; // what the rows show: a live update that changes nothing leaves them (and the focus) alone
+    const hourQuery = () => String(new URLSearchParams({ date: f.date, ...(f.category === 'all' ? {} : { category: f.category }), ...(f.prot ? { protected: f.prot } : {}) }));
+    async function loadHours(live = false) {
+      const question = hourQuery();
+      const mine = ++hourSeq;
+      recDrawn = ++recSeq; // (a list of recordings still on its way is not drawn over the hours)
+      const late = () => !alive || !hourly() || question !== hourQuery() || mine < hourDrawn;
+      let out;
+      try {
+        out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/hours?${question}`);
+      } catch (err) { out = { failed: err.message }; }
+      if (late()) return;
+      hourDrawn = mine;
+      const show = () => {
+        if (late()) return; // (held back while text was highlighted)
+        const rows = out.hours || [];
+        const day = f.date;
+        $('#fo-sum').textContent = out.failed ? dayTitle(day)
+          : `${plural(rows.length, 'hour')} with footage on ${dayTitle(day)} · ${plural(out.minutes, 'minute')} · ${bytes(out.bytes)} · inventory ${ago(out.scannedAt)}${out.scanning ? ' · scanning…' : ''} · times are the vehicle's (${v.timezone || 'local'})`;
+        const link = (hour) => `#/viewer?day=${encodeURIComponent(day)}&hour=${String(hour).padStart(2, '0')}`;
+        const html = out.failed ? `<p class="bad-text">${esc(out.failed)}</p>`
+          : !rows.length ? '<p class="muted">No footage on this day with these filters.</p>'
+            : `${hoursHtml(rows, {
+              // (as the table orders them, where that is by time)
+              latestFirst: f.sort.key !== 'start' || f.sort.dir < 0, vehicleId: v.id, h24: hourOpts().hour12 === false, bytes,
+              play: link, export: (hour) => `${link(hour)}&export=1`, link: 'btn', tag: hourTag
+            })}<p class="table-foot hour-key"><span><i class="k-have"></i>footage</span><span><i class="k-sentry"></i>Sentry event</span><span><i class="k-saved"></i>Saved event</span><span>Protect, delete and details are under By recording.</span></p>`;
+        if (html === hoursNow) return;
+        hoursNow = html;
+        // (drawn anew: the focus stays on the same hour's button)
+        const at = document.activeElement?.closest?.('#fo-hours .dh-row');
+        const what = at && (document.activeElement.matches('[data-dh-export]') ? '[data-dh-export]' : '[data-dh-play]');
+        $('#fo-hours').innerHTML = html;
+        if (at) $(`#fo-hours .dh-row[data-hour="${at.dataset.hour}"] ${what}`)?.focus({ preventScroll: true });
+      };
+      if (live) liveDraw([$('#fo-sum'), $('#fo-hours')], show, 'flux:fo-hours'); else show();
+    }
+    /** The switch above a day, and which of the two is shown under it. */
+    let barNow = null;
+    let pane = null; // the day shown by the hour, '' for the table
+    function arrange() {
+      const on = hourly();
+      const bar = $('#fo-view');
+      const forced = !on && view === 'hours';
+      bar.hidden = !f.date;
+      const html = f.date ? `${viewSwitchHtml(on ? 'hours' : 'recordings')}${forced ? `<span class="small muted" role="status">${f.text.trim() ? 'A search' : 'The codec filter'} works by recording. By hour clears it.</span>` : ''}` : '';
+      if (html !== barNow) {
+        const focused = bar.contains(document.activeElement);
+        barNow = html;
+        bar.innerHTML = html;
+        if (focused) bar.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+      }
+      $('#fo-hours').hidden = !on;
+      $('#fo-recs').hidden = on;
+      const now = on ? f.date : '';
+      if (now === pane) return;
+      pane = now;
+      if (on) {
+        // (nothing stays selected in a table that is out of sight)
+        f.selected.clear();
+        recs = [];
+        shown = [];
+        hoursNow = '';
+        $('#fo-hours').innerHTML = '<p class="muted">Loading…</p>';
+      } else {
+        $('#fo-table').innerHTML = '<tbody><tr><td class="muted" style="padding:18px">Loading…</td></tr></tbody>';
+        $('#fo-foot').textContent = '';
+        drawBulk();
+      }
+    }
+    let listing = null; // the table's answer on its way
+    /** What the right side shows now, read again. */
+    async function load(live = false) {
+      arrange();
+      if (hourly()) { await loadHours(live); return; }
+      const mine = loadRecs(live);
+      listing = mine;
+      await mine;
+      if (listing === mine) listing = null;
+    }
+    /** A filter of the page itself changed: the table is drawn again, or the other view comes in. */
+    function refilter(was) {
+      if (hourly() !== was) { load(); return; }
+      arrange();
+      if (!hourly() && !(listing && !recs.length)) drawTable();
+    }
+    const stopHours = wireHours($('#fo-pane'), {
+      onView(to) {
+        view = to;
+        if (to === 'hours') {
+          // (what only the table can filter goes, or the hours could not be shown)
+          f.text = '';
+          $('#fo-text').value = '';
+          if (f.conv !== 'all') { el.querySelector('[data-seg="conv"] button[data-v="all"]').click(); return; }
+        }
+        load();
+      }
+    });
+
+    // ---------- the day list ----------
     function drawDays() {
       const list = days.days || [];
       $('#fo-days-n').textContent = `${days.total ?? 0} days`;
@@ -268,7 +384,7 @@ export default {
       f.cursor = 0;
       history.replaceState(null, '', day ? `#/footage?day=${day}` : '#/footage');
       drawDays();
-      loadRecs();
+      load();
     }
     async function deleteDays(day, through) {
       let preview;
@@ -469,7 +585,7 @@ export default {
         const n = ids.length - (out.missing || 0);
         toast(`${on ? `Protected ${plural(n, 'recording')}: policies and the Recycle Bin skip ${n === 1 ? 'it' : 'them'}.` : 'Protection removed.'}${missingText(out.missing)}`, out.missing ? 'bad' : 'ok');
       });
-      await loadRecs();
+      await load();
     }
     async function trash(ids) {
       const list = recs.filter((r) => ids.includes(r.id));
@@ -490,7 +606,7 @@ export default {
         toast(`${plural(out.moved.length, 'recording')} moved to the Recycle Bin (${bytes(out.bytes)}).${why}${canToast(out.can)}`, out.skipped?.length && !out.moved.length ? 'bad' : 'ok');
         movable.forEach((r) => f.selected.delete(r.id));
       });
-      await Promise.all([loadRecs(), loadDays()]);
+      await Promise.all([load(), loadDays()]);
     }
     async function inspect(r) {
       const d = drawer({ title: `Recording ${wallDay(r.start)}`, wide: true, html: '<div class="loading"><i></i><i></i><i></i></div>' });
@@ -540,23 +656,24 @@ export default {
     }
 
     // ---------- filters ----------
-    wireSeg(el, 'cat', (c) => { f.category = c; store.set('fo:cat', c); loadDays(); loadRecs(); });
-    wireSeg(el, 'conv', (c) => { f.conv = c; store.set('fo:conv', c); drawTable(); });
-    $('#fo-prot').onchange = (e) => { f.prot = e.target.value; loadDays(); loadRecs(); };
-    $('#fo-text').addEventListener('input', debounce((e) => { f.text = e.target.value; f.cursor = 0; drawTable(); }, 100));
+    wireSeg(el, 'cat', (c) => { f.category = c; store.set('fo:cat', c); loadDays(); load(); });
+    wireSeg(el, 'conv', (c) => { const was = hourly(); f.conv = c; store.set('fo:conv', c); refilter(was); });
+    $('#fo-prot').onchange = (e) => { f.prot = e.target.value; loadDays(); load(); };
+    $('#fo-text').addEventListener('input', debounce((e) => { if (!alive) return; const was = hourly(); f.text = e.target.value; f.cursor = 0; refilter(was); }, 100));
     $('#fo-scan').onclick = (e) => busy(e.currentTarget, async () => { await api(`/api/vehicles/${encodeURIComponent(v.id)}/scan`, { body: {} }); toast('Refreshing the inventory… Jobs shows the progress.'); });
     $('#fo-index').onclick = (e) => followIndex(e.currentTarget, true);
     followIndex($('#fo-index'), false);
 
-    await Promise.all([loadDays(), loadRecs()]);
+    await Promise.all([loadDays(), load()]);
 
     return {
-      unmount() { alive = false; usb.destroy(); },
+      unmount() { alive = false; stopHours(); usb.destroy(); },
       onTopics(topics) {
         if (topics.includes('inventory')) usb.refresh();
-        if (topics.includes('inventory') || topics.includes('bin')) { loadDays(true); loadRecs(true); }
+        if (topics.includes('inventory') || topics.includes('bin')) { loadDays(true); load(true); }
       },
       onKey(e) {
+        if (hourly()) return false; // (the keys are the table's)
         const r = shown[f.cursor];
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') { selectShown(); return true; }
         if (e.ctrlKey || e.metaKey || e.altKey) return false;
@@ -579,9 +696,12 @@ export default {
         }
       },
       commands: () => [
-        { group: 'Footage', label: 'Select every recording shown', icon: 'check', run: selectShown },
-        { group: 'Footage', label: 'Move selection to the Recycle Bin', icon: 'bin', run: () => trash([...f.selected]) },
-        { group: 'Footage', label: 'Protect selection', icon: 'lock', run: () => protect([...f.selected], true) },
+        ...(f.date ? [['hours', 'Show this day by hour'], ['recordings', 'Show this day by recording']].map(([to, label]) => ({ group: 'Footage', label, icon: 'footage', run: () => $(`#fo-view [data-dh-view="${to}"]`)?.click() })) : []),
+        ...(hourly() ? [] : [
+          { group: 'Footage', label: 'Select every recording shown', icon: 'check', run: selectShown },
+          { group: 'Footage', label: 'Move selection to the Recycle Bin', icon: 'bin', run: () => trash([...f.selected]) },
+          { group: 'Footage', label: 'Protect selection', icon: 'lock', run: () => protect([...f.selected], true) }
+        ]),
         { group: 'Footage', label: 'Show not-converted only', icon: 'encoder', run: () => el.querySelector('[data-seg="conv"] button[data-v="no"]')?.click() },
         ...(days?.days || []).slice(0, 10).map((d) => ({ group: 'Footage day', label: `Show ${d.day}`, icon: 'footage', run: () => pickDay(d.day) }))
       ]

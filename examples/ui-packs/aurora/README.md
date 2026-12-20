@@ -44,10 +44,14 @@ same place, or open `/original` in a browser.
   refresh, download, clear into the archive, cleared logs).
 - **Footage**: a horizontal filmstrip of days with thumbnails (category dots,
   minutes, size, protected, encoded), category filter, protected only, jump to a
-  date. Under it the chosen day: Play day, select all, Delete this day, Delete
-  through this date; each recording as a glass card (play, protect/unprotect,
+  date. Under it the chosen day: Play day, Delete this day, Delete through this
+  date, and one row per hour with footage (a bar of its 60 minutes with the
+  Sentry and Saved events, Play, Export). **By recording** instead shows select
+  all and each recording as a glass card (play, protect/unprotect,
   move to the Bin, files with codecs and downloads), and bulk actions.
-- **Viewer**: the six cameras as a cockpit. Front large in the middle, the
+- **Viewer**: the six cameras as a cockpit. A row of hour buttons
+  plays one hour of the day or the whole day (`?hour=15` in the address;
+  `&export=1` opens the Export panel on it). Front large in the middle, the
   pillars and repeaters angled around it like side windows, the back camera as
   a rear-view-mirror strip on top (mirror it with **Mirror**). The cameras are
   sized to sit above where the control bar and the dock rest, so none is

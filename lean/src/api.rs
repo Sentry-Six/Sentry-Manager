@@ -251,6 +251,88 @@ fn days(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
     ok(Value::Object(out))
 }
 
+/// An event's reason, when it was read before (the day's recordings, the event map): this answer
+/// reads nothing from the share.
+fn known_reason(v: &Vehicle, files: &Arc<crate::scanner::FileList>, rec: &Recording) -> Value {
+    let info = crate::viewer::get().and_then(|viewer| viewer.spots.known(&v.id, files, rec)).map(Value::Object);
+    let info = info.or_else(|| rec.event_json().and_then(|rel| EVENT_JSON.lock().unwrap().last(&v.root.join(rel))));
+    info.and_then(|i| i.get("reason").filter(|r| r.as_str().is_some_and(|s| !s.is_empty())).cloned()).unwrap_or(Value::Null)
+}
+
+/// A day by the clock: one entry an hour with footage, earliest first, for the Footage page's
+/// "By hour" list and the Viewer's hour buttons. `category` and `protected` as for the recordings.
+fn hours(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
+    let Some(day) = valid_day(q.get("date")) else { return error(StatusCode::BAD_REQUEST, "date is a day: YYYY-MM-DD.") };
+    let what = || format!("GET /api/vehicles/{}/hours", v.id);
+    let st = app.state_of(&v.id).unwrap_or_default();
+    // (a drive past midnight is listed under its first day: its minutes of this day count here)
+    let mut other = q.clone();
+    for k in ["date", "from", "to"] {
+        other.remove(k);
+    }
+    let list = match asked(app, v, &st.recordings, &other) {
+        Ok(l) => l,
+        Err(e) => return failed(app, &what(), &e),
+    };
+    let list: Vec<&Recording> = list.into_iter().filter(|r| r.day.as_str() <= day && r.last_day.as_str() >= day).collect();
+    let has_can = match app.core.has_can(&v.id) {
+        Ok(h) => h,
+        Err(e) => return failed(app, &what(), &e.message),
+    };
+    let later = crate::viewer::clock_back::later(&st.file_list, &v.timezone);
+    let rows = inventory::day_hours(&list, &st.codecs, day, &later);
+    // each event in the hour it happened, or the nearest of its hours with footage
+    let mut marks: Vec<Vec<Value>> = vec![Vec::new(); rows.len()];
+    for r in &list {
+        let Some(at) = r.event_at.as_deref().filter(|at| at.len() == 19 && &at[..10] == day) else { continue };
+        let (Ok(hour), Ok(minute), Ok(second)) = (at[11..13].parse::<usize>(), at[14..16].parse::<usize>(), at[17..19].parse::<usize>()) else { continue };
+        let mine = rows.iter().enumerate().filter(|(_, h)| h.recs.iter().any(|(x, _)| x.id == r.id));
+        let Some((i, h)) = mine.min_by_key(|(_, h)| h.hour.abs_diff(hour)) else { continue };
+        let minute = if h.hour == hour { minute.min(59) } else if h.hour < hour { 59 } else { 0 };
+        marks[i].push(json!({ "recording": r.id, "category": r.category, "minute": minute, "second": second, "at": at, "reason": known_reason(v, &st.file_list, r) }));
+    }
+    let mut seen: Vec<&Recording> = Vec::new();
+    let mut shown = Vec::with_capacity(rows.len());
+    for (h, mut events) in rows.iter().zip(marks) {
+        events.sort_by_key(|e| e["minute"].as_u64());
+        let mut by = Map::new();
+        for (r, _) in &h.recs {
+            let n = by.get(r.category).and_then(Value::as_u64).unwrap_or(0);
+            by.insert(r.category.into(), json!(n + 1));
+            if !seen.iter().any(|x| x.id == r.id) {
+                seen.push(r);
+            }
+        }
+        // (the recording with the most of the hour; the picture route takes `at`)
+        let most = h.recs.iter().rev().max_by_key(|(_, n)| *n).map(|(r, _)| r);
+        let mut row = json!({
+            "hour": h.hour, "map": h.map, "minutes": h.minutes, "bytes": h.bytes, "clips": h.clips, "cameras": h.cameras,
+            "events": events, "byCategory": by, "encoded": h.encoded.json(),
+            "recordings": h.recs.iter().map(|(r, _)| r.id.as_str()).collect::<Vec<_>>(),
+            "protected": h.recs.iter().filter(|(r, _)| r.protected).count(),
+            "picture": most.map(|r| json!({ "recording": r.id, "at": format!("{day}_{:02}", h.hour) }))
+        });
+        if has_can.as_ref().is_some_and(|has| h.recs.iter().any(|(r, _)| has(r))) {
+            row["can"] = json!(true);
+        }
+        if h.repeated {
+            row["repeated"] = json!(true);
+        }
+        shown.push(row);
+    }
+    seen.sort_by(|a, b| a.start_key.cmp(&b.start_key));
+    let mut out = Map::new();
+    out.insert("day".into(), json!(day));
+    out.insert("minutes".into(), json!(rows.iter().map(|h| h.minutes).sum::<usize>()));
+    out.insert("bytes".into(), json!(rows.iter().map(|h| h.bytes).sum::<u64>()));
+    out.insert("protected".into(), json!(seen.iter().filter(|r| r.protected).count()));
+    state_fields(Some(&st), &mut out);
+    // (the recordings the hours are of, earliest first: a Viewer loads those of the hour it plays)
+    out.insert("recordings".into(), json!(seen.iter().map(|r| json!({ "id": r.id, "startKey": r.start_key, "start": r.start, "day": r.day, "category": r.category })).collect::<Vec<_>>()));
+    out.insert("hours".into(), json!(shown));
+    ok(Value::Object(out))
+}
+
 fn recordings(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
     let st = app.state_of(&v.id);
     let empty = Arc::new(Vec::new());
@@ -321,6 +403,11 @@ impl EventJsonCache {
         }
         *used = tick;
         Some(info.clone())
+    }
+
+    /// What was read of it last, whatever the file is now.
+    fn last(&self, path: &Path) -> Option<Value> {
+        self.kept.get(path).map(|k| k.2.clone())
     }
 
     fn keep(&mut self, path: PathBuf, stamp: FileStamp, info: Value) {
@@ -479,9 +566,10 @@ fn media(app: &App, method: &Method, headers: &HeaderMap, q: &HashMap<String, St
 }
 
 /// The clips a card picture is tried from, best first: the recording's front clip, its next two
-/// front clips, then the first clip of another camera. An empty one gives no picture.
-fn picture_clips(rec: &Recording) -> Vec<&str> {
-    let clips: Vec<(&str, u64)> = rec.files().filter(|(rel, size)| *size > 0 && rel.to_lowercase().ends_with(".mp4")).collect();
+/// front clips, then the first clip of another camera. An empty one gives no picture. `at`: only
+/// its clips whose name's time starts with that (picture_at); all of them when it is empty.
+fn picture_clips<'a>(rec: &'a Recording, at: &str) -> Vec<&'a str> {
+    let clips: Vec<(&str, u64)> = rec.files().filter(|(rel, size)| *size > 0 && rel.to_lowercase().ends_with(".mp4") && is_at(rel, at)).collect();
     let is_front = |rel: &str| rel.to_lowercase().ends_with("-front.mp4");
     let mut out: Vec<&str> = clips.iter().map(|c| c.0).filter(|r| rec.front_rel.as_deref() == Some(*r)).collect();
     let fronts: Vec<&str> = clips.iter().map(|c| c.0).filter(|r| is_front(r) && !out.contains(r)).take(2).collect();
@@ -491,32 +579,87 @@ fn picture_clips(rec: &Recording) -> Vec<&str> {
     out
 }
 
+/// Whether a clip is named for a time that starts with `at`.
+fn is_at(rel: &str, at: &str) -> bool {
+    at.is_empty() || crate::footage::ts_from(inventory::basename(rel)).is_some_and(|ts| ts.starts_with(at))
+}
+
+/// Where to look when the first clip's picture is black: front clips from all along the recording
+/// (its middle, three quarters, a quarter, its end).
+fn clips_along<'a>(rec: &'a Recording, at: &str) -> Vec<&'a str> {
+    let fronts: Vec<&str> = rec.files().filter(|(rel, size)| *size > 0 && rel.to_lowercase().ends_with("-front.mp4") && is_at(rel, at)).map(|f| f.0).collect();
+    let n = fronts.len();
+    if n == 0 { Vec::new() } else { [n / 2, n * 3 / 4, n / 4, n - 1].into_iter().map(|i| fronts[i]).collect() }
+}
+
+/// The thumbnail's `at`: an hour (YYYY-MM-DD_HH) or a clip's time (YYYY-MM-DD_HH-MM-SS) of the
+/// recording; "" when it is not asked for, None when it is neither.
+fn picture_at(q: &HashMap<String, String>) -> Option<&str> {
+    let at = q.get("at").map_or("", String::as_str);
+    let whole = if at.len() == 13 { format!("{at}-00-00") } else { at.to_string() };
+    (at.is_empty() || (whole.len() == 19 && crate::footage::ts_from(&whole) == Some(whole.as_str()))).then_some(at)
+}
+
 /// No further clip is tried for a picture once the ones before took this long
 const PICTURE_TIME: std::time::Duration = std::time::Duration::from_secs(45);
+/// Nor, once there is one but it is black, after this long: the next request looks further
+const DARK_TIME: std::time::Duration = std::time::Duration::from_secs(15);
 
-fn thumbnail(app: &App, v: &Vehicle, rid: &str, method: &Method, headers: &HeaderMap) -> Res {
+fn thumbnail(app: &App, v: &Vehicle, rid: &str, q: &HashMap<String, String>, method: &Method, headers: &HeaderMap) -> Res {
+    let Some(at) = picture_at(q) else { return error(StatusCode::BAD_REQUEST, "at is an hour (YYYY-MM-DD_HH) or a clip time (YYYY-MM-DD_HH-MM-SS).") };
     let st = app.state_of(&v.id);
     let rec = st.as_ref().and_then(|s| s.recordings.iter().find(|r| r.id == rid));
     let Some(rec) = rec else { return error(StatusCode::NOT_FOUND, "Not found") };
     // Tesla's own thumb.png unless it is empty, else one frame of a clip (thumbnails.rs, with ffmpeg)
     let roots = roots(app);
-    if let Some(real) = rec.thumb_rel.as_ref().and_then(|t| media::resolve_inside(&join(&v.root, t), &roots)) {
-        if std::fs::metadata(&real).is_ok_and(|m| m.len() > 0) {
-            return media::send_media(method, headers, &real, &roots);
+    let teslas = || {
+        let real = rec.thumb_rel.as_ref().and_then(|t| media::resolve_inside(&join(&v.root, t), &roots))?;
+        std::fs::metadata(&real).is_ok_and(|m| m.len() > 0).then(|| media::send_media(method, headers, &real, &roots))
+    };
+    if at.is_empty() {
+        if let Some(r) = teslas() {
+            return r;
         }
     }
     let began = std::time::Instant::now();
     let mut failed = false;
-    for clip in picture_clips(rec) {
-        if began.elapsed() > PICTURE_TIME {
+    // a black picture sends it along the recording for a better one; of a night that is black all
+    // through, the brightest (each clip's picture is kept, so it is worked out once)
+    let mut dark: Option<(u32, PathBuf)> = None;
+    let mut todo: std::collections::VecDeque<&str> = picture_clips(rec, at).into();
+    let mut tried: std::collections::HashSet<&str> = Default::default();
+    while let Some(clip) = todo.pop_front() {
+        let limit = if dark.is_some() { DARK_TIME } else { PICTURE_TIME };
+        if began.elapsed() > limit {
             break;
         }
+        if !tried.insert(clip) {
+            continue;
+        }
         let Some(real) = media::resolve_inside(&join(&v.root, clip), &roots) else { continue };
-        match app.thumbnails.for_clip(&real) {
-            Ok(Some(file)) => return media::send_media(method, headers, &file, std::slice::from_ref(&app.thumbnails.dir)),
+        match app.thumbnails.picture(&real) {
+            Ok(Some(p)) => {
+                let Some(light) = p.dark else { return media::send_media(method, headers, &p.file, std::slice::from_ref(&app.thumbnails.dir)) };
+                if dark.is_none() {
+                    clips_along(rec, at).into_iter().rev().for_each(|c| todo.push_front(c));
+                }
+                if dark.as_ref().map_or(true, |d| light > d.0) {
+                    dark = Some((light, p.file));
+                }
+            }
             Ok(None) => {}
             Err(_) => failed = true,
         }
+    }
+    // (Tesla's own picture of the event, when it happened in the hour asked for)
+    let event_at = rec.event_at.as_deref().map(|e| e.replace(' ', "_").replace(':', "-"));
+    if at.len() == 13 && event_at.is_some_and(|e| e.starts_with(at)) {
+        if let Some(r) = teslas() {
+            return r;
+        }
+    }
+    if let Some((_, file)) = dark {
+        return media::send_media(method, headers, &file, std::slice::from_ref(&app.thumbnails.dir));
     }
     if failed {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error");
@@ -524,8 +667,8 @@ fn thumbnail(app: &App, v: &Vehicle, rid: &str, method: &Method, headers: &Heade
     error(StatusCode::NOT_FOUND, "No thumbnail")
 }
 
-/// The first slice's routes core sends here: a vehicle's days, recordings, one recording and
-/// its thumbnail (`raw_path`: as sent; each part is decoded as the router decodes params).
+/// The first slice's routes core sends here: a vehicle's days, a day's hours, recordings, one
+/// recording and its thumbnail (`raw_path`: as sent; each part is decoded as the router decodes params).
 /// None for any other path.
 pub fn slice_route(app: &Arc<App>, method: &Method, raw_path: &str, q: &HashMap<String, String>, headers: &HeaderMap) -> Option<Res> {
     if method != Method::GET && method != Method::HEAD {
@@ -534,7 +677,7 @@ pub fn slice_route(app: &Arc<App>, method: &Method, raw_path: &str, q: &HashMap<
     let parts: Vec<String> = raw_path.trim_start_matches("/api/").split('/').map(|s| decode(s, false)).collect::<Option<_>>()?;
     let seg: Vec<&str> = parts.iter().map(String::as_str).collect();
     let ["vehicles", id, rest @ ..] = seg.as_slice() else { return None };
-    if !matches!(rest, ["days"] | ["recordings"] | ["recordings", _] | ["recordings", _, "thumbnail"]) {
+    if !matches!(rest, ["days"] | ["hours"] | ["recordings"] | ["recordings", _] | ["recordings", _, "thumbnail"]) {
         return None;
     }
     let v = match app.vehicles.try_get(id) {
@@ -545,9 +688,10 @@ pub fn slice_route(app: &Arc<App>, method: &Method, raw_path: &str, q: &HashMap<
     };
     Some(match rest {
         ["days"] => days(app, &v, q),
+        ["hours"] => hours(app, &v, q),
         ["recordings"] => recordings(app, &v, q),
         ["recordings", rid] => recording(app, &v, rid),
-        ["recordings", rid, "thumbnail"] => thumbnail(app, &v, rid, method, headers),
+        ["recordings", rid, "thumbnail"] => thumbnail(app, &v, rid, q, method, headers),
         _ => return None,
     })
 }
@@ -598,7 +742,7 @@ mod tests {
                 .collect();
             inventory::build_recordings(&Arc::new(FileList::from(list)), "v1").remove(0)
         };
-        let names = |r: &Recording| picture_clips(r).iter().map(|p| p.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>();
+        let names = |r: &Recording| picture_clips(r, "").iter().map(|p| p.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>();
         let r = rec(&[("2026-11-10_05-58-00-back.mp4", 5), ("2026-11-10_05-58-00-front.mp4", 0), ("2026-11-10_05-59-00-front.mp4", 5), ("2026-11-10_06-00-00-front.mp4", 5), ("2026-11-10_06-01-00-front.mp4", 5), ("thumb.png", 0)]);
         assert_eq!(names(&r), ["2026-11-10_05-59-00-front.mp4", "2026-11-10_06-00-00-front.mp4", "2026-11-10_05-58-00-back.mp4"]);
         assert!(names(&rec(&[("2026-11-10_05-58-00-front.mp4", 0), ("thumb.png", 0)])).is_empty());
@@ -615,7 +759,8 @@ mod tests {
         f.app.scan_now("car", false).unwrap();
         let v = f.app.vehicle("car").unwrap();
         let id = f.app.state_of("car").unwrap().recordings[0].id.clone();
-        let get = || thumbnail(&f.app, &v, &id, &Method::GET, &HeaderMap::new());
+        let ask = |at: &str| thumbnail(&f.app, &v, &id, &HashMap::from([("at".to_string(), at.to_string())]), &Method::GET, &HeaderMap::new());
+        let get = || ask("");
         // (pictures kept already for the good clip only: nothing has to run to show which is sent)
         std::fs::create_dir_all(&f.app.thumbnails.dir).unwrap();
         let good = std::fs::canonicalize(ev.join("2026-11-10_05-59-00-front.mp4")).unwrap();
@@ -626,6 +771,85 @@ mod tests {
         // a thumb.png with something in it is sent as it is
         std::fs::write(ev.join("thumb.png"), b"png").unwrap();
         assert_eq!(get().headers()[header::CONTENT_TYPE].to_str().unwrap(), "image/png");
+        // a clip of it by its time, or the hour it is in; only times, and only its own clips
+        for at in ["2026-11-10_05-59-00", "2026-11-10_05"] {
+            assert_eq!(ask(at).headers()[header::CONTENT_TYPE].to_str().unwrap(), "image/jpeg", "{at}");
+        }
+        assert_eq!(ask("2026-11-10_07").status(), StatusCode::NOT_FOUND);
+        for at in ["2026-11-10", "../../../etc/passwd", "2026-11-10_0x", "2026-11-10_05-59-00-front"] {
+            assert_eq!(ask(at).status(), StatusCode::BAD_REQUEST, "{at}");
+        }
+    }
+
+    #[test]
+    fn a_black_first_clip_gives_way_to_a_better_one_of_the_recording() {
+        let f = crate::footage::testing::on_core("api-picture-dark");
+        let clips = f.dir.join("footage/car/TeslaCam/RecentClips");
+        std::fs::create_dir_all(&clips).unwrap();
+        for m in 0..8 {
+            std::fs::write(clips.join(format!("2026-11-10_05-0{m}-00-front.mp4")), format!("clip {m}")).unwrap();
+        }
+        f.app.scan_now("car", false).unwrap();
+        let v = f.app.vehicle("car").unwrap();
+        let id = f.app.state_of("car").unwrap().recordings[0].id.clone();
+        let dir = &f.app.thumbnails.dir;
+        std::fs::create_dir_all(dir).unwrap();
+        let cached = |m: u32, ext: &str| {
+            let real = std::fs::canonicalize(clips.join(format!("2026-11-10_05-0{m}-00-front.mp4"))).unwrap();
+            dir.join(format!("{}{ext}", crate::thumbnails::Thumbnails::key(&real, &std::fs::metadata(&real).unwrap())))
+        };
+        // (pictures kept already: the first clip is known to be black, the middle one is not)
+        std::fs::write(cached(0, ".dark.jpg"), b"black").unwrap();
+        std::fs::write(cached(4, ".jpg"), b"a street").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let r = thumbnail(&f.app, &v, &id, &HashMap::new(), &Method::GET, &HeaderMap::new());
+        assert_eq!(rt.block_on(axum::body::to_bytes(r.into_body(), 99)).unwrap().as_ref(), b"a street");
+        // of a recording that is black all through: the best there is, not none
+        for m in 1..8 {
+            let _ = std::fs::remove_file(cached(m, ".jpg"));
+            std::fs::write(cached(m, ".dark.jpg"), b"black").unwrap();
+        }
+        let r = thumbnail(&f.app, &v, &id, &HashMap::new(), &Method::GET, &HeaderMap::new());
+        assert_eq!(rt.block_on(axum::body::to_bytes(r.into_body(), 99)).unwrap().as_ref(), b"black");
+    }
+
+    #[test]
+    fn a_day_by_the_hour_with_its_events_and_the_drive_from_the_night_before() {
+        let f = crate::footage::testing::on_core("api-hours");
+        let car = f.dir.join("footage/car/TeslaCam");
+        let event = car.join("SentryClips/2026-11-10_08-00-05");
+        std::fs::create_dir_all(car.join("RecentClips")).unwrap();
+        std::fs::create_dir_all(&event).unwrap();
+        for t in ["2026-11-09_23-59-00", "2026-11-10_00-00-00", "2026-11-10_07-59-00"] {
+            std::fs::write(car.join(format!("RecentClips/{t}-front.mp4")), b"clip").unwrap();
+        }
+        std::fs::write(event.join("2026-11-10_07-59-00-front.mp4"), b"clip").unwrap();
+        std::fs::write(event.join("event.json"), br#"{"reason":"sentry_aware_object_detection"}"#).unwrap();
+        f.app.scan_now("car", false).unwrap();
+        let v = f.app.vehicle("car").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ask = |pairs: &[(&str, &str)]| {
+            let r = hours(&f.app, &v, &pairs.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect());
+            let status = r.status();
+            (status, serde_json::from_slice::<Value>(&rt.block_on(axum::body::to_bytes(r.into_body(), usize::MAX)).unwrap()).unwrap())
+        };
+        let (status, d) = ask(&[("date", "2026-11-10")]);
+        assert_eq!(status, StatusCode::OK);
+        let rows = d["hours"].as_array().unwrap();
+        assert_eq!(rows.iter().map(|h| h["hour"].as_u64().unwrap()).collect::<Vec<_>>(), [0, 7]);
+        assert_eq!((&rows[0]["minutes"], &rows[0]["map"].as_str().unwrap()[..2]), (&json!(1), "10"));
+        let h = &rows[1];
+        assert_eq!((&h["minutes"], &h["bytes"], &h["clips"]), (&json!(1), &json!(8), &json!(2)));
+        assert_eq!(h["byCategory"], json!({ "Recent": 1, "Sentry": 1 }));
+        // (the event was at 8:00:05, its footage is of the hour before)
+        assert_eq!((&h["events"][0]["minute"], &h["events"][0]["category"], &h["events"][0]["at"]), (&json!(59), &json!("Sentry"), &json!("2026-11-10 08:00:05")));
+        assert_eq!(h["events"][0]["reason"], Value::Null, "not read from the share for this");
+        assert_eq!(h["picture"]["at"], json!("2026-11-10_07"));
+        assert_eq!((d["recordings"].as_array().unwrap().len(), &d["recordings"][0]["day"]), (3, &json!("2026-11-09")));
+        let (_, d) = ask(&[("date", "2026-11-10"), ("category", "Sentry")]);
+        assert_eq!((d["hours"].as_array().unwrap().len(), &d["hours"][0]["bytes"]), (1, &json!(4)));
+        assert_eq!(ask(&[]).0, StatusCode::BAD_REQUEST);
+        assert_eq!(ask(&[("date", "yesterday")]).0, StatusCode::BAD_REQUEST);
     }
 
     #[test]

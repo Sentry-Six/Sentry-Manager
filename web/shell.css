@@ -217,6 +217,13 @@ details.more p { margin-top: 10px; color: var(--text-2); max-width: 760px; }
 .day-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 .day .recs { margin-top: 14px; padding-left: 46px; }
 .day .recs .rec { background: var(--panel-2); }
+/* a day by the hour (web/dayHours.js) */
+.day .recs {
+  --dh-fg: var(--text); --dh-muted: var(--text-2); --dh-line: var(--border-strong); --dh-field: var(--panel-2); --dh-radius: 12px;
+  --dh-have: var(--info); --dh-gap: #303949; --dh-accent: var(--accent); --dh-accent-fg: var(--accent-ink);
+  --dh-sentry: var(--warn); --dh-saved: var(--accent); --dh-can: #7dff8a; --dh-encoded: var(--info);
+}
+.day-view { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
 .rec { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 18px 16px; }
 .rec.selected { border-color: var(--accent-border); }
 .rec-top { display: grid; grid-template-columns: 26px 128px minmax(0, 1fr) auto; gap: 20px; align-items: center; }

@@ -323,6 +323,114 @@ pub fn encoded_of(rec: &Recording, codecs: &Codecs) -> Encoded {
     e
 }
 
+/// One clock hour of a day with footage: what the Footage page's "By hour" rows show.
+pub struct Hour<'a> {
+    pub hour: usize,
+    /// its 60 minutes, '1' where there is footage
+    pub map: String,
+    pub minutes: usize,
+    /// every copy of its clips (a minute kept in Recent and in an event counts twice)
+    pub bytes: u64,
+    pub clips: usize,
+    pub cameras: Vec<&'a str>,
+    pub encoded: Encoded,
+    /// the recordings with clips in it, each with how many of its moments are
+    pub recs: Vec<(&'a Recording, usize)>,
+    /// the clocks went back: the car recorded this hour twice
+    pub repeated: bool,
+}
+
+const DAY_S: usize = 86_400;
+
+/// The second of its day a clip's name says, when it is of `day` and a time of day.
+fn second_of(stamp: &str, day: &str) -> Option<usize> {
+    let n = |a: usize| stamp[a..a + 2].parse::<usize>().ok();
+    let (h, m, s) = (n(11)?, n(14)?, n(17)?);
+    (stamp[..10] == *day && h < 24 && m < 60 && s < 60).then_some(h * 3600 + m * 60 + s)
+}
+
+/// A day by the clock: its hours with footage, earliest first, from the clips named for that day
+/// alone (of a drive past midnight, that day's part). `later`: the clips from after the clocks went
+/// back (viewer/clock_back.rs). A clip is in the hour it starts in, as the Viewer plays it.
+pub fn day_hours<'a>(recs: &[&'a Recording], codecs: &Codecs, day: &str, later: &HashSet<String>) -> Vec<Hour<'a>> {
+    #[derive(Default)]
+    struct Row<'a> {
+        bytes: u64,
+        clips: usize,
+        encoded: usize,
+        unknown: usize,
+        codecs: BTreeSet<String>,
+        cameras: BTreeSet<&'a str>,
+        recs: Vec<(&'a Recording, usize)>,
+        // a clip from before the clocks went back, one from after
+        passes: (bool, bool),
+    }
+    let mut rows: Vec<Option<Row<'a>>> = (0..24).map(|_| None).collect();
+    let mut covered = vec![false; DAY_S];
+    let mut starts: BTreeSet<usize> = BTreeSet::new();
+    for &rec in recs {
+        let same = Arc::ptr_eq(&rec.list, &codecs.list);
+        let mut moments: Vec<BTreeSet<&str>> = vec![BTreeSet::new(); 24];
+        for &i in rec.clip_at.iter() {
+            let f = &rec.list[i as usize];
+            let Some(stamp) = footage::ts_from(basename(&f.rel)) else { continue };
+            let Some(at) = second_of(stamp, day) else { continue };
+            starts.insert(at);
+            moments[at / 3600].insert(stamp);
+            let row = rows[at / 3600].get_or_insert_with(Row::default);
+            row.bytes += f.size;
+            row.clips += 1;
+            if let Some(c) = f.camera.as_deref() {
+                row.cameras.insert(c);
+            }
+            match if same { codecs.at(i as usize) } else { codecs.get(&f.rel) } {
+                None => row.unknown += 1,
+                Some(Some(c)) if c == "h265" || c == "av1" => {
+                    row.encoded += 1;
+                    row.codecs.insert(c.to_string());
+                }
+                _ => {}
+            }
+            if later.contains(f.rel.as_str()) { row.passes.1 = true } else { row.passes.0 = true }
+        }
+        for (row, m) in rows.iter_mut().zip(&moments) {
+            if let Some(row) = row.as_mut().filter(|_| !m.is_empty()) {
+                row.recs.push((rec, m.len()));
+            }
+        }
+    }
+    // a clip is about a minute from its name's time, seldom on the minute: one counts where more
+    // than half of it is covered, so clips a second over a minute apart leave no gap
+    for &at in &starts {
+        covered[at..(at + 60).min(DAY_S)].fill(true);
+    }
+    let mut minutes: Vec<bool> = covered.chunks(60).map(|m| m.iter().filter(|c| **c).count() > 30).collect();
+    for m in starts.iter().map(|at| at / 60) {
+        // (a clip alone, from half past the minute)
+        if !minutes[m] && (m % 60 == 59 || !minutes[m + 1]) {
+            minutes[m] = true;
+        }
+    }
+    rows.into_iter()
+        .enumerate()
+        .filter_map(|(hour, row)| {
+            let row = row?;
+            let of = &minutes[hour * 60..hour * 60 + 60];
+            Some(Hour {
+                hour,
+                map: of.iter().map(|m| if *m { '1' } else { '0' }).collect(),
+                minutes: of.iter().filter(|m| **m).count(),
+                bytes: row.bytes,
+                clips: row.clips,
+                cameras: row.cameras.into_iter().collect(),
+                encoded: Encoded { clips: row.clips, encoded: row.encoded, unknown: row.unknown, codecs: row.codecs.into_iter().collect() },
+                recs: row.recs,
+                repeated: row.passes == (true, true),
+            })
+        })
+        .collect()
+}
+
 impl Encoded {
     pub fn json(&self) -> Value {
         json!({ "clips": self.clips, "encoded": self.encoded, "unknown": self.unknown, "codecs": self.codecs })
@@ -593,6 +701,61 @@ mod codec_tests {
         let moved = c.remap(list(&["d.mp4", "x.mp4", "a.mp4"]));
         assert_eq!((moved.get("a.mp4"), moved.get("d.mp4"), moved.get("x.mp4"), moved.get("b.mp4")), (Some(Some("h265")), Some(Some("h265")), None, None));
         assert_eq!(Codecs::default().get("a.mp4"), None);
+    }
+
+    fn clips(rels: &[&str]) -> Arc<FileList> {
+        let files: Vec<FileEntry> = rels
+            .iter()
+            .map(|rel| {
+                let c = crate::footage::classify(rel).unwrap();
+                FileEntry { rel: (*rel).into(), size: 10, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: c.day.unwrap_or_default(), camera: c.camera, event_id: c.event_id }
+            })
+            .collect();
+        Arc::new(files.into())
+    }
+
+    #[test]
+    fn a_day_by_the_hour_counts_a_minute_once_and_its_copies_bytes() {
+        let recent = |t: &str, cam: &str| format!("TeslaCam/RecentClips/2026-11-10_{t}-{cam}.mp4");
+        let saved = |t: &str| format!("TeslaCam/SavedClips/2026-11-10_08-02-30/2026-11-10_{t}-front.mp4");
+        let rels = [recent("08-00-40", "front"), recent("08-00-40", "back"), recent("08-01-41", "front"), recent("08-02-42", "front"), saved("08-01-41"), saved("08-02-42"), recent("15-59-50", "front"), "TeslaCam/RecentClips/2026-11-11_00-00-50-front.mp4".into()];
+        let list = clips(&rels.iter().map(String::as_str).collect::<Vec<_>>());
+        let codecs = Codecs::new(list.clone(), [(rels[0].clone(), Some("h265".to_string())), (rels[1].clone(), Some("h264".into()))]);
+        let recs = build_recordings(&list, "v1");
+        let refs: Vec<&Recording> = recs.iter().collect();
+        let hours = day_hours(&refs, &codecs, "2026-11-10", &HashSet::new());
+        assert_eq!(hours.iter().map(|h| h.hour).collect::<Vec<_>>(), [8, 15]);
+        let h = &hours[0];
+        // (08:00:40 to 08:03:42 without a gap: the minutes more than half covered)
+        assert_eq!((h.map.as_str(), h.minutes), (format!("0111{}", "0".repeat(56)).as_str(), 3));
+        assert_eq!((h.bytes, h.clips, h.cameras.clone()), (60, 6, vec!["back", "front"]));
+        assert_eq!((h.encoded.encoded, h.encoded.unknown, h.encoded.codecs.clone()), (1, 4, vec!["h265".to_string()]));
+        let mut of: Vec<(&str, usize)> = h.recs.iter().map(|(r, n)| (r.category, *n)).collect();
+        of.sort();
+        assert_eq!(of, [("Recent", 3), ("Saved", 2)]);
+        // a clip on the hour's last seconds is in that hour, and shows there
+        assert_eq!((hours[1].minutes, &hours[1].map[59..]), (1, "1"));
+        assert!(!hours[0].repeated);
+    }
+
+    #[test]
+    fn a_drive_past_midnight_gives_each_day_its_own_minutes() {
+        let list = clips(&["TeslaCam/RecentClips/2026-11-10_23-58-00-front.mp4", "TeslaCam/RecentClips/2026-11-10_23-59-00-front.mp4", "TeslaCam/RecentClips/2026-11-11_00-00-00-front.mp4", "TeslaCam/RecentClips/2026-11-11_00-01-00-front.mp4", "TeslaCam/RecentClips/2026-11-11_00-02-00-front.mp4"]);
+        let recs = build_recordings(&list, "v1");
+        assert_eq!(recs.len(), 1);
+        let of = |day: &str| day_hours(&recs.iter().collect::<Vec<_>>(), &Codecs::default(), day, &HashSet::new()).into_iter().map(|h| (h.hour, h.minutes, h.bytes)).collect::<Vec<_>>();
+        assert_eq!(of("2026-11-10"), [(23, 2, 20)]);
+        assert_eq!(of("2026-11-11"), [(0, 3, 30)]);
+        assert!(of("2026-11-12").is_empty());
+    }
+
+    #[test]
+    fn the_hour_the_clocks_go_back_over_is_one_row() {
+        let list = clips(&["TeslaCam/RecentClips/2026-11-01_01-10-00-front.mp4", "TeslaCam/RecentClips/2026-11-01_01-10-30-front.mp4", "TeslaCam/RecentClips/2026-11-01_02-00-00-front.mp4"]);
+        let recs = build_recordings(&list, "v1");
+        let later: HashSet<String> = ["01-10-30", "02-00-00"].iter().map(|t| format!("TeslaCam/RecentClips/2026-11-01_{t}-front.mp4")).collect();
+        let hours = day_hours(&recs.iter().collect::<Vec<_>>(), &Codecs::default(), "2026-11-01", &later);
+        assert_eq!(hours.iter().map(|h| (h.hour, h.repeated, h.clips)).collect::<Vec<_>>(), [(1, true, 2), (2, false, 1)]);
     }
 
     #[test]

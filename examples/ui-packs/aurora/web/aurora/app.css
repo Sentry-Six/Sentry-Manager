@@ -431,6 +431,21 @@ details.more-info summary { cursor: pointer; min-height: 44px; display: flex; al
 .day-head { display: flex; justify-content: space-between; gap: 14px; flex-wrap: wrap; align-items: flex-end; margin: 8px 0 18px; }
 .day-head h2 { font-size: clamp(24px, 3vw, 32px); font-weight: 300; }
 .selbar { position: sticky; top: calc(76px + var(--safe-t)); z-index: 5; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; padding: 10px 12px; border-radius: 20px; margin-bottom: 16px; background: rgba(12, 20, 44, .92); border: 1px solid rgba(94, 242, 184, .35); }
+/* the day by the hour and the Viewer's hour buttons (web/dayHours.js) in Aurora's glass */
+:root {
+  --dh-fg: var(--ink); --dh-muted: var(--ink-3); --dh-line: var(--line-2); --dh-field: rgba(255, 255, 255, .05); --dh-radius: 22px; --dh-font: var(--font);
+  --dh-have: #1f8c9c; --dh-gap: rgba(255, 255, 255, .12); --dh-accent: var(--accent); --dh-accent-fg: var(--accent-ink);
+  --dh-sentry: var(--au-magenta); --dh-saved: var(--au-green); --dh-can: #7dff8a; --dh-encoded: var(--violet);
+}
+.dh-h { font-size: 19px; font-weight: 400; }
+.dh-pic { background: linear-gradient(135deg, #0d2a4a, #23164a); }
+.dh-tags .chip { padding: 1px 8px; font-size: 12px; }
+.dh-go.btn, .dh-b.btn[aria-pressed="true"], .dh-b.btn[aria-pressed="true"]:hover { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+.dh-go.btn:hover { filter: brightness(1.06); }
+.day-view { display: flex; gap: 10px 16px; flex-wrap: wrap; align-items: center; margin: 14px 0; }
+.day-view p { margin: 0; flex: 1 1 280px; }
+.day-key { white-space: nowrap; margin-right: 6px; }
+.day-key i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
 .recs { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
 .rec { border-radius: 22px; overflow: hidden; background: rgba(255, 255, 255, .05); border: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; transition: border-color .2s; }
 .rec.sel { border-color: rgba(94, 242, 184, .7); box-shadow: 0 0 0 1px rgba(94, 242, 184, .45); }
@@ -465,6 +480,7 @@ body[data-route="viewer"] .win-head { display: none; }
 body[data-route="viewer"] .win { padding: 16px 20px 24px; }
 body[data-route="viewer"] .win-body { display: flex; flex-direction: column; }
 .vw-top { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.vw-hours { margin-bottom: 10px; min-width: 0; }
 .vw-title { font-size: 18px; font-weight: 400; display: flex; gap: 8px 10px; align-items: center; flex-wrap: wrap; min-width: 0; }
 .vw-stage { position: relative; }
 .vw-title > span { white-space: nowrap; }
@@ -553,7 +569,7 @@ body[data-route="viewer"] .win-body { display: flex; flex-direction: column; }
 .cockpit.tiny .hud-speed span { font-size: 10px; }
 /* while it plays sideways the picture is all there is: the date, event and
    recordings rows come back on pause (or scroll down to them) */
-:root.vw-theatre.vw-playing body[data-route="viewer"] :is(.vw-top, .vw-meta, .vw-side, .vw-mappanel) { display: none; }
+:root.vw-theatre.vw-playing body[data-route="viewer"] :is(.vw-top, .vw-hours, .vw-meta, .vw-side, .vw-mappanel) { display: none; }
 :root.vw-theatre body[data-route="viewer"] .stage { padding-top: calc(4px + var(--safe-t)); padding-bottom: calc(10px + var(--safe-b)); }
 :root.vw-theatre body[data-route="viewer"] .win { padding-top: 4px; }
 .vw-idle .cockpit { cursor: none; }
@@ -900,6 +916,7 @@ body > .sentry-sd.float, body > .sentry-sd.sd-listpanel.float { z-index: 25; }
   body[data-route="viewer"] .stage { padding-top: calc(8px + var(--safe-t)); }
   body[data-route="viewer"] .win { padding: 10px 12px 16px; }
   .vw-top { order: 2; margin: 12px 0 0; }
+  .vw-hours { order: 2; margin: 10px 0 0; }
   .vw-side { order: 3; }
   .vw-mappanel { order: 3; }
   .vw-map { height: 240px; }

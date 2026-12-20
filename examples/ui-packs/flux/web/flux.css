@@ -455,6 +455,34 @@ a.kpi:hover { border-color: var(--violet); transform: translateY(-1px); }
 .xp { --xp-bg: var(--panel); --xp-fg: var(--text); --xp-muted: var(--muted); --xp-line: var(--line); --xp-field: var(--bg-2);
   --xp-accent: var(--violet-strong); --xp-accent-fg: #fff; --xp-radius: var(--r); --xp-font: var(--sans); }
 
+/* a day by the hour (web/dayHours.js): Footage's rows and the Viewer's buttons, events in the colours of their type */
+:root { --dh-fg: var(--text); --dh-muted: var(--muted); --dh-line: var(--line); --dh-field: var(--panel); --dh-radius: 9px; --dh-font: var(--sans);
+  --dh-have: oklch(0.62 0.11 215); --dh-gap: var(--panel-3); --dh-accent: oklch(0.54 0.23 293); --dh-accent-fg: #fff;
+  --dh-sentry: var(--amber); --dh-saved: var(--green); --dh-can: #7dff8a; --dh-encoded: var(--cyan); }
+.day-view { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 10px; }
+.dh-switch { padding: 2px; gap: 2px; border-radius: 8px; background: var(--bg-2); border: 1px solid var(--line); }
+.dh-switch .dh-b { min-height: 28px; padding: 0 12px; border: 0; border-radius: 6px; color: var(--muted); font: 500 12.5px var(--sans); }
+.dh-switch .dh-b:hover { color: var(--text); }
+.dh-switch .dh-b[aria-pressed="true"] { background: var(--panel-3); color: var(--text); box-shadow: inset 0 0 0 1px var(--line), 0 1px 6px -2px oklch(0.62 0.23 293 / 0.6); }
+.dh-list { gap: 8px; }
+.dh-row:hover { border-color: oklch(0.4 0.03 275); }
+.dh-h { font: 650 14.5px/1.3 var(--mono); }
+.dh-meta, .dh-ticks { font-family: var(--mono); }
+.dh-meta { font-size: 12px; }
+.btn.dh-b { min-height: 32px; }
+.btn.dh-go, .dh-hours .btn[aria-pressed="true"] { background: var(--dh-accent); border-color: transparent; color: var(--dh-accent-fg); }
+.btn.dh-go:hover { filter: brightness(1.12); }
+.hour-key { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); }
+.hour-key i { display: inline-block; width: 9px; height: 9px; margin-right: 5px; border-radius: 2px; }
+.hour-key .k-have { background: var(--dh-have); } .hour-key .k-sentry { background: var(--dh-sentry); } .hour-key .k-saved { background: var(--dh-saved); }
+/* (by the pane's own width, as the table) */
+@container recs (max-width: 600px) {
+  .dh-row { grid-template-columns: 88px minmax(0, 1fr); }
+  .dh-act { grid-column: 1 / -1; }
+  .dh-act .dh-b { flex: 1; }
+}
+.vw-hours { margin-top: 8px; }
+
 /* encoder */
 .enc-setup .card + .card, .enc-live .card + .card { margin-top: 12px; }
 .grouplist { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 4px; }
@@ -750,7 +778,8 @@ label.sub-block { display: flex; gap: 8px; align-items: flex-start; }
   .kpi { min-height: 64px; }
   .livedot { min-height: 44px; }
   .crumb { display: none; }
-  a:not(.btn):not(.kpi):not(.brand):not([data-route]) { display: inline-block; min-height: 44px; line-height: 44px; }
+  .btn.dh-b, .dh-switch .dh-b { min-height: 44px; }
+  a:not(.btn):not(.kpi):not(.brand):not(.dh-pic):not([data-route]) { display: inline-block; min-height: 44px; line-height: 44px; }
   .kv a, .faint a, .muted a, .small a, p a { min-height: 44px; line-height: 44px; }
   .tc-tip { font-size: 12px; }
   .daypick label { min-height: 44px; padding: 0 10px; }

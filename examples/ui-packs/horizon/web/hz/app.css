@@ -499,6 +499,17 @@ text.tk-hot { fill: #ffb3c2; }
 .tk-acts { display: flex; gap: 2px; justify-content: flex-end; }
 .tracks > .blank { display: block; padding: 30px; }
 .pl-foot { padding: 10px 14px; }
+/* a day by its hours (web/dayHours.js), here and in the Viewer: the bar a quiet cyan, so the
+   events' orange and green (the day bars' colours) stand out on it */
+:root { --dh-fg: var(--ink); --dh-muted: var(--dim); --dh-line: var(--line-soft); --dh-field: rgba(3, 1, 12, 0.45); --dh-radius: var(--r); --dh-font: var(--sans);
+  --dh-have: #1b7489; --dh-gap: rgba(255, 255, 255, 0.08); --dh-accent: #b0177a; --dh-accent-fg: #fff; --dh-sentry: var(--org); --dh-saved: var(--grn); --dh-can: #7dff8a; --dh-encoded: #ffc0e6; }
+.ft-view { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 12px 14px 0; }
+.ft-hours { padding: 12px 14px 4px; }
+.dh-row:hover, .dh-row:focus-within { border-color: rgba(61, 240, 255, 0.5); }
+.dh-h { font-family: var(--mono); }
+.btn.dh-go { border-color: transparent; color: #1a0626; background: linear-gradient(100deg, #ff5bc0, #ff8a3d); }
+.btn.dh-go:hover { background: linear-gradient(100deg, #ff7acc, #ffa35f); }
+.btn.dh-b[aria-pressed="true"] { border-color: var(--mag); background: var(--dh-accent); }
 .info-top { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 1fr); gap: 14px; align-items: start; }
 .info-art { width: 100%; border-radius: var(--r); }
 /* the list's own width picks the layout, not the window's (the Days column beside it takes
@@ -566,7 +577,9 @@ text.tk-hot { fill: #ffb3c2; }
 }
 .cam { position: relative; margin: 0; overflow: hidden; background: #05030d; border-radius: 3px; order: var(--o); grid-column: 2; min-height: 0; }
 .cam video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; background: #05030d; }
-.cam.main { grid-column: 1; grid-row: 1 / span 5; order: -1; aspect-ratio: 16 / 9; max-height: calc(100dvh - 330px); min-height: 220px; }
+/* (a width of its own: without one a window lower than 16:9 makes the box narrower by its maximum
+   height, and it then sat at the left of its space, off the middle the speed is in) */
+.cam.main { grid-column: 1; grid-row: 1 / span 5; order: -1; width: 100%; aspect-ratio: 16 / 9; max-height: calc(100dvh - 330px - var(--vw-hrs, 0px)); min-height: 220px; }
 .cam.main video { object-fit: contain; }
 .cam figcaption { position: absolute; left: 4px; top: 4px; display: flex; gap: 5px; align-items: center; padding: 2px 6px; border-radius: 3px; background: rgba(5, 2, 18, 0.78); font-size: 12px; color: var(--ink); pointer-events: none; }
 .cam figcaption b { font: 800 11px var(--mono); color: var(--cyan); }
@@ -638,6 +651,10 @@ text.tk-hot { fill: #ffb3c2; }
 .spin { width: 22px; height: 22px; margin: 0 auto; border-radius: 50%; border: 3px solid rgba(61, 240, 255, 0.25); border-top-color: var(--cyan); animation: hz-spin 0.9s linear infinite; }
 @keyframes hz-spin { to { transform: rotate(360deg); } }
 .vw-bar { grid-area: bar; padding: 10px 12px; display: grid; gap: 10px; }
+/* the hours of the day over the timeline: their row's height comes off the big camera's */
+.vw:has(.vw-hours:not([hidden])) { --vw-hrs: 60px; }
+.vw-hours { min-width: 0; }
+.vw-hours .dh-hours { position: relative; }
 .tl { position: relative; height: 66px; cursor: pointer; touch-action: none; border-radius: 3px; }
 .tl-spd { position: absolute; left: 0; right: 0; top: 4px; width: 100%; height: 34px; pointer-events: none; }
 .tl-max { position: absolute; right: 0; top: 0; padding: 0 4px; border-radius: 2px; font-size: 10px; line-height: 14px; letter-spacing: 0.08em; color: var(--mag); background: rgba(10, 4, 24, 0.82); pointer-events: none; }
@@ -671,10 +688,10 @@ text.tk-hot { fill: #ffb3c2; }
 .clipbtn.on { border-color: var(--mag); background: rgba(255, 63, 180, 0.18); }
 .vw.theater { position: fixed; inset: 0; z-index: 40; margin: 0; padding: var(--safe-t) var(--safe-r) var(--safe-b) var(--safe-l); background: #000; grid-template-columns: minmax(0, 1fr); grid-template-areas: "stage" "bar"; align-content: center; overflow-y: auto; }
 .vw.theater .vw-side { display: none; }
-.vw.theater .cam.main { max-height: calc(100dvh - 170px - var(--safe-t) - var(--safe-b)); }
+.vw.theater .cam.main { max-height: calc(100dvh - 170px - var(--vw-hrs, 0px) - var(--safe-t) - var(--safe-b)); }
 .vw:fullscreen { background: #000; padding: 10px; grid-template-columns: minmax(0, 1fr); grid-template-areas: "stage" "bar"; align-content: center; overflow-y: auto; }
 .vw:fullscreen .vw-side { display: none; }
-.vw:fullscreen .cam.main { max-height: calc(100dvh - 180px); }
+.vw:fullscreen .cam.main { max-height: calc(100dvh - 180px - var(--vw-hrs, 0px)); }
 body.theater-on .dash, body.theater-on .tuner { visibility: hidden; }
 @media (max-width: 1279px) {
   .vw { grid-template-columns: minmax(0, 1fr); grid-template-areas: "stage" "bar" "side"; }

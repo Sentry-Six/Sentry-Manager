@@ -17,6 +17,8 @@ import { createSelection, longPress, changeScope } from '../selection.js';
 import { open as datepicker } from './datepicker.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
 import { ofOneDay, leftText, crossingHtml, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
+import { addHoursCss, dayView, hoursHtml, viewSwitchHtml, wireHours } from '/web/dayHours.js';
+const HOUR_TAG = { sentry: 'category-Sentry', saved: 'category-Saved' };
 const RUNS_ON =
   'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.';
 /** The day a recording's last clip is of (its own day when the end is not known). */
@@ -51,6 +53,7 @@ async function renderPage(el, ctx) {
   const { current, state, alive } = ctx;
   const admin = (await api('/api/auth/me')).role === 'admin';
   let v = current();
+  addHoursCss();
   if (!v) {
     el.innerHTML = admin
       ? '<h2>Add your first vehicle to get started.</h2><a href="#/settings/vehicles">Add a vehicle</a>'
@@ -78,12 +81,18 @@ async function renderPage(el, ctx) {
       selection: createSelection(),
       expanded: new Set(),
       dayRecs: new Map(),
+      dayHours: new Map(),
       limits: new Map(),
     };
     memories.set(v.id, f);
   }
+  // days picked; one day alone opens at once
+  const pickDays = (range) => {
+    changeScope(f, range);
+    if (range.from && range.from === range.to) f.expanded.add(range.from);
+  };
   if (query.has('from') || query.has('to')) {
-    changeScope(f, {
+    pickDays({
       from: query.get('from') || '',
       to: query.get('to') || '',
     });
@@ -135,6 +144,47 @@ async function renderPage(el, ctx) {
       f.dayRecs.set(day, rows);
     }
     return f.dayRecs.get(day);
+  }
+  // an open day shows its hours at first (web/dayHours.js); while selecting, always its recordings
+  const byHour = (day) =>
+    !f.selecting && dayView() === 'hours' && /^\d{4}-\d{2}-\d{2}$/.test(day);
+  async function hours(day) {
+    if (f.dayHours.get(day)) return;
+    const stamp = params().toString();
+    const q = new URLSearchParams({
+      date: day,
+      ...(f.category === 'all' ? {} : { category: f.category }),
+      ...(f.prot ? { protected: f.prot } : {}),
+    });
+    // (one that could not be read says so, and is asked for again with the next draw)
+    const got = await api(`${base}/hours?${q}`).catch(() => null);
+    if (valid() && stamp === params().toString()) f.dayHours.set(day, got);
+  }
+  const hourLink = (day, hour, more = {}) =>
+    '#/viewer?' +
+    new URLSearchParams({ vehicle: v.id, day, hour: String(hour).padStart(2, '0'), ...more });
+  function dayBody(day, recs, limit) {
+    const head =
+      f.selecting || !/^\d{4}-\d{2}-\d{2}$/.test(day)
+        ? ''
+        : `<div class="day-view">${viewSwitchHtml()}${admin && byHour(day) ? '<small>To protect, delete or look into one recording, pick By recording.</small>' : ''}</div>`;
+    if (!byHour(day))
+      return `${head}${recs.slice(0, limit).map(recording).join('')}${recs.length > limit ? `<button data-show-more="${day}">Show ${plural(recs.length - limit, 'more recording')}</button>` : ''}`;
+    const got = f.dayHours.get(day);
+    if (!got)
+      return `${head}<p>The hours of this day could not be read. <button data-hours-again>Try again</button></p>`;
+    if (!got.hours.length) return `${head}<p>No footage by the hour on this day.</p>`;
+    return (
+      head +
+      hoursHtml(got.hours, {
+        vehicleId: v.id,
+        h24: state.h24,
+        bytes: size,
+        play: (h) => hourLink(day, h),
+        export: (h) => hourLink(day, h, { export: '1' }),
+        tag: (t) => `<span class="tag ${HOUR_TAG[t.kind] || ''}">${esc(t.text)}</span>`,
+      })
+    );
   }
   let pendingAction;
   const cancelAction = () => pendingAction?.abort();
@@ -198,6 +248,7 @@ async function renderPage(el, ctx) {
     if (out.missing)
       toast((on ? 'Protected.' : 'Protection removed.') + missingText(out.missing), true);
     f.dayRecs.clear();
+    f.dayHours.clear();
     await draw();
   }
   async function move(ids, day, through = false, explicit = false) {
@@ -264,6 +315,7 @@ async function renderPage(el, ctx) {
     if (!flow.active()) return;
     f.selection.clear();
     f.dayRecs.clear();
+    f.dayHours.clear();
     toast(
       `${part ? `Moving ${movingText(part, size)} too. ` : ''}${plural(out.moved?.length, 'recording')} moved to the Recycle Bin.${out.skipped?.length ? ' ' + out.skipped.length + ' skipped.' : ''}${out.can?.skip ? ' CAN data was not deleted: ' + out.can.skip : out.can ? ' ' + out.can.removed + ' CAN logs permanently deleted.' : ''}`,
     );
@@ -307,7 +359,8 @@ async function renderPage(el, ctx) {
       return draw();
     }
     for (const day of d.days) {
-      if (f.expanded.has(day.day) || f.selecting) await records(day.day);
+      if (f.expanded.has(day.day) && byHour(day.day)) await hours(day.day);
+      else if (f.expanded.has(day.day) || f.selecting) await records(day.day);
     }
     if (!valid() || ticket !== drawSeq) return;
     const pager = () =>
@@ -327,7 +380,7 @@ async function renderPage(el, ctx) {
           )
           .join(
             '',
-          )}${day.archive?.state === 'filling' ? '<span class="tag arriving">Still arriving</span>' : ''}${day.protected ? '<span class="tag">' + Number(day.protected).toLocaleString() + ' protected</span>' : ''}${day.canRecordings ? '<span class="tag">CAN</span>' : ''}${day.speedIndex?.clips ? '<span class="tag">' + (day.speedIndex.indexed >= day.speedIndex.clips ? '✓ Indexed' : 'Indexing ' + Math.round((100 * day.speedIndex.indexed) / day.speedIndex.clips) + '%') + '</span>' : ''}</p><small><span class="value">${duration(day.minutes)}</span> · <span class="value">${plural(day.cameras, 'camera')}</span> · <span class="value">${size(day.bytes)}</span></small></button></div><div class="day-actions"><button class="play-button" data-play-day="${day.day}" aria-label="Play day">${icon('play_fill')}</button><button class="icon-button" data-menu-day="${day.day}" aria-label="Day actions">${icon('more_horiz')}</button></div><button class="expand-count" data-expand="${day.day}" aria-expanded="${f.expanded.has(day.day)}">${icon(f.expanded.has(day.day) ? 'expand_more' : 'chevron_right')}<span>${plural(day.recordings, 'recording')}</span></button>${f.expanded.has(day.day) ? `<div class="day-recs">${recs.slice(0, limit).map(recording).join('')}${recs.length > limit ? `<button data-show-more="${day.day}">Show ${plural(recs.length - limit, 'more recording')}</button>` : ''}</div>` : ''}</article>`;
+          )}${day.archive?.state === 'filling' ? '<span class="tag arriving">Still arriving</span>' : ''}${day.protected ? '<span class="tag">' + Number(day.protected).toLocaleString() + ' protected</span>' : ''}${day.canRecordings ? '<span class="tag">CAN</span>' : ''}${day.speedIndex?.clips ? '<span class="tag">' + (day.speedIndex.indexed >= day.speedIndex.clips ? '✓ Indexed' : 'Indexing ' + Math.round((100 * day.speedIndex.indexed) / day.speedIndex.clips) + '%') + '</span>' : ''}</p><small><span class="value">${duration(day.minutes)}</span> · <span class="value">${plural(day.cameras, 'camera')}</span> · <span class="value">${size(day.bytes)}</span></small></button></div><div class="day-actions"><button class="play-button" data-play-day="${day.day}" aria-label="Play day">${icon('play_fill')}</button><button class="icon-button" data-menu-day="${day.day}" aria-label="Day actions">${icon('more_horiz')}</button></div><button class="expand-count" data-expand="${day.day}" aria-expanded="${f.expanded.has(day.day)}">${icon(f.expanded.has(day.day) ? 'expand_more' : 'chevron_right')}<span>${plural(day.recordings, 'recording')}</span></button>${f.expanded.has(day.day) ? `<div class="day-recs">${dayBody(day.day, recs, limit)}</div>` : ''}</article>`;
       })
       .join(
         '',
@@ -366,6 +419,8 @@ async function renderPage(el, ctx) {
       else if (has('expand')) {
         if (f.expanded.has(day)) f.expanded.delete(day);
         else f.expanded.add(day);
+      } else if (has('hours-again')) {
+        // (drawn again below, which asks for them)
       } else if (has('show-more')) f.limits.set(day, (f.dayRecs.get(day) || []).length);
       else if (has('date')) {
         datepicker(b, {
@@ -387,7 +442,7 @@ async function renderPage(el, ctx) {
             return { days: out.total, recordings: out.recordings };
           },
           onApply: (range) => {
-            changeScope(f, range);
+            pickDays(range);
             draw().catch((e) => toast(e.message, true));
           },
         });
@@ -487,9 +542,19 @@ async function renderPage(el, ctx) {
     if (!valid()) return;
     v = current();
     f.dayRecs.clear();
+    f.dayHours.clear();
     draw().catch((e) => toast(e.message, true));
   };
   window.addEventListener('s6:changed', changed);
+  const stopHours = wireHours(el, {
+    onView: (view) => {
+      const day = document.activeElement?.closest?.('article[data-day]')?.dataset.day;
+      draw()
+        // (drawn anew: the focus goes back to the switch of that day)
+        .then(() => day && el.querySelector(`article[data-day="${day}"] [data-dh-view="${view}"]`)?.focus({ preventScroll: true }))
+        .catch((e) => toast(e.message, true));
+    },
+  });
   const stopPress = longPress(el, '[data-day]', (row) => {
     if (!admin) return;
     f.selecting = true;
@@ -503,6 +568,7 @@ async function renderPage(el, ctx) {
     cancelAction();
     unsubscribeSelection();
     stopPress();
+    stopHours();
     window.removeEventListener('s6:changed', changed);
     stopped = true;
     clearInterval(poll);

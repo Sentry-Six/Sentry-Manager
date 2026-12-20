@@ -718,7 +718,9 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
     };
 
     if (dayFilter) {
-        dayFilter.onchange = async () => {
+        dayFilter.onchange = async (e) => {
+            // (a day picked by hand: the hour the address asked for no longer applies)
+            if (e?.isTrusted) wantDay = null;
             const selectedDate = dayFilter.value;
             updateDayFilterMarker();
             if (selectedDate && folderStructure?.dateHandles?.has(selectedDate)) {
@@ -3227,14 +3229,9 @@ function mergeIntoLibrary(built, date) {
     clipBrowserSubtitle.textContent = `${profileName} \u00B7 ${library.folderLabel}: ${library.clipGroups.length} ${t('ui.clipBrowser.clipsOn')} ${formatDateDisplay(date)}`;
     renderClipList();
 
-    const dayValues = library.dayCollections ? Array.from(library.dayCollections.values()) : [];
-    if (dayValues.length) {
-        dayValues.sort((a, b) => (b.sortEpoch ?? 0) - (a.sortEpoch ?? 0));
-        const latest = dayValues[0];
-        if (latest?.key) {
-            selectDayCollection(latest.key);
-        }
-    }
+    drawHours();
+    readNight(date).then(() => { if (night.groups.length) drawHours(); });
+    if (!openWanted()) openLatestItem();
 
     ingestSentryEventJson(built.eventAssetsByKey);
 
@@ -3249,6 +3246,13 @@ function mergeIntoLibrary(built, date) {
         renderDriveList();
     }
     return true;
+}
+
+// The newest item of the day loaded (its drives, or an event)
+function openLatestItem() {
+    const dayValues = library.dayCollections ? Array.from(library.dayCollections.values()) : [];
+    dayValues.sort((a, b) => (b.sortEpoch ?? 0) - (a.sortEpoch ?? 0));
+    if (dayValues[0]?.key) selectDayCollection(dayValues[0].key);
 }
 
 // Process files for a single date
@@ -3562,8 +3566,10 @@ function selectSentryCollection(collectionId) {
 }
 
 // startAt: { segIdx, localSec }, where to open it (a moment asked for) instead
-// of at its event or its start
-function selectDayCollection(dayKey, startAt = null) {
+// of at its event or its start. play: whether it plays once loaded (null: as the
+// autoplay setting says). keepMarks: an open Export panel keeps its marks (they
+// follow their clips)
+function selectDayCollection(dayKey, startAt = null, { play: playIt = null, keepMarks = false } = {}) {
     try {
         console.log('%c[SELECT] selectDayCollection called with:', 'color: lime; font-weight: bold', dayKey);
         console.log('Available day collections:', library.dayCollections ? Array.from(library.dayCollections.keys()) : 'none');
@@ -3602,9 +3608,19 @@ function selectDayCollection(dayKey, startAt = null) {
         currentGroupId: null,
         currentLocalFrameIdx: 0,
         loadToken: 0,
-        openedAtMoment: Boolean(startAt)
+        openedAtMoment: Boolean(startAt),
+        starting: playIt ?? Boolean(autoplayToggle?.checked)
+    };
+    // once loaded it plays if it should, unless something else was opened since
+    const opened = state.collection.active;
+    const begin = () => {
+        const go = opened.starting;
+        opened.starting = false;
+        if (go) setTimeout(() => { if (state.collection.active === opened) playNative(); }, 100);
     };
     highlightSelectedClip();
+    drawHours();
+    noteHour();
 
     // Enable native video mode for smooth playback
     state.ui.nativeVideoMode = true;
@@ -3640,7 +3656,7 @@ function selectDayCollection(dayKey, startAt = null) {
         nativeVideo.cumulativeStarts.push(cum);
         if (i < numSegs) cum += nativeVideo.segmentDurations[i];
     }
-    if (otherClips) webExport?.reset();
+    if (otherClips && !(keepMarks && webExport?.isOpen())) webExport?.reset();
     
     // Configure progress bar as percentage (0-100) for entire day with smooth stepping
     progressBar.min = 0;
@@ -3723,6 +3739,7 @@ function selectDayCollection(dayKey, startAt = null) {
         console.log('Loading directly at event segment', targetSegIdx, 'localOffset:', localOffset.toFixed(1) + 's');
         
         loadNativeSegment(targetSegIdx).then(() => {
+            if (state.collection.active !== opened) return;
             const totalSec = nativeVideo.cumulativeStarts[numSegs] || segmentFallback;
             
             playBtn.disabled = false;
@@ -3742,10 +3759,10 @@ function selectDayCollection(dayKey, startAt = null) {
                 progressBar.value = Math.min(100, (atSec / totalSec) * 100);
             }
             
-            if (autoplayToggle?.checked) {
-                setTimeout(() => playNative(), 100);
-            }
+            begin();
         }).catch(err => {
+            if (state.collection.active !== opened) return;
+            opened.starting = false;
             console.error('Failed to load event segment, falling back to segment 0:', err);
             // Fallback: load segment 0
             loadNativeSegment(0).then(() => {
@@ -3761,16 +3778,17 @@ function selectDayCollection(dayKey, startAt = null) {
     } else {
         // No event anchor - load from the beginning
         loadNativeSegment(0).then(() => {
+            if (state.collection.active !== opened) return;
             const totalSec = nativeVideo.cumulativeStarts[numSegs] || segmentFallback;
             updateTimeDisplayNew(0, totalSec);
             
             playBtn.disabled = false;
             progressBar.disabled = false;
             
-            if (autoplayToggle?.checked) {
-                setTimeout(() => playNative(), 100);
-            }
+            begin();
         }).catch(err => {
+            if (state.collection.active !== opened) return;
+            opened.starting = false;
             console.error('Failed to load native segment:', err);
             // (the clips after it can still be reached on the timeline)
             playBtn.disabled = false;
@@ -4775,23 +4793,234 @@ initSkipSeconds({
 // end at the playhead, see the clips, and the server renders one video. It
 // reads the clips of the day or event on screen and where the playhead is.
 let webExport = null;
+const CLIP_KIND = { RecentClips: 'Recent', SentryClips: 'Sentry', SavedClips: 'Saved' };
+async function exportPanel() {
+    const { createExportPanel } = await import('/web/exportPanel.js');
+    webExport ||= createExportPanel({
+        vehicleId: () => null, // the server finds the vehicle from the files
+        clips: () => (state.collection.active?.groups || []).map((g, i) => ({
+            key: g.timestampKey,
+            files: Object.fromEntries([...g.filesByCamera].map(([cam, entry]) => [cam, entry?.file?.path]).filter(([, p]) => p)),
+            len: nativeVideo.segmentDurations?.[i],
+            clockBack: g.clockBack,
+            cat: CLIP_KIND[g.tag] || g.tag
+        })),
+        position: () => ({ index: Math.max(0, nativeVideo.currentSegmentIdx), t: nativeVideo.master?.currentTime || 0 }),
+        units: () => (useMetric ? 'kmh' : 'mph'),
+        toast: (text) => notify(text, { type: 'success' })
+    });
+    return webExport;
+}
 async function openWebExport() {
-    if (!webExport) {
-        const { createExportPanel } = await import('/web/exportPanel.js');
-        webExport = createExportPanel({
-            vehicleId: () => null, // the server finds the vehicle from the files
-            clips: () => (state.collection.active?.groups || []).map((g, i) => ({
-                key: g.timestampKey,
-                files: Object.fromEntries([...g.filesByCamera].map(([cam, entry]) => [cam, entry?.file?.path]).filter(([, p]) => p)),
-                len: nativeVideo.segmentDurations?.[i],
-                cat: ({ RecentClips: 'Recent', SentryClips: 'Sentry', SavedClips: 'Saved' })[g.tag] || g.tag
-            })),
-            position: () => ({ index: Math.max(0, nativeVideo.currentSegmentIdx), t: nativeVideo.master?.currentTime || 0 }),
-            units: () => (useMetric ? 'kmh' : 'mph'),
-            toast: (text) => notify(text, { type: 'success' })
-        });
+    (await exportPanel()).toggle();
+}
+
+// Sentry Manager: the day by the hour (web/dayHours.js). The buttons above the
+// playback bar play one hour of the day loaded, or all of it: each minute once,
+// also one that is only in an event. The address opens on one (hour=HH beside
+// date=, from Footage > By hour), and export=1 opens the Export panel on it.
+const hoursRow = $('hoursRow');
+let dayHours = null; // web/dayHours.js with inOrder of web/playlist.js, once loaded
+// what the address asks for, until its day is loaded: { day, hour, export }
+let wantDay = (() => {
+    const q = new URLSearchParams(location.search);
+    const day = q.get('date');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day || '') || (!q.has('hour') && q.get('export') !== '1')) return null;
+    return { day, hour: q.get('hour'), export: q.get('export') === '1' };
+})();
+const hoursReady = Promise.all([import('/web/dayHours.js'), import('/web/playlist.js')]).then(([hours, { inOrder }]) => {
+    dayHours = { ...hours, inOrder };
+    hours.addHoursCss();
+    if (hoursRow) hours.wireHours(hoursRow, { onHour: pickHour });
+    drawHours();
+}).catch((err) => console.warn('The day by the hour is not available:', err));
+window.addEventListener('timeFormatChanged', () => drawHours());
+
+function dayAfter(day) {
+    const d = new Date(`${day}T12:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + 1);
+    return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10);
+}
+
+// An event just after midnight is in the next day's folder, and its first
+// minutes are this day's: the hours have them too (the clip list does not)
+let night = { structure: null, day: null, groups: [], ready: null };
+function readNight(day) {
+    const structure = folderStructure;
+    if (night.structure === structure && night.day === day) return night.ready;
+    const mine = { structure, day, groups: [], ready: null };
+    night = mine;
+    mine.ready = (async () => {
+        const next = structure?.dateHandles?.get(dayAfter(day));
+        if (!next || !window.electronAPI?.readDir) return;
+        const files = [];
+        for (const [tag, events] of [['SentryClips', next.sentry], ['SavedClips', next.saved]]) {
+            for (const [id, folder] of events || []) {
+                if (!folder?.path || id.slice(11) >= '00-15-00') continue;
+                for (const f of await window.electronAPI.readDir(folder.path)) {
+                    if (!f.isFile || !f.name.startsWith(`${day}_`) || !f.name.endsWith('.mp4')) continue;
+                    files.push({
+                        name: f.name,
+                        path: f.path,
+                        webkitRelativePath: `${structure.root.name}/${tag}/${id}/${f.name}`,
+                        isElectronFile: true,
+                        clockBack: f.clockBack
+                    });
+                }
+            }
+        }
+        if (files.length) mine.groups = (await buildTeslaCamIndex(files, structure.root.name)).groups;
+    })().catch((err) => console.warn('Error reading the event after midnight:', err));
+    return mine.ready;
+}
+
+// a clip as web/dayHours.js and web/playlist.js take it
+const asClip = (g) => ({ key: g.timestampKey, clockBack: g.clockBack, keys: g.keys });
+
+// The day's clips as the clock ran, each minute once wherever the car keeps it.
+// Copies without their event, as the minutes of an event in a day's timeline
+// are (shared/dashcamCollections.mjs): nothing here jumps to it or pins it
+let dayClips = { from: null, night: null, day: null, groups: [] };
+const NO_GROUPS = [];
+function groupsOfDay(day) {
+    const extra = night.structure === folderStructure && night.day === day && loadedDay === day ? night.groups : NO_GROUPS;
+    if (dayClips.from === library.clipGroups && dayClips.night === extra && dayClips.day === day) return dayClips.groups;
+    const groups = dayHours.inOrder([...library.clipGroups, ...extra]
+        .filter(g => dayHours.hourOf(g.timestampKey)?.day === day)
+        .map(g => ({
+            ...asClip(g),
+            at: parseTimestampKeyToEpochMs(g.timestampKey),
+            rec: g.eventId ? `${g.tag}/${g.eventId}` : g.tag,
+            category: CLIP_KIND[g.tag] || g.tag,
+            files: Object.fromEntries(g.filesByCamera),
+            group: g
+        }))).map(c => {
+        const g = { ...c.group, keys: c.keys };
+        for (const key of ['eventId', 'eventMeta', 'eventJsonFile', 'eventPngFile', 'eventMp4File']) delete g[key];
+        return g;
+    });
+    dayClips = { from: library.clipGroups, night: extra, day, groups };
+    return groups;
+}
+
+// An hour of a day as something to play, null: the whole day (its own item in
+// the clip list when that is all of it). null when it has no clips
+function hoursCollection(day, hour) {
+    const all = groupsOfDay(day);
+    const groups = hour === null ? all : all.filter(g => dayHours.hourOf(g.timestampKey).hour === hour);
+    if (!groups.length) return null;
+    const own = library.dayCollections?.get(`recent:${day}`);
+    if (hour === null && own?.groups.length === groups.length && own.groups.every((g, i) => g.timestampKey === groups[i].timestampKey)) return own;
+    const key = hour === null ? `day:${day}` : `hour:${day}:${String(hour).padStart(2, '0')}`;
+    const segmentStartsMs = segmentStarts(groups);
+    const durationMs = segmentStartsMs[segmentStartsMs.length - 1] + 60_000;
+    return {
+        id: key,
+        key,
+        day,
+        hour,
+        profileId: library.profileId,
+        clipType: 'RecentClips',
+        tag: 'RecentClips',
+        groups,
+        meta: null,
+        durationMs,
+        segmentStartsMs,
+        anchorMs: 0,
+        anchorGroupId: groups[0].id,
+        sortEpoch: (parseTimestampKeyToEpochMs(groups[0].timestampKey) ?? 0) + durationMs
+    };
+}
+
+// Open an hour (null: the whole day). from: { group, t }, the moment on screen,
+// kept when it is in it. Whether there was anything to open
+function showHours(day, hour, { from = null, ...how } = {}) {
+    const coll = dayHours && hoursCollection(day, hour);
+    if (!coll) return false;
+    library.dayCollections.set(coll.key, coll);
+    const at = from && dayHours.sameMoment(coll.groups.map(asClip), asClip(from.group), from.t);
+    selectDayCollection(coll.key, at && { segIdx: at.index, localSec: at.t }, how);
+    return true;
+}
+
+function pickHour(hour) {
+    const active = state.collection.active;
+    if (!active?.day) return;
+    wantDay = null;
+    const group = active.groups?.[nativeVideo.currentSegmentIdx];
+    showHours(active.day, hour, {
+        from: group ? { group, t: nativeVideo.master?.currentTime || 0 } : null,
+        // (between two clips, or still loading, it is about to play)
+        play: nativePlaying() || nativeVideo.isTransitioning || Boolean(active.starting),
+        keepMarks: true
+    });
+}
+
+/** The hour buttons: the hours of the day on screen that have footage, the one loaded pressed. */
+function drawHours() {
+    if (!hoursRow) return;
+    const coll = state.collection.active;
+    const hours = dayHours && coll?.day ? dayHours.hoursIn(groupsOfDay(coll.day).map(asClip), coll.day) : [];
+    // (an event, or a drive: neither the whole day nor one of its hours)
+    const now = coll?.hour ?? (coll && hours.length && hoursCollection(coll.day, null)?.key === coll.key ? null : -1);
+    const html = hours.length > 1 || now >= 0 && now !== null ? dayHours.hourButtonsHtml(hours, now, window._timeFormat === '24h') : '';
+    // a keyboard reader keeps the place; after a click the player's keys work again
+    const focused = hoursRow.contains(document.activeElement) && document.activeElement.matches(':focus-visible');
+    const was = hoursRow.firstElementChild?.scrollLeft || 0;
+    hoursRow.innerHTML = html;
+    hoursRow.hidden = !html;
+    const list = hoursRow.firstElementChild;
+    const on = hoursRow.querySelector('[aria-pressed="true"]');
+    if (!list) return;
+    list.scrollLeft = was;
+    if (!on) return;
+    const [a, b] = [on.getBoundingClientRect(), list.getBoundingClientRect()];
+    if (a.left < b.left || a.right > b.right) list.scrollLeft += a.left - b.left - 40;
+    if (focused) on.focus({ preventScroll: true });
+}
+
+/** The address keeps the hour on screen, so a reload opens it again. */
+function noteHour() {
+    if (wantDay || !window.__SENTRY_WEB__) return;
+    const q = new URLSearchParams(location.search);
+    const { day, hour } = state.collection.active || {};
+    q.delete('export');
+    q.delete('hour');
+    if (Number.isInteger(hour)) {
+        q.set('date', day);
+        q.set('hour', String(hour).padStart(2, '0'));
+        q.delete('at'); // (a moment asked for earlier, maybe of another hour)
     }
-    webExport.toggle();
+    if (`?${q}` !== location.search) history.replaceState(history.state, '', `${location.pathname}?${q}`);
+}
+
+/** Open what the address asks for once its day is loaded. Whether that is this day (it opens in a moment). */
+function openWanted() {
+    const want = wantDay;
+    if (!want) return false;
+    // (a day with nothing but the first minutes of an event after midnight is in the next day's folder)
+    if (loadedDay !== (folderStructure?.dateHandles?.has(want.day) ? want.day : dayAfter(want.day))) return false;
+    wantDay = null;
+    const generation = libraryGeneration;
+    (async () => {
+        await hoursReady;
+        if (loadedDay === want.day) await readNight(want.day);
+        // (another day was picked, or an item of this one)
+        if (generation !== libraryGeneration || state.collection.active) return;
+        const hour = dayHours?.readHour(want.hour) ?? null;
+        if (!showHours(want.day, hour)) {
+            if (hour !== null) notify(`No footage from ${dayHours.hourLabel(hour, window._timeFormat === '24h')} on ${formatDateDisplay(want.day)}.`, { type: 'info' });
+            openLatestItem();
+            return;
+        }
+        if (!want.export) return;
+        const panel = await exportPanel();
+        if (generation === libraryGeneration) await panel.openWith();
+    })().catch((err) => {
+        console.error('Error opening the hour:', err);
+        if (generation === libraryGeneration && !state.collection.active) openLatestItem();
+    });
+    return true;
 }
 
 const nativeVideo = {

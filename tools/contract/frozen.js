@@ -64,6 +64,7 @@ const ADDED = [
   ['GET /api/mqtt', 'Home Assistant (2026-12): the MQTT settings (the password only as passwordSet) and the connection state, admins only'],
   ['PUT /api/mqtt', 'Home Assistant (2026-12): saves the MQTT settings and connects or disconnects; a password left out is kept, admins only'],
   ['POST /api/vehicles/:id/policy/preview', 'Run now (2026-12): what the cleanup rule as the page shows it would move, nothing saved, admins only'],
+  ['GET /api/vehicles/:id/hours', 'Footage by the hour (2026-12): one entry per clock hour of a day with footage, for any signed-in account']
 ];
 
 /** The added routes' checks: { route: [problem...] }, empty lists when they answer as they must. */
@@ -127,6 +128,20 @@ async function checkAdded(server, password) {
     if (p2.status !== 200 || v2?.policy?.keepDays?.Recent !== days || typeof v2?.preview?.recordings !== 'number') fail(P, `asked: ${p2.status} ${p2.body}`);
     const after = json(await c.request('GET', policy))?.policy;
     if (!before || JSON.stringify(after) !== JSON.stringify(before)) fail(P, `the saved rule changed: ${JSON.stringify(after)}`);
+    // a day by the hour: every clip of that day's recordings, in the hours they are named for
+    const H = 'GET /api/vehicles/:id/hours';
+    const car = `/api/vehicles/${id}`;
+    const h0 = await anon.request('GET', `${car}/hours?date=2024-05-01`);
+    if (h0.status !== 401) fail(H, `signed out: ${h0.status}, not 401`);
+    const h1 = await c.request('GET', '/api/vehicles/no-such-car/hours?date=2024-05-01');
+    if (h1.status !== 404) fail(H, `no such car: ${h1.status}, not 404`);
+    const h2 = await c.request('GET', `${car}/hours`);
+    if (h2.status !== 400) fail(H, `no day: ${h2.status}, not 400`);
+    const day = json(await c.request('GET', `${car}/days`))?.days?.[0]?.day;
+    const h3 = await c.request('GET', `${car}/hours?date=${day}`);
+    const hours = json(h3)?.hours;
+    if (h3.status !== 200 || !hours?.length) fail(H, `${day}: ${h3.status} ${h3.body}`);
+    else if (hours.some((h) => h.map.length !== 60 || [...h.map].filter((m) => m === '1').length !== h.minutes || !h.minutes || !h.recordings.length || !h.picture)) fail(H, `${day}: ${JSON.stringify(hours)}`);
   } catch (e) {
     for (const [k] of ADDED) if (!out[k].length) fail(k, `could not be asked: ${e.message}`);
   } finally {

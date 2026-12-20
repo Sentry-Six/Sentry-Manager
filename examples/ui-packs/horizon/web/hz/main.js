@@ -384,7 +384,7 @@ qs('#hz-dlg').addEventListener('keydown', (e) => {
 })();
 
 // Footage thumbnails flip through their recording under the mouse (web/scrub.js)
-import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.album-art, .tk-art, .pl-art')).catch(() => {});
+import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.album-art, .tk-art, .pl-art, .dh-pic')).catch(() => {});
 // saved by converting, month by month, wherever a page puts a placeholder (web/savingsChart.js)
 import('/web/savingsChart.js').then((m) => m.watchSavingsCharts(document.body)).catch(() => {});
 // the hidden Nerd settings: tap Version seven times on the Settings page (web/nerd.js)

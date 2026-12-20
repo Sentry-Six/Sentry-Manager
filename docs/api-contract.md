@@ -57,8 +57,15 @@ does not.
 | `PUT /api/mqtt` | admins | Saves the Home Assistant settings, any subset of the fields above plus `password` (a password left out is kept, `""` clears it), then connects or disconnects. Answers as `GET`; 400 with what is wrong. |
 | `POST /api/vehicles/:id/policy/preview` | admins | Run now: `{ policy, preview }`, what a run of the cleanup rule would move, with the body (the same as `PUT /api/vehicles/:id/policy`) over the saved rule. Nothing is saved and no password is asked. `preview.known` is `false` (with a `reason` when there is one) while no scan of the vehicle's footage has finished. 404 for an unknown vehicle. |
 | `POST /api/changelog/seen` | signed in (viewers too) | `{ build }`: records, in the account's record, the newest build whose changes the account has seen (it never goes back). 400 for a build that is not one. |
+| `GET /api/vehicles/:id/hours?date=YYYY-MM-DD` | signed in (viewers too) | Footage by the hour: `{ day, minutes, bytes, protected, scannedAt, scanning, error, recordings, hours }`, one entry of `hours` per clock hour with clips named for that day, earliest first: `hour` (0 to 23), `map` (60 characters, `1` for a minute with footage), `minutes`, `bytes` (every copy counts), `clips`, `cameras`, `events` (`recording`, `category`, `minute`, `second`, `at`, `reason` when it is known already), `byCategory`, `encoded`, `recordings` (ids), `protected` (how many of those), `picture` (`recording` and `at` for its thumbnail), `can: true` when a recording has CAN data, `repeated: true` for the hour the clocks went back over. Of a drive past midnight only that day's clips count. Takes `category` and `protected` as `/recordings` does. Answered from the scan in memory. 400 without a day. |
 
-Two routes of the Node server answer more than it did:
+Three routes of the Node server answer more than it did:
+
+- `GET /api/vehicles/:id/recordings/:rid/thumbnail` takes `at`, an hour
+  (`YYYY-MM-DD_HH`) or a clip's time (`YYYY-MM-DD_HH-MM-SS`): a picture from
+  that recording's own clips of that time. 400 for anything else. Without it
+  the answer is the same as before, but a practically black picture gives way
+  to one from later in the recording.
 
 - `GET /api/vehicles/:id/days` takes `protected=1`, as `/recordings` does: only
   the days with a protected recording, counting only those. Without it the

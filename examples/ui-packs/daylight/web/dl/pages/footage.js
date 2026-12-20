@@ -1,11 +1,12 @@
 // Footage: a calendar of days with pictures. Tap a day to see what the car
 // recorded, play it, keep it safe (protect) or move it to the Recycle Bin.
 
-import { api, esc, enc, icon, bytes, plural, dayTitle, dayShort, niceTime, CATEGORY, CODEC, humanize, chip, emptyState, confirmDialog, toast, fail, busy, ago, store, liveDraw, wall, footMinutes, hourOpts } from '../core.js';
+import { api, esc, enc, icon, bytes, plural, dayTitle, dayShort, niceTime, CATEGORY, CODEC, humanize, chip, emptyState, confirmDialog, toast, fail, busy, ago, store, liveDraw, wall, footMinutes, hourOpts, clockPref } from '../core.js';
 import { state, vehicle, setVehicle, vehiclePicker, loadVehicles } from '../state.js';
 import { go } from '../app.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
 import { missingText, CAME_LATER, laterText, KEPT_SAFE } from '/web/cleanupNotes.js';
+import { addHoursCss, dayView, viewSwitchHtml, hoursHtml, wireHours } from '/web/dayHours.js';
 import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, PROTECTED_HELP } from '/web/footageDays.js';
 
 /** A recording's place tag: at the saved place it started and ended at, else from one and/or to one. */
@@ -383,20 +384,34 @@ async function filesBody(v, r) {
     <ul class="files">${d.files.map((f) => `<li><span title="${esc(f.rel)}">${esc(f.rel.split('/').pop())}</span>${codecTag(f)}<span class="muted">${bytes(f.size)}</span><a class="btn btn-ghost btn-sm" href="/api/media?path=${enc(f.path)}" download>${icon('download')}<span class="sr-only">Download ${esc(f.rel.split('/').pop())}</span></a></li>`).join('')}</ul>`;
 }
 
+// an hour's tags in this pack's chips (web/dayHours.js)
+const HOUR_TAG = {
+  sentry: (t) => chip(t.text, 'amber'), saved: (t) => chip(t.text, 'violet'), encoded: (t) => chip(t.text, 'teal', 'sparkle'), protected: (t) => chip(t.text, 'good', 'lock'),
+  can: () => '<span class="chip chip-can" title="CAN Bridge data for this footage (car data in the Viewer)">CAN</span>'
+};
+
 async function renderDay(ctx, v, day) {
   const { view } = ctx;
+  addHoursCss();
   let recs = [];
+  let byHour = null; // the day by the hour (GET …/hours), null in the view by recording
   let selecting = false;
   let gap = null; // footage of the day that looks only partly archived
   let carFiles = null; // what Sentry USB's list says the car wrote that day
   const selected = new Set();
+  let asked = 0;
   const load = async () => {
     const q = new URLSearchParams({ date: day, category: view$.category, limit: '500', ...(view$.onlyProtected ? { protected: view$.onlyProtected } : {}) });
-    const [out, gaps] = await Promise.all([
+    const hq = new URLSearchParams({ date: day, ...(view$.category !== 'all' ? { category: view$.category } : {}), ...(view$.onlyProtected ? { protected: view$.onlyProtected } : {}) });
+    const mine = ++asked;
+    const [out, gaps, hours] = await Promise.all([
       api(`/api/vehicles/${enc(v.id)}/recordings?${q}`),
-      api(`/api/vehicles/${enc(v.id)}/archive-gaps`).catch(() => null)
+      api(`/api/vehicles/${enc(v.id)}/archive-gaps`).catch(() => null),
+      dayView() === 'hours' ? api(`/api/vehicles/${enc(v.id)}/hours?${hq}`) : null
     ]);
+    if (mine !== asked) return; // (the other view was pressed meanwhile: that answer counts)
     recs = out.recordings;
+    byHour = hours;
     gap = (gaps?.days || []).find((x) => x.day === day) || null;
     carFiles = (gaps?.carFiles?.days || []).find((x) => x.day === day) || null;
     for (const id of [...selected]) if (!recs.some((r) => r.id === id)) selected.delete(id);
@@ -409,17 +424,26 @@ async function renderDay(ctx, v, day) {
     const sorted = [...recs].sort((a, b) => String(a.startKey).localeCompare(String(b.startKey)));
     const totalBytes = recs.reduce((n, r) => n + r.bytes, 0);
     const minutes = recs.reduce((n, r) => n + r.minutes, 0);
+    const watch = (hour, more = '') => `#/viewer/${enc(v.id)}?day=${enc(day)}&hour=${String(hour).padStart(2, '0')}${more}`;
+    const hours = byHour?.hours || [];
+    // (a drive that began the day before is in the hours, and not in the day's recordings)
+    const any = recs.length > 0 || hours.length > 0;
+    const summary = byHour ? `${plural(hours.length, 'hour')} with footage · ${footMinutes(byHour.minutes)} · ${bytes(byHour.bytes)}` : `${plural(recs.length, 'recording')} · ${footMinutes(minutes)} of video · ${bytes(totalBytes)}`;
+    const list = hours.length ? hoursHtml(hours, { latestFirst: false, vehicleId: v.id, h24: clockPref.h24, bytes, play: (h) => watch(h), export: (h) => watch(h, '&export=1'), tag: (t) => HOUR_TAG[t.kind]?.(t) || chip(t.text) })
+      : byHour ? emptyState({ art: 'film', title: 'No hours to show', text: 'The recordings of this day have no clips with a time in their name.', action: '<button class="btn btn-soft" type="button" data-dh-view="recordings">Show the recordings</button>' })
+        : `<div class="rec-list">${sorted.map((r) => recCard(v, r, selecting, selected.has(r.id))).join('')}</div>`;
     view.innerHTML = `<div class="page">
       <a class="back-link" href="#/footage?vehicle=${enc(v.id)}">${icon('back')} All days</a>
       <div class="day-hero"><div><p class="eyebrow">${esc(v.name)}</p><h1>${esc(dayTitle(day, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }))}</h1>
-        <p class="lede muted">${plural(recs.length, 'recording')} · ${footMinutes(minutes)} of video · ${bytes(totalBytes)}${view$.category !== 'all' ? ` · ${esc(CATS.find((c) => c[0] === view$.category)?.[1])} only` : ''}${view$.onlyProtected === 'nostar' ? ' · protected without a star' : view$.onlyProtected ? ' · protected only' : ''}${view$.onlyProtected ? ' <button class="btn btn-ghost btn-sm" type="button" id="show-all">Show all</button>' : ''}</p></div>
+        <p class="lede muted">${summary}${view$.category !== 'all' ? ` · ${esc(CATS.find((c) => c[0] === view$.category)?.[1])} only` : ''}${view$.onlyProtected === 'nostar' ? ' · protected without a star' : view$.onlyProtected ? ' · protected only' : ''}${view$.onlyProtected ? ' <button class="btn btn-ghost btn-sm" type="button" id="show-all">Show all</button>' : ''}</p></div>
         <div class="head-actions row">
-          ${recs.length ? `<a class="btn btn-primary" href="#/viewer/${enc(v.id)}?day=${enc(day)}">${icon('play')} Play this day</a>` : ''}
-          ${recs.length ? `<button class="btn" type="button" id="select-mode" aria-pressed="${selecting}">${icon('select')} ${selecting ? 'Done selecting' : 'Select'}</button>` : ''}
+          ${any ? `<a class="btn btn-primary" href="#/viewer/${enc(v.id)}?day=${enc(day)}">${icon('play')} Play this day</a>` : ''}
+          ${recs.length && !byHour ? `<button class="btn" type="button" id="select-mode" aria-pressed="${selecting}">${icon('select')} ${selecting ? 'Done selecting' : 'Select'}</button>` : ''}
         </div></div>
       ${archiveNote(gap)}
       ${carFilesNote(carFiles)}
-      ${recs.length ? `<div class="rec-list">${sorted.map((r) => recCard(v, r, selecting, selected.has(r.id))).join('')}</div>`
+      ${any ? `<div class="day-view">${viewSwitchHtml(byHour ? 'hours' : 'recordings')}${byHour ? '<span class="muted small">To protect, move or look inside a recording, choose By recording.</span>' : ''}</div>` : ''}
+      ${recs.length || hours.length ? list
         : view$.onlyProtected ? emptyState({ art: 'film', title: 'Nothing protected here', text: 'No recording of this day matches the Protected filter.' })
         : emptyState({ art: 'film', title: 'Nothing left on this day', text: 'It may have moved to the Recycle Bin.', action: '<a class="btn btn-soft" href="#/bin">Open Recycle Bin</a>' })}
       ${recs.length ? `<div class="card" style="margin-top:22px"><h3>Tidy up this day</h3>
@@ -439,6 +463,15 @@ async function renderDay(ctx, v, day) {
     if (ctx.alive()) draw();
     return undefined;
   };
+  // By hour / By recording (web/dayHours.js); the button stays the one in use after the redraw
+  ctx.cleanup(wireHours(view, {
+    onView: async (to) => {
+      selecting = false;
+      selected.clear();
+      await refresh();
+      if (ctx.alive()) view.querySelector(`.dh-switch [data-dh-view="${to}"]`)?.focus({ preventScroll: true });
+    }
+  }));
   const byId = (id) => recs.find((r) => r.id === id);
   // ("Select all" never takes one that has clips of the next day too)
   const allPicked = () => selected.size > 0 && ofOneDay(recs).list.every((r) => selected.has(r.id));

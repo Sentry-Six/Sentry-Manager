@@ -27,9 +27,11 @@ loaded, and the pack makes no request to `/studio/`.
   cameras, files, size, codec and converted share, protection). Bulk selection by
   keyboard or touch, Protect / Unprotect / Move to Bin, and a raw-JSON inspector drawer
   (summary, files with codecs and downloads, colourised JSON, copy).
+  A chosen day opens by the hour: a bar of each hour's minutes with its events, a picture,
+  Play and Export. "By recording" shows that day's table instead.
 - **Viewer.** Six synced cameras from `/api/media`, any subset. Play/pause, frame stepping,
   speed 0.1×–8×, a playlist timeline (one block per clip, event marker, drag to scrub),
-  next/previous clip, whole-day playback, camera layouts (grid, focus, front+back,
+  next/previous clip, whole-day playback, one hour of a day by its button, camera layouts (grid, focus, front+back,
   single), tap a camera to focus it, fullscreen. A telemetry panel decodes
   `/api/telemetry` in the browser (a small protobuf reader): speed (mph/km/h), gear,
   steering wheel, Autopilot state, accelerator, brake, blinkers, GPS, heading, plus a

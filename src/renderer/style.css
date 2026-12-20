@@ -2576,6 +2576,42 @@ body>.dashboard-vis-compact.draggable:not(.fixed-to-camera) {
     filter: drop-shadow(0 0 4px var(--success-color));
 }
 
+/* The hours of the day (web/dayHours.js), one line above the controls bar */
+.hours-row {
+    --dh-fg: var(--text-color);
+    --dh-line: var(--border-strong);
+    --dh-radius: 12px;
+    --dh-accent: var(--accent-color);
+    --dh-accent-fg: #0b1206;
+    flex: none;
+    padding: 3px 17px;
+    background: var(--panel-bg-gradient);
+    border-top: 1px solid var(--border-color);
+    color: var(--text-color);
+}
+
+.hours-row[hidden] {
+    display: none;
+}
+
+.hours-row .dh-b {
+    min-height: 32px;
+    font-size: 13px;
+}
+
+/* the docked clip list reaches down to the controls bar */
+.clips-mode-docked .hours-row {
+    margin-left: var(--clips-dock-width);
+}
+
+/* the Export panel (web/exportPanel.js) stays above the hours too */
+@media (min-width: 601px) {
+    body:has(.hours-row:not([hidden])) .xp {
+        bottom: 132px;
+        max-height: min(calc(100vh - 148px), 680px);
+    }
+}
+
 /* Controls Bar - Liquid Glass (matches floating panels) */
 .controls {
     height: 60px;

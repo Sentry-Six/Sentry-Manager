@@ -13,6 +13,9 @@
 //   vehicle=<id>           the vehicle shown (picked in the shell)
 //   source=/footage/<car>  the encoder's source (Footage > Review conversion)
 //   date=YYYY-MM-DD        the viewer opens on this day (Footage > Play day)
+//   at=<clip>~<second>     and at this moment
+//   hour=HH                only this hour of that day (Footage > By hour); export=1 opens the
+//                          Export panel with its start and end set (both: renderer/script.js)
 (function () {
   'use strict';
 
@@ -596,6 +599,7 @@
         // a moment of another day: this page again, on that day
         const openAt = (x) => {
           const q = new URLSearchParams(location.search);
+          q.delete('hour');
           q.set('date', x.day);
           q.set('at', `${x.clip}~${x.second}`);
           location.search = q.toString();
@@ -635,6 +639,7 @@
           where: () => { const n = window.sentryViewer?.now?.(); return n ? { vehicle: vehicleId, day: window.sentryViewer?.day?.() || n.clip.slice(0, 10), ...n } : null; },
           resumeTo: (pos) => {
             const q = new URLSearchParams(location.search);
+            q.delete('hour');
             q.set('date', pos.day);
             q.set('at', `${pos.clip}~${pos.second}`);
             location.search = q.toString();

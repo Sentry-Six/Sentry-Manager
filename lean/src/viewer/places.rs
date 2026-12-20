@@ -259,6 +259,17 @@ impl EventSpots {
     }
 }
 
+impl EventSpots {
+    /// What a page before this one read of an event's event.json, while the file is the same:
+    /// nothing is read from the share.
+    pub fn known(&self, vid: &str, files: &Files, rec: &Recording) -> Option<Map<String, Value>> {
+        let rel = rec.event_json()?;
+        let f = files.get(rel)?;
+        let stamp = format!("{}/{}", f.size, num(js::js_round(f.mtime_ms)));
+        self.cache.lock().unwrap().get(&format!("{vid}/{rel}")).filter(|(s, _)| *s == stamp).map(|(_, i)| i.clone())
+    }
+}
+
 /// inventory.js eventInfo: the picked fields of a small event.json
 pub fn event_info(ctx: &dyn Ctx, vid: &str, rec: &Recording) -> Option<Map<String, Value>> {
     use std::io::Read;
