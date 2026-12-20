@@ -757,7 +757,7 @@ impl<R: Runner> Planner<R> {
             return Ok(Some(Selected { family: family.into(), codec: cpu.codec, hardware: false, remote: false, timed_out: true, device: Some(chosen) }));
         }
         if self.cpu_warned.lock().unwrap().insert(key.clone()) {
-            eprintln!("[CONVERTER] {} cannot encode {}; its conversions use the CPU encoder.", d.name.clone().unwrap_or(d.id.clone()), if family == "h265" { "H.265" } else { "AV1" });
+            super::say::warn(format!("[CONVERTER] {} cannot encode {}; its conversions use the CPU encoder.", d.name.clone().unwrap_or(d.id.clone()), if family == "h265" { "H.265" } else { "AV1" }));
         }
         let s = Selected { family: family.into(), codec: cpu.codec, hardware: false, remote: false, timed_out: false, device: Some(chosen) };
         self.selections.lock().unwrap().insert(key, s.clone());

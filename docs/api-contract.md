@@ -59,7 +59,7 @@ does not.
 | `POST /api/changelog/seen` | signed in (viewers too) | `{ build }`: records, in the account's record, the newest build whose changes the account has seen (it never goes back). 400 for a build that is not one. |
 | `GET /api/vehicles/:id/hours?date=YYYY-MM-DD` | signed in (viewers too) | Footage by the hour: `{ day, minutes, bytes, protected, scannedAt, scanning, error, recordings, hours }`, one entry of `hours` per clock hour with clips named for that day, earliest first: `hour` (0 to 23), `map` (60 characters, `1` for a minute with footage), `minutes`, `bytes` (every copy counts), `clips`, `cameras`, `events` (`recording`, `category`, `minute`, `second`, `at`, `reason` when it is known already), `byCategory`, `encoded`, `recordings` (ids), `protected` (how many of those), `picture` (`recording` and `at` for its thumbnail), `can: true` when a recording has CAN data, `repeated: true` for the hour the clocks went back over. The top `recordings` are the ones those hours are of, earliest first: `id`, `startKey`, `start`, `end`, `day`, `category` (as `/recordings` has them). Of a drive past midnight only that day's clips count. Takes `category` and `protected` as `/recordings` does. Answered from the scan in memory. 400 without a day. |
 
-Three routes of the Node server answer more than it did:
+These routes of the Node server answer more than it did:
 
 - `GET /api/vehicles/:id/recordings/:rid/thumbnail` takes `at`, an hour
   (`YYYY-MM-DD_HH`) or a clip's time (`YYYY-MM-DD_HH-MM-SS`): a picture from
@@ -70,6 +70,10 @@ Three routes of the Node server answer more than it did:
 - `GET /api/vehicles/:id/days` takes `protected=1`, as `/recordings` does: only
   the days with a protected recording, counting only those. Without it the
   answer is the same as before.
+- `GET /api/logs` and `GET /api/logs/search` (its `download=1` too) leave the
+  CAN Bridge's lines (scope `can`) out, before their limit is applied. With
+  `scope=can` they give only those: the Nerd panel's *CAN log*. The full
+  download and the archives hold every line.
 - `POST /api/snapshots` keeps a copy made by hand beside the day's own
   (`manager-YYYY-MM-DD-HHMMSS.db`), so its list can hold two of one day.
 
@@ -303,12 +307,12 @@ Fields added since the Node server (no route changed; docs/encoder.md "CPU encod
 | GET | `/api/health` | signed-in | json |  | server/index.js:1492 | built-in, sentry |
 | GET | `/api/health/banner` | signed-in | json |  | server/index.js:1497 | built-in |
 | POST | `/api/health/run` | admin | json |  | server/index.js:1493 | built-in, sentry |
-| GET | `/api/logs` | admin | json | level, limit | server/index.js:1239 | aurora, built-in, daylight, flux, horizon |
+| GET | `/api/logs` | admin | json | level, limit, scope | server/index.js:1239 | aurora, built-in, daylight, flux, horizon |
 | GET | `/api/logs/archive` | admin | json |  | server/index.js:1282 | aurora, built-in, daylight, flux, horizon |
 | GET | `/api/logs/archive/:name` | admin | raw (text/plain; charset=utf-8) |  | server/index.js:1283 | aurora, built-in, daylight, flux, horizon |
 | POST | `/api/logs/clear` | admin | json |  | server/index.js:1277 | aurora, built-in, daylight, flux, horizon |
 | GET | `/api/logs/download` | admin | raw (text/plain; charset=utf-8) |  | server/index.js:1293 | aurora, built-in, daylight, flux, horizon |
-| GET | `/api/logs/search` | admin | raw (text/plain; charset=utf-8) | download, from, level, q, to | server/index.js:1517 | built-in, sentry |
+| GET | `/api/logs/search` | admin | raw (text/plain; charset=utf-8) | download, from, level, q, scope, to | server/index.js:1517 | built-in, sentry |
 | POST | `/api/metrics/disable` | admin 🔑 | json |  | server/index.js:1341 | built-in, sentry |
 | POST | `/api/metrics/enable` | admin 🔑 | json |  | server/index.js:1334 | built-in, sentry |
 | GET | `/api/metrics/settings` | admin | json |  | server/index.js:1333 | built-in, sentry |

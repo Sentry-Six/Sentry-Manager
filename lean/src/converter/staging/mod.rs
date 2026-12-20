@@ -115,7 +115,7 @@ pub const MAX_DETAIL: usize = 600;
 pub fn unsafe_path(check: &str, target: &str, detail: impl AsRef<str>) -> TxError {
     let d = check_detail(check, detail.as_ref());
     let name = Path::new(target).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    eprintln!("[CONVERTER] UNSAFE_OWNED_PATH refusal on {name:?}: {d}");
+    super::say::warn_each("owned-path", format!("[CONVERTER] UNSAFE_OWNED_PATH refusal on {name:?}: {d}"));
     TxError { detail: Some(d), ..TxError::new("UNSAFE_OWNED_PATH") }
 }
 

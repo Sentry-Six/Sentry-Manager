@@ -35,6 +35,7 @@ const STYLE = `
 .sentry-nerd .nd-logbox tr:first-child td{border-top:0}
 .sentry-nerd .nd-logbox td{padding:4px 8px}
 .sentry-nerd td.nd-wrap{white-space:normal;min-width:150px;max-width:240px}
+.sentry-nerd td.nd-msg{white-space:normal;overflow-wrap:anywhere;min-width:220px;width:100%}
 .sentry-nerd .nd-count{margin-left:auto;font-size:12px;align-self:flex-end;padding-bottom:6px}
 .sentry-nerd .nd-live{display:inline-block;vertical-align:middle;margin-left:6px;padding:0 7px;border-radius:999px;border:1px solid #3c6b3f;font:600 10.5px/1.6 system-ui,sans-serif;letter-spacing:.04em;color:#a8e6ad;opacity:.75}
 .sentry-nerd .nd-live::before{content:'';display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:5px;vertical-align:1px;background:#777}
@@ -348,6 +349,7 @@ export function openNerdPanel() {
   let deck = null; // the last /api/can/stream-deck (the Stream Deck link)
   let deckToken = null; // a link's token, shown once after it is made
   let files = { logs: [] }; // the last /api/can/files
+  let canLog = null; // the server's newest log lines about CAN (null: not read yet)
   const filter = { key: '', check: '', text: '' }; // the Received logs filter (kept across live redraws)
   const $ = (s) => body.querySelector(s);
 
@@ -552,6 +554,22 @@ export function openNerdPanel() {
       <p class="nd-muted">Each log is decoded once when it arrives and passes its check (Model 3/Y DBC, model3dbc), into signals per minute, so the Viewer's dashboard has them at once: Customize, then pick any signal under "CAN".</p>`;
   }
 
+  // the server's own log lines about CAN: shown only here, the Logs pages leave them out
+  function drawCanLog() {
+    const box = $('[data-canlog-box]');
+    if (!box) return;
+    if (busyIn(box)) { stale.canLog = true; return; }
+    stale.canLog = false;
+    box.hidden = !canLog?.length;
+    $('[data-canlog-sum]').textContent = !canLog ? 'The CAN log could not be loaded.' : canLog.length ? `What the server did with the CAN Bridge's logs: the newest ${canLog.length.toLocaleString()} line${canLog.length === 1 ? '' : 's'}, newest first. Only shown here, not in the Logs.` : 'No CAN lines yet.';
+    const { scrollTop, scrollLeft } = box;
+    box.innerHTML = canLog?.length ? `<table><thead><tr><th>Time</th><th>Level</th><th>Message</th></tr></thead><tbody>
+      ${canLog.map((l) => `<tr><td>${esc(when(l.at))}</td><td class="${{ error: 'nd-bad', warn: 'nd-warn' }[l.level] || 'nd-muted'}">${esc(l.level)}</td><td class="nd-msg">${esc(l.message)}</td></tr>`).join('')}
+    </tbody></table>` : '';
+    box.scrollTop = scrollTop;
+    box.scrollLeft = scrollLeft;
+  }
+
   // the car key pickers: their options follow the keys there are, the choice stays (not while one is open)
   function syncKeys() {
     const keys = keysOf();
@@ -664,6 +682,11 @@ export function openNerdPanel() {
       </section>
       <section data-dl>${DL_HTML}</section>
       <div data-index></div>
+      <section>
+        <h3>CAN log</h3>
+        <p class="nd-muted" data-canlog-sum></p>
+        <div class="nd-logbox" data-canlog-box tabindex="0" role="region" aria-label="CAN log" hidden></div>
+      </section>
       <div class="nd-row"><button type="button" class="nd-btn" data-hide>Hide the Nerd button</button></div>`;
     const onFilter = () => {
       filter.key = $('[data-f-key]').value;
@@ -689,16 +712,17 @@ export function openNerdPanel() {
   }
   // a part left out while the reader was busy in it: drawn from what is here
   // already, as they leave it (no new request to the server)
-  const stale = { top: false, logs: false };
+  const stale = { top: false, logs: false, canLog: false };
   let leaveTimer = null;
   const onLeave = () => {
-    if (closed || !(stale.top || stale.logs)) return;
+    if (closed || !(stale.top || stale.logs || stale.canLog)) return;
     clearTimeout(leaveTimer);
     // (after the focus has moved on)
     leaveTimer = setTimeout(() => {
       if (closed || !st) return;
       if (stale.top && !busyIn($('[data-top]'))) drawTop();
       if (stale.logs) drawLogs();
+      if (stale.canLog) drawCanLog();
     }, 0);
   };
   body.addEventListener('focusout', onLeave);
@@ -714,9 +738,10 @@ export function openNerdPanel() {
         again = false;
         let s2;
         let f2;
+        let l2;
         schedule.fetched();
         try {
-          [s2, f2, deck] = await Promise.all([api('/api/can/settings'), api('/api/can/files?limit=2000'), api('/api/can/stream-deck').catch(() => null)]);
+          [s2, f2, deck, l2] = await Promise.all([api('/api/can/settings'), api('/api/can/files?limit=2000'), api('/api/can/stream-deck').catch(() => null), api('/api/logs?scope=can&level=all&limit=300').catch(() => null)]);
         } catch (err) {
           // (a live update that failed keeps what is shown)
           if (!st) body.innerHTML = `<p class="nd-warn">${esc(err.status === 403 ? 'Only an admin account can change these.' : err.message)}</p>`;
@@ -726,11 +751,13 @@ export function openNerdPanel() {
         const first = !st;
         st = s2;
         files = f2;
+        if (l2) canLog = l2.lines; // (one that failed keeps what is shown)
         if (first) firstDraw();
         if (first || !busyIn($('[data-top]'))) drawTop(); else stale.top = true;
         syncKeys();
         drawLogs();
         $('[data-index]').innerHTML = indexHtml();
+        drawCanLog();
         if (first) defaultRange();
       } while (again);
     })().finally(() => {

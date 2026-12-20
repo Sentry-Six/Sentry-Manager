@@ -723,6 +723,7 @@ them (start, car key, check, size, format and why it was closed, frames and
 dropped from the sidecar, in a
 box of its own height with a filter by car key, check and text), follows new
 uploads, checks and the index live, and can delete one (with the password; it leaves a tombstone, and the bridge is never asked for it again, see "Logs deleted here").
+Its *CAN log* lists the server's own newest log lines about CAN, which no Logs page shows.
 
 **How long logs are kept: with their footage.** A log is *paired* with the
 footage of its car (the car its key is chosen for in the Nerd settings) that

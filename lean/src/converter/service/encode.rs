@@ -430,7 +430,7 @@ impl Service {
                     if let Err(why @ ("out-of-memory" | "encoder-killed")) = result {
                         let rel = rt.lock().manifest.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
                         let words = if why == "out-of-memory" { "Linux ended it: the server ran out of memory" } else { "it was killed (SIGKILL) by something other than this app" };
-                        eprintln!("[CONVERTER] The {} encode of {rel} stopped: {words}{}", r.encoder.codec, if peak > 0 { format!(" (it used {} MB at its peak)", peak >> 20) } else { String::new() });
+                        super::super::say::warn_each("encode-stopped", format!("[CONVERTER] The {} encode of {rel:?} stopped: {words}{}", r.encoder.codec, if peak > 0 { format!(" (it used {} MB at its peak)", peak >> 20) } else { String::new() }));
                     }
                     // what the next such encode is planned with: a finished encode's peak, or
                     // the least one killed for lack of memory needed

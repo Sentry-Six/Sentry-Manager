@@ -1508,3 +1508,55 @@ fn a_pause_for_the_devices_says_whether_another_vehicle_has_them() {
     assert!(s.resumed.lock().unwrap().is_empty());
     assert_eq!(why(), "vehicle");
 }
+
+#[test]
+fn the_log_says_once_why_a_job_stays_paused_goes_on_or_could_not() {
+    let t = Paused::new(|c| hours(json!({ "enabled": true, "configs": [c] })), &json!({ "pausedForWindowJobIds": ["job-1"] }).to_string());
+    let root = t.d.path().join("src").to_string_lossy().to_string();
+    let lines = || -> Vec<String> {
+        crate::converter::service::LOGGED.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|l| l.contains(&root)).map(|l| l.split_once(" (job 1) ").map_or(l.clone(), |(_, what)| what.to_string())).collect()
+    };
+    t.hour.store(12, Ordering::SeqCst);
+    let a = t.open();
+    a.start();
+    a.tick();
+    a.tick();
+    let said = lines();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("is still paused since ") && said[0].ends_with(" UTC: outside its hours"), "{said:?}");
+    // the hours begin, and the resume fails at first
+    *t.s.failing_resumes.lock().unwrap() = 2;
+    t.hour.store(23, Ordering::SeqCst);
+    for _ in 0..3 {
+        a.tick();
+    }
+    assert_eq!(t.resumed(), ["job-1"]);
+    t.s.set("job-1", |j| j["state"] = json!("encoding"));
+    a.tick();
+    // they end: said once it is at rest
+    t.hour.store(12, Ordering::SeqCst);
+    a.tick();
+    assert_eq!(lines().len(), 3, "asked for, not at rest yet: {:?}", lines());
+    t.s.set("job-1", |j| j["state"] = json!("paused"));
+    a.tick();
+    a.tick();
+    a.owner_resumed("job-1");
+    assert_eq!(lines()[1..], ["could not be resumed (ENOSPC); it is tried again", "goes on: its hours began", "paused: outside its hours", "goes on: someone resumed it"]);
+}
+
+#[test]
+fn a_job_paused_for_its_devices_says_so_before_the_record_of_it_is_kept() {
+    let t = Paused::new(always, &state_of_186().to_string());
+    t.s.set("job-1", |j| j["state"] = json!("encoding"));
+    let a = t.open();
+    a.start();
+    // (the job service pauses it before automatic conversion has noted why)
+    a.o.rests.pausing("job-1", Some("devices"));
+    let mut job = t.job("job-1");
+    job["state"] = json!("paused");
+    a.job_moved(&job);
+    a.job_moved(&job);
+    let root = t.d.path().join("src").to_string_lossy().to_string();
+    let said: Vec<String> = crate::converter::service::LOGGED.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|l| l.contains(&root)).cloned().collect();
+    assert_eq!(said, [format!("[CONVERTER] The automatic conversion of {root} (job 1) paused: none of its devices is available")]);
+}

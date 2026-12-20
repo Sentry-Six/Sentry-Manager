@@ -789,11 +789,22 @@ impl crate::converter::benchmark::PowerMeter for OpsMeter {
     }
 }
 
+/// The converter's own messages (converter/say.rs) to the app's log.
+fn to_logger(log: crate::core::log::Scope) -> impl Fn(crate::converter::say::Level, &str) + Send + Sync + 'static {
+    use crate::converter::say::Level;
+    move |level, line| match level {
+        Level::Info => log.info(line),
+        Level::Warn => log.warn(line),
+    }
+}
+
 /// The converter as converterHost.js starts it, on its own thread (open, then start with its
 /// recovery, up to 5 attempts 2 s apart); until it is up, its routes answer as Node does while
 /// the converter starts. Then the bridge (with devices, automatic conversion, the benchmark),
 /// the snapshots to Activity and ops, the conversion speed samples, and the jobs listed.
 pub fn spawn(srv: &Arc<Server>) {
+    // (first: what the converter says while it opens and recovers its jobs is logged too)
+    crate::converter::say::connect(to_logger(srv.state.logger.scope("converter")));
     let s = srv.clone();
     std::thread::Builder::new()
         .name("converter-start".into())
@@ -1202,6 +1213,48 @@ mod cheap_now_tests {
         db.conn().execute_batch("CREATE TABLE gone (x); ALTER TABLE settings RENAME TO settings_kept; CREATE VIEW settings AS SELECT * FROM gone; DROP TABLE gone;").unwrap();
         cheap(90_000);
         assert_eq!(said(), 2, "again after it could be read");
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+    use crate::converter::say;
+    use crate::core::log::Logger;
+
+    #[test]
+    fn the_converters_messages_are_in_the_log_at_their_level() {
+        let logger = Logger::with("info", 100, true, None, 1);
+        let s = say::Say::new();
+        s.connect(to_logger(logger.scope("converter")));
+        let now = std::time::Instant::now();
+        assert!(s.hand_on(say::Level::Warn, say::Kind::Every, "[CONVERTER] a clip failed", now));
+        assert!(s.hand_on(say::Level::Info, say::Kind::Every, "[CONVERTER] tidied", now));
+        let lines: Vec<String> = logger.recent(100.0, "debug").iter().map(|e| format!("{} [{}] {}", e.level, e.scope, e.message)).collect();
+        assert_eq!(lines, ["warn [converter] a clip failed", "info [converter] tidied"]);
+    }
+
+    #[test]
+    fn what_is_said_while_the_converter_opens_and_starts_is_in_the_log_once() {
+        let logger = Logger::with("info", 1000, true, None, 1);
+        say::connect(to_logger(logger.scope("converter")));
+        let d = crate::converter::testutil::tempdir().unwrap();
+        let (data, temp) = (d.path().join("data"), d.path().join("temp"));
+        // a job whose file cannot be read (a folder stands where it is)
+        let id = format!("job-unreadable-{}", std::process::id());
+        std::fs::create_dir_all(data.join("converter-jobs").join(&id).join("job.json")).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let mut o = RuntimeOptions::new(data, temp, "ffmpeg", "ffprobe");
+        o.auto_timer = false;
+        let c = Converter::open(o).unwrap();
+        c.start().unwrap();
+        // (listed more than once by now)
+        let _ = c.service.list_summaries();
+        let said: Vec<_> = logger.recent(1000.0, "debug").into_iter().filter(|e| e.message.contains(&id)).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!((said[0].level.as_str(), said[0].scope.as_str()), ("warn", "converter"));
+        assert!(said[0].message.starts_with("Skipped job "), "{}", said[0].message);
+        c.shutdown();
     }
 }
 

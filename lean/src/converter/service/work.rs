@@ -175,7 +175,7 @@ impl Service {
                 } else {
                     // (a kept file is never silent: say which clip and which of its files)
                     let rel = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
-                    super::log_line(format!("[CONVERTER] Cleanup kept the files of clip {rel:?} ({} {item_id}): {}", m.id(), r.cleanup_pending.join(", ")));
+                    super::super::say::warn_each("cleanup-kept", format!("[CONVERTER] Cleanup kept the files of clip {rel:?} ({} {item_id}): {}", m.id(), r.cleanup_pending.join(", ")));
                     let base = Self::ownership_for(rt, item_id).unwrap_or_default();
                     let mut incoming = result_own.to_value();
                     if !r.clear_owned_keys.is_empty() {
@@ -188,7 +188,7 @@ impl Service {
             Err(e) => {
                 // (the files stay owned and a Retry failed waits for them: say why)
                 let rel = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
-                super::log_line(format!("[CONVERTER] Cleanup kept the files of clip {rel:?} ({} {item_id}): {}{}", m.id(), e.code, e.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()));
+                super::super::say::warn_each("cleanup-kept", format!("[CONVERTER] Cleanup kept the files of clip {rel:?} ({} {item_id}): {}{}", m.id(), e.code, e.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()));
                 Cleanup { cleaned: false, recovery_required: false, pending: e.cleanup_pending.unwrap_or(keys), own: own.clone() }
             }
         }
@@ -267,8 +267,10 @@ impl Service {
 
     /// waitForNetwork(runtime, target, options): true after a real outage
     pub fn wait_for_network(&self, rt: &Arc<Runtime>, target: &str, persist: bool, item_id: Option<&str>, path_role: Option<&str>, resume_state: Option<JobState>, phase_opt: Option<ReplacementPhase>) -> SResult<bool> {
-        let (do_persist, item, observed, phase, owner) = {
+        let (do_persist, item, observed, phase, owner, away_since) = {
             let mut s = rt.lock();
+            // (away before the start already: since when)
+            let away_since = if s.manifest.state() == JobState::PausedNetwork { s.manifest.get("updatedAt").and_then(Value::as_i64).filter(|at| *at > 0) } else { None };
             let do_persist = persist && s.network_pause_owner.is_none() && item_id.map_or(true, |i| s.is_lead(i));
             let pick = item_id.map(str::to_string).or_else(|| s.lead_item_id()).or_else(|| s.manifest.str("activeItemId").map(str::to_string));
             let item = pick.and_then(|i| s.item(&i));
@@ -281,7 +283,7 @@ impl Service {
             } else {
                 None
             };
-            (do_persist, item, observed, phase, owner)
+            (do_persist, item, observed, phase, owner, away_since)
         };
         let resume = if observed == JobState::Discovering && item.is_some() { JobState::Waiting } else { observed.clone() };
         let phase = if resume == JobState::Replacing { phase } else { None };
@@ -330,11 +332,18 @@ impl Service {
                     if self.gone_while_share_answers(rt, target, &role) {
                         available = true;
                     } else {
+                        // (a look that finds the share at once is no pause)
+                        if persisted && !outage {
+                            let m = rt.manifest();
+                            self.0.rests.share_away(m.id(), m.config(), away_since);
+                        }
                         outage = true;
                     }
                 }
                 if available {
                     if persisted {
+                        let id = rt.manifest().id().to_string();
+                        self.0.rests.resuming(&id, Some("share"));
                         let resume2 = resume.clone();
                         let phase2 = phase.clone();
                         self.update(rt, |s| {
@@ -348,6 +357,7 @@ impl Service {
                                 Some(Patch::new())
                             }
                         })?;
+                        self.0.rests.goes_on(&id, "share");
                     }
                     self.emit(rt, "network_reconnected", vec![("status", json!("resuming"))]);
                     return Ok(outage);
@@ -614,7 +624,7 @@ impl Service {
             if !controlled {
                 let code = stable_failure(&e, "discovery-failed");
                 if let Some(label) = super::detailed_failure(&code) {
-                    super::log_line(format!("[CONVERTER] {label} job {} failed: {}", rt.manifest().id(), e.detail.as_deref().unwrap_or(super::DETAIL_NOT_RECORDED)));
+                    super::super::say::warn(format!("[CONVERTER] {label} job {} failed: {}", rt.manifest().id(), e.detail.as_deref().unwrap_or(super::DETAIL_NOT_RECORDED)));
                 }
                 let retryable = Self::is_retryable_network(&e);
                 self.update(rt, |_| Some(Patch::new().state(JobState::Failed).set("activeItemId", Value::Null).set("summary", Value::Null).set("summaryDismissed", json!(false)).set("failure", json!({ "code": code, "retryable": retryable }))))?;
@@ -1043,7 +1053,7 @@ impl Service {
             if let (Some(e), false, false) = (&rejected, state_failed, controlled) {
                 let code = stable_failure(e, "operation-failed");
                 if let Some(label) = super::detailed_failure(&code) {
-                    super::log_line(format!("[CONVERTER] {label} job {} failed: {}", rt2.manifest().id(), e.detail.as_deref().unwrap_or(super::DETAIL_NOT_RECORDED)));
+                    super::super::say::warn(format!("[CONVERTER] {label} job {} failed: {}", rt2.manifest().id(), e.detail.as_deref().unwrap_or(super::DETAIL_NOT_RECORDED)));
                 }
                 let _ = me.update(&rt2, |_| Some(Patch::new().state(JobState::Failed).set("activeItemId", Value::Null).set("summary", Value::Null).set("summaryDismissed", json!(false)).set("failure", json!({ "code": code, "retryable": false }))));
             } else {
@@ -1624,7 +1634,7 @@ impl Service {
                 if same["ok"] != true {
                     let here = !rt.lock().own_lanes_off();
                     let shown = selected.device.as_ref().and_then(|d| d.name.clone()).unwrap_or_else(|| "a node".into());
-                    eprintln!("[CONVERTER] The encode from {shown} does not show the original's pictures; {}: {} {}", if here { "encoding it on this server instead" } else { "not encoded here (this server is set to Off)" }, item.s("relativePath"), same.to_string().chars().take(200).collect::<String>());
+                    super::super::say::warn_each("not-its-pictures", format!("[CONVERTER] The encode from {shown} does not show the original's pictures; {}: {:?} {}", if here { "encoding it on this server instead" } else { "not encoded here (this server is set to Off)" }, item.s("relativePath"), same.to_string().chars().take(200).collect::<String>()));
                     let cleanup = self.cleanup_ownership(rt, &id, Some(&adopted_own), None, false);
                     if !cleanup.cleaned {
                         Self::compose_into(rt, &id, &adopted_own);
@@ -1667,7 +1677,7 @@ impl Service {
             drop(check.take());
             let details = verdict.details.clone();
             if verdict.ok && details.get("larger") == Some(&json!(true)) {
-                eprintln!("[CONVERTER] Kept although larger (option on): {} {} bytes larger than the original", item.s("relativePath"), details["largerBytes"]);
+                super::super::say::info_each("kept-larger", format!("[CONVERTER] Kept although larger (option on): {:?} {} bytes larger than the original", item.s("relativePath"), details["largerBytes"]));
             }
             if verdict.ok && details.get("offTarget") == Some(&json!(true)) {
                 let retry = planner::decide_size_retry(size_retry, Some("profile-size"), &codec, &selected.codec, bitrate.unwrap_or(0.0), verdict.output_bytes.unwrap_or(0) as f64, target_bytes.unwrap_or(0.0)).unwrap_or((false, None));
@@ -1681,7 +1691,7 @@ impl Service {
                     bitrate = retry.1.map(|b| b as f64);
                     continue;
                 }
-                eprintln!("[CONVERTER] Kept off its size target (option on): {} {}% smaller, target {}%", item.s("relativePath"), details["offTargetSavedPercent"], details["offTargetTargetPercent"]);
+                super::super::say::info_each("off-target", format!("[CONVERTER] Kept off its size target (option on): {:?} {}% smaller, target {}%", item.s("relativePath"), details["offTargetSavedPercent"], details["offTargetTargetPercent"]));
             }
             if !verdict.ok {
                 // a check's ffmpeg or ffprobe ended by a signal (no exit status) while the
@@ -1725,14 +1735,14 @@ impl Service {
                 // a node's encode that does not verify: encoded here instead
                 if selected.remote && !rt.lock().own_lanes_off() {
                     let shown = selected.device.as_ref().and_then(|d| d.name.clone()).unwrap_or_else(|| "a node".into());
-                    eprintln!("[CONVERTER] The encode from {shown} did not verify ({}); encoding it on this server instead: {} {}", verdict.reason.unwrap_or("unknown"), item.s("relativePath"), details.to_string().chars().take(300).collect::<String>());
+                    super::super::say::warn_each("node-not-verified", format!("[CONVERTER] The encode from {shown} did not verify ({}); encoding it on this server instead: {:?} {}", verdict.reason.unwrap_or("unknown"), item.s("relativePath"), details.to_string().chars().take(300).collect::<String>()));
                     from_node = true;
                     selected = self.local_encoder(&codec, cpu_only)?;
                     tiers = self.encode_decode_tiers(&selected, zero_copy);
                     used_cpu_fallback = !selected.hardware;
                     continue;
                 }
-                eprintln!("[CONVERTER] Verification failed: {} {} {}", item.s("relativePath"), verdict.reason.unwrap_or("unknown"), details.to_string().chars().take(600).collect::<String>());
+                super::super::say::warn_each("not-verified", format!("[CONVERTER] Verification failed: {:?} {} {}", item.s("relativePath"), verdict.reason.unwrap_or("unknown"), details.to_string().chars().take(600).collect::<String>()));
                 let detail = (verdict.reason == Some(super::super::verifier::reasons::SOURCE_CHANGED)).then(|| verify_source_detail(&details));
                 return Err(Fail { code: Some(verdict.reason.unwrap_or("VERIFICATION_FAILED").into()), retryable: verdict.retryable, detail, ..Default::default() });
             }
@@ -1938,7 +1948,7 @@ impl Service {
             super::set_failure_detail(rt.manifest().id(), item_id, None);
         }
         if e.code.is_none() {
-            eprintln!("[CONVERTER] Unexpected clip failure: {e:?}");
+            super::super::say::warn_each("clip-failure", format!("[CONVERTER] Unexpected clip failure: {e:?}"));
         }
         let ownership = Self::ownership_for(rt, item_id);
         if ownership.as_ref().is_some_and(|o| o.paths.contains_key("replacementBackup")) || e.is("ROLLBACK_FAILED") || e.replacement_record_stale {
@@ -2125,7 +2135,7 @@ impl Service {
                     std::thread::sleep(Duration::from_millis(50));
                     if !me.next_part_started(&config, created) {
                         if let Err(e) = me.start(&config) {
-                            eprintln!("[CONVERTER] The next part of the conversion could not start: {e}");
+                            super::super::say::warn(format!("[CONVERTER] The next part of the conversion could not start: {e}"));
                             return;
                         }
                     }
@@ -2152,7 +2162,7 @@ impl Service {
                 let _chain = rt.persist.lock().unwrap_or_else(|p| p.into_inner());
                 match self.0.o.store.transition(id, Patch::new().set("moreAfter", Value::Null)) {
                     Ok(next) => rt.lock().manifest = next,
-                    Err(e) => eprintln!("[CONVERTER] Job {id} still names its next part: {e}"),
+                    Err(e) => super::super::say::warn(format!("[CONVERTER] Job {id} still names its next part: {e}")),
                 }
             }
             self.forget_finished(&rt);
@@ -2305,7 +2315,7 @@ impl Service {
             s.node_waits == 1
         };
         if first {
-            eprintln!("[CONVERTER] {} cannot be reached and this server is set to Off: the conversion waits for it", lane.device["name"].as_str().unwrap_or(&lane.id));
+            super::super::say::warn_each("node-away", format!("[CONVERTER] {} cannot be reached and this server is set to Off: the conversion waits for it", lane.device["name"].as_str().unwrap_or(&lane.id)));
         }
         self.note_waiting(rt);
         let lane_id = Some(lane.id.clone());
@@ -2443,10 +2453,10 @@ impl Service {
         let code = if oom { "OUT_OF_MEMORY" } else { "ENCODER_KILLED" };
         *retries += 1;
         if *retries > cpu_gate::OOM_RETRIES {
-            eprintln!("[CONVERTER] Not converted: {} was {} {} times; Retry failed runs it again", item.s("relativePath"), if oom { "stopped for lack of memory" } else { "killed" }, *retries);
+            super::super::say::warn_each("killed", format!("[CONVERTER] Not converted: {:?} was {} {} times; Retry failed runs it again", item.s("relativePath"), if oom { "stopped for lack of memory" } else { "killed" }, *retries));
             return Err(Fail { code: Some(code.into()), retryable: true, ..Default::default() });
         }
-        eprintln!("[CONVERTER] Encoding {} again once there is memory for it (retry {} of {})", item.s("relativePath"), *retries, cpu_gate::OOM_RETRIES);
+        super::super::say::warn_each("out-of-memory", format!("[CONVERTER] Encoding {:?} again once there is memory for it (retry {} of {})", item.s("relativePath"), *retries, cpu_gate::OOM_RETRIES));
         let pause = Duration::from_millis(self.0.o.backoff_initial_ms.saturating_mul(1 << (*retries - 1)).min(self.0.o.backoff_max_ms.max(self.0.o.backoff_initial_ms)));
         self.note_memory_wait(rt, true);
         let started = std::time::Instant::now();

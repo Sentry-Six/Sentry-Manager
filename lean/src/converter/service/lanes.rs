@@ -171,7 +171,7 @@ impl Service {
             }
             match device {
                 Some(d) if did.as_deref() == Some(id.as_str()) || alias => found.push(Found { lane_device: id, concurrency: conc, device: d, own: conc, ahead: 0 }),
-                _ => eprintln!("[CONVERTER] Encoding device {id} is not in the container; its {conc} conversions at once are not started."),
+                _ => super::super::say::warn_once(format!("[CONVERTER] Encoding device {id} is not in the container; its {conc} conversions at once are not started.")),
             }
         }
         // a helper server converts as many at once on each device as its rows say
@@ -285,7 +285,7 @@ impl Service {
         }).collect();
         for (id, lanes) in jobs {
             if let Err(e) = self.set_lanes_snap(&id, &lanes) {
-                eprintln!("[CONVERTER] The job {id} keeps its number of clips at once on the node ({})", e.code.as_deref().unwrap_or("OPERATION_FAILED"));
+                super::super::say::warn(format!("[CONVERTER] The job {id} keeps its number of clips at once on the node ({})", e.code.as_deref().unwrap_or("OPERATION_FAILED")));
             }
         }
     }

@@ -2,6 +2,17 @@
   "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
   "builds": [
     {
+      "build": "next",
+      "title": "Logs that say why a conversion paused",
+      "changes": [
+        { "type": "new", "text": "Logs: a line each time a conversion pauses or goes on, with the reason, such as its hours, someone pressing Pause, or a share that does not answer. Tick \"Everything\" to see them, where the page has that choice." },
+        { "type": "new", "text": "Logs: after a restart, each unfinished conversion that stays paused is listed with its reason and since when." },
+        { "type": "improved", "text": "Logs: the converter's own messages now show here too, such as an interrupted conversion that could not be put right or a graphics card that cannot be used. Before, they were only in the container's log. Messages that repeat for every clip are limited." },
+        { "type": "improved", "text": "CAN Bridge lines no longer fill up the Logs page. They are now in the Nerd panel under \"CAN log\", and have their own space, so they cannot push out other lines. Download on the Logs page still holds everything." },
+        { "type": "security", "text": "Problem reports: folder names you chose are also removed from the converter's lines." }
+      ]
+    },
+    {
       "build": 190,
       "date": "2026-12-20",
       "commit": "d54813c3e0708c9a6b331a9ca9e33d56b4137afb",

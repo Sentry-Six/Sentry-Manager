@@ -252,6 +252,7 @@ impl Converter {
         ao.moved_folders = o.moved_folders.clone();
         ao.on_paused = o.on_paused.clone();
         ao.timer = o.auto_timer;
+        ao.rests = service.0.rests.clone();
         let auto = super::auto_convert::Auto::new(ao);
         let _ = auto_cell.set(auto.clone());
         // each verified clip leaves its empty snapshot folder: removed once a job ends
@@ -260,6 +261,12 @@ impl Converter {
         // (at the start it is done once the jobs were listed, wire/converter.rs)
         let tidied = Arc::new(std::sync::atomic::AtomicU64::new(super::jobstore::now_ms()));
         service.subscribe(Arc::new(move |e: &super::service::Event| {
+            // (the pauses of the server stopping are none the log tells)
+            if e["type"] == "snapshot" && !s4.0.shutting_down.load(Ordering::SeqCst) {
+                if let Some(a) = a4.upgrade() {
+                    a.job_moved(&e["snapshot"]);
+                }
+            }
             if e["type"] == "snapshot" && ["completed", "failed", "cancelled"].contains(&e["snapshot"]["state"].as_str().unwrap_or("")) {
                 // an automatic job that ended: the next one starts now, not at the next tick
                 if let (Some(a), Some(id)) = (a4.upgrade(), e["jobId"].as_str()) {
@@ -307,7 +314,7 @@ impl Converter {
                 Ok(snap) => recovered.push(Value::Object(snap.head().clone())),
                 Err(e) => {
                     let code = e.code.as_deref().unwrap_or("RECOVERY_FAILED").to_string();
-                    eprintln!("[CONVERTER] The interrupted job {id} could not be recovered yet ({code}); it is tried again");
+                    super::say::warn(format!("[CONVERTER] The interrupted job {id} could not be recovered yet ({code}); it is tried again"));
                     // (the job file as it was left: once anything changes it, a Resume, Cancel or
                     // Discard by the user, it is no longer this thread's to recover)
                     if let Ok(now) = self.service.next_recovery_try(&id) {
@@ -391,7 +398,7 @@ impl Converter {
             }
         }
         if removed > 0 {
-            eprintln!("[CONVERTER] Removed {removed} leftover verification folder(s) from before the restart");
+            super::say::info(format!("[CONVERTER] Removed {removed} leftover verification folder(s) from before the restart"));
         }
     }
 
@@ -412,7 +419,7 @@ impl Converter {
             }
         }
         if removed > 0 {
-            eprintln!("[CONVERTER] Removed {removed} leftover work folder(s) from an earlier session");
+            super::say::info(format!("[CONVERTER] Removed {removed} leftover work folder(s) from an earlier session"));
         }
     }
 
@@ -441,7 +448,7 @@ impl Converter {
             }
         }
         if removed > 0 {
-            eprintln!("[CONVERTER] Removed {removed} partial encode(s) left from an earlier stop");
+            super::say::info(format!("[CONVERTER] Removed {removed} partial encode(s) left from an earlier stop"));
         }
     }
 
@@ -852,7 +859,7 @@ pub(in crate::converter) fn retry_recoveries(service: &Service, mut ids: Vec<(St
             match service.recovery_still_due(&id, taken) {
                 Some(true) => {}
                 Some(false) => {
-                    eprintln!("[CONVERTER] The interrupted job {id} changed or was resumed since; this try to recover it ends");
+                    super::say::info(format!("[CONVERTER] The interrupted job {id} changed or was resumed since; this try to recover it ends"));
                     continue;
                 }
                 // (the job file not readable now: tried again later)
@@ -863,11 +870,10 @@ pub(in crate::converter) fn retry_recoveries(service: &Service, mut ids: Vec<(St
             }
             match service.recover_snap(&id, true) {
                 Ok(_) => {
-                    eprintln!("[CONVERTER] The interrupted job {id} is recovered and carries on");
                     let _ = service.continue_recovery(&id);
                 }
                 Err(e) if ["INSPECTION_FAILED", "MANIFEST_READ_FAILED", "MANIFEST_WRITE_FAILED"].iter().any(|c| e.is(c)) => still.push((id, taken)),
-                Err(e) => eprintln!("[CONVERTER] The interrupted job {id} could not be recovered ({}); it waits for Resume, Cancel or Discard", e.code.as_deref().unwrap_or("RECOVERY_FAILED")),
+                Err(e) => super::say::warn(format!("[CONVERTER] The interrupted job {id} could not be recovered ({}); it waits for Resume, Cancel or Discard", e.code.as_deref().unwrap_or("RECOVERY_FAILED"))),
             }
         }
         ids = still;

@@ -121,12 +121,7 @@ pub const DETAIL_NOT_KNOWN: &str = "not known: this clip failed before the serve
 /// The detail of a refusal that named no check (no such refusal is known).
 pub const DETAIL_NOT_RECORDED: &str = "not recorded: the refusal named no check";
 
-/// One line on the app's stderr (the container log). Tests see the lines.
-pub(crate) fn log_line(line: String) {
-    eprintln!("{line}");
-    #[cfg(test)]
-    LOGGED.lock().unwrap_or_else(|p| p.into_inner()).push(line);
-}
+/// Every message the converter said (say.rs), for the tests.
 #[cfg(test)]
 pub(crate) static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -137,7 +132,7 @@ pub(crate) static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub fn note_clip_refusal(job: &str, item: &str, relative_path: &str, e: &Fail) -> String {
     let detail = e.detail.clone().filter(|d| !d.is_empty()).unwrap_or_else(|| DETAIL_NOT_RECORDED.to_string());
     let label = detailed_failure(&stable_failure(e, "operation-failed")).unwrap_or("UNSAFE_OWNED_PATH");
-    log_line(format!("[CONVERTER] {label} clip {relative_path:?} ({job} {item}) failed: {detail}"));
+    super::say::warn_each("clip-refused", format!("[CONVERTER] {label} clip {relative_path:?} ({job} {item}) failed: {detail}"));
     set_failure_detail(job, item, Some(&detail));
     detail
 }
@@ -211,7 +206,11 @@ pub const MAX_KEPT_WHY: usize = 20;
 /// Count one name's outcome for the job, with its log line.
 pub fn note_backup_cleanup(job: &str, rel_dir: &str, name: &str, o: &super::leftovers::Outcome) {
     use super::leftovers::Outcome;
-    log_line(super::leftovers::log_line(rel_dir, name, o));
+    let line = super::leftovers::log_line(rel_dir, name, o);
+    match o {
+        Outcome::Kept(_) => super::say::warn_each("backup-kept", line),
+        _ => super::say::info_each("backup-tidied", line),
+    }
     let mut g = BACKUP_CLEANUP.lock().unwrap_or_else(|p| p.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
     if map.len() >= MAX_BACKUP_CLEANUP_JOBS && !map.contains_key(job) {
@@ -882,6 +881,8 @@ pub struct Inner {
     pub verify_fallbacks: Mutex<HashMap<String, u32>>,
     /// CPU encodes at once on this server, by their memory (every job and automatic conversion)
     pub cpu_gate: Arc<cpu_gate::CpuGate>,
+    /// what the log says of the jobs at rest (automatic conversion says its part there too)
+    pub rests: Arc<super::rest_log::RestLog>,
 }
 
 /// createConverterJobService
@@ -907,6 +908,7 @@ impl Service {
             decode_broken: Mutex::new(Default::default()),
             verify_fallbacks: Mutex::new(HashMap::new()),
             cpu_gate: cpu_gate::CpuGate::new(),
+            rests: Default::default(),
         }))
     }
 
@@ -1384,7 +1386,7 @@ impl Service {
             n += usize::from(removed);
         }
         if n > 0 {
-            log_line(format!("[CONVERTER] Deleted the records of {n} finished conversion(s) older than {} days", KEEP_JOBS_MS / 86_400_000));
+            super::say::info(format!("[CONVERTER] Deleted the records of {n} finished conversion(s) older than {} days", KEEP_JOBS_MS / 86_400_000));
         }
         n
     }
@@ -1615,7 +1617,7 @@ impl Service {
             }
             for item in m.items.iter().filter(|i| i.state() == ItemState::Failed) {
                 if !self.reconcile_item_ownership(&rt, item.id(), Some(ownership_of(&item.value())), false)? {
-                    log_line(format!("[CONVERTER] Retry failed refused: the files clip {:?} ({id} {}) kept from its failed run could not be cleaned up, so no clip ran again", item.str("relativePath").unwrap_or_default(), item.id()));
+                    super::say::warn(format!("[CONVERTER] Retry failed refused: the files clip {:?} ({id} {}) kept from its failed run could not be cleaned up, so no clip ran again", item.str("relativePath").unwrap_or_default(), item.id()));
                     return Err(service_error("RECOVERY_REQUIRED"));
                 }
             }

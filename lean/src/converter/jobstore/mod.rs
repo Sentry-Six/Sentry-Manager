@@ -767,7 +767,7 @@ impl JobStore {
             last_written: Mutex::new(HashMap::new()),
             quarantine_seq: AtomicU64::new(0),
             summary_cache: Mutex::new(HashMap::new()),
-            on_unreadable: Box::new(|id, e| eprintln!("[CONVERTER] Skipped job {} that could not be read: {}", id, e.code_or(&e.message))),
+            on_unreadable: Box::new(|id, e| super::say::warn_once(format!("[CONVERTER] Skipped job {} that could not be read: {}", id, e.code_or(&e.message)))),
             hooks: None,
             last_seen: Mutex::new(HashMap::new()),
             homes: Mutex::new(HashMap::new()),
@@ -1700,7 +1700,7 @@ impl JobStore {
                 None => normalize_parts(&top, Parts::Same(&current), None)?,
             };
             if let Err(e) = check_moves(&current, &next) {
-                eprintln!("[CONVERTER] A change of job {} was refused: {}{}", id, e.message, e.path.as_deref().map(|p| format!(" (clip {p})")).unwrap_or_default());
+                super::say::warn_each("refused-change", format!("[CONVERTER] A change of job {} was refused: {}{}", id, e.message, e.path.as_deref().map(|p| format!(" (clip {p:?})")).unwrap_or_default()));
                 return Err(e);
             }
             let paths = self.ensure_job_directory(id)?;
@@ -1810,7 +1810,7 @@ impl JobStore {
             let facts = match inspect(&current) {
                 Ok(f) => f,
                 Err(e) => {
-                    eprintln!("[CONVERTER] The interrupted clip's files could not be checked: {} {}", e.code_or("ERROR"), e.message.chars().take(300).collect::<String>());
+                    super::say::warn_once(format!("[CONVERTER] The interrupted clip's files could not be checked: {} {}", e.code_or("ERROR"), e.message.chars().take(300).collect::<String>()));
                     return Err(se("INSPECTION_FAILED"));
                 }
             };

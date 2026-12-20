@@ -732,7 +732,7 @@ impl Bridge {
                 Ok(s) => s,
                 Err(e) => {
                     if !dropped_logged.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        eprintln!("[CONVERTER] A live update could not be sent to the window: {}", e.code);
+                        super::say::warn(format!("[CONVERTER] A live update could not be sent to the window: {}", e.code));
                     }
                     return;
                 }
@@ -981,7 +981,7 @@ impl Bridge {
                             None => auto.set_concurrency(&m["concurrency"], root),
                         };
                         if let Err(e) = kept {
-                            eprintln!("[CONVERTER] The running conversion uses the new number of clips at once, but later automatic conversions will not: it could not be saved ({e})");
+                            super::say::warn(format!("[CONVERTER] The running conversion uses the new number of clips at once, but later automatic conversions will not: it could not be saved ({e})"));
                         }
                     }
                 }
@@ -998,7 +998,7 @@ impl Bridge {
                 if config["autoConvert"] == true {
                     if let Some(auto) = self.extras().auto {
                         if let Err(e) = auto.set_lanes(&lanes, config["sourceRoot"].as_str()) {
-                            eprintln!("[CONVERTER] The running conversion uses the new lanes at once, but later automatic conversions will not: they could not be saved ({e})");
+                            super::say::warn(format!("[CONVERTER] The running conversion uses the new lanes at once, but later automatic conversions will not: they could not be saved ({e})"));
                         }
                     }
                 }

@@ -104,6 +104,10 @@ the vehicles, with *Remove*.
   and also after a restart. A pause by the app that a power cut lost is
   asked again at the next start. While a node is being benchmarked,
   automatic conversion starts and resumes nothing.
+- **The Logs say why.** One line each time a conversion goes to rest or goes
+  on, with the reason, one at the start for each that stays paused, and a
+  warning when it could not be resumed. Tick *Everything* in the Overview's
+  Logs to see them all.
 - **Unusual Tesla clips convert too.** Some clips start partway into a
   group of frames, have a frame Tesla's encoder skipped, have a frame
   that lasts no time (two frames at the same moment), or have a frame that

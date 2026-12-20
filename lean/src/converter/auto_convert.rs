@@ -319,6 +319,8 @@ pub struct AutoOptions {
     pub already_converted: Arc<dyn Fn(&Value) -> Option<bool> + Send + Sync>,
     /// after each tick: the automatic jobs at rest in a pause ([`PausedJobs`])
     pub on_paused: Option<PausedJobs>,
+    /// what the log says of the jobs at rest (the job service's own, runtime.rs)
+    pub rests: Arc<super::rest_log::RestLog>,
 }
 
 /// Given { jobId, sourceRoot, since, due, why, code } per paused automatic job. due: paused for a
@@ -362,6 +364,7 @@ impl AutoOptions {
             moved_folders: None,
             already_converted: Arc::new(already_converted),
             on_paused: None,
+            rests: Default::default(),
         }
     }
 }
@@ -506,7 +509,7 @@ impl Auto {
             Err(_) => {
                 let aside = self.o.directory.join(format!("{name}.damaged"));
                 let kept = std::fs::rename(&file, &aside).is_ok();
-                super::service::log_line(format!("[CONVERTER] Automatic conversion: {name} is damaged ({} bytes) and was not used{}", bytes.len(), if kept { format!("; kept as {name}.damaged") } else { String::new() }));
+                super::say::warn(format!("[CONVERTER] Automatic conversion: {name} is damaged ({} bytes) and was not used{}", bytes.len(), if kept { format!("; kept as {name}.damaged") } else { String::new() }));
                 Err(())
             }
         }
@@ -835,8 +838,8 @@ impl Auto {
         self.unsaved.store(self.write_json(STATE_FILE, &body).is_err(), Ordering::SeqCst);
     }
 
-    fn resume_job(&self, id: &str) -> Result<(), String> {
-        match self.resume_unless_owners(id) {
+    fn resume_job(&self, id: &str, why: &'static str) -> Result<(), String> {
+        match self.resume_unless_owners(id, why) {
             Ok(()) => Ok(()),
             Err(e) if e.is("JOB_NOT_PAUSED") => Ok(()),
             Err(e) => Err(code_of(&e)),
@@ -848,18 +851,29 @@ impl Auto {
     }
 
     /// Resume a job automatic conversion held. One the owner paused stays paused, also when they
-    /// press Pause while this resumes it.
-    fn resume_unless_owners(&self, id: &str) -> Result<(), super::service::Fail> {
+    /// press Pause while this resumes it. `why`: what the log says it goes on for.
+    fn resume_unless_owners(&self, id: &str, why: &'static str) -> Result<(), super::service::Fail> {
         if self.is_owner_paused(id) {
             return Ok(());
         }
+        // (said first: the job service tells of the job going on while it resumes it)
+        self.o.rests.resuming(id, Some(why));
         let resumed = self.o.service.resume(id);
-        {
+        let root = {
             let mut s = self.lock();
             match &resumed {
                 Err(e) if !e.is("JOB_NOT_PAUSED") => s.resume_errors.insert(id.to_string(), code_of(e)),
                 _ => s.resume_errors.remove(id),
             };
+            Self::root_of(&s, id)
+        };
+        match &resumed {
+            Ok(_) => self.o.rests.goes_on(id, why),
+            Err(e) if e.is("JOB_NOT_PAUSED") => self.o.rests.resuming(id, None),
+            Err(e) => {
+                let config = root.map_or(Value::Null, |r| json!({ "sourceRoot": r, "autoConvert": true }));
+                self.o.rests.resume_failed(id, &config, &code_of(e));
+            }
         }
         resumed?;
         if self.is_owner_paused(id) {
@@ -897,11 +911,8 @@ impl Auto {
         if benchmarking {
             return;
         }
-        match self.resume_unless_owners(id) {
-            Ok(()) if !self.is_owner_paused(id) => {
-                super::service::log_line(format!("[CONVERTER] Automatic conversion: the paused conversion of {root} (job {id}) had no reason on record to wait, so it was resumed"));
-                self.changed();
-            }
+        match self.resume_unless_owners(id, "none") {
+            Ok(()) if !self.is_owner_paused(id) => self.changed(),
             Err(e) if !e.is("JOB_NOT_PAUSED") => self.lock().status["error"] = json!(code_of(&e)),
             _ => {}
         }
@@ -968,6 +979,34 @@ impl Auto {
             out["code"] = json!(failed);
         }
         Some(out)
+    }
+
+    /// A job of the service moved (its snapshot without clips): the log's line when it went to
+    /// rest or goes on.
+    pub fn job_moved(&self, job: &Value) {
+        self.o.rests.moved(job, || self.rest_reason(job));
+    }
+
+    /// pause_reason, also for one held for the hours that began just now
+    fn rest_reason(&self, job: &Value) -> Option<Value> {
+        self.pause_reason(job).or_else(|| {
+            let (id, root) = (job["id"].as_str()?, job["config"]["sourceRoot"].as_str().unwrap_or(""));
+            let held = {
+                let s = self.lock();
+                let entry = &s.status["active"][root];
+                (entry["jobId"] == id && entry["pausedForWindow"] == true) || s.status["heldManual"].as_array().is_some_and(|a| a.iter().any(|x| x == id))
+            };
+            Some(json!({ "why": if held { self.hours().0 } else { "" }, "since": job["updatedAt"] }))
+        })
+    }
+
+    /// What the log says of a pause for the hours, and of its end.
+    fn hours(&self) -> (&'static str, &'static str) {
+        if self.lock().settings["window"]["follow"] == "off-peak" {
+            ("off-peak", "off-peak")
+        } else {
+            ("window", "hours")
+        }
     }
 
     /// Hand the paused automatic jobs on (on_paused), as the tick just done saw them.
@@ -1041,6 +1080,7 @@ impl Auto {
                 continue;
             }
             let job = job.unwrap();
+            self.job_moved(&job);
             {
                 let mut s = self.lock();
                 s.seen.insert(id.clone(), json!({ "id": job["id"], "state": job["state"], "updatedAt": job["updatedAt"], "recovery": job["recovery"], "config": { "autoConvert": true, "sourceRoot": root } }));
@@ -1059,7 +1099,7 @@ impl Auto {
             // (its vehicle's automatic conversion was turned off: no plan gives it devices again,
             // so the job goes on with those it has and ends)
             if !listed && entry["pausedForDevices"] == true && (inside || !enabled) && !benchmarking {
-                if entry["pausedForWindow"] != true && self.resume_job(&id).is_err() {
+                if entry["pausedForWindow"] != true && self.resume_job(&id, "auto-off").is_err() {
                     continue;
                 }
                 entry["pausedForDevices"] = json!(false);
@@ -1078,11 +1118,12 @@ impl Auto {
             };
             if !inside && job["state"] != "paused" && !left_alone {
                 // (asked again until it is paused: a power cut before the pause took effect loses it)
+                self.o.rests.pausing(&id, Some(self.hours().0));
                 self.o.service.pause(job["id"].as_str().unwrap_or("")).map_err(|e| code_of(&e))?;
                 let resumed_now = self.lock().let_run.contains(&id);
                 if resumed_now {
                     // (the owner pressed Resume while this looked)
-                    self.resume_job(&id)?;
+                    self.resume_job(&id, "owner")?;
                 } else if !paused_window {
                     self.set_entry(&root, "pausedForWindow", true);
                     self.save_state();
@@ -1091,7 +1132,7 @@ impl Auto {
             } else if inside && paused_window && !benchmarking {
                 // (first resumed, then no longer held: one that fails is tried again at the next tick)
                 if entry["pausedForDevices"] != true {
-                    if let Err(e) = self.resume_job(&id) {
+                    if let Err(e) = self.resume_job(&id, self.hours().1) {
                         self.lock().status["error"] = json!(e);
                         continue;
                     }
@@ -1140,7 +1181,8 @@ impl Auto {
                 return;
             }
             // (one whose resume fails stays held, and is tried again at the next tick)
-            let kept: Vec<String> = held.iter().filter(|id| self.resume_unless_owners(id).is_err_and(|e| !e.is("JOB_NOT_PAUSED") && self.still_paused(id))).cloned().collect();
+            let why = self.hours().1;
+            let kept: Vec<String> = held.iter().filter(|id| self.resume_unless_owners(id, why).is_err_and(|e| !e.is("JOB_NOT_PAUSED") && self.still_paused(id))).cloned().collect();
             if !kept.is_empty() && kept == held && kept == handled {
                 return;
             }
@@ -1186,6 +1228,7 @@ impl Auto {
             if handled.contains(&id) || self.is_owner_paused(&id) {
                 continue;
             }
+            self.o.rests.pausing(&id, Some(self.hours().0));
             if self.o.service.pause(&id).is_ok() {
                 held.push(id.clone());
                 handled.push(id);
@@ -1486,7 +1529,7 @@ impl Auto {
             let id = entry["jobId"].as_str().unwrap_or("").to_string();
             let lanes = plan.get(root).cloned().unwrap_or_default();
             if lanes.is_empty() {
-                {
+                let taken = {
                     // (why, for pause_reason: one of its devices is there, so another vehicle has it)
                     let mut s = self.lock();
                     let taken = Self::config_for(&s, root).is_some_and(|c| {
@@ -1499,13 +1542,17 @@ impl Auto {
                     if entry["pausedForDevices"] == true {
                         s.resume_errors.remove(&id);
                     }
-                }
+                    taken
+                };
                 if entry["pausedForDevices"] != true {
                     // (paused already, and not for the hours: by the owner, so only they resume it, or
                     // without a reason on record: follow_active_jobs resumes it)
                     let by_owner = self.lock().owner_paused.contains(&id);
                     if entry["pausedForWindow"] != true && (by_owner || self.o.service.get(&id).is_ok_and(|j| j["state"] == "paused")) {
                         continue;
+                    }
+                    if !by_owner {
+                        self.o.rests.pausing(&id, Some(if taken { "vehicle" } else { "devices" }));
                     }
                     if self.o.service.pause(&id).is_ok() {
                         let mut s = self.lock();
@@ -1532,7 +1579,7 @@ impl Auto {
             if entry["pausedForDevices"] == true {
                 // (a resume that fails is tried again at the next tick)
                 if entry["pausedForWindow"] != true {
-                    if let Err(e) = self.resume_job(&id) {
+                    if let Err(e) = self.resume_job(&id, "devices") {
                         self.lock().status["error"] = json!(e);
                         continue;
                     }
@@ -1612,7 +1659,7 @@ impl Auto {
         if let Some(c) = &config {
             self.load_index(c);
         }
-        super::service::log_line(format!("[CONVERTER] The encoding settings of {old} now go with the vehicle's new folder {new}"));
+        super::say::info(format!("[CONVERTER] The encoding settings of {old:?} now go with the vehicle's new folder {new:?}"));
         self.changed();
         true
     }
@@ -1778,6 +1825,7 @@ impl Auto {
         };
         let of_owner = st["ownerPausedJobIds"].as_array().cloned().unwrap_or_default();
         let listed = self.o.service.list_summaries();
+        let resting: Vec<Value> = listed.iter().flatten().filter(|j| j["state"] == "paused" || j["state"] == "paused_network").cloned().collect();
         {
             let mut s = self.lock();
             s.listed = listed.is_ok();
@@ -1862,6 +1910,11 @@ impl Auto {
         }
         if !known {
             self.save_state();
+        }
+        for j in &resting {
+            if let (Some(id), Some(why)) = (j["id"].as_str(), self.rest_reason(j)) {
+                self.o.rests.stays(id, &j["config"], &why);
+            }
         }
         if self.o.timer && self.lock().timer.is_none() {
             let stop = Arc::new(AtomicBool::new(false));
@@ -1977,6 +2030,8 @@ impl Auto {
             return false;
         }
         s.owner_paused.push(id.to_string());
+        drop(s);
+        self.o.rests.pausing(id, None);
         true
     }
 
@@ -2045,6 +2100,7 @@ impl Auto {
 
     /// ownerResumed(jobId): a job the owner resumed outside the hours runs on until they start
     pub fn owner_resumed(&self, id: &str) {
+        self.o.rests.goes_on(id, "owner");
         let held_back = {
             let s = self.lock();
             s.status["heldManual"].as_array().is_some_and(|a| a.iter().any(|x| x == id)) || Self::root_of(&s, id).is_some_and(|r| s.status["active"][r.as_str()]["pausedForWindow"] == true)
@@ -2089,7 +2145,7 @@ impl Auto {
         };
         if automatic {
             // (a tick just now may have asked for the pause again)
-            let _ = self.resume_job(id);
+            let _ = self.resume_job(id, "owner");
         }
         self.save_state();
         self.changed();

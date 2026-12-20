@@ -6,6 +6,24 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Logs that say why a conversion paused
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### New
+
+- Logs: a line each time a conversion pauses or goes on, with the reason, such as its hours, someone pressing Pause, or a share that does not answer. Tick "Everything" to see them, where the page has that choice.
+- Logs: after a restart, each unfinished conversion that stays paused is listed with its reason and since when.
+
+### Improved
+
+- Logs: the converter's own messages now show here too, such as an interrupted conversion that could not be put right or a graphics card that cannot be used. Before, they were only in the container's log. Messages that repeat for every clip are limited.
+- CAN Bridge lines no longer fill up the Logs page. They are now in the Nerd panel under "CAN log", and have their own space, so they cannot push out other lines. Download on the Logs page still holds everything.
+
+### Security
+
+- Problem reports: folder names you chose are also removed from the converter's lines.
+
 ## Build 190: A day hour by hour, easier exports, and no more stuck conversions
 
 _December 20, 2026_

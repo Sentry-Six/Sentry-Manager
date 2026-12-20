@@ -179,10 +179,13 @@ fn denied(e: &std::io::Error, dir: &Path) -> bool {
     if e.kind() != std::io::ErrorKind::PermissionDenied {
         return false;
     }
-    let mut g = SAID.lock().unwrap_or_else(|p| p.into_inner());
-    let said = g.get_or_insert_with(Default::default);
-    if said.len() < 4096 && said.insert(dir.to_path_buf()) {
-        super::service::log_line(format!("[CONVERTER] {} may not be read by this server, so it is left out ({e})", dir.display()));
+    let new = {
+        let mut g = SAID.lock().unwrap_or_else(|p| p.into_inner());
+        let said = g.get_or_insert_with(Default::default);
+        said.len() < 4096 && said.insert(dir.to_path_buf())
+    };
+    if new {
+        super::say::warn_each("unread-folder", format!("[CONVERTER] {dir:?} may not be read by this server, so it is left out ({e})"));
     }
     true
 }

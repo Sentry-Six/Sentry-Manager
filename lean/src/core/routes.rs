@@ -6,7 +6,7 @@ use super::access::{home_under, validate as validate_access};
 use super::accounts::{js_string, truthy};
 use super::client_addr::ban_key;
 use super::http::{number_or, Access, Ctx, HttpError, Reply, Router};
-use super::log::{iso, parse_iso, Search};
+use super::log::{iso, parse_iso, Lines, Search};
 use super::server::BANNED_TEXT;
 use axum::http::{header, Method, Response};
 use serde_json::{json, Map, Value};
@@ -578,10 +578,17 @@ fn delete_account(c: &mut Ctx) -> Result<Reply, HttpError> {
     Ok(Reply::json(json!({ "accounts": st.accounts.list()? })))
 }
 
+/// scope=can: only the CAN Bridge's lines (the Nerd panel). Without it they are left out, so
+/// no Logs page shows them.
+fn only_can(c: &Ctx) -> bool {
+    c.query.get("scope").map(String::as_str) == Some(super::log::CAN)
+}
+
 fn logs(c: &mut Ctx) -> Result<Reply, HttpError> {
     let limit = number_or(c.query.get("limit"), 300.0).min(1000.0);
     let min = if c.query.get("level").map(String::as_str) == Some("all") { "debug" } else { "warn" };
-    let mut lines = c.state.logger.recent(limit, min);
+    let log = &c.state.logger;
+    let mut lines = if only_can(c) { log.recent_can(limit, min) } else { log.recent(limit, min) };
     lines.reverse();
     Ok(Reply::json(json!({ "lines": lines.iter().map(|e| e.to_json()).collect::<Vec<_>>() })))
 }
@@ -603,6 +610,7 @@ fn logs_search(c: &mut Ctx) -> Result<Reply, HttpError> {
     let level = q.get("level").map(String::as_str).filter(|l| ["debug", "info", "warn", "error"].contains(l)).unwrap_or("info");
     let download = q.get("download").is_some_and(|d| !d.is_empty());
     let mut lines = c.state.logger.search(&Search {
+        lines: if only_can(c) { Lines::OnlyCan } else { Lines::NoCan },
         from: at(q.get("from"), false),
         to: at(q.get("to"), true),
         text: q.get("q").cloned().unwrap_or_default(),
@@ -897,6 +905,45 @@ mod tests {
         // a wrong password and a name nobody has answer the same
         let (a, b) = (sign_in("kyle", "wrong horse").err().unwrap(), sign_in("nobody", "wrong horse").err().unwrap());
         assert_eq!((a.status, a.message), (b.status, b.message));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_logs_leave_the_can_lines_out_and_scope_can_gives_only_those() {
+        let dir = std::env::temp_dir().join(format!("lean-routes-can-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let env = [("DATA_PATH", dir.to_string_lossy().into_owned()), ("TLS_MODE", "off".into())];
+        let config = crate::core::Config::from_map(env.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+        let log = super::super::log::Logger::with("debug", 100, true, Some(dir.join("logs").join("manager.log")), 5 * 1024 * 1024);
+        let st = AppState::open_with(config, log).unwrap();
+        st.logger.scope("server").error("The share was not received");
+        for i in 0..5 {
+            st.logger.scope("can").error(format!("CAN Bridge: received {i}"));
+        }
+        let get = |q: &[(&str, &str)]| {
+            let mut c = from(&st, None, Method::GET, "/api/logs", Value::Null, "127.0.0.1");
+            c.query = q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            c
+        };
+        let lines = |r: Result<Reply, HttpError>| match r {
+            Ok(Reply::Json(v, _)) => v["lines"].as_array().unwrap().iter().map(|l| format!("{} {}", l["scope"].as_str().unwrap(), l["message"].as_str().unwrap())).collect::<Vec<_>>(),
+            _ => panic!("not JSON"),
+        };
+        let can: Vec<String> = (0..5).rev().map(|i| format!("can CAN Bridge: received {i}")).collect();
+        // (the limit counts what is shown)
+        for level in ["all", "problems"] {
+            assert_eq!(lines(logs(&mut get(&[("level", level), ("limit", "1")]))), ["server The share was not received"]);
+            assert_eq!(lines(logs(&mut get(&[("level", level), ("scope", "can")]))), can, "newest first");
+        }
+        assert_eq!(lines(logs_search(&mut get(&[("q", "received")]))), ["server The share was not received"]);
+        assert_eq!(lines(logs_search(&mut get(&[("q", "received"), ("scope", "can")]))), can);
+        let mut texts = Vec::new();
+        for scope in ["", "can"] {
+            let Ok(Reply::Raw(r)) = logs_search(&mut get(&[("q", "received"), ("download", "1"), ("scope", scope)])) else { panic!("not a download") };
+            texts.push(String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap());
+        }
+        assert!(texts[0].contains("[server]") && !texts[0].contains("[can]"), "{}", texts[0]);
+        assert_eq!((texts[1].lines().count(), texts[1].matches("[can]").count()), (5, 5), "{}", texts[1]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

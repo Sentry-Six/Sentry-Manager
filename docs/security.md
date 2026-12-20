@@ -101,8 +101,12 @@ helper, newest first, with *Everything* for all activity, *Refresh* and a
 never moves the page or takes away text you are highlighting. They are kept
 in the data folder (`logs/manager.log`, at most about 10 MB with the
 previous file), survive restarts, and anything that looks like a password is
-masked. No shell on the server is needed. (Old links to Settings > Logs,
-`#/settings/logs`, open them there.)
+masked. No shell on the server is needed. The CAN Bridge's own lines are not
+listed there but in the Nerd panel (*CAN log*); *Download* has every line.
+(Old links to Settings > Logs, `#/settings/logs`, open them there.)
+
+Messages of the converter that can come once per clip are listed up to 20
+times in 6 hours for each kind; `docker logs` has every one of them.
 
 **Clear** starts the list afresh without deleting anything: the earlier
 lines move to `logs/archive/` in the data folder, and *Cleared logs* under

@@ -1,8 +1,9 @@
 //! The app log and the audit log (server/log.js): one line per entry,
 //! `2026-11-15T19:18:19.123Z WARN  [audit] Sign-in failed for "x" from 10.0.0.2`,
-//! kept in memory (the last 1000) and in `DATA/logs/manager.log` (one previous
-//! file, `.1`, past 5 MB), archived to `logs/archive/manager-<time>.log` on
-//! Clear, searchable by time, level and text. Secrets in a line are masked.
+//! kept in memory (the last 1000, and the last 1000 of the CAN Bridge's apart)
+//! and in `DATA/logs/manager.log` (one previous file, `.1`, past 5 MB), archived
+//! to `logs/archive/manager-<time>.log` on Clear, searchable by time, level and
+//! text. Secrets in a line are masked.
 
 use regex::Regex;
 use serde_json::{json, Value};
@@ -11,6 +12,13 @@ use std::io::{BufRead, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
+
+/// The CAN Bridge's scope: several lines a minute, shown only in the Nerd panel.
+pub const CAN: &str = "can";
+
+/// What is read of the file after a restart: the first try, and at most.
+const TAIL: u64 = 256 * 1024;
+const TAIL_MOST: u64 = 4 * 1024 * 1024;
 
 pub fn level_num(l: &str) -> u8 {
     match l {
@@ -84,7 +92,17 @@ impl Entry {
 
 struct Inner {
     lines: VecDeque<Entry>,
+    /// the CAN scope's, apart: neither pushes the other out
+    can: VecDeque<Entry>,
     file_bytes: u64,
+}
+
+/// Adds a line and lets the oldest go past `keep`.
+fn push(list: &mut VecDeque<Entry>, e: Entry, keep: usize) {
+    list.push_back(e);
+    while list.len() > keep {
+        list.pop_front();
+    }
 }
 
 type Listener = Box<dyn Fn(&Entry) + Send + Sync>;
@@ -158,8 +176,29 @@ pub fn js_tail<T: Clone>(list: &[T], n: f64) -> Vec<T> {
     list[s as usize..].to_vec()
 }
 
+/// Which lines a search gives: all (the reports), all but the CAN scope's (the Logs of
+/// every interface), or only those (the Nerd panel).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Lines {
+    #[default]
+    All,
+    NoCan,
+    OnlyCan,
+}
+
+impl Lines {
+    fn has(self, scope: &str) -> bool {
+        match self {
+            Lines::All => true,
+            Lines::NoCan => scope != CAN,
+            Lines::OnlyCan => scope == CAN,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Search {
+    pub lines: Lines,
     pub from: Option<i64>,
     pub to: Option<i64>,
     pub text: String,
@@ -184,9 +223,9 @@ impl Logger {
             }
             file_bytes = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
         }
-        let log = Logger { min, keep, silent, file, max_bytes, inner: Mutex::new(Inner { lines: VecDeque::new(), file_bytes }), listeners: Mutex::new(Vec::new()) };
+        let log = Logger { min, keep, silent, file, max_bytes, inner: Mutex::new(Inner { lines: VecDeque::new(), can: VecDeque::new(), file_bytes }), listeners: Mutex::new(Vec::new()) };
         if log.file.is_some() {
-            log.load_tail(256 * 1024);
+            log.load_tail(TAIL, TAIL_MOST);
         }
         Arc::new(log)
     }
@@ -200,24 +239,30 @@ impl Logger {
         self.listeners.lock().unwrap().push(Box::new(f));
     }
 
-    /// After a restart the Logs still show what happened before it.
-    fn load_tail(&self, bytes: u64) {
+    /// After a restart the Logs still show what happened before it: the file's last `bytes`,
+    /// and further back (at most `most`) while they hold too few lines beside the CAN scope's.
+    fn load_tail(&self, mut bytes: u64, most: u64) {
         let Some(file) = &self.file else { return };
         let mut inner = self.inner.lock().unwrap();
         let Ok(mut f) = std::fs::File::open(file) else { return };
-        let start = inner.file_bytes.saturating_sub(bytes);
-        let mut buf = Vec::new();
-        if f.seek(std::io::SeekFrom::Start(start)).is_err() || f.take(inner.file_bytes - start).read_to_end(&mut buf).is_err() {
-            return;
-        }
-        let text = String::from_utf8_lossy(&buf);
-        for raw in text.split('\n') {
-            if let Some(e) = parse_line(raw) {
-                inner.lines.push_back(e);
+        loop {
+            let start = inner.file_bytes.saturating_sub(bytes);
+            let mut buf = Vec::new();
+            if f.seek(std::io::SeekFrom::Start(start)).is_err() || (&mut f).take(inner.file_bytes - start).read_to_end(&mut buf).is_err() {
+                return;
             }
-        }
-        while inner.lines.len() > self.keep {
-            inner.lines.pop_front();
+            let (mut lines, mut can) = (VecDeque::new(), VecDeque::new());
+            let text = String::from_utf8_lossy(&buf);
+            for e in text.split('\n').filter_map(parse_line) {
+                push(if e.scope == CAN { &mut can } else { &mut lines }, e, self.keep);
+            }
+            let enough = start == 0 || bytes >= most || lines.len() >= self.keep;
+            inner.lines = lines;
+            inner.can = can;
+            if enough {
+                return;
+            }
+            bytes = (bytes * 4).min(most);
         }
     }
 
@@ -232,10 +277,8 @@ impl Logger {
         let line = entry.line();
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.lines.push_back(entry.clone());
-            while inner.lines.len() > self.keep {
-                inner.lines.pop_front();
-            }
+            let list = if scope == CAN { &mut inner.can } else { &mut inner.lines };
+            push(list, entry.clone(), self.keep);
             if !self.silent && echo {
                 if level == "error" || level == "warn" {
                     eprintln!("{line}");
@@ -279,6 +322,7 @@ impl Logger {
     pub fn archive(&self) -> std::io::Result<Option<String>> {
         let mut inner = self.inner.lock().unwrap();
         inner.lines.clear();
+        inner.can.clear();
         let Some(file) = self.file.clone() else { return Ok(None) };
         let older = PathBuf::from(format!("{}.1", file.display()));
         let parts: Vec<Vec<u8>> = [&older, &file].iter().filter_map(|f| std::fs::read(f).ok()).filter(|b| !b.is_empty()).collect();
@@ -337,12 +381,14 @@ impl Logger {
         Some(String::from_utf8_lossy(&buf).into_owned())
     }
 
-    /// The last lines at or above a level (log.js recent; `limit` as JavaScript's slice(-limit)).
+    /// The last lines at or above a level, without the CAN scope's (log.js recent; `limit` as JavaScript's slice(-limit)).
     pub fn recent(&self, limit: f64, min_level: &str) -> Vec<Entry> {
-        let min = level_num(min_level);
-        let inner = self.inner.lock().unwrap();
-        let list: Vec<Entry> = inner.lines.iter().filter(|e| level_num(&e.level) >= min).cloned().collect();
-        js_tail(&list, limit)
+        last_of(&self.inner.lock().unwrap().lines, limit, min_level)
+    }
+
+    /// The CAN scope's last lines at or above a level.
+    pub fn recent_can(&self, limit: f64, min_level: &str) -> Vec<Entry> {
+        last_of(&self.inner.lock().unwrap().can, limit, min_level)
     }
 
     /// Log lines by time, level and text, oldest first (the newest `limit`), from the kept and archived files.
@@ -378,6 +424,9 @@ impl Logger {
                 let raw = String::from_utf8_lossy(&raw);
                 let raw = raw.strip_suffix('\r').unwrap_or(&raw);
                 let Some(e) = parse_line(raw) else { continue };
+                if !q.lines.has(&e.scope) {
+                    continue;
+                }
                 if q.from.is_some_and(|f| e.at < f) || q.to.is_some_and(|t| e.at > t) {
                     continue;
                 }
@@ -407,6 +456,12 @@ impl Logger {
         let b = std::fs::read(f).unwrap_or_default();
         format!("{}{}", String::from_utf8_lossy(&a), String::from_utf8_lossy(&b))
     }
+}
+
+fn last_of(list: &VecDeque<Entry>, limit: f64, min_level: &str) -> Vec<Entry> {
+    let min = level_num(min_level);
+    let list: Vec<Entry> = list.iter().filter(|e| level_num(&e.level) >= min).cloned().collect();
+    js_tail(&list, limit)
 }
 
 fn parse_line(raw: &str) -> Option<Entry> {
@@ -471,5 +526,70 @@ mod tests {
         let all = log.search(&Search { min_level: "debug".into(), limit: 2, ..Default::default() });
         assert_eq!(all.len(), 2);
         assert!(all[1].message.starts_with("line 9"));
+    }
+
+    fn messages(list: &[Entry]) -> Vec<&str> {
+        list.iter().map(|e| e.message.as_str()).collect()
+    }
+
+    #[test]
+    fn can_lines_have_a_limit_of_their_own_and_neither_pushes_the_other_out() {
+        let log = Logger::with("debug", 3, true, None, 1);
+        log.scope("server").info("one");
+        log.scope("server").warn("two");
+        for i in 0..10 {
+            log.scope("can").info(format!("received {i}"));
+        }
+        assert_eq!(messages(&log.recent(100.0, "debug")), ["one", "two"]);
+        assert_eq!(messages(&log.recent_can(100.0, "debug")), ["received 7", "received 8", "received 9"], "oldest first");
+        for i in 0..10 {
+            log.scope("server").info(format!("line {i}"));
+        }
+        assert_eq!(messages(&log.recent(100.0, "debug")), ["line 7", "line 8", "line 9"]);
+        assert_eq!(log.recent_can(100.0, "debug").len(), 3);
+        assert!(log.recent_can(100.0, "warn").is_empty());
+        log.archive().unwrap();
+        assert!(log.recent(100.0, "debug").is_empty() && log.recent_can(100.0, "debug").is_empty());
+    }
+
+    #[test]
+    fn after_a_restart_the_other_lines_are_found_behind_the_can_lines() {
+        let d = tmp("tail");
+        let f = d.join("manager.log");
+        let line = |scope: &str, m: String| Entry { at: 1_790_000_000_000, level: "info".into(), scope: scope.into(), message: m }.line() + "\n";
+        // 20 lines, then about 600 KB of CAN lines (more than the first read)
+        let mut text: String = (0..20).map(|i| line("server", format!("line {i}"))).collect();
+        text.extend((0..6000).map(|i| line("can", format!("CAN Bridge: received {i} {}", "x".repeat(40)))));
+        assert!(text.len() as u64 > 2 * TAIL);
+        std::fs::write(&f, &text).unwrap();
+        let log = Logger::with("info", 10, true, Some(f.clone()), 5 * 1024 * 1024);
+        let lines = log.recent(100.0, "debug");
+        assert_eq!((lines.len(), lines[0].message.as_str(), lines[9].message.as_str()), (10, "line 10", "line 19"));
+        let can = log.recent_can(100.0, "debug");
+        assert_eq!(can.len(), 10);
+        assert!(can[9].message.starts_with("CAN Bridge: received 5999 "));
+        // never further back than the most it may read
+        *log.inner.lock().unwrap() = Inner { lines: VecDeque::new(), can: VecDeque::new(), file_bytes: text.len() as u64 };
+        log.load_tail(1024, 8 * 1024);
+        assert!(log.recent(100.0, "debug").is_empty());
+        assert_eq!(log.recent_can(100.0, "debug").len(), 10);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_search_leaves_the_can_lines_out_before_its_limit_or_gives_only_those() {
+        let d = tmp("can-search");
+        let log = Logger::with("info", 100, true, Some(d.join("manager.log")), 5 * 1024 * 1024);
+        log.scope("server").info("the CAN port is open");
+        for i in 0..10 {
+            log.scope("can").info(format!("CAN Bridge: received {i}"));
+        }
+        let find = |lines: Lines, text: &str| log.search(&Search { lines, text: text.into(), min_level: "debug".into(), limit: 2, ..Default::default() });
+        assert_eq!(messages(&find(Lines::NoCan, "can")), ["the CAN port is open"]);
+        assert!(find(Lines::NoCan, "received").is_empty());
+        assert_eq!(messages(&find(Lines::OnlyCan, "")), ["CAN Bridge: received 8", "CAN Bridge: received 9"]);
+        assert_eq!(messages(&find(Lines::All, "")), ["CAN Bridge: received 8", "CAN Bridge: received 9"]);
+        assert_eq!(log.file_text().lines().count(), 11, "the download stays complete");
+        let _ = std::fs::remove_dir_all(d);
     }
 }

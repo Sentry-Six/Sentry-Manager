@@ -63,6 +63,11 @@ impl Service {
                 s.run_kind = Some("recovery");
                 s.release_recovery = if defer { Some(false) } else { None };
             }
+            // (one at rest as it was left has nothing to put right)
+            let interrupted = recovered.get("recovery").is_some_and(truthy);
+            if interrupted {
+                self.0.rests.hold(id, recovered.config());
+            }
             let me = self.clone();
             let rt2 = rt.clone();
             let id2 = id.to_string();
@@ -80,6 +85,9 @@ impl Service {
                 } else {
                     me.perform_recovery(&rt2, &id2, recovered)
                 };
+                if interrupted {
+                    me.say_recovered(&rt2, r.as_ref().err());
+                }
                 if let Err(e) = r {
                     let stopped = rt2.lock().stopped();
                     if stopped {
@@ -98,6 +106,27 @@ impl Service {
             });
             Ok(Snap::of(&rt.manifest()))
         })
+    }
+
+    /// What the log says of an interrupted job once its recovery has ended.
+    fn say_recovered(&self, rt: &Runtime, failed: Option<&Fail>) {
+        let (m, stopped) = {
+            let s = rt.lock();
+            (s.manifest.clone(), s.stopped())
+        };
+        let (id, rests) = (m.id(), &self.0.rests);
+        match failed {
+            _ if stopped || rt.aborted() => rests.recovered(id, None),
+            Some(e) => rests.not_recovered(id, &stable_failure(e, "operation-failed")),
+            None if m.state().is_paused() => {
+                rests.recovered(id, None);
+                if let Some(r) = m.get("recovery").filter(|r| truthy(r)) {
+                    let why = if r["action"] == "manual-intervention" { "interrupted" } else { "recovering" };
+                    rests.stays(id, m.config(), &json!({ "why": why, "since": m.get("updatedAt") }));
+                }
+            }
+            None => rests.recovered(id, Some("restart")),
+        }
     }
 
     /// The job file's revision without the saves of only its lanes or its number at once (those
@@ -276,7 +305,7 @@ impl Service {
                 let holds_backup = rt.lock().item(iid).is_some_and(|i| i.get("ownedPaths").and_then(|o| o.get("replacementBackup")).is_some());
                 if holds_backup {
                     let rel = item["relativePath"].as_str().unwrap_or("");
-                    super::log_line(format!("[CONVERTER] Recovery stopped: clip {rel:?} ({} {iid}) still holds a backup of its original", rt.manifest().id()));
+                    super::super::say::warn(format!("[CONVERTER] Recovery stopped: clip {rel:?} ({} {iid}) still holds a backup of its original", rt.manifest().id()));
                     return Err(service_error("RECOVERY_REQUIRED"));
                 }
                 pending.insert(iid.to_string());

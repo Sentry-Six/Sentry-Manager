@@ -519,7 +519,7 @@ impl Ops {
             ("README.txt", b"Sentry Manager support bundle.\nsystem.json: version, GPUs, converter, shares (no paths or names).\nhealth.json: Settings > Health checks.\nlogs.txt: the last 7 days of logs.\nbroken-clips.txt: every clip the footage check found that will not play.\nPasswords are masked in logs; footage paths, share names, vehicle names, IP addresses and e-mail addresses are replaced with <placeholders>.\n".to_vec()),
             ("system.json", scrub(&pretty(&system)).into_bytes()),
             ("health.json", scrub(&pretty(&results)).into_bytes()),
-            ("logs.txt", scrub(&logs).into_bytes()),
+            ("logs.txt", scrub(&logs).split('\n').map(super::reports::scrub::converter_folders).collect::<Vec<_>>().join("\n").into_bytes()),
             ("broken-clips.txt", scrub(&self.broken_clips()).into_bytes()),
         ];
         let zip = super::zip::write_zip(&files);
@@ -531,7 +531,7 @@ impl Ops {
 
 /// A clip's path for the support bundle: the car's own folder names, days and event stamps stay,
 /// a folder someone named is "<folder>".
-fn bundle_clip(rel: &str) -> String {
+pub(super) fn bundle_clip(rel: &str) -> String {
     use crate::footage::{event_stamp, folder_type, is_day_shape};
     let (dirs, name) = rel.rsplit_once('/').unwrap_or(("", rel));
     let mut out: Vec<&str> = dirs

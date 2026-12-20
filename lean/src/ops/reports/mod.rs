@@ -891,6 +891,13 @@ impl Reports {
                 pl[k] = scrub::clean_report(&pl[k], anonymous, &ids);
             }
         }
+        if let (true, Some(logs)) = (anonymous, pl.pointer_mut("/diagnostics/logs").and_then(Value::as_array_mut)) {
+            for l in logs.iter_mut() {
+                if let Some(clean) = l.as_str().map(scrub::converter_folders) {
+                    *l = json!(clean);
+                }
+            }
+        }
         if pl.get("crash").is_some() {
             let s = |v: &Value, def: &str| if v.is_null() { def.to_string() } else { super::js::to_string(v) };
             pl["crash"]["message"] = json!(cut(&s(&pl["crash"]["message"], ""), p::LIMIT_CRASH_MESSAGE));
@@ -1524,7 +1531,7 @@ mod tests {
     #[test]
     fn previews_clean_the_report_and_anonymous_drops_identifiers() {
         let ctx = FakeCtx::new();
-        *ctx.diagnostics.lock().unwrap() = json!({ "system": { "hostname": "tower", "os": "Debian", "ip": "192.168.1.9", "note": "smb password=hunter2 from 192.168.1.9" }, "logs": ["WARN share //nas/TeslaCam (Daily Driver) gone at 10.0.0.2", "2026-11-11T00:00:00.000Z WARN [audit] Two-step sign-in turned off: kevin.smith from 10.0.0.2"] });
+        *ctx.diagnostics.lock().unwrap() = json!({ "system": { "hostname": "tower", "os": "Debian", "ip": "192.168.1.9", "note": "smb password=hunter2 from 192.168.1.9" }, "logs": ["WARN share //nas/TeslaCam (Daily Driver) gone at 10.0.0.2", "2026-11-11T00:00:00.000Z WARN [audit] Two-step sign-in turned off: kevin.smith from 10.0.0.2", "2026-11-11T00:00:00.000Z WARN [converter] Verification failed: \"SavedClips/Trip to Anna/2026-11-01_10-00-00-front.mp4\" profile-size {}"] });
         *ctx.identifiers.lock().unwrap() = vec!["tower".into(), "Daily Driver".into(), "nas".into()];
         let t = Arc::new(Counting(M::new(Vec::new())));
         let rep = Reports::new(ctx.clone(), env(&[("REPORTS_PUBLIC_KEY", &key_line())]), json!({ "build": 130, "sha": "1345348abcdef0", "builtAt": "2026-11-11T00:00:00Z", "tag": "latest" }), t.clone(), None);
@@ -1541,10 +1548,10 @@ mod tests {
         assert_eq!(pv["payload"]["anonymous"], true);
         assert!(pv["payload"].get("contact").is_none());
         let all = pv["payload"].to_string();
-        for s in ["tower", "Daily Driver", "192.168", "10.0.0.2", "nas", "hunter2", "kevin.smith", install.as_str()] {
+        for s in ["tower", "Daily Driver", "192.168", "10.0.0.2", "nas", "hunter2", "kevin.smith", "Anna", install.as_str()] {
             assert!(!all.contains(s), "{s}: {all}");
         }
-        assert_eq!(pv["payload"]["diagnostics"]["logs"].as_array().unwrap().len(), 1, "the other lines stay");
+        assert_eq!(pv["payload"]["diagnostics"]["logs"].as_array().unwrap().len(), 2, "the other lines stay");
         // the toggle changed since: not sent
         rep.set_settings(&json!({ "anonymous": false })).unwrap();
         assert!(rep.send_preview(&pv["previewId"]).unwrap_err().message.contains("changed since the preview"));

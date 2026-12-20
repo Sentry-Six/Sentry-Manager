@@ -351,7 +351,7 @@ impl OpsCtx for CoreOps {
             "error" => Level::Error,
             _ => Level::Info,
         };
-        let q = crate::core::log::Search { from: Some(from_ms), to: None, text: String::new(), min_level: min_level.name().to_string(), limit };
+        let q = crate::core::log::Search { lines: crate::core::log::Lines::All, from: Some(from_ms), to: None, text: String::new(), min_level: min_level.name().to_string(), limit };
         self.state.logger.search(&q).into_iter().map(|e| LogLine { at: e.at, level: level(&e.level), scope: e.scope.clone(), message: e.message.clone() }).collect()
     }
     fn system_summary(&self, placeholders: bool) -> Value {
