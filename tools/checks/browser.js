@@ -392,7 +392,11 @@ async function check(browser, root, name) {
       return r.json();
     };
     await ask('POST', '/api/auth/login', { username: 'admin', password: PASSWORD });
-    await ask('PUT', '/api/ui-packs/active', { id: name === 'original' ? null : name });
+    // (the original one is chosen per browser, at /original; with no pack chosen the server shows Sentry)
+    if (name === 'original') await context.request.get(`${server.base}/original`);
+    else await ask('PUT', '/api/ui-packs/active', { id: name });
+    const ui = await ask('GET', '/api/ui-packs');
+    if (Boolean(ui.original) !== (name === 'original') || (name !== 'original' && ui.active !== name)) throw new Error(`${name}: the server shows ${ui.original ? 'the original interface' : ui.active}`);
     await until(`${name}: the day's footage`, 30000, async () => (await ask('GET', `/api/vehicles/${CAR}/days`)).days?.some((d) => d.day === DAY));
 
     let where = '';
