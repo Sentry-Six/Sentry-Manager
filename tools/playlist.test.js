@@ -201,7 +201,7 @@ test('the built-in Footage page does not draw over the page opened after it', as
     const { api, asked } = heldApi();
     const page = { innerHTML: 'before' };
     const app = new Function('api', 'page', `
-      const pages = {}; let footDays = null; let renderSeq = 1; const DAYS_PER_PAGE = 30; const esc = String; const head = () => ''; const pills = () => '';
+      const pages = {}; let footDays = null; let renderSeq = 1; const DAYS_PER_PAGE = 30; const esc = String; const head = () => ''; const pills = () => ''; const hoursOfDays = async () => new Map();
       const current = () => ({ id: 'car' }); const state = { footage: { open: new Set(['d']), vehicleId: 'car', category: 'all', offset: 0 } };
       ${body} page.innerHTML = 'footage'; };
       return { open: () => pages.footage(), leave() { renderSeq++; page.innerHTML = 'policies'; } };`)(api, page);

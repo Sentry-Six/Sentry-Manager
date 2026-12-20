@@ -200,7 +200,19 @@ async function checkHours({ name, base, newPage, seen, step }) {
   const opened = async () => {
     const page = await newPage();
     await page.goto(`${base}/${footage}`, { waitUntil: 'load' });
-    if (toggle) await page.locator(toggle).first().click({ timeout: 15000 });
+    if (toggle) {
+      await page.locator(toggle).first().click({ timeout: 15000 }).catch(async (e) => {
+        // (what the page shows instead, or what lies over the button)
+        const shows = await page.evaluate((s) => {
+          const b = document.querySelector(s);
+          const r = b?.getBoundingClientRect();
+          const over = r && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return `${location.hash}; button ${r ? `${Math.round(r.left)},${Math.round(r.top)} ${Math.round(r.width)}x${Math.round(r.height)}` : 'missing'}; there: ${over ? over.outerHTML.slice(0, 160) : 'nothing'}; page: ${document.querySelector('#page')?.innerText.replace(/\s+/g, ' ').slice(0, 400)}`;
+        }, toggle).catch((x) => String(x));
+        await page.close();
+        throw new Error(`${e.message.replace(/\s*\n\s*/g, ' / ').slice(0, 900)} | ${shows}`);
+      });
+    }
     return page;
   };
   /** Waits until Footage shows the day by the hour, a picture in every row; the rows. */
