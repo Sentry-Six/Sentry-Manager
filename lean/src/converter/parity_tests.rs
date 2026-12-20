@@ -142,17 +142,12 @@ fn run_auto(scenario: &Value, steps_node: &[Value]) -> Value {
         let w = world.clone();
         o.now = Arc::new(move || w.lock().unwrap().now);
         let w = world.clone();
-        o.hour_of = Arc::new(move |_t| {
-            let mut w = w.lock().unwrap();
-            w.ticks += 1;
-            w.hour
-        });
+        o.hour_of = Arc::new(move |_t| w.lock().unwrap().hour);
         let w = world.clone();
-        o.is_cheap_now = Some(Arc::new(move |_t| {
-            let mut w = w.lock().unwrap();
-            w.ticks += 1;
-            w.cheap.as_bool()
-        }));
+        o.is_cheap_now = Some(Arc::new(move |_t| w.lock().unwrap().cheap.as_bool()));
+        let w = world.clone();
+        // (asked once per tick; the clock is also read for the log's lines)
+        o.moved_folders = Some(Arc::new(move |_: &dyn Fn(&str, &str) -> bool| w.lock().unwrap().ticks += 1));
         let w = world.clone();
         o.is_busy = Arc::new(move || w.lock().unwrap().busy);
         let w = world.clone();
