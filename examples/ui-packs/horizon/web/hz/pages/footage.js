@@ -326,7 +326,6 @@ export default {
     const offHours = wireHours($('#ft-hours').parentElement, {
       onView: (view) => {
         if (view === 'hours') {
-          f.sel.clear(); // (nothing stays selected out of sight)
           if (perTrack()) {
             f.q = '';
             $('#ft-q').value = '';
@@ -365,6 +364,7 @@ export default {
         shown = []; // (no track is under the keys)
         if (!hoursHere() && hoursAsked !== hourQuery()) loadHours();
         drawHours();
+        f.sel.clear(); // (nothing stays selected out of sight)
         drawBulk();
         return;
       }

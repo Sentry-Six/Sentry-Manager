@@ -102,8 +102,9 @@ function clipsOf(rec) {
 function withEarlier(list, answer, day) {
   const have = new Set(list.map((r) => r.id));
   const early = (answer?.recordings || []).filter((r) => r.day < day && !have.has(r.id)).map((r) => {
+    if (r.end) return r;
     const last = Math.max(0, ...answer.hours.filter((h) => h.recordings.includes(r.id)).map((h) => h.hour));
-    // (its end, at the latest)
+    // (a server that does not say its end yet: the latest it can be)
     return { ...r, end: `${day} ${String(last).padStart(2, '0')}:59:59` };
   });
   return [...early, ...list];
@@ -349,7 +350,9 @@ async function player(ctx, v, day, recId) {
       const i = segOf(m.clip);
       if (i >= 0) { load(i, st.playing, Math.max(0, m.second - 3)); return; }
       // (opened without its day, the day's other recordings are found there)
-      const its = hour === null ? null : hourOf(String(m.clip))?.hour ?? null;
+      // (its hour, when it is of this day: one past midnight is only in the whole day)
+      const of = hour === null ? null : hourOf(String(m.clip));
+      const its = of?.day === theDay ? of.hour : null;
       if (!day || recordingsAt(playlist, m.clip).length) go(`#/viewer/${enc(v.id)}?day=${enc(theDay)}${its === null ? '' : `&hour=${String(its).padStart(2, '0')}`}&at=${enc(`${m.clip}~${m.second}`)}`);
     },
     // the clip's key from its start (2026-11-06 09:01:00 -> 2026-11-06_09-01-00)

@@ -412,6 +412,7 @@ async function renderDay(ctx, v, day) {
     if (mine !== asked) return; // (the other view was pressed meanwhile: that answer counts)
     recs = out.recordings;
     byHour = hours;
+    if (byHour) { selecting = false; selected.clear(); } // (also when another tab chose the hours: nothing stays selected out of sight)
     gap = (gaps?.days || []).find((x) => x.day === day) || null;
     carFiles = (gaps?.carFiles?.days || []).find((x) => x.day === day) || null;
     for (const id of [...selected]) if (!recs.some((r) => r.id === id)) selected.delete(id);

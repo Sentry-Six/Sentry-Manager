@@ -1259,11 +1259,20 @@
     if (seq !== renderSeq) return;
     f.dayRecs = new Map(loaded);
     f.data = { recordings: loaded.flatMap(([, list]) => list || []) };
-    const sel = [...f.selected];
     // (the recordings are there beside the hours: ticking the day selects those)
     const byHour = await hoursOfDays(v, data.days.map((d) => d.day).filter((day) => f.open.has(day)));
     if (seq !== renderSeq) return;
+    // a day that changes to its hours: recordings ticked one by one do not stay selected out of sight
+    // (a whole day does, its own box says so)
+    for (const day of byHour.keys()) {
+      if (f.dayHours?.has(day)) continue;
+      const recs = f.dayRecs.get(day) || [];
+      const whole = footDays.ofOneDay(recs).list;
+      const keep = new Set(whole.every((r) => f.selected.has(r.id)) ? whole.map((r) => r.id) : []);
+      for (const r of recs) if (!keep.has(r.id)) f.selected.delete(r.id);
+    }
     f.dayHours = byHour;
+    const sel = [...f.selected];
     const selRecs = f.data.recordings.filter((r) => f.selected.has(r.id));
     html += `<div class="filters">
         <label class="field">Category<select class="input" id="f-cat">

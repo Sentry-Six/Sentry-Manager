@@ -5,7 +5,9 @@
 // Fails on a script error, a missing script or an answer of 500 and up, on a minute that plays
 // twice, and on a camera that jumps back while its clip plays. The day played has what a car
 // leaves behind: an event's copies (one stamped a second later), an empty front file and a rear
-// file that is shorter than the others.
+// file that is shorter than the others. Its drive runs over the top of an hour: the hours of the day
+// in Footage, one hour in the Viewer, its Export and the picture over the timeline are checked too
+// (checkHours; not for pages from before they were there).
 //
 //   node tools/checks/browser.js --bin lean/target/release/sentry-lean
 //        [--only daylight,flux] [--app-root DIR]
@@ -25,20 +27,33 @@ const REPO = path.join(__dirname, '..', '..');
 const PASSWORD = 'browser check password';
 const CAR = 'check-car';
 const DAY = '2024-06-01';
-const MINUTES = ['10-00', '10-01', '10-02', '10-03', '10-04'];
+const MINUTES = ['09-58', '09-59', '10-00', '10-01', '10-02', '10-03', '10-04'];
+// the hour opened by itself: the first one, so playing on past its end would show
+const HOUR = '09';
+const HOUR_MINUTES = MINUTES.filter((m) => m.startsWith(HOUR));
 const arg = (name, def) => { const i = process.argv.indexOf(`--${name}`); return i === -1 ? def : process.argv[i + 1]; };
 const BIN = path.resolve(arg('bin', path.join(REPO, 'lean', 'target', 'release', 'sentry-lean')));
 // (the pages to check: this checkout's, or another one's with --app-root)
 const APP_ROOT = path.resolve(arg('app-root', REPO));
 
+// (pages from before the day by the hour have none of it to check)
+const HAS_HOURS = fs.existsSync(path.join(APP_ROOT, 'web', 'dayHours.js'));
+
 const day = `#/viewer?day=${DAY}`;
+// footage: the address of the day in Footage (toggle: what opens it there); card: one of its recordings
 const INTERFACES = {
-  original: { pages: ['overview', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'settings'], day },
-  sentry: { pages: ['overview', 'footage', 'encoder', 'activity', 'bin', 'notifications', 'drives', 'account', 'server', 'health', 'settings', 'settings/cleanup'], day },
-  horizon: { pages: ['dashboard', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'alerts', 'drives', 'account', 'sentryusb', 'health', 'settings'], day },
-  flux: { pages: ['overview', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'settings'], day },
-  aurora: { pages: ['sky', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'alerts', 'drives', 'account', 'sentryusb', 'health', 'settings'], day: `#/viewer/${CAR}/day/${DAY}` },
-  daylight: { pages: ['home', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'server', 'more', 'settings'], day }
+  original: { pages: ['overview', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
+    footage: '#/footage', toggle: `.day[data-day="${DAY}"] [data-toggle]`, card: '.recs .rec' },
+  sentry: { pages: ['overview', 'footage', 'encoder', 'activity', 'bin', 'notifications', 'drives', 'account', 'server', 'health', 'settings', 'settings/cleanup'], day,
+    footage: `#/footage?from=${DAY}&to=${DAY}`, card: '.day-recs .recording' },
+  horizon: { pages: ['dashboard', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'alerts', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
+    footage: `#/footage?day=${DAY}`, card: '#ft-tracks .track' },
+  flux: { pages: ['overview', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
+    footage: `#/footage?day=${DAY}`, card: '#fo-table tr[data-id]' },
+  aurora: { pages: ['sky', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'alerts', 'drives', 'account', 'sentryusb', 'health', 'settings'], day: `#/viewer/${CAR}/day/${DAY}`,
+    footage: `#/footage/${DAY}`, card: '.recs .rec' },
+  daylight: { pages: ['home', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'server', 'more', 'settings'], day,
+    footage: `#/footage/${DAY}`, card: '.rec-list .rec-card' }
 };
 
 function run(cmd, args) {
@@ -108,7 +123,10 @@ async function startServer(root, name) {
   return { base, child };
 }
 
-/** Runs in every frame: which minute plays, and cameras that jump back within their clip. */
+/**
+ * Runs in every frame: which minute plays, and cameras that jump back within their clip. Asked for:
+ * smAt() is where the player is, smTip() what the preview over the timeline shows.
+ */
 function watchVideos() {
   const last = new Map();
   const clipOf = (v) => {
@@ -127,6 +145,223 @@ function watchVideos() {
     }
     if (now.size === 1) window.smSaw({ minute: [...now][0] });
   }, 50);
+  // the largest camera on screen (the first of equals): { minute, t, playing }, null while it loads or seeks
+  window.smAt = () => {
+    let best = null;
+    for (const v of document.querySelectorAll('video')) {
+      const r = v.getBoundingClientRect();
+      const c = clipOf(v);
+      if (c && r.width * r.height > (best?.size ?? 4)) best = { size: r.width * r.height, v, minute: c[1] };
+    }
+    if (!best || best.v.readyState < 2 || best.v.seeking) return null;
+    return { minute: best.minute, t: best.v.currentTime, playing: !best.v.paused && !best.v.ended };
+  };
+  // { picture, words }, null while there is no preview
+  window.smTip = () => {
+    const shown = (x) => Boolean(x?.getClientRects().length);
+    const tip = [...document.querySelectorAll('.sentry-tip')].find(shown);
+    if (!tip) return null;
+    const c = tip.querySelector('canvas');
+    let light = 0;
+    if (shown(c) && c.width && c.height) {
+      const { data } = c.getContext('2d').getImageData(0, 0, c.width, c.height);
+      for (let i = 0; i < data.length; i += 4) light = Math.max(light, data[i], data[i + 1], data[i + 2]);
+    }
+    const said = tip.querySelector('.sentry-tip-said');
+    return { picture: light > 30, words: shown(said) ? said.textContent.trim() : '' };
+  };
+}
+
+const TIMELINE = '#vw-tl, #progressBar, #scrub';
+const PLAY = '#vw-play, #c-play, #play, #playBtn';
+/** The frame (the page itself, or the Viewer in it) that shows `selector`, null when none does. */
+async function frameWith(page, selector) {
+  for (const f of page.frames()) if (await f.locator(selector).first().isVisible().catch(() => false)) return f;
+  return null;
+}
+/** Presses the Viewer's Play button; whether there was one to press. */
+async function press(page) {
+  for (const f of page.frames()) {
+    const b = f.locator(PLAY).first();
+    if (await b.isVisible().catch(() => false) && await b.isEnabled().catch(() => false)) { await b.click({ timeout: 2000 }).catch(() => {}); return true; }
+  }
+  return false;
+}
+/** The minutes that played, in order: what smSaw was told, one entry for each time a minute began. */
+const minutesOf = (seen) => seen.filter((x) => x.minute).map((x) => x.minute).filter((m, i, a) => m !== a[i - 1]);
+
+/**
+ * The day by the hour: its rows in Footage and the switch to the recordings, then one hour in the
+ * Viewer. step(name, fn) says what went wrong in which step; a step after one that failed still runs
+ * when it can.
+ */
+async function checkHours({ name, base, newPage, seen, step }) {
+  const { footage, toggle, card } = INTERFACES[name];
+  const opened = async () => {
+    const page = await newPage();
+    await page.goto(`${base}/${footage}`, { waitUntil: 'load' });
+    if (toggle) await page.locator(toggle).first().click({ timeout: 15000 });
+    return page;
+  };
+  /** Waits until Footage shows the day by the hour, a picture in every row; the rows. */
+  const rowsOf = async (page) => {
+    const want = [...new Set(MINUTES.map((m) => Number(m.slice(0, 2))))].join(' ');
+    let rows = [];
+    await until(`a row with a picture for each hour (${want})`, 30000, async () => {
+      rows = await page.evaluate(() => {
+        const all = [...document.querySelectorAll('.dh-row')].filter((r) => r.getClientRects().length).map((r) => {
+          const img = r.querySelector('.dh-img');
+          return { r, hour: Number(r.dataset.hour), picture: Boolean(img?.complete && img.naturalWidth > 0), exportTo: r.querySelector('[data-dh-export]')?.getAttribute('href') };
+        });
+        // (a picture loads once its row is in sight)
+        all.find((x) => !x.picture)?.r.scrollIntoView({ block: 'center' });
+        return all.map(({ r, ...x }) => x);
+      }).catch(() => []);
+      return rows.map((x) => x.hour).sort((a, b) => a - b).join(' ') === want && rows.every((x) => x.picture);
+    }).catch((e) => { throw new Error(`${e.message}; it shows ${rows.map((x) => `${x.hour}${x.picture ? '' : ' without a picture'}`).join(', ') || 'no rows'}`); });
+    return rows;
+  };
+  const cardsOf = async (page) => {
+    let got = {};
+    await until('the cards of the recordings, and no hours', 15000, async () => {
+      got = await page.evaluate((sel) => {
+        const n = (s) => [...document.querySelectorAll(s)].filter((x) => x.getClientRects().length).length;
+        return { cards: n(sel), rows: n('.dh-row') };
+      }, card).catch(() => ({}));
+      return got.cards > 0 && got.rows === 0;
+    }).catch((e) => { throw new Error(`${e.message}; it shows ${got.cards ?? 'no'} cards and ${got.rows ?? 'no'} hours`); });
+  };
+  const pick = (page, view) => page.locator(`[data-dh-view="${view}"]`).first().click({ timeout: 10000 });
+
+  let page = null;
+  await step('Footage, the day by the hour', async () => { page = await opened(); await rowsOf(page); });
+  await step('Footage, By recording', async () => { await pick(page, 'recordings'); await cardsOf(page); });
+  await page?.close();
+  page = null;
+  await step('Footage, By recording in a new page', async () => { page = await opened(); await cardsOf(page); });
+  let exportTo = null;
+  const back = await step('Footage, By hour again', async () => {
+    await pick(page, 'hours');
+    exportTo = (await rowsOf(page)).find((x) => x.hour === Number(HOUR)).exportTo;
+  });
+  if (!back) { await page?.close(); return; } // (the hour is opened from its row)
+
+  const at = async () => {
+    const f = await frameWith(page, TIMELINE);
+    return f ? f.evaluate(() => window.smAt()).catch(() => null) : null;
+  };
+  const place = (x) => (x ? `${x.minute} at ${x.t.toFixed(2)} s${x.playing ? ', playing' : ''}` : 'no clip');
+  const from = seen.length;
+  const played = () => minutesOf(seen.slice(from));
+  const ended = await step(`Viewer, Play of the hour ${HOUR}`, async () => {
+    await page.locator(`.dh-row[data-hour="${Number(HOUR)}"] [data-dh-play]`).click({ timeout: 10000 });
+    let still = 0;
+    await until('a clip that plays', 40000, async () => {
+      if (played().length) return true;
+      const now = await at();
+      // (some start by themselves: one that is there and stays paused gets its Play button pressed)
+      if (!now || now.playing) still = 0;
+      else if (!still) still = Date.now();
+      else if (Date.now() - still > 2000 && await press(page)) still = 0;
+      return false;
+    });
+    const want = HOUR_MINUTES.join(' ');
+    // (over once nothing has played for two seconds: the next clip would have started)
+    await until('the end of the hour', 25000, () => played().includes(HOUR_MINUTES.at(-1)) && Date.now() - seen.filter((x) => x.minute).at(-1).when > 2000)
+      .catch((e) => { throw new Error(`${e.message}; played ${played().join(' ')}, not ${want}`); });
+    if (played().join(' ') !== want) throw new Error(`played ${played().join(' ')}, not ${want}`);
+    const jumps = new Set(seen.slice(from).filter((x) => x.back).map((x) => x.back));
+    if (jumps.size) throw new Error(`a camera jumped back: ${[...jumps].join('; ')}`);
+  });
+
+  // a place in the hour's last clip, under the mouse (Daylight's timeline is of that clip alone)
+  let spot = null;
+  await step('Viewer, the preview over the timeline', async () => {
+    const f = await until('the timeline', 10000, () => frameWith(page, TIMELINE));
+    const bar = f.locator(TIMELINE).first();
+    await bar.scrollIntoViewIfNeeded({ timeout: 5000 });
+    const box = await bar.boundingBox();
+    spot = { x: Math.round(box.x + box.width * 0.75), y: Math.round(box.y + box.height / 2) };
+    await page.mouse.move(spot.x, spot.y);
+    let moves = 0;
+    let tip = null;
+    await until('the picture of that second', 20000, async () => {
+      tip = await f.evaluate(() => window.smTip());
+      if (!tip) { moves += 1; await page.mouse.move(spot.x + (moves % 2), spot.y); return false; }
+      if (!tip.picture && !tip.words) throw new Error('an empty box: no picture and no words');
+      // (words over a picture: a neighbour's, until its own is there)
+      return tip.picture && !tip.words;
+    }).catch((e) => { throw new Error(`${e.message}${tip?.words ? `; it says "${tip.words}"` : ''}`); });
+  });
+
+  if (ended && spot) {
+    let was = null;
+    const there = await step('Viewer, a click on the timeline', async () => {
+      await page.mouse.click(spot.x, spot.y);
+      let now = null;
+      let since = 0;
+      await until(`a still picture inside ${HOUR_MINUTES.at(-1)}`, 10000, async () => {
+        now = await at();
+        if (!now || now.playing || now.minute !== HOUR_MINUTES.at(-1) || now.t < 0.5 || now.t > 2.8 || !was || Math.abs(now.t - was.t) > 0.05) { was = now; since = Date.now(); return false; }
+        return Date.now() - since > 400;
+      }).catch((e) => { throw new Error(`${e.message}; it shows ${place(now)}`); });
+    });
+    /** Presses an hour button ('' for Whole day): the same clip and second, and they stay. */
+    const keeps = async (hour) => {
+      const key = hour && String(Number(hour));
+      const f = await until('the hour buttons', 10000, () => frameWith(page, `[data-dh-hour="${key}"]`));
+      await f.locator(`[data-dh-hour="${key}"]`).first().click({ timeout: 5000 });
+      let now = null;
+      let got = null;
+      let since = 0;
+      await until(`that button pressed, and still ${place(was)}`, 15000, async () => {
+        const g = await frameWith(page, TIMELINE);
+        got = g && await g.evaluate((k) => ({
+          pressed: document.querySelector(`[data-dh-hour="${k}"]`)?.getAttribute('aria-pressed') === 'true',
+          hour: /[?&]hour=(\d+)/.exec(location.href)?.[1] ?? ''
+        }), key).catch(() => null);
+        now = await at();
+        if (!got?.pressed || got.hour !== hour || now?.minute !== was.minute || Math.abs(now.t - was.t) > 0.4) { since = 0; return false; }
+        since ||= Date.now();
+        return Date.now() - since > 700;
+      }).catch((e) => { throw new Error(`${e.message}; it shows ${place(now)}, the button is ${got?.pressed ? '' : 'not '}pressed, the address has ${got?.hour ? `hour ${got.hour}` : 'no hour'}`); });
+    };
+    if (there) {
+      await step('Viewer, Whole day', () => keeps(''));
+      await step(`Viewer, the hour button ${HOUR}`, () => keeps(HOUR));
+    }
+  }
+
+  if (name === 'horizon') {
+    await step('Viewer at 1900 x 850, the large camera', async () => {
+      await page.setViewportSize({ width: 1900, height: 850 });
+      let got = null;
+      await until('in the middle of its space', 5000, async () => {
+        // (the heads-up display fills the space the large camera has)
+        got = await page.evaluate(() => {
+          const [cam, space] = ['.cam.main', '#vw-hud'].map((s) => document.querySelector(s)?.getBoundingClientRect());
+          return cam?.width && space?.width ? { off: Math.round(cam.left + cam.width / 2 - space.left - space.width / 2), cam: Math.round(cam.width), space: Math.round(space.width) } : null;
+        });
+        return got && Math.abs(got.off) <= 2;
+      }).catch((e) => { throw new Error(`${e.message}; ${got ? `it is ${got.off} pixels off, ${got.cam} wide in ${got.space}` : 'there is no large camera'}`); });
+    });
+  }
+
+  await step(`Viewer, Export of the hour ${HOUR}`, async () => {
+    await page.evaluate((h) => { location.hash = h; }, exportTo);
+    let got = null;
+    await until('the Export panel with both times', 25000, async () => {
+      const f = await frameWith(page, '.xp');
+      got = f && await f.evaluate(() => ['start', 'end'].map((k) => document.querySelector(`.xp [data-x="${k}-time"]`)?.value || '')).catch(() => null);
+      return got?.every(Boolean);
+    }).catch((e) => { throw new Error(`${e.message}; ${got ? `start "${got[0]}", end "${got[1]}"` : 'there is no panel'}`); });
+    const first = `${Number(HOUR)}:${HOUR_MINUTES[0].slice(3)}:00`;
+    // (the last clip ends after its few seconds, or after a minute where its length is not known yet)
+    const last = `${Number(HOUR)}:${HOUR_MINUTES.at(-1).slice(3)}:`;
+    const end = got[1].replace(/^0/, '');
+    if (!got[0].replace(/^0/, '').startsWith(first) || !(end.startsWith(last) || end.startsWith(`${Number(HOUR) + 1}:00:0`))) throw new Error(`from "${got[0]}" to "${got[1]}", not from ${first} to the end of the hour`);
+  });
+  await page.close();
 }
 
 async function check(browser, root, name) {
@@ -158,7 +393,7 @@ async function check(browser, root, name) {
         if (r.status() >= 500 || (r.status() === 404 && /\.(m?js|css)$/.test(u.pathname))) problems.push(`${where}: ${r.status()} ${r.request().method()} ${u.pathname}`);
       });
     };
-    await context.exposeFunction('smSaw', (x) => { seen.push(x); });
+    await context.exposeFunction('smSaw', (x) => { seen.push({ ...x, when: Date.now() }); });
     for (const [size, viewport] of [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }]]) {
       const page = await context.newPage();
       wire(page);
@@ -183,15 +418,8 @@ async function check(browser, root, name) {
     wire(page);
     await page.addInitScript(watchVideos);
     await page.goto(`${server.base}/${dayLink}`, { waitUntil: 'load' });
-    const played = () => seen.filter((x) => x.minute).map((x) => x.minute).filter((m, i, a) => m !== a[i - 1]);
-    const press = async () => {
-      for (const f of page.frames()) {
-        const b = f.locator('#vw-play, #c-play, #play, #playBtn').first();
-        if (await b.isVisible().catch(() => false) && await b.isEnabled().catch(() => false)) { await b.click({ timeout: 2000 }).catch(() => {}); return true; }
-      }
-      return false;
-    };
-    await until('it starts by itself', 8000, () => played().length).catch(() => until('a Play button', 20000, press));
+    const played = () => minutesOf(seen);
+    await until('it starts by itself', 8000, () => played().length).catch(() => until('a Play button', 20000, () => press(page)));
     try {
       await until(`the last minute of the day (${MINUTES.at(-1)})`, 60000, () => played().includes(MINUTES.at(-1)));
       // (what follows the last minute would be one played again)
@@ -204,7 +432,22 @@ async function check(browser, root, name) {
     for (const m of new Set(order.filter((x, i) => order.indexOf(x) !== i))) problems.push(`whole day: ${m} played again; the order was ${order.join(' ')}`);
     for (const m of MINUTES) if (!order.includes(m)) problems.push(`whole day: ${m} was not played; the order was ${order.join(' ')}`);
     for (const b of new Set(seen.filter((x) => x.back).map((x) => x.back))) problems.push(`whole day: a camera jumped back: ${b}`);
-    console.log(`${problems.length ? 'FAIL' : 'ok  '} ${name}: ${pages.length} pages at two sizes, the day as ${order.join(' ')} (${Math.round((Date.now() - started) / 1000)} s)`);
+    await page.close();
+
+    if (HAS_HOURS) {
+      const newPage = async () => {
+        const p = await context.newPage();
+        wire(p);
+        await p.addInitScript(watchVideos);
+        return p;
+      };
+      const step = async (what, fn) => {
+        where = what;
+        try { await fn(); return true; } catch (e) { problems.push(`${what}: ${String(e.message || e).split('\n')[0]}`); return false; }
+      };
+      await checkHours({ name, base: server.base, newPage, seen, step });
+    }
+    console.log(`${problems.length ? 'FAIL' : 'ok  '} ${name}: ${pages.length} pages at two sizes, the day as ${order.join(' ')}${HAS_HOURS ? ', and by the hour' : ''} (${Math.round((Date.now() - started) / 1000)} s)`);
   } catch (e) {
     problems.push(String(e.message || e));
     console.log(`FAIL ${name}`);
@@ -230,7 +473,7 @@ async function main() {
     await browser?.close().catch(() => {});
     if (!process.argv.includes('--keep')) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   }
-  console.log(failed ? `FAIL: ${failed} problems` : 'PASS: every page opened and every Viewer played the day once');
+  console.log(failed ? `FAIL: ${failed} problems` : `PASS: every page opened and every Viewer played the day once${HAS_HOURS ? ', and one hour of it' : ''}`);
   return failed ? 1 : 0;
 }
 

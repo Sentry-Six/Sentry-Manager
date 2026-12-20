@@ -181,8 +181,8 @@ export default {
       onPick: (m) => {
         const i = indexOfKey(st.segs, m.clip);
         if (i >= 0) seekGlobal(offsetOf(i) + Math.max(0, m.second - 3));
-        // (the moments are the whole day's: one of another hour opens that hour)
-        else if (st.day) openHour(hourOf(m.clip)?.hour ?? null, { clip: m.clip, t: Math.max(0, m.second - 3) });
+        // (the moments are the whole day's: one of another hour opens that hour, one past midnight the whole day)
+        else if (st.day && st.hour !== null) openHour(hourOf(m.clip)?.day === st.day ? hourOf(m.clip).hour : null, { clip: m.clip, t: Math.max(0, m.second - 3) });
       },
       now: () => { const s = st.segs[st.idx]; const m = master(); return s && m ? { clip: s.key, second: m.currentTime } : null; },
       openAt: (x) => go(`#/viewer?day=${encodeURIComponent(x.day)}&at=${encodeURIComponent(`${x.clip}~${x.second}`)}&autoplay=0`)
@@ -329,6 +329,7 @@ export default {
         scrubber.release(GRID_ORDER.map((c) => tiles[c].video));
       }
       const was = st.segs[st.idx];
+      const on = st.playing || starting;
       const i = to ? indexOfKey(got.segs, to.clip) : -1;
       const at = (to ? i >= 0 && { index: i, t: to.t } : sameMoment(got.segs, was, here())) || { index: 0, t: 0 };
       // (the clip on screen, open and well: it plays on untouched)
@@ -341,7 +342,9 @@ export default {
       drawPick({ date: st.day, pickList: dayHas.rows });
       fitCams();
       if (!xp.isOpen()) xp.reset(); // (open, its marks follow their clips)
-      if (stays) { drawTimeline(); drawHead(); } else loadSeg(at.index, at.t, st.playing);
+      map.clearRoute();
+      routed.clear();
+      if (stays) { drawTimeline(); drawFrame(); } else loadSeg(at.index, at.t, on);
       if (!was) moments.load(current()?.id, st.day);
       loadLengths();
       loadRoute();
@@ -519,6 +522,7 @@ export default {
     let pauses = 0; // a pause while a clip change waits for its cameras keeps it paused
     let pendingAt = null; // the second asked for while a clip loads (its videos still say 0)
     const here = () => pendingAt ?? master()?.currentTime ?? 0;
+    let starting = false; // the clip being opened plays once it is there
     let waitBack = null; // waiting for a clip the server could not send
     // (a negative `offset` counts from the clip's end)
     async function loadSeg(i, offset = 0, autoplay = false) {
@@ -528,6 +532,7 @@ export default {
       const seq = ++loadSeq;
       const pausedBefore = pauses; // (a pause from here on keeps it paused)
       st.idx = i;
+      starting = autoplay;
       const s = st.segs[i];
       const guess = offset < 0 ? durOf(s) : null; // its length until the video tells
       if (offset < 0) offset = Math.max(0, guess + offset);
@@ -561,6 +566,7 @@ export default {
       if (!m) {
         pendingAt = null;
         if (autoplay && skip(s, 'it has no video.')) return;
+        starting = false;
         msg('This clip has no video.');
         return;
       }
@@ -655,6 +661,7 @@ export default {
 
     function setPlaying(on) {
       st.playing = on;
+      starting = false;
       $('#vw-play').innerHTML = icon(on ? 'pause' : 'play');
       $('#vw-play').setAttribute('aria-label', on ? 'Pause (Space)' : 'Play (Space)');
       stage.classList.toggle('playing', on);
@@ -956,7 +963,7 @@ export default {
           if (routed.has(s)) return;
           try {
             const tel = await telemetryFor(s.files.front || Object.values(s.files)[0]);
-            if (!alive || routed.has(s)) return;
+            if (!alive || st.segs !== segs || routed.has(s)) return;
             routed.add(s);
             // (a whole day: a few points a second draw the same line)
             if (tel) map.addRoute(s.key, tel.recs.filter((_, n) => n % 8 === 0 || n === tel.recs.length - 1));

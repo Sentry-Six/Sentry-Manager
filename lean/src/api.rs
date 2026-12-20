@@ -328,7 +328,7 @@ fn hours(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
     out.insert("protected".into(), json!(seen.iter().filter(|r| r.protected).count()));
     state_fields(Some(&st), &mut out);
     // (the recordings the hours are of, earliest first: a Viewer loads those of the hour it plays)
-    out.insert("recordings".into(), json!(seen.iter().map(|r| json!({ "id": r.id, "startKey": r.start_key, "start": r.start, "day": r.day, "category": r.category })).collect::<Vec<_>>()));
+    out.insert("recordings".into(), json!(seen.iter().map(|r| json!({ "id": r.id, "startKey": r.start_key, "start": r.start, "end": r.end, "day": r.day, "category": r.category })).collect::<Vec<_>>()));
     out.insert("hours".into(), json!(shown));
     ok(Value::Object(out))
 }
@@ -846,6 +846,8 @@ mod tests {
         assert_eq!(h["events"][0]["reason"], Value::Null, "not read from the share for this");
         assert_eq!(h["picture"]["at"], json!("2026-11-10_07"));
         assert_eq!((d["recordings"].as_array().unwrap().len(), &d["recordings"][0]["day"]), (3, &json!("2026-11-09")));
+        // (as GET …/recordings has it: when the last clip began, here after midnight)
+        assert_eq!((&d["recordings"][0]["start"], &d["recordings"][0]["end"]), (&json!("2026-11-09 23:59:00"), &json!("2026-11-10 00:00:00")));
         let (_, d) = ask(&[("date", "2026-11-10"), ("category", "Sentry")]);
         assert_eq!((d["hours"].as_array().unwrap().len(), &d["hours"][0]["bytes"]), (1, &json!(4)));
         assert_eq!(ask(&[]).0, StatusCode::BAD_REQUEST);

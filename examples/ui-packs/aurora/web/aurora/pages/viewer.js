@@ -148,8 +148,8 @@ export default {
       onPick: (m) => {
         const i = indexOfKey(clips, m.clip);
         if (i >= 0) loadClip(i, Math.max(0, m.second - 3), playing);
-        // (the list is the whole day's: a moment of another hour opens that hour)
-        else if (hour !== null) showHour(hourOf(m.clip)?.hour ?? null, { clip: m.clip, second: Math.max(0, m.second - 3) });
+        // (the list is the whole day's: a moment of another hour opens that hour, one past midnight the whole day)
+        else if (hour !== null) showHour(hourOf(m.clip)?.day === day ? hourOf(m.clip).hour : null, { clip: m.clip, second: Math.max(0, m.second - 3) });
       },
       now: () => { const c = clips[index]; const m = vids[master || camsHere()[0]]; return c && m ? { clip: c.key, second: m.currentTime } : null; },
       openAt: (x) => go(`#/viewer/${encodeURIComponent(x.vehicle)}/day/${encodeURIComponent(x.day)}?at=${encodeURIComponent(`${x.clip}~${x.second}`)}`)

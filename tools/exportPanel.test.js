@@ -121,7 +121,7 @@ async function panelOn(t, answers, view = {}) {
     return { panel, $: (k) => el.querySelector(`[data-x="${k}"]`), click: async (k, data) => { await el.querySelector(`[data-x="${k}"]`).click(data); await settled(); } };
   };
   return {
-    open, asked, toasts, settled,
+    open, asked, toasts, settled, ticking: () => ticks.size,
     async later() { const now = timers; timers = new Map(); for (const fn of now.values()) fn(); await settled(); },
     async tick() { for (const fn of [...ticks.values()]) fn(); await settled(); }
   };
@@ -280,6 +280,51 @@ test('the start and the end typed, and an hour opened with both set', async (t) 
   assert.equal($('end-time').value, '1:11:25 AM');
   assert.equal($('err').hidden, true);
   panel.destroy();
+});
+
+test('a typed time that was refused is not exported as the stretch before it', async (t) => {
+  const page = await panelOn(t, (method) => (method === 'POST' ? exported('done') : { exports: [] }), { clips: DAY_A });
+  const { panel, $, click } = await page.open();
+  const type = async (which, text) => { $(`${which}-time`).value = text; await click('type', { which }); };
+  const posts = () => page.asked.filter(([method]) => method === 'POST');
+  for (const which of ['start', 'end']) {
+    const was = $(`${which}-time`).value;
+    await type(which, 'later');
+    await click('go');
+    assert.equal(posts().length, 0);
+    assert.equal($('err').hidden, false);
+    assert.match($('err').textContent, new RegExp(`^Type the ${which} as a time of day`));
+    assert.equal($(`${which}-time`).value, 'later', 'left there to correct');
+    await type(which, was);
+  }
+  // a good time in the other box does not hide it
+  const start = $('start-time').value;
+  await type('start', 'later');
+  await type('end', '10:01:10');
+  assert.equal($('start-time').value, 'later');
+  assert.match($('err').textContent, /^Type the start as a time of day/);
+  await click('go');
+  assert.equal(posts().length, 0);
+  await type('start', start);
+  await click('go');
+  assert.equal($('err').hidden, true);
+  assert.deepEqual(posts().at(-1)[2].clips.map((c) => [c.key, c.from, c.to]), [['2026-11-03_10-00-00', 0, 60], ['2026-11-03_10-01-00', 0, 10]]);
+  panel.destroy();
+});
+
+test('a panel whose page is left while it opens starts nothing', async (t) => {
+  const page = await panelOn(t, () => ({ exports: [] }), { clips: DAY_A });
+  const { panel } = await page.open();
+  assert.equal(page.ticking(), 1);
+  panel.close();
+  page.asked.length = 0;
+  const opening = panel.open();
+  panel.destroy();
+  await opening;
+  await page.settled();
+  assert.equal(page.ticking(), 0);
+  assert.equal(panel.isOpen(), false);
+  assert.equal(page.asked.length, 0);
 });
 
 test('a cancel that comes too late shows the finished video, and one that fails keeps following', async (t) => {

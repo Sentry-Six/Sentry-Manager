@@ -409,6 +409,21 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     return 'That end is before the start, so the two were swapped.';
   }
   const shown = { start: '', end: '' }; // what the boxes were given: nothing to do while one still says it
+  /** Whether a box holds something typed that is no time of day. */
+  function refused(which) {
+    const { value } = $(`${which}-time`);
+    return value !== shown[which] && Boolean(String(value || '').trim()) && !Number.isFinite(readTime(value));
+  }
+  const sayRefused = (which) => err(`Type the ${which} as a time of day, like ${h24 ? '15:20 or 15:20:30' : '3:20 PM or 3:20:30 PM'}.`);
+  /** Draws what was typed in one box; a refused time in the other stays there, and is still said. */
+  function drawSet(which) {
+    const other = which === 'start' ? 'end' : 'start';
+    const wrong = refused(other) ? $(`${other}-time`).value : null;
+    draw(true);
+    if (wrong === null) return;
+    $(`${other}-time`).value = wrong;
+    sayRefused(other);
+  }
   function setTyped(which) {
     const box = $(`${which}-time`);
     if (box.value === shown[which]) return;
@@ -416,8 +431,8 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     settle(all);
     const text = String(box.value || '').trim();
     const secs = readTime(text);
-    if (!text) { draw(true); return; }
-    if (!Number.isFinite(secs)) { note(''); err(`Type the ${which} as a time of day, like ${h24 ? '15:20 or 15:20:30' : '3:20 PM or 3:20:30 PM'}.`); return; }
+    if (!text) { drawSet(which); return; }
+    if (refused(which)) { note(''); sayRefused(which); return; }
     const got = marksAt(all, secs);
     if (!got) return;
     err('');
@@ -439,7 +454,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       said.push(twiceText(choice, all));
     }
     note(said.filter(Boolean).join(' '), twice);
-    draw(true);
+    drawSet(which);
   }
   /** Which of two or more moments of the same clock time is used. */
   function twiceText({ marks, at }, all) {
@@ -653,6 +668,9 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       err('');
       draw();
     } else if (k === 'go') {
+      // (a typed time that could not be read: said again, never the stretch from before it)
+      const wrong = ['start', 'end'].find(refused);
+      if (wrong) { setTyped(wrong); return; }
       const { parts } = fitted(start && end ? partsBetween(all, start, end) : []);
       if (!parts.length) {
         err(changed ? 'The footage on screen changed: set the start and the end again.' : 'Set a start and an end first.');
@@ -707,6 +725,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
 
   async function open() {
     h24 = await useClock24();
+    if (dead) return; // (the page was left meanwhile)
     $('units').value = units() === 'kmh' ? 'kmh' : 'mph';
     // the privacy choice is remembered in this browser (off at first)
     try { $('privacy').checked = localStorage.getItem('sentry-export-privacy') === '1'; } catch { /* off */ }
