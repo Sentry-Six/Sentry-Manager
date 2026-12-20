@@ -271,7 +271,7 @@ async function renderPage(el, ctx) {
         storage: 'Share running out of space',
         server: 'Server hardware',
         health: 'Startup check failures',
-        conversion: 'Conversions that fail',
+        conversion: 'Conversions that fail, or stay paused for a day',
         update: 'New versions',
         archive: 'Footage that has not reached the share',
       };

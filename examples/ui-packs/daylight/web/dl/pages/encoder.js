@@ -6,7 +6,7 @@ import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { resultText } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
-import { autoWhy, checkedNow } from '/web/autoStatus.js';
+import { autoWhy, checkedNow, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { api, esc, enc, icon, bytes, plural, pct, duration, meter, chip, emptyState, details, kv, confirmDialog, modal, toast, fail, busy, invoke, store, ago, fin, liveDraw, hourOpts, clockPref } from '../core.js';
 import { state, vehicle, setVehicle, vehiclePicker, vehicleById } from '../state.js';
@@ -171,6 +171,7 @@ async function overview(ctx) {
     const v = vehicleForRoot(snap.config?.sourceRoot);
     const frac = c.total ? c.done / c.total : 0;
     const paused = PAUSED.has(snap.state);
+    const since = pausedLine(snap, clockPref.h24);
     const scanning = active && snap.discoveryComplete === false;
     const saved = Number(snap.counters?.savedBytes) || 0;
     const waiting = nodeWaiting && nodeWaiting.jobId === snap.id ? nodeWaiting.count : 0;
@@ -179,7 +180,7 @@ async function overview(ctx) {
     const summary = snap.summary;
     return `<div class="card enc-hero" id="job">
       <div class="row-between"><div><p class="eyebrow">${esc(v?.name || 'Footage')} · ${esc(CODEC_WORD[snap.config?.codec] || '')} · ${snap.config?.outputMode === 'replace' ? 'replacing originals' : 'keeping originals'}</p>
-        <h2 aria-live="polite">${esc(title)}</h2></div>
+        <h2 aria-live="polite">${esc(title)}</h2>${since ? `<p class="small" data-paused style="margin-top:6px;color:var(--warn)">${esc(since)}</p>` : ''}</div>
         ${active ? (paused ? chip('Paused', 'warn') : chip('Working', 'teal', 'bolt')) : snap.state === 'completed' ? (c.failed ? chip('Finished with problems', 'warn') : chip('Finished', 'good', 'check')) : chip(snap.state === 'cancelled' ? 'Stopped' : 'Problem', snap.state === 'cancelled' ? 'grey' : 'bad')}</div>
       <div><div class="big-progress"><b>${pct(frac * 100)}</b><span class="muted">${c.done.toLocaleString()} of ${c.total.toLocaleString()}${scanning ? '+' : ''} clips</span></div>
         <div style="margin-top:12px">${meter(frac, active && !paused ? 'big live' : paused ? 'big warn' : 'big')}</div>
@@ -553,7 +554,7 @@ async function overview(ctx) {
     // the times (working for, time left) move on between updates
     const slot = view.querySelector('#job-slot');
     if (slot && snap && ACTIVE.has(snap.state) && !slot.contains(document.activeElement)) liveDraw(slot, () => { const o = openDetails(slot); slot.innerHTML = jobCard(); reopenDetails(slot, o); wireJob(); }, 'dl:job-slot');
-    if (auto && auto.settings?.enabled) { const a = await invoke('getAuto').catch(() => null); if (a && JSON.stringify(a.status) !== JSON.stringify(auto.status)) { auto = a; const card = view.querySelector('#auto'); if (card && !card.contains(document.activeElement)) liveDraw(view.firstElementChild || view, () => ctx.alive() && draw(), 'dl:encoder'); } }
+    if (auto && (auto.settings?.enabled || PAUSED.has(snap?.state))) { const a = await invoke('getAuto').catch(() => null); if (freshPause(snap, a)) liveDraw(view.querySelector('#job-slot'), updateSlot, 'dl:job-slot'); if (a && JSON.stringify(a.status) !== JSON.stringify(auto.status)) { auto = a; const card = view.querySelector('#auto'); if (card && !card.contains(document.activeElement)) liveDraw(view.firstElementChild || view, () => ctx.alive() && draw(), 'dl:encoder'); } }
   });
   ctx.on('vehicle', draw);
   ctx.on('vehicles', () => { if (!view.contains(document.activeElement)) liveDraw(view.firstElementChild || view, () => ctx.alive() && draw(), 'dl:encoder'); });

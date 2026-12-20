@@ -103,6 +103,8 @@ Server-Sent Events, signed-in. Keep-alive: ": ping" comment every 15 s. Limit: 2
 Fields added since the Node server (no route changed; docs/encoder.md "CPU encodes and memory"):
 
 - `devices` answers `cpuLimits`: `{ av1, h265 }`, each `{ atOnce, reason, perEncodeBytes, memoryBytes, cpus, usableCpus }`, how many CPU encodes of a front camera run at once on this server and why no more (`reason`: `memory`, `cpus`, `after-out-of-memory`, or `none` when the setting decides).
+- A job at rest (`getCurrent`, the answers of its commands, and the snapshots of `converter:progress`) carries `pause`: `{ why, since, code }`. `why` is `owner`, `window`, `off-peak`, `devices` (none available), `vehicle` (another vehicle has them), `benchmark`, `resume-failed` (with `code`; tried again by itself), `interrupted` (a save was interrupted: needs Resume), `recovering`, `share` (away), `auto-off` or `unknown`; `since` is when it was paused (ms). No `pause` while the reason is not known.
+- `getAuto` (and `setAuto`, `checkAutoNow`, `saveVehicle`, `forgetVehicle`) answers `status.paused` while any job is at rest: `{ <job id>: { why, since, code, sourceRoot, automatic } }`, the owner's own jobs too.
 - `converter:progress` carries `waitingForMemory` (clips waiting for memory before their encode) only while it is above 0.
 - A clip's `resultCode` and `failure.code` can be `out-of-memory` (its encode was killed for lack of memory 4 times) or `encoder-killed` (killed by something else 4 times), both with `retryable: true`.
 

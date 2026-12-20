@@ -94,6 +94,7 @@ impl Service {
                     s.run_kind = None;
                 }
                 rt2.cv.notify_all();
+                me.run_if_resumed_in_recovery(&rt2);
             });
             Ok(Snap::of(&rt.manifest()))
         })

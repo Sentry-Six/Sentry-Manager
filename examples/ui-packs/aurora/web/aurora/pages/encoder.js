@@ -6,11 +6,11 @@ import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { resultText } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
-import { autoWhy, checkedNow, keepWhy } from '/web/autoStatus.js';
+import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import {
   $, $$, esc, icon, api, invoke, state, current, footageRoot, bytes, plural, pct, num, dur, when, ago, fin, ring, meter, toast,
-  confirmDialog, openDialog, store, empty, liveDraw, watts, hourName
+  confirmDialog, openDialog, store, empty, liveDraw, watts, hourName, clockPref
 } from '../core.js';
 import { splitDevices, deviceLabel, laneValue, jobLanes, groupMemory, groupBodyId, wireGroups } from '../nodelanes.js';
 import { follow, onBenchmark, streamReady, counts, Pace, ACTIVE, PAUSED, STATE_TEXT, CODEC, PROFILES, GROUPS, explain, apply, refreshCurrent } from '../conv.js';
@@ -116,8 +116,9 @@ export default {
       const src = snap.summary?.sourceVideoBytes ?? snap.counters?.sourceVideoBytes ?? 0;
       const lanes = Array.isArray(cfg.lanes) && cfg.lanes.length ? cfg.lanes : null;
       const prog = snap.progress || {};
+      const since = pausedLine(snap, clockPref.h24);
       const headHtml = `<p class="muted small">${esc(veh?.name || cfg.sourceRoot || '')} · ${esc(CODEC[cfg.codec] || cfg.codec || '')} · ${esc((PROFILES.find((x) => x[0] === cfg.profileId) || [])[1] || (cfg.profileId === 'smallest' ? 'Smallest (CPU only)' : cfg.profileId) || '')}${cfg.qualityLevel ? ` (${esc(cfg.qualityLevel)})` : ''} · ${cfg.outputMode === 'replace' ? 'replacing originals' : 'separate folder'} · verify ${esc(cfg.verifyMode || 'full')}${cfg.autoConvert ? ' · automatic' : ''}</p>
-        <h2 style="font-size:30px;font-weight:250;margin:6px 0 16px">${esc(STATE_TEXT[snap.state] || snap.state)}</h2>`;
+        <h2 style="font-size:30px;font-weight:250;margin:6px 0 ${since ? 6 : 16}px">${esc(STATE_TEXT[snap.state] || snap.state)}</h2>${since ? `<p class="small" data-paused style="color:var(--warn);margin:0 0 16px">${esc(since)}</p>` : ''}`;
       const statsHtml = `        <div class="enc-stats">
           <div class="stat"><span class="stat-label">Clips</span><span class="stat-val">${c.done} / ${c.total}</span>${meter(c.total ? (c.done / c.total) * 100 : 0)}</div>
           <div class="stat"><span class="stat-label">Speed</span><span class="stat-val">${p.perMin ? `${num(p.perMin, 1)}/min` : '—'}</span><span class="muted tiny">${fin(prog.fps) ? `${num(prog.fps, 1)} fps now` : ''}</span></div>
@@ -485,7 +486,7 @@ export default {
     drawLive();
     drawStart();
     drawAuto();
-    const stopWhy = keepWhy(() => (dead ? null : $('#auto-panel [data-auto-why]', body)), async () => { const r = await invoke('getAuto'); if (r.ok) auto = r.value; return whyNow(); });
+    const stopWhy = keepWhy(() => (dead ? null : $('#auto-panel [data-auto-why]', body)), async () => { const r = await invoke('getAuto'); if (r.ok) { auto = r.value; if (freshPause(snap, auto)) liveDraw(ORBIT(), drawLive); } return whyNow(); });
     drawBench();
     pollStats();
 

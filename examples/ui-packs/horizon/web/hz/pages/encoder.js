@@ -5,9 +5,9 @@ import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { resultText, errorWords } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
-import { autoWhy, checkedNow, keepWhy } from '/web/autoStatus.js';
+import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
-import { h, ico, api, conv, app, car, carRoot, size, perSec, pc, fixed, count, span, stampFull, watt, wh, cash, ok, toast, ask, act, local, segs, onSegs, pill, bar, panelHead, bus, debounce, CLIENT, liveDraw } from '../core.js';
+import { h, ico, api, conv, app, car, carRoot, size, perSec, pc, fixed, count, span, stampFull, watt, wh, cash, ok, toast, ask, act, local, segs, onSegs, pill, bar, panelHead, bus, debounce, CLIENT, liveDraw, clockPref } from '../core.js';
 import { dial, setDial, ring, setRing } from '../gauges.js';
 import { splitDevices, deviceLabel, laneValue, jobLanes, groupMemory, groupBodyId, wireGroups } from '../nodelanes.js';
 
@@ -88,7 +88,7 @@ export default {
 
     el.innerHTML = `
       <section class="ptitle hud">
-        <div><h1 class="chrome">Encoder <span id="e-state"></span></h1><p id="e-sub">Warming up the converter…</p></div>
+        <div><h1 class="chrome">Encoder <span id="e-state"></span></h1><p id="e-sub">Warming up the converter…</p><p id="e-paused" role="status" style="color:var(--org)" hidden></p></div>
         <div class="pacts" id="e-acts"></div>
       </section>
       <div id="e-backup"></div>
@@ -170,6 +170,9 @@ export default {
       const s = snap;
       const name = s?.state || (problem ? 'not shown' : 'idle');
       setHtml($('#e-state'), pill(name.replace('_', ' '), TONE[name] || ''));
+      const since = pausedLine(s, clockPref.h24);
+      if ($('#e-paused').textContent !== since) $('#e-paused').textContent = since;
+      $('#e-paused').hidden = !since;
       bus.emit('converter-state', s?.state || null);
       const jc = jobCar();
       $('#e-sub').textContent = s ? `${jc?.name || s.config?.sourceRoot || ''} → ${String(s.config?.codec || '').toUpperCase()} · ${s.config?.outputMode === 'replace' ? 'replacing originals' : `copies in ${s.config?.destinationRoot}`} · verify ${s.config?.verifyMode || 'full'}${s.config?.autoConvert ? ' · automatic' : ''} · started ${stampFull(s.createdAt)} · job ${s.id.slice(0, 8)}` : problem || 'The engine is off. Fill in the tune-up sheet to start a conversion.';
@@ -647,7 +650,7 @@ export default {
     function take(s, force = false) {
       if (!s || !s.id) return;
       if (snap && s.id === snap.id && !force && Number.isSafeInteger(s.revision) && s.revision < rev) return;
-      if (snap && s.id === snap.id && !s.items && snap.items) s = { ...snap, ...s, items: snap.items };
+      if (snap && s.id === snap.id && !s.items && snap.items) s = { ...snap, ...s, items: snap.items, pause: s.pause };
       snap = s;
       rev = s.revision ?? rev;
     }
@@ -660,7 +663,7 @@ export default {
         if (!alive) return;
         // (each part waits while text in it is highlighted)
         const box = (id) => $(id)?.closest('section') || $(id);
-        liveDraw([$('#e-state'), $('#e-sub'), $('#e-acts')], drawHead);
+        liveDraw([$('#e-state'), $('#e-sub'), $('#e-paused'), $('#e-acts')], drawHead);
         liveDraw([$('#e-tach'), $('#e-read')], drawDyno);
         liveDraw(box('#e-cyl'), drawCyl);
         liveDraw(box('#e-time'), drawTimes);
@@ -756,7 +759,7 @@ export default {
     loadLog();
     logTimer = setInterval(() => { if (document.visibilityState === 'visible' && snap && ACTIVE.has(snap.state)) loadLog(); }, 5000);
     if (params.get('new')) $('#e-form')?.scrollIntoView({ block: 'start' });
-    const stopWhy = keepWhy(() => $('#e-auto [data-auto-why]'), async () => { auto = must(await call('getAuto')); return readWhy(); });
+    const stopWhy = keepWhy(() => $('#e-auto [data-auto-why]'), async () => { auto = must(await call('getAuto')); if (freshPause(snap, auto)) drawAll(); return readWhy(); });
 
     return {
       unmount() {

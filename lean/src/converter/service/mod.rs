@@ -741,6 +741,8 @@ pub struct RtState {
     pub config_saves: i64,
     /// the newest try to recover the job in the background (an earlier one ends)
     pub recovery_try: u64,
+    /// resumed while its recovery at the start was still ending: it runs once that has ended
+    pub resumed_in_recovery: bool,
 }
 
 pub struct Runtime {
@@ -800,6 +802,7 @@ impl Runtime {
                 writes_refused: false,
                 config_saves: 0,
                 recovery_try: 0,
+                resumed_in_recovery: false,
             }),
             cv: Condvar::new(),
             persist: Mutex::new(()),
@@ -1480,7 +1483,12 @@ impl Service {
             }
             self.update(&rt, |_| Some(Patch::new().state(JobState::Waiting).set("recovery", Value::Null)))?;
             Self::wake_paused(&rt);
-            if !rt.lock().running {
+            let idle = {
+                let mut s = rt.lock();
+                s.resumed_in_recovery = s.running && s.run_kind == Some("recovery") && !s.consuming;
+                !s.running
+            };
+            if idle {
                 self.relaunch_async(&rt);
             }
             self.emit(&rt, "resumed", vec![]);
@@ -1490,6 +1498,20 @@ impl Service {
 
     fn queued_ids(m: &Manifest) -> Vec<String> {
         m.items.iter().filter(|i| i.state() == ItemState::Queued).map(|i| i.id().to_string()).collect()
+    }
+
+    /// A job resumed while its recovery was ending has nothing running it once that ended
+    /// (called by the recovery's thread, after it).
+    fn run_if_resumed_in_recovery(&self, rt: &Arc<Runtime>) {
+        self.mutate(|| {
+            let due = {
+                let mut s = rt.lock();
+                std::mem::take(&mut s.resumed_in_recovery) && !s.running && !s.stopped() && !s.halted && !s.recovery_required && s.manifest.state() == JobState::Waiting
+            };
+            if due && !rt.aborted() && !self.0.shutting_down.load(Ordering::SeqCst) {
+                self.relaunch_async(rt);
+            }
+        })
     }
 
     /// relaunch without waiting for the run

@@ -147,6 +147,24 @@ html.enc-ready .converter-workspace { animation: enc-in 160ms ease-out; }
     animation: none;
 }
 
+/* the state, and under it since when and why the job is paused */
+.converter-live-side {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 7px;
+    max-width: min(100%, 380px);
+}
+
+.converter-paused-line {
+    margin: 0;
+    color: var(--fd-warn);
+    font-size: 12.5px;
+    line-height: 1.4;
+    text-align: right;
+}
+
 @keyframes enc-pulse {
     50% { opacity: 0.45; box-shadow: 0 0 0 5px rgba(200, 242, 90, 0.04); }
 }
@@ -1529,6 +1547,8 @@ select.converter-select {
     }
 
     .converter-bay-header { gap: 14px; }
+    .converter-live-side { align-items: flex-start; }
+    .converter-paused-line { text-align: left; }
     .converter-bay-header h1 { font-size: 22px; }
 
     .converter-pipeline { margin: 20px 0 22px; }

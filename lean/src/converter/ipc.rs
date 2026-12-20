@@ -675,7 +675,15 @@ pub struct Bridge {
     clients: Mutex<HashMap<String, (Arc<Sink>, Arc<std::sync::atomic::AtomicBool>)>>,
     senders: Arc<Mutex<HashMap<String, Sender>>>,
     vetted: Mutex<HashMap<String, usize>>,
-    extras: Mutex<Extras>,
+    extras: Arc<Mutex<Extras>>,
+}
+
+/// The snapshot of a job at rest, with why it is (`pause`: Auto::pause_reason), where that is known.
+fn with_pause(auto: Option<&super::auto_convert::Auto>, mut snap: Value) -> Value {
+    if let Some(p) = auto.and_then(|a| a.pause_reason(&snap)) {
+        snap["pause"] = p;
+    }
+    snap
 }
 
 /// validateCapabilities(staging.capabilities + destinationContainment)
@@ -694,8 +702,10 @@ pub fn capabilities(staging: &Value) -> Value {
 
 impl Bridge {
     pub fn new(service: Arc<dyn ServiceApi>, ctx: Arc<dyn ConverterCtx>, capabilities: Value) -> Arc<Bridge> {
-        let b = Arc::new(Bridge { service: service.clone(), ctx: ctx.clone(), capabilities, clients: Mutex::new(HashMap::new()), senders: Arc::new(Mutex::new(HashMap::new())), vetted: Mutex::new(HashMap::new()), extras: Mutex::new(Extras::default()) });
+        let b = Arc::new(Bridge { service: service.clone(), ctx: ctx.clone(), capabilities, clients: Mutex::new(HashMap::new()), senders: Arc::new(Mutex::new(HashMap::new())), vetted: Mutex::new(HashMap::new()), extras: Default::default() });
         let senders = b.senders.clone();
+        // (weak: the extras hold the service, which holds this listener)
+        let extras = Arc::downgrade(&b.extras);
         let dropped_logged = Arc::new(std::sync::atomic::AtomicBool::new(false));
         service.subscribe(Arc::new(move |event: &super::service::Event| {
             let kind = event["type"].as_str().unwrap_or("");
@@ -715,6 +725,10 @@ impl Bridge {
             let (Some(rev), true) = (rev.filter(|r| *r >= 0), super::jobstore::normalize::is_safe_id(id) && !super::jobstore::normalize::is_windows_reserved(id)) else { return };
             let snapshot = if kind == "snapshot" { event.snap().map_or_else(|| sanitize_snapshot(&event["snapshot"]), sanitize_snap) } else { sanitize_live_progress(&event["progress"]).map(|p| json!({ "id": id, "revision": rev, "progress": p })) };
             let snapshot = match snapshot {
+                Ok(s) if kind == "snapshot" => {
+                    let auto = extras.upgrade().and_then(|e| e.lock().unwrap_or_else(|p| p.into_inner()).auto.clone());
+                    with_pause(auto.as_deref(), s)
+                }
                 Ok(s) => s,
                 Err(e) => {
                     if !dropped_logged.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -879,9 +893,30 @@ impl Bridge {
         let id = chosen["id"].as_str().unwrap_or("");
         let got = self.service.get_sanitized(id).unwrap_or_else(|| self.service.get(id).map(|s| sanitize_snapshot(&s)));
         match got {
-            Ok(s) => s,
-            Err(_) => Ok(choose_current(&self.service.list()?)?.unwrap_or(Value::Null)),
+            Ok(s) => s.map(|s| self.with_pause(s)),
+            Err(_) => Ok(self.with_pause(choose_current(&self.service.list()?)?.unwrap_or(Value::Null))),
         }
+    }
+
+    fn with_pause(&self, snap: Value) -> Value {
+        with_pause(self.extras().auto.as_deref(), snap)
+    }
+
+    /// Automatic conversion's state as answered: with status.paused, why each job at rest is, the
+    /// owner's own jobs too: { <job id>: { why, since, code, sourceRoot, automatic } }. No key
+    /// when none is.
+    fn auto_answer(&self, auto: &super::auto_convert::Auto, state: &Value) -> R<Value> {
+        let mut out = bounded(state, MAX_PAYLOAD_BYTES, false, true)?;
+        let paused: Map<String, Value> = self.service.list_summaries().unwrap_or_default().iter().filter_map(|j| {
+            let mut p = auto.pause_reason(j)?;
+            p["sourceRoot"] = j["config"]["sourceRoot"].clone();
+            p["automatic"] = json!(j["config"]["autoConvert"] == true);
+            Some((j["id"].as_str()?.to_string(), p))
+        }).take(64).collect();
+        if !paused.is_empty() {
+            out["status"]["paused"] = Value::Object(paused);
+        }
+        Ok(out)
     }
 
     fn handle(&self, name: &str, p: Option<&Value>, client: Option<&str>) -> R<Value> {
@@ -925,7 +960,7 @@ impl Bridge {
                         Err(_) => {}
                     }
                 }
-                answer?.sanitized()
+                Ok(self.with_pause(answer?.sanitized()?))
             }
             "setConcurrency" => {
                 let m = p.and_then(Value::as_object);
@@ -950,7 +985,7 @@ impl Bridge {
                         }
                     }
                 }
-                snap.sanitized()
+                Ok(self.with_pause(snap.sanitized()?))
             }
             "setLanes" => {
                 let Some(m) = p.and_then(Value::as_object).filter(|m| m.len() == 2 && m.contains_key("jobId") && m.contains_key("lanes")) else { return fail("INVALID_REQUEST") };
@@ -967,7 +1002,7 @@ impl Bridge {
                         }
                     }
                 }
-                snap.sanitized()
+                Ok(self.with_pause(snap.sanitized()?))
             }
             "devices" => {
                 no_payload(p)?;
@@ -984,7 +1019,7 @@ impl Bridge {
                 if let Some(auto) = self.extras().auto {
                     auto.owner_resumed(&id);
                 }
-                snap.sanitized()
+                Ok(self.with_pause(snap.sanitized()?))
             }
             "cancel" => {
                 let id = job_id(p)?;
@@ -1056,25 +1091,25 @@ impl Bridge {
             "getAuto" => {
                 no_payload(p)?;
                 let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
-                bounded(&auto.get_state(), MAX_PAYLOAD_BYTES, false, true)
+                self.auto_answer(&auto, &auto.get_state())
             }
             "setAuto" => self.set_auto(p, &replacement),
             "saveVehicle" => {
                 let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
                 let Some(m) = p.and_then(Value::as_object).filter(|m| m.len() == 1 && m.contains_key("config")) else { return fail("INVALID_REQUEST") };
                 let config = validate_start_config(m.get("config"), &replacement)?;
-                bounded(&auto.save_vehicle(&config).map_err(code_err)?, MAX_PAYLOAD_BYTES, false, true)
+                self.auto_answer(&auto, &auto.save_vehicle(&config).map_err(code_err)?)
             }
             "forgetVehicle" => {
                 let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
                 let Some(m) = p.and_then(Value::as_object).filter(|m| m.len() == 1) else { return fail("INVALID_REQUEST") };
                 let Some(root) = m.get("forgetSource").and_then(Value::as_str).filter(|r| !r.is_empty() && js_len(r) <= 4096) else { return fail("INVALID_REQUEST") };
-                bounded(&auto.forget_vehicle(root).map_err(code_err)?, MAX_PAYLOAD_BYTES, false, true)
+                self.auto_answer(&auto, &auto.forget_vehicle(root).map_err(code_err)?)
             }
             "checkAutoNow" => {
                 no_payload(p)?;
                 let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
-                bounded(&auto.check_now(), MAX_PAYLOAD_BYTES, false, true)
+                self.auto_answer(&auto, &auto.check_now())
             }
             _ => fail("UNKNOWN_CHANNEL"),
         }
@@ -1215,7 +1250,7 @@ impl Bridge {
         if let Some(r) = m.get("removeSource") {
             next["removeSource"] = r.clone();
         }
-        bounded(&auto.configure(&next).map_err(code_err)?, MAX_PAYLOAD_BYTES, false, true)
+        self.auto_answer(&auto, &auto.configure(&next).map_err(code_err)?)
     }
 }
 
@@ -1564,6 +1599,31 @@ mod tests {
         assert_eq!((&after["settings"]["configs"], &after["saved"]), (&before["settings"]["configs"], &before["saved"]));
         assert_eq!((&after["settings"]["enabled"], &after["settings"]["intervalMinutes"]), (&json!(true), &json!(180)));
         assert_eq!(after["settings"]["window"], json!({ "startHour": 1, "endHour": 5 }));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_job_at_rest_says_why_in_the_answers_the_pages_read() {
+        use super::super::auto_convert::{Auto, AutoOptions, Scanner};
+        let base = std::env::temp_dir().join(format!("lean-pause-why-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let caps = capabilities(&json!({ "separatePublication": "native-atomic", "ownershipCleanup": "atomic-expected-ownership", "replacement": "available" }));
+        let service = Arc::new(Fake::default());
+        let none: Arc<Scanner> = Arc::new(|_c: &Value, _a: &std::sync::atomic::AtomicBool, _o: &mut dyn FnMut(Value) -> bool| Ok(()));
+        let mut o = AutoOptions::new(service.clone(), none, base.join("auto"));
+        o.timer = false;
+        let auto = Auto::new(o);
+        let bridge = Bridge::new(service.clone(), Arc::new(Guard(base.clone())), caps);
+        bridge.set_extras(Extras { devices: None, auto: Some(auto), benchmark: None });
+        let set = |state: &str| service.0.lock().unwrap().1 = vec![("job-1".into(), json!({ "id": "job-1", "state": state, "revision": 1, "updatedAt": 1234, "config": { "sourceRoot": "/manual" }, "items": [] }))];
+        set("encoding");
+        assert_eq!(bridge.invoke("getCurrent", None, None)["value"].get("pause"), None);
+        assert_eq!(bridge.invoke("getAuto", None, None)["value"]["status"].get("paused"), None);
+        set("paused");
+        let why = json!({ "why": "owner", "since": 1234 });
+        assert_eq!(bridge.invoke("pause", Some(json!({ "jobId": "job-1" })), None)["value"]["pause"], why);
+        assert_eq!(bridge.invoke("getCurrent", None, None)["value"]["pause"], why);
+        assert_eq!(bridge.invoke("getAuto", None, None)["value"]["status"]["paused"], json!({ "job-1": { "why": "owner", "since": 1234, "sourceRoot": "/manual", "automatic": false } }));
         let _ = std::fs::remove_dir_all(&base);
     }
 

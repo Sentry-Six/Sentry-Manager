@@ -972,6 +972,34 @@ fn a_paused_job_stays_paused_through_a_restart_and_resume_finishes_it() {
     fs::remove_dir_all(&base2).unwrap();
 }
 
+/// Automatic conversion resumes a job left paused at its first tick, while the start's recovery of
+/// that job has not ended: it runs, and does not stand at "waiting" with nothing running it.
+#[test]
+fn a_paused_job_resumed_before_its_recovery_at_the_start_ended_runs() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("resumed-early", 4);
+    let probe = holding_probe(&base);
+    let c = open(&base, "ffmpeg", &probe, None);
+    c.start().unwrap();
+    let id = c.service.start(&config(&base, "replace", "direct", 1)).unwrap();
+    assert!(until(|| base.join("reached").exists(), 60_000));
+    c.service.pause(&id).unwrap();
+    fs::write(base.join("released"), b"").unwrap();
+    assert!(until(|| c.service.get(&id).unwrap()["state"] == "paused", 60_000), "paused");
+    c.shutdown();
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    // (as Converter::start does it, the resume in between)
+    c.service.recover(&id, true).unwrap();
+    c.service.resume(&id).unwrap();
+    c.service.continue_recovery(&id).unwrap();
+    assert!(until(|| c.service.get(&id).unwrap()["state"] == "completed", 120_000), "it stands at {}", c.service.get(&id).unwrap()["state"]);
+    c.shutdown();
+    fs::remove_dir_all(&base).unwrap();
+}
+
 // ---- leftover BACKUP- names after a discarded job ------------------------------
 
 /// A Recycle Bin that keeps what it is given in `<base>/bin` (the real one is footage/bin.rs).

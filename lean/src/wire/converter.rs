@@ -516,6 +516,64 @@ fn failed_note(vehicle: Option<String>, clips: u64, key: String) -> NewNotificat
     }
 }
 
+/// The pauses told already: { <job id>: since when it was paused }.
+const PAUSED_TOLD: &str = "conversion-paused-told";
+
+fn paused_key(job: &str) -> String {
+    format!("conversion-paused:{job}")
+}
+
+/// Why an automatic conversion stands still, and what to do (Auto::pause_reason's reasons).
+fn paused_words(why: &str, code: Option<&str>) -> String {
+    match why {
+        "devices" => "None of the devices chosen for it is available. Turn one on, or choose others in the Encoder tab.".into(),
+        "vehicle" => "Another vehicle comes first on its devices. Choose other devices for this one in the Encoder tab, or wait.".into(),
+        "benchmark" => "A speed test is running. It goes on once that has ended.".into(),
+        "resume-failed" => format!("It could not be resumed ({}). It is tried again by itself; check the server's free space and the vehicle's share.", code.unwrap_or("OPERATION_FAILED")),
+        "interrupted" => "It was stopped while a clip was being saved. Press Resume in the Encoder tab.".into(),
+        "recovering" => "It was interrupted and has not been put right yet. Press Resume in the Encoder tab.".into(),
+        "share" => "The vehicle's share does not answer. Check that it is on and connected; the conversion then goes on by itself.".into(),
+        "auto-off" => "Automatic conversion is off for this vehicle. Press Resume in the Encoder tab to finish this one, or Cancel to end it.".into(),
+        _ => "Why is not known: the saved record of its pause was damaged. Press Resume in the Encoder tab, or Cancel to end it.".into(),
+    }
+}
+
+/// The automatic conversions paused for a day, neither by the owner nor for the hours, each told
+/// once per pause, also over a restart. The alert is over once the job runs or ends.
+fn tell_paused(db: &crate::core::db::Db, notes: &crate::core::activity::Notifications, paused: &[Value], vehicle: &dyn Fn(&str) -> Option<(String, String)>) -> Result<(), String> {
+    let had = db.get(PAUSED_TOLD).map_err(|e| e.to_string())?.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let mut told = had.clone();
+    for (id, since) in &had {
+        if !paused.iter().any(|p| p["jobId"] == id.as_str() && p["since"] == *since) {
+            notes.resolve(&paused_key(id)).map_err(|e| e.to_string())?;
+            told.shift_remove(id);
+        }
+    }
+    for p in paused.iter().filter(|p| p["due"] == true) {
+        let Some(id) = p["jobId"].as_str().filter(|id| !told.contains_key(*id)) else { continue };
+        let root = p["sourceRoot"].as_str().unwrap_or("");
+        let v = vehicle(root);
+        let raised = notes
+            .raise(NewNotification {
+                kind: "conversion".into(),
+                level: Some("warning".into()),
+                vehicle_id: v.as_ref().map(|v| v.0.clone()),
+                title: format!("{}: automatic conversion has been paused for a day", v.as_ref().map_or(root, |v| v.1.as_str())),
+                message: Some(paused_words(p["why"].as_str().unwrap_or(""), p["code"].as_str())),
+                dedupe_key: Some(paused_key(id)),
+            })
+            .map_err(|e| e.to_string())?;
+        // (this kind is turned off: told if it is turned on while the pause lasts)
+        if raised.is_some() {
+            told.insert(id.to_string(), p["since"].clone());
+        }
+    }
+    if told != had {
+        db.set(PAUSED_TOLD, &Value::Object(told)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// The warnings of an earlier version, one per automatic job, become one per vehicle, without the
 /// clips a later job converted. Once: they are closed by it.
 fn fold_job_warnings(srv: &Server, conv: &Conv, jobs: &[Value]) -> Result<(), String> {
@@ -768,6 +826,14 @@ pub fn spawn(srv: &Arc<Server>) {
                 o.is_cheap_now = Some(cheap_now(st.db.clone(), st.logger.scope("converter")));
                 let w = Arc::downgrade(&s);
                 o.read_only = Some(Arc::new(move |root: &str| w.upgrade().is_some_and(|srv| source_read_only(&srv, root))));
+                let (w, unkept) = (Arc::downgrade(&s), crate::core::db::LogOnce::default());
+                o.on_paused = Some(Arc::new(move |paused: &[Value]| {
+                    let Some(srv) = w.upgrade() else { return };
+                    let r = tell_paused(&srv.state.db, &srv.state.notes, paused, &|root: &str| vehicle_of(&srv, root).map(|v| (v.id, v.name)));
+                    if let (true, Err(e)) = (unkept.first("paused", r.is_err()), &r) {
+                        srv.state.logger.scope("converter").warn(format!("The notification of a paused automatic conversion was not kept: {e}"));
+                    }
+                }));
                 // (looked at every 5 minutes, not at every tick)
                 let (w, last) = (Arc::downgrade(&s), Mutex::new(None::<std::time::Instant>));
                 o.moved_folders = Some(Arc::new(move |go: &dyn Fn(&str, &str) -> bool| {
@@ -1041,6 +1107,39 @@ mod cheap_now_tests {
         assert!(!open("conversion-failed:auto:car"));
         assert_eq!(keep_failures(&db, "car", vec![clip("e", true)]).unwrap(), (1, false));
         assert_eq!(still_failed(vec!["a".into(), "b".into()], vec![clip("b", false), clip("c", true)]), vec!["a", "c"]);
+    }
+
+    #[test]
+    fn a_long_pause_is_told_once_also_over_a_restart_and_is_over_when_the_job_runs() {
+        let db = Arc::new(crate::core::db::Db::memory().unwrap());
+        let make = || crate::core::activity::Notifications::new(db.clone(), crate::core::events::Hub::new(), None);
+        let notes = make();
+        let car = |root: &str| (root == "/cars/a").then(|| ("car".to_string(), "Model 3".to_string()));
+        let at = |since: i64, due: bool| vec![json!({ "jobId": "j", "sourceRoot": "/cars/a", "since": since, "due": due, "why": "devices", "code": null })];
+        let rows = |open: bool| notes.list(open, 200, None).unwrap();
+        tell_paused(&db, &notes, &at(5, false), &car).unwrap();
+        assert!(rows(false).is_empty(), "not a day yet");
+        // the kind turned off: nothing, until it is turned on
+        db.set("notify-muted", &json!(["conversion"])).unwrap();
+        tell_paused(&db, &notes, &at(5, true), &car).unwrap();
+        assert!(rows(false).is_empty());
+        db.set("notify-muted", &json!([])).unwrap();
+        tell_paused(&db, &notes, &at(5, true), &car).unwrap();
+        let one = rows(true);
+        assert_eq!((one.len(), &one[0]["title"], &one[0]["vehicleId"]), (1, &json!("Model 3: automatic conversion has been paused for a day"), &json!("car")));
+        assert!(one[0]["message"].as_str().unwrap().starts_with("None of the devices chosen for it is available."));
+        // dismissed, held for the hours meanwhile, and after a restart: the same pause is not told again
+        notes.dismiss(one[0]["id"].as_i64().unwrap()).unwrap();
+        tell_paused(&db, &make(), &at(5, false), &car).unwrap();
+        tell_paused(&db, &make(), &at(5, true), &car).unwrap();
+        assert_eq!((rows(true).len(), rows(false).len()), (0, 1));
+        // it ran and was paused again: a new one, which is over once it runs
+        tell_paused(&db, &notes, &at(9, true), &car).unwrap();
+        assert_eq!(rows(true).len(), 1);
+        tell_paused(&db, &notes, &[], &car).unwrap();
+        assert!(rows(true).is_empty());
+        assert_eq!(db.get(PAUSED_TOLD).unwrap(), Some(json!({})));
+        assert!(paused_words("resume-failed", Some("ENOSPC")).contains("(ENOSPC)"));
     }
 
     #[test]

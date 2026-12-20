@@ -60,11 +60,13 @@ pub struct RuntimeOptions {
     pub replacement_free_space: Option<super::staging::FreeSpaceFn>,
     /// a helper server is being benchmarked: automatic conversion starts and resumes nothing
     pub node_benchmark: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// told of the paused automatic jobs after each tick (AutoOptions::on_paused)
+    pub on_paused: Option<super::auto_convert::PausedJobs>,
 }
 
 impl RuntimeOptions {
     pub fn new(data_path: PathBuf, temp_path: PathBuf, ffmpeg: &str, ffprobe: &str) -> RuntimeOptions {
-        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, power_meter: None, is_cheap_now: None, auto_timer: true, nodes: None, originals_bin: None, read_only: None, moved_folders: None, replacement_free_space: None, node_benchmark: None }
+        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, power_meter: None, is_cheap_now: None, auto_timer: true, nodes: None, originals_bin: None, read_only: None, moved_folders: None, replacement_free_space: None, node_benchmark: None, on_paused: None }
     }
 }
 
@@ -248,6 +250,7 @@ impl Converter {
         ao.is_cheap_now = o.is_cheap_now.clone();
         ao.read_only = o.read_only.clone();
         ao.moved_folders = o.moved_folders.clone();
+        ao.on_paused = o.on_paused.clone();
         ao.timer = o.auto_timer;
         let auto = super::auto_convert::Auto::new(ao);
         let _ = auto_cell.set(auto.clone());

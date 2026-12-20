@@ -4,9 +4,9 @@ import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { resultText, errorWords } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
-import { autoWhy, checkedNow, keepWhy } from '/web/autoStatus.js';
+import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
-import { esc, api, invoke, state, current, sourceOf, bytes, rate, pct, num, dur, energy, watts, money, icon, toast, confirmDialog, busy, store, fin, plural, isoish, debounce, bus, CLIENT_ID, liveDraw } from '../core.js';
+import { esc, api, invoke, state, current, sourceOf, bytes, rate, pct, num, dur, energy, watts, money, icon, toast, confirmDialog, busy, store, fin, plural, isoish, debounce, bus, CLIENT_ID, liveDraw, clockPref } from '../core.js';
 import { split, seg, wireSeg, meter, chip, empty } from '../ui.js';
 import { spark, C, PALETTE } from '../charts.js';
 import { splitDevices, deviceLabel, laneValue, jobLanes, groupMemory, groupBodyId, wireGroups } from '../nodelanes.js';
@@ -84,7 +84,7 @@ export default {
 
     el.innerHTML = `
       <div class="phead">
-        <div><h1>Encoder <span id="enc-state"></span></h1><p class="muted small" id="enc-sub">Loading the converter…</p></div>
+        <div><h1>Encoder <span id="enc-state"></span></h1><p class="muted small" id="enc-sub">Loading the converter…</p><p class="small amber-text" id="enc-paused" role="status" hidden></p></div>
         <div class="phead-actions" id="enc-actions"></div>
       </div>
       <div id="enc-backup"></div>
@@ -153,6 +153,9 @@ export default {
       const s = snap;
       const stName = s?.state || (problem ? 'not shown' : 'idle');
       $('#enc-state').innerHTML = chip(stName.replace('_', ' '), STATE_TONE[stName] || '');
+      const since = pausedLine(s, clockPref.h24);
+      if ($('#enc-paused').textContent !== since) $('#enc-paused').textContent = since;
+      $('#enc-paused').hidden = !since;
       bus.emit('converter-state', s?.state || null);
       const jv = jobVehicle();
       $('#enc-sub').innerHTML = s ? `<span class="mono">${esc(s.id.slice(0, 8))}</span> · ${esc(jv?.name || s.config?.sourceRoot || '')} → ${esc(String(s.config?.codec || '').toUpperCase())} · ${esc(s.config?.outputMode === 'replace' ? 'replace originals' : `copies in ${s.config?.destinationRoot}`)} · verify ${esc(s.config?.verifyMode || 'full')}${s.config?.autoConvert ? ' · automatic' : ''} · started ${esc(isoish(s.createdAt))}` : problem ? esc(problem) : 'No conversion yet. Set one up on the left.';
@@ -678,7 +681,7 @@ export default {
     function applySnap(s, force = false) {
       if (!s || !s.id) return;
       if (snap && s.id === snap.id && !force && Number.isSafeInteger(s.revision) && s.revision < lastRev) return;
-      if (snap && s.id === snap.id && !s.items && snap.items) s = { ...snap, ...s, items: snap.items };
+      if (snap && s.id === snap.id && !s.items && snap.items) s = { ...snap, ...s, items: snap.items, pause: s.pause };
       snap = s;
       lastRev = s.revision ?? lastRev;
     }
@@ -690,7 +693,7 @@ export default {
         drawQueued = false;
         if (!alive) return;
         // (each part waits while text in it is highlighted)
-        liveDraw([$('#enc-state'), $('#enc-sub'), $('#enc-actions')], drawHead);
+        liveDraw([$('#enc-state'), $('#enc-sub'), $('#enc-paused'), $('#enc-actions')], drawHead);
         liveDraw($('#enc-kpis'), drawKpis);
         liveDraw($('#enc-lanes'), drawLanes);
         liveDraw($('#enc-timing'), drawTimings);
@@ -786,7 +789,7 @@ export default {
     loadLog();
     logTimer = setInterval(() => { if (document.visibilityState === 'visible' && snap && ACTIVE.has(snap.state)) loadLog(); }, 4000);
     if (params.get('new')) $('#enc-form')?.scrollIntoView({ block: 'start' });
-    const stopWhy = keepWhy(() => $('#enc-auto [data-auto-why]'), async () => { auto = unwrap(await invoke('getAuto')); return readWhy(); });
+    const stopWhy = keepWhy(() => $('#enc-auto [data-auto-why]'), async () => { auto = unwrap(await invoke('getAuto')); if (freshPause(snap, auto)) drawAll(); return readWhy(); });
     const cmdOff = bus.on('cmd', (cmd) => {
       if (cmd === 'converter:pause' && snap && RUNNING.has(snap.state)) jobAction('pause');
       if (cmd === 'converter:resume' && snap && !RUNNING.has(snap.state)) jobAction('resume');

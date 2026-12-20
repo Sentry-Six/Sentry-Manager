@@ -79,9 +79,12 @@
                     <h1 id="converterTitle" data-i18n="ui.converter.navConverter">Converter</h1>
                     <p class="converter-intro" data-i18n="ui.converter.intro">Convert original Tesla camera files while preserving their telemetry and folder structure.</p>
                 </div>
-                <div class="converter-live-state">
-                    <span class="converter-live-dot" aria-hidden="true"></span>
-                    <span id="converterStatus" role="status" aria-live="polite" aria-atomic="true" data-i18n="ui.converter.ready">Ready to configure</span>
+                <div class="converter-live-side">
+                    <div class="converter-live-state">
+                        <span class="converter-live-dot" aria-hidden="true"></span>
+                        <span id="converterStatus" role="status" aria-live="polite" aria-atomic="true" data-i18n="ui.converter.ready">Ready to configure</span>
+                    </div>
+                    <p id="converterPausedLine" class="converter-paused-line" role="status" hidden></p>
                 </div>
             </header>
 

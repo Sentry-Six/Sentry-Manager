@@ -85,7 +85,10 @@ async function start() {
     });
     // (a start-up call that never answers does not keep the skeleton forever:
     // after 25 s the page shows, with the notice; a late start still shows the encoder)
-    const init = initFootageConverter({ api, root: document, notify, t, onLanguageChange });
+    // why a paused job is: the words every interface shows, in the chosen clock
+    const pauseWords = Promise.all([import('/web/autoStatus.js'), Promise.resolve(api?.getSetting?.('timeFormat')).catch(() => null)])
+        .then(([words, clock]) => ({ line: (job) => words.pausedLine(job, clock === '24h'), fresh: words.freshPause }));
+    const init = initFootageConverter({ api, root: document, notify, t, onLanguageChange, pauseWords });
     const timedOut = Symbol('timeout');
     const failed = (error) => {
         console.error('Converter failed to start', error);

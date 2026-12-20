@@ -984,6 +984,7 @@ fn an_automatic_job_the_owner_paused_stays_paused_when_its_devices_come_back() {
         auto.tick();
         assert_eq!(s.started().len(), 1);
         if by_owner {
+            auto.owner_paused("job-1");
             s.set("job-1", |j| j["state"] = json!("paused"));
         }
         online.store(false, Ordering::SeqCst);
@@ -1234,6 +1235,276 @@ fn a_resume_that_fails_when_the_hours_start_is_tried_again() {
     auto.tick();
     assert_eq!(*s.resumed.lock().unwrap(), vec!["m1", "job-1"]);
     assert_eq!(auto.get_state()["status"]["heldManual"], json!([]));
+    for id in ["job-1", "m1"] {
+        s.set(id, |j| j["state"] = json!("encoding"));
+    }
     auto.tick();
     assert_eq!(s.resumed.lock().unwrap().len(), 2, "once");
+}
+
+// ---- paused jobs without a reason on record, why a job is paused, and the long pauses told
+
+/// The state file as build 186 wrote it: the reason cleared before a resume that then failed.
+fn state_of_186() -> Value {
+    json!({ "pausedForWindowJobIds": [], "pausedForDevicesJobIds": [], "heldManual": [], "handledManual": [] })
+}
+
+/// One vehicle's automatic job at rest, with this state file; the clock, the hour and whether a
+/// benchmark runs.
+struct Paused {
+    d: crate::converter::testutil::TempDir,
+    s: Arc<FakeService>,
+    hour: Arc<std::sync::atomic::AtomicI64>,
+    now: Arc<std::sync::atomic::AtomicI64>,
+    bench: Arc<AtomicBool>,
+    told: Arc<Mutex<Vec<Value>>>,
+}
+
+const PAUSED_AT: i64 = 1_000_000;
+
+impl Paused {
+    fn new(settings: impl FnOnce(Value) -> Value, state: &str) -> Paused {
+        let d = tempdir().unwrap();
+        let c = give_up_config(d.path());
+        let s = Arc::new(FakeService::default());
+        std::fs::write(d.path().join(SETTINGS_FILE), settings(c.clone()).to_string()).unwrap();
+        std::fs::write(d.path().join(STATE_FILE), state).unwrap();
+        add_job(&s, "job-1", "paused", c);
+        s.set("job-1", |j| j["updatedAt"] = json!(PAUSED_AT));
+        Paused { d, s, hour: Arc::new(std::sync::atomic::AtomicI64::new(23)), now: Arc::new(std::sync::atomic::AtomicI64::new(PAUSED_AT + 1000)), bench: Default::default(), told: Default::default() }
+    }
+    fn open(&self) -> Arc<Auto> {
+        let none: Arc<Scanner> = Arc::new(|_c: &Value, _a: &AtomicBool, _o: &mut dyn FnMut(Value) -> bool| Ok(()));
+        let mut o = opts(self.s.clone(), none, self.d.path());
+        let (h, n, b, t) = (self.hour.clone(), self.now.clone(), self.bench.clone(), self.told.clone());
+        o.hour_of = Arc::new(move |_| h.load(Ordering::SeqCst));
+        o.now = Arc::new(move || n.load(Ordering::SeqCst));
+        o.benchmarking = Arc::new(move || b.load(Ordering::SeqCst));
+        o.on_paused = Some(Arc::new(move |p: &[Value]| *t.lock().unwrap() = p.to_vec()));
+        Auto::new(o)
+    }
+    fn job(&self, id: &str) -> Value {
+        self.s.jobs.lock().unwrap().get(id).unwrap().clone()
+    }
+    fn why(&self, a: &Auto, id: &str) -> Value {
+        a.pause_reason(&self.job(id)).map_or(Value::Null, |p| p["why"].clone())
+    }
+    fn resumed(&self) -> Vec<String> {
+        self.s.resumed.lock().unwrap().clone()
+    }
+    fn logged(&self) -> usize {
+        let root = self.d.path().join("src").to_string_lossy().to_string();
+        crate::converter::service::LOGGED.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|l| l.contains("no reason on record") && l.contains(&root)).count()
+    }
+    fn due(&self) -> bool {
+        self.told.lock().unwrap().iter().any(|p| p["due"] == true)
+    }
+}
+
+fn always(c: Value) -> Value {
+    shared(json!({ "enabled": true, "configs": [c] }))
+}
+
+#[test]
+fn a_job_build_186_left_paused_without_a_reason_goes_on_by_itself() {
+    let t = Paused::new(always, &state_of_186().to_string());
+    *t.s.failing_resumes.lock().unwrap() = 1;
+    t.bench.store(true, Ordering::SeqCst);
+    let a = t.open();
+    a.start();
+    assert!(t.resumed().is_empty());
+    assert_eq!(*t.s.failing_resumes.lock().unwrap(), 1, "not during a benchmark");
+    assert_eq!(t.why(&a, "job-1"), "benchmark");
+    t.bench.store(false, Ordering::SeqCst);
+    a.tick();
+    assert!(t.resumed().is_empty());
+    assert_eq!(a.pause_reason(&t.job("job-1")), Some(json!({ "why": "resume-failed", "since": PAUSED_AT, "code": "ENOSPC" })));
+    a.tick();
+    assert_eq!(t.resumed(), ["job-1"], "tried again");
+    assert_eq!(t.logged(), 1);
+    t.s.set("job-1", |j| j["state"] = json!("encoding"));
+    a.tick();
+    assert_eq!(t.resumed().len(), 1);
+    // it loses its reason while the server runs
+    t.s.set("job-1", |j| j["state"] = json!("paused"));
+    a.tick();
+    assert_eq!(t.resumed().len(), 2);
+}
+
+#[test]
+fn outside_the_hours_a_job_without_a_reason_waits_as_one_held_for_them() {
+    let t = Paused::new(|c| hours(json!({ "enabled": true, "configs": [c] })), &state_of_186().to_string());
+    t.hour.store(12, Ordering::SeqCst);
+    let a = t.open();
+    a.start();
+    a.tick();
+    assert!(t.resumed().is_empty());
+    assert_eq!(a.read_json(STATE_FILE).unwrap()["pausedForWindowJobIds"], json!(["job-1"]));
+    assert_eq!(t.why(&a, "job-1"), "window");
+    t.hour.store(23, Ordering::SeqCst);
+    a.tick();
+    assert_eq!(t.resumed(), ["job-1"]);
+}
+
+#[test]
+fn a_job_without_a_reason_is_left_alone_when_someone_is_needed() {
+    // the owner's pause, recorded since build 189
+    let mut st = state_of_186();
+    st["ownerPausedJobIds"] = json!(["job-1"]);
+    let t = Paused::new(always, &st.to_string());
+    let a = t.open();
+    a.start();
+    a.tick();
+    assert!(t.resumed().is_empty());
+    assert_eq!(t.why(&a, "job-1"), "owner");
+    // an interrupted save
+    let t = Paused::new(always, &state_of_186().to_string());
+    t.s.set("job-1", |j| j["recovery"] = json!({ "fromState": "replacing", "phase": "candidate-written", "action": "manual-intervention" }));
+    let a = t.open();
+    a.start();
+    a.tick();
+    assert!(t.resumed().is_empty());
+    assert_eq!(t.why(&a, "job-1"), "interrupted");
+    // its vehicle's automatic conversion is off
+    let t = Paused::new(|_| always(car("/cars/other", "h265")), &state_of_186().to_string());
+    let a = t.open();
+    a.start();
+    a.tick();
+    assert!(t.resumed().is_empty());
+    assert_eq!(t.why(&a, "job-1"), "auto-off");
+}
+
+#[test]
+fn a_pause_pressed_while_a_job_without_a_reason_is_resumed_wins() {
+    let t = Paused::new(always, &state_of_186().to_string());
+    t.bench.store(true, Ordering::SeqCst);
+    let a = t.open();
+    a.start();
+    t.bench.store(false, Ordering::SeqCst);
+    // (noted, the job service not asked yet)
+    assert!(a.owner_pauses("job-1"));
+    a.tick();
+    assert!(t.resumed().is_empty());
+    a.owner_paused("job-1");
+    let again = t.open();
+    again.start();
+    again.tick();
+    assert!(t.resumed().is_empty() && t.logged() == 0);
+}
+
+#[test]
+fn a_damaged_state_file_resumes_nothing_also_after_the_next_start() {
+    for state in ["{\"ownerPaus", "null"] {
+        let t = Paused::new(always, state);
+        let a = t.open();
+        a.start();
+        a.tick();
+        assert!(t.resumed().is_empty(), "the owner may have paused it");
+        assert_eq!(t.why(&a, "job-1"), "unknown");
+        let a = t.open();
+        a.start();
+        a.tick();
+        assert!(t.resumed().is_empty(), "nor after a restart");
+        assert_eq!(a.read_json(STATE_FILE).unwrap()["pauseUnknownJobIds"], json!(["job-1"]));
+        // the owner resumes it: from then on it is as any other
+        a.owner_resumed("job-1");
+        assert_eq!(a.read_json(STATE_FILE).unwrap().get("pauseUnknownJobIds"), None);
+        a.tick();
+        assert_eq!(t.resumed(), ["job-1"]);
+    }
+}
+
+#[test]
+fn why_the_owners_own_jobs_are_paused_is_told() {
+    let t = Paused::new(|c| hours(json!({ "enabled": true, "configs": [c] })), &state_of_186().to_string());
+    add_job(&t.s, "m1", "encoding", json!({ "sourceRoot": "/manual" }));
+    add_job(&t.s, "m2", "paused", json!({ "sourceRoot": "/manual2" }));
+    add_job(&t.s, "m3", "paused_network", json!({ "sourceRoot": "/manual3" }));
+    t.hour.store(12, Ordering::SeqCst);
+    let a = t.open();
+    a.start();
+    assert_eq!(t.why(&a, "m1"), Value::Null, "still converting the clips in hand");
+    t.s.set("m1", |j| j["state"] = json!("paused"));
+    assert_eq!((t.why(&a, "m1"), t.why(&a, "m2"), t.why(&a, "m3")), (json!("window"), json!("owner"), json!("share")));
+    a.owner_paused("m1");
+    assert_eq!(t.why(&a, "m1"), "owner");
+}
+
+#[test]
+fn a_job_paused_for_a_day_is_handed_on_once_its_reason_lasts() {
+    const DAY: i64 = 24 * 3_600_000;
+    // (it needs Resume, so nothing here ends its pause)
+    let t = Paused::new(always, &state_of_186().to_string());
+    t.s.set("job-1", |j| j["recovery"] = json!({ "fromState": "replacing", "phase": "candidate-written", "action": "manual-intervention" }));
+    let a = t.open();
+    a.start();
+    assert_eq!(t.told.lock().unwrap().len(), 1);
+    assert!(!t.due(), "not a day yet");
+    t.now.store(PAUSED_AT + DAY, Ordering::SeqCst);
+    a.tick();
+    assert!(t.due());
+    let told = t.told.lock().unwrap()[0].clone();
+    assert_eq!((&told["jobId"], &told["since"], &told["why"]), (&json!("job-1"), &json!(PAUSED_AT), &json!("interrupted")));
+    // after a restart: once it was looked at for a while
+    let a = t.open();
+    a.start();
+    assert!(!t.due());
+    t.now.fetch_add(PAUSE_GRACE_MS, Ordering::SeqCst);
+    a.tick();
+    assert!(t.due());
+    // paused by the owner: theirs
+    a.owner_paused("job-1");
+    a.tick();
+    assert!(!t.due());
+    // for the hours alone: never
+    let t = Paused::new(|c| hours(json!({ "enabled": true, "configs": [c] })), &state_of_186().to_string());
+    t.hour.store(12, Ordering::SeqCst);
+    let a = t.open();
+    a.start();
+    t.now.store(PAUSED_AT + 3 * DAY, Ordering::SeqCst);
+    a.tick();
+    t.now.fetch_add(PAUSE_GRACE_MS, Ordering::SeqCst);
+    a.tick();
+    assert_eq!(t.told.lock().unwrap()[0]["why"], "window");
+    assert!(!t.due());
+    // it runs: no longer paused
+    t.s.set("job-1", |j| j["state"] = json!("encoding"));
+    t.hour.store(23, Ordering::SeqCst);
+    a.tick();
+    assert!(t.told.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_pause_for_the_devices_says_whether_another_vehicle_has_them() {
+    const NODE: &str = "node:abcdefabcdef@cpu";
+    let lanes = json!([{ "device": NODE, "concurrency": 2 }]);
+    let d = tempdir().unwrap();
+    let s = Arc::new(FakeService::default());
+    let clips = Arc::new(Mutex::new(HashMap::from([("/cars/a".to_string(), 2)])));
+    let (online, first) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(json!({}))));
+    let (on, f) = (online.clone(), first.clone());
+    let mut o = opts(s.clone(), scanner_of(clips.clone(), Default::default()), d.path());
+    o.devices = Some(Arc::new(move || Ok(vec![json!({ "id": NODE, "kind": "node", "online": on.load(Ordering::SeqCst), "slots": 3, "isDefault": true })])));
+    o.node_priorities = Some(Arc::new(move || f.lock().unwrap().clone()));
+    let auto = Auto::new(o);
+    for name in ["a", "b"] {
+        auto.configure(&shared(json!({ "enabled": true, "config": pcar(name, lanes.clone()) }))).unwrap();
+    }
+    assert_eq!(s.started().len(), 1);
+    let why = || {
+        s.set("job-1", |j| j["state"] = json!("paused"));
+        let job = s.jobs.lock().unwrap()["job-1"].clone();
+        auto.pause_reason(&job).map_or(Value::Null, |p| p["why"].clone())
+    };
+    online.store(false, Ordering::SeqCst);
+    auto.tick();
+    assert_eq!(*s.paused.lock().unwrap(), vec!["job-1"]);
+    assert_eq!(why(), "devices");
+    // the node is back, and converts the other vehicle first
+    online.store(true, Ordering::SeqCst);
+    *first.lock().unwrap() = json!({ "node:abcdefabcdef": ["/cars/b"] });
+    clips.lock().unwrap().insert("/cars/b".into(), 2);
+    auto.check_now();
+    assert!(s.resumed.lock().unwrap().is_empty());
+    assert_eq!(why(), "vehicle");
 }

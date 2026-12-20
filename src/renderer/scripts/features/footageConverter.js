@@ -596,6 +596,7 @@ function collectElements(root) {
         retryButton: byId('converterRetry'),
         dismissButton: byId('converterDismissSummary'),
         status: byId('converterStatus'),
+        pausedLine: byId('converterPausedLine'),
         currentFile: byId('converterCurrentFile'),
         currentProgress: byId('converterCurrentProgress'),
         nodeWaiting: byId('converterNodeWaiting'),
@@ -1576,6 +1577,7 @@ function createFootageConverterController(options = {}) {
         setText(elements.status, snapshot
             ? statusLabel ? message(...statusLabel) : message('statusReady', 'Converter ready')
             : message('ready', 'Ready to configure'));
+        renderPausedLine();
         // clips sent ahead to a node wait there: counted apart, not as converting
         const live = active && snapshot?.id && nodeWaiting.jobId === snapshot.id ? nodeWaiting : null;
         const waitingOnNode = live ? live.count : 0;
@@ -1675,6 +1677,15 @@ function createFootageConverterController(options = {}) {
         renderPipeline();
         renderSummary(items);
         renderAutoStatus();
+    }
+
+    // Since when and why the job is paused, in the words every interface has
+    // (web/autoStatus.js, handed in by encoder.js: { line, fresh }).
+    let pauseWords = null;
+    function renderPausedLine() {
+        const line = pauseWords?.line(snapshot) || '';
+        setText(elements.pausedLine, line);
+        setHidden(elements.pausedLine, !line);
     }
 
     let lastFps = null;
@@ -2255,7 +2266,9 @@ function createFootageConverterController(options = {}) {
                 ? message('autoConvertingOther', 'Converting {name}\'s new clips…', { name: sourceLabel(status.activeSource) })
                 : message('autoCheckingOther', 'Checking {name} for new clips…', { name: sourceLabel(status.activeSource) });
         } else if (status.checking) text = message('autoChecking', 'Checking for new clips…');
-        else if (jobId && own.pausedForDevices) {
+        else if (jobId && own.pausedForDevices && status.paused?.[jobId]?.why === 'devices') {
+            text = message('autoBlockedDevices', 'Not converting now: none of its devices is available');
+        } else if (jobId && own.pausedForDevices) {
             text = message('autoWaitingDevice', 'Waiting for a free GPU or node — another vehicle comes first on it');
         } else if (jobId && own.pausedForWindow && settings.window?.follow === 'off-peak') {
             text = message('autoPausedPeak', 'Paused while electricity costs more — resumes when off-peak starts');
@@ -2304,6 +2317,7 @@ function createFootageConverterController(options = {}) {
         if (typeof api.getConverterAuto !== 'function') return;
         try {
             autoState = unwrap(await api.getConverterAuto());
+            if (pauseWords?.fresh(snapshot, autoState)) renderPausedLine();
             renderAuto();
         } catch (_) { /* automatic conversion unavailable */ }
     }
@@ -2644,6 +2658,10 @@ function createFootageConverterController(options = {}) {
         // not awaited: the page is drawn as usual and switches to one row per
         // GPU when (and if) the answer says there are several
         void loadDevices().catch(() => {});
+        Promise.resolve(options.pauseWords).then((words) => {
+            pauseWords = words || null;
+            renderPausedLine();
+        }, () => {});
         if (typeof api.onConverterProgress === 'function') unsubscribe = api.onConverterProgress(handleProgress);
         if (subscribeLanguage) {
             unsubscribeLanguage = subscribeLanguage(() => {
@@ -2758,7 +2776,8 @@ function initFootageConverter(options = {}) {
         t: options.t,
         getLocale: options.getLocale,
         onLanguageChange: options.onLanguageChange,
-        confirm: options.confirm
+        confirm: options.confirm,
+        pauseWords: options.pauseWords
     });
     return controller.init().then(() => controller);
 }
