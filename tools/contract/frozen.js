@@ -160,11 +160,26 @@ const up = (base) => new Promise((resolve) => {
   req.setTimeout(1000, () => { req.destroy(); resolve(false); });
 });
 
-/** The fixture archive, unpacked (its file times kept) into <dir>. */
+/** The fixture archive, unpacked into <dir>. The car's own file times (2024) are kept. The times
+ * the archive was made at (its folders and event.json files, November 2026) are moved forward to
+ * now, keeping their order, as they were when the answers were recorded: they are the server's
+ * "recent" times, never compared, and they must not age past the 30-day window. */
 function unpack(dir) {
   fs.mkdirSync(dir, { recursive: true });
   const r = spawnSync('tar', ['-xJf', path.join(FROZEN, 'footage.tar.xz'), '-C', dir], { stdio: 'inherit' });
   if (r.status !== 0) throw new Error('unpacking footage.tar.xz failed (tar with xz is needed)');
+  const made = [];
+  const walk = (p) => {
+    const st = fs.lstatSync(p);
+    if (st.mtimeMs >= Date.UTC(2025, 0, 1)) made.push([p, st.mtimeMs]);
+    if (st.isDirectory()) for (const name of fs.readdirSync(p)) walk(path.join(p, name));
+  };
+  walk(dir);
+  if (!made.length) return;
+  const shift = Date.now() - 60_000 - Math.max(...made.map(([, ms]) => ms));
+  if (shift <= 0) return;
+  // (deepest first: a folder's own time is set after the files in it)
+  for (const [p, ms] of made.reverse()) fs.utimesSync(p, new Date(ms + shift), new Date(ms + shift));
 }
 
 /** The CAN Bridge device port the answers were recorded with (CAN_PORT; GET /api/can/settings shows it). */
