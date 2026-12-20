@@ -5,7 +5,13 @@
       "build": "next",
       "title": "A day hour by hour, and easier exports",
       "changes": [
-
+        { "type": "fixed", "text": "Footage: a day now opens hour by hour, in every interface. Each hour has a bar that shows which minutes have footage and where the Sentry and Saved events are, with its own picture, Play and Export. \"By recording\" brings the recording cards back, for protecting and deleting." },
+        { "type": "fixed", "text": "Viewer: a row of hour buttons plays only that hour, so the timeline is easy to use on a day with many hours of footage. \"Whole day\" goes back, and the moment you are watching stays on screen." },
+        { "type": "fixed", "text": "Export: the start and the end can be typed as a time of day. A time without footage goes to the nearest clip and says so." },
+        { "type": "fixed", "text": "Export on an hour opens the Viewer on that hour with the start and the end already set." },
+        { "type": "fixed", "text": "The preview above the Viewer's timeline is no longer an empty black box: it shows a nearby picture or says that it is loading, that there is none, or that it is too dark to see. Pictures are only made where the pointer stops, so they come sooner." },
+        { "type": "fixed", "text": "A recording whose picture came out black gets one from another moment, also for recordings already on the server. Footage from a dark night still looks dark." },
+        { "type": "fixed", "text": "Horizon: the large camera is in the middle of its space again in a wide, low window." }
       ]
     },
     {

@@ -12,6 +12,13 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 ### Fixed
 
+- Footage: a day now opens hour by hour, in every interface. Each hour has a bar that shows which minutes have footage and where the Sentry and Saved events are, with its own picture, Play and Export. "By recording" brings the recording cards back, for protecting and deleting.
+- Viewer: a row of hour buttons plays only that hour, so the timeline is easy to use on a day with many hours of footage. "Whole day" goes back, and the moment you are watching stays on screen.
+- Export: the start and the end can be typed as a time of day. A time without footage goes to the nearest clip and says so.
+- Export on an hour opens the Viewer on that hour with the start and the end already set.
+- The preview above the Viewer's timeline is no longer an empty black box: it shows a nearby picture or says that it is loading, that there is none, or that it is too dark to see. Pictures are only made where the pointer stops, so they come sooner.
+- A recording whose picture came out black gets one from another moment, also for recordings already on the server. Footage from a dark night still looks dark.
+- Horizon: the large camera is in the middle of its space again in a wide, low window.
 
 ## Build 189: The left-out list: midnight drives, sign-in and pauses
 
