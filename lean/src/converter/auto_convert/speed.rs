@@ -34,9 +34,15 @@ impl Auto {
     fn save_speed(&self) -> Result<(), String> {
         // Serialize capture and write so concurrent settings/progress writes cannot
         // race on the temporary file or replace a newer state with an older one.
-        let _write = self.speed_write.lock().unwrap();
+        let mut written = self.speed_write.lock().unwrap();
         let data = self.lock().status.get("speedTests").cloned();
-        if let Some(data) = data { self.write_json(FILE, &data).map_err(|e| super::super::owned::code_of(&e).to_string())?; }
+        if let Some(data) = data {
+            // (each write is synced: an idle tick saving the same notes again writes nothing)
+            let body = data.to_string();
+            if written.as_deref() == Some(body.as_str()) { return Ok(()); }
+            self.write_json(FILE, &data).map_err(|e| super::super::owned::code_of(&e).to_string())?;
+            *written = Some(body);
+        }
         Ok(())
     }
 

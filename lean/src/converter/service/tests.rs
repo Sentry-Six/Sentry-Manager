@@ -366,7 +366,7 @@ fn network_share_admission_uses_scratch_files_before_creating_a_job() {
         assert!(fs::read_dir(root).unwrap().all(|e| !e.unwrap().file_name().as_encoded_bytes().starts_with(b".sentry-replace-check-")));
     }
     converter.service.shutdown();
-    fs::remove_dir_all(base).unwrap();
+    remove_base(&base);
 }
 
 #[test]
@@ -405,7 +405,7 @@ fn network_share_without_hard_links_uses_proved_no_replace() {
     assert_eq!(codec_of(&clip), "hevc");
     assert!(leftovers(&base).is_empty());
     converter.service.shutdown();
-    fs::remove_dir_all(base).unwrap();
+    remove_base(&base);
 }
 
 /// Run on an explicitly supplied, disposable Desktop share. The data, journal
@@ -439,7 +439,7 @@ fn network_share_real_drvfs_replaces_generated_clip_with_a_reader() {
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     converter.service.shutdown();
     fs::remove_dir_all(root).unwrap();
-    fs::remove_dir_all(base).unwrap();
+    remove_base(&base);
 }
 
 #[test]
@@ -489,7 +489,7 @@ fn network_share_worker_retries_a_busy_clip_once_then_leaves_it_for_the_next_run
         assert_eq!(codec_of(&source), "hevc");
         assert!(leftovers(&base).is_empty());
         converter.service.shutdown();
-        fs::remove_dir_all(base).unwrap();
+        remove_base(&base);
     }
 }
 
@@ -693,7 +693,7 @@ fn crash_and_recover_on(point: &str, mode: &str, network: &str, concurrency: usi
         assert_eq!(&super::super::tesla_sei::hex(&Sha256::digest(original)), digest);
     }
     assert_recovered(&base, &job, mode, &names, &before);
-    fs::remove_dir_all(&base).unwrap();
+    remove_base(&base);
 }
 
 /// test/converterCrashReplace, converterCrashSeparate, converterCrashParallel:
@@ -840,7 +840,7 @@ fn a_share_unreachable_at_the_restart_does_not_stop_the_converter_and_the_job_re
     let job = c.service.when_idle(&id).unwrap();
     c.shutdown();
     assert_recovered(&base, &job, "replace", &names, &before);
-    fs::remove_dir_all(&base).unwrap();
+    remove_base(&base);
 }
 
 /// What the background retry recovers is the job as the restart left it: one the user has acted on
@@ -872,7 +872,7 @@ fn a_job_changed_while_its_share_was_unreachable_is_not_recovered_behind_the_use
     assert_eq!(after.state(), before.state(), "not recovered by the retry: {}", c.service.get(&id).unwrap());
     assert_eq!(after.revision(), before.revision() + 1);
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_base(&base);
 }
 
 fn holding_probe(base: &Path) -> String {
@@ -1069,7 +1069,7 @@ fn stopped_between_two_clips_the_job_carries_on_after_the_restart() {
     assert_eq!(job["state"], "completed", "no Resume or Cancel needed");
     assert_eq!(job["items"].as_array().unwrap().iter().filter(|i| i["state"] == "completed").count(), 4);
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_base(&base);
 }
 
 /// An automatic job interrupted by a restart, whose folder was taken out of automatic
@@ -1129,7 +1129,7 @@ fn an_interrupted_automatic_job_of_a_removed_folder_stays_paused_after_the_resta
     c.service.resume(&id).unwrap();
     assert_eq!(c.service.when_idle(&id).unwrap()["state"], "completed");
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_base(&base);
 }
 
 /// A Resume the moment such a job shows Paused, while its recovery run is still ending (a job
@@ -1171,7 +1171,7 @@ fn a_resume_right_after_the_recovery_parked_a_job_runs_it_on() {
     }
     assert!(until(|| c.service.get(&id).unwrap()["state"] == "completed", 120_000), "runs on to the end: {}", c.service.get(&id).unwrap());
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_base(&base);
 }
 
 /// A Cancel of an automatic job that its startup recovery left paused (its folder was taken
@@ -1201,7 +1201,7 @@ fn a_job_its_recovery_left_paused_can_be_cancelled() {
     assert_eq!(job["state"], "cancelled", "{job}");
     assert_eq!(sha(&last), before, "a clip it never reached keeps its original");
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_base(&base);
 }
 
 /// An ffmpeg that does not end on SIGTERM (stuck on a dropped share) is killed a few seconds after
@@ -1224,7 +1224,7 @@ fn cancel_does_not_wait_for_an_encoder_that_ignores_the_stop() {
     assert!(t.elapsed() < std::time::Duration::from_secs(25), "the cancel took {:?}", t.elapsed());
     assert_eq!(job["state"], "cancelled");
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_base(&base);
 }
 
 #[test]
@@ -1264,8 +1264,8 @@ fn a_paused_job_stays_paused_through_a_restart_and_resume_finishes_it() {
     assert_eq!(states, vec!["completed", "completed", "cancelled", "cancelled"]);
     assert_eq!(leftovers(&base2), Vec::<String>::new());
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
-    fs::remove_dir_all(&base2).unwrap();
+    remove_base(&base);
+    remove_base(&base2);
 }
 
 // ---- leftover BACKUP- names after a discarded job ------------------------------
@@ -1344,7 +1344,7 @@ fn legacy_unowned_backups_are_tidied_without_removing_temporary_copies() {
         let folder = base.join("footage").join(EVENT);
         assert_eq!(sha(&folder.join(&names[0])), before[0]);
         assert!(folder.join(format!("TEMP-H265-{}", names[0])).is_file());
-        fs::remove_dir_all(base).unwrap();
+        remove_base(&base);
     }
 
     // killed after the copy was renamed over the original (P3): the clip is the converted
@@ -1357,7 +1357,7 @@ fn legacy_unowned_backups_are_tidied_without_removing_temporary_copies() {
     assert_eq!(codec_of(&base.join("footage").join(EVENT).join(&names[0])), "hevc");
     assert!(!base.join("footage").join(EVENT).join(&backup).exists());
     assert_eq!(tidy_logged(&format!("moved \"{backup}\" in \"SentryClips/2026-10-20_07-44-14/\" to the Recycle Bin as the original of \"{}\" (item sink-1;", names[0])), 1);
-    fs::remove_dir_all(&base).unwrap();
+    remove_base(&base);
 
     // the same without a Recycle Bin: kept, and the snapshot says why
     let (base, names, before, job, backup) = archive_then_replace_again("after-final", false, false);
@@ -1367,7 +1367,7 @@ fn legacy_unowned_backups_are_tidied_without_removing_temporary_copies() {
     assert!(why["why"].as_str().unwrap().contains("no Recycle Bin"), "{why}");
     assert_eq!(sha(&base.join("footage").join(EVENT).join(&backup)), before[0], "the original is kept");
     let _ = names;
-    fs::remove_dir_all(&base).unwrap();
+    remove_base(&base);
 }
 
 #[test]
@@ -1395,7 +1395,7 @@ fn a_backup_a_stopped_job_can_still_recover_is_left_to_it() {
     let job = c.service.when_idle(&old).unwrap();
     c.shutdown();
     assert_recovered(&base, &job, "replace", &names, &before);
-    fs::remove_dir_all(&base).unwrap();
+    remove_base(&base);
 }
 
 #[test]
@@ -1412,7 +1412,7 @@ fn safety49_startup_preserves_snapshots_when_a_job_is_unreadable() {
     c.start().unwrap();
     assert_eq!(fs::read(&saved).ok().as_deref(), Some(b"only recovery evidence".as_slice()));
     c.shutdown();
-    fs::remove_dir_all(base).unwrap();
+    remove_base(&base);
 }
 
 #[test]
@@ -1449,7 +1449,7 @@ fn safety49_keeps_generated_clip_with_audio_and_converts_silent_clip() {
     }
     elapsed.sort_unstable();
     eprintln!("Final rehash of generated H.264 {} bytes and HEVC {} bytes, 32 warm-cache pairs: median {} us, p95 {} us", handles[0].1, handles[1].1, elapsed[16], elapsed[30]);
-    fs::remove_dir_all(base).unwrap();
+    remove_base(&base);
 }
 
 #[test]
@@ -1466,7 +1466,7 @@ fn alpha50_early_resume_explains_startup_recovery_and_preserves_the_job() {
     c.shutdown();
     assert_eq!(snapshot["startupRecovering"], true);
     assert_eq!(response.unwrap_err().code.as_deref(), Some("RECOVERY_IN_PROGRESS"));
-    fs::remove_dir_all(base).unwrap();
+    remove_base(&base);
 }
 
 #[test]
@@ -1488,7 +1488,7 @@ fn alpha50_separate_output_converts_from_a_read_only_source() {
     assert_eq!(job["items"][0]["resultCode"], "converted", "{job}");
     assert_eq!(codec_of(&output_of(&base, "separate", &clip_name(0))), "hevc");
     assert_eq!(sha(&clip), before);
-    fs::remove_dir_all(base).unwrap();
+    remove_base(&base);
 }
 
 #[test]
@@ -1503,7 +1503,7 @@ fn alpha50_discard_stops_a_running_generated_job() {
     c.shutdown();
     assert_eq!(discarded.unwrap()["discarded"], true);
     assert!(c.store.load(&id).unwrap().is_none());
-    fs::remove_dir_all(base).unwrap();
+    remove_base(&base);
 }
 
 #[test]
@@ -1519,7 +1519,7 @@ fn alpha50_discard_requests_stop_and_preserves_records_of_a_blocked_worker() {
     assert!(cancelled && closed, "discard must ask even a blocked worker to stop");
     assert!(c.store.load(m.id()).unwrap().is_some());
     c.shutdown();
-    fs::remove_dir_all(base).unwrap();
+    remove_base(&base);
 }
 
 #[test]
@@ -1569,7 +1569,7 @@ fn safety49_restart_checks_a_clip_after_its_snapshot_record_was_cleared() {
             assert!(super::public_snapshot(&ambiguous).get("recoveryFiles").is_none());
         }
         c.shutdown();
-        fs::remove_dir_all(base).unwrap();
+        remove_base(&base);
     }
 }
 
@@ -1608,7 +1608,7 @@ fn restart_with_acknowledged_pause(automatic: bool) {
     let state = job.state();
     let untouched = job.items.is_empty() && job.get("recovery").is_none() && sha(&path) == before;
     reopened.shutdown();
-    fs::remove_dir_all(base).unwrap();
+    remove_base(&base);
     assert_eq!(state, super::super::jobstore::states::JobState::Paused);
     assert!(untouched, "startup must park before it discovers or replaces another clip");
 }
@@ -1640,5 +1640,17 @@ fn unreadable_pause_state_keeps_recovery_gated_until_the_owner_record_is_read() 
     c.service.wait_for_recovery(id).unwrap();
     assert_eq!(c.service.get(id).unwrap()["state"], "paused");
     c.shutdown();
+    remove_base(&base);
+}
+
+/// A test's folder, removed after a shutdown: a tick still running then (the shutdown does not
+/// wait for it) can save converter-auto/state.json while the folder is being removed.
+fn remove_base(base: &std::path::Path) {
+    for _ in 0..100 {
+        match fs::remove_dir_all(base) {
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => std::thread::sleep(std::time::Duration::from_millis(50)),
+            other => return other.unwrap(),
+        }
+    }
     fs::remove_dir_all(base).unwrap();
 }
