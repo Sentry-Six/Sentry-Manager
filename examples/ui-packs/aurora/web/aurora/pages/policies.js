@@ -6,6 +6,7 @@ import { policyResult } from '/web/binResults.js';
 // each the page module it always was, taken down with the page.
 import { makeFormReadOnly } from '/web/readOnlyForm.js';
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
+import { emptyLine, firstRunText, ranText, BIN_WAITS } from '/web/cleanupNotes.js';
 import perCar from './vehicles.js';
 import { $, esc, icon, api, current, vehiclePicker, bytes, plural, whenFull, toast, confirmDialog, empty } from '../core.js';
 
@@ -33,7 +34,7 @@ const retention = {
       const el = $('#pol-note', body);
       if (!el) return;
       el.className = `note ${preview.recordings ? 'warn' : 'ok'}`;
-      el.innerHTML = `${preview.recordings ? `With these settings the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : 'With these settings nothing would move right now.'}${policy.lastRunAt ? `<br>Last run ${esc(whenFull(policy.lastRunAt))}: ${esc(policyResult(policy.lastResult, bytes))}.` : ''}`;
+      el.innerHTML = `${preview.recordings ? `With these settings the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage could not be read yet, so what would move is not known.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these settings nothing would move right now.'}${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${esc(whenFull(policy.lastTryAt))}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${esc(whenFull(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.${policy.lastResult?.binWaits ? BIN_WAITS : ''}` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : firstRunText(policy) ? `<br>${esc(firstRunText(policy))}` : ''}`;
     }
     function draw({ policy, preview }) {
       body.innerHTML = `<form id="pol" class="stack" novalidate>
@@ -73,12 +74,19 @@ const retention = {
     body.addEventListener('click', async (e) => {
       if (!admin || !e.target.closest('#run')) return;
       try {
-        const saved = await api(url, { method: 'PUT', body: read() });
+        // (counted for the form as it is; nothing is saved before the yes)
+        const wanted = read();
+        const would = await api(`${url}/preview`, { body: wanted });
+        // (a run with nothing to move still empties the Recycle Bin of old items, when set to)
+        const n = would.preview.recordings;
+        const bin = Number(would.policy.binDays) || 0;
+        if (would.preview.known === false) { toast('The footage could not be read yet, so nothing can be moved.', 'bad'); return; }
+        if (!n && !bin) { toast('Nothing to move right now.'); return; }
+        if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (${bytes(would.preview.bytes)}) move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>The policy is also saved as it is on the page.</p>`, ok: 'Run now', danger: bin > 0 }))) return;
+        const saved = await api(url, { method: 'PUT', body: wanted });
         note(saved);
-        if (!saved.preview.recordings && !saved.preview.permanentDeletes) { toast('Nothing to move right now.'); return; }
-        if (!(await confirmDialog({ title: 'Run the policy now?', body: `<p>${plural(saved.preview.recordings, 'recording')} (${bytes(saved.preview.bytes)}) move to the Recycle Bin. This run can also permanently delete ${Number(saved.preview.permanentDeletes || 0)} eligible bin items.</p>`, ok: 'Run now' }))) return;
         const out = await api(`${url}/run`, { body: { expect: saved.policy } });
-        toast(policyResult(out.lastResult, bytes));
+        toast(out.lastResult ? policyResult(out.lastResult, bytes) : ranText(out.moved?.length, bin, out.binWaits));
         await load(false);
       } catch (err) { toast(err.message, 'bad'); }
     });
@@ -100,7 +108,7 @@ export default {
   async mount(ctx) {
     const tab = pickSubTab('sentry-policies-tab', POLICY_TABS.map(([k]) => k), ctx.params[0]);
     const [, , mod] = POLICY_TABS.find(([k]) => k === tab);
-    if (tab !== 'retention') { document.title = 'Per car · Policies · Sentry Six Manager'; ctx.sub(''); }
+    if (tab !== 'retention') { document.title = 'Per car · Policies · Sentry Manager'; ctx.sub(''); }
     ctx.body.innerHTML = `${subTabsHtml(POLICY_TABS, tab, { href: (k) => `#/policies/${k}`, label: 'Policies sections', cls: 'seg' })}<div data-subbody></div>`;
     const ctl = await mod.mount({ ...ctx, body: ctx.body.querySelector('[data-subbody]'), params: ctx.params.slice(1) });
     return { destroy() { ctl?.destroy?.(); }, refresh: ctl?.refresh ? (t) => ctl.refresh(t) : undefined };

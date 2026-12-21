@@ -246,6 +246,25 @@ fn a_snapshot_that_is_not_the_verified_conversion_stops_the_save() {
 }
 
 #[test]
+fn a_folder_that_refuses_the_copy_is_told_apart_and_keeps_the_original() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // (root writes everywhere)
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup("read-only");
+    let rec = env.recorder();
+    let dir = Path::new(&env.source).parent().unwrap().to_path_buf();
+    assert!(!refuses_writes(&dir) && !refuses_a_write_test(&dir));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let e = env.tx.prepare_replacement(&env.op(&rec)).unwrap_err();
+    let refused = refuses_writes(&dir) && refuses_a_write_test(&dir);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!((e.code.as_str(), refused), ("FOLDER_NOT_WRITABLE", true));
+    assert_eq!(fs::read(&env.source).unwrap(), env.original);
+    assert_eq!(env.names().len(), 1);
+}
+
+#[test]
 fn replace_original_in_one_call_and_a_failed_hook_keeps_the_original() {
     let env = setup("whole");
     let rec = env.recorder();

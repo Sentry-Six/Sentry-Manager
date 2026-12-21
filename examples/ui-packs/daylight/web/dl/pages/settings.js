@@ -8,11 +8,11 @@ import { go, setTheme, currentTheme, signOut } from '../app.js';
 import * as nodesPage from './nodes.js';
 // the vehicle's car model and year (shared with every interface)
 import { carModelFields, wireCarModel, readCarModel } from '/web/carModelField.js';
-import { buildText, buildTip, behindText, latestText, latestTip } from '/web/buildLabel.js';
+import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } from '/web/buildLabel.js';
 
 const SECTIONS = [
   ['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'map'], ['account', 'Account', 'key'], ['look', 'Look', 'palette'], ['interface', 'Interface', 'grid'],
-  ['security', 'Security', 'lock'], ['updates', 'Updates', 'download'], ['system', 'System & power', 'server'], ['nodes', 'Helper servers', 'nodes'], ['help', 'Help & feedback', 'chat']
+  ['security', 'Security', 'lock'], ['updates', 'Updates', 'download'], ['system', 'System & power', 'server'], ['nodes', 'Helper servers', 'nodes'], ['homeassistant', 'Home Assistant', 'nodes'], ['help', 'Help & feedback', 'chat']
 ];
 // Server administration sections ask for resources only an administrator can read.
 const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
@@ -20,7 +20,7 @@ const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.ro
 export async function render(ctx) {
   const { view, params } = ctx;
   const admin = await isAdmin();
-  const shown = admin ? SECTIONS : SECTIONS.filter(([k]) => !['nodes', 'security', 'help'].includes(k));
+  const shown = admin ? SECTIONS : SECTIONS.filter(([k]) => !['nodes', 'security', 'help', 'homeassistant'].includes(k));
   // left while asking: the shared view is the next page's now
   if (!ctx.alive()) return undefined;
   let section = params[0] || 'vehicles';
@@ -46,6 +46,7 @@ export async function render(ctx) {
     if (section === 'interface') return iface(sub);
     if (section === 'security') return security(sub);
     if (section === 'help') return help(sub);
+    if (section === 'homeassistant') return homeassistant(sub);
     if (section === 'updates') return updates(sub);
     if (section === 'nodes') return nodesPage.render({ ...ctx, view: el });
     return system(sub);
@@ -152,7 +153,7 @@ async function addVehicle({ el, ctx }) {
       body = `<h2>Ready to add ${esc(draft.name)}</h2><p class="muted" style="margin:6px 0 18px">We’ll ask for your password once, because this decides where footage comes from.</p>
         <ul class="summary-list"><li>${icon('car')}<span><b>${esc(draft.name)}</b>, clips in ${esc(draft.timezone)} time</span></li>
           <li>${icon(draft.type === 'smb' ? 'network' : 'folder')}<span>${draft.type === 'smb' ? `Share <span class="mono">${esc(s.share)}</span> as ${esc(s.username || 'guest')}, ${s.encrypt === false ? 'signed' : 'encrypted'}` : `Folder <span class="mono">${esc(s.path)}</span>`}</span></li>
-          <li>${icon('shieldCheck')}<span>Sentry Six only reads it and moves things to the Recycle Bin when you ask. Nothing is deleted without you.</span></li></ul>`;
+          <li>${icon('shieldCheck')}<span>Sentry Manager only reads it and moves things to the Recycle Bin when you ask. Nothing is deleted without you.</span></li></ul>`;
     }
     el.innerHTML = `<div class="wizard"><a class="back-link" href="#/settings/vehicles">${icon('back')} Vehicles</a>
       <h2 style="font-size:26px;margin-bottom:16px">Add a vehicle</h2>
@@ -245,7 +246,7 @@ async function editVehicle({ el }, id) {
       });
     };
     el.querySelector('#remove').onclick = async (e) => {
-      if (!(await confirmDialog({ title: `Remove ${esc(v.name)}?`, body: '<p>Sentry Six forgets this vehicle and disconnects its share. <b>No footage is deleted.</b></p>', ok: 'Remove', danger: true }))) return;
+      if (!(await confirmDialog({ title: `Remove ${esc(v.name)}?`, body: '<p>Sentry Manager forgets this vehicle and disconnects its share. <b>No footage is deleted.</b></p>', ok: 'Remove', danger: true }))) return;
       await busy(e.currentTarget, async () => {
         try {
           await api(`/api/vehicles/${enc(v.id)}`, { method: 'DELETE' });
@@ -344,7 +345,7 @@ async function iface({ el, ctx }) {
   const draw = () => {
     const active = ui.packs.find((p) => p.id === ui.active);
     el.innerHTML = `<div class="card stack"><h2>Interface</h2>
-      <p class="muted">How Sentry Six Manager looks and works for everyone who signs in. <b>Sentry Six</b> is the main interface; the others come with the app or were uploaded. You’re using <b>${esc(active ? active.name : 'Original')}</b>.</p>
+      <p class="muted">How Sentry Manager looks and works for everyone who signs in. <b>Sentry</b> is the main interface; the others come with the app or were uploaded. You’re using <b>${esc(active ? active.name : 'Original')}</b>.</p>
       ${ui.original ? `<div class="note note-info">${icon('info')}<span>This browser shows the original interface because <span class="mono">/original</span> was opened${active ? `; everyone else sees ${esc(active.name)}` : ''}. <a class="btn btn-sm" href="/original?off=1">Show the chosen interface</a></span></div>` : ''}
       <label class="field" style="max-width:420px"><span>Interface for everyone</span><select class="input" id="ui-pick">
         ${ui.packs.map((p) => `<option value="${esc(p.id)}"${p.id === ui.active ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
@@ -392,6 +393,13 @@ async function iface({ el, ctx }) {
     };
   };
   draw();
+}
+
+// ---------- Home Assistant (web/mqttSettings.js, the same in every interface; admins only) ----------
+async function homeassistant({ el }) {
+  el.innerHTML = `<div class="card stack"><h2>Home Assistant</h2><div id="mqtt-box"></div></div>`;
+  const { createMqttSettings } = await import('/web/mqttSettings.js');
+  if (el.querySelector('#mqtt-box')) createMqttSettings(el.querySelector('#mqtt-box'), { cls: { btn: 'btn btn-sm', primary: 'btn btn-primary', input: 'input' } });
 }
 
 // ---------- Help & feedback (web/reportsSettings.js, the same in every interface; admins only) ----------
@@ -458,11 +466,16 @@ async function updates({ el }) {
     const behind = u.updateAvailable && behindText(u);
     const how = '<code>docker compose pull &amp;&amp; docker compose up -d</code>';
     el.innerHTML = `<div class="card stack"><h2>Updates</h2>
-      ${u.updateAvailable ? `<div class="note note-good">${icon('sparkle')}<span><b>${behind ? `${esc(behind)}.` : 'An update is ready.'}</b> Run ${how} where you set up Sentry Six Manager. Settings, footage and the Recycle Bin stay as they are.</span></div>`
+      ${u.updateAvailable ? `<div class="note note-good">${icon('sparkle')}<span><b>${behind ? `${esc(behind)}.` : 'An update is ready.'}</b> Run ${how} where you set up Sentry Manager. Settings, footage and the Recycle Bin stay as they are.</span></div>`
+        : u.enabled && u.error ? `<div class="note note-warn">${icon('alert')}<span>The last check failed${u.checkedAt ? ` (${esc(ago(u.checkedAt))})` : ''}: ${esc(u.error)}</span></div>`
+        : u.enabled && (!u.checkedAt || !u.latest) ? `<div class="note">${icon('info')}<span>Not checked for updates yet.</span></div>`
         : u.enabled ? `<div class="note note-good">${icon('checkCircle')}<span>You’re up to date${u.checkedAt ? ` (checked ${esc(ago(u.checkedAt))})` : ''}.</span></div>`
           : `<div class="note">${icon('info')}<span>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how}.` : 'This copy was built from source. To update it, build the image again from the new code.'}</span></div>`}
-      ${kv([['Running', running], u.enabled ? ['Newest', u.latest ? `<span class="mono"${latestTip(u.latest) ? ` title="${esc(latestTip(u.latest))}"` : ''}>${esc(latestText(u.latest))}</span>` : esc(u.error || 'not checked yet')] : null])}
-      ${u.enabled ? '<div><button class="btn" type="button" id="check">Check now</button></div>' : ''}<sentry-changelog></sentry-changelog></div>`;
+      ${comingHtml(u)}
+      ${kv([['Running', running], u.enabled ? ['Newest', u.latest ? `<span class="mono"${latestTip(u.latest) ? ` title="${esc(latestTip(u.latest))}"` : ''}>${esc(latestText(u.latest))}</span>` : u.error ? 'not known' : 'not checked yet'] : null])}
+      <div class="row">${u.enabled ? '<button class="btn" type="button" id="check">Check now</button>' : ''}<button class="btn" type="button" id="changelog">${icon('sparkle')}Changelog</button></div></div>`;
+    // every build's changes, any time (whatsnew.js)
+    el.querySelector('#changelog').addEventListener('click', () => import('../whatsnew.js').then((m) => m.openChangelog()).catch(fail));
     el.querySelector('#check')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
       try {
         const out = await api('/api/updates/check', { body: {} });

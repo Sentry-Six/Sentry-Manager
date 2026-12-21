@@ -720,6 +720,13 @@ impl CanLogs {
                 return Err(with_received(can_error(422, "bad_sidecar", "The sidecar is not JSON; it was discarded."), 0.0));
             }
         }
+        // on the disk before it gets its name: the bridge may delete its copy once this one counts
+        // as delivered, so a power cut must not leave an empty file here
+        if let Err(e) = fs::File::open(&part).and_then(|f| util::sync_file(&f)) {
+            let _ = fs::remove_file(&part);
+            let _ = fs::remove_file(&part_json);
+            return Err(with_received(io(e), 0.0));
+        }
         if replacing {
             if let Some(f) = self.before_swap.get() {
                 f();
@@ -739,6 +746,7 @@ impl CanLogs {
         } else {
             fs::rename(&part, file).map_err(io)?;
         }
+        util::sync_dir(file.parent().unwrap());
         let _ = fs::remove_file(&part_json);
         self.note_changed(&nm.vehicle_key, log_name);
         if replacing {

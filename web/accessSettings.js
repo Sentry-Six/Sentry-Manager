@@ -87,15 +87,18 @@ export function createAccessSettings(el, { cls = {}, h24 = null } = {}) {
   const check = (path, label, help, on) => `<label class="sx-check"><input type="checkbox" data-k="${path}"${on ? ' checked' : ''}><span>${label}${help ? `<small>${help}</small>` : ''}</span></label>`;
   const num = (path, label, value, min, max) => `<label class="sx-f">${label}<input class="${input}" type="number" inputmode="numeric" data-k="${path}" value="${esc(value)}" min="${min}" max="${max}" step="1" required></label>`;
 
+  const bansHtml = (v) => (v.bans.length
+    ? `<ul class="sx-bans">${v.bans.map((b) => `<li><div class="sx-grow"><b class="sx-mono">${esc(b.key)}</b><br>
+          <span class="sx-muted">banned ${esc(when(b.at, h24Now()))} for ${esc(left(b.until))} more (until ${esc(when(b.until, h24Now()))}) · ${esc(b.failures)} failed attempts, last: ${esc(b.reason)}${b.offences > 1 ? ` · ban ${esc(b.offences)} this week` : ''}</span></div>
+          <button type="button" class="${btn}" data-unban="${esc(b.key)}">Unban</button></li>`).join('')}</ul>`
+    : `<p class="sx-muted">No address is banned.${v.watching ? ` Failed attempts are being counted for ${v.watching} address${v.watching === 1 ? '' : 'es'}.` : ''}</p>`);
+  // only the ban list: the form around it may hold edits not saved yet
+  const drawBans = () => { $('[data-bans]').innerHTML = bansHtml(view); };
+
   function draw() {
     const v = view;
     const s = v.settings;
     const you = v.you;
-    const bans = v.bans.length
-      ? `<ul class="sx-bans">${v.bans.map((b) => `<li><div class="sx-grow"><b class="sx-mono">${esc(b.key)}</b><br>
-          <span class="sx-muted">banned ${esc(when(b.at, h24Now()))} for ${esc(left(b.until))} more (until ${esc(when(b.until, h24Now()))}) · ${esc(b.failures)} failed attempts, last: ${esc(b.reason)}${b.offences > 1 ? ` · ban ${esc(b.offences)} this week` : ''}</span></div>
-          <button type="button" class="${btn}" data-unban="${esc(b.key)}">Unban</button></li>`).join('')}</ul>`
-      : `<p class="sx-muted">No address is banned.${v.watching ? ` Failed attempts are being counted for ${v.watching} address${v.watching === 1 ? '' : 'es'}.` : ''}</p>`;
     el.innerHTML = `<div class="sentry-acc">
       <section aria-label="This device">
         <div class="sx-where">This device reaches the server from <b class="sx-mono">${esc(you.address)}</b> <span class="sx-tag ${you.home ? 'sx-home' : 'sx-out'}">${you.home ? 'home network' : 'outside the home network'}</span>
@@ -111,7 +114,7 @@ export function createAccessSettings(el, { cls = {}, h24 = null } = {}) {
         </div>
         ${check('bans.exemptHome', 'Never ban addresses on the home network', 'So you cannot lock yourself out at home.', s.bans.exemptHome)}
         <h3 style="margin-top:6px">Banned now</h3>
-        ${bans}
+        <div data-bans>${bansHtml(v)}</div>
       </section>
       <section aria-labelledby="sx-t"><h3 id="sx-t">Two-step sign-in rules</h3>
         ${check('twoFactor.outside', 'Require two-step sign-in for sign-ins from outside the home network', 'Accounts without it can then only sign in at home, where they are asked to set it up. Their devices already signed in from outside are signed out.', s.twoFactor.outside)}
@@ -119,8 +122,8 @@ export function createAccessSettings(el, { cls = {}, h24 = null } = {}) {
         <p class="sx-muted sx-small">${v.twoFactor.without.length ? `Accounts without two-step sign-in now: <b>${v.twoFactor.without.map(esc).join(', ')}</b>.` : 'Every account has two-step sign-in.'}</p>
       </section>
       <section aria-labelledby="sx-h"><h3 id="sx-h">Admin work only from the home network</h3>
-        ${check('homeOnly.adminChanges', 'Admin changes only from the home network', 'From outside, admins can look but not change anything. Turning this off also needs the home network.', s.homeOnly.adminChanges)}
-        ${check('homeOnly.adminPages', 'Settings and the other admin pages only from the home network', 'From outside, admins see footage only, not Settings.', s.homeOnly.adminPages)}
+        ${check('homeOnly.adminChanges', 'Admin changes only from the home network', 'From outside, admins can still look at everything except what the Encoder is doing, but every change that needs an admin (settings, vehicles and shares, accounts, deleting, the CAN Bridge\'s tokens, interfaces, updates) is refused with a message saying so. Turning this off again also needs the home network.', s.homeOnly.adminChanges)}
+        ${check('homeOnly.adminPages', 'Settings and the other admin pages only from the home network', 'From outside, admin accounts are watch-only: footage, the Viewer, maps, exports and starred moments, no Settings, logs or accounts.', s.homeOnly.adminPages)}
       </section>
       <section aria-labelledby="sx-n"><h3 id="sx-n">The home network</h3>
         <p class="sx-muted sx-small">Always counts: this server and the usual home addresses (10.x, 172.16–31.x, 192.168.x and their IPv6 equivalents).</p>
@@ -141,13 +144,13 @@ export function createAccessSettings(el, { cls = {}, h24 = null } = {}) {
     }
   }
 
+  // only what was changed here: another admin's (or tab's) change since is never undone
   function collect() {
-    const out = { bans: {}, twoFactor: {}, homeOnly: {}, home: {} };
+    const out = {};
     for (const x of el.querySelectorAll('[data-k]')) {
       const [part, k] = x.dataset.k.split('.');
-      if (x.type === 'checkbox') out[part][k] = x.checked;
-      else if (x.type === 'number') out[part][k] = Number(x.value);
-      else out[part][k] = x.value.split(/[\s,]+/).filter(Boolean);
+      const value = x.type === 'checkbox' ? x.checked : x.type === 'number' ? Number(x.value) : x.value.split(/[\s,]+/).filter(Boolean);
+      if (JSON.stringify(value) !== JSON.stringify(view.settings[part]?.[k])) out[part] = { ...out[part], [k]: value };
     }
     return out;
   }
@@ -169,7 +172,9 @@ export function createAccessSettings(el, { cls = {}, h24 = null } = {}) {
 
   async function save() {
     const settings = collect();
-    const out = await run(() => api('/api/security/access', { method: 'PUT', body: JSON.stringify({ settings }) }));
+    // (the list is sent whole: refused when it is not the one this page started from any more)
+    const was = settings.home?.extra ? { homeExtra: view.settings.home.extra } : undefined;
+    const out = await run(() => api('/api/security/access', { method: 'PUT', body: JSON.stringify({ settings, was }) }));
     if (out && alive) {
       view = out;
       draw();
@@ -184,7 +189,7 @@ export function createAccessSettings(el, { cls = {}, h24 = null } = {}) {
     if (un) {
       un.disabled = true;
       const out = await run(() => api('/api/security/unban', { method: 'POST', body: JSON.stringify({ address: un.dataset.unban }) }));
-      if (out && alive) { view = { ...view, bans: out.bans, watching: out.watching }; draw(); say(`${un.dataset.unban} can sign in again.`); }
+      if (out && alive) { view = { ...view, bans: out.bans, watching: out.watching }; drawBans(); say(`${un.dataset.unban} can sign in again.`); } else un.disabled = false;
     }
     if (t.closest('[data-cancel]')) { $('[data-confirm]').hidden = true; retry = null; }
   });

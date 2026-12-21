@@ -272,7 +272,7 @@ impl Owners {
         let replace = m.config().get("outputMode").and_then(Value::as_str) == Some("replace");
         let mut unsettled = !m.state().is_terminal() || non_empty(top.get("ownedPaths"));
         for it in m.items.iter() {
-            let v = it.value();
+            let v = &it.value();
             self.collect(v, &id);
             let state = ItemState::parse(v["state"].as_str().unwrap_or(""));
             let owns = non_empty(v.get("ownedPaths"));

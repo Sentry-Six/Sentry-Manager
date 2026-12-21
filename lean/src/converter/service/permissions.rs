@@ -7,11 +7,11 @@ use std::collections::HashSet;
 const FOLDER_RESCAN: std::time::Duration = std::time::Duration::from_secs(300);
 
 fn folder_wait(item: &Item) -> bool {
-    item.state() == ItemState::Skipped && item.str("resultCode") == Some("folder-not-writable")
+    item.state() == ItemState::Skipped && item.str("resultCode").as_deref() == Some("folder-not-writable")
 }
 
 fn retry_wait(item: &Item) -> bool {
-    folder_wait(item) || (item.state() == ItemState::Skipped && item.str("resultCode") == Some("clip-in-use"))
+    folder_wait(item) || (item.state() == ItemState::Skipped && item.str("resultCode").as_deref() == Some("clip-in-use"))
 }
 
 fn warning(report: &Report) -> Value {
@@ -55,7 +55,7 @@ impl Service {
         Ok(parts)
     }
 
-    pub(super) fn reserved_folder_paths(parts: &[FolderPart]) -> HashSet<&str> {
+    pub(super) fn reserved_folder_paths(parts: &[FolderPart]) -> HashSet<String> {
         parts.iter().flat_map(|p| &p.waits).filter_map(|i| i.str("relativePath")).collect()
     }
 
@@ -63,8 +63,8 @@ impl Service {
         for part in parts {
             let mut checks = FolderChecks::default();
             for item in &part.waits {
-                if self.can_release(&part.config, item.value(), &mut checks) {
-                    if ownership_of(item.value()).paths.is_empty() { return Ok(Some(part)); }
+                if self.can_release(&part.config, &item.value(), &mut checks) {
+                    if ownership_of(&item.value()).paths.is_empty() { return Ok(Some(part)); }
                     let rt = self.ensure_runtime(&part.id)?;
                     let cleaned = self.clean_folder_wait(&rt, item)?;
                     self.forget_finished(&rt);
@@ -107,7 +107,7 @@ impl Service {
         self.undiscovered_folder_work(&config, &known)
     }
 
-    fn undiscovered_folder_work(&self, config: &Value, known: &HashSet<&str>) -> SResult<Option<bool>> {
+    fn undiscovered_folder_work(&self, config: &Value, known: &HashSet<String>) -> SResult<Option<bool>> {
         folder_access::discovery_access(&folder_access::job_eligibility(config), |clip| {
             known.contains(clip.value["relativePath"].as_str().unwrap_or(""))
                 || self.0.o.skip_discovered.as_ref().is_some_and(|skip| skip(config, &clip.value))
@@ -166,7 +166,7 @@ impl Service {
     fn ready_folder_items(&self, rt: &Arc<Runtime>, m: &Manifest, checks: &mut FolderChecks, tried: &HashSet<String>) -> SResult<HashSet<String>> {
         let mut ready = HashSet::new();
         for item in m.items.iter().filter(|i| retry_wait(i) && !tried.contains(i.id())) {
-            if self.can_release(m.config(), item.value(), checks) && self.clean_folder_wait(rt, item)? {
+            if self.can_release(m.config(), &item.value(), checks) && self.clean_folder_wait(rt, item)? {
                 ready.insert(item.id().to_owned());
             }
         }
@@ -176,7 +176,7 @@ impl Service {
     // Permission can be lost after a proved share copy was prepared. Its
     // journal and snapshot remain authoritative until guarded cleanup succeeds.
     fn clean_folder_wait(&self, rt: &Arc<Runtime>, item: &Item) -> SResult<bool> {
-        let before = ownership_of(item.value());
+        let before = ownership_of(&item.value());
         if before.paths.is_empty() { return Ok(true); }
         let paths: Vec<_> = before.paths.values().filter_map(Value::as_str).collect();
         let _held = self.0.o.staging.hold(&paths);
@@ -208,7 +208,7 @@ impl Service {
         let report = folder_access::job_report(m.config(), false);
         let mut checks = FolderChecks::default();
         let runnable = !report.root_blocked && report.storage_refusal().is_none() &&
-            (m.items.iter().any(|i| (retry_wait(i) || i.state().is_in_flight()) && self.can_release(m.config(), i.value(), &mut checks))
+            (m.items.iter().any(|i| (retry_wait(i) || i.state().is_in_flight()) && self.can_release(m.config(), &i.value(), &mut checks))
                 || self.work_outside_page(m, &[]).ok().flatten() == Some(true));
         let block = if runnable { Value::Null } else { json!(&report) };
         let reason = if runnable { json!(FOLDER_WORK_READY) } else { Value::Null };
@@ -234,7 +234,7 @@ impl Service {
                 patch = patch.items(s.manifest.items.iter().map(|item| {
                     if retry_wait(item) && ready.contains(item.id()) {
                         queued.push(item.id().to_owned());
-                        ItemIn::Raw(merge(item.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None),
+                        ItemIn::Raw(merge(&item.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None),
                             ("resultCode", None), ("folderRetryPass", pass.clone())]))
                     } else { ItemIn::Trusted(item.clone()) }
                 }).collect());
@@ -260,7 +260,7 @@ impl Service {
             let remaining = m.items.iter().filter(|i| i.state().is_in_flight());
             let mut access = m.items.iter().any(|i| folder_wait(i)).then_some(false);
             for item in remaining {
-                let allowed = self.can_release(m.config(), item.value(), &mut checks);
+                let allowed = self.can_release(m.config(), &item.value(), &mut checks);
                 access = Some(allowed);
                 if allowed { break; }
             }
@@ -317,7 +317,7 @@ impl Service {
             // A final forward page still has an earlier wait page to revisit.
             // The ordinary next-part path handles scheduling and window rules.
             if (waiting || !parts.is_empty()) && m.str("moreAfter").is_none() {
-                let cursor = m.items.last().and_then(|i| i.str("relativePath")).or(m.config()["resumeAfter"].as_str());
+                let cursor = m.items.last().and_then(|i| i.str("relativePath")).or(m.config()["resumeAfter"].as_str().map(String::from));
                 if let Some(cursor) = cursor { patch = patch.set("moreAfter", json!(cursor)); }
             } else if !waiting && parts.is_empty() && m.str("moreAfter").is_some() && self.work_outside_page(m, &parts)? != Some(true) {
                 patch = patch.set("moreAfter", Value::Null);

@@ -44,6 +44,8 @@ pub struct ShareStatus {
     /// None: not known yet (Node's undefined/null)
     pub writable: Option<bool>,
     pub read_only: bool,
+    /// not writable only because the disk or share is full (or the account's quota used up)
+    pub full: bool,
     pub free_bytes: Option<f64>,
     pub total_bytes: Option<f64>,
     pub last_error: Option<String>,
@@ -303,6 +305,10 @@ pub trait OpsCtx: Send + Sync + 'static {
     /// TRUST_PROXY (core)
     fn trust_proxy(&self) -> bool {
         false
+    }
+    /// With TRUST_PROXY: a line for each entry of TRUSTED_PROXIES that could not be used (core)
+    fn proxies_left_out(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 

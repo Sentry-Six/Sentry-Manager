@@ -5,7 +5,6 @@ import { $, $$, esc, icon, api, state, loadVehicles, loadNotes, setVehicle, on, 
 import { createSky } from './sky.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
 
-import('/web/changelog.js').then(m => m.startChangelog()).catch(() => {});
 
 // Each page's code is fetched the first time it is opened (the first page needs
 // only its own). What its window shows before then (the title bar: title,
@@ -20,7 +19,7 @@ const PAGES = {
   encoder: { title: 'Encoder', kicker: 'Orbit', icon: 'orbit', load: () => import('./pages/encoder.js') },
   policies: { title: 'Policies', kicker: 'Retention', icon: 'shield', load: () => import('./pages/policies.js') },
   jobs: { title: 'Jobs', kicker: 'Timeline', icon: 'jobs', load: () => import('./pages/jobs.js') },
-  bin: { title: 'Recycle Bin', kicker: 'Footage', icon: 'trash', load: () => import('./pages/bin.js') },
+  bin: { title: 'Recycle Bin', kicker: 'Moved out of the way', icon: 'trash', load: () => import('./pages/bin.js') },
   alerts: { title: 'Notifications', kicker: 'Signals', icon: 'bell', load: () => import('./pages/alerts.js') },
   health: { title: 'Health', kicker: 'Vital signs', icon: 'check', load: () => import('./pages/health.js') },
   account: { title: 'Account', kicker: 'Keys', icon: 'key', load: () => import('./pages/account.js') },
@@ -138,6 +137,7 @@ async function refreshJobsBadge() {
 // ---------- windows ----------
 const stage = $('#stage');
 let active = null; // { route, ctl, win }
+let opening = null; // the page still loading its content (active is null until it is done)
 let pending = new Set();
 let seq = 0;
 
@@ -184,9 +184,10 @@ async function render() {
     } else old.remove();
   }
   pending = new Set();
+  opening = null;
   state.route = route;
   document.body.dataset.route = route;
-  document.title = `${page.title} · Sentry Six Manager`;
+  document.title = `${page.title} · Sentry Manager`;
   $('#where').textContent = page.title;
   markDock();
   skyFx.hold('video', false);
@@ -196,7 +197,7 @@ async function render() {
   win.setAttribute('aria-labelledby', `title-${route}`);
   win.innerHTML = page.chrome === false
     ? `<h1 class="sr-only" id="title-${route}">${esc(page.title)}</h1><div class="win-body"></div>`
-    : `<header class="win-head"><div class="win-titles"><p class="win-kicker">${icon(page.icon || 'sky')}<span>${esc(page.kicker || 'Sentry Six')}</span></p><h1 id="title-${route}">${esc(page.title)}</h1><p class="win-sub muted" data-sub></p></div><div class="win-actions" data-actions></div></header><div class="win-body"></div>`;
+    : `<header class="win-head"><div class="win-titles"><p class="win-kicker">${icon(page.icon || 'sky')}<span>${esc(page.kicker || 'Sentry Manager')}</span></p><h1 id="title-${route}">${esc(page.title)}</h1><p class="win-sub muted" data-sub></p></div><div class="win-actions" data-actions></div></header><div class="win-body"></div>`;
   stage.append(win);
   requestAnimationFrame(() => requestAnimationFrame(() => win.classList.remove('entering')));
   const ctx = {
@@ -223,6 +224,7 @@ async function render() {
   }
   let ctl = null;
   if (mod && my === seq) {
+    opening = mod;
     try {
       ctl = await mod.mount(ctx);
     } catch (err) {
@@ -235,6 +237,7 @@ async function render() {
     win.remove();
     return;
   }
+  opening = null;
   active = { route, ctl, win, page: mod || page };
 }
 
@@ -250,7 +253,8 @@ document.addEventListener('change', (e) => {
   }
 });
 on('vehicle', () => {
-  if (!active?.page?.vehicle) return;
+  // (a page still loading the other vehicle's footage starts again too)
+  if (!(active?.page || opening)?.vehicle) return;
   // a day or a recording of the other vehicle means nothing for this one
   if (parseHash().params.length) go(`#/${state.route}`);
   else render();
@@ -430,15 +434,17 @@ renderDock();
   await Promise.all([settings, loadVehicles().catch(() => {}), loadNotes().catch(() => {})]);
   tick();
   refreshJobsBadge();
-  render();
+  await render();
   connect();
+  // after an update, once: what changed since this account last looked (./whatsnew.js)
+  import('/web/changelog.js').then((m) => m.whatsNewOnce((builds) => import('./whatsnew.js').then((w) => w.showWhatsNew(builds)))).catch(() => {});
 })();
 
 // remembered between visits: nothing else to restore
 store.set('lastVisit', Date.now());
 
 // Footage thumbnails flip through their recording under the mouse (web/scrub.js)
-import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.frame-pic, .rec-pic')).catch(() => {});
+import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.frame-pic, .rec-pic, .dh-pic')).catch(() => {});
 // saved by converting, month by month, wherever a page puts a placeholder (web/savingsChart.js)
 import('/web/savingsChart.js').then((m) => m.watchSavingsCharts(document.body)).catch(() => {});
 // the hidden Nerd settings: tap Version seven times on the Settings page (web/nerd.js)

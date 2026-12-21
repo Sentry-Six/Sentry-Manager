@@ -148,20 +148,24 @@ pub fn is_local_network(ip: &str) -> bool {
     Matcher::of(&all).check(ip)
 }
 
-/// Which connections may tell us the client's address: TRUSTED_PROXIES, else the local network.
-pub fn proxy_matcher(list: Option<&str>) -> Result<Matcher, String> {
+/// Which connections may tell us the client's address: TRUSTED_PROXIES, else the local network;
+/// and a line for each entry left out (a bad one must not keep the server from starting). With
+/// no usable entry nobody is trusted: never the whole local network, which is more than was asked.
+pub fn proxy_matcher(list: Option<&str>) -> (Matcher, Vec<String>) {
     let entries: Vec<&str> = list.unwrap_or("").split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty()).collect();
     if entries.is_empty() {
         let mut all: Vec<(&str, u8)> = LOCAL_V4.to_vec();
         all.extend(LOCAL_V6);
-        return Ok(Matcher::of(&all));
+        return (Matcher::of(&all), Vec::new());
     }
-    let mut ranges = Vec::new();
+    let (mut ranges, mut left_out) = (Vec::new(), Vec::new());
     for e in entries {
-        let c = parse_cidr(e).ok_or_else(|| format!("TRUSTED_PROXIES: \"{e}\" is not an address or a range."))?;
-        ranges.extend(Range::new(&c.address, c.prefix));
+        match parse_cidr(e) {
+            Some(c) => ranges.extend(Range::new(&c.address, c.prefix)),
+            None => left_out.push(format!("TRUSTED_PROXIES: \"{e}\" is not an address or a range. It is left out.")),
+        }
     }
-    Ok(Matcher { ranges })
+    (Matcher { ranges }, left_out)
 }
 
 /// The home-network test for these settings ({ tailscale, extra }).
@@ -194,22 +198,29 @@ pub fn forwarded_hops(headers: &HeaderMap) -> Vec<String> {
 pub struct Proxy {
     pub trust_proxy: bool,
     pub trusted: Matcher,
+    /// An entry of TRUSTED_PROXIES was left out: an untrusted address may be the proxy it named.
+    pub left_out: bool,
 }
 
 /// The client's address for every decision (clientAddress.js clientAddress).
 pub fn client_address(socket: Option<&str>, headers: &HeaderMap, proxy: &Proxy) -> String {
     let Some(sock) = socket.and_then(normalize_ip) else { return "?".into() };
-    if !proxy.trust_proxy || !proxy.trusted.check(&sock) {
+    // the address of what may be the proxy left out is not its visitor's: never home
+    let maybe_left_out = |ip: &str| proxy.left_out && (is_local_network(ip) || Matcher::of(&TAILSCALE).check(ip));
+    if !proxy.trust_proxy {
         return sock;
     }
     let hops = forwarded_hops(headers);
+    if !proxy.trusted.check(&sock) {
+        return if !hops.is_empty() && maybe_left_out(&sock) { format!("unknown({sock})") } else { sock };
+    }
     for i in (0..hops.len()).rev() {
         let Some(ip) = normalize_ip(&hops[i]) else {
             let cleaned: String = hops[i].chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-')).take(40).collect();
             return format!("unknown({cleaned})");
         };
         if !proxy.trusted.check(&ip) {
-            return ip;
+            return if i > 0 && maybe_left_out(&ip) { format!("unknown({ip})") } else { ip };
         }
         if i == 0 {
             return ip;
@@ -296,8 +307,8 @@ mod tests {
 
     #[test]
     fn forwarded_only_from_a_trusted_proxy() {
-        let on = Proxy { trust_proxy: true, trusted: proxy_matcher(None).unwrap() };
-        let off = Proxy { trust_proxy: false, trusted: proxy_matcher(None).unwrap() };
+        let on = Proxy { trust_proxy: true, trusted: proxy_matcher(None).0, left_out: false };
+        let off = Proxy { trust_proxy: false, trusted: proxy_matcher(None).0, left_out: false };
         assert_eq!(client_address(Some("::ffff:10.0.0.2"), &h("192.168.1.5, 8.8.8.8"), &off), "10.0.0.2");
         assert_eq!(client_address(Some("10.0.0.2"), &h("192.168.1.5, 8.8.8.8"), &on), "8.8.8.8");
         // the client wrote a home address to the left: ignored
@@ -305,7 +316,52 @@ mod tests {
         assert_eq!(client_address(Some("8.8.4.4"), &h("192.168.1.5"), &on), "8.8.4.4");
         assert_eq!(client_address(Some("10.0.0.2"), &h("bad<x>, 10.0.0.3"), &on), "unknown(badx)");
         assert_eq!(client_address(None, &HeaderMap::new(), &on), "?");
-        assert!(proxy_matcher(Some("nope")).is_err());
+    }
+
+    #[test]
+    fn a_bad_trusted_proxy_is_left_out_and_never_trusts_more() {
+        let (m, left_out) = proxy_matcher(Some("traefik, 10.0.0.2"));
+        assert_eq!(left_out, ["TRUSTED_PROXIES: \"traefik\" is not an address or a range. It is left out."]);
+        assert!(m.check("10.0.0.2") && !m.check("10.0.0.3") && !m.check("192.168.1.5"));
+        let (m, left_out) = proxy_matcher(Some("traefik"));
+        assert_eq!(left_out.len(), 1);
+        assert!(!m.check("192.168.1.5") && !m.check("127.0.0.1"), "nobody, not the whole local network");
+        assert!(proxy_matcher(Some(" ")).0.check("192.168.1.5") && proxy_matcher(None).1.is_empty(), "not set: the local network");
+        // the server opens with one, whether proxies are trusted or not
+        for trust in ["true", "false"] {
+            let dir = std::env::temp_dir().join(format!("lean-proxies-{trust}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let env = [("DATA_PATH", dir.to_string_lossy().into_owned()), ("TLS_MODE", "off".into()), ("TRUST_PROXY", trust.into()), ("TRUSTED_PROXIES", "traefik".into())];
+            let config = crate::core::Config::from_map(env.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+            let st = crate::core::AppState::open_with(config, crate::core::log::Logger::with("error", 100, true, None, 1)).map_err(|e| format!("did not open: {e}")).unwrap();
+            assert!(!st.proxy.trusted.check("192.168.1.5"));
+            assert!(st.proxy.left_out);
+            drop(st);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn visitors_through_a_proxy_that_was_left_out_are_not_at_home() {
+        let home = home_matcher(true, &[]);
+        let of = |list: &str| {
+            let (trusted, left_out) = proxy_matcher(Some(list));
+            Proxy { trust_proxy: true, trusted, left_out: !left_out.is_empty() }
+        };
+        let p = of("traefik");
+        for sock in ["172.18.0.2", "100.101.1.1"] {
+            let a = client_address(Some(sock), &h("8.8.8.8"), &p);
+            assert_eq!(a, format!("unknown({sock})"));
+            assert!(!home.check(&a));
+        }
+        assert_eq!(client_address(Some("172.18.0.2"), &HeaderMap::new(), &p), "172.18.0.2", "no proxy in between");
+        assert_eq!(client_address(Some("8.8.4.4"), &h("192.168.1.5"), &p), "8.8.4.4");
+        // behind a proxy that is trusted
+        let p = of("10.0.0.2, traefik");
+        assert_eq!(client_address(Some("10.0.0.2"), &h("8.8.8.8, 172.18.0.2"), &p), "unknown(172.18.0.2)");
+        assert_eq!(client_address(Some("10.0.0.2"), &h("192.168.1.5"), &p), "192.168.1.5");
+        let all = of("10.0.0.2");
+        assert_eq!(client_address(Some("10.0.0.3"), &h("8.8.8.8"), &all), "10.0.0.3", "none left out: as set");
     }
 
     /// test/clientAddress.test.js, case for case
@@ -325,8 +381,8 @@ mod tests {
         for ip in ["100.64.0.1", "100.100.100.100", "172.32.0.1", "8.8.8.8", "203.0.113.9", "2001:db8::1", "2600::1", "junk"] {
             assert!(!is_local_network(ip), "{ip}");
         }
-        let plain = Proxy { trust_proxy: false, trusted: proxy_matcher(None).unwrap() };
-        let proxied = Proxy { trust_proxy: true, trusted: proxy_matcher(None).unwrap() };
+        let plain = Proxy { trust_proxy: false, trusted: proxy_matcher(None).0, left_out: false };
+        let proxied = Proxy { trust_proxy: true, trusted: proxy_matcher(None).0, left_out: false };
         let ca = |from: &str, xff: Option<&str>, p: &Proxy| client_address(Some(from), &xff.map(h).unwrap_or_default(), p);
         assert_eq!(ca("203.0.113.9", Some("192.168.1.5"), &plain), "203.0.113.9");
         assert_eq!(ca("::ffff:198.51.100.7", Some("127.0.0.1"), &plain), "198.51.100.7");
@@ -351,12 +407,12 @@ mod tests {
         assert!(!home_matcher(false, &[]).check(&odd));
         assert!(from_trusted_proxy(Some("172.17.0.1"), &proxied));
         assert!(!from_trusted_proxy(Some("172.17.0.1"), &plain));
-        let o = Proxy { trust_proxy: true, trusted: proxy_matcher(Some("10.0.0.2, 100.64.0.0/10")).unwrap() };
+        let o = Proxy { trust_proxy: true, trusted: proxy_matcher(Some("10.0.0.2, 100.64.0.0/10")).0, left_out: false };
         assert_eq!(ca("10.0.0.2", Some("203.0.113.9"), &o), "203.0.113.9");
         assert_eq!(ca("100.101.1.1", Some("203.0.113.9"), &o), "203.0.113.9");
         assert_eq!(ca("127.0.0.1", Some("192.168.1.5"), &o), "127.0.0.1");
         assert_eq!(ca("10.0.0.3", Some("8.8.8.8"), &o), "10.0.0.3");
-        assert!(proxy_matcher(Some("nonsense")).unwrap_err().contains("TRUSTED_PROXIES"));
+        assert!(proxy_matcher(Some("nonsense")).1[0].contains("TRUSTED_PROXIES"));
         let home = home_matcher(false, &[]);
         assert!(home.check("192.168.1.5") && home.check("::ffff:10.1.1.1") && !home.check("100.101.1.1") && !home.check("203.0.113.9"));
         let ts = home_matcher(true, &[]);

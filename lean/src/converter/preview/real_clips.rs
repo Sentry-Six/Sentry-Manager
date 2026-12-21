@@ -53,7 +53,7 @@ fn whole_clip(case: &Value, source: &Path, profile: &str, work: &Path, cancel: &
     report("TIMING", case, json!({"sourceSamples":timeline.samples.len(), "timeScale":timeline.timescale,
         "lastDurationUs":timeline.samples.last().map(|s| s.duration_us)}));
     let target = work.join(format!("{profile}.mp4"));
-    let args = EncodeRequest { source:src, target:target.to_str().ok_or("INVALID_TARGET_PATH")?, codec:&plan.codec, encoder:&plan.selected,
+    let args = EncodeRequest { drop_frames: &[], ticket: None, source:src, target:target.to_str().ok_or("INVALID_TARGET_PATH")?, codec:&plan.codec, encoder:&plan.selected,
         bitrate:plan.bitrate, quality:plan.quality.as_deref(), duration_us:plan.duration_us, window:None,
         hold_frames:plan.hold_frames, smallest:plan.smallest, keep_order:plan.keep_order, decode:None, lane_id:None }
         .local_args().map_err(err)?;

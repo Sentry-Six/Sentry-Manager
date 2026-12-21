@@ -75,6 +75,8 @@ fn secret_text() -> &'static [(Regex, &'static str)] {
                 re(&format!(r#"(?i){b}([A-Za-z_]*(?:password|passwd|pwd|passphrase|pass|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|link[_-]?key|psk|cookie|session|sid|auth)[A-Za-z_]*)(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&)}}\]]+)"#)),
                 "${1}${2}[removed]",
             ),
+            // (a name typed wrong at sign-in can be a password typed in the wrong field)
+            (re(r#"(Sign-in failed for ")[^\r\n]*(" from )"#), "${1}[removed]${2}"),
         ]
     })
 }
@@ -125,6 +127,8 @@ lazy!(local_host, r"(?i)(?-u:\b)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?
 lazy!(unc, r#"(?<![A-Za-z0-9+.-]:)(?://|\\\\)[A-Za-z0-9._-]+(?:[/\\][^\s"'<>,;)]*)?"#);
 lazy!(url_host, r"(?i)(?-u:\b)([a-z][a-z0-9+.-]*://)(\[[0-9a-f:.]+\]|[A-Za-z0-9.-]+)");
 
+lazy!(account_name, r#"(?i)(?-u:\b)(account ")[^"\r\n]*""#);
+
 fn escape_re(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -161,7 +165,8 @@ impl Anonymizer {
     }
 
     pub fn text(&self, text: &str) -> String {
-        let mut t = text.to_string();
+        // (an account removed since is in no list of names)
+        let mut t = account_name().replace_all(text, "${1}ANON\"").into_owned();
         if let Some(k) = &self.known {
             t = k.replace_all(&t, ANON).into_owned();
         }
@@ -243,6 +248,37 @@ pub fn clean_report(v: &Value, anonymous: bool, identifiers: &[String]) -> Value
     } else {
         clean
     }
+}
+
+/// A log line of the converter ("... [converter] ...") without the folders someone named: those in
+/// the clip paths it quotes, as in the support bundle's list of clips, and a conversion's folder
+/// that is no vehicle's any more. Any other line as it is.
+pub fn converter_folders(line: &str) -> String {
+    static QUOTED: OnceLock<regex::Regex> = OnceLock::new();
+    static FOLDER: OnceLock<regex::Regex> = OnceLock::new();
+    if !line.contains(" [converter] ") {
+        return line.to_string();
+    }
+    // (text cut off has no closing quote)
+    let quoted = QUOTED.get_or_init(|| regex::Regex::new(r#""((?:[^"\\]|\\.)*)("|$)"#).unwrap());
+    let folder = FOLDER.get_or_init(|| regex::Regex::new(r"(onversion of )/.*?( \(job )").unwrap());
+    let out = quoted.replace_all(line, |c: &regex::Captures| {
+        let text = &c[1];
+        // (a frame rate, 30000/1001, is no path)
+        if !text.contains('/') || text.chars().all(|x| x.is_ascii_digit() || x == '/') {
+            return c[0].to_string();
+        }
+        let name = text.rsplit('/').next().unwrap_or("").to_lowercase();
+        let file = [".mp4", ".mov", ".mkv", ".json", ".png", ".jpg", ".partial"].iter().any(|x| name.contains(x));
+        // (placeholders of a folder known already stay)
+        let (known, rest) = match text.split_once('/') {
+            Some((k, r)) if k == ANON || (k.starts_with('<') && k.ends_with('>')) => (format!("{k}/"), r),
+            _ => (String::new(), text),
+        };
+        let path = if file { rest.to_string() } else { format!("{rest}/") };
+        format!("\"{known}{}{}", super::super::routes::bundle_clip(&path), &c[2])
+    });
+    folder.replace_all(&out, "${1}<folder>${2}").into_owned()
 }
 
 #[cfg(test)]
@@ -373,6 +409,26 @@ mod tests {
         let v = json!({ "hostname": "tower", "password": "x", "log": "login from 10.0.0.9 token=abc" });
         assert_eq!(clean_report(&v, false, &[]), json!({ "hostname": "tower", "password": REMOVED, "log": "login from 10.0.0.9 token=[removed]" }));
         assert_eq!(clean_report(&v, true, &[]), json!({ "hostname": ANON, "password": REMOVED, "log": "login from ANON token=[removed]" }));
+    }
+
+    #[test]
+    fn names_of_removed_accounts_and_mistyped_sign_ins_are_left_out() {
+        let v = json!({ "logs": ["Account \"kevin.smith\" removed: bob from 10.0.0.2", "Sign-in failed for \"hunt\"er2\" from 10.0.0.2"] });
+        assert_eq!(clean_report(&v, true, &ids(&["bob"]))["logs"], json!(["Account \"ANON\" removed: ANON from ANON", "Sign-in failed for \"[removed]\" from ANON"]));
+        assert_eq!(clean_report(&v, false, &[])["logs"], json!(["Account \"kevin.smith\" removed: bob from 10.0.0.2", "Sign-in failed for \"[removed]\" from 10.0.0.2"]), "what was typed can be a password");
+    }
+
+    #[test]
+    fn folders_someone_named_are_not_in_the_converters_lines() {
+        let line = |m: &str| converter_folders(&format!("2026-11-11T00:00:00.000Z WARN [converter] {m}")).split_once("[converter] ").unwrap().1.to_string();
+        assert_eq!(line(r#"Verification failed: "SavedClips/Trip to Anna/2026-11-01_10-00-00-front.mp4" profile-size {"rate":"30000/1001"}"#), r#"Verification failed: "SavedClips/<folder>/2026-11-01_10-00-00-front.mp4" profile-size {"rate":"30000/1001"}"#);
+        assert_eq!(line(r#""<footage-1>/Anna" may not be read"#), r#""<footage-1>/<folder>/" may not be read"#);
+        assert_eq!(line(r#"BACKUP cleanup: kept "BACKUP-a.mp4" in "SentryClips/2026-08-30_20-53-04/": why"#), r#"BACKUP cleanup: kept "BACKUP-a.mp4" in "SentryClips/2026-08-30_20-53-04/": why"#);
+        assert!(!line(r#"Verification failed: "a.mp4" x {"error":"/footage/Anna/cut o"#).contains("Anna"), "cut off inside a path");
+        assert_eq!(line("The conversion of /footage/Anna's car/TeslaCam (job 1) paused: someone paused it"), "The conversion of <folder> (job 1) paused: someone paused it");
+        assert_eq!(line("The conversion of <footage-1>/TeslaCam (job 1) goes on: its hours began"), "The conversion of <footage-1>/TeslaCam (job 1) goes on: its hours began");
+        let other = r#"2026-11-11T00:00:00.000Z WARN [server] "My folder/x.mp4""#;
+        assert_eq!(converter_folders(other), other);
     }
 
     #[test]

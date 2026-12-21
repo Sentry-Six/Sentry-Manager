@@ -153,13 +153,25 @@ pub fn judge_frames(source: &[u8], candidate: &[u8], o: Shifts) -> Value {
     json!({ "ok": mean >= PICTURE_MEAN && low >= PICTURE_LOW, "mean": super::jnum(round3(mean)), "low": super::jnum(round3(low)), "frames": scores.len(), "shift": best.0 })
 }
 
-/// What a decode is asked for: { width, height, signal, start, length }.
+/// What a decode is asked for: { width, height, signal, start, length }, and a CPU decode's
+/// `-threads` (None: ffmpeg's own count). The frames are the same at any thread count.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DecodeOptions {
     pub width: usize,
     pub height: usize,
     pub start: Option<f64>,
     pub length: Option<f64>,
+    pub threads: Option<usize>,
+}
+
+/// The decoder threads of each of the six window decodes that run at once (three windows,
+/// both files): a third of the usable CPUs plus one, at least 2, so the candidate's three
+/// longer windows alone still keep every CPU busy once the source's shorter ones are done,
+/// where ffmpeg's own count would start one more than all of them in each (30 frame threads
+/// on 4 CPUs, each holding its own frames). 3 on 4 CPUs: as fast as ffmpeg's own count
+/// (2 was a few percent slower). None when the CPUs are unknown (ffmpeg's own count).
+pub fn window_threads(usable_cpus: usize) -> Option<usize> {
+    (usable_cpus > 0).then(|| (usable_cpus.div_ceil(SAMPLE_COUNT) + 1).clamp(2, 16))
 }
 
 /// decode(file, options) -> grey frames, or the error's code / message.
@@ -180,14 +192,15 @@ pub fn unpredictable_fraction() -> f64 {
 /// comparePictures({ source, candidate, signal, decode, durationSeconds, random })
 pub fn compare_pictures(source: &Path, candidate: &Path, signal: &Cancel, decode: &Decode, duration_seconds: Option<f64>, random: &mut dyn FnMut() -> f64) -> Value {
     if let Some(d) = duration_seconds.filter(|d| d.is_finite() && *d >= SAMPLE_MIN_SECONDS) {
+        let threads = window_threads(crate::converter::planner::usable_cpus(&|p: &str| std::fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()));
         let span = d - SAMPLE_SECONDS - 2.0 * SAMPLE_EDGE_SECONDS;
         let starts: Vec<f64> = (0..SAMPLE_COUNT).map(|n| js_round((SAMPLE_EDGE_SECONDS + ((n as f64 + random()) / SAMPLE_COUNT as f64) * span) * 100.0) / 100.0).collect();
         let results: Vec<Result<Value, String>> = std::thread::scope(|s| {
             let hs: Vec<_> = starts.iter().map(|&start| s.spawn(move || {
                 let from = (start - SAMPLE_MARGIN_SECONDS).max(0.0);
                 let (a, b) = std::thread::scope(|t| {
-                    let ha = t.spawn(|| decode(source, DecodeOptions { width: W, height: H, start: Some(start), length: Some(SAMPLE_SECONDS) }, signal));
-                    let hb = t.spawn(|| decode(candidate, DecodeOptions { width: W, height: H, start: Some(from), length: Some(SAMPLE_SECONDS + (start - from) + SAMPLE_MARGIN_SECONDS) }, signal));
+                    let ha = t.spawn(|| decode(source, DecodeOptions { width: W, height: H, start: Some(start), length: Some(SAMPLE_SECONDS), threads }, signal));
+                    let hb = t.spawn(|| decode(candidate, DecodeOptions { width: W, height: H, start: Some(from), length: Some(SAMPLE_SECONDS + (start - from) + SAMPLE_MARGIN_SECONDS), threads }, signal));
                     (ha.join().unwrap(), hb.join().unwrap())
                 });
                 let (a, b) = (a?, b?);
@@ -223,9 +236,10 @@ pub fn compare_pictures(source: &Path, candidate: &Path, signal: &Cancel, decode
         m.insert("sampled".into(), json!(ok.len()));
         return Value::Object(m);
     }
+    let threads = crate::converter::planner::decode_threads_here();
     let (a, b) = std::thread::scope(|t| {
-        let ha = t.spawn(|| decode(source, DecodeOptions { width: W, height: H, ..Default::default() }, signal));
-        let hb = t.spawn(|| decode(candidate, DecodeOptions { width: W, height: H, ..Default::default() }, signal));
+        let ha = t.spawn(|| decode(source, DecodeOptions { width: W, height: H, threads, ..Default::default() }, signal));
+        let hb = t.spawn(|| decode(candidate, DecodeOptions { width: W, height: H, threads, ..Default::default() }, signal));
         (ha.join().unwrap(), hb.join().unwrap())
     });
     match (a, b) {
@@ -305,6 +319,9 @@ pub fn decode_args(file: &Path, o: DecodeOptions, hw: &[String]) -> Vec<String> 
     }
     if let Some(l) = o.length.filter(|l| l.is_finite() && *l > 0.0) {
         a.extend(["-t".to_string(), crate::ops::js::to_fixed(l, 3)]);
+    }
+    if let Some(t) = o.threads.filter(|_| hw.is_empty()) {
+        a.extend(["-threads".to_string(), t.to_string()]);
     }
     a.extend(["-i".to_string(), file.to_string_lossy().into_owned()]);
     a.extend(["-vf".to_string(), format!("scale={}:{}:flags=area,format=gray", o.width, o.height), "-frames:v".to_string(), MAX_FRAMES.to_string(), "-f".to_string(), "rawvideo".to_string(), "-".to_string()]);

@@ -244,7 +244,7 @@ fn rb51c_shfs_rb51d_event_check_counts_a_member_put_back_out_of_order() {
     let rec = &inv.recordings[0];
     let anchor = journal::Root::open(&c.app.vehicle("car").unwrap()).unwrap();
     let id = item_id();
-    let mut files = plan_recording(&anchor.path, &anchor.store, &id, rec, &inv).unwrap();
+    let mut files = plan_recording(&anchor.path, &anchor.store, &id, rec, &inv, None).unwrap();
     let private = PrivateItem::prepare(&anchor.path, &id).unwrap();
     for file in &mut files[..2] {
         move_member(&anchor.path, file, private.as_ref()).unwrap();

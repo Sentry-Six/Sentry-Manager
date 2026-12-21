@@ -38,6 +38,9 @@ impl Ctx for CoreViewer {
         let v = self.srv()?.app().vehicle(id)?;
         Some(VehicleRef { id: v.id, name: v.name, timezone: v.timezone, root: v.root })
     }
+    fn share_healthy(&self, id: &str) -> bool {
+        self.srv().is_none_or(|s| s.app().vehicles.share(id).is_none_or(|sh| sh.is_healthy()))
+    }
     fn studio_root(&self, id: &str) -> Option<PathBuf> {
         let s = self.srv()?;
         let app = s.app();
@@ -195,12 +198,14 @@ pub fn scrub(srv: &Arc<Server>, c: &CoreCtx) -> crate::core::http::Res {
 /// in Node's order: the path confined to `allowed` (the vehicles' folders and the output
 /// folders, the deny list, never the bin), the vehicle it is in, a scan when there is none
 /// yet, the recordings in that folder or below, then the bin's own checks (the share
-/// writable, protected, in a conversion's hands).
+/// writable, protected, in a conversion's hands). `day` in the body keeps it to that day's
+/// recordings: the car writes RecentClips flat, every day in one folder (see `to_trash`).
 pub fn trash_folder(srv: &Arc<Server>, c: &mut CoreCtx) -> Result<Reply, HttpError> {
     let Some(viewer) = srv.viewer().cloned() else { return Err(HttpError::not_found()) };
     let body = c.body.clone().unwrap_or(Value::Null);
     let guard = crate::viewer::studio::allowed(viewer.ctx.as_ref());
     let real = crate::viewer::studio::confined(&guard, &body).map_err(|(s, m)| HttpError::new(s, m))?;
+    let day = wanted_day(&body).map_err(|m| HttpError::new(400, m))?;
     let app = srv.app().clone();
     // vehicleForReal: the share's real folder first, then the one it is named by
     let found = crate::footage::vehicles::vehicle_in(app.vehicles.list(), &real);
@@ -211,14 +216,12 @@ pub fn trash_folder(srv: &Arc<Server>, c: &mut CoreCtx) -> Result<Reply, HttpErr
         app.scan_now(&v.id, false).map_err(fail)?;
     }
     let rel = real.strip_prefix(&root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
-    let below = format!("{rel}/");
-    let ids: Vec<String> = app
-        .state_of(&v.id)
-        .map(|s| s.recordings.iter().filter(|x| x.folder == rel || x.folder.starts_with(&below)).map(|x| x.id.clone()).collect())
-        .unwrap_or_default();
-    if ids.is_empty() {
-        return Ok(Reply::json(serde_json::json!({ "success": false, "error": "Nothing to move to the Recycle Bin in that folder." })));
-    }
+    let found = app.state_of(&v.id).map_or_else(|| Ok(Vec::new()), |s| to_trash(&s.recordings, &rel, day.as_deref()));
+    let ids = match found {
+        Ok(ids) if ids.is_empty() => return Ok(Reply::json(serde_json::json!({ "success": false, "error": "Nothing to move to the Recycle Bin in that folder." }))),
+        Ok(ids) => ids,
+        Err(why) => return Ok(Reply::json(serde_json::json!({ "success": false, "error": why }))),
+    };
     let out = crate::footage::bin::trash(&app, &v.id, &ids, "manual").map_err(fail)?;
     srv.state.announce("inventory");
     srv.state.announce("bin");
@@ -229,4 +232,111 @@ pub fn trash_folder(srv: &Arc<Server>, c: &mut CoreCtx) -> Result<Reply, HttpErr
     result["success"] = serde_json::json!(!out.moved.is_empty() && out.skipped.is_empty() && out.partial.is_empty() && out.stopped.is_none());
     if result["success"] != true { result["error"] = result["summary"].clone(); }
     Ok(Reply::json(result))
+}
+
+/// The body's `day`: none when it is left out. Anything else that is not a day is refused,
+/// never read as "every day".
+fn wanted_day(body: &Value) -> Result<Option<String>, &'static str> {
+    match body.get("day") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(d)) if d.len() == 10 && d.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }) => Ok(Some(d.clone())),
+        Some(_) => Err("That is not a day."),
+    }
+}
+
+/// The recordings a delete of the folder `rel` moves: those in it or below it. With a day,
+/// only the ones wholly of that day, so a drive that runs past midnight stays. Without one,
+/// a folder that holds RecentClips of several days is refused: the trash icon is one day's,
+/// and a page from before the day was sent would move them all.
+fn to_trash(recordings: &[Recording], rel: &str, day: Option<&str>) -> Result<Vec<String>, &'static str> {
+    let below = format!("{rel}/");
+    let inside: Vec<&Recording> = recordings.iter().filter(|x| x.folder == rel || x.folder.starts_with(&below)).collect();
+    let Some(day) = day else {
+        // (a folder inside RecentClips is one day's own)
+        let in_recent = rel.rsplit('/').skip(1).any(|p| p.eq_ignore_ascii_case("RecentClips"));
+        let days: HashSet<&str> = inside.iter().filter(|x| x.typ == "RecentClips").flat_map(|x| [x.day.as_str(), x.last_day.as_str()]).collect();
+        if !in_recent && days.len() > 1 {
+            return Err("That folder holds RecentClips of more than one day. Reload the page and delete the day again.");
+        }
+        return Ok(inside.iter().map(|x| x.id.clone()).collect());
+    };
+    let of_day: Vec<String> = inside.iter().filter(|x| x.day == day && x.last_day == day).map(|x| x.id.clone()).collect();
+    if of_day.is_empty() && inside.iter().any(|x| x.day == day || x.last_day == day) {
+        return Err("The only recording of that day runs past midnight into another day. Delete it on the Footage page.");
+    }
+    Ok(of_day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{to_trash, wanted_day};
+    use crate::inventory::{build_recordings, Recording};
+    use crate::scanner::{FileEntry, FileList};
+    use serde_json::json;
+
+    fn recordings(rels: &[&str]) -> Vec<Recording> {
+        let files: Vec<FileEntry> = rels
+            .iter()
+            .map(|rel| {
+                let c = crate::footage::classify(rel).unwrap();
+                FileEntry { identity: None, rel: (*rel).into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2025-03-01".into(), camera: c.camera, event_id: c.event_id }
+            })
+            .collect();
+        build_recordings(&std::sync::Arc::new(FileList::from(files)), "car")
+    }
+
+    /// the start of each recording with one of these ids, oldest first
+    fn starts(recs: &[Recording], ids: &[String]) -> Vec<String> {
+        let mut v: Vec<String> = recs.iter().filter(|r| ids.contains(&r.id)).filter_map(|r| r.start_key.clone()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_day_of_a_flat_recent_clips_takes_only_that_day() {
+        let recs = recordings(&[
+            "TeslaCam/RecentClips/2025-03-01_08-00-00-front.mp4",
+            "TeslaCam/RecentClips/2025-03-01_12-00-00-front.mp4",
+            "TeslaCam/RecentClips/2025-03-01_23-59-00-front.mp4",
+            "TeslaCam/RecentClips/2025-03-02_00-00-00-front.mp4",
+            "TeslaCam/RecentClips/2025-03-02_09-00-00-front.mp4",
+            "TeslaCam/SavedClips/2025-03-01_08-05-00/2025-03-01_08-00-00-front.mp4",
+        ]);
+        let flat = "TeslaCam/RecentClips";
+        let one = to_trash(&recs, flat, Some("2025-03-01")).unwrap();
+        assert_eq!(starts(&recs, &one), ["2025-03-01_08-00-00", "2025-03-01_12-00-00"], "not the drive past midnight, the next day or the event");
+        let two = to_trash(&recs, flat, Some("2025-03-02")).unwrap();
+        assert_eq!(starts(&recs, &two), ["2025-03-02_09-00-00"]);
+        assert!(to_trash(&recs, flat, Some("2025-03-05")).unwrap().is_empty());
+        // a page that sends no day moves nothing, nor does the folder above
+        assert!(to_trash(&recs, flat, None).is_err());
+        assert!(to_trash(&recs, "TeslaCam", None).is_err());
+        // an event's folder needs no day
+        assert_eq!(to_trash(&recs, "TeslaCam/SavedClips/2025-03-01_08-05-00", None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_of_one_day_works_without_the_day() {
+        let recs = recordings(&["TeslaCam/RecentClips/2025-03-01/2025-03-01_08-00-00-front.mp4", "TeslaCam/RecentClips/2025-03-02/2025-03-02_08-00-00-front.mp4"]);
+        let ids = to_trash(&recs, "TeslaCam/RecentClips/2025-03-01", None).unwrap();
+        assert_eq!(starts(&recs, &ids), ["2025-03-01_08-00-00"]);
+        let one_day = recordings(&["TeslaCam/RecentClips/2025-03-01_08-00-00-front.mp4"]);
+        assert_eq!(to_trash(&one_day, "TeslaCam/RecentClips", None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_day_with_only_a_drive_past_midnight_says_so() {
+        let recs = recordings(&["TeslaCam/RecentClips/2025-03-01_23-59-00-front.mp4", "TeslaCam/RecentClips/2025-03-02_00-00-00-front.mp4"]);
+        assert!(to_trash(&recs, "TeslaCam/RecentClips", Some("2025-03-01")).unwrap_err().contains("past midnight"));
+    }
+
+    #[test]
+    fn a_day_that_is_none_is_refused_not_ignored() {
+        assert_eq!(wanted_day(&json!({ "path": "/x" })), Ok(None));
+        assert_eq!(wanted_day(&json!({ "day": null })), Ok(None));
+        assert_eq!(wanted_day(&json!({ "day": "2025-03-01" })), Ok(Some("2025-03-01".into())));
+        for bad in [json!("Unknown"), json!(""), json!("2025/03/01"), json!(5)] {
+            assert!(wanted_day(&json!({ "day": bad })).is_err());
+        }
+    }
 }

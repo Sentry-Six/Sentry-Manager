@@ -26,7 +26,7 @@ export default {
     const [asked, ...rest] = String(opts.sub || '').split('/');
     const tab = pickSubTab('sentry-drives-tab', DRIVES_TABS.map(([k]) => k), asked);
     const [, label, mod] = DRIVES_TABS.find(([k]) => k === tab);
-    document.title = `${tab === 'trips' ? 'Drives' : `${label} · Drives`} · Horizon · Sentry Six Manager`;
+    document.title = `${tab === 'trips' ? 'Drives' : `${label} · Drives`} · Horizon · Sentry Manager`;
     // (the sub-page's box is display: contents, as .page, so its panels sit in the view's grid)
     el.innerHTML = `${subTabsHtml(DRIVES_TABS, tab, { href: (k) => `#/drives/${k}`, label: 'Drives sections', cls: 'segs' })}<div class="page" data-subview></div>`;
     const m = await mod.mount(el.querySelector('[data-subview]'), { ...opts, sub: rest.join('/') });

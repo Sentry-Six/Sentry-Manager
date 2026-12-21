@@ -47,7 +47,8 @@ so you don't need Glances or another tool:
 **Saved by converting**, on every main page with each car: the space
 conversions won back in each of the last 12 months, as bars, with this
 month's and the total. Savings from before this chart are put in the month
-their conversion finished (from the job history).
+their conversion finished (from the job history). After a vehicle's total was
+started over, the months count from then too.
 
 It only measures while a page shows it or a conversion runs (and reads the
 network's byte counters once a day, so the data used lands on the right
@@ -80,12 +81,25 @@ header). For the whole day:
 - **Delete this day** and **Delete through this date** (that day and every
   older one) move its recordings to the Recycle Bin. You see how many and
   how big first; protected recordings stay, and nothing is deleted for good
-  until you empty the Recycle Bin.
+  until you empty the Recycle Bin, or until a cleanup policy that empties it
+  after some days does. A drive that runs past midnight is listed under the
+  day it began: when it has minutes of the day you delete, the question has a
+  box for them, with how many there are. Ticked, only those minutes move; the
+  rest of the drive stays where it is.
+
+The **Protected** filter shows only protected recordings, or only those
+*without a star*: protected by hand, or by a star that is no longer there.
+Which of the two it was cannot be told, so they stay protected until you
+unprotect them.
 
 Open a day to see its recordings: play one, show its files, protect it, or
 move it to the Recycle Bin. A day stays open until you close it, and picking
-a date in the filter opens that day. The checkbox on a day selects all of
-its recordings.
+a date in the filter opens that day. The checkbox on a day selects its
+recordings, except one that runs on into the next day (you are told): select
+that one itself to take all of it.
+
+When a drive the footage was on is not mounted, the page says so, and **This
+drive is gone for good** (in every interface) stops the list waiting for it.
 
 Moving the mouse across a recording's or day's picture flips through it,
 start to end, from the Viewer's timeline previews (made the first time a
@@ -136,7 +150,8 @@ rest, so a clip the Encoder skipped or could not convert is easy to find.
   even a *Show car data* button). Every interface's own telemetry and
   on-video overlay stay.
 - **Find clips at a place** (the pin on the map, every interface pack):
-  tap a spot and every clip recorded within 150 m of it is listed, any day
+  tap a spot and every clip recorded within 150 m of it is listed (a saved
+  place: within its own radius), any day
   and any vehicle, newest first; picking one opens it at that moment. Only
   clips with GPS that the speed index has read are found.
 
@@ -211,11 +226,16 @@ Also a page in every interface:
   test encode; not while converting) and HTTPS. They also run by themselves
   a minute after every start (after an update, say): what fails there is a
   notification and an amber bar at the top of every page, with a link here.
+  While something fails they run again every half hour (within about a minute
+  of a share coming back), and both clear once it passes.
 - **Database snapshots**: once a day the database (accounts, vehicles,
   settings, policies, starred moments, job history) is copied to
-  `data/snapshots`, keeping the newest 7. *Restore…* asks for your password,
+  `data/snapshots`, keeping the newest 7. One you make yourself is kept beside
+  that day's own, never in its place (the newest 7 of those are kept too).
+  *Restore…* asks for your password,
   then the app restarts on that copy; the one it replaced stays as
-  `data/manager.db.before-restore`. Footage is never touched.
+  `data/manager.db.before-restore`. Devices signed out since the snapshot stay signed
+  out. Footage is never touched.
 - **Logs**: search between two dates (archived logs too), for some text and
   level, and download what matches.
 - **Support bundle**: a .zip with the last 7 days of logs, the checks and
@@ -232,10 +252,12 @@ is still down after 10 minutes.
 A page in every interface: every Sentry and Saved event of the car as a pin
 where it happened (red Sentry, green Saved, from the event.json the car
 writes), the newest listed with why the car saved it (*Something moved near
-the car*, *Saved with the horn*…) and the street. Tap one to play it.
+the car*, *Saved with the horn*…) and the street. Tap one to play it. The
+newest 1,000 events are loaded first; with more, the line above the map says
+how many there are and *Show older* adds the next 1,000.
 
-**Tagged by place**: a Sentry or Saved event within 200 m of a saved place
-gets its name (*at Home*, *at Work*) on the Footage cards and on the Map,
+**Tagged by place**: a Sentry or Saved event within a saved place's radius
+(200 m unless you set another) gets its name (*at Home*, *at Work*) on the Footage cards and on the Map,
 where *Where:* shows only the events at one place, or elsewhere. Footage
 search finds them by the place's name too (the interface packs).
 
@@ -289,7 +311,7 @@ until it stops. A parked, sleeping car never warns. A car whose archive leaves
 RecentClips out (its Sentry and Saved clips go on arriving long after its last
 Recent clip) is not checked for missing drives; one whose archive stopped
 altogether is. CAN logs that line up with the footage a whole number of hours
-away (the car's time zone set wrongly in Sentry Six Manager, a road trip into
+away (the car's time zone set wrongly in Sentry Manager, a road trip into
 another zone) are not taken as missing footage; check the car's time zone. A
 CAN Bridge key not mapped to a car counts for the only car once some of its
 drives have matched that car's footage.
@@ -358,7 +380,7 @@ and each marked stretch in words, for example "8:40–8:49 AM: The car wrote
 these clips, but Sentry USB didn't keep or upload them." **Unknown** minutes
 are ones the list can't speak for (Sentry USB was off or restarting, or the
 list doesn't cover that time yet); they are only counted, never a warning.
-Clips you deleted for good in Sentry Six Manager (emptying the Recycle Bin,
+Clips you deleted for good in Sentry Manager (emptying the Recycle Bin,
 or a policy) are never "Pi missed": they show only as a neutral **Deleted in
 Manager** count. Parked time, Sentry Mode included, is never marked. Details:
 [Sentry USB](sentry-usb.md#what-the-car-wrote-car-filestsv).

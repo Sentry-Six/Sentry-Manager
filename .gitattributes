@@ -1,5 +1,5 @@
-# Keep the built-in Sentry Six archive identical to its source files on every platform.
-examples/ui-packs/sentry-six/**/*.js text eol=lf
-examples/ui-packs/sentry-six/**/*.css text eol=lf
-examples/ui-packs/sentry-six/**/*.html text eol=lf
-examples/ui-packs/sentry-six/*.json text eol=lf
+# Keep the built-in Sentry archive identical to its source files on every platform.
+examples/ui-packs/sentry/**/*.js text eol=lf
+examples/ui-packs/sentry/**/*.css text eol=lf
+examples/ui-packs/sentry/**/*.html text eol=lf
+examples/ui-packs/sentry/*.json text eol=lf

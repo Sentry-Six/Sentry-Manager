@@ -10,7 +10,7 @@ use crate::viewer::testkit::{self, Car, Rec};
 
 fn entry(rel: &str, day: &str, size: u64, mtime: f64) -> (String, FileEntry) {
     let cam = if rel.contains("front") { Some("front".to_string()) } else { Some("back".to_string()) };
-    (rel.to_string(), FileEntry { identity: None, rel: rel.into(), size, mtime_ms: mtime, ctime_ms: mtime, birthtime_ms: 0.0, kind: Kind::Clip, typ: "RecentClips", day: day.into(), camera: cam.map(Into::into), event_id: None })
+    (rel.to_string(), FileEntry { identity: None, rel: rel.into(), size, mtime_ms: mtime, ctime_ms: mtime, birthtime_ms: 0.0, kind: Kind::Clip, typ: crate::footage::Typ::RecentClips, day: day.into(), camera: cam.map(Into::into), event_id: None })
 }
 
 fn set_files(car: &Car, list: Vec<(String, FileEntry)>) {
@@ -278,6 +278,64 @@ fn moments_and_places_near() {
 }
 
 #[test]
+fn copies_of_a_minute_are_one() {
+    // the copy with more read, then the one in RecentClips; a second apart in one folder is two clips
+    let keep = |list: &[(&str, usize)]| {
+        let mut k: Vec<usize> = one_a_minute(list).into_iter().collect();
+        k.sort();
+        k
+    };
+    let saved = "SavedClips/2026-10-11_10-05-00/2026-10-11_10-00-00-front.mp4";
+    let sentry = "SentryClips/2026-10-11_10-06-00/2026-10-11_10-00-01-front.mp4";
+    let recent = "RecentClips/2026-10-11_10-00-00-front.mp4";
+    assert_eq!(keep(&[(saved, 60), (recent, 60), (sentry, 60)]), vec![1]);
+    assert_eq!(keep(&[(recent, 0), (saved, 60)]), vec![1]);
+    assert_eq!(keep(&[(recent, 60), ("RecentClips/2026-10-11_10-00-01-front.mp4", 60), ("a-front.mp4", 1), ("b-front.mp4", 1)]), vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn the_place_search_lists_a_minute_once_and_no_deleted_clip_and_looks_back_for_each_car() {
+    let car = Car::new("si-near");
+    let sum = json!({ "b": null, "t": null, "v": [0, 10], "g": [[0, 37.7749, -122.4194]], "k": 2 });
+    let e = |n: u64| json!([n, 1000, [10], sum]);
+    let near = |idx: &SpeedIndex, vids: &[&str]| idx.near(&vids.iter().map(|v| v.to_string()).collect::<Vec<_>>(), 37.7749, -122.4194, 150.0, 5);
+    let rels = |hits: &[Hit]| hits.iter().map(|h| h.rel.clone()).collect::<Vec<_>>();
+
+    // a minute in Recent and in an event is one hit, the event's once the Recent copy is deleted
+    let recent = "RecentClips/2026-10-11_10-00-00-front.mp4";
+    let saved = "SavedClips/2026-10-11_10-05-00/2026-10-11_10-00-00-front.mp4";
+    write_day(&car, "2026-10-11", json!({ saved: e(1), recent: e(1) }));
+    set_files(&car, vec![entry(saved, "2026-10-11", 1, 1000.0), entry(recent, "2026-10-11", 1, 1000.0)]);
+    let idx = index(&car);
+    assert_eq!(rels(&near(&idx, &["v1"])), vec![recent.to_string()]);
+    set_files(&car, vec![entry(saved, "2026-10-11", 1, 1000.0)]);
+    assert_eq!(rels(&near(&idx, &["v1"])), vec![saved.to_string()]);
+
+    // newer clips that are deleted take no place in the limit
+    let gone: Map<String, Value> = (0..20).map(|n| (format!("RecentClips/2026-10-12_10-{n:02}-00-front.mp4"), e(1))).collect();
+    write_day(&car, "2026-10-12", Value::Object(gone));
+    assert_eq!(rels(&near(&index(&car), &["v1"])), vec![saved.to_string()]);
+
+    // another car with many older hits does not end the search of this one
+    let dir = car.data.join("speeds/v2");
+    std::fs::create_dir_all(&dir).unwrap();
+    let many: Map<String, Value> = (0..20).map(|n| (format!("RecentClips/2026-01-01_10-{n:02}-00-front.mp4"), e(1))).collect();
+    std::fs::write(dir.join("2026-01-01.json"), Value::Object(many).to_string()).unwrap();
+    let mut files = Vec::new();
+    for d in 1..=5 {
+        let day = format!("2026-11-0{d}");
+        let rel = format!("RecentClips/{day}_10-00-00-front.mp4");
+        write_day(&car, &day, json!({ rel.as_str(): e(1) }));
+        files.push(entry(&rel, &day, 1, 1000.0));
+    }
+    set_files(&car, files);
+    let idx = index(&car);
+    let want: Vec<String> = (1..=5).rev().map(|d| format!("RecentClips/2026-11-0{d}_10-00-00-front.mp4")).collect();
+    assert_eq!(rels(&near(&idx, &["v2", "v1"])), want);
+    assert_eq!(rels(&near(&idx, &["v1", "v2"])), want);
+}
+
+#[test]
 fn the_place_search_cache_is_filled_ahead() {
     let car = Car::new("si-warm");
     for day in ["2026-11-01", "2026-11-02"] {
@@ -395,4 +453,58 @@ fn a_reader_resting_after_its_clip_is_in_use() {
     s.one();
     assert_eq!(s.in_use(0), 0);
     assert_eq!(s.in_use(1), 1);
+}
+
+#[test]
+fn driving_in_reverse_counts_as_driving() {
+    for (speeds, d, m, f, v) in [([vec![-1.5; 20], vec![5.0; 10]].concat(), 80.0, 30, 0, 5.0), ([vec![-2.0; 10], vec![1.0; 10]].concat(), 30.0, 20, 0, 2.0), (vec![-3.0; 5], 15.0, 5, 0, 3.0)] {
+        let speeds = Value::Array(speeds.into_iter().map(num).collect());
+        let s = stats_of(&speeds, &Value::Null).unwrap();
+        assert_eq!((s.d, s.m, s.f, s.v), (d, m, f, v), "{speeds}");
+        assert_eq!(Entry::from_value(json!([1, 2, speeds, null])).stats(), Some(s), "{speeds}");
+    }
+}
+
+#[test]
+fn a_place_passed_between_two_positions_is_found() {
+    let car = Car::new("si-pass");
+    let day = "2026-10-11";
+    // 139 m apart (100 km/h), and the same with no position for a long while between them
+    let sum = |later: u32| json!({ "b": null, "t": null, "v": [0, 28], "g": [[0, 37.7749, -122.4194], [later, 37.77615, -122.4194]], "k": 2 });
+    let (passed, unsure) = ("RecentClips/2026-10-11_10-00-00-front.mp4", "RecentClips/2026-10-11_11-00-00-front.mp4");
+    write_day(&car, day, json!({ passed: [1, 1000, [28], sum(5)], unsure: [1, 1000, [28], sum(40)] }));
+    set_files(&car, vec![entry(passed, day, 1, 1000.0), entry(unsure, day, 1, 1000.0)]);
+    let idx = index(&car);
+    let near = |lat: f64, lon: f64| idx.near(&["v1".into()], lat, lon, 50.0, 300).into_iter().map(|h| (h.rel, h.second, h.metres)).collect::<Vec<_>>();
+    assert_eq!(near(37.77555, -122.4194), vec![(passed.to_string(), 5.0, 0.0)]);
+    // 80 m beside the road
+    assert!(near(37.77555, -122.41849).is_empty());
+    // past the end of the line
+    assert!(near(37.7768, -122.4194).is_empty());
+}
+
+#[test]
+fn clips_that_could_not_be_read_are_not_counted_as_indexed() {
+    let car = Car::new("si-failed");
+    let day = "2026-10-14";
+    let (good, bad) = ("RecentClips/2026-10-14_10-00-00-front.mp4", "RecentClips/2026-10-14_10-01-00-front.mp4");
+    testkit::clip(&car.root.join(good), 4, &(0..4).map(|n| Some(Rec { v: n as f32, ..Rec::default() })).collect::<Vec<_>>(), 4);
+    car.scan();
+    let mut files: Vec<(String, FileEntry)> = car.ctx.files.lock().unwrap()["v1"].values().map(|f| (f.rel.to_string(), f.clone())).collect();
+    files.push(entry(bad, day, 17, 5000.0));
+    set_files(&car, files);
+    let idx = index(&car);
+    run(&idx);
+    let s = idx.status();
+    assert_eq!((s["done"].clone(), s["last"].clone(), s["failed"].clone()), (json!(2), json!(1), json!(1)), "{s}");
+    // skipped for an hour by a scan, and still told
+    run(&idx);
+    let s = idx.status();
+    assert_eq!((s["total"].clone(), s["last"].clone(), s["failed"].clone()), (json!(0), json!(0), json!(1)), "{s}");
+    // the button tries it again at once
+    std::fs::write(car.root.join(bad), b"no telemetry here").unwrap();
+    idx.retry();
+    idx.settled();
+    let s = idx.status();
+    assert_eq!((s["total"].clone(), s["last"].clone(), s.get("failed")), (json!(1), json!(1), None), "{s}");
 }

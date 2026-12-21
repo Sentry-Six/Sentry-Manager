@@ -1,7 +1,8 @@
 //! Starred moments (index.js /api/stars): a moment marked with a note, kept
 //! in the `stars` setting for every interface. An admin's star also protects
 //! its recording, so policies and "Delete through this date" leave it alone;
-//! an admin removing the last star of such a recording unprotects it. A clip
+//! an admin removing the last star of such a recording unprotects it (a star
+//! removed before the others of its recording hands its files to one of them). A clip
 //! can be in more than one recording (a RecentClips drive and the Sentry or
 //! Saved event that copied it), so a star protects every one holding it.
 
@@ -45,6 +46,15 @@ pub fn is_clip_key(s: &str) -> bool {
 /// whether one of the recording's clip files is the clip (its name starts with the key)
 fn holds_clip(r: &Recording, clip: &str) -> bool {
     !clip.is_empty() && r.clip_rels().any(|rel| super::inventory::basename(rel).starts_with(clip))
+}
+
+/// The protected recordings of a vehicle that no star marks: protected by hand, or by a star that
+/// was lost. Which of the two cannot be told, so the owner decides (Footage, "Protected, no star").
+pub fn without_a_star<'a>(app: &App, vid: &str, list: Vec<&'a Recording>) -> DbResult<Vec<&'a Recording>> {
+    let clips: std::collections::HashSet<String> =
+        star_list(app)?.iter().filter(|x| x.get("vehicle").map(js::string).as_deref() == Some(vid)).filter_map(|x| x.get("clip").and_then(Value::as_str).map(String::from)).collect();
+    let starred = |r: &Recording| r.clip_rels().any(|rel| super::inventory::basename(rel).get(..19).is_some_and(|key| clips.contains(key)));
+    Ok(list.into_iter().filter(|r| r.protected && !starred(r)).collect())
 }
 
 /// every recording holding the clip: a RecentClips drive and an event can both have it
@@ -92,6 +102,7 @@ fn set_protected_ids(star: &mut Value, ids: &[String]) {
 /// Protect pressed on recordings: no star owns their protection any more, so
 /// removing a star later leaves what the admin protected by hand.
 pub fn protected_by_hand(app: &App, vid: &str, rec_ids: &[String]) -> DbResult<()> {
+    let _edit = crate::setting_edit();
     let mut list = star_list(app)?;
     let by_hand: std::collections::HashSet<String> = app
         .state_of(vid)
@@ -152,8 +163,7 @@ pub fn add(app: &App, who: &Caller, body: &Value) -> Res<Value> {
     if !is_clip_key(&clip) || !second.is_finite() || !(0.0..=7200.0).contains(&second) {
         return Err(Fail::new(400, "Give the clip and second to star."));
     }
-    let mut list = star_list(app)?;
-    if list.len() >= MAX_STARS {
+    if star_list(app)?.len() >= MAX_STARS {
         return Err(Fail::new(400, format!("There are {MAX_STARS} starred moments already: remove some first.")));
     }
     let mut star = json!({ "id": super::random_hex(6), "vehicle": v.id, "day": &clip[0..10], "clip": clip, "second": js::num(second), "note": clean_note(body.get("note")), "createdAt": iso_now() });
@@ -169,8 +179,14 @@ pub fn add(app: &App, who: &Caller, body: &Value) -> Res<Value> {
         app.rebuild(&v.id, None);
         app.core.announce("inventory");
     }
-    list.push(star.clone());
-    save(app, &list)?;
+    {
+        // (the list as it is now: protecting can wait for the Recycle Bin, and another star may
+        // have been saved or removed meanwhile)
+        let _edit = crate::setting_edit();
+        let mut list = star_list(app)?;
+        list.push(star.clone());
+        save(app, &list)?;
+    }
     let protected = !recs.is_empty() && (fresh.is_empty() || star.get("protects").is_some());
     let mut out = json!({ "star": shown(&star), "protected": protected });
     // (why nothing was protected, so the page never promises a protection that was not made)
@@ -190,6 +206,7 @@ fn not_found() -> Fail {
 
 /// PATCH /api/stars/:id
 pub fn edit(app: &App, id: &str, body: &Value) -> Res<Value> {
+    let _edit = crate::setting_edit();
     let mut list = star_list(app)?;
     let star = list.iter_mut().find(|x| x.get("id").and_then(Value::as_str) == Some(id)).ok_or_else(not_found)?;
     star["note"] = json!(clean_note(body.get("note")));
@@ -198,13 +215,58 @@ pub fn edit(app: &App, id: &str, body: &Value) -> Res<Value> {
     Ok(json!({ "star": out }))
 }
 
+/// The files a star protected as its recordings have them now: its own list, or for a star from
+/// before the files were kept, those of the protected recordings it names.
+fn files_kept_by(star: &Value, recordings: &[Recording]) -> Vec<String> {
+    if star.get(FILES).is_some() {
+        return protected_files(star);
+    }
+    let ids = protected_ids(star);
+    recordings.iter().filter(|r| r.protected && ids.contains(&r.id)).flat_map(|r| r.files().map(|(f, _)| f.to_string())).collect()
+}
+
+/// A star is going: of the files it protected (`files`), those of a recording another star of the
+/// vehicle marks become that star's, so removing the last one still unprotects them. One that
+/// protects files already is taken first (an admin's for sure).
+fn hand_over(rest: &mut [Value], vid: &str, files: &[String], recordings: &[Recording]) {
+    let mine: std::collections::HashSet<&str> = files.iter().map(String::as_str).collect();
+    let here: std::collections::HashSet<&str> = recordings.iter().flat_map(|r| r.files().map(|(f, _)| f)).filter(|f| mine.contains(f)).collect();
+    for r in recordings {
+        let given: Vec<&str> = r.files().map(|(f, _)| f).filter(|f| mine.contains(f)).collect();
+        if given.is_empty() {
+            continue;
+        }
+        let marks = |x: &Value| x.get("vehicle").map(js::string).as_deref() == Some(vid) && x.get("clip").and_then(Value::as_str).is_some_and(|c| holds_clip(r, c));
+        let protects = |x: &Value| x.get(FILES).is_some() || !protected_ids(x).is_empty();
+        let Some(i) = rest.iter().position(|x| marks(x) && protects(x)).or_else(|| rest.iter().position(marks)) else { continue };
+        let mut all = files_kept_by(&rest[i], recordings);
+        // (and the same clips under a path that is away now: app.rs follow_protection)
+        let names: std::collections::HashSet<&str> = given.iter().map(|f| super::inventory::basename(f)).collect();
+        all.extend(files.iter().filter(|f| !here.contains(f.as_str()) && names.contains(super::inventory::basename(f))).cloned());
+        all.extend(given.into_iter().map(String::from));
+        all.sort();
+        all.dedup();
+        if let Some(o) = rest[i].as_object_mut() {
+            o.insert(FILES.into(), json!(all));
+        }
+    }
+}
+
 /// DELETE /api/stars/:id
 pub fn remove(app: &App, who: &Caller, id: &str) -> Res<Value> {
-    let list = star_list(app)?;
-    let star = list.iter().find(|x| x.get("id").and_then(Value::as_str) == Some(id)).cloned().ok_or_else(not_found)?;
-    let rest: Vec<Value> = list.into_iter().filter(|x| x.get("id").and_then(Value::as_str) != Some(id)).collect();
-    // (the star goes first: a failure after it leaves its recording protected, never the other way)
-    save(app, &rest)?;
+    let (star, rest) = {
+        let _edit = crate::setting_edit();
+        let list = star_list(app)?;
+        let star = list.iter().find(|x| x.get("id").and_then(Value::as_str) == Some(id)).cloned().ok_or_else(not_found)?;
+        let mut rest: Vec<Value> = list.into_iter().filter(|x| x.get("id").and_then(Value::as_str) != Some(id)).collect();
+        let vid = star.get("vehicle").map(js::string).unwrap_or_default();
+        if let Some(s) = app.state_of(&vid) {
+            hand_over(&mut rest, &vid, &files_kept_by(&star, &s.recordings), &s.recordings);
+        }
+        // (the star goes first: a failure after it leaves its recording protected, never the other way)
+        save(app, &rest)?;
+        (star, rest)
+    };
     // a recording that only this star protected is no longer kept for it (an admin's
     // doing only, like protecting: a watch-only account changes nothing kept)
     // (only the recordings this star itself protected: never one protected by hand)
@@ -262,6 +324,26 @@ mod tests {
         assert_eq!(remove(&f.app, &who, &id).unwrap_err().status, 0);
         assert_eq!(list(&f.app, None).unwrap_err().status, 0, "not an empty list");
         assert_eq!(f.kept("stars"), before);
+    }
+
+    #[test]
+    fn protected_recordings_without_a_star_are_told_apart() {
+        let f = crate::footage::testing::on_core("stars-none");
+        let dir = f.dir.join("footage/car/RecentClips");
+        std::fs::create_dir_all(&dir).unwrap();
+        for c in ["2025-03-01_08-00-00", "2025-03-01_10-00-00", "2025-03-01_12-00-00"] {
+            std::fs::write(dir.join(format!("{c}-front.mp4")), b"x").unwrap();
+        }
+        f.app.scan_now("car", false).unwrap();
+        let who = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        add(&f.app, &who, &json!({ "vehicle": "car", "clip": "2025-03-01_08-00-00", "second": 3 })).unwrap();
+        super::super::bin::set_protected(&f.app, "car", &["RecentClips/2025-03-01_10-00-00-front.mp4".to_string()], true).unwrap();
+        f.app.rebuild("car", None);
+        let recs = f.app.state_of("car").unwrap().recordings.clone();
+        let found = without_a_star(&f.app, "car", recs.iter().collect()).unwrap();
+        assert_eq!(found.iter().map(|r| r.start_key.as_deref().unwrap()).collect::<Vec<_>>(), ["2025-03-01_10-00-00"]);
+        f.db.fail_setting_reads("stars");
+        assert!(without_a_star(&f.app, "car", recs.iter().collect()).is_err(), "not every one of them");
     }
 
     fn protected_of(f: &crate::footage::testing::OnCore) -> Vec<(String, bool)> {
@@ -369,6 +451,67 @@ mod tests {
         let p = f.app.core.db().protected_set("car").unwrap();
         assert!(p.contains("RecentClips/2025-03-01_08-03-00-front.mp4"), "kept protected by hand: {p:?}");
         assert!(!p.contains("RecentClips/2025-03-01_08-00-00-front.mp4"), "{p:?}");
+    }
+
+    #[test]
+    fn the_last_star_of_a_recording_unprotects_it_whichever_went_first() {
+        let admin = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        let rels = ["RecentClips/2025-03-01_08-00-00-front.mp4", "RecentClips/2025-03-01_08-01-00-front.mp4", "RecentClips/2025-03-01_08-02-00-front.mp4"];
+        for (n, order) in [vec![0, 1], vec![1, 0], vec![0, 1, 2], vec![0, 2, 1], vec![2, 0, 1]].into_iter().enumerate() {
+            for by_hand in [false, true] {
+                let f = crate::footage::testing::on_core(&format!("stars-order-{n}-{by_hand}"));
+                let car = f.dir.join("footage/car");
+                std::fs::create_dir_all(car.join("RecentClips")).unwrap();
+                for r in rels {
+                    std::fs::write(car.join(r), b"x").unwrap();
+                }
+                f.app.scan_now("car", false).unwrap();
+                if by_hand {
+                    crate::footage::bin::set_protected(&f.app, "car", &rels.map(String::from), true).unwrap();
+                    f.app.rebuild("car", None);
+                }
+                let ids: Vec<String> = (0..order.len())
+                    .map(|i| add(&f.app, &admin, &json!({ "vehicle": "car", "clip": format!("2025-03-01_08-0{i}-00"), "second": 3 })).unwrap()["star"]["id"].as_str().unwrap().to_string())
+                    .collect();
+                for (done, i) in order.iter().enumerate() {
+                    assert!(f.app.state_of("car").unwrap().recordings[0].protected, "{order:?}: a star is left after {done}");
+                    remove(&f.app, &admin, &ids[*i]).unwrap();
+                }
+                assert_eq!(f.app.core.db().protected_set("car").unwrap().len(), if by_hand { 3 } else { 0 }, "{order:?}, by hand: {by_hand}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_star_waiting_for_the_recycle_bin_keeps_what_was_starred_and_removed_meanwhile() {
+        let f = crate::footage::testing::on_core("stars-at-once");
+        let admin = || Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        let car = f.dir.join("footage/car/RecentClips");
+        std::fs::create_dir_all(&car).unwrap();
+        std::fs::write(car.join("2025-03-01_08-00-00-front.mp4"), b"x").unwrap();
+        f.app.scan_now("car", false).unwrap();
+        let star = |clip: &str| json!({ "vehicle": "car", "clip": clip, "second": 3 });
+        let id = |v: &Value| v["star"]["id"].as_str().unwrap().to_string();
+        let gone = id(&add(&f.app, &admin(), &star("2020-01-01_08-00-00")).unwrap());
+        let noted = id(&add(&f.app, &admin(), &star("2020-01-01_09-00-00")).unwrap());
+        let lock = f.app.footage.bin_lock("car");
+        let held = lock.lock().unwrap();
+        let (app, body) = (f.app.clone(), star("2025-03-01_08-00-00"));
+        let who = admin();
+        let waiting = std::thread::spawn(move || add(&app, &who, &body).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let other = id(&add(&f.app, &admin(), &star("2020-01-01_10-00-00")).unwrap());
+        remove(&f.app, &admin(), &gone).unwrap();
+        edit(&f.app, &noted, &json!({ "note": "kept" })).unwrap();
+        drop(held);
+        let first = id(&waiting.join().unwrap());
+        let stars = list(&f.app, None).unwrap()["stars"].as_array().unwrap().clone();
+        let mut have: Vec<&str> = stars.iter().filter_map(|s| s["id"].as_str()).collect();
+        have.sort_unstable();
+        let mut want = vec![first.as_str(), noted.as_str(), other.as_str()];
+        want.sort_unstable();
+        assert_eq!(have, want);
+        assert_eq!(stars.iter().find(|s| s["id"] == json!(noted)).unwrap()["note"], "kept");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-// Records the answers of a running Sentry Six Manager as golden files, for
+// Records the answers of a running Sentry Manager as golden files, for
 // compare.js to check another server against (docs: tools/contract/README.md).
 //
 //   SM_PASSWORD=… node tools/contract/record.js --base https://host:8443 --ca ca.crt --out goldens/

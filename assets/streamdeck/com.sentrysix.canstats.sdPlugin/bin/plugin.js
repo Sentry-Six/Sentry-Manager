@@ -1,13 +1,13 @@
 'use strict';
 
-// Sentry Six CAN Stats, a Stream Deck plugin run by Stream Deck's own Node.js:
-// each key shows one of the car's newest CAN values from Sentry Six Manager
+// Sentry Manager CAN Stats, a Stream Deck plugin run by Stream Deck's own Node.js:
+// each key shows one of the car's newest CAN values from Sentry Manager
 // (GET /api/can/now?token=…, docs/can-bridge-api.md, "Live stats for a Stream
 // Deck"). The link, units, car and how often to ask are shared by every key
 // (global settings); each key picks its stat. One request for all keys, every
 // few seconds while any key is on the deck; a key press asks again at once.
 //
-// Node, not Stream Deck's browser, so it can trust Sentry Six Manager's own
+// Node, not Stream Deck's browser, so it can trust Sentry Manager's own
 // certificate without installing it: the link carries a pin (pin=ca:<sha256>
 // for the server's local certificate authority, pin=cert:<sha256> for its own
 // certificate). The authority's certificate is fetched once (it is public, no

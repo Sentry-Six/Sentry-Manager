@@ -162,13 +162,13 @@ pub fn inspect_recovery(m: &Manifest, cancel: &AtomicBool) -> CResult<Facts> {
     let replacing = m.state() == JobState::Replacing || recovery_from == Some(JobState::Replacing);
     let copying = m.state() == JobState::Copying || recovery_from == Some(JobState::Copying);
     // item.ownedPaths || manifest.ownedPaths || {}
-    let owned = item.and_then(|i| i.get("ownedPaths")).filter(|v| v.is_object()).or_else(|| m.get("ownedPaths").filter(|v| v.is_object()));
-    let path_of = |k: &str| owned.and_then(|o| o.get(k)).and_then(Value::as_str).map(str::to_string);
+    let owned = item.and_then(|i| i.get("ownedPaths")).filter(|v| v.is_object()).or_else(|| m.get("ownedPaths").filter(|v| v.is_object()).cloned());
+    let path_of = |k: &str| owned.as_ref().and_then(|o| o.get(k)).and_then(Value::as_str).map(str::to_string);
     let config = m.config();
     let separate_final = if config["outputMode"] == "replace" {
         None
     } else {
-        match (config.get("destinationRoot").and_then(Value::as_str), item.and_then(|i| i.str("relativePath"))) {
+        match (config.get("destinationRoot").and_then(Value::as_str), item.and_then(|i| i.str("relativePath")).as_deref()) {
             (Some(d), Some(rel)) if !d.is_empty() && !rel.is_empty() => {
                 let mut p = super::super::owned::resolve(Path::new(d));
                 for part in rel.split('/') {
@@ -182,9 +182,9 @@ pub fn inspect_recovery(m: &Manifest, cancel: &AtomicBool) -> CResult<Facts> {
     let artifact: Option<Artifact> = item
         .and_then(|i| i.get("publicationArtifact"))
         .filter(|v| v.is_object())
-        .or_else(|| m.get("publicationArtifact").filter(|v| v.is_object()))
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let source = item.and_then(|i| i.str("sourcePath")).map(str::to_string);
+        .or_else(|| m.get("publicationArtifact").filter(|v| v.is_object()).cloned())
+        .and_then(|v| serde_json::from_value(v).ok());
+    let source = item.and_then(|i| i.str("sourcePath"));
     let (rc, ec, dp, rb) = (path_of("replacementCandidate"), path_of("encodedCandidate"), path_of("destinationPartial"), path_of("replacementBackup"));
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(CError::code("CANCELLED"));
@@ -210,7 +210,7 @@ pub fn inspect_recovery(m: &Manifest, cancel: &AtomicBool) -> CResult<Facts> {
     }
     if copying && facts.partial_exists && facts.final_valid && !facts.partial_final_proven {
         if let (Some(partial), Some(dest), Some(a), Some(meta)) = (dp.as_deref(), separate_final.as_deref(), artifact.as_ref(),
-            item.and_then(|i| i.get("ownedArtifacts")).and_then(|v| v.get("destinationPartial")).and_then(|v| serde_json::from_value(v.clone()).ok())) {
+            item.and_then(|i| i.get("ownedArtifacts")).and_then(|v| v.get("destinationPartial").cloned()).and_then(|v| serde_json::from_value(v.clone()).ok())) {
             use std::os::unix::fs::MetadataExt;
             let st = std::fs::symlink_metadata(partial)?;
             facts.partial_final_proven = st.is_file() && st.nlink() == 1
@@ -350,7 +350,7 @@ impl Tools for RealTools {
             return Err(CError::code("CANCELLED"));
         }
         let timeline=timeline::extract(&bytes).map_err(|e|source_defect(e,&bytes))?;
-        if timeline.samples.iter().any(|s|s.duration_us==0 && s.sample_index+1<timeline.samples.len()) {
+        if verifier::zero_length_refusal(&timeline).is_some() {
             return Err(CError::new("SOURCE_DUPLICATE_TIMESTAMP","Two recorded frames share one timestamp."));
         }
         Ok(timeline)

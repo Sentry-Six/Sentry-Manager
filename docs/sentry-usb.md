@@ -2,8 +2,8 @@
 
 Sentry USB runs on a Raspberry Pi
 in the car. It records the car's dashcam clips and, when the car is home,
-copies (archives) them to a share on the NAS. Sentry Six Manager reads that
-same share. This page is Sentry Six Manager's side of the agreement between
+copies (archives) them to a share on the NAS. Sentry Manager reads that
+same share. This page is Sentry Manager's side of the agreement between
 the two, so that neither undoes the other's work.
 
 Sentry USB's side is in its own repository (`run/archiveloop` and
@@ -98,7 +98,7 @@ its sensor). Never the car's place, position, odometer or VIN.
 
 **Everything except `schema` and `written_unix` is optional**: what the Pi
 does not have, it leaves out. The file may be up to 16 KiB; a larger one is
-not read. Sentry Six Manager reads it on every scan of the share and when the
+not read. Sentry Manager reads it on every scan of the share and when the
 tab is opened (re-reading only when its size or time changed), never writes
 it, and never indexes it as footage. A file older than 24 hours is shown as
 "not heard from since".
@@ -117,6 +117,15 @@ a Sentry USB status file. Tap it to see the details.
 | failed | Sentry USB · last archive 3:07 PM failed · 20 clips not sent, retried next archive |
 | silent for a day | Sentry USB · not heard from since Nov 5, 3:30 PM (dimmed) |
 
+**Expected by** is worked out from the average speed since the transfer
+started: the clips that reached the share since then (by when each landed
+there), over the time it has run (the API's `transfer.arrived.bytesPerSecond`).
+It needs no page open and survives a restart. The Pi's own guess
+(`expectedFinishAt`) is made once, when the transfer starts, and counts clips
+already on the share as still to copy; it is shown for the first minute, until a
+clip has arrived, when nothing new has arrived for 10 minutes (while it is still
+ahead), and beside the measured time in the details.
+
 Times are in the car's time zone, like the rest of the Footage page. The
 details list the checksum results (matched the Pi, re-encoded on the server,
 being re-sent, no Pi copy, still queued, and why the checks stopped early, if
@@ -124,8 +133,10 @@ they did), whether the Pi deletes its own copies after checking them
 (auto-delete), the device name, and when the status was written and read.
 While Sentry USB is sending, the line refreshes every minute.
 
-**Checksums recorded** in the details says how many clips Sentry Six Manager
-wrote a checksum line for today, when the last one was, and how many are
+**Checksums recorded** in the details says how many clips Sentry Manager
+wrote a checksum line for today (counting the lines a conversion in place
+writes for the originals it replaces, so a car with auto-convert does not read
+0), when the last one was, and how many are
 waiting (for example `12 clips today · last at 3:05 PM · 4 waiting`; see
 "Every arrived clip gets a checksum line" below). While the older clips on the
 share are still being read the first time it says how far that is instead,
@@ -144,10 +155,10 @@ days)** (how many, and the latest, or `none`). See "Missed snapshots" below.
 
 ## Files on the share that belong to Sentry USB
 
-Sentry Six Manager never indexes, counts, converts or flags as missing:
+Sentry Manager never indexes, counts, converts or flags as missing:
 
 - `.sentryusb/` (Sentry USB's status file, its info file and its list of
-  what the car wrote; Sentry Six Manager reads those three on purpose, but
+  what the car wrote; Sentry Manager reads those three on purpose, but
   never indexes them as footage),
 - `.sentryusb-partial/` folders inside clip folders (an upload that was cut
   off and resumes later),
@@ -162,9 +173,9 @@ end in `.mp4`, is not footage. Sentry USB never deletes anything on the share.
 
 Sentry USB checks every clip it sends: it compares the SHA-256 of the copy on
 the share with the one on the Pi, and with auto-delete on it checks again at
-least an hour later before deleting the Pi's copy. When Sentry Six Manager
+least an hour later before deleting the Pi's copy. When Sentry Manager
 converts a clip in place ("replace originals"), the new file can never match
-the Pi's, so Sentry Six Manager does three things that let Sentry USB tell a
+the Pi's, so Sentry Manager does three things that let Sentry USB tell a
 conversion from a damaged upload:
 
 1. **It writes down the original's checksum first.** Before replacing a clip,
@@ -188,14 +199,14 @@ Sentry USB then counts the clip as verified ("re-encoded on the server by
 Sentry Manager"), never renames it aside and never sends it again. If the
 checksum written down differs from the Pi's, the upload was damaged before it
 was converted: Sentry USB renames the converted file aside and sends the
-original again, and Sentry Six Manager converts it again later.
+original again, and Sentry Manager converts it again later.
 
 Converting to a separate folder ("keep originals") leaves the originals alone
 and needs none of this.
 
 ## Every arrived clip gets a checksum line
 
-Sentry USB verifies from Sentry Six Manager's record first: a clip with a line
+Sentry USB verifies from Sentry Manager's record first: a clip with a line
 in `.sentrymanager/original-checksums.sha256` is compared with the Pi's own
 hash and never read back over the network. A clip without a line waits up to
 24 hours for one, then the Pi reads the share's copy back in full. So Sentry
@@ -274,12 +285,16 @@ its line at least 45 days after it was written, then only the entry.
 ## The status file
 
 Sentry USB writes `.sentryusb/archive-status.json` at the share root when a
-transfer starts and when an archive (and its checks) finishes. Sentry Six
+transfer starts and when an archive (and its checks) finishes. Sentry
 Manager reads it to:
 
 - **leave arriving clips alone:** while the state is `transferring`, the clips
   from `first_clip` to `last_clip` (by name) are still arriving, so nothing in
-  that range is flagged as missing or converted yet;
+  that range is flagged as missing or converted yet. When the last file is not a
+  clip (an event's `event.json`, `event.mp4` or `thumb.png`), that is every clip
+  from the first on. Past `give_up_unix` (a day after the start when there is
+  none) they convert as usual, except a file that changed in the last 10
+  minutes;
 - **say "waiting for Sentry USB":** still `transferring` after `give_up_unix`
   means the car drove off or the Pi lost its connection. The days in that
   range get the **Waiting for Sentry USB** tag instead of a missing-footage
@@ -299,7 +314,7 @@ min, by default) and archives the snapshots later. The car keeps only about
 the last hour of RecentClips, so when two snapshots in a row are much further
 apart than that, the footage in between was overwritten on the car before any
 snapshot caught it. Two optional fields (still schema 1; a file without them
-reads as before) let Sentry Six Manager say so:
+reads as before) let Sentry Manager say so:
 
 ```json
 "snapshot_interval_s": 3480,
@@ -318,7 +333,7 @@ reads as before) let Sentry Six Manager say so:
   characters of `A-Z a-z 0-9 . _ -`. Entries that are not like that are left
   out; the list is sorted, one entry per time, and only the newest 1000 kept.
 
-How Sentry Six Manager uses them:
+How Sentry Manager uses them:
 
 - Two consecutive snapshots more than the interval plus 7 minutes apart are a
   **missed snapshot** gap. Its lost window is from the earlier snapshot's
@@ -384,7 +399,7 @@ header line starting with `#`:
   A clip listed again with a later first-seen time grew: the largest size
   counts.
 
-How Sentry Six Manager reads it:
+How Sentry Manager reads it:
 
 - At most 32 MiB; a larger file is not read. It is parsed again only when its
   size or modification time changed (the Pi rewrites it every 10 minutes).
@@ -392,7 +407,7 @@ How Sentry Six Manager reads it:
   is a path that is absolute, has `..` or empty parts, a backslash, or is not a
   Tesla clip name. A header naming the four columns in another order is
   followed.
-- Clips are matched to the share **by name, never by size** (Sentry Six
+- Clips are matched to the share **by name, never by size** (Sentry
   Manager re-encodes clips, so sizes differ): a Recent clip by its file name,
   an event clip by its event folder and file name. Clips in the Recycle Bin
   count as on the share.
@@ -407,9 +422,9 @@ What it tells, per day and minute of the last 7 days (the archive check,
 | **Car didn't record** | CAN Bridge shows the car driving, the list covers that minute, and has no clip for it | grey-blue **Car didn't record ~N min**; nothing is missing from the share, so no notification |
 | **Unknown** | CAN Bridge shows driving with no footage, but the list can't speak for that minute: before its first line, after its last update, or while the Pi was off or restarting (a gap in the status file's `snapshots`) | only counted in the opened day; never "car didn't record" |
 | On its way | in the list, not on the share, and the Pi has not archived since | only counted |
-| Deleted in Manager | in the list, and deleted for good in Sentry Six Manager (the Recycle Bin emptied by hand or after N days, or a policy) | only counted, never missing |
+| Deleted in Manager | in the list, and deleted for good in Sentry Manager (the Recycle Bin emptied by hand or after N days, or a policy) | only counted, never missing |
 
-Every delete for good in Sentry Six Manager goes through the Recycle Bin, and
+Every delete for good in Sentry Manager goes through the Recycle Bin, and
 each one is recorded (the clip's path and the time, in the database, kept 8
 days and at most 50,000 entries; only clips at most 9 days old when deleted,
 since older ones are out of the Pi's list anyway). "Delete its CAN data"
@@ -422,7 +437,7 @@ everything works as before. Minutes a drive cut off is guessed to have lost
 but never called "car didn't record" without CAN Bridge data.
 
 The Pi logs a daily line ("Car files for 2026-11-10: 1234 RecentClips file(s)
-covering 310 minute(s), 3 Sentry event(s), 1 saved clip(s)"). Sentry Six
+covering 310 minute(s), 3 Sentry event(s), 1 saved clip(s)"). Sentry
 Manager can't read that log, so it counts the same from the list (per day of
 the clip's name) and shows it beside its own count of the share.
 

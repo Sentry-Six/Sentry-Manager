@@ -6,6 +6,7 @@ use super::error::{CError, CResult};
 use super::lead_in::{retime_to_source, source_timing_for};
 use super::mp4w::{self, be32};
 use super::timeline::{map_to_output, OutputSample, Timeline};
+use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
@@ -57,9 +58,15 @@ pub enum Codec {
 
 /// The encode with the original's telemetry (and, where needed, timing).
 pub fn telemetry_bytes(encoded: &[u8], timeline: &Timeline, codec: Codec) -> CResult<Vec<u8>> {
+    telemetry_from(Cow::Borrowed(encoded), timeline, codec)
+}
+
+/// telemetry_bytes, the encode given up as soon as its retimed copy is made (one whole
+/// copy of the clip fewer in memory while the telemetry goes in)
+fn telemetry_from(encoded: Cow<[u8]>, timeline: &Timeline, codec: Codec) -> CResult<Vec<u8>> {
     // Inspect the encoder's file before retiming or telemetry injection. An
     // empty encode is an output failure, never evidence of source damage.
-    let tree = mp4w::parse(encoded)?;
+    let tree = mp4w::parse(&encoded)?;
     let empty = || CError::new("ENCODED_NO_VIDEO_SAMPLES", "Encoder output contains no video samples.");
     let (track, _) = mp4w::select_video_track(&tree).map_err(|e| {
         if e.code == "UNSUPPORTED_CONTAINER" && e.message == "No video track found" { empty() } else { e }
@@ -69,18 +76,18 @@ pub fn telemetry_bytes(encoded: &[u8], timeline: &Timeline, codec: Codec) -> CRe
     let sizes = tree.full_box_data(stsz, 8)?;
     if sizes[0] == 0 && be32(sizes, 8) == 0 { return Err(empty()); }
     let timing = source_timing_for(Some(&timeline.lead_in), Some(&timeline.undecodable));
-    let retimed;
-    let bytes: &[u8] = match timing {
+    let bytes: Cow<[u8]> = match timing {
         Some((ts, ticks)) => {
-            retimed = retime_to_source(encoded, ts, &ticks)?;
-            &retimed
+            let retimed = retime_to_source(&encoded, ts, &ticks)?;
+            drop(encoded);
+            Cow::Owned(retimed)
         }
         None => encoded,
     };
-    let mapped = map_to_output(timeline, &output_timing(bytes)?)?;
+    let mapped = map_to_output(timeline, &output_timing(&bytes)?)?;
     match codec {
-        Codec::H265 => super::h265::inject(bytes, &mapped),
-        Codec::Av1 => super::av1::inject(bytes, &mapped),
+        Codec::H265 => super::h265::inject(&bytes, &mapped),
+        Codec::Av1 => super::av1::inject(&bytes, &mapped),
     }
 }
 
@@ -93,7 +100,9 @@ pub fn write_telemetry(candidate: &Path, timeline: &Timeline, codec: Codec, canc
     let before = f.metadata()?;
     let mut encoded = Vec::with_capacity(before.len() as usize);
     f.read_to_end(&mut encoded)?;
-    let output = telemetry_bytes(&encoded, timeline, codec)?;
+    // (the encode itself is let go before the new bytes are written: only one copy of
+    // the clip is in memory while it is written and synced)
+    let output = telemetry_from(Cow::Owned(encoded), timeline, codec)?;
     if cancelled.load(Ordering::SeqCst) {
         return Err(CError::new("CANCELLED", "cancelled"));
     }

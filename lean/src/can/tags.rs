@@ -58,6 +58,13 @@ impl CanTest {
         }
         let Some((first, last)) = clip_range_of(clip_rels, start_key) else { return false };
         let (Some(from), Some(to)) = (super::prune::start_of(&self.car, first), super::prune::start_of(&self.car, last)) else { return false };
+        if minute_in(&self.minutes, from, from.max(to) + CLIP_MS) {
+            return true;
+        }
+        // all of it in the hour that comes twice when the clocks go back: it may be of the other one
+        // (a clip outside that hour tells which one a recording is of)
+        let other = |name| super::prune::starts_of(&self.car, name)?.1;
+        let (Some(from), Some(to)) = (other(first), other(last)) else { return false };
         minute_in(&self.minutes, from, from.max(to) + CLIP_MS)
     }
 }
@@ -183,5 +190,23 @@ mod tests {
         }
         let none = tags.test_for(&car, &[], 2, &times);
         assert!(!none.covers(["RecentClips/2026-10-01_10-04-00-front.mp4"], None), "no minutes, no tag");
+    }
+
+    #[test]
+    fn a_recording_of_the_hour_that_comes_twice_is_tagged_by_the_data_of_either() {
+        let car = |zone: &str| Car { id: zone.into(), name: "Car".into(), timezone: zone.into(), root: None, studio_root: None, car: None };
+        let covers = |zone: &str, utc: &str, rels: &[&str]| {
+            let minute = super::super::prune::start_of(&car("UTC"), utc).unwrap();
+            CanTags::default().test_for(&car(zone), &["k".to_string()], 1, &|_: &str| vec![minute]).covers(rels.iter().copied(), None)
+        };
+        let (us, eu) = (["2026-11-01_01-30-00-front.mp4"], ["2026-10-25_02-30-00-front.mp4"]);
+        for (zone, rels, times) in [("America/Chicago", us, ["2026-11-01_06-30-00", "2026-11-01_07-30-00"]), ("Europe/Berlin", eu, ["2026-10-25_00-30-00", "2026-10-25_01-30-00"])] {
+            for utc in times {
+                assert!(covers(zone, utc, &rels), "{zone} {utc}");
+            }
+            assert!(!covers(zone, "2026-11-01_09-30-00", &rels) && !covers(zone, "2026-10-25_03-30-00", &rels));
+        }
+        // begun before that hour: it is of the first one
+        assert!(!covers("America/Chicago", "2026-11-01_07-05-00", &["2026-11-01_00-59-00-front.mp4", "2026-11-01_01-05-00-front.mp4"]));
     }
 }

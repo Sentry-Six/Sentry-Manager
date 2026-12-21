@@ -230,7 +230,7 @@ fn the_link_off_until_made_only_with_its_token_plain_text_per_stat() {
     // the plugin: the files under assets/streamdeck, zipped
     let (s, h, zip) = body(can.handle(&req(Method::GET, "/api/can/stream-deck/plugin", true)).unwrap());
     assert_eq!(s, 200);
-    assert_eq!(h["content-disposition"], "attachment; filename=\"Sentry_Six_CAN_Stats.streamDeckPlugin\"");
+    assert_eq!(h["content-disposition"], "attachment; filename=\"Sentry_Manager_CAN_Stats.streamDeckPlugin\"");
     assert_eq!(h["content-type"], "application/octet-stream");
     let names: Vec<String> = sentry_lean::ui::zip::read_zip(&zip, &Default::default()).unwrap().into_iter().map(|e| e.name).collect();
     for f in ["manifest.json", "bin/plugin.js", "stats.js", "pi.html", "images/key@2x.png"] {

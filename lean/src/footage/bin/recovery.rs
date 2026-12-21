@@ -207,6 +207,18 @@ fn recover_item(app: &App, vehicle: &Vehicle, root: &Path, store: &str, item: &m
     {
         return Ok(false);
     }
+    if let Some(why) = gone(app, vehicle, root, item) {
+        if why == Gone::Back {
+            actions::protect_restored(app, item, &item.files.iter().map(|f| f.rel.clone()).collect::<Vec<_>>())?;
+        }
+        unlist(app, &item.id)?;
+        return Ok(true);
+    }
+    if item.files.iter().any(|f| f.journal.as_ref().is_some_and(|j| {
+        matches!(j.proof.inspect(root, &f.bin_rel, false), Ok(Seen::Match))
+    })) {
+        note_seen(app, &item.id, bin_place(vehicle, root).as_deref());
+    }
     let working = item.files.iter().any(|f| {
         let j = f.journal.as_ref().unwrap();
         f.pending
@@ -231,7 +243,10 @@ fn recover_item(app: &App, vehicle: &Vehicle, root: &Path, store: &str, item: &m
             app.core.on_deleted(&item.vehicle_id, &deleted.json());
         }
         prune_bin(root, &item.files);
-        app.core.db().remove_bin_item(&item.id)?;
+        let restored: Vec<_> = item.files.iter().filter_map(|f| f.journal.as_ref()
+            .filter(|j| j.location == Location::Footage).map(|j| j.origin.clone())).collect();
+        actions::protect_restored(app, item, &restored)?;
+        unlist(app, &item.id)?;
         return Ok(true);
     }
     if item.files != previous {
@@ -304,6 +319,17 @@ pub fn reconcile(app: &Arc<App>, vid: &str) -> Res<(usize, usize)> {
             }
             if let Some(item) = known.get(&id) {
                 if item.vehicle_id != vid {
+                    // A different vehicle can take over the same storage only after
+                    // its previous registration is gone and the journal agrees.
+                    if !item.files.is_empty() && item.files.iter().all(|f| f.journal.as_ref().is_some_and(|j|
+                        &j.storage == store && matches!(j.proof.inspect(root, &f.bin_rel, true), Ok(Seen::Match))))
+                        && !app.vehicles.try_list()?.iter().any(|v| v.id == item.vehicle_id)
+                    {
+                        let kept: Vec<String> = db.protected_set(&item.vehicle_id)?.into_iter().collect();
+                        db.set_protected(vid, &kept, true)?;
+                        if db.reassign_bin_item(&id, &item.vehicle_id, vid)? { adopted += 1; }
+                        continue;
+                    }
                     log(
                         app,
                         Level::Warn,
@@ -317,7 +343,10 @@ pub fn reconcile(app: &Arc<App>, vid: &str) -> Res<(usize, usize)> {
                 }
             }
             let walk = walk_binned(&root, &id, &store);
-            if !walk.incomplete && walk.files.is_empty() && !known.contains_key(&id) {
+            // Never adopt or prune an incomplete inventory. A later scan
+            // can retry when the directory is readable again.
+            if walk.incomplete { continue; }
+            if walk.files.is_empty() && !known.contains_key(&id) {
                 if !adoptable(&id) {
                     continue;
                 }

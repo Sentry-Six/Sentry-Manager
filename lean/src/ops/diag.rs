@@ -28,7 +28,7 @@ fn meminfo_kb(key: &str) -> Option<f64> {
     std::fs::read_to_string("/proc/meminfo").ok()?.lines().find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix(':')).and_then(|r| r.trim().split_whitespace().next()?.parse::<f64>().ok()))
 }
 
-fn rss_bytes() -> Option<f64> {
+pub(crate) fn rss_bytes() -> Option<f64> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
     s.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|r| r.trim().split_whitespace().next()?.parse::<f64>().ok()).map(|k| k * 1024.0)
 }

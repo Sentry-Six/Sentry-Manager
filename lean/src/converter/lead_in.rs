@@ -80,15 +80,18 @@ pub fn describe(tree: &Tree, track: usize, samples: &[Sample], timescale: u32) -
         r.reason = Some("no-decodable-frame".into());
         return r;
     }
+    // (a sample that lasts no time before the last one starts the next at
+    // its own time: frame_num::Undecodable leaves it out, with its time)
     for i in 1..samples.len() {
-        if samples[i].pts <= samples[i - 1].pts {
+        let zero_before = i - 1 < real && samples[i - 1].duration == 0;
+        if samples[i].pts < samples[i - 1].pts || (samples[i].pts == samples[i - 1].pts && !zero_before) {
             r.reason = Some("reordered".into());
             return r;
         }
     }
     let mut ticks = Vec::with_capacity(real);
-    for s in &samples[..real] {
-        if s.duration <= 0 || s.duration as u64 > UINT32_MAX {
+    for (i, s) in samples[..real].iter().enumerate() {
+        if s.duration < 0 || (s.duration == 0 && i == 0) || s.duration as u64 > UINT32_MAX {
             r.reason = Some("timing".into());
             return r;
         }
@@ -128,11 +131,35 @@ pub fn source_timing_for(lead_in: Option<&LeadIn>, undecodable: Option<&Undecoda
     if hold_frames(lead_in) > 0 {
         let l = lead_in.unwrap();
         return match (&l.duration_ticks, l.timescale) {
-            (Some(t), Some(ts)) => Some((ts, t.clone())),
+            // (never a frame that lasts no time: that one is left out, through
+            // Undecodable, or the clip is refused)
+            (Some(t), Some(ts)) if !t.contains(&0) => Some((ts, t.clone())),
             _ => None,
         };
     }
     None
+}
+
+/// The pictures the encode leaves out (its select filter), counted as the
+/// decoder shows them: the original's zero-length frames before its last,
+/// less the frames before the first keyframe (never decoded, held instead)
+/// and the frames the decoder skips. Empty when there are none, or when the
+/// clip's timing is not known (it is then refused by the verifier).
+pub fn filtered_frames(lead_in: Option<&LeadIn>, undecodable: Option<&Undecodable>) -> Vec<usize> {
+    if undecodable_frames(undecodable) == 0 {
+        return vec![];
+    }
+    let u = undecodable.unwrap();
+    let start = lead_in.and_then(|l| l.frames).unwrap_or(0);
+    let mut out = Vec::with_capacity(u.zero_length.len());
+    for &z in &u.zero_length {
+        let skipped = u.samples.iter().filter(|&&s| s < z && !u.zero_length.contains(&s)).count();
+        match z.checked_sub(start + skipped) {
+            Some(n) => out.push(n),
+            None => return vec![],
+        }
+    }
+    out
 }
 
 fn stts_payload(durations: &[u64]) -> Vec<u8> {
@@ -215,8 +242,10 @@ pub(super) fn movie_timescale(tree: &Tree, mvhd: usize) -> CResult<u32> {
 /// replacements: node -> Some(new payload) or None (leave the box out)
 fn serialize(tree: &Tree, i: usize, repl: &HashMap<usize, Option<Vec<u8>>>, out: &mut Vec<u8>) -> CResult<()> {
     let n = tree.node(i);
-    let payload: Vec<u8> = if let Some(Some(r)) = repl.get(&i) {
-        r.clone()
+    let _ = serialized_header_size;
+    // (a box's own bytes, the media data among them, go straight into `out`)
+    if let Some(Some(r)) = repl.get(&i) {
+        mp4w::append_box(out, &n.typ, r, n.header)
     } else if !n.children.is_empty() {
         let mut p = Vec::new();
         for &c in &n.children {
@@ -224,13 +253,10 @@ fn serialize(tree: &Tree, i: usize, repl: &HashMap<usize, Option<Vec<u8>>>, out:
                 serialize(tree, c, repl, &mut p)?;
             }
         }
-        p
+        mp4w::append_box(out, &n.typ, &p, n.header)
     } else {
-        tree.payload(i)?.to_vec()
-    };
-    out.extend(mp4w::serialize_box(&n.typ, &payload, n.header)?);
-    let _ = serialized_header_size;
-    Ok(())
+        mp4w::append_box(out, &n.typ, tree.payload(i)?, n.header)
+    }
 }
 
 /// retimeToSource(encodedMp4, timing)
@@ -303,6 +329,28 @@ pub fn retime_to_source(encoded: &[u8], timescale: u32, ticks: &[u64]) -> CResul
 mod tests {
     use super::*;
     use crate::converter::mp4w::tests::{bx, simple};
+
+    #[test]
+    fn frames_left_out_are_counted_as_the_decoder_shows_them() {
+        let u = |samples: Vec<usize>, zero: Vec<usize>| Undecodable { frames: Some(samples.len()), samples, reason: None, timescale: Some(1000), duration_ticks: Some(vec![]), zero_length: zero };
+        let lead = |frames: usize| LeadIn { frames: Some(frames), hold: frames, sync_sample_index: Some(frames), reason: None, timescale: None, duration_ticks: None };
+        // from the first frame
+        assert_eq!(filtered_frames(Some(&lead(0)), Some(&u(vec![10], vec![10]))), vec![10]);
+        // after 5 frames before the first keyframe (never decoded)
+        assert_eq!(filtered_frames(Some(&lead(5)), Some(&u(vec![5, 20], vec![5, 20]))), vec![0, 15]);
+        // after a frame the decoder skips, and one it skips is never filtered too
+        assert_eq!(filtered_frames(Some(&lead(0)), Some(&u(vec![16, 17, 30], vec![17, 30]))), vec![16, 29]);
+        assert_eq!(filtered_frames(Some(&lead(0)), Some(&u(vec![16], vec![]))), Vec::<usize>::new());
+        // nothing dropped, or not known: nothing filtered
+        assert!(filtered_frames(Some(&lead(0)), Some(&Undecodable { frames: None, ..u(vec![10], vec![10]) })).is_empty());
+        // (inconsistent: a zero-length frame before the first keyframe) nothing filtered,
+        // so the encode's frame count does not match and the clip is refused
+        assert!(filtered_frames(Some(&lead(5)), Some(&u(vec![2], vec![2]))).is_empty());
+        // a lead-in's timing with a frame that lasts no time is never given to the encode
+        let held = LeadIn { timescale: Some(1000), duration_ticks: Some(vec![33, 33, 0, 33]), ..lead(1) };
+        assert_eq!(source_timing_for(Some(&held), None), None);
+        assert_eq!(source_timing_for(Some(&LeadIn { duration_ticks: Some(vec![33, 33, 34, 33]), ..held }), None), Some((1000, vec![33, 33, 34, 33])));
+    }
 
     #[test]
     fn header_only_timing_boxes_are_refused_not_a_crash() {

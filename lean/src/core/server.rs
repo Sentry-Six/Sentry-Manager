@@ -477,7 +477,7 @@ async fn handle(state: Arc<AppState>, req: Request<Body>, conn: ConnInfo) -> Res
         return r;
     }
     if user.is_none() && !public_static {
-        let pending = super::auth::parse_cookies(&cookie_header).get("sm_pending").cloned().filter(|t| (20..=80).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+        let pending = super::auth::parse_cookies(&cookie_header).get(&state.auth.pending_cookie_name()).cloned().filter(|t| (20..=80).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
         let to = if state.accounts.pending_user(pending.as_deref()).is_some() { "/login/code" } else { "/login" };
         let search = raw_query.as_ref().filter(|q| !q.is_empty()).map(|q| format!("?{q}")).unwrap_or_default();
         let next = if p == "/" { String::new() } else { format!("?next={}", encode_uri_component(&format!("{p}{search}"))) };
@@ -644,9 +644,26 @@ where
 pub fn reload_tls(state: &AppState) -> Result<(), String> {
     let Some(tls) = &state.tls else { return Ok(()) };
     let m = tls.load()?;
-    let cfg = super::tls::server_config(&m, true)?;
+    let cfg = serving_config(state, m)?;
     *state.tls_config.write().unwrap() = Some(cfg);
     Ok(())
+}
+
+/// The setting (Settings > Security) that serves the post-quantum certificate to
+/// the clients that can check it. Off until the owner turns it on: a device that
+/// trusts only the classic CA would otherwise warn in Chrome 150+.
+pub const PQ_SETTING: &str = "tlsPostQuantum";
+
+pub fn pq_on(state: &AppState) -> bool {
+    matches!(state.setting(PQ_SETTING), Ok(Some(serde_json::Value::Bool(true))))
+}
+
+/// The TLS settings for this key and certificate, with the post-quantum twin only while it is on.
+pub fn serving_config(state: &AppState, mut m: super::tls::Material) -> Result<std::sync::Arc<rustls::ServerConfig>, String> {
+    if !pq_on(state) {
+        m.pq = None;
+    }
+    super::tls::server_config(&m, true)
 }
 
 /// Connections open on the web port in all (more than a household's devices ever need),
@@ -743,7 +760,7 @@ pub async fn serve(state: Arc<AppState>) -> std::io::Result<()> {
     let port = state.config.port;
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     if state.tls.is_none() {
-        state.log.warn(format!("Sentry Six Manager on http://{host}:{port} WITHOUT HTTPS (TLS_MODE=off): only use this behind a reverse proxy that does HTTPS."));
+        state.log.warn(format!("Sentry Manager on http://{host}:{port} WITHOUT HTTPS (TLS_MODE=off): only use this behind a reverse proxy that does HTTPS."));
         let cap = web_connections(open_files_limit());
         let slots = Arc::new(tokio::sync::Semaphore::new(cap));
         let loopback = Arc::new(tokio::sync::Semaphore::new(LOOPBACK_RESERVE));
@@ -802,7 +819,7 @@ pub async fn serve(state: Arc<AppState>) -> std::io::Result<()> {
             }
         }
     }
-    state.log.info(format!("Sentry Six Manager on https://{host}:{port} (lean)"));
+    state.log.info(format!("Sentry Manager on https://{host}:{port} (lean)"));
     let cap = web_connections(open_files_limit());
     let slots = Arc::new(tokio::sync::Semaphore::new(cap));
     let loopback = Arc::new(tokio::sync::Semaphore::new(LOOPBACK_RESERVE));
@@ -1482,9 +1499,17 @@ mod tests {
         assert!(too_many(&a), "{a:?}");
         assert_eq!(*warnings.lock().unwrap(), vec!["Device port: 256 connections open in all; answering 503 to 127.0.0.20".to_string()]);
         drop(held);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let mut s = upload_from([127, 0, 0, 20], addr, 2, b"ok", None).await;
-        let a = answer(&mut s).await;
+        // (the test's clock does not wait for the real sockets: asked until their end has been seen)
+        let mut a = String::new();
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(10));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut s = upload_from([127, 0, 0, 20], addr, 2, b"ok", None).await;
+            a = answer(&mut s).await;
+            if !too_many(&a) {
+                break;
+            }
+        }
         assert!(a.starts_with("HTTP/1.1 200"), "slots given back: {a:?}");
         let _ = std::fs::remove_dir_all(dir);
     }

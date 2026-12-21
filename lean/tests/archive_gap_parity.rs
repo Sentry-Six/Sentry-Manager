@@ -47,7 +47,7 @@ fn input_of(i: &Value) -> (Files, Input<'static>) {
             ctime_ms: f(&x["ctimeMs"]),
             birthtime_ms: f(&x["birthtimeMs"]),
             kind: if x["kind"] == json!("clip") { Kind::Clip } else { Kind::Asset },
-            typ: leak(x["type"].as_str().unwrap_or("")),
+            typ: x["type"].as_str().unwrap_or("").into(),
             day: x["day"].as_str().unwrap_or("").into(),
             camera: x["camera"].as_str().map(Into::into),
             event_id: None,

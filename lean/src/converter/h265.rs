@@ -387,12 +387,21 @@ pub fn plan_chunk_offset_tables(
     Ok((growth, out))
 }
 
-fn ser_box(typ: &[u8; 4], payload: &[u8], header: u64) -> CResult<Vec<u8>> {
-    let h = serialized_header_size(payload.len() as u64, header)?;
-    if payload.len() as u64 + h > mp4w::MAX_SAFE {
+/// The header of a rebuilt box of `payload` bytes, written onto the end of `out` (its
+/// payload is then appended by the caller)
+fn ser_box_header(out: &mut Vec<u8>, typ: &[u8; 4], payload: u64, header: u64) -> CResult<()> {
+    let h = serialized_header_size(payload, header)?;
+    if payload + h > mp4w::MAX_SAFE {
         return Err(err("UNSUPPORTED_CONTAINER", format!("Rebuilt {} box cannot be represented safely", mp4w::type_str(typ))));
     }
-    mp4w::serialize_box(typ, payload, header)
+    mp4w::append_box_header(out, typ, payload, header)
+}
+
+/// A rebuilt box written onto the end of `out`
+fn ser_box(out: &mut Vec<u8>, typ: &[u8; 4], payload: &[u8], header: u64) -> CResult<()> {
+    ser_box_header(out, typ, payload.len() as u64, header)?;
+    out.extend_from_slice(payload);
+    Ok(())
 }
 
 fn stsz_payload(tree: &Tree, i: usize, sizes: &[u64]) -> CResult<Vec<u8>> {
@@ -585,34 +594,42 @@ fn rebuild(tree: &Tree, video: usize, insertions_by_sample: &[Vec<u8>]) -> CResu
                 Some(&t) if tables[t].co64 => *b"co64",
                 _ => n.typ,
             };
-            out.extend(ser_box(&typ, r, n.header)?);
-            return Ok(());
+            return ser_box(out, &typ, r, n.header);
         }
         if &n.typ == b"mdat" {
+            // (the media data and its insertions go straight into `out`, after the header
+            // their total size gives)
             let (cs, e) = (safe(n.content, "mdat content start")?, safe(n.end, "mdat end")?);
-            let mut p = Vec::with_capacity(e - cs + by_mdat[&i].iter().map(|x| data[x.1].len()).sum::<usize>());
+            let mut checked = Vec::with_capacity(by_mdat[&i].len());
             let mut cur = cs;
             for &(off, si) in &by_mdat[&i] {
                 let off = safe(off, "Telemetry insertion offset")?;
-                p.extend_from_slice(&tree.buf[cur..off]);
-                p.extend_from_slice(&data[si]);
+                // (each piece's bounds checked here, as before, before anything is written)
+                let _ = &tree.buf[cur..off];
+                checked.push((off, si));
                 cur = off;
             }
-            p.extend_from_slice(&tree.buf[cur..e]);
-            out.extend(ser_box(&n.typ, &p, n.header)?);
+            let _ = &tree.buf[cur..e];
+            let size = e - cs + by_mdat[&i].iter().map(|x| data[x.1].len()).sum::<usize>();
+            ser_box_header(out, &n.typ, size as u64, n.header)?;
+            let mut cur = cs;
+            for (off, si) in checked {
+                out.extend_from_slice(&tree.buf[cur..off]);
+                out.extend_from_slice(&data[si]);
+                cur = off;
+            }
+            out.extend_from_slice(&tree.buf[cur..e]);
             return Ok(());
         }
-        let payload = if !n.children.is_empty() {
+        if !n.children.is_empty() {
             let mut p = Vec::new();
             for &c in &n.children {
                 ser(tree, c, repl, table_of, tables, by_mdat, data, &mut p)?;
             }
-            p
+            ser_box(out, &n.typ, &p, n.header)
         } else {
-            direct_payload(tree, i)?.to_vec()
-        };
-        out.extend(ser_box(&n.typ, &payload, n.header)?);
-        Ok(())
+            ser_box(out, &n.typ, direct_payload(tree, i)?, n.header)
+        }
     }
     let mut out = Vec::with_capacity(tree.buf.len() + insertions_by_sample.iter().map(|d| d.len()).sum::<usize>());
     for &c in tree.top() {

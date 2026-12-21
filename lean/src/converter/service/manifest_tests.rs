@@ -58,7 +58,7 @@ fn catch_up(h: &Harness, count: usize) -> Arc<Runtime> {
     eprintln!("generated catch-up: items={count} bytes={} budget={budget:?}", m.to_json().len());
     let rt = h.service().ensure_runtime(&id).unwrap();
     for item in &m.items[..14.min(count)] {
-        Service::set_ownership(&rt, item.id(), Some(ownership_of(item.value())));
+        Service::set_ownership(&rt, item.id(), Some(ownership_of(&item.value())));
     }
     rt
 }

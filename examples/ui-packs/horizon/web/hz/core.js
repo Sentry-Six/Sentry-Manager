@@ -111,12 +111,15 @@ export function toast(text, tone = 'ok') {
 }
 
 // ---------- dialogs ----------
-function modal(html, { wide = false, onOpen } = {}) {
+function modal(html, { wide = false, cls = '', onOpen } = {}) {
   return new Promise((resolve) => {
     const dlg = qs('#hz-dlg');
     const form = qs('#hz-dlg-form');
-    dlg.classList.toggle('wide', wide);
+    dlg.className = `dlg hud${wide ? ' wide' : ''}${cls ? ` ${cls}` : ''}`;
     form.innerHTML = html;
+    // a screen reader names the dialog by its heading
+    const head = form.querySelector('.dlg-h h2');
+    if (head) { head.id = 'hz-dlg-title'; dlg.setAttribute('aria-labelledby', head.id); } else dlg.removeAttribute('aria-labelledby');
     dlg.returnValue = '';
     const done = () => {
       dlg.removeEventListener('close', done);
@@ -150,8 +153,48 @@ export async function askText({ title, label, value = '', yes = 'Save', type = '
   return v === 'yes' ? input.value : null;
 }
 
-export function sheet(title, html, { wide = true, onOpen } = {}) {
-  return modal(`<header class="dlg-h"><h2>${h(title)}</h2><button class="btn icon ghost" value="close" aria-label="Close">${ico('x')}</button></header><div class="dlg-b">${html}</div>`, { wide, onOpen });
+export function sheet(title, html, { wide = true, cls = '', onOpen } = {}) {
+  return modal(`<header class="dlg-h"><h2>${h(title)}</h2><button class="btn icon ghost" value="close" aria-label="Close">${ico('x')}</button></header><div class="dlg-b">${html}</div>`, { wide, cls, onOpen });
+}
+
+// ---------- What's new (the data and the once-per-update rule: web/changelog.js) ----------
+const KIND_TONE = { new: 'cyan', improved: 'mag', fixed: 'grn', security: 'org' };
+function newsHtml(cl, builds) {
+  if (!builds.length) return '<p class="dim">Nothing in the changelog yet.</p>';
+  return builds.map((b, i) => {
+    const date = cl.changelogDate(b.date);
+    return `<section class="news-b" aria-labelledby="news-b${i}"><header class="news-h"><h3 id="news-b${i}">${h(cl.buildHeading(b))}</h3>${date ? `<time class="dim small mono" datetime="${h(b.date)}">${h(date)}</time>` : ''}</header>
+      ${b.title ? `<p class="news-t">${h(b.title)}</p>` : ''}
+      ${cl.groupChanges(b).map((g) => `<h4 class="news-k"><span class="pill ${KIND_TONE[g.type] || ''}"><span aria-hidden="true">${h(g.mark)}</span>${h(g.label)}</span></h4><ul class="news-l">${g.items.map((t) => `<li>${h(t)}</li>`).join('')}</ul>`).join('')}</section>`;
+  }).join('');
+}
+// The What's new window: `builds` as given (after an update), or, without them, every
+// build read from the server (Settings > Updates), with a Try again when that fails.
+export async function whatsNew(builds) {
+  const cl = await import('/web/changelog.js');
+  const dlg = qs('#hz-dlg');
+  // after sign-in another window may be up already: this one waits its turn
+  if (dlg.open) await new Promise((r) => dlg.addEventListener('close', r, { once: true }));
+  return sheet("What's new", builds ? newsHtml(cl, builds) : '<p class="dim" role="status">Reading the changelog…</p>', {
+    wide: false, cls: 'news',
+    onOpen(form) {
+      const body = form.querySelector('.dlg-b');
+      // the list scrolls: a stop for Tab, so the keys can scroll it
+      Object.assign(body, { tabIndex: 0, role: 'region' });
+      body.setAttribute('aria-label', 'Changes');
+      if (builds) return;
+      const read = async () => {
+        body.innerHTML = '<p class="dim" role="status">Reading the changelog…</p>';
+        try {
+          body.innerHTML = newsHtml(cl, (await cl.loadChangelog()).builds);
+        } catch (err) {
+          body.innerHTML = `<div role="alert"><p>${h(err.message || 'The changelog could not be read.')}</p></div><div class="row"><button class="btn" type="button" data-retry>${ico('refresh')}Try again</button></div>`;
+          body.querySelector('[data-retry]').onclick = () => { form.querySelector('.dlg-h button').focus(); read(); };
+        }
+      };
+      read();
+    }
+  });
 }
 
 let confirming = null;

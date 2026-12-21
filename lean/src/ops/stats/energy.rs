@@ -120,7 +120,8 @@ struct NodeReading {
     t: i64,
     w: f64,
     encoding: bool,
-    job: Option<String>,
+    /// the jobs that ran then
+    jobs: Vec<String>,
 }
 
 pub struct Energy {
@@ -130,10 +131,12 @@ pub struct Energy {
     days: Vec<(String, f64)>,
     costs: Vec<(String, f64)>,
     jobs: Vec<(String, Job)>,
-    job: Option<String>,
+    /// the jobs that run now: each sample's energy is split evenly over them
+    running: Vec<String>,
     progress_of: Option<ProgressOf>,
     seen: HashMap<String, (f64, f64)>,
-    marked: bool,
+    /// those of `running` that began since the last sample
+    fresh: Vec<String>,
     peaks: Vec<(String, f64, f64)>,
     nodes: HashMap<String, Option<NodeReading>>,
 }
@@ -163,10 +166,10 @@ impl Energy {
             days: Vec::new(),
             costs: Vec::new(),
             jobs: Vec::new(),
-            job: None,
+            running: Vec::new(),
             progress_of,
             seen: HashMap::new(),
-            marked: false,
+            fresh: Vec::new(),
             peaks: Vec::new(),
             nodes: HashMap::new(),
         }
@@ -217,11 +220,12 @@ impl Energy {
             _ => None,
         };
         let counted = ms.is_some_and(|ms| ms > 0 && ms <= self.max_gap_ms);
-        let now = self.job.clone().and_then(|j| self.progress(&j));
-        if self.job.is_some() {
-            self.follow(now, !counted || self.marked);
+        let now: Vec<(String, Option<(f64, f64)>)> = self.running.iter().map(|j| (j.clone(), self.progress(j))).collect();
+        for (job, p) in &now {
+            let skipped = !counted || self.fresh.contains(job);
+            self.follow(job, *p, skipped);
         }
-        self.marked = false;
+        self.fresh.clear();
         if !counted {
             return;
         }
@@ -239,48 +243,56 @@ impl Energy {
                 None => self.costs.push((key, c)),
             }
         }
-        if let Some(job) = self.job.clone() {
-            if get(&self.jobs, &job).is_none() {
-                self.jobs.push((job.clone(), Job::new(t)));
-            }
-            let j = get_mut(&mut self.jobs, &job).unwrap();
+        let share = now.len() as f64;
+        for (job, p) in now {
+            let j = self.job_mut(&job, t);
             if j.base.is_none() {
-                if let Some(n) = now {
+                if let Some(n) = p {
                     j.base = Some(Base { clips: n.0, saved_b: n.1, wh: j.wh });
                 }
             }
-            j.wh += wh;
+            j.wh += wh / share;
             j.seconds += ms as f64 / 1000.0;
             j.at = t as f64;
             if let Some(c) = cost {
-                j.cost = Some(j.cost.unwrap_or(0.0) + c);
+                j.cost = Some(j.cost.unwrap_or(0.0) + c / share);
             }
         }
     }
 
-    fn follow(&mut self, now: Option<(f64, f64)>, skipped: bool) {
-        let Some(job) = self.job.clone() else { return };
-        let seen = self.seen.get(&job).copied();
-        if let (true, Some(j), Some(seen), Some(now)) = (skipped, get_mut(&mut self.jobs, &job), seen, now) {
+    /// The job's record, made when it has none yet.
+    fn job_mut(&mut self, job: &str, t: i64) -> &mut Job {
+        if get(&self.jobs, job).is_none() {
+            self.jobs.push((job.to_string(), Job::new(t)));
+        }
+        get_mut(&mut self.jobs, job).unwrap()
+    }
+
+    fn follow(&mut self, job: &str, now: Option<(f64, f64)>, skipped: bool) {
+        let seen = self.seen.get(job).copied();
+        if let (true, Some(j), Some(seen), Some(now)) = (skipped, get_mut(&mut self.jobs, job), seen, now) {
             if let Some(b) = j.base {
                 j.base = Some(Base { clips: (b.clips + now.0 - seen.0).max(0.0), saved_b: b.saved_b + now.1 - seen.1, wh: b.wh });
             }
         }
         if let Some(now) = now {
-            self.seen.insert(job, now);
+            self.seen.insert(job.to_string(), now);
         }
     }
 
-    /// A node's total W read at t, and whether it was converting clips of this server's job then.
+    /// A node's total W read at t, and whether it was converting clips of this server's jobs then
+    /// (split evenly over them: which job's is not known here).
     pub fn add_node(&mut self, node: &str, t: i64, watts: Option<f64>, encoding: bool, price: Option<f64>) {
         let w = finite(watts);
         let prev = self.nodes.get(node).cloned().flatten();
         if w.is_some() {
             self.note_peak(&format!("node:{node}"), w, t as f64);
         }
-        self.nodes.insert(node.to_string(), w.map(|w| NodeReading { t, w, encoding, job: self.job.clone() }));
-        let (Some(prev), Some(w), Some(job)) = (prev, w, self.job.clone()) else { return };
-        if prev.job.as_deref() != Some(job.as_str()) {
+        self.nodes.insert(node.to_string(), w.map(|w| NodeReading { t, w, encoding, jobs: self.running.clone() }));
+        let (Some(prev), Some(w)) = (prev, w) else { return };
+        // (only the jobs that ran at both readings)
+        let jobs: Vec<String> = self.running.iter().filter(|j| prev.jobs.contains(j)).cloned().collect();
+        if jobs.is_empty() {
             return;
         }
         if !prev.encoding && !encoding {
@@ -290,29 +302,30 @@ impl Energy {
         if !(ms > 0 && ms <= NODE_GAP_MS) {
             return;
         }
-        let wh = (prev.w + w) / 2.0 * (ms as f64 / 3_600_000.0);
-        if get(&self.jobs, &job).is_none() {
-            self.jobs.push((job.clone(), Job::new(t)));
-        }
-        let j = get_mut(&mut self.jobs, &job).unwrap();
-        j.wh += wh;
-        j.node_wh = Some(j.node_wh.unwrap_or(0.0) + wh);
-        if let Some(p) = finite(price) {
-            j.cost = Some(j.cost.unwrap_or(0.0) + wh / 1000.0 * p);
+        let wh = (prev.w + w) / 2.0 * (ms as f64 / 3_600_000.0) / jobs.len() as f64;
+        for job in &jobs {
+            let j = self.job_mut(job, t);
+            j.wh += wh;
+            j.node_wh = Some(j.node_wh.unwrap_or(0.0) + wh);
+            if let Some(p) = finite(price) {
+                j.cost = Some(j.cost.unwrap_or(0.0) + wh / 1000.0 * p);
+            }
         }
     }
 
-    pub fn mark_job(&mut self, job: Option<&str>) {
-        let job = job.map(str::to_string);
-        if job != self.job {
-            self.marked = true;
+    /// The jobs whose energy is counted from now on.
+    pub fn mark_jobs(&mut self, jobs: &[String]) {
+        for j in jobs {
+            if !self.running.contains(j) && !self.fresh.contains(j) {
+                self.fresh.push(j.clone());
+            }
         }
-        self.job = job;
+        self.running = jobs.to_vec();
     }
 
     /// A job needs power samples to keep coming.
     pub fn active(&self) -> bool {
-        self.job.is_some()
+        !self.running.is_empty()
     }
 
     pub fn summary(&self, t: i64) -> Value {
@@ -358,11 +371,11 @@ impl Energy {
         jobs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         let n = jobs.len().saturating_sub(JOBS_KEPT);
         for (id, _) in &jobs[..n] {
-            if Some(id) != self.job.as_ref() {
+            if !self.running.contains(id) {
                 self.jobs.retain(|e| &e.0 != id);
             }
         }
-        let keep: Vec<String> = self.seen.keys().filter(|id| get(&self.jobs, id).is_some() || Some(*id) == self.job.as_ref()).cloned().collect();
+        let keep: Vec<String> = self.seen.keys().filter(|id| get(&self.jobs, id).is_some() || self.running.contains(id)).cloned().collect();
         self.seen.retain(|k, _| keep.contains(k));
     }
 
@@ -458,7 +471,7 @@ mod tests {
         let p = Arc::new(Mutex::new((10.0, 1000.0)));
         let pp = p.clone();
         let mut e = Energy::new(2000, Some(Box::new(move |_| Some(*pp.lock().unwrap()))));
-        e.mark_job(Some("j1"));
+        e.mark_jobs(&["j1".to_string()]);
         e.add(0, Some(50.0), None);
         e.add(2000, Some(50.0), None);
         let j = e.summary(2000)["byJob"]["j1"].clone();
@@ -475,6 +488,43 @@ mod tests {
         let mut again = Energy::new(2000, None);
         again.load(&saved);
         assert_eq!(again.summary(102_000)["byJob"], e.summary(102_000)["byJob"]);
+    }
+
+    #[test]
+    fn two_jobs_at_once_share_the_energy_and_keep_their_own_clips() {
+        use std::sync::{Arc, Mutex};
+        let done = Arc::new(Mutex::new(HashMap::from([("a".to_string(), 10.0), ("b".to_string(), 100.0)])));
+        let d = done.clone();
+        let mut e = Energy::new(5000, Some(Box::new(move |id: &str| d.lock().unwrap().get(id).map(|c| (*c, *c * 1000.0)))));
+        let both = ["a".to_string(), "b".to_string()];
+        e.mark_jobs(&both);
+        e.add(0, Some(100.0), Some(0.3));
+        e.add_node("n1", 0, Some(60.0), true, None);
+        for i in 1..=12i64 {
+            // (each job finishes a clip now and then; a snapshot of either changes nothing)
+            e.mark_jobs(&both);
+            e.add(i * 5000, Some(100.0), Some(0.3));
+            *done.lock().unwrap().get_mut(if i % 2 == 0 { "a" } else { "b" }).unwrap() += 1.0;
+            if i % 6 == 0 {
+                e.add_node("n1", i * 5000, Some(60.0), true, None);
+            }
+        }
+        e.add(65_000, Some(100.0), Some(0.3));
+        let s = e.summary(65_000);
+        let of = |id: &str| s["byJob"][id].clone();
+        let n = |v: &Value| v.as_f64().unwrap();
+        let (a, b) = (of("a"), of("b"));
+        // the node's minute at 60 W is 1 Wh, half each
+        assert_eq!((n(&a["nodeWh"]), n(&b["nodeWh"])), (0.5, 0.5));
+        assert!((n(&a["wh"]) + n(&b["wh"]) - 1.0 - n(&s["todayWh"])).abs() < 0.01, "{s}");
+        assert!((n(&a["cost"]) + n(&b["cost"]) - n(&s["todayCost"])).abs() < 1e-5, "{s}");
+        assert_eq!((n(&a["base"]["clips"]), n(&b["base"]["clips"])), (10.0, 100.0), "no clip is skipped: 6 each since then");
+        // one ends: the other gets all of it from then on
+        e.mark_jobs(&both[1..]);
+        e.add(70_000, Some(100.0), Some(0.3));
+        let after = e.summary(70_000);
+        assert_eq!(after["byJob"]["a"]["wh"], a["wh"]);
+        assert!((n(&after["byJob"]["b"]["wh"]) - n(&b["wh"]) - 500.0 / 3600.0).abs() < 0.002);
     }
 
     // "power peaks: the highest watts per server are kept across a restart, bad readings and extra servers left out"
@@ -499,7 +549,7 @@ mod tests {
     #[test]
     fn a_node_counts_for_the_job_only_while_it_converts() {
         let mut e = Energy::new(2000, None);
-        e.mark_job(Some("j"));
+        e.mark_jobs(&["j".to_string()]);
         e.add_node("n1", 0, Some(100.0), false, None);
         e.add_node("n1", 30_000, Some(100.0), false, None);
         assert_eq!(e.summary(30_000)["byJob"].as_object().unwrap().len(), 0);

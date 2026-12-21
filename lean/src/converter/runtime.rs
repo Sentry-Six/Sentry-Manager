@@ -2,7 +2,7 @@
 //! `<data>/converter-jobs`, the private temp folder `<temp>/sentry-six-converter`
 //! (its real path), the verified-snapshot registry, the staging area and
 //! the job service; start() recovers every unfinished job (deferred, then
-//! one after the other, as Node does) and shutdown() stops them so a
+//! all of them, none waiting for another to end) and shutdown() stops them so a
 //! restart carries on.
 
 use super::error::{CError, CResult};
@@ -56,11 +56,21 @@ pub struct RuntimeOptions {
     /// the Recycle Bin, for an original a replace left beside its converted copy
     /// (leftovers.rs case c); None: such an original is kept and reported
     pub originals_bin: Option<Arc<dyn super::leftovers::OriginalsBin>>,
+    /// whether a source folder is read-only for this server (AutoOptions::read_only)
+    pub read_only: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    /// the vehicles' folders that moved (AutoOptions::moved_folders)
+    pub moved_folders: Option<super::auto_convert::MovedFolders>,
+    /// the free space beside an original (tests; None: asked of its share)
+    pub replacement_free_space: Option<super::staging::FreeSpaceFn>,
+    /// a helper server is being benchmarked: automatic conversion starts and resumes nothing
+    pub node_benchmark: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// told of the paused automatic jobs after each tick (AutoOptions::on_paused)
+    pub on_paused: Option<super::auto_convert::PausedJobs>,
 }
 
 impl RuntimeOptions {
     pub fn new(data_path: PathBuf, temp_path: PathBuf, ffmpeg: &str, ffprobe: &str) -> RuntimeOptions {
-        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, swap_gate: None, power_meter: None, is_cheap_now: None, too_hot: None, auto_timer: true, nodes: None, originals_bin: None }
+        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, swap_gate: None, too_hot: None, power_meter: None, is_cheap_now: None, auto_timer: true, nodes: None, originals_bin: None, read_only: None, moved_folders: None, replacement_free_space: None, node_benchmark: None, on_paused: None }
     }
 }
 
@@ -101,10 +111,19 @@ impl Bench {
 
 /// hasActiveJob({ manualOnly })
 pub fn has_active_job(service: &Service, manual_only: bool) -> bool {
-    service.list_summaries().unwrap_or_default().iter().any(|j| active_job(j, manual_only))
+    active_job(service, manual_only).is_some()
 }
 
-fn active_job(j: &Value, manual_only: bool) -> bool {
+/// The first job that is not finished (its summary).
+fn active_job(service: &Service, manual_only: bool) -> Option<Value> {
+    service.list_summaries().unwrap_or_default().into_iter().find(|j| {
+        !["completed", "failed", "cancelled"].contains(&j["state"].as_str().unwrap_or(""))
+            && !(j["state"] == "paused" && j["recovery"]["action"] == "manual-intervention")
+            && !(manual_only && (j["autoConvert"] == true || j["config"]["autoConvert"] == true))
+    })
+}
+
+fn is_active_job(j: &Value, manual_only: bool) -> bool {
     !["completed", "failed", "cancelled"].contains(&j["state"].as_str().unwrap_or(""))
         && !(j["state"] == "paused" && j["recovery"]["action"] == "manual-intervention")
         && !(manual_only && (j["autoConvert"] == true || j["config"]["autoConvert"] == true))
@@ -114,7 +133,7 @@ fn active_job(j: &Value, manual_only: bool) -> bool {
 pub(crate) fn preview_conversion(service: &Service) -> super::service::SResult<Option<String>> {
     let jobs = service.list_summaries()?;
     let encoding = !service.active_encodes().is_empty();
-    Ok(jobs.iter().find(|j| active_job(j, false) && (j["state"] != "paused" || encoding))
+    Ok(jobs.iter().find(|j| is_active_job(j, false) && (j["state"] != "paused" || encoding))
         .and_then(|j| j["id"].as_str()).map(String::from))
 }
 
@@ -140,7 +159,7 @@ impl Converter {
             None => store,
         });
         let mut staging = Tx::new(
-            staging::Options { temp_root: temp_root.clone(), chunk_size: STAGING_CHUNK_BYTES, max_active_leases: super::contracts::CONCURRENCY_MAX as usize, before_replace_original: o.before_replace_original, replacement_free_space: None },
+            staging::Options { temp_root: temp_root.clone(), chunk_size: STAGING_CHUNK_BYTES, max_active_leases: super::contracts::CONCURRENCY_MAX as usize, before_replace_original: o.before_replace_original, replacement_free_space: o.replacement_free_space },
             registry.clone(),
         ).map_err(|e| CError::new(&e.code, e.message))?;
         staging.journal_root = Some(jobs_root.clone());
@@ -237,8 +256,17 @@ impl Converter {
         *devices.encoding_now.lock().unwrap() = Some(Arc::new(move || b2.active() || s2.preview_active() || !s2.active_encodes().is_empty()));
         // automatic conversion (its own jobs are not in the way: one per vehicle)
         let mut ao = super::auto_convert::AutoOptions::new(Arc::new(service.clone()), super::auto_convert::real_scanner(), o.data_path.join("converter-auto"));
-        let (s3, b3) = (service.clone(), bench.clone());
-        ao.is_busy = Arc::new(move || b3.active() || s3.preview_active() || has_active_job(&s3, true));
+        let (b3, node_benchmark) = (bench.clone(), o.node_benchmark.clone());
+        let benchmarking: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || b3.active() || node_benchmark.as_ref().is_some_and(|f| f()));
+        ao.benchmarking = benchmarking.clone();
+        let (s3, b3) = (service.clone(), benchmarking.clone());
+        ao.is_busy = Arc::new(move || b3() || s3.preview_active() || has_active_job(&s3, true));
+        let s5 = service.clone();
+        ao.busy_with = Some(Arc::new(move || match active_job(&s5, true) {
+            _ if benchmarking() => json!({ "why": "benchmark" }),
+            Some(j) => json!({ "why": "busy", "sourceRoot": j["config"]["sourceRoot"], "state": j["state"] }),
+            None => json!({ "why": "busy" }),
+        }));
         ao.devices = Some(auto_devices(devices.clone()));
         ao.folder_check=Some(Arc::new(super::folder_access::automatic_check));
         let h3 = held.clone();
@@ -247,24 +275,41 @@ impl Converter {
             ao.node_priorities = Some(Arc::new(move || n.priorities()));
         }
         ao.is_cheap_now = o.is_cheap_now.clone();
+        ao.read_only = o.read_only.clone();
+        ao.moved_folders = o.moved_folders.clone();
+        ao.on_paused = o.on_paused.clone();
         ao.timer = o.auto_timer;
+        ao.rests = service.0.rests.clone();
         let auto = super::auto_convert::Auto::new(ao);
         let _ = auto_cell.set(auto.clone());
         // each verified clip leaves its empty snapshot folder: removed once a job ends
         let (s4, b4, t4) = (service.clone(), bench.clone(), temp_path.clone());
         let a4 = Arc::downgrade(&auto);
+        // (at the start it is done once the jobs were listed, wire/converter.rs)
+        let tidied = Arc::new(std::sync::atomic::AtomicU64::new(super::jobstore::now_ms()));
         service.subscribe(Arc::new(move |e: &super::service::Event| {
+            // (the pauses of the server stopping are none the log tells)
+            if e["type"] == "snapshot" && !s4.0.shutting_down.load(Ordering::SeqCst) {
+                if let Some(a) = a4.upgrade() {
+                    a.job_moved(&e["snapshot"]);
+                }
+            }
             if e["type"] == "snapshot" && ["completed", "failed", "cancelled"].contains(&e["snapshot"]["state"].as_str().unwrap_or("")) {
                 // an automatic job that ended: the next one starts now, not at the next tick
                 if let (Some(a), Some(id)) = (a4.upgrade(), e["jobId"].as_str()) {
                     a.job_ended(id);
                 }
-                let (s, b, t) = (s4.clone(), b4.clone(), t4.clone());
+                let (s, b, t, last) = (s4.clone(), b4.clone(), t4.clone(), tidied.clone());
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     // (not once the converter has stopped)
                     if !s.0.shutting_down.load(Ordering::SeqCst) {
                         sweep_empty_snapshot_folders(&s, &b, &t);
+                        // once a day: the records of old finished jobs
+                        let now = super::jobstore::now_ms();
+                        if last.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |at| (now.saturating_sub(at) >= 86_400_000).then_some(now)).is_ok() {
+                            s.tidy_old_jobs();
+                        }
                     }
                 });
             }
@@ -272,7 +317,8 @@ impl Converter {
         Ok(Converter { service, store, staging, registry, temp_path, started: Mutex::new(None), converted_index, devices, auto, template, ffprobe: o.ffprobe.clone(), power_meter: o.power_meter.clone(), bench, shut: AtomicBool::new(false), encoder_stats: Default::default() })
     }
 
-    /// start(): every unfinished job reconciled, then recovered one after the other
+    /// start(): every unfinished job reconciled, then recovered, each on its own thread; the
+    /// jobs recovered, each as its snapshot without "items"
     pub fn start(&self) -> CResult<Vec<Value>> {
         let mut started = self.started.lock().unwrap();
         if let Some(r) = &*started {
@@ -295,15 +341,18 @@ impl Converter {
                 continue;
             }
             let id = m["id"].as_str().unwrap_or("").to_string();
-            match self.service.recover(&id, true) {
-                Ok(snap) => recovered.push(snap),
+            match self.service.recover_snap(&id, true) {
+                // (each job as recovered, without its clips: a 40,000-clip job's copy was kept for
+                // the life of the app)
+                Ok(snap) => recovered.push(Value::Object(snap.head().clone())),
                 Err(e) => {
                     let code = e.code.as_deref().unwrap_or("RECOVERY_FAILED").to_string();
-                    eprintln!("[CONVERTER] The interrupted job {id} could not be recovered yet ({code}); it is tried again");
+                    super::say::warn(format!("[CONVERTER] The interrupted job {id} could not be recovered yet ({code}); it is tried again"));
                     // (the job file as it was left: once anything changes it, a Resume, Cancel or
                     // Discard by the user, it is no longer this thread's to recover)
-                    let revision = self.store.load(&id).ok().flatten().map(|m| m.revision());
-                    retry.push((id, revision));
+                    if let Ok(now) = self.service.next_recovery_try(&id) {
+                        retry.push((id, now));
+                    }
                 }
             }
         }
@@ -314,11 +363,13 @@ impl Converter {
         let service = self.service.clone();
         let ids: Vec<String> = recovered.iter().filter_map(|s| s["id"].as_str().map(str::to_string)).collect();
         std::thread::spawn(move || {
+            // (none waits for another to end: that can take days, or never come while it is paused
+            // or its share is offline)
             for id in ids {
                 let _ = service.continue_recovery(&id, auto.owner_mark(&id).is_some());
                 let _ = service.wait_for_recovery(&id);
             }
-            retry_recoveries(&service, &auto, retry);
+            retry_recoveries(&service, Some(&auto), retry);
         });
         if complete {
             sweep_empty_snapshot_folders(&self.service, &self.bench, &self.temp_path);
@@ -384,7 +435,7 @@ impl Converter {
             }
         }
         if removed > 0 {
-            eprintln!("[CONVERTER] Removed {removed} leftover verification folder(s) from before the restart");
+            super::say::info(format!("[CONVERTER] Removed {removed} leftover verification folder(s) from before the restart"));
         }
     }
 
@@ -405,7 +456,7 @@ impl Converter {
             }
         }
         if removed > 0 {
-            eprintln!("[CONVERTER] Removed {removed} leftover work folder(s) from an earlier session");
+            super::say::info(format!("[CONVERTER] Removed {removed} leftover work folder(s) from an earlier session"));
         }
     }
 
@@ -434,7 +485,7 @@ impl Converter {
             }
         }
         if removed > 0 {
-            eprintln!("[CONVERTER] Removed {removed} partial encode(s) left from an earlier stop");
+            super::say::info(format!("[CONVERTER] Removed {removed} partial encode(s) left from an earlier stop"));
         }
     }
 
@@ -461,6 +512,11 @@ impl Converter {
     /// something converts here right now (a GPU test encode then waits)
     pub fn encoding_now(&self) -> bool {
         self.bench.active() || self.service.preview_active() || !self.service.active_encodes().is_empty()
+    }
+
+    /// a benchmark runs now
+    pub fn benchmark_running(&self) -> bool {
+        self.bench.active()
     }
 
     pub fn cancel_benchmark(&self) {
@@ -491,7 +547,21 @@ impl Converter {
 
     /// devices(): the `converter:devices` answer
     pub fn devices_answer(&self) -> Result<Value, String> {
-        self.devices.devices()
+        let mut v = self.devices.devices()?;
+        // how many CPU encodes run at once here, and why no more (service/cpu_gate.rs): the
+        // pages say so under "Clips at once" when it is below the setting
+        if let Value::Object(m) = &mut v {
+            m.insert("cpuLimits".into(), self.service.cpu_limits());
+        }
+        Ok(v)
+    }
+
+    /// The owner set how many clips a node converts at once: the saved settings first (later jobs),
+    /// then the jobs under way. An error when the settings could not be saved.
+    pub fn set_node_count(&self, ids: &[String], n: i64) -> Result<(), String> {
+        let kept = self.auto.set_node_count(ids, n);
+        self.service.set_node_count(ids, n);
+        kept
     }
 
     pub fn jobs_root(&self) -> &Path {
@@ -694,7 +764,8 @@ impl Converter {
             _lease = self.service.try_speed_test(requested).map_err(|e| e.to_string())?.ok_or("JOB_ACTIVE")?;
             *b = Some(cancel.clone());
         }
-        let r = self.run_benchmark_inner(req, on_progress, &cancel, guided);
+        // (one that crashes has ended too: automatic conversion waits while a benchmark runs)
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_benchmark_inner(req, on_progress, &cancel, guided))).unwrap_or_else(|_| Err("OPERATION_FAILED".into()));
         let mut b = self.bench.cancel.lock().unwrap();
         if b.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {
             *b = None;
@@ -974,9 +1045,10 @@ pub(crate) fn auto_devices(d: Arc<super::devices::Registry>) -> Arc<dyn Fn() -> 
 
 /// The interrupted jobs start() could not recover, tried again with a growing wait until each is
 /// recovered and resumed, or the converter stops. Only a job whose paths cannot be inspected yet (a
-/// share still reconnecting) is tried again; any other refusal is final and the job waits for the
-/// user (Resume, Cancel or Discard), as it is.
-fn retry_recoveries(service: &Service, auto: &super::auto_convert::Auto, mut ids: Vec<(String, Option<i64>)>) {
+/// share still reconnecting) or whose file cannot be read or written now (a full drive) is tried
+/// again; any other refusal is final and the job waits for the user (Resume, Cancel or Discard), as
+/// it is. A Resume of a job not recovered yet starts this again for it.
+pub(in crate::converter) fn retry_recoveries(service: &Service, auto: Option<&super::auto_convert::Auto>, mut ids: Vec<(String, (i64, u64))>) {
     let mut delay = service.0.o.backoff_initial_ms.saturating_mul(5).max(1);
     let max = service.0.o.backoff_max_ms.saturating_mul(10).max(delay);
     while !ids.is_empty() {
@@ -988,33 +1060,31 @@ fn retry_recoveries(service: &Service, auto: &super::auto_convert::Auto, mut ids
             std::thread::sleep(std::time::Duration::from_millis(delay.min(100)));
         }
         let mut still = Vec::new();
-        for (id, revision) in ids {
+        for (id, taken) in ids {
             if service.0.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
-            // only the job as start() left it: not one the user has resumed, paused, cancelled or
-            // discarded meanwhile (its recovery is theirs then)
-            let left = match service.0.o.store.load(&id) {
-                Ok(Some(m)) => revision.is_some_and(|r| r == m.revision()) && ACTIVE_RECOVERY_STATES.contains(&m.state().as_str()),
-                Ok(None) => false,
-                // (the job file not readable now: tried again later)
-                Err(_) => {
-                    still.push((id, revision));
+            // only the job as it was taken on: not one cancelled, discarded or recovered meanwhile, or
+            // that a newer try has (a change of its lanes or number at once does not count)
+            match service.recovery_still_due(&id, taken) {
+                Some(true) => {}
+                Some(false) => {
+                    super::say::info(format!("[CONVERTER] The interrupted job {id} changed or was resumed since; this try to recover it ends"));
                     continue;
                 }
-            };
-            if !left {
-                eprintln!("[CONVERTER] The interrupted job {id} changed since the restart; it is no longer tried again");
-                continue;
-            }
-            match service.recover(&id, true) {
-                Ok(_) => {
-                    eprintln!("[CONVERTER] The interrupted job {id} is recovered and carries on");
-                    let _ = service.continue_recovery(&id, auto.owner_mark(&id).is_some());
-                    let _ = service.when_idle(&id);
+                // (the job file not readable now: tried again later)
+                None => {
+                    still.push((id, taken));
+                    continue;
                 }
-                Err(e) if e.code.as_deref() == Some("INSPECTION_FAILED") => still.push((id, revision)),
-                Err(e) => eprintln!("[CONVERTER] The interrupted job {id} could not be recovered ({}); it waits for Resume, Cancel or Discard", e.code.as_deref().unwrap_or("RECOVERY_FAILED")),
+            }
+            match service.recover_snap(&id, true) {
+                Ok(_) => {
+                    let _ = service.continue_recovery(&id, auto.is_some_and(|a| a.owner_mark(&id).is_some()));
+                    let _ = service.wait_for_recovery(&id);
+                }
+                Err(e) if ["INSPECTION_FAILED", "MANIFEST_READ_FAILED", "MANIFEST_WRITE_FAILED"].iter().any(|c| e.is(c)) => still.push((id, taken)),
+                Err(e) => super::say::warn(format!("[CONVERTER] The interrupted job {id} could not be recovered ({}); it waits for Resume, Cancel or Discard", e.code.as_deref().unwrap_or("RECOVERY_FAILED"))),
             }
         }
         ids = still;

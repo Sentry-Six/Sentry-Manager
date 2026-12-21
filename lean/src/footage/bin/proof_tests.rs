@@ -129,14 +129,15 @@ fn rb51b_unstable_trash_uses_metadata_and_holds_expiry_until_proven() {
     assert!(!watch.read_occurred(), "trash read footage before the proof worker ran");
     let row = || c.app.core.db().bin_item(&item).unwrap().unwrap();
     assert!(row().held());
+    let due = super::super::js::now() + 1.5 * 86_400_000.0;
     assert_eq!(row().files[0].json()["proofPending"], true);
-    assert_eq!(crate::footage::policies::empty_old(&c.app, "car", 1.0, f64::MAX).unwrap(), (0, 0));
+    assert_eq!(crate::footage::policies::empty_old(&c.app, "car", 1.0, due).unwrap(), (0, 0));
     drop(gate);
     finished(&c.app);
     assert!(watch.read_occurred(), "worker did not read the landed member");
     assert!(!row().held());
     assert!(row().files[0].json().get("proofPending").is_none());
-    assert_eq!(crate::footage::policies::empty_old(&c.app, "car", 1.0, f64::MAX).unwrap(), (1, 23));
+    assert_eq!(crate::footage::policies::empty_old(&c.app, "car", 1.0, due).unwrap(), (1, 23));
 }
 
 #[test]

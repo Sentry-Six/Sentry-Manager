@@ -4,7 +4,7 @@
 
 use super::Area;
 
-pub const ROUTES: [(&str, &str, Area); 146] = [
+pub const ROUTES: [(&str, &str, Area); 147] = [
     ("GET", "/api/system", Area::Ops),
     ("GET", "/api/ui-packs", Area::Ui),
     ("PUT", "/api/ui-packs/active", Area::Ui),
@@ -57,6 +57,8 @@ pub const ROUTES: [(&str, &str, Area); 146] = [
     ("POST", "/api/vehicles/:id/reconnect", Area::Footage),
     ("POST", "/api/vehicles/:id/scan", Area::Footage),
     ("GET", "/api/vehicles/:id/days", Area::Slice),
+    // (added since the Node server: docs/api-contract.md)
+    ("GET", "/api/vehicles/:id/hours", Area::Slice),
     ("POST", "/api/vehicles/:id/trash-days", Area::Footage),
     ("GET", "/api/vehicles/:id/recordings", Area::Slice),
     ("GET", "/api/telemetry", Area::Viewer),
@@ -125,6 +127,7 @@ pub const ROUTES: [(&str, &str, Area); 146] = [
     ("GET", "/api/vehicles/:id/policy", Area::Footage),
     ("PUT", "/api/vehicles/:id/policy", Area::Footage),
     ("POST", "/api/vehicles/:id/policy/run", Area::Footage),
+    ("POST", "/api/vehicles/:id/policy/preview", Area::Footage),
     ("GET", "/api/stats", Area::Ops),
     ("GET", "/api/stats/history", Area::Ops),
     ("GET", "/api/stats/export.csv", Area::Ops),
@@ -136,7 +139,6 @@ pub const ROUTES: [(&str, &str, Area); 146] = [
     ("PUT", "/api/settings/appearance", Area::Ui),
     ("GET", "/api/settings/work-limits", Area::Viewer),
     ("PUT", "/api/settings/work-limits", Area::Viewer),
-    ("GET", "/api/changelog", Area::Ops),
     ("GET", "/api/updates", Area::Ops),
     ("POST", "/api/updates/check", Area::Ops),
     ("POST", "/api/converter/invoke/:name", Area::Converter),

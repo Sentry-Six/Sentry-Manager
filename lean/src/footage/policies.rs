@@ -108,6 +108,18 @@ fn days_between(a: &str, b: &str) -> f64 {
     ((day_ms(b) - day_ms(a)) / 86_400_000.0).round()
 }
 
+/// For a recording whose name cannot be its date: when it reached the share, in the car's time, as
+/// a clip is named. None for any other, however late it was copied here: it goes by its name.
+pub(super) fn arrived_stamp(r: &Recording, tz: &str) -> Option<String> {
+    r.named_before_tesla().then(|| super::tz::stamp_in_zone(r.arrived_ms(), tz))
+}
+
+/// When a recording's newest clip is from, as a clip is named: one that runs over days is as new
+/// as its end ("null", after every date, when it is not known).
+fn newest_stamp(r: &Recording, tz: &str) -> String {
+    arrived_stamp(r, tz).or_else(|| r.end.as_ref().map(|e| e.replace(' ', "_").replace(':', "-"))).unwrap_or_else(|| "null".into())
+}
+
 /// selectExpired: recordings older than their category's keepDays by the day of their newest
 /// clip (a session that ran past midnight is kept as long as its last clips are).
 pub fn select_expired<'a>(recs: &'a [Recording], policy: &Value, now_ms: f64, tz: &str) -> Vec<&'a Recording> {
@@ -118,23 +130,79 @@ pub fn select_expired<'a>(recs: &'a [Recording], policy: &Value, now_ms: f64, tz
             if !(keep.is_finite() && keep != 0.0) || r.protected || r.day.is_empty() {
                 return false;
             }
-            days_between(if r.last_day.is_empty() { &r.day } else { &r.last_day }, &today) >= keep
+            let arrived = arrived_stamp(r, tz);
+            let day = arrived.as_deref().map(|s| &s[..10]).unwrap_or(if r.last_day.is_empty() { &r.day } else { &r.last_day });
+            days_between(day, &today) >= keep
         })
         .collect()
 }
 
-/// The vehicle's policy: the default with what was saved over it (an error when it could not be read).
-pub fn get(app: &App, vid: &str) -> Res<Value> {
+/// When the policy was turned on, or its rule or time last changed (ms): kept with it, never in
+/// an answer. Its first run is the next time the clock reaches its time after this.
+const ARMED: &str = "armedAt";
+
+/// Held while a policy is read, changed and written: a save and a run's note never undo each other.
+static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn saving() -> std::sync::MutexGuard<'static, ()> {
+    SAVING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The policy as kept (with ARMED): the default with what was saved over it.
+fn stored(app: &App, vid: &str) -> Res<Value> {
     let mut out = default_policy().as_object().cloned().unwrap_or_default();
     if let Some(Value::Object(saved)) = app.core.db().get(&format!("policy:{vid}"))? {
         out.extend(saved);
     }
     if let Some(Value::Object(run)) = app.core.db().get(&format!("policy-result:{vid}"))? {
-        for key in ["lastRunAt","lastResult"] {
+        for key in ["lastRunAt","lastResult","lastTryAt"] {
             if let Some(value) = run.get(key) { out.insert(key.into(),value.clone()); }
         }
     }
     Ok(Value::Object(out))
+}
+
+/// A policy as answered: without ARMED.
+fn shown(mut p: Value) -> Value {
+    if let Some(o) = p.as_object_mut() {
+        o.shift_remove(ARMED);
+    }
+    p
+}
+
+/// The vehicle's policy: the default with what was saved over it (an error when it could not be read).
+pub fn get(app: &App, vid: &str) -> Res<Value> {
+    Ok(shown(stored(app, vid)?))
+}
+
+/// Whether the policy is on and moves recordings to the Recycle Bin by itself.
+pub fn moves(p: &Value) -> bool {
+    js::truthy(p.get("enabled")) && (js::truthy(p.get("maxGB")) || CATEGORIES.iter().any(|c| js::truthy(p.get("keepDays").and_then(|k| k.get(*c)))))
+}
+
+/// Note a run on the policy as it is now: only its last run and result change, never what was
+/// saved while it ran. `ran_at` None: not the day's run (it is tried again).
+fn note_run(app: &App, vid: &str, ran_at: Option<f64>, result: Value) -> Res<()> {
+    let _saving = saving();
+    if app.vehicles.try_get(vid)?.is_none() {
+        return Ok(());
+    }
+    let mut p = app.core.db().get(&format!("policy-result:{vid}"))?.unwrap_or_else(|| json!({}));
+    if let Some(o) = p.as_object_mut() {
+        match ran_at {
+            Some(t) => {
+                o.insert("lastRunAt".into(), json!(t as i64));
+                o.shift_remove("lastTryAt");
+            }
+            // (kept only while the rule waits: a page can say since when its last run is not the last try)
+            None => {
+                o.insert("lastTryAt".into(), json!(js::now() as i64));
+            }
+        }
+        o.insert("lastResult".into(), result);
+    }
+    app.core.db().set(&format!("policy-result:{vid}"), &p)?;
+    Ok(())
 }
 
 /// Whether `next` lets cleanup take or delete more than `prev` did: a limit added or
@@ -167,14 +235,26 @@ pub fn set(app: &App, who: &Caller, vid: &str, input: &Value) -> Res<Value> {
     }
     let lock = app.footage.bin_lock(vid);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = get(app, vid)?;
+    let _saving = saving();
+    let prev = stored(app, vid)?;
     let mut next = normalize(input, &prev)?;
     next["revision"] = json!(prev["revision"].as_u64().unwrap_or(0) + 1);
     if deletes_more(&prev, &next) {
         who.require_confirmed()?;
     }
+    // (turned on or changed after its time today: it first runs tomorrow, not within the minute)
+    let on = |p: &Value| js::truthy(p.get("enabled"));
+    if on(&next) && (!on(&prev) || prev.get("runAt") != next.get("runAt") || rule_key(&prev) != rule_key(&next)) {
+        next[ARMED] = json!(js::now() as i64);
+    }
+    // (turned on again: why it did not run before, or was turned off, is past)
+    if on(&next) && !on(&prev) && next["lastResult"].get("error").is_some() {
+        next["lastResult"] = Value::Null;
+        next.as_object_mut().unwrap().remove("lastTryAt");
+        app.core.db().set(&format!("policy-result:{vid}"), &json!({"lastRunAt":prev["lastRunAt"], "lastResult":null}))?;
+    }
     let mut settings = next.clone();
-    for field in ["lastRunAt","lastResult"] { settings.as_object_mut().unwrap().remove(field); }
+    for field in ["lastRunAt","lastResult","lastTryAt"] { settings.as_object_mut().unwrap().remove(field); }
     // Migrate old inline statistics before removing them from the editable settings.
     if !prev["lastRunAt"].is_null() && app.core.db().get(&format!("policy-result:{vid}"))?.is_none() {
         app.core.db().set(&format!("policy-result:{vid}"), &json!({"lastRunAt":prev["lastRunAt"],"lastResult":prev["lastResult"]}))?;
@@ -184,7 +264,7 @@ pub fn set(app: &App, who: &Caller, vid: &str, input: &Value) -> Res<Value> {
         let show = |p: &Value| json!({ "enabled": js::truthy(p.get("enabled")), "keepDays": p.get("keepDays"), "binDays": p.get("binDays"), "maxGB": p.get("maxGB") }).to_string();
         app.core.audit(Level::Info, &format!("Cleanup policy of {vid} changed: {} -> {}: {}", show(&prev), show(&next), who.by()));
     }
-    Ok(next)
+    Ok(shown(next))
 }
 
 /// What a run would move now: { recordings, bytes, byCategory, overLimit, ids }
@@ -193,21 +273,45 @@ pub fn preview(app: &App, vid: &str) -> Res<Value> {
 }
 
 pub fn preview_at(app: &App, vid: &str, now_ms: f64) -> Res<Value> {
-    let (Some(v), Some(inv)) = (app.vehicles.try_get(vid)?, app.state_of(vid).filter(|s| s.scanned)) else {
-        return Ok(json!({ "recordings": 0, "bytes": 0, "byCategory": {} }));
+    preview_of(app, vid, &get(app, vid)?, now_ms)
+}
+
+/// POST /policy/preview: what a run of the policy with `input` over it would move, and that policy
+/// as it would be kept. Nothing is saved.
+pub fn preview_unsaved(app: &App, vid: &str, input: &Value) -> Res<Value> {
+    let policy = shown(normalize(input, &stored(app, vid)?)?);
+    let preview = preview_of(app, vid, &policy, js::now())?;
+    Ok(json!({ "policy": policy, "preview": preview }))
+}
+
+fn preview_of(app: &App, vid: &str, policy: &Value, now_ms: f64) -> Res<Value> {
+    let v = app.vehicles.try_get(vid)?;
+    let st = app.state_of(vid);
+    // (no scan of this footage finished yet: not a preview that moves nothing)
+    let source = v.as_ref().map(|v| v.source_key());
+    let (Some(v), Some(inv)) = (v, st.clone().filter(|s| s.scanned && Some(&s.root) == source.as_ref())) else {
+        let mut out = json!({ "recordings": 0, "bytes": 0, "byCategory": {}, "known": false });
+        let why = st.and_then(|s| s.last_error).or_else(|| app.vehicles.share(vid).filter(|s| !s.is_healthy()).and_then(|s| s.state().last_error));
+        if let Some(why) = why {
+            out["reason"] = json!(why);
+        }
+        return Ok(out);
     };
-    let policy = get(app, vid)?;
     let recs = &inv.recordings;
-    let mut hit: Vec<&Recording> = select_expired(recs, &policy, now_ms, &v.timezone);
+    let mut hit: Vec<&Recording> = select_expired(recs, policy, now_ms, &v.timezone);
     let mut over_limit = 0;
     let max_gb = js::number(policy.get("maxGB"));
     if js::truthy(policy.get("maxGB")) && max_gb.is_finite() {
         let limit = max_gb * 1024f64.powi(3);
         let chosen: std::collections::HashSet<&str> = hit.iter().map(|r| r.id.as_str()).collect();
         let mut total = recs.iter().map(|r| r.bytes as f64).sum::<f64>() - hit.iter().map(|r| r.bytes as f64).sum::<f64>();
-        let mut oldest: Vec<&Recording> = recs.iter().filter(|r| !chosen.contains(r.id.as_str()) && !r.protected).collect();
-        oldest.sort_by(|a, b| a.start_key.as_deref().unwrap_or("null").cmp(b.start_key.as_deref().unwrap_or("null")));
-        for r in oldest {
+        let mut oldest: Vec<(String, &Recording)> = recs
+            .iter()
+            .filter(|r| !chosen.contains(r.id.as_str()) && !r.protected)
+            .map(|r| (newest_stamp(r, &v.timezone), r))
+            .collect();
+        oldest.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, r) in oldest {
             if total <= limit {
                 break;
             }
@@ -295,8 +399,97 @@ impl MovePlan {
                     retry_at: js::now() + 6.0 * 3_600_000.0,
                 },
             );
-        }
     }
+}
+
+}
+
+const DAY_MS: f64 = 86_400_000.0;
+const HOUR_MS: f64 = 3_600_000.0;
+
+/// The setting with the latest time the server's clock showed ("at", written a few times a day), and
+/// once it was found to have jumped ahead, for how long the server ran since ("ran", ms).
+const CLOCK: &str = "clock-seen";
+
+/// Whether `now_ms` can be trusted to delete for good what is old: false after the clock is found
+/// more than two days ahead of when it was last looked at (a wrong clock, or a server that was
+/// off), until the server has run for a day in all without the clock being set back. (The running
+/// time adds up over restarts: a server that is off most days still empties its Recycle Bin.)
+fn clock_settled(app: &App, now_ms: f64) -> Res<bool> {
+    let kept = app.core.db().get(CLOCK)?.unwrap_or(Value::Null);
+    let at = kept["at"].as_f64();
+    // ("jumped": as a build before kept it, a time)
+    let was = kept["ran"].as_f64().or(kept["jumped"].as_f64().map(|_| 0.0));
+    let passed = at.map_or(0.0, |at| now_ms - at);
+    let mut ran = was;
+    if passed > 2.0 * DAY_MS {
+        ran = Some(was.unwrap_or(0.0));
+    } else if passed < -HOUR_MS {
+        // (set back: what it jumped to was wrong)
+        ran = None;
+    } else if (0.0..=HOUR_MS).contains(&passed) {
+        // (looked at every minute while it runs: longer than this, it was off)
+        ran = was.map(|r| r + passed);
+    }
+    if ran.is_some_and(|r| r >= DAY_MS) {
+        ran = None;
+    }
+    let every = if was.is_some() { HOUR_MS / 6.0 } else { 6.0 * HOUR_MS };
+    if ran.is_some() != was.is_some() || at.is_none() || passed.abs() >= every {
+        let mut next = json!({ "at": now_ms as i64 });
+        if let Some(r) = ran {
+            next["ran"] = json!(r as i64);
+        }
+        app.core.db().set(CLOCK, &next)?;
+    }
+    Ok(ran.is_none())
+}
+
+/// 2025-01-01: no version of this app moved anything to a Recycle Bin before it, so an item dated
+/// earlier was moved while the server's clock was wrong.
+const FIRST_BIN_MS: f64 = 1_735_689_600_000.0;
+
+/// The setting with such items of a vehicle: { item id: when a cleanup first met it }.
+pub fn undated_key(vid: &str) -> String {
+    format!("bin-undated:{vid}")
+}
+
+/// An item's newest clip, by its name.
+fn newest_clip(item: &super::mdb::BinItem) -> Option<f64> {
+    item.files.iter().filter_map(|f| crate::footage::ts_from(super::inventory::basename(&f.rel))).map(crate::footage::key_seconds).max().map(|s| s as f64 * 1000.0)
+}
+
+/// Whether an item's date cannot be when it was moved to the bin: before any version did that,
+/// more than a day ahead, or more than two days before its own newest clip (the server's clock was
+/// wrong; a car's that ran ahead looks the same, and only makes its days count from later).
+pub(super) fn wrong_date(item: &super::mdb::BinItem, now_ms: f64) -> bool {
+    let at = item.trashed_at;
+    at < FIRST_BIN_MS
+        || at > now_ms + DAY_MS
+        || newest_clip(item).is_some_and(|newest| at + 2.0 * DAY_MS < newest)
+}
+
+/// Whether a time kept by `undated` can be one: noted while the clock itself was wrong, also one
+/// before the item's newest clip, it is not. (A clip named after now tells nothing: the car's clock
+/// ran ahead, and the item would be met anew for ever.)
+pub(super) fn met_in_time(t: &Value, item: &super::mdb::BinItem, now_ms: f64) -> bool {
+    t.as_f64().is_some_and(|t| t >= FIRST_BIN_MS && t <= now_ms + DAY_MS && !newest_clip(item).is_some_and(|newest| newest <= now_ms && t + 2.0 * DAY_MS < newest))
+}
+
+/// When each item whose date is wrong (wrong_date) was first met: its days in the bin count from
+/// then. (One without files has nothing to lose: it goes by its date.)
+fn undated(app: &App, vid: &str, items: &[super::mdb::BinItem], now_ms: f64) -> Res<Map<String, Value>> {
+    let (db, key) = (app.core.db(), undated_key(vid));
+    let was = db.get(&key)?.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let met: Map<String, Value> = items
+        .iter()
+        .filter(|i| !i.files.is_empty() && wrong_date(i, now_ms))
+        .map(|i| (i.id.clone(), was.get(&i.id).filter(|t| met_in_time(t, i, now_ms)).cloned().unwrap_or(json!(now_ms as i64))))
+        .collect();
+    if met != was {
+        if met.is_empty() { db.del(&key)? } else { db.set(&key, &Value::Object(met.clone()))? }
+    }
+    Ok(met)
 }
 
 pub fn run(app: &Arc<App>, vid: &str, expect: Option<&Value>) -> Res<Value> {
@@ -312,6 +505,17 @@ fn run_policy(app: &Arc<App>, vid: &str, expect: Option<&Value>, scheduled: bool
     let inv = app.scan_now(vid, false)?;
     if inv.kept > 0 || inv.error_count > 0 {
         return Err(Fail::new(503, "Part of the footage could not be read, so the cleanup waits until it can."));
+    }
+    // A full share cannot accept a move, but can still free space
+    // under the current expiry rule. Other write failures block both.
+    if app.vehicles.share(vid).is_some_and(|s| !s.is_writable() && s.can_delete()) {
+        if let Some(days) = policy["binDays"].as_f64() {
+            purge(app, vid, days, js::now(), scheduled, || {
+                let current = get(app, vid)?;
+                Ok(current["revision"] == policy["revision"] && rule_key(&current) == rule_key(&policy)
+                    && (!scheduled || current["enabled"] == true))
+            })?;
+        }
     }
     let (vehicle, _, _) = super::bin::ready(app, vid)?;
     let mut candidates: Vec<_> = inv.recordings.iter().filter(|r| !r.protected).collect();
@@ -353,13 +557,13 @@ fn run_policy(app: &Arc<App>, vid: &str, expect: Option<&Value>, scheduled: bool
         last["freed"] = json!(b);
         last["failedDeletes"] = json!(usize::from(matches!(&error,Some(PurgeStop::File(_)))));
         match error {
+            Some(PurgeStop::Clock) => last["binWaits"] = json!(true),
             Some(PurgeStop::RuleChanged) => last["error"] = json!(changed().message),
             Some(PurgeStop::File(message)) => last["deleteError"] = json!(message),
             None => {}
         }
     }
-    let saved = json!({"lastRunAt":js::now() as i64,"lastResult":last});
-    if let Err(e) = app.core.db().set(&format!("policy-result:{vid}"), &saved) {
+    if let Err(e) = note_run(app, vid, Some(js::now()), last.clone()) {
         app.core.log(
             "policies",
             Level::Warn,
@@ -369,6 +573,7 @@ fn run_policy(app: &Arc<App>, vid: &str, expect: Option<&Value>, scheduled: bool
         return Err(e.into());
     }
     let mut out = result.json();
+    if last["binWaits"] == true { out["binWaits"] = json!(true); }
     out["lastResult"] = last;
     Ok(out)
 }
@@ -378,6 +583,7 @@ pub fn empty_old(app: &App, vid: &str, days: f64, now_ms: f64) -> Res<(usize, u6
 }
 
 enum PurgeStop {
+    Clock,
     RuleChanged,
     File(String),
 }
@@ -390,8 +596,11 @@ fn purge(app: &App, vid: &str, days: f64, now: f64, scheduled: bool, current: im
         app.core.db().get(&key)?.map(serde_json::from_value).transpose().map_err(|e| Fail::internal(e.to_string()))?;
     let root = app.vehicles.try_get(vid)?.ok_or_else(|| Fail::new(404, "No such vehicle."))?.root;
     let mut saved = false;
-    for item in app.core.db().bin_items(Some(vid))? {
-        if item.held() || item.trashed_at >= before {
+    let items = app.core.db().bin_items(Some(vid))?;
+    if !clock_settled(app, now)? && !items.is_empty() { return Ok((0, 0, Some(PurgeStop::Clock))); }
+    let met = undated(app, vid, &items, now)?;
+    for item in items {
+        if item.held() || met.get(&item.id).and_then(Value::as_f64).unwrap_or(item.trashed_at) >= before {
             continue;
         }
         let folder =
@@ -436,13 +645,36 @@ fn purge(app: &App, vid: &str, days: f64, now: f64, scheduled: bool, current: im
 /// A run that met footage that cannot be reached now is tried again after this long.
 const RETRY_MS: f64 = 15.0 * 60_000.0;
 
+/// Whether the policy's time has come: not run since its time today, and neither turned on nor
+/// changed after it (one that missed its time, the server being off, still runs). Before its time
+/// today, only a run of yesterday that is still being tried (its footage could not be reached).
+fn due(p: &Value, now: chrono::DateTime<chrono::Local>) -> bool {
+    use chrono::{Duration, NaiveTime, TimeZone};
+    let Ok(run_at) = NaiveTime::parse_from_str(&p.get("runAt").map(js::string).unwrap_or_default(), "%H:%M") else { return false };
+    // (a time on a later day was noted while the clock was wrong)
+    let at = |k: &str| {
+        let t = p.get(k).and_then(Value::as_f64).filter(|t| *t != 0.0)?;
+        chrono::Local.timestamp_millis_opt(t as i64).single().map(|d| d.naive_local()).filter(|d| d.date() <= now.date_naive())
+    };
+    let open_since = |its_time: chrono::NaiveDateTime| !at("lastRunAt").is_some_and(|t| t >= its_time) && !at(ARMED).is_some_and(|t| t >= its_time + Duration::minutes(1));
+    let today = now.date_naive().and_time(run_at);
+    if now.naive_local() >= today {
+        return open_since(today);
+    }
+    let yesterday = today - Duration::days(1);
+    at("lastTryAt").is_some_and(|t| t >= yesterday) && open_since(yesterday)
+}
+
 /// Called every minute: run the policies whose time has come (the server's local time, as Node).
 /// Whether one ran (or tried to).
 pub fn tick(app: &Arc<App>, now: chrono::DateTime<chrono::Local>) -> bool {
     let mut ran = false;
+    // (the clock is looked at all the time, so a jump is seen whenever it comes; one that cannot be
+    // noted is asked again before anything is deleted)
+    let settled = clock_settled(app, now.timestamp_millis() as f64).unwrap_or(false);
     for v in app.vehicles.list() {
         let key = format!("policy:{}", v.id);
-        let p = match get(app, &v.id) {
+        let p = match stored(app, &v.id) {
             Ok(p) => {
                 app.footage.unread.first(&key, false);
                 p
@@ -458,27 +690,29 @@ pub fn tick(app: &Arc<App>, now: chrono::DateTime<chrono::Local>) -> bool {
         if !js::truthy(p.get("enabled")) {
             continue;
         }
-        let hhmm = now.format("%H:%M").to_string();
-        let ran_today = p.get("lastRunAt").and_then(Value::as_f64).filter(|t| *t != 0.0).is_some_and(|t| {
-            use chrono::TimeZone;
-            chrono::Local.timestamp_millis_opt(t as i64).single().is_some_and(|d| d.date_naive() == now.date_naive())
-        });
-        let run_at = p.get("runAt").map(js::string).unwrap_or_default();
         let waiting = app.footage.policy_retry.lock().unwrap().get(&v.id).is_some_and(|t| js::now() < *t);
-        if hhmm.as_str() >= run_at.as_str() && !ran_today && !waiting {
+        // (the last run left old items in the Recycle Bin until the date could be trusted: now it can.
+        // Not for a rule changed since: that one runs at its own time)
+        let ms = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        let bin_waited = settled && p["lastResult"]["binWaits"] == true && ms("lastRunAt") > ms(ARMED);
+        if (due(&p, now) || bin_waited) && !waiting {
             ran = true;
+            let started = js::now();
             if let Err(e) = run_policy(app, &v.id, Some(&p), true) {
+                if e == changed() {
+                    // (someone turned it off or changed it meanwhile: the new rule runs at its own time)
+                    app.core.log("policies", Level::Info, &format!("Policy for {}: changed while it ran, so the run stopped", v.name));
+                    continue;
+                }
                 app.core.log("policies", Level::Warn, &format!("Policy for {} did not run: {}", v.name, e.message));
-                let mut saved = Map::new();
+                let mut ran_at = Some(started);
                 if e.status == 503 {
                     // (footage that cannot be reached now: tried again in 15 minutes, not tomorrow)
                     app.footage.policy_retry.lock().unwrap().insert(v.id.clone(), js::now() + RETRY_MS);
-                } else {
-                    saved.insert("lastRunAt".into(), json!(js::now() as i64));
+                    ran_at = None;
                 }
-                saved.insert("lastResult".into(), json!({ "error": e.message }));
                 // (not noted, it would run again at the next minute: in 15)
-                if let Err(e) = app.core.db().set(&format!("policy-result:{}", v.id), &Value::Object(saved)) {
+                if let Err(e) = note_run(app, &v.id, ran_at, json!({ "error": e.message })) {
                     app.core.log("policies", Level::Warn, &format!("Policy for {}: the failed run was not noted (tried again in 15 minutes): {e}", v.name));
                     app.footage.policy_retry.lock().unwrap().insert(v.id.clone(), js::now() + RETRY_MS);
                 }
@@ -598,11 +832,380 @@ mod tests {
     #[test]
     fn a_cleanup_whose_run_cannot_be_noted_is_tried_again_in_15_minutes_not_at_every_minute() {
         let f = with_a_clip("policy-noted");
-        set(&f.app, &admin(), "car", &json!({ "enabled": true, "runAt": "00:00" })).unwrap();
+        on_since_long(&f, json!({}));
         f.db.conn().execute_batch("CREATE TEMP TRIGGER refused BEFORE INSERT ON settings WHEN NEW.key = 'policy-result:car' BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;").unwrap();
         let now = chrono::Local::now();
         assert!(tick(&f.app, now), "the day's run");
         assert_eq!(f.logged("its last run was not noted"), 1);
         assert!(!tick(&f.app, now), "not again at the next minute");
+    }
+
+    /// A policy with `rule`, on at 00:00 as a server from before ARMED kept it: due now.
+    fn on_since_long(f: &crate::footage::testing::OnCore, rule: Value) {
+        let mut p = json!({ "enabled": true, "runAt": "00:00" });
+        p.as_object_mut().unwrap().extend(rule.as_object().cloned().unwrap());
+        f.app.core.db().set("policy:car", &p).unwrap();
+    }
+
+    const CLIP: &str = "footage/car/TeslaCam/RecentClips/2020-01-01_08-00-00-front.mp4";
+
+    // Exercise expiry with the same proof and storage binding as a move.
+    fn dated_item(f: &crate::footage::testing::OnCore, id: &str, at: f64) -> std::path::PathBuf {
+        use super::super::{bin::BIN_DIR, bin_journal::{Intent, Location, Member, Proof, Root}, mdb::{BinFile, BinItem}};
+        let rel = "TeslaCam/RecentClips/2020-01-01_07-00-00-front.mp4";
+        let bin_rel = format!("{BIN_DIR}/{id}/{rel}.binned");
+        let file = f.dir.join("footage/car").join(&bin_rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"clip").unwrap();
+        let root = Root::open(&f.app.vehicle("car").unwrap()).unwrap();
+        let proof = Proof::from_stat(&std::fs::metadata(&file).unwrap(), false).unwrap();
+        let mut j = Member::planned(&root.store, rel, proof);
+        j.location = Location::Bin;
+        j.intent = Intent::Idle;
+        let member = BinFile { journal: Some(j), rel: rel.into(), bin_rel, size: 4, pending: false, conflict: false };
+        f.app.core.db().add_bin_item(&BinItem { id: id.into(), vehicle_id: "car".into(), label: id.into(), category: "Recent".into(),
+            start_at: None, bytes: 4, files: vec![member], trashed_at: at, reason: "manual".into() }).unwrap();
+        file
+    }
+
+    fn old_item(f: &crate::footage::testing::OnCore) {
+        dated_item(f, "old-00000000", js::now() - 30.0 * DAY_MS);
+    }
+
+
+    #[test]
+    fn a_recording_made_before_the_car_set_its_clock_goes_by_when_it_arrived() {
+        use crate::scanner::{FileEntry, FileList};
+        let now = js::day_ms("2026-11-30") + 12.0 * 3_600_000.0;
+        let f = crate::footage::testing::on_core("policy-clock");
+        let names = ["1970-01-01_00-03-00", "2026-10-01_08-00-00", "2025-03-01_08-00-00"];
+        let files: Vec<FileEntry> = names
+            .iter()
+            .map(|n| {
+                let rel = format!("TeslaCam/RecentClips/{n}-front.mp4");
+                let c = crate::footage::classify(&rel).unwrap();
+                // (all three reached the share today)
+                FileEntry { identity: None, rel: rel.into(), size: 1 << 30, mtime_ms: 1.0, ctime_ms: now, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-30".into(), camera: c.camera, event_id: c.event_id }
+            })
+            .collect();
+        let list = Arc::new(FileList::from(files));
+        let recs = super::super::inventory::build_recordings(&list, "car");
+        assert_eq!(recs.len(), 3);
+        let named = |ids: Vec<String>| -> Vec<String> { ids.iter().map(|id| recs.iter().find(|r| r.id == *id).unwrap().start_key.clone().unwrap()).collect() };
+        let expired = |at: f64| named(select_expired(&recs, &json!({ "keepDays": { "Recent": 30 } }), at, "UTC").iter().map(|r| r.id.clone()).collect());
+        assert_eq!(expired(now), ["2026-10-01_08-00-00", "2025-03-01_08-00-00"], "copied in today, but old by their own date");
+        assert_eq!(expired(now + 30.0 * DAY_MS).len(), 3);
+        let root = f.app.vehicle("car").unwrap().source_key();
+        f.app.state.write().unwrap().insert("car".into(), crate::app::VehicleState { recordings: Arc::new(recs.clone()), scanned: true, file_list: list, root, ..Default::default() });
+        f.app.core.db().set("policy:car", &json!({ "maxGB": 1 })).unwrap();
+        let ids = preview_at(&f.app, "car", now).unwrap()["ids"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+        assert_eq!(named(ids), ["2025-03-01_08-00-00", "2026-10-01_08-00-00"], "the oldest first, the one of today kept");
+    }
+
+    #[test]
+    fn a_wrong_server_date_never_empties_the_recycle_bin_early() {
+        let f = with_a_clip("policy-date");
+        let now = js::now();
+        let item = |id: &str, at: f64| dated_item(&f, id, at);
+        let empty = |at: f64| empty_old(&f.app, "car", 30.0, at).unwrap().0;
+        // moved in 2015 by the server's clock, and one moved today
+        let (odd, new) = (item("odd-00000000", js::day_ms("2015-01-01")), item("new-00000000", now));
+        assert_eq!(empty(now), 0);
+        // the clock jumps 60 days ahead: nothing for a day, not even at a second look
+        assert_eq!(empty(now + 60.0 * DAY_MS), 0);
+        assert_eq!(empty(now + 60.2 * DAY_MS), 0);
+        assert!(odd.exists() && new.exists());
+        // set right again, then 31 days pass
+        assert_eq!(empty(now + 0.5 * DAY_MS), 0);
+        for d in 1..=30 {
+            assert_eq!(empty(now + (d as f64 - 0.1) * DAY_MS), 0, "day {d}");
+        }
+        assert_eq!(empty(now + 31.0 * DAY_MS), 2);
+        assert!(!odd.exists() && !new.exists());
+        assert_eq!(empty(now + 31.1 * DAY_MS), 0);
+        assert_eq!(f.kept(&undated_key("car")), None);
+    }
+
+    #[test]
+    fn an_item_moved_while_the_clock_was_wrong_counts_its_days_from_when_it_was_met() {
+        use super::super::mdb::{BinFile, BinItem};
+        let now = js::day_ms("2026-12-19");
+        let item = |clip: &str, at: f64| {
+            let files = vec![BinFile { journal: None, rel: format!("TeslaCam/RecentClips/{clip}-front.mp4"), bin_rel: format!("{}/it-00000000/{clip}-front.mp4.binned", super::super::bin::BIN_DIR), size: 4, pending: false, conflict: false }];
+            BinItem { id: "it-00000000".into(), vehicle_id: "car".into(), label: "x".into(), category: "Recent".into(), start_at: None, bytes: 4, files, trashed_at: at, reason: "manual".into() }
+        };
+        let day = |d: &str| js::day_ms(d);
+        assert!(!wrong_date(&item("2026-11-01_08-00-00", day("2026-11-20")), now));
+        assert!(!wrong_date(&item("2026-11-20_08-00-00", day("2026-11-19")), now), "the car's own time zone");
+        assert!(wrong_date(&item("2026-11-01_08-00-00", day("2026-03-01")), now), "before its own clip");
+        assert!(wrong_date(&item("2026-11-01_08-00-00", day("2027-03-01")), now), "ahead");
+        assert!(wrong_date(&item("2020-11-01_08-00-00", day("2015-03-01")), now));
+        // kept from when it was met; a time noted by a wrong clock is not one
+        let f = crate::footage::testing::on_core("policy-met");
+        let one = [item("2026-11-01_08-00-00", day("2026-03-01"))];
+        let met = |at: f64| undated(&f.app, "car", &one, at).unwrap()["it-00000000"].as_f64().unwrap();
+        assert_eq!((met(day("2015-06-01")), met(now), met(now + 5.0 * DAY_MS)), (day("2015-06-01"), now, now));
+        // also one after 2025 but before the item's own clip: met again once the clock is right
+        let early = day("2026-03-02");
+        assert_eq!((met(early), met(early + DAY_MS)), (early, early));
+        assert!(!met_in_time(&json!(early), &one[0], now));
+        assert_eq!((met(now), met(now + 29.0 * DAY_MS)), (now, now));
+        // a car whose clock ran ahead: met once, not every day anew
+        let ahead = item("2028-01-01_08-00-00", now);
+        assert!(wrong_date(&ahead, now) && met_in_time(&json!(now), &ahead, now + 31.0 * DAY_MS));
+        // and the list says so, with no time a wrong clock noted
+        f.app.core.db().set(&undated_key("car"), &json!({ "it-00000000": early as i64 })).unwrap();
+        f.app.core.db().add_bin_item(&one[0]).unwrap();
+        let listed = super::super::bin::list(&f.app, Some("car")).unwrap();
+        assert_eq!(listed[0]["dateWrong"], true);
+        if js::now() >= day("2026-11-01") + DAY_MS {
+            assert_eq!(listed[0].get("countedFrom"), None);
+        }
+    }
+
+    #[test]
+    fn a_server_that_is_off_most_days_still_empties_its_recycle_bin_and_says_why_it_waits() {
+        let f = with_a_clip("policy-sessions");
+        let (start, minute) = (js::now(), 60_000.0);
+        // five hours on, three days off, again and again
+        let session = |n: u32| {
+            let from = start + n as f64 * 3.0 * DAY_MS;
+            (0..300).map(|m| clock_settled(&f.app, from + m as f64 * minute).unwrap()).last().unwrap()
+        };
+        assert!(session(0));
+        assert_eq!((1..=5).map(session).collect::<Vec<bool>>(), [false, false, false, false, true], "once it ran for a day in all");
+        // a run while it waits says so, when an old item is in the bin
+        on_since_long(&f, json!({ "binDays": 7 }));
+        f.app.core.db().set(CLOCK, &json!({ "at": (js::now() - 5.0 * DAY_MS) as i64 })).unwrap();
+        assert!(run(&f.app, "car", None).unwrap().get("binWaits").is_none(), "nothing waits in an empty bin");
+        old_item(&f);
+        assert_eq!(run(&f.app, "car", None).unwrap()["binWaits"], true);
+        assert_eq!(get(&f.app, "car").unwrap()["lastResult"], json!({ "moved": 0, "skipped": 0, "partial": 0, "bytes": 0, "emptied": 0, "freed": 0, "binWaits": true, "failedDeletes": 0, "blocked": 0, "overLimitBytes": 0 }));
+        assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_some());
+        // and the item goes once the server has run for a day, not at a later run that waits again
+        let now = chrono::Local::now();
+        assert!(!tick(&f.app, now), "it ran today");
+        f.app.core.db().set(CLOCK, &json!({ "at": js::now() as i64 - 60_000, "ran": DAY_MS as i64 })).unwrap();
+        assert!(tick(&f.app, chrono::Local::now()));
+        assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_none());
+        assert!(get(&f.app, "car").unwrap()["lastResult"].get("binWaits").is_none());
+        assert!(!tick(&f.app, chrono::Local::now()));
+    }
+
+    #[test]
+    fn the_size_limit_takes_a_recording_that_runs_over_days_by_its_newest_clip() {
+        use crate::scanner::{FileEntry, FileList};
+        let f = crate::footage::testing::on_core("policy-long");
+        let mut rels: Vec<String> = Vec::new();
+        for day in 10..=18 {
+            for m in 0..1440 {
+                rels.push(format!("TeslaCam/RecentClips/2025-12-{day}_{:02}-{:02}-00-front.mp4", m / 60, m % 60));
+            }
+        }
+        for e in ["2025-12-12_10-00-00", "2025-12-15_10-00-00"] {
+            rels.push(format!("TeslaCam/SentryClips/{e}/{e}-front.mp4"));
+        }
+        let files: Vec<FileEntry> = rels
+            .iter()
+            .map(|rel| {
+                let c = crate::footage::classify(rel).unwrap();
+                FileEntry { identity: None, rel: rel.into(), size: 1 << 20, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2025-12-10".into(), camera: c.camera, event_id: c.event_id }
+            })
+            .collect();
+        let list = Arc::new(FileList::from(files));
+        let recs = super::super::inventory::build_recordings(&list, "car");
+        assert_eq!(recs.len(), 3);
+        let first = recs.iter().find(|r| r.day == "2025-12-12").unwrap().id.clone();
+        let root = f.app.vehicle("car").unwrap().source_key();
+        f.app.state.write().unwrap().insert("car".into(), crate::app::VehicleState { recordings: Arc::new(recs), scanned: true, file_list: list, root, ..Default::default() });
+        // (a megabyte too much)
+        f.app.core.db().set("policy:car", &json!({ "maxGB": (rels.len() - 1) as f64 / 1024.0 })).unwrap();
+        assert_eq!(preview(&f.app, "car").unwrap()["ids"], json!([first]));
+    }
+
+    #[test]
+    fn a_policy_late_in_the_evening_runs_every_night_and_is_tried_past_midnight() {
+        use chrono::TimeZone;
+        let at = |d: u32, h: u32, m: u32| chrono::Local.with_ymd_and_hms(2026, 1, d, h, m, 0).unwrap();
+        let p = |run_at: &str, noted: Value| {
+            let mut p = json!({ "enabled": true, "runAt": run_at });
+            p.as_object_mut().unwrap().extend(noted.as_object().cloned().unwrap());
+            p
+        };
+        let ms = |t: chrono::DateTime<chrono::Local>| t.timestamp_millis();
+        // begun at 23:55; or noted at its end after midnight, as a version before did
+        for ran in [at(10, 23, 55), at(11, 0, 10)] {
+            let p = p("23:55", json!({ "lastRunAt": ms(ran) }));
+            assert!(!due(&p, at(11, 0, 10)) && !due(&p, at(11, 23, 54)) && due(&p, at(11, 23, 55)));
+        }
+        // the share was away at its time: tried on past midnight until it ran
+        let away = p("23:30", json!({ "lastTryAt": ms(at(10, 23, 45)) }));
+        assert!(due(&away, at(11, 0, 15)) && due(&away, at(11, 8, 0)));
+        assert!(!due(&away, at(13, 8, 0)), "the server was off for days: at its time");
+        assert!(!due(&p("23:30", json!({ "lastTryAt": ms(at(10, 23, 45)), "lastRunAt": ms(at(11, 8, 0)) })), at(11, 8, 15)));
+        assert!(!due(&p("23:30", json!({ "armedAt": ms(at(10, 23, 40)) })), at(11, 0, 15)), "turned on after its time");
+        assert!(!due(&p("23:30", json!({})), at(11, 8, 0)), "not tried yesterday");
+        assert!(due(&p("23:30", json!({ "lastRunAt": ms(at(20, 23, 30)) })), at(11, 23, 30)), "noted while the clock was wrong");
+    }
+
+    #[test]
+    fn a_preview_before_the_footage_was_read_says_it_is_not_known() {
+        let f = crate::footage::testing::on_core("policy-unknown");
+        let clip = f.dir.join(CLIP);
+        std::fs::create_dir_all(clip.parent().unwrap()).unwrap();
+        std::fs::write(&clip, b"clip").unwrap();
+        set(&f.app, &admin(), "car", &json!({ "keepDays": { "Recent": 30 } })).unwrap();
+        let p = preview(&f.app, "car").unwrap();
+        assert_eq!((&p["known"], &p["recordings"]), (&json!(false), &json!(0)));
+        f.app.scan_now("car", false).unwrap();
+        let p = preview(&f.app, "car").unwrap();
+        assert!(p.get("known").is_none() && p["recordings"] == 1, "{p}");
+    }
+
+    #[test]
+    fn a_preview_of_a_policy_not_saved_changes_nothing() {
+        let f = with_a_clip("policy-unsaved");
+        on_since_long(&f, json!({ "keepDays": { "Recent": 3650 } }));
+        let before = f.kept("policy:car");
+        let out = preview_unsaved(&f.app, "car", &json!({ "keepDays": { "Recent": "10" }, "binDays": 7 })).unwrap();
+        assert_eq!((&out["preview"]["recordings"], &out["policy"]["keepDays"]["Recent"], &out["policy"]["binDays"], &out["policy"]["enabled"]), (&json!(1), &json!(10), &json!(7), &json!(true)));
+        assert!(out["policy"].get(ARMED).is_none());
+        assert_eq!(preview_unsaved(&f.app, "car", &json!({ "binDays": 0 })).unwrap_err().status, 400);
+        assert_eq!(f.kept("policy:car"), before);
+    }
+
+    #[test]
+    fn a_rule_that_never_ran_keeps_why_and_when_it_was_last_tried() {
+        let f = with_a_clip("policy-never");
+        on_since_long(&f, json!({}));
+        note_run(&f.app, "car", None, json!({ "error": "x" })).unwrap();
+        let p = get(&f.app, "car").unwrap();
+        assert!(p["lastRunAt"].is_null() && p["lastTryAt"].is_number() && p["lastResult"]["error"] == "x", "{p}");
+        // turned off and on again: a new start
+        set(&f.app, &admin(), "car", &json!({ "enabled": false })).unwrap();
+        assert_eq!(get(&f.app, "car").unwrap()["lastResult"]["error"], "x");
+        set(&f.app, &admin(), "car", &json!({ "enabled": true })).unwrap();
+        assert!(get(&f.app, "car").unwrap()["lastResult"].is_null());
+        note_run(&f.app, "car", Some(5.0), json!({ "moved": 0 })).unwrap();
+        assert!(get(&f.app, "car").unwrap().get("lastTryAt").is_none());
+    }
+
+    #[test]
+    fn a_policy_first_runs_at_its_time_after_it_was_turned_on_or_changed() {
+        use chrono::TimeZone;
+        let at = |d: u32, h: u32, m: u32| chrono::Local.with_ymd_and_hms(2026, 1, d, h, m, 0).unwrap();
+        let p = |armed: Option<chrono::DateTime<chrono::Local>>, ran: Option<chrono::DateTime<chrono::Local>>| json!({ "enabled": true, "runAt": "03:30", "armedAt": armed.map(|t| t.timestamp_millis()), "lastRunAt": ran.map(|t| t.timestamp_millis()) });
+        assert!(!due(&p(Some(at(10, 20, 0)), None), at(10, 20, 1)), "on at 20:00: not within the minute");
+        assert!(!due(&p(Some(at(10, 20, 0)), None), at(11, 3, 29)));
+        assert!(due(&p(Some(at(10, 20, 0)), None), at(11, 3, 30)), "the next day at its time");
+        assert!(due(&p(Some(at(10, 20, 0)), None), at(11, 9, 0)), "the server was off at its time");
+        assert!(due(&p(Some(at(10, 2, 0)), None), at(10, 3, 30)), "on before its time: the same day");
+        assert!(due(&p(None, None), at(10, 20, 1)), "one kept before this was noted runs as it did");
+        assert!(!due(&p(None, Some(at(10, 3, 30))), at(10, 20, 1)), "once a day");
+        // noted when it is turned on, its rule or its time changes; never in an answer
+        let f = with_a_clip("policy-armed");
+        let armed = || f.kept("policy:car").unwrap().get(ARMED).cloned();
+        set(&f.app, &admin(), "car", &json!({ "keepDays": { "Recent": 30 } })).unwrap();
+        assert_eq!(armed(), None, "off");
+        let out = set(&f.app, &admin(), "car", &json!({ "enabled": true })).unwrap();
+        assert!(armed().is_some_and(|t| t.is_number()) && out.get(ARMED).is_none() && get(&f.app, "car").unwrap().get(ARMED).is_none());
+        let mut p = f.kept("policy:car").unwrap();
+        p[ARMED] = json!(5);
+        f.app.core.db().set("policy:car", &p).unwrap();
+        set(&f.app, &admin(), "car", &json!({ "enabled": true, "keepDays": { "Recent": "30" } })).unwrap();
+        assert_eq!(armed(), Some(json!(5)), "saved again with nothing changed");
+        set(&f.app, &admin(), "car", &json!({ "runAt": "04:00" })).unwrap();
+        assert_ne!(armed(), Some(json!(5)));
+    }
+
+    #[test]
+    fn a_policy_turned_off_while_its_run_scans_moves_and_empties_nothing_and_stays_off() {
+        let f = with_a_clip("policy-off");
+        on_since_long(&f, json!({ "keepDays": { "Recent": 30 }, "binDays": 7 }));
+        old_item(&f);
+        // the run's scan waits to write while the policy is turned off
+        let lock = f.app.footage.scan_lock("car");
+        let writing = lock.writing.lock().unwrap();
+        let app = f.app.clone();
+        let run = std::thread::spawn(move || tick(&app, chrono::Local::now()));
+        for _ in 0..400 {
+            if f.app.state_of("car").is_some_and(|s| s.scanning) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(f.app.state_of("car").unwrap().scanning);
+        set(&f.app, &admin(), "car", &json!({ "enabled": false, "binDays": null })).unwrap();
+        drop(writing);
+        assert!(run.join().unwrap());
+        assert!(f.dir.join(CLIP).exists(), "nothing moved");
+        assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_some(), "nothing emptied");
+        let p = get(&f.app, "car").unwrap();
+        assert_eq!((&p["enabled"], &p["binDays"], &p["keepDays"]["Recent"]), (&json!(false), &Value::Null, &json!(30)));
+    }
+
+    #[test]
+    fn noting_a_run_changes_only_the_run_on_the_policy_as_it_is_now() {
+        let f = with_a_clip("policy-note");
+        on_since_long(&f, json!({ "binDays": 7 }));
+        set(&f.app, &admin(), "car", &json!({ "enabled": false, "binDays": null })).unwrap();
+        note_run(&f.app, "car", Some(123.0), json!({ "moved": 2 })).unwrap();
+        let p = get(&f.app, "car").unwrap();
+        assert_eq!((&p["enabled"], &p["binDays"], &p["lastRunAt"], &p["lastResult"]), (&json!(false), &Value::Null, &json!(123), &json!({ "moved": 2 })));
+        note_run(&f.app, "car", None, json!({ "error": "x" })).unwrap();
+        assert_eq!(get(&f.app, "car").unwrap()["lastRunAt"], 123, "a run to be tried again is not the day's");
+        // a vehicle removed meanwhile gets no policy again
+        note_run(&f.app, "gone", Some(1.0), json!({})).unwrap();
+        assert_eq!(f.kept("policy:gone"), None);
+        // emptying stops at the next item once the rule changed
+        old_item(&f);
+        assert_eq!(purge(&f.app, "car", 7.0, js::now(), false, || Ok(false)).unwrap().0, 0);
+        assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_some());
+        assert_eq!(empty_old(&f.app, "car", 7.0, js::now()).unwrap().0, 1);
+    }
+
+    #[test]
+    fn what_cleanup_moved_and_someone_restored_is_protected_and_stays() {
+        let f = with_a_clip("policy-restored");
+        on_since_long(&f, json!({ "keepDays": { "Recent": 30 } }));
+        assert_eq!(run(&f.app, "car", None).unwrap()["moved"].as_array().unwrap().len(), 1);
+        assert!(!f.dir.join(CLIP).exists());
+        let item = f.app.core.db().bin_items(Some("car")).unwrap()[0].id.clone();
+        let out = super::super::bin::restore(&f.app, &item).unwrap();
+        assert_eq!((&out["restored"], &out["protected"]), (&json!(1), &json!(true)));
+        assert!(run(&f.app, "car", None).unwrap()["moved"].as_array().unwrap().is_empty());
+        assert!(f.dir.join(CLIP).exists(), "not moved back");
+    }
+
+    #[test]
+    fn a_full_disk_still_has_its_old_bin_items_emptied() {
+        let f = with_a_clip("policy-full");
+        on_since_long(&f, json!({ "keepDays": { "Recent": 30 }, "binDays": 7 }));
+        old_item(&f);
+        let state = |full: bool| f.app.vehicles.share("car").unwrap().set_state(|s| (s.writable, s.full) = (Some(false), full));
+        state(false);
+        assert_eq!(run(&f.app, "car", None).unwrap_err().status, 503);
+        assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_some(), "not writable for another reason: nothing is deleted");
+        state(true);
+        let err = run(&f.app, "car", None).unwrap_err();
+        assert!(err.status == 503 && err.message.contains("is full"), "the move waits: {}", err.message);
+        assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_none(), "the bin is emptied");
+        assert!(f.dir.join(CLIP).exists());
+    }
+
+    #[test]
+    fn a_vehicle_added_under_a_removed_one_s_name_starts_without_its_cleanup_rule() {
+        let f = with_a_clip("policy-readd");
+        let rule = json!({ "keepDays": { "Recent": 7 }, "binDays": 7 });
+        let source = json!({ "id": "car", "name": "Car", "source": { "type": "path", "path": f.dir.join("footage/car").to_string_lossy() } });
+        // (left by a server that did not forget it)
+        on_since_long(&f, rule);
+        f.app.core.db().set("footageMount:car", &json!({ "source": "x", "mounts": [] })).unwrap();
+        f.app.vehicles.remove("car").unwrap();
+        f.app.vehicles.add(&source).unwrap();
+        assert_eq!(get(&f.app, "car").unwrap(), default_policy());
+        assert_eq!(f.kept("footageMount:car"), None);
+        assert!(!tick(&f.app, chrono::Local::now()));
+        assert!(f.dir.join(CLIP).exists());
     }
 }

@@ -80,6 +80,7 @@ export function shareHealth(v) {
   const s = v?.share;
   if (!s) return { tone: 'grey', word: 'Not connected yet', ok: false };
   if (!s.healthy) return { tone: 'bad', word: 'Can’t reach the footage', ok: false, detail: s.lastError || s.hint || '' };
+  if (s.writable === false && s.full) return { tone: 'warn', word: 'Full: no room for new footage', ok: true, detail: s.hint || 'Empty the Recycle Bin, or free some space on it.' };
   if (s.writable === false) return { tone: 'warn', word: 'Read-only: we can look but not tidy up', ok: true, detail: s.lastError || '' };
   return { tone: 'good', word: 'Connected', ok: true };
 }

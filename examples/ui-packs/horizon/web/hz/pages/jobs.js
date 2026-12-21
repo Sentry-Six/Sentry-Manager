@@ -1,6 +1,7 @@
 // Jobs: the pit log. Scans, conversions, Recycle Bin moves and policy runs, each
 // with a status lamp, newest first.
 import { h, ico, api, app, car, span, stampFull, wh, watt, cash, count, toast, ask, act, segs, onSegs, ok, debounce, blank, paint, liveDraw } from '../core.js';
+import { jobDownloads } from '/web/exportPanel.js';
 
 const LAMP = { done: 'grn', failed: 'red', running: 'cyan', cancelled: '', interrupted: 'org' };
 
@@ -10,6 +11,8 @@ export default {
     let scope = 'car';
     let q = '';
     let list = [];
+    let downloads = {}; // finished exports' videos, while they are still on the server
+    let asked = 0; // (a newer load is under way: its answer counts)
     el.innerHTML = `<section class="ptitle hud"><div><h1 class="chrome">Jobs</h1><p id="j-sub">The pit log: scans, conversions, Recycle Bin moves and policy runs.</p></div>
         <div class="pacts"><button class="btn" type="button" id="j-clear">${ico('bin')}Clear finished…</button></div></section>
       <section class="panel hud">
@@ -20,8 +23,13 @@ export default {
       </section>`;
     const $ = (s) => el.querySelector(s);
     async function load() {
+      const mine = ++asked;
       const v = car();
-      ({ jobs: list } = await api(`/api/jobs${scope === 'car' && v ? `?vehicle=${encodeURIComponent(v.id)}` : ''}`));
+      const { jobs } = await api(`/api/jobs${scope === 'car' && v ? `?vehicle=${encodeURIComponent(v.id)}` : ''}`);
+      const links = await jobDownloads(jobs);
+      if (mine !== asked) return;
+      downloads = links;
+      list = jobs;
       liveDraw(el, draw);
     }
     function draw() {
@@ -32,9 +40,9 @@ export default {
       status(`${running} running · ${count(list.length, 'job')}`);
       const cur = app.power?.currency || '$';
       paint($('#j-list'), rows.map((j) => {
-        const took = j.status === 'interrupted' ? '—' : j.finishedAt ? span(j.finishedAt - j.startedAt) : span(Date.now() - j.startedAt);
+        const took = j.status === 'interrupted' ? '—' : j.finishedAt ? span(j.tookMs ?? j.finishedAt - j.startedAt) : span(Date.now() - j.startedAt);
         return `<li class="pit ${LAMP[j.status] || ''}"><span class="pit-lamp" aria-hidden="true"></span>
-          <div class="pit-main"><b>${h(j.title)}</b><span class="small dim wrap-any">${h(j.detail || '')}</span><span class="tiny faint mono">${h(j.type)} · #${h(j.id)}</span></div>
+          <div class="pit-main"><b>${h(j.title)}</b><span class="small dim wrap-any">${h(j.detail || '')}</span>${downloads[j.id] ? `<span>${downloads[j.id]}</span>` : ''}<span class="tiny faint mono">${h(j.type)} · #${h(j.id)}</span></div>
           <div class="pit-meta"><span class="pill ${LAMP[j.status] || ''}">${j.status === 'running' ? '<span class="spin sm" aria-hidden="true"></span>' : ''}${h(j.status)}</span>
             <span class="small num">${h(stampFull(j.startedAt))}</span><span class="small num dim">took ${h(took)}</span>
             ${ok(j.energy?.wh) ? `<span class="small num faint">${wh(j.energy.wh)}${ok(j.energy.avgW) ? ` · ${watt(j.energy.avgW)}` : ''}${ok(j.energy.cost) ? ` · ${cash(j.energy.cost, cur)}` : ''}</span>` : ''}</div></li>`;

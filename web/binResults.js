@@ -6,6 +6,7 @@ const putBackLabel = 'Put back in Footage';
 export function restoreResult(results) {
   const sum = key => results.reduce((n, r) => n + Number(r[key] || 0), 0);
   const restored = sum('restored');
+  const safe = results.some(r => r.protected) ? ' Restored recordings are protected from cleanup.' : '';
   const remaining = sum('remaining');
   const reasons = [
     sum('conflicts') && `${number(sum('conflicts'))} name conflicts`,
@@ -14,7 +15,7 @@ export function restoreResult(results) {
     ...results.flatMap(r => (r.copies || []).map(p => 'Verified copy at ' + p + '. The original remains held in the Recycle Bin')),
     ...new Set(results.map(r => r.error).filter(Boolean)),
   ].filter(Boolean);
-  return { text: `Restored ${number(restored)} file${restored === 1 ? '' : 's'}, ${number(remaining)} remaining.${reasons.length ? ' ' + reasons.join('. ') + '.' : ''}`, bad: !!remaining || !!reasons.length };
+  return { text: `Restored ${number(restored)} file${restored === 1 ? '' : 's'}, ${number(remaining)} remaining.${safe}${reasons.length ? ' ' + reasons.join('. ') + '.' : ''}`, bad: !!remaining || !!reasons.length };
 }
 
 export async function restoreItem(api, id, { single = true, signal } = {}) {
@@ -96,6 +97,7 @@ export function showMove(out) {
 export function policyResult(result, bytes) {
   if (!result) return '';
   const parts = [`${number(result.moved)} moved, ${number(result.skipped)} skipped, ${number(result.partial)} partial.`];
+  if (result.binWaits) parts.push('Old items in the Recycle Bin will wait until the server has run for a day because its date jumped or it was off for days.');
   if (result.blocked) parts.push(`${number(result.blocked)} blocked by folder access or sharing.`);
   if (result.overLimitBytes) parts.push(`Active footage is still ${bytes(result.overLimitBytes)} over the limit.`);
   if (result.emptied != null) parts.push(`${number(result.emptied)} bin items permanently deleted. ${number(result.failedDeletes)} failed.`);

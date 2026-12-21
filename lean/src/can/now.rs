@@ -63,6 +63,9 @@ pub fn stats_list() -> Value {
 pub const LOOK_BACK_MS: f64 = 5.0 * 60_000.0;
 /// older than this: `stale` (the car is off, or out of reach of the upload)
 pub const STALE_MS: f64 = 5.0 * 60_000.0;
+/// minutes further ahead of this server's clock than this are not the car now (a log stamped by
+/// a bridge whose clock was wrong)
+pub const AHEAD_MS: f64 = 5.0 * 60_000.0;
 
 /// JavaScript's \s
 pub fn js_space(c: char) -> bool {
@@ -280,10 +283,11 @@ pub fn signal_names() -> HashSet<String> {
 }
 
 /// The latest values of one car from the index (a stat without a value is left out), or None
-/// when the index has nothing for that car. `km`: units=km (else miles).
+/// when the index has nothing for that car (or only minutes still ahead of `now`, see
+/// `AHEAD_MS`). `km`: units=km (else miles).
 pub fn latest_stats(index: &dyn NowSource, key: &str, km: bool, now: f64) -> Option<Latest> {
     let minutes = index.minute_times(key);
-    let last = *minutes.last()?;
+    let last = minutes.iter().rev().copied().find(|t| *t <= now + AHEAD_MS)?;
     let got = index.clip_data(key, last - LOOK_BACK_MS, last + 60_000.0, &signal_names());
     let mut latest: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     let mut at: Option<f64> = None;
@@ -369,8 +373,9 @@ mod tests {
         fn minute_times(&self, _: &str) -> Vec<f64> {
             self.minutes.clone()
         }
-        fn clip_data(&self, _: &str, _: f64, _: f64, names: &HashSet<String>) -> IndexMap<String, Vec<(f64, f64)>> {
-            self.series.iter().filter(|(nm, _)| names.contains(*nm)).map(|(nm, p)| (nm.to_string(), p.clone())).collect()
+        fn clip_data(&self, _: &str, from: f64, to: f64, names: &HashSet<String>) -> IndexMap<String, Vec<(f64, f64)>> {
+            let inside = |p: &[(f64, f64)]| p.iter().filter(|x| x.0 >= from && x.0 <= to).copied().collect::<Vec<_>>();
+            self.series.iter().filter(|(nm, _)| names.contains(*nm)).map(|(nm, p)| (nm.to_string(), inside(p))).filter(|(_, p)| !p.is_empty()).collect()
         }
         fn signals(&self, _: &str) -> Map<String, Value> {
             self.meta.as_object().cloned().unwrap_or_default()
@@ -431,6 +436,22 @@ mod tests {
         );
         let ids = stat_ids();
         assert!(ids.contains(&"battery") && ids.contains(&"tire4"));
+    }
+
+    #[test]
+    fn a_log_stamped_in_the_future_does_not_stand_for_the_car_now() {
+        let mut index = fake();
+        let ahead = T0 + 30.0 * 86_400_000.0;
+        index.minutes.push(ahead);
+        index.series[1].1.push((ahead + 1000.0, 12.0));
+        let got = latest_stats(&index, "K", false, T0 + 62_000.0).unwrap();
+        assert_eq!(got.at, T0 + 2000.0);
+        assert_eq!(got.stats.iter().find(|s| s.id == "battery").unwrap().text, "78%", "today's value, not the future's");
+        assert!(latest_stats(&index, "K", false, T0 + 10.0 * 60_000.0).unwrap().stale, "and it still goes stale");
+        // a clock a little apart is still the car now
+        assert!(latest_stats(&index, "K", false, T0 - 60_000.0).is_some());
+        index.minutes = vec![ahead];
+        assert!(latest_stats(&index, "K", false, T0 + 62_000.0).is_none(), "nothing but the future");
     }
 
     #[test]

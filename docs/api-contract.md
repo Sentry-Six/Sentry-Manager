@@ -16,12 +16,12 @@ Empty requires `confirm: true` and the displayed `ids`. It stops on the first fa
 
 | | |
 | --- | --- |
-| Server routes (method + path) | 198 (178 in the router, 20 answered by hand) |
-| … under /api/ | 189 routes, 164 distinct paths |
-| By access | admin 99, can-now-token 2, can-token 3, metrics-token 1, node-token 6, public 7, signed-in 80 |
-| UI call sites | 799 (aurora 104, built-in 242, daylight 110, flux 113, horizon 110, sentry-six 117, studio 3); 209 distinct method + path; method not readable at 52 |
+| Server routes (method + path) | 203 (183 in the router, 20 answered by hand) |
+| … under /api/ | 194 routes, 168 distinct paths |
+| By access | admin 102, can-now-token 2, can-token 3, metrics-token 1, node-token 6, public 7, signed-in 82 |
+| UI call sites | 804 (aurora 104, built-in 247, daylight 110, flux 113, horizon 110, sentry 117, studio 3); 214 distinct method + path; method not readable at 52 |
 | Live channels | 2 SSE streams, 5 event types |
-| Converter IPC channels | 23, all through `POST /api/converter/invoke/:name` |
+| Converter IPC channels | 28, all through `POST /api/converter/invoke/:name` |
 | UI calls with no route | 0 |
 | Live topics a page listens for that the server never sends | 0 |
 | Routes no page calls | 14 (12 of them for other programs: tokens, nodes, CAN Bridge) |
@@ -30,14 +30,12 @@ Access: **public** needs no sign-in; **signed-in** any account, a watch-only (vi
 
 ### Release notes
 
-`GET /api/changelog` is available to signed-in accounts. The response contains
-`build` (the running build number, or `null` for a source build), `versions`
-(the baked, numbered entries) and `newer` (entries after the installed build
-up to the latest published build found by Updates). Each entry contains a
-stable `version` ID, numeric `build`, UTC `date`, `title` and `changes` with
-`type` and `description`. Entries are newest first. Reading this route makes
-no network request. An unavailable update history yields an empty `newer`
-array. If the installed changelog file is missing, the route returns 404.
+Signed-in accounts can read `GET /api/changelog` offline. The response contains
+`current`, `seen`, `unseen` and `builds`. Each build includes its number, date,
+title and changes with `type` and `text`. The account marks a build as read
+with `POST /api/changelog/seen`. A higher last-seen value from another image
+is ignored and replaced on acknowledgement. Available update notes come
+from `GET /api/updates`.
 
 ## Mismatches
 
@@ -63,6 +61,38 @@ None.
 | GET | `/node/v1/jobs/:id` | node-token | server/nodeWorker.js:713 | other programs |
 | DELETE | `/node/v1/jobs/:id` | node-token | server/nodeWorker.js:714 | other programs |
 | GET | `/node/v1/jobs/:id/output` | node-token | server/nodeWorker.js:718 | other programs |
+
+## Routes added since the Node server
+
+These routes have no frozen Node answer. `tools/contract/frozen.js` checks
+them live alongside the original 196 routes. Preview images are tested in Rust.
+
+| Route | Access | Why it was added |
+| --- | --- | --- |
+| `GET /api/changelog` | signed in (viewers too) | What's new: the changelog the image carries (`changelog.json`), read-only, as `{ current, seen, unseen, builds }`, newest first. `unseen` are the builds this account has not been shown: those newer than the last it saw, or this build's alone before the first. |
+| `GET /api/mqtt` | admins | Home Assistant: `{ settings, status }`. `settings` has `enabled`, `host`, `port`, `tls`, `username`, `passwordSet` (never the password), `prefix`, `base`, `controls: { conversions, vehicles, maintenance }` and `carData`. `status.state` is `off`, `connecting`, `connected` (with `entities` and `devices`) or `error` (with `error`). |
+| `PUT /api/mqtt` | admins | Saves the Home Assistant settings, any subset of the fields above plus `password` (a password left out is kept, `""` clears it), then connects or disconnects. Answers as `GET`; 400 with what is wrong. |
+| `POST /api/vehicles/:id/policy/preview` | admins | Run now: `{ policy, preview }`, what a run of the cleanup rule would move, with the body (the same as `PUT /api/vehicles/:id/policy`) over the saved rule. Nothing is saved and no password is asked. `preview.known` is `false` (with a `reason` when there is one) while no scan of the vehicle's footage has finished. 404 for an unknown vehicle. |
+| `POST /api/changelog/seen` | signed in (viewers too) | `{ build }`: records, in the account's record, the newest build whose changes the account has seen (it never goes back). 400 for a build that is not one. |
+| `GET /api/vehicles/:id/hours?date=YYYY-MM-DD` | signed in (viewers too) | Footage by the hour: `{ day, minutes, bytes, protected, scannedAt, scanning, error, recordings, hours }`, one entry of `hours` per clock hour with clips named for that day, earliest first: `hour` (0 to 23), `map` (60 characters, `1` for a minute with footage), `minutes`, `bytes` (every copy counts), `clips`, `cameras`, `events` (`recording`, `category`, `minute`, `second`, `at`, `reason` when it is known already), `byCategory`, `encoded`, `recordings` (ids), `protected` (how many of those), `picture` (`recording` and `at` for its thumbnail), `can: true` when a recording has CAN data, `repeated: true` for the hour the clocks went back over. The top `recordings` are the ones those hours are of, earliest first: `id`, `startKey`, `start`, `end`, `day`, `category` (as `/recordings` has them). Of a drive past midnight only that day's clips count. Takes `category` and `protected` as `/recordings` does. Answered from the scan in memory. 400 without a day. |
+
+These routes of the Node server answer more than it did:
+
+- `GET /api/vehicles/:id/recordings/:rid/thumbnail` takes `at`, an hour
+  (`YYYY-MM-DD_HH`) or a clip's time (`YYYY-MM-DD_HH-MM-SS`): a picture from
+  that recording's own clips of that time. 400 for anything else. Without it
+  the answer is the same as before, but a practically black picture gives way
+  to one from later in the recording.
+
+- `GET /api/vehicles/:id/days` takes `protected=1`, as `/recordings` does: only
+  the days with a protected recording, counting only those. Without it the
+  answer is the same as before.
+- `GET /api/logs` and `GET /api/logs/search` (its `download=1` too) leave the
+  CAN Bridge's lines (scope `can`) out, before their limit is applied. With
+  `scope=can` they give only those: the Nerd panel's *CAN log*. The full
+  download and the archives hold every line.
+- `POST /api/snapshots` keeps a copy made by hand beside the day's own
+  (`manager-YYYY-MM-DD-HHMMSS.db`), so its list can hold two of one day.
 
 ## Live updates
 
@@ -195,11 +225,11 @@ state `skipped` in replace mode or `completed` in separate-folder mode.
 | POST | `/api/auth/2fa/disable` | signed-in 🔑 | json |  | server/index.js:1021 | built-in |
 | POST | `/api/auth/2fa/enable` | signed-in | json |  | server/index.js:1016 | built-in |
 | POST | `/api/auth/2fa/start` | signed-in 🔑 | json |  | server/index.js:1015 | built-in |
-| POST | `/api/auth/confirm` | signed-in | json |  | server/index.js:1116 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| POST | `/api/auth/confirm` | signed-in | json |  | server/index.js:1116 | aurora, built-in, daylight, flux, horizon, sentry |
 | POST | `/api/auth/login` | public | json |  | server/index.js:956 | aurora, built-in, daylight, flux, horizon |
-| POST | `/api/auth/logout` | signed-in | json |  | server/index.js:1111 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| GET | `/api/auth/me` | public | json |  | server/index.js:930 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| POST | `/api/auth/password` | signed-in | json |  | server/index.js:1131 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| POST | `/api/auth/logout` | signed-in | json |  | server/index.js:1111 | aurora, built-in, daylight, flux, horizon, sentry |
+| GET | `/api/auth/me` | public | json |  | server/index.js:930 | aurora, built-in, daylight, flux, horizon, sentry |
+| POST | `/api/auth/password` | signed-in | json |  | server/index.js:1131 | aurora, built-in, daylight, flux, horizon, sentry |
 | GET | `/api/auth/sessions` | signed-in | json |  | server/index.js:1027 | built-in |
 | POST | `/api/auth/sessions-end-others` | signed-in | json |  | server/index.js:1038 | built-in |
 | POST | `/api/auth/sessions/:id/end` | signed-in | json |  | server/index.js:1031 | built-in |
@@ -209,19 +239,19 @@ state `skipped` in replace mode or `completed` in separate-folder mode.
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/security` | admin | json |  | server/index.js:1168 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/security` | admin | json |  | server/index.js:1168 | aurora, built-in, daylight, flux, horizon, sentry |
 | GET | `/api/security/access` | admin | json |  | server/index.js:1210 | built-in |
 | PUT | `/api/security/access` | admin 🔑 | json |  | server/index.js:1211 | built-in |
-| GET | `/api/security/ca.crt` | admin | raw (application/x-x509-ca-cert) |  | server/index.js:1191 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| PUT | `/api/security/hostnames` | admin 🔑 | json |  | server/index.js:1181 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/security/ca.crt` | admin | raw (application/x-x509-ca-cert) |  | server/index.js:1191 | aurora, built-in, daylight, flux, horizon, sentry |
+| PUT | `/api/security/hostnames` | admin 🔑 | json |  | server/index.js:1181 | aurora, built-in, daylight, flux, horizon, sentry |
 | POST | `/api/security/unban` | admin | json |  | server/index.js:1232 | built-in |
 
 ### Live updates (2)
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/converter/events` | signed-in | text/event-stream: Server-Sent Events stream | client | server/index.js:4141 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| GET | `/api/events` | signed-in | text/event-stream: Server-Sent Events stream |  | server/index.js:4127 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/converter/events` | signed-in | text/event-stream: Server-Sent Events stream | client | server/index.js:4141 | aurora, built-in, daylight, flux, horizon, sentry |
+| GET | `/api/events` | signed-in | text/event-stream: Server-Sent Events stream |  | server/index.js:4127 | aurora, built-in, daylight, flux, horizon, sentry |
 
 ### Sentry USB (3)
 
@@ -242,7 +272,7 @@ state `skipped` in replace mode or `completed` in separate-folder mode.
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/reports` | admin | json |  | server/index.js:1724 | built-in, sentry-six |
+| GET | `/api/reports` | admin | json |  | server/index.js:1724 | built-in, sentry |
 | POST | `/api/reports/preview` | admin | json |  | server/index.js:1734 | built-in |
 | POST | `/api/reports/send` | admin 🔑 | json |  | server/index.js:1735 | built-in |
 | PUT | `/api/reports/settings` | admin | json |  | server/index.js:1725 | built-in |
@@ -251,7 +281,7 @@ state `skipped` in replace mode or `completed` in separate-folder mode.
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/places` | signed-in | json |  | server/index.js:2468 | built-in, sentry-six |
+| GET | `/api/places` | signed-in | json |  | server/index.js:2468 | built-in, sentry |
 | POST | `/api/places` | admin | json |  | server/index.js:2481 | built-in |
 | DELETE | `/api/places/:id` | admin | json |  | server/index.js:2512 | built-in |
 | PATCH | `/api/places/:id` | admin | json |  | server/index.js:2494 | built-in |
@@ -273,11 +303,11 @@ state `skipped` in replace mode or `completed` in separate-folder mode.
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/vehicles/:id/policy` | signed-in | json |  | server/index.js:3709 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| PUT | `/api/vehicles/:id/policy` | admin | json |  | server/index.js:3710 | built-in, daylight, flux, horizon, sentry-six |
-| POST | `/api/vehicles/:id/policy/run` | admin | json |  | server/index.js:3714 | built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/vehicles/:id/policy` | signed-in | json |  | server/index.js:3709 | aurora, built-in, daylight, flux, horizon, sentry |
+| PUT | `/api/vehicles/:id/policy` | admin | json |  | server/index.js:3710 | built-in, daylight, flux, horizon, sentry |
+| POST | `/api/vehicles/:id/policy/run` | admin | json |  | server/index.js:3714 | built-in, daylight, flux, horizon, sentry |
 | POST | `/api/vehicles/:id/protect` | admin | json |  | server/index.js:3636 | aurora, built-in, daylight, flux, horizon |
-| DELETE | `/api/vehicles/:id/saved` | admin | json |  | server/index.js:1934 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| DELETE | `/api/vehicles/:id/saved` | admin | json |  | server/index.js:1934 | aurora, built-in, daylight, flux, horizon, sentry |
 | POST | `/api/vehicles/:id/trash` | admin | json |  | server/index.js:3645 | aurora, built-in, daylight, flux, horizon |
 | POST | `/api/vehicles/:id/trash-days` | admin | json |  | server/index.js:2027 | aurora, built-in, daylight, flux, horizon |
 | POST | `/api/vehicles/:id/trash-preview` | admin | json |  | server/index.js:3661 | aurora, built-in, daylight, flux, horizon |
@@ -286,27 +316,27 @@ state `skipped` in replace mode or `completed` in separate-folder mode.
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/bin` | signed-in | json | vehicle | server/index.js:3680 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/bin` | signed-in | json | vehicle | server/index.js:3680 | aurora, built-in, daylight, flux, horizon, sentry |
 | POST | `/api/bin/:item/delete` | admin 🔑 | json |  | server/index.js:3687 | aurora, built-in, daylight, flux, horizon |
-| POST | `/api/bin/:item/restore` | admin | json |  | server/index.js:3681 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| GET | `/api/bin/:item/thumbnail` | signed-in | raw |  | server/index.js:3668 | sentry-six |
+| POST | `/api/bin/:item/restore` | admin | json |  | server/index.js:3681 | aurora, built-in, daylight, flux, horizon, sentry |
+| GET | `/api/bin/:item/thumbnail` | signed-in | raw |  | server/index.js:3668 | sentry |
 | POST | `/api/bin/empty` | admin 🔑 | json |  | server/index.js:3698 | aurora, built-in, daylight, flux, horizon |
 
 ### Power price and savings (2)
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| PUT | `/api/settings/power` | admin | json |  | server/index.js:3838 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| PUT | `/api/settings/power` | admin | json |  | server/index.js:3838 | aurora, built-in, daylight, flux, horizon, sentry |
 | GET | `/api/vehicles/:id/savings-by-month` | signed-in | json | months | server/index.js:3562 | built-in |
 
 ### Viewer, clip ranges, telemetry and speed (17)
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/media` | signed-in | raw: file bytes (Range requests), ?path= | path | server/index.js:4152 | aurora, built-in, daylight, flux, horizon, sentry-six, studio |
+| GET | `/api/media` | signed-in | raw: file bytes (Range requests), ?path= | path | server/index.js:4152 | aurora, built-in, daylight, flux, horizon, sentry, studio |
 | GET | `/api/scrub` | signed-in | raw (image/jpeg): file bytes (Range requests), ?path= | path | server/index.js:4159 | built-in |
 | POST | `/api/speeds/index` | admin | json |  | server/index.js:3586 | aurora, built-in, daylight, flux, horizon |
-| GET | `/api/speeds/status` | signed-in | json |  | server/index.js:3585 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/speeds/status` | signed-in | json |  | server/index.js:3585 | aurora, built-in, daylight, flux, horizon, sentry |
 | POST | `/api/studio/browse` | admin | json |  | server/index.js:3969 | aurora, built-in, daylight |
 | GET | `/api/studio/context` | signed-in | json |  | server/index.js:3964 | aurora, built-in, daylight |
 | POST | `/api/studio/exists` | signed-in | json |  | server/index.js:3908 | built-in |
@@ -331,42 +361,42 @@ state `skipped` in replace mode or `completed` in separate-folder mode.
 | GET | `/api/exports/:id` | signed-in | json |  | server/index.js:1784 | built-in |
 | GET | `/api/exports/:id/file` | signed-in | raw (video/mp4) |  | server/index.js:1790 | built-in |
 | GET | `/api/vehicles/:id/archive-gaps` | signed-in | json |  | server/index.js:2658 | daylight |
-| GET | `/api/vehicles/:id/days` | signed-in | json | limit, offset | server/index.js:1994 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/vehicles/:id/days` | signed-in | json | limit, offset | server/index.js:1994 | aurora, built-in, daylight, flux, horizon, sentry |
 | POST | `/api/vehicles/:id/exports` | signed-in | json |  | server/index.js:1774 | built-in |
-| GET | `/api/vehicles/:id/integrity` | signed-in | json |  | server/index.js:2553 | built-in, sentry-six |
-| POST | `/api/vehicles/:id/integrity` | admin | json |  | server/index.js:2554 | built-in, sentry-six |
+| GET | `/api/vehicles/:id/integrity` | signed-in | json |  | server/index.js:2553 | built-in, sentry |
+| POST | `/api/vehicles/:id/integrity` | admin | json |  | server/index.js:2554 | built-in, sentry |
 | GET | `/api/vehicles/:id/recordings` | signed-in | json | limit, offset, protected | server/index.js:2062 | aurora, built-in, daylight, flux, horizon |
 | GET | `/api/vehicles/:id/recordings/:rid` | signed-in | json |  | server/index.js:3609 | aurora, built-in, daylight, flux, horizon |
-| GET | `/api/vehicles/:id/recordings/:rid/thumbnail` | signed-in | raw |  | server/index.js:3623 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/vehicles/:id/recordings/:rid/thumbnail` | signed-in | raw |  | server/index.js:3623 | aurora, built-in, daylight, flux, horizon, sentry |
 | POST | `/api/vehicles/:id/scan` | admin | json |  | server/index.js:1963 | aurora, built-in, daylight, flux, horizon |
 
 ### Vehicles and shares (6)
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/vehicles` | signed-in | json |  | server/index.js:1744 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| POST | `/api/vehicles` | admin 🔑 | json |  | server/index.js:1905 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| DELETE | `/api/vehicles/:id` | admin 🔑 | json |  | server/index.js:1942 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| PUT | `/api/vehicles/:id` | admin 🔑 | json |  | server/index.js:1911 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/vehicles` | signed-in | json |  | server/index.js:1744 | aurora, built-in, daylight, flux, horizon, sentry |
+| POST | `/api/vehicles` | admin 🔑 | json |  | server/index.js:1905 | aurora, built-in, daylight, flux, horizon, sentry |
+| DELETE | `/api/vehicles/:id` | admin 🔑 | json |  | server/index.js:1942 | aurora, built-in, daylight, flux, horizon, sentry |
+| PUT | `/api/vehicles/:id` | admin 🔑 | json |  | server/index.js:1911 | aurora, built-in, daylight, flux, horizon, sentry |
 | POST | `/api/vehicles/:id/reconnect` | admin | json |  | server/index.js:1958 | aurora, daylight, flux, horizon |
-| POST | `/api/vehicles/test-smb` | admin | json |  | server/index.js:1898 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| POST | `/api/vehicles/test-smb` | admin | json |  | server/index.js:1898 | aurora, built-in, daylight, flux, horizon, sentry |
 
 ### Notifications (5)
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/notification-rules` | signed-in | json |  | server/index.js:1460 | built-in, sentry-six |
-| PUT | `/api/notification-rules` | admin | json |  | server/index.js:1464 | built-in, sentry-six |
-| GET | `/api/notifications` | signed-in | json | open, vehicle | server/index.js:3822 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| POST | `/api/notifications/:id/dismiss` | signed-in | json |  | server/index.js:3823 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| POST | `/api/notifications/read` | signed-in | json |  | server/index.js:3827 | aurora, daylight, flux, horizon, sentry-six |
+| GET | `/api/notification-rules` | signed-in | json |  | server/index.js:1460 | built-in, sentry |
+| PUT | `/api/notification-rules` | admin | json |  | server/index.js:1464 | built-in, sentry |
+| GET | `/api/notifications` | signed-in | json | open, vehicle | server/index.js:3822 | aurora, built-in, daylight, flux, horizon, sentry |
+| POST | `/api/notifications/:id/dismiss` | signed-in | json |  | server/index.js:3823 | aurora, built-in, daylight, flux, horizon, sentry |
+| POST | `/api/notifications/read` | signed-in | json |  | server/index.js:3827 | aurora, daylight, flux, horizon, sentry |
 
 ### Activity (jobs) (2)
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/jobs` | signed-in | json | limit, vehicle | server/index.js:3724 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| POST | `/api/jobs/clear` | admin | json |  | server/index.js:3739 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/jobs` | signed-in | json | limit, vehicle | server/index.js:3724 | aurora, built-in, daylight, flux, horizon, sentry |
+| POST | `/api/jobs/clear` | admin | json |  | server/index.js:3739 | aurora, built-in, daylight, flux, horizon, sentry |
 
 Conversion rows retain the original `detail` string. When the job has kept clips
 or folder access waits, `result.itemKeptCounts` and `result.itemFolderWaitCount`
@@ -377,23 +407,23 @@ as the converter snapshot. Older rows may contain only the combined skip count.
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/health` | signed-in | json |  | server/index.js:1492 | built-in, sentry-six |
+| GET | `/api/health` | signed-in | json |  | server/index.js:1492 | built-in, sentry |
 | GET | `/api/health/banner` | signed-in | json |  | server/index.js:1497 | built-in |
-| POST | `/api/health/run` | admin | json |  | server/index.js:1493 | built-in, sentry-six |
-| GET | `/api/logs` | admin | json | level, limit | server/index.js:1239 | aurora, built-in, daylight, flux, horizon |
+| POST | `/api/health/run` | admin | json |  | server/index.js:1493 | built-in, sentry |
+| GET | `/api/logs` | admin | json | level, limit, scope | server/index.js:1239 | aurora, built-in, daylight, flux, horizon |
 | GET | `/api/logs/archive` | admin | json |  | server/index.js:1282 | aurora, built-in, daylight, flux, horizon |
 | GET | `/api/logs/archive/:name` | admin | raw (text/plain; charset=utf-8) |  | server/index.js:1283 | aurora, built-in, daylight, flux, horizon |
 | POST | `/api/logs/clear` | admin | json |  | server/index.js:1277 | aurora, built-in, daylight, flux, horizon |
 | GET | `/api/logs/download` | admin | raw (text/plain; charset=utf-8) |  | server/index.js:1293 | aurora, built-in, daylight, flux, horizon |
-| GET | `/api/logs/search` | admin | raw (text/plain; charset=utf-8) | download, from, level, q, to | server/index.js:1517 | built-in, sentry-six |
-| POST | `/api/metrics/disable` | admin 🔑 | json |  | server/index.js:1341 | built-in, sentry-six |
-| POST | `/api/metrics/enable` | admin 🔑 | json |  | server/index.js:1334 | built-in, sentry-six |
-| GET | `/api/metrics/settings` | admin | json |  | server/index.js:1333 | built-in, sentry-six |
-| GET | `/api/stats` | signed-in | json |  | server/index.js:3781 | aurora, built-in, daylight, flux, horizon, sentry-six, studio |
-| GET | `/api/stats/export.csv` | signed-in | raw (text/csv; charset=utf-8) | range | server/index.js:3813 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| GET | `/api/stats/history` | signed-in | json | range | server/index.js:3809 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| GET | `/api/support-bundle` | admin | raw (application/zip) |  | server/index.js:1542 | built-in, sentry-six |
-| GET | `/api/system` | signed-in | json |  | server/index.js:1153 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/logs/search` | admin | raw (text/plain; charset=utf-8) | download, from, level, q, scope, to | server/index.js:1517 | built-in, sentry |
+| POST | `/api/metrics/disable` | admin 🔑 | json |  | server/index.js:1341 | built-in, sentry |
+| POST | `/api/metrics/enable` | admin 🔑 | json |  | server/index.js:1334 | built-in, sentry |
+| GET | `/api/metrics/settings` | admin | json |  | server/index.js:1333 | built-in, sentry |
+| GET | `/api/stats` | signed-in | json |  | server/index.js:3781 | aurora, built-in, daylight, flux, horizon, sentry, studio |
+| GET | `/api/stats/export.csv` | signed-in | raw (text/csv; charset=utf-8) | range | server/index.js:3813 | aurora, built-in, daylight, flux, horizon, sentry |
+| GET | `/api/stats/history` | signed-in | json | range | server/index.js:3809 | aurora, built-in, daylight, flux, horizon, sentry |
+| GET | `/api/support-bundle` | admin | raw (application/zip) |  | server/index.js:1542 | built-in, sentry |
+| GET | `/api/system` | signed-in | json |  | server/index.js:1153 | aurora, built-in, daylight, flux, horizon, sentry |
 | GET | `/healthz` | public | json: plain "ok" |  | server/index.js:4029 | — |
 | GET | `/metrics` | metrics-token | json: Prometheus text; Bearer token made in Health; 404 while off |  | server/index.js:4010 | built-in |
 
@@ -401,8 +431,8 @@ as the converter snapshot. Older rows may contain only the combined skip count.
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| POST | `/api/converter/invoke/:name` | admin | json |  | server/index.js:3878 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| GET | `/api/converter/previews/:id/images/:asset` | admin | binary (image/jpeg, private/no-store) |  | lean/src/wire/converter_preview.rs:image | sentry-six |
+| POST | `/api/converter/invoke/:name` | admin | json |  | server/index.js:3878 | aurora, built-in, daylight, flux, horizon, sentry |
+| GET | `/api/converter/previews/:id/images/:asset` | admin | binary (image/jpeg, private/no-store) |  | lean/src/wire/converter_preview.rs:image | sentry |
 
 ### CAN logs (35)
 
@@ -448,18 +478,18 @@ as the converter snapshot. Older rows may contain only the combined skip count.
 
 | Method | Path | Access | Answer | Query | Defined | Called from |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/nodes` | admin | json |  | server/index.js:1802 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| POST | `/api/nodes` | admin 🔑 | json |  | server/index.js:1806 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| DELETE | `/api/nodes/:id` | admin | json |  | server/index.js:1869 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| PUT | `/api/nodes/:id` | admin 🔑 | json |  | server/index.js:1834 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| DELETE | `/api/nodes/:id/benchmark` | admin | json |  | server/index.js:1824 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| GET | `/api/nodes/:id/benchmark` | admin | json |  | server/index.js:1817 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| POST | `/api/nodes/:id/benchmark` | admin | json |  | server/index.js:1818 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| POST | `/api/nodes/:id/slots` | admin | json |  | server/index.js:1825 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| POST | `/api/nodes/worker` | admin | json |  | server/index.js:1875 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| DELETE | `/api/nodes/worker/mains/:id` | admin | json |  | server/index.js:1890 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| DELETE | `/api/nodes/worker/pair` | admin | json |  | server/index.js:1889 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| POST | `/api/nodes/worker/pair` | admin 🔑 | json |  | server/index.js:1882 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/nodes` | admin | json |  | server/index.js:1802 | aurora, built-in, daylight, flux, horizon, sentry |
+| POST | `/api/nodes` | admin 🔑 | json |  | server/index.js:1806 | aurora, built-in, daylight, flux, horizon, sentry |
+| DELETE | `/api/nodes/:id` | admin | json |  | server/index.js:1869 | aurora, built-in, daylight, flux, horizon, sentry |
+| PUT | `/api/nodes/:id` | admin 🔑 | json |  | server/index.js:1834 | aurora, built-in, daylight, flux, horizon, sentry |
+| DELETE | `/api/nodes/:id/benchmark` | admin | json |  | server/index.js:1824 | aurora, built-in, daylight, flux, horizon, sentry |
+| GET | `/api/nodes/:id/benchmark` | admin | json |  | server/index.js:1817 | aurora, built-in, daylight, flux, horizon, sentry |
+| POST | `/api/nodes/:id/benchmark` | admin | json |  | server/index.js:1818 | aurora, built-in, daylight, flux, horizon, sentry |
+| POST | `/api/nodes/:id/slots` | admin | json |  | server/index.js:1825 | aurora, built-in, daylight, flux, horizon, sentry |
+| POST | `/api/nodes/worker` | admin | json |  | server/index.js:1875 | aurora, built-in, daylight, flux, horizon, sentry |
+| DELETE | `/api/nodes/worker/mains/:id` | admin | json |  | server/index.js:1890 | aurora, built-in, daylight, flux, horizon, sentry |
+| DELETE | `/api/nodes/worker/pair` | admin | json |  | server/index.js:1889 | aurora, built-in, daylight, flux, horizon, sentry |
+| POST | `/api/nodes/worker/pair` | admin 🔑 | json |  | server/index.js:1882 | aurora, built-in, daylight, flux, horizon, sentry |
 | GET | `/node/v1/info` | node-token | json: HTTPS only; a paired main server's token |  | server/nodeWorker.js:683 | — |
 | POST | `/node/v1/jobs` | node-token | json: HTTPS only; a paired main server's token |  | server/nodeWorker.js:684 | — |
 | DELETE | `/node/v1/jobs/:id` | node-token | json: HTTPS only; :id is 32 hex characters |  | server/nodeWorker.js:714 | — |
@@ -474,19 +504,24 @@ as the converter snapshot. Older rows may contain only the combined skip count.
 | --- | --- | --- | --- | --- | --- | --- |
 | GET | `/api/dashboards` | signed-in | json |  | server/index.js:2458 | built-in |
 | PUT | `/api/dashboards` | signed-in | json |  | server/index.js:2459 | built-in |
-| GET | `/api/settings` | signed-in | json |  | server/index.js:3832 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| PUT | `/api/settings/appearance` | admin | json |  | server/index.js:3851 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/settings` | signed-in | json |  | server/index.js:3832 | aurora, built-in, daylight, flux, horizon, sentry |
+| PUT | `/api/settings/appearance` | admin | json |  | server/index.js:3851 | aurora, built-in, daylight, flux, horizon, sentry |
 | GET | `/api/settings/work-limits` | admin | json |  | server/index.js:3861 | built-in |
 | PUT | `/api/settings/work-limits` | admin | json |  | server/index.js:3862 | built-in |
-| GET | `/api/snapshots` | admin | json |  | server/index.js:1502 | built-in, sentry-six |
-| POST | `/api/snapshots` | admin | json |  | server/index.js:1503 | built-in, sentry-six |
-| POST | `/api/snapshots/:name/restore` | admin 🔑 | json |  | server/index.js:1508 | built-in, sentry-six |
-| GET | `/api/ui-packs` | signed-in | json |  | server/index.js:1245 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| DELETE | `/api/ui-packs/:id` | admin | json |  | server/index.js:1260 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| PUT | `/api/ui-packs/active` | admin 🔑 | json |  | server/index.js:1246 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| GET | `/api/ui-packs/original.zip` | admin | raw (application/zip) |  | server/index.js:1269 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| POST | `/api/ui-packs/upload` | admin 🔑 | json |  | server/index.js:4170 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| GET | `/api/changelog` | signed-in | json | | lean/src/ops/routes.rs | all interfaces, including Studio |
-| GET | `/api/updates` | signed-in | json |  | server/index.js:3874 | aurora, built-in, daylight, flux, horizon, sentry-six |
-| POST | `/api/updates/check` | admin | json |  | server/index.js:3875 | aurora, built-in, daylight, flux, horizon, sentry-six |
+| GET | `/api/snapshots` | admin | json |  | server/index.js:1502 | built-in, sentry |
+| POST | `/api/snapshots` | admin | json |  | server/index.js:1503 | built-in, sentry |
+| POST | `/api/snapshots/:name/restore` | admin 🔑 | json |  | server/index.js:1508 | built-in, sentry |
+| GET | `/api/ui-packs` | signed-in | json |  | server/index.js:1245 | aurora, built-in, daylight, flux, horizon, sentry |
+| DELETE | `/api/ui-packs/:id` | admin | json |  | server/index.js:1260 | aurora, built-in, daylight, flux, horizon, sentry |
+| PUT | `/api/ui-packs/active` | admin 🔑 | json |  | server/index.js:1246 | aurora, built-in, daylight, flux, horizon, sentry |
+| GET | `/api/ui-packs/original.zip` | admin | raw (application/zip) |  | server/index.js:1269 | aurora, built-in, daylight, flux, horizon, sentry |
+| POST | `/api/ui-packs/upload` | admin 🔑 | json |  | server/index.js:4170 | aurora, built-in, daylight, flux, horizon, sentry |
+| GET | `/api/changelog` | signed-in | json | | lean/src/core/changelog.rs | all interfaces, including Studio |
+| POST | `/api/changelog/seen` | signed-in | json | | lean/src/core/changelog.rs:seen | all interfaces |
+| GET | `/api/mqtt` | admin | json | | lean/src/wire/mod.rs | all interfaces |
+| PUT | `/api/mqtt` | admin | json | | lean/src/wire/mod.rs | all interfaces |
+| POST | `/api/vehicles/:id/policy/preview` | admin | json | | lean/src/footage/routes.rs | all interfaces |
+| GET | `/api/vehicles/:id/hours` | signed-in | json | | lean/src/wire/viewer.rs | all interfaces |
+| GET | `/api/updates` | signed-in | json |  | server/index.js:3874 | aurora, built-in, daylight, flux, horizon, sentry |
+| POST | `/api/updates/check` | admin | json |  | server/index.js:3875 | aurora, built-in, daylight, flux, horizon, sentry |
 

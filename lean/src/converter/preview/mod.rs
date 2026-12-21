@@ -214,7 +214,7 @@ fn run(clip: &PreviewClip, levels: &[(&str, Value)], work: &Path, cancel: &Arc<A
         check(cancel)?;
         let target = entry.path.join(format!("level-{i}.mp4"));
         let device = if !plan.selected.hardware { "CPU".into() } else { plan.selected.device.as_ref().map(|d| d.name.clone().unwrap_or_else(|| d.id.clone())).unwrap_or_else(|| plan.selected.codec.clone()) };
-        let request = EncodeRequest { source: src, target: target.to_str().unwrap(), codec: &plan.codec, encoder: &plan.selected,
+        let request = EncodeRequest { drop_frames: &[], ticket: None, source: src, target: target.to_str().unwrap(), codec: &plan.codec, encoder: &plan.selected,
             bitrate: plan.bitrate, quality: plan.quality.as_deref(), duration_us: Some(window.1 - window.0), window: Some(window),
             hold_frames: plan.hold_frames, smallest: plan.smallest, keep_order: plan.keep_order, decode: plan.decode.first().map(|t| t.1.as_slice()), lane_id: None };
         let args = request.local_args().map_err(err)?;
@@ -346,7 +346,7 @@ mod tests {
                 let plan = initial_plan(&json!({"codec":"h265", "profileId":profile, "keepOffTarget":true}), fs::metadata(src).unwrap().len(), &inspected, &timeline,
                     tools.select_cpu_fallback("h265").unwrap(), vec![]).unwrap();
                 let target = dir.path().join(format!("{profile}.mp4"));
-                let args = EncodeRequest { source:src, target:target.to_str().unwrap(), codec:&plan.codec, encoder:&plan.selected,
+                let args = EncodeRequest { drop_frames: &[], ticket: None, source:src, target:target.to_str().unwrap(), codec:&plan.codec, encoder:&plan.selected,
                     bitrate:plan.bitrate, quality:plan.quality.as_deref(), duration_us:plan.duration_us, window:None,
                     hold_frames:plan.hold_frames, smallest:plan.smallest, keep_order:plan.keep_order, decode:None, lane_id:None }.local_args().unwrap();
                 eprintln!("{rate} {profile} args: {args:?}");

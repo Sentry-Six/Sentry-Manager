@@ -187,6 +187,27 @@ pub fn lanes_total(lanes: &serde_json::Value) -> i64 {
     lanes.as_array().map(|a| a.iter().map(|l| l.get("concurrency").and_then(|c| c.as_f64()).unwrap_or(0.0) as i64).sum()).unwrap_or(0)
 }
 
+/// `lanes` with `n` clips at once on the lanes named in `ids` (no more than fit CONCURRENCY_MAX
+/// in all); None when nothing changes. A device without a lane gets none: it is Off there.
+pub fn lanes_with_count(lanes: &serde_json::Value, ids: &[String], n: i64) -> Option<serde_json::Value> {
+    let mut out = lanes.as_array()?.clone();
+    let mut total = lanes_total(lanes);
+    let mut changed = false;
+    for lane in &mut out {
+        if !lane["device"].as_str().is_some_and(|d| ids.iter().any(|i| i == d)) {
+            continue;
+        }
+        let was = lane["concurrency"].as_i64().unwrap_or(0);
+        let now = n.min(CONCURRENCY_MAX - (total - was));
+        if now >= CONCURRENCY_MIN && now != was {
+            lane["concurrency"] = serde_json::Value::from(now);
+            total += now - was;
+            changed = true;
+        }
+    }
+    changed.then_some(serde_json::Value::Array(out))
+}
+
 pub fn is_valid_concurrency(v: &serde_json::Value) -> bool {
     super::jobstore::normalize::safe_int_of(v).is_some_and(|c| (CONCURRENCY_MIN..=CONCURRENCY_MAX).contains(&c))
 }

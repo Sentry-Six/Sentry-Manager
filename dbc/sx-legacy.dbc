@@ -7,7 +7,7 @@
 // src/vehicle_teslamodels.cpp, repository HEAD 2755ca51f2833af5093a4260ed74e11b2fd936db),
 // each signal's bits, scale and unit as that code reads them; OVMS reads 0x102 to
 // 0x6F2 on CAN3 (powertrain) and 0x31F on CAN6 (chassis). OVMS reads the VIN from
-// 0x508 (first byte 0, 1, 2: seven, seven and three characters): Sentry Six Manager
+// 0x508 (first byte 0, 1, 2: seven, seven and three characters): Sentry Manager
 // reads it there to tell the car (server/carModels.js), so it has no signals here.
 //
 // NOT CHECKED ON A REAL CAR: nobody has sent a legacy Model S or X log yet. These

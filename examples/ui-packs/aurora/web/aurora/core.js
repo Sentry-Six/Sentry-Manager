@@ -114,12 +114,20 @@ export function toast(msg, kind = 'ok') {
 // ---------- dialogs ----------
 let dlgBusy = Promise.resolve();
 /** Opens the shared glass dialog with `html`; resolves { value, form } when closed. */
-export function openDialog(html, { onOpen, wide = false } = {}) {
+export function openDialog(html, { onOpen, wide = false, kind = '' } = {}) {
   const run = () => new Promise((resolve) => {
     const dlg = $('#dlg');
     const form = $('#dlg-form');
     dlg.classList.toggle('wide', wide);
+    // a kind with a look of its own (What's new: data-kind="whatsnew")
+    dlg.dataset.kind = kind;
     form.innerHTML = html;
+    // named by its heading
+    const h = form.querySelector('h2');
+    if (h) {
+      h.id ||= 'dlg-title';
+      dlg.setAttribute('aria-labelledby', h.id);
+    } else dlg.removeAttribute('aria-labelledby');
     dlg.returnValue = '';
     const done = () => {
       dlg.removeEventListener('close', done);

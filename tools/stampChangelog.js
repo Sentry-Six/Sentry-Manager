@@ -27,6 +27,7 @@ function validate(data, allowNext) {
 }
 
 function stamp(source, preceding, build, date) {
+  if (source?.builds) return stampBuilds(source, preceding, build, date);
   validate(source, true);
   validate(preceding, false);
   if (!number(build) || !day(date)) throw Error('Invalid release number or date');
@@ -39,6 +40,47 @@ function stamp(source, preceding, build, date) {
   const result = { versions: [...byId.values()].sort((a,b) => b.build - a.build) };
   validate(result, false);
   if (result.versions[0]?.build > build) throw Error('Changelog contains a newer release');
+  return result;
+}
+
+// Migrate the previous image's receipt once. A failed publish never consumes
+// "next". A repeated run of an already published entry keeps its first number.
+function stampBuilds(source, preceding, build, date) {
+  const cl = require('./changelog/changelog.js');
+  if (!number(build) || !day(date)) throw Error('Invalid release number or date');
+  const check = doc => {
+    const errors = cl.validate(doc);
+    if (errors.length) throw Error(errors.join(' '));
+  };
+  check(source);
+  let old = preceding.builds;
+  if (old) {
+    check(preceding);
+    if (old.some(e => !number(e.build))) throw Error('Unpublished image history');
+  } else {
+    validate(preceding, false);
+    const kinds = { feature: 'new', improvement: 'improved', fix: 'fixed' };
+    old = preceding.versions.map(e => ({
+      build: e.build, date: e.date, title: e.title,
+      changes: e.changes.map(c => ({ type: kinds[c.type], text: c.description }))
+    }));
+  }
+  const byBuild = new Map(old.map(e => [e.build, e]));
+  for (const e of source.builds) {
+    if (e.build !== 'next') byBuild.set(e.build, e);
+  }
+  const next = source.builds.find(e => e.build === 'next');
+  if (next) {
+    const listed = new Set(old.filter(e => e.build > (source.builds[1]?.build || 0)).flatMap(e => e.changes.map(c => c.text)));
+    const changes = next.changes.filter(c => !listed.has(c.text));
+    if (changes.length) {
+      if (byBuild.has(build)) throw Error('Published build number already used');
+      byBuild.set(build, { ...next, changes, build, date });
+    }
+  }
+  const result = { ...source, builds: [...byBuild.values()].sort((a,b) => b.build - a.build) };
+  check(result);
+  if (result.builds[0]?.build > build) throw Error('Changelog contains a newer release');
   return result;
 }
 

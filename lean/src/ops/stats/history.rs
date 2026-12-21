@@ -213,7 +213,7 @@ impl History {
 
 /// The CSV's file name, as Node's Content-Disposition gives it.
 pub fn csv_name(range: &str) -> String {
-    format!("sentry-six-manager-stats-{range}.csv")
+    format!("sentry-manager-stats-{range}.csv")
 }
 
 #[cfg(test)]

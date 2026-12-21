@@ -15,7 +15,9 @@
     return;
   }
   const RECHECK_MS = 10 * 60 * 1000;
-  const COMMAND = 'docker compose pull && docker compose up -d';
+  // Every interface (the built-in one and each pack) has Settings → Updates at
+  // #/settings/updates on its own page at /, which says how to install it.
+  const UPDATES = '/#/settings/updates';
   const ID = 'sentry-critical-update';
   let bar = null;
   let spacer = null;
@@ -34,10 +36,12 @@
 #${ID} .cu-body{flex:1;min-width:0;display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline}
 #${ID} .cu-title{font-weight:800;font-size:16px;text-transform:uppercase;letter-spacing:.02em}
 #${ID} .cu-reason{flex:1 1 260px;min-width:0}
-#${ID} .cu-how{flex:1 1 100%;display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;font-size:13px}
-#${ID} code{font:600 13px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:rgba(0,0,0,.35);
-  border:1px solid rgba(255,255,255,.35);border-radius:4px;padding:2px 6px;user-select:all;-webkit-user-select:all;max-width:100%}
-#${ID}.cu-slim .cu-reason,#${ID}.cu-slim .cu-how{display:none}
+#${ID} .cu-go{all:unset;flex:none;cursor:pointer;font-weight:700;font-size:14px;padding:4px 12px;border-radius:6px;
+  background:#fff;color:#b3001b;white-space:nowrap}
+#${ID} .cu-go:hover{background:#ffd400;color:#000}
+#${ID} .cu-go:focus-visible{outline:2px solid #ffd400;outline-offset:2px}
+@media (pointer:coarse){#${ID} .cu-go{padding:8px 14px}}
+#${ID}.cu-slim .cu-reason,#${ID}.cu-slim .cu-go{display:none}
 #${ID}.cu-slim{padding-bottom:6px;cursor:pointer}
 @media (prefers-reduced-motion:no-preference){
   #${ID} svg{animation:cu-pulse 1.6s ease-in-out infinite}
@@ -47,7 +51,7 @@
   #${ID}{font-size:13px;gap:10px;padding-top:max(8px,env(safe-area-inset-top));padding-bottom:8px}
   #${ID} svg{width:22px;height:22px}
   #${ID} .cu-title{font-size:14px}
-  #${ID} .cu-how,#${ID} code{font-size:12px}
+  #${ID} .cu-go{font-size:13px}
 }
 @media print{#${ID}{position:static}}`;
 
@@ -76,16 +80,13 @@
     title.textContent = 'Critical update: install now';
     reasonEl = document.createElement('span');
     reasonEl.className = 'cu-reason';
-    const how = document.createElement('span');
-    how.className = 'cu-how';
-    const run = document.createElement('span');
-    run.textContent = 'Run where you set it up:';
-    const code = document.createElement('code');
-    code.textContent = COMMAND;
-    const nas = document.createElement('span');
-    nas.textContent = 'TrueNAS: docker pull the image in System → Shell, then Stop and Start the app.';
-    how.append(run, code, nas);
-    body.append(title, reasonEl, how);
+    const go = document.createElement('a');
+    go.className = 'cu-go';
+    go.href = UPDATES;
+    go.textContent = 'Open Settings → Updates';
+    // (on the same page only the hash changes, and each interface opens the section)
+    go.addEventListener('click', (e) => e.stopPropagation());
+    body.append(title, reasonEl, go);
     bar.append(svg, body);
     // keeps the page's own content below the bar
     spacer = document.createElement('div');
@@ -110,7 +111,8 @@
 
   function show(critical) {
     if (!bar) build();
-    reasonEl.textContent = critical.reason || '';
+    const no = typeof critical.build === 'string' || typeof critical.build === 'number' ? String(critical.build).trim() : '';
+    reasonEl.textContent = `A newer build${no ? ` (Build ${no})` : ''} is out. ${critical.reason || ''}`.trim();
     if (!bar.isConnected) {
       document.body.prepend(spacer);
       document.body.prepend(bar);
@@ -130,7 +132,7 @@
       const res = await fetch('/api/updates', { credentials: 'same-origin', headers: { 'X-Requested-With': 'sentry-six-manager' }, cache: 'no-store' });
       if (!res.ok) return;
       const st = await res.json();
-      if (st && st.critical && typeof st.critical.reason === 'string') show(st.critical);
+      if (st && st.critical && typeof st.critical.reason === 'string') show({ ...st.critical, build: st.latest && st.latest.build });
       else hide();
     } catch {
       // offline or signed out: try again later

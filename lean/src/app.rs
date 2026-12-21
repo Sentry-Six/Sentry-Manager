@@ -84,6 +84,18 @@ fn noted_on<'a, 'f>(ats: &'a [String], files: impl Iterator<Item = &'f FileEntry
         .collect()
 }
 
+/// A vehicle id as slug() makes them: safe as the name of a file or folder of its own.
+fn plain_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+/// The files that are `beside` (paths in lower case: Vehicles::protected_beside) count as protected too.
+fn protect_beside(protected: &mut HashSet<String>, beside: &HashSet<String>, files: &[FileEntry]) {
+    if !beside.is_empty() {
+        protected.extend(files.iter().filter(|f| beside.contains(&f.rel.to_lowercase())).map(|f| f.rel.to_string()));
+    }
+}
+
 fn next_generation() -> u64 {
     GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
@@ -98,6 +110,8 @@ pub struct VehicleState {
     pub scanned_at: Option<f64>,
     pub scanning: bool,
     pub last_error: Option<String>,
+    /// the last scan could not see the footage at all (its folder unreadable, its drive gone)
+    pub unseen: bool,
     /// whether a scan has finished (Node: inventory.get(id).files)
     pub scanned: bool,
     pub light_scans: u32,
@@ -314,6 +328,12 @@ impl App {
         lock.moved.lock().unwrap().clear();
         lock.walking_from.store(lock.restores.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
         let mut res = scanner::scan(&v.root, previous.as_ref(), SCAN_THREADS);
+        // (the share Settings > Test connection has mounted for a moment is no footage of a
+        // vehicle whose folder holds its mount point)
+        if let Some(test) = self.test_mount(&v.root) {
+            let below = format!("{test}/");
+            res.files.retain(|f| !f.rel.starts_with(&below));
+        }
         // a footage folder that cannot be listed says nothing about the footage: what was known stays
         if res.unread.root {
             return self.unseen(vid, &v.name, &key, &lock, &prev, format!("The footage folder could not be read ({}).", res.first_error()));
@@ -345,7 +365,7 @@ impl App {
             Ok(None) => {}
             Ok(Some(at)) => {
                 let which = if at.is_empty() { "The drive the footage folder is on".to_string() } else { format!("The drive mounted at {at}") };
-                let msg = format!("{which} is not mounted. If it is unplugged or not mounted yet, plug it in: what it held is kept until it is back.");
+                let msg = format!("{which} is not mounted. If it is unplugged or not mounted yet, plug it in: what it held is kept until it is back. If it is gone for good, say so on the Footage page.");
                 return self.unseen(vid, &v.name, &key, &lock, &prev, msg);
             }
             Err(e) => {
@@ -353,13 +373,16 @@ impl App {
                 return self.unseen(vid, &v.name, &key, &lock, &prev, msg);
             }
         }
-        let unread = (kept > 0).then(|| {
-            let msg = format!(
-                "{} folders and {} files could not be read ({}): {kept} files are kept as the last scan saw them.",
-                res.unread.dirs.len(),
-                res.unread.files.len(),
-                res.first_error()
-            );
+        let whole = res.unread.is_empty();
+        let unread = (!whole).then(|| {
+            let (dirs, n_files) = (res.unread.dirs.len(), res.unread.files.len());
+            let msg = if kept > 0 {
+                format!("{dirs} folders and {n_files} files could not be read ({}): {kept} files are kept as the last scan saw them.", res.first_error())
+            } else {
+                // (never seen before: nothing of them is shown, so which one it is)
+                let (at, why) = res.errors.iter().min_by(|a, b| a.0.cmp(&b.0)).map_or(("", ""), |(at, e)| (at.as_str(), e.as_str()));
+                format!("{dirs} folders and {n_files} files could not be read, so footage in them is not shown. The first: {at} ({why}).")
+            };
             if prev.last_error.as_ref() != Some(&msg) {
                 self.core.log("inventory", Level::Warn, &format!("{}: {msg}", v.name));
             }
@@ -367,7 +390,8 @@ impl App {
         });
         let writing = lock.writing.lock().unwrap();
         // (the protected clips, which cleanup goes by: recordings that cannot be marked are not shown)
-        let protected = match self.core.db().protected_set(vid) {
+        let read = self.core.db().protected_set(vid).and_then(|own| Ok((own, self.vehicles.protected_beside(vid)?)));
+        let (own, beside) = match read {
             Ok(p) => p,
             Err(e) => {
                 let msg = format!("The protected clips could not be read ({e}): nothing changes until they can.");
@@ -386,6 +410,8 @@ impl App {
         }
         let (n_files, took, unchanged) = (res.files.len(), res.duration_ms, res.reused);
         let files = Arc::new(FileList::from(res.files));
+        let (mut protected, shifted) = self.follow_protection(vid, &v.name, own, &files);
+        protect_beside(&mut protected, &beside, &files);
         let mut recs = inventory::build_recordings(&files, vid);
         inventory::mark_protected(&mut recs, &protected);
         self.core.log("inventory", Level::Info, &format!("{}: {} recordings, {} files ({:.1}s{})", v.name, recs.len(), n_files, took / 1000.0,
@@ -400,6 +426,7 @@ impl App {
             scanned_at: Some(res.scanned_at),
             scanning: false,
             last_error: unread,
+            unseen: false,
             scanned: true,
             light_scans: if reuse { lights + 1 } else { 0 },
             error_count: res.errors.len(),
@@ -414,6 +441,8 @@ impl App {
             self.note_mounts(vid, &key, found, seen);
         }
         drop(writing);
+        // (after the write lock: a star being changed may wait for it)
+        self.follow_stars(vid, &shifted);
         *lock.failed.lock().unwrap() = None;
         lock.walk_restores.store(lock.walking_from.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
         lock.done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -428,6 +457,113 @@ impl App {
         Ok(entry)
     }
 
+    /// The protected clips `own`, with the new paths of those whose vehicle's folder was set a level
+    /// up or down, or whose event folder was renamed (inventory::moved_protection): kept in the
+    /// database under them too. The old ones stay: their files may only be away (a drive not
+    /// mounted, with a copy of them still here). A new path is added once (followed_key), so one
+    /// unprotected since stays so. Also what was added, for the stars.
+    #[allow(clippy::type_complexity)]
+    fn follow_protection(&self, vid: &str, name: &str, mut own: HashSet<String>, files: &FileList) -> (HashSet<String>, Vec<(String, Vec<String>)>) {
+        let db = self.core.db();
+        let key = footage::vehicles::followed_key(vid);
+        // (not read: at worst one is protected again)
+        let had: Vec<(String, String)> = db.get(&key).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        // (only while the old path is protected and gone)
+        let mut followed: HashSet<(String, String)> = had.iter().filter(|(o, _)| own.contains(o) && !files.contains_key(o)).cloned().collect();
+        let mut pairs: Vec<(String, String)> = inventory::moved_protection(&own, files).into_iter().flat_map(|(o, now)| now.into_iter().map(move |n| (o.clone(), n))).collect();
+        pairs.retain(|p| !followed.contains(p));
+        if pairs.is_empty() && followed.len() == had.len() {
+            return (own, Vec::new());
+        }
+        let mut added: Vec<(String, Vec<String>)> = Vec::new();
+        for (o, n) in pairs.iter().filter(|(_, n)| !own.contains(n)) {
+            match added.last_mut().filter(|(last, _)| last == o) {
+                Some((_, now)) => now.push(n.clone()),
+                None => added.push((o.clone(), vec![n.clone()])),
+            }
+        }
+        if !added.is_empty() {
+            let now: Vec<String> = added.iter().flat_map(|(_, n)| n.iter().cloned()).collect();
+            own.extend(now.iter().cloned());
+            if let Err(e) = db.set_protected(vid, &now, true) {
+                self.core.log("inventory", Level::Warn, &format!("{name}: the new places of {} protected files were not kept (tried again at the next scan): {e}", added.len()));
+                return (own, Vec::new());
+            }
+            self.core.log("inventory", Level::Info, &format!("{name}: {} protected files were found in another folder (moved up or down, or renamed) and stay protected.", added.len()));
+        }
+        followed.extend(pairs);
+        let mut list: Vec<&(String, String)> = followed.iter().collect();
+        list.sort();
+        if let Err(e) = db.set(&key, &serde_json::json!(list)) {
+            self.core.log("inventory", Level::Warn, &format!("{name}: which protected files were found up or down was not noted: {e}"));
+        }
+        (own, added)
+    }
+
+    /// The files the vehicle's stars protected, under their new paths too (follow_protection):
+    /// removing the star unprotects both.
+    fn follow_stars(&self, vid: &str, moved: &[(String, Vec<String>)]) {
+        if moved.is_empty() {
+            return;
+        }
+        let to: HashMap<&str, &Vec<String>> = moved.iter().map(|(o, n)| (o.as_str(), n)).collect();
+        let _edit = crate::setting_edit();
+        let db = self.core.db();
+        let done = db.get("stars").and_then(|stars| {
+            let Some(Value::Array(mut stars)) = stars else { return Ok(()) };
+            let mut changed = false;
+            for star in stars.iter_mut().filter(|s| s["vehicle"].as_str() == Some(vid)) {
+                let Some(files) = star.get_mut("protectsFiles").and_then(Value::as_array_mut) else { continue };
+                let more: Vec<Value> = files.iter().filter_map(Value::as_str).filter_map(|f| to.get(f)).flat_map(|now| now.iter().cloned().map(Value::String)).collect();
+                if !more.is_empty() {
+                    files.extend(more);
+                    changed = true;
+                }
+            }
+            if changed { db.set("stars", &Value::Array(stars)) } else { Ok(()) }
+        });
+        // (they stay protected either way: only removing the star would not unprotect them)
+        if let Err(e) = done {
+            self.core.log("inventory", Level::Warn, &format!("The stars of {vid} were not updated to its new folder: {e}"));
+        }
+    }
+
+    /// What was kept of a removed vehicle's footage goes: its file list, the clip codecs, speeds and
+    /// footage check results, all made from the footage, which is never touched. After a scan of it
+    /// still running; not while a vehicle has the id (again), nor when the list cannot be read.
+    pub fn forget_footage(&self, vid: &str) {
+        let lock = self.footage.scan_lock(vid);
+        let _one = lock.running.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(self.vehicles.try_get(vid), Ok(None)) {
+            return;
+        }
+        self.state.write().unwrap().remove(vid);
+        if let Err(e) = self.catalog.forget(vid) {
+            self.core.log("inventory", Level::Warn, &format!("The file list of the removed vehicle {vid} stays until the next start: {e}"));
+        }
+        if plain_id(vid) {
+            let data = self.core.data_dir();
+            let _ = std::fs::remove_dir_all(data.join("speeds").join(vid));
+            let _ = std::fs::remove_file(data.join("integrity").join(format!("{vid}.json")));
+        }
+    }
+
+    /// At a start: what is still kept of vehicles that were removed (by a version that left it, or
+    /// just before a stop). Nothing when the vehicles cannot be read.
+    pub fn forget_left_overs(&self) {
+        let Ok(known) = self.vehicles.try_list() else { return };
+        let mut ids = self.catalog.vehicle_ids().unwrap_or_else(|e| {
+            self.core.log("inventory", Level::Warn, &format!("Footage catalog not read: {e}"));
+            Default::default()
+        });
+        let names = |dir: &str| -> Vec<String> { std::fs::read_dir(self.core.data_dir().join(dir)).map(|l| l.flatten().filter_map(|e| e.file_name().into_string().ok()).collect()).unwrap_or_default() };
+        ids.extend(names("speeds").into_iter().filter(|n| plain_id(n)));
+        ids.extend(names("integrity").iter().filter_map(|n| n.strip_suffix(".json")).filter(|n| plain_id(n)).map(String::from));
+        for id in ids.iter().filter(|id| !known.iter().any(|v| v.id == **id)) {
+            self.forget_footage(id);
+        }
+    }
+
     /// A scan that saw nothing of the footage (its folder unreadable, or gone with its drive): what
     /// is known of this footage folder stays, the reason is shown, and a scan that waited gets it.
     fn unseen(&self, vid: &str, name: &str, key: &str, lock: &footage::ScanLock, prev: &VehicleState, msg: String) -> Res<VehicleState> {
@@ -440,10 +576,11 @@ impl App {
                 if let Some(e) = st.get_mut(vid) {
                     e.scanning = false;
                     e.last_error = Some(msg.clone());
+                    e.unseen = true;
                 }
             } else {
                 // (the recordings of another footage folder are not shown as this one's)
-                st.insert(vid.to_string(), VehicleState { generation: next_generation(), last_error: Some(msg.clone()), ..VehicleState::default() });
+                st.insert(vid.to_string(), VehicleState { generation: next_generation(), last_error: Some(msg.clone()), unseen: true, ..VehicleState::default() });
             }
         }
         let fail = Fail::new(503, format!("{name}: {msg}"));
@@ -472,8 +609,10 @@ impl App {
             let saw = found.is_empty() && kept.is_empty() && self.catalog.saw_footage(vid, key).map_err(|e| e.to_string())?;
             return Ok(saw.then(String::new));
         };
+        // (a connection test's mount, noted by an older server, is never waited for)
+        let test = self.test_mount(root);
         let pairs = |key: &str| -> Vec<(String, String)> {
-            noted[key].as_array().into_iter().flatten().filter_map(|m| Some((m["at"].as_str()?.to_string(), m["mount"].as_str()?.to_string()))).collect()
+            noted[key].as_array().into_iter().flatten().filter_map(|m| Some((m["at"].as_str()?.to_string(), m["mount"].as_str()?.to_string()))).filter(|(at, _)| test.as_deref() != Some(at.as_str())).collect()
         };
         let below = |at: &str, f: &FileEntry| at.is_empty() || f.rel.starts_with(&format!("{at}/"));
         let Some(now) = now else {
@@ -496,6 +635,32 @@ impl App {
             }
         }
         Ok(None)
+    }
+
+    /// Where Settings > Test connection mounts a share, as a folder below `root` (None: not below it).
+    fn test_mount(&self, root: &Path) -> Option<String> {
+        let at = self.vehicles.footage_root().join(footage::vehicles::TEST_ID);
+        at.strip_prefix(root).ok().and_then(Path::to_str).filter(|r| !r.is_empty()).map(String::from)
+    }
+
+    /// "This drive is gone for good": the drives noted for this vehicle's footage that are not
+    /// mounted at their folder now are not waited for any more (drive_gone), and the next scan
+    /// shows what is there. Nothing on a disk changes; one plugged in again is read again.
+    pub fn forget_gone_drives(&self, vid: &str) -> Res<()> {
+        let v = self.vehicles.try_get(vid)?.ok_or_else(|| Fail::new(404, "No such vehicle."))?;
+        let k = format!("footageMount:{vid}");
+        let key = v.source_key();
+        let db = self.core.db();
+        let noted = db.get(&k)?.filter(|n| n["source"].as_str() == Some(key.as_str()));
+        let now = std::fs::read_to_string(self.vehicles.mountinfo()).ok().and_then(|t| Mounts::of(&t, &v.root));
+        let mounts: Vec<Value> = noted.as_ref().and_then(|n| n["mounts"].as_array().cloned()).unwrap_or_default();
+        let here = |m: &Value| m["at"].as_str().is_some_and(|at| now.as_ref().and_then(|n| n.at(at)) == m["mount"].as_str());
+        let keep: Vec<Value> = mounts.into_iter().filter(here).collect();
+        // (a note with none: an empty footage folder is then taken as it is)
+        let mut note = noted.unwrap_or_else(|| serde_json::json!({ "source": key }));
+        note["mounts"] = Value::Array(keep);
+        db.set(&k, &note)?;
+        Ok(())
     }
 
     /// The mounts the files are on, and all the mounts here, as (the folder of its mount point
@@ -560,6 +725,10 @@ impl App {
     /// without a scan; the catalog follows (under the scans' write lock: ScanLock.writing).
     pub fn rebuild(&self, vid: &str, files: Option<Vec<FileEntry>>) {
         self.rebuild_by(vid, |_| files);
+        // (a vehicle on the same share keeps what is protected here)
+        for (other, ..) in self.vehicles.sharing(vid).unwrap_or_default() {
+            self.rebuild_by(&other.id, |_| None);
+        }
     }
 
     /// rebuild() after a Recycle Bin move in footage source `source`: the files it took away, out
@@ -583,15 +752,15 @@ impl App {
 
     /// rebuild_by with the scans' write lock held (dropped at the end).
     fn rebuild_locked(&self, vid: &str, _writing: std::sync::MutexGuard<'_, ()>, files: impl FnOnce(&VehicleState) -> Option<Vec<FileEntry>>) {
-        let read = self.core.db().protected_set(vid);
+        let read = self.core.db().protected_set(vid).and_then(|own| Ok((own, self.vehicles.protected_beside(vid)?)));
         let mut st = self.state.write().unwrap();
         let Some(e) = st.get_mut(vid).filter(|e| e.scanned) else { return };
         // (protected clips that cannot be read: the recordings keep the protection they had, which cleanup goes by)
-        let protected = match read {
+        let (mut protected, beside) = match read {
             Ok(p) => p,
             Err(err) => {
                 self.core.log("inventory", Level::Warn, &format!("Recordings of {vid} keep the protection they had: the protected clips could not be read: {err}"));
-                e.recordings.iter().filter(|r| r.protected).flat_map(|r| r.files().map(|(rel, _)| rel.to_string())).collect()
+                (e.recordings.iter().filter(|r| r.protected).flat_map(|r| r.files().map(|(rel, _)| rel.to_string())).collect(), HashSet::new())
             }
         };
         let changed = match files(e) {
@@ -603,6 +772,7 @@ impl App {
             }
             None => false,
         };
+        protect_beside(&mut protected, &beside, &e.file_list);
         let mut recs = inventory::build_recordings(&e.file_list, vid);
         inventory::mark_protected(&mut recs, &protected);
         e.recordings = Arc::new(recs);
@@ -904,6 +1074,180 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn write(root: &Path, rel: &str) {
+        std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(root.join(rel), b"clip").unwrap();
+    }
+
+    #[test]
+    fn a_vehicle_set_to_a_folder_a_level_down_or_up_keeps_its_protection_and_its_stars() {
+        use crate::footage::{policies, stars};
+        let f = crate::footage::testing::on_core("app-level");
+        let car = f.dir.join("footage/car");
+        let (clip, other) = ("SavedClips/2020-01-01_08-00-00/2020-01-01_07-59-00-front.mp4", "RecentClips/2020-01-01_09-00-00-front.mp4");
+        write(&car, &format!("TeslaCam/{clip}"));
+        write(&car, &format!("TeslaCam/{other}"));
+        f.app.scan_now("car", false).unwrap();
+        let who = crate::footage::ctx::Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        let star = stars::add(&f.app, &who, &json!({ "vehicle": "car", "clip": "2020-01-01_07-59-00", "second": 1 })).unwrap();
+        policies::set(&f.app, &who, "car", &json!({ "keepDays": { "Saved": 30 } })).unwrap();
+        let set_to = |dir: &Path| {
+            f.app.vehicles.update("car", &json!({ "source": { "type": "path", "path": dir.to_string_lossy() } })).unwrap();
+            for _ in 0..400 {
+                if f.app.vehicles.share("car").is_some_and(|s| s.is_writable()) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            f.app.scan_now("car", false).unwrap();
+        };
+        for (dir, rel) in [(car.join("TeslaCam"), clip.to_string()), (car.clone(), format!("TeslaCam/{clip}"))] {
+            set_to(&dir);
+            // (under both paths: the old one is never taken off)
+            assert_eq!(f.app.core.db().protected_set("car").unwrap(), HashSet::from([format!("TeslaCam/{clip}"), clip.to_string()]));
+            assert_eq!(f.kept("stars").unwrap()[0]["protectsFiles"], json!([format!("TeslaCam/{clip}"), clip]));
+            assert!(policies::run(&f.app, "car", None).unwrap()["moved"].as_array().unwrap().is_empty());
+            assert!(dir.join(&rel).exists());
+        }
+        // (and removing the star still unprotects it)
+        stars::remove(&f.app, &who, star["star"]["id"].as_str().unwrap()).unwrap();
+        assert!(f.app.core.db().protected_set("car").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_event_folder_renamed_on_the_share_keeps_its_protection_and_its_star() {
+        use crate::footage::{policies, stars};
+        let f = crate::footage::testing::on_core("app-renamed");
+        let saved = f.dir.join("footage/car/TeslaCam/SavedClips");
+        let (event, clip) = ("2020-01-01_08-00-00", "2020-01-01_07-59-00-front.mp4");
+        write(&saved, &format!("{event}/{clip}"));
+        write(&saved, "2020-01-02_08-00-00/2020-01-02_07-59-00-front.mp4");
+        f.app.scan_now("car", false).unwrap();
+        let who = crate::footage::ctx::Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        stars::add(&f.app, &who, &json!({ "vehicle": "car", "clip": "2020-01-01_07-59-00", "second": 1 })).unwrap();
+        policies::set(&f.app, &who, "car", &json!({ "keepDays": { "Saved": 30 } })).unwrap();
+        std::fs::rename(saved.join(event), saved.join(format!("{event} parking lot hit"))).unwrap();
+        assert_eq!(policies::run(&f.app, "car", None).unwrap()["moved"].as_array().unwrap().len(), 1, "only the other event");
+        assert!(saved.join(format!("{event} parking lot hit/{clip}")).exists());
+        assert_eq!(f.kept("stars").unwrap()[0]["protectsFiles"], json!([format!("TeslaCam/SavedClips/{event}/{clip}"), format!("TeslaCam/SavedClips/{event} parking lot hit/{clip}")]));
+    }
+
+    #[test]
+    fn footage_away_for_a_while_beside_a_copy_of_it_stays_protected() {
+        use crate::footage::bin::set_protected;
+        let f = crate::footage::testing::on_core("app-copy");
+        let car = f.dir.join("footage/car");
+        let clip = "TeslaCam/SavedClips/2020-01-01_08-00-00/2020-01-01_07-59-00-front.mp4".to_string();
+        let copy = format!("Backup/{clip}");
+        write(&car, &clip);
+        write(&car, &copy);
+        f.app.scan_now("car", false).unwrap();
+        set_protected(&f.app, "car", std::slice::from_ref(&clip), true).unwrap();
+        let kept = || f.app.core.db().protected_set("car").unwrap();
+        std::fs::rename(car.join("TeslaCam"), f.dir.join("away")).unwrap();
+        for _ in 0..2 {
+            f.app.scan_now("car", false).unwrap();
+            assert_eq!(kept(), HashSet::from([clip.clone(), copy.clone()]));
+        }
+        assert_eq!(f.logged("stay protected"), 1, "said once");
+        // (the copy unprotected by hand is not protected again)
+        set_protected(&f.app, "car", std::slice::from_ref(&copy), false).unwrap();
+        f.app.scan_now("car", false).unwrap();
+        assert_eq!(kept(), HashSet::from([clip.clone()]));
+        std::fs::rename(f.dir.join("away"), car.join("TeslaCam")).unwrap();
+        let st = f.app.scan_now("car", false).unwrap();
+        assert!(st.recordings.iter().any(|r| r.protected && r.files().any(|(rel, _)| rel == clip)));
+        assert_eq!(kept(), HashSet::from([clip]));
+    }
+
+    #[test]
+    fn what_a_vehicle_on_the_same_share_protects_is_kept_here_too() {
+        let f = crate::footage::testing::on_core("app-share");
+        let root = f.dir.join("footage/cam");
+        let rel = "TeslaCam/RecentClips/2020-01-01_08-00-00-front.mp4";
+        write(&root, rel);
+        // (two from before this was refused, on one share; the second's mount point stands for it)
+        let smb = |id: &str, share: &str| json!({ "id": id, "name": id, "timezone": "UTC", "source": { "type": "smb", "share": share }, "createdAt": 0 });
+        f.app.core.db().set("vehicles", &json!([smb("top", "//nas/cam"), smb("cam", "//NAS/cam")])).unwrap();
+        f.app.core.db().set_protected("top", &[rel.to_string()], true).unwrap();
+        f.app.scan_now("cam", false).unwrap();
+        let protected = || f.app.state_of("cam").unwrap().recordings[0].protected;
+        assert!(protected());
+        f.app.core.db().set_protected("top", &[rel.to_string()], false).unwrap();
+        f.app.rebuild("top", None);
+        assert!(!protected(), "followed at once");
+        f.app.core.db().set_protected("top", &[rel.to_string()], true).unwrap();
+        f.app.rebuild("top", None);
+        assert!(protected());
+        assert!(f.app.core.db().protected_set("cam").unwrap().is_empty(), "nothing is copied");
+    }
+
+    #[test]
+    fn a_new_folder_that_cannot_be_read_is_named_until_it_can() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = crate::footage::testing::on_core("app-unread");
+        let car = f.dir.join("footage/car");
+        let event = "TeslaCam/SentryClips/2026-11-10_07-00-00";
+        write(&car, "TeslaCam/RecentClips/2026-11-10_06-00-00-front.mp4");
+        write(&car, &format!("{event}/2026-11-10_06-59-00-front.mp4"));
+        let mode = |m: u32| std::fs::set_permissions(car.join(event), std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        if std::fs::read_dir(car.join(event)).is_ok() {
+            // (permissions do not stop root)
+            mode(0o755);
+            return;
+        }
+        let first = f.app.scan_now("car", false);
+        let again = f.app.scan_now("car", false);
+        mode(0o755);
+        let (first, again) = (first.unwrap(), again.unwrap());
+        assert!(first.kept == 0 && first.last_error.as_deref().is_some_and(|e| e.contains(event) && e.contains("not shown")), "{:?}", first.last_error);
+        assert_eq!(again.last_error, first.last_error);
+        assert_eq!(f.logged("so footage in them is not shown"), 1, "said once");
+        let st = f.app.scan_now("car", false).unwrap();
+        assert!(st.last_error.is_none() && st.recordings.len() == 2);
+    }
+
+    #[test]
+    fn what_was_kept_of_a_removed_vehicle_s_footage_goes_and_nothing_else_s() {
+        let f = crate::footage::testing::on_core("app-forget");
+        let van = f.dir.join("footage/van");
+        write(&f.dir.join("footage/car"), "TeslaCam/RecentClips/2026-11-10_06-00-00-front.mp4");
+        write(&van, "TeslaCam/RecentClips/2026-11-10_06-00-00-front.mp4");
+        f.app.vehicles.add(&json!({ "id": "van", "name": "Van", "source": { "type": "path", "path": van.to_string_lossy() } })).unwrap();
+        for _ in 0..400 {
+            if f.app.vehicles.share("van").is_some_and(|s| s.is_healthy()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let data = f.dir.join("data");
+        for id in ["car", "van"] {
+            f.app.scan_now(id, false).unwrap();
+            write(&data, &format!("speeds/{id}/2026-11-10.json"));
+            write(&data, &format!("integrity/{id}.json"));
+            // (its codec reads write to the catalog too)
+            while f.app.jobs.busy(&format!("codecs:{id}")) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let kept = |id: &str| (f.app.catalog.previous(id).unwrap().files.len(), data.join(format!("speeds/{id}")).exists(), data.join(format!("integrity/{id}.json")).exists());
+        // a vehicle that is there, or a list that cannot be read: nothing goes
+        f.app.forget_footage("van");
+        f.app.vehicles.remove("van").unwrap();
+        f.db.fail_setting_reads("vehicles");
+        f.app.forget_left_overs();
+        f.app.forget_footage("van");
+        f.db.mend_reads();
+        assert_eq!(kept("van"), (1, true, true));
+        // left by a version that did not clear it: gone at the next start
+        f.app.forget_left_overs();
+        assert_eq!(kept("van"), (0, false, false));
+        assert_eq!(kept("car"), (1, true, true));
+        assert_eq!(f.app.catalog.vehicle_ids().unwrap().into_iter().collect::<Vec<_>>(), ["car"]);
+        assert!(van.join("TeslaCam/RecentClips/2026-11-10_06-00-00-front.mp4").exists());
+    }
 
     #[test]
     fn codec_reads_never_run_more_at_once_than_the_limit() {

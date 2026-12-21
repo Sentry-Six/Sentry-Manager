@@ -52,11 +52,107 @@ const ACCEPTED = [
   ['GET /api/system', /^body\.nativeHelper$/, 'nativeHelper is true: renameat2 is called directly'],
   ['POST /api/nodes/worker/pair', /^body\.pairing\.code$/, 'a new random pairing code each time'],
   // accepted 2026-11-22: the owner asked for maxParallel (PORT_PLAN.md "Known differences")
-  ['GET /api/can/logs/ping', /^body\.maxParallel$/, 'maxParallel is new (the CAN Bridge asked for it): Node never answered it']
+  ['GET /api/can/logs/ping', /^body\.maxParallel$/, 'maxParallel is new (the CAN Bridge asked for it): Node never answered it'],
+  ['POST /api/snapshots', /^body\.snapshots\.length$/, 'a copy made by hand is kept beside the daily one instead of replacing it']
+];
+// Routes added after the Node server: the Node answers cannot hold them, so each is checked here
+// against what it must answer, with the reason it was added (docs/api-contract.md "Routes added
+// since the Node server"). A failed check fails the run as a differing route does.
+const ADDED = [
+  ['GET /api/changelog', "What's new (2026-11): the changelog the image carries, read-only, for any signed-in account, and the builds this account has not been shown"],
+  ['POST /api/changelog/seen', "What's new (2026-11): records, in the account's record, the newest build whose changes the account has seen"],
+  ['GET /api/mqtt', 'Home Assistant (2026-12): the MQTT settings (the password only as passwordSet) and the connection state, admins only'],
+  ['PUT /api/mqtt', 'Home Assistant (2026-12): saves the MQTT settings and connects or disconnects; a password left out is kept, admins only'],
+  ['POST /api/vehicles/:id/policy/preview', 'Run now (2026-12): what the cleanup rule as the page shows it would move, nothing saved, admins only'],
+  ['GET /api/vehicles/:id/hours', 'Footage by the hour (2026-12): one entry per clock hour of a day with footage, for any signed-in account']
 ];
 
+/** The added routes' checks: { route: [problem...] }, empty lists when they answer as they must. */
+async function checkAdded(server, password) {
+  const out = Object.fromEntries(ADDED.map(([k]) => [k, []]));
+  const fail = (k, why) => out[k].push(why);
+  const json = (r) => { try { return JSON.parse(r.body.toString('utf8')); } catch { return null; } };
+  const anon = lib.createClient({ base: server.base, ca: server.ca });
+  const c = lib.createClient({ base: server.base, ca: server.ca });
+  try {
+    const r0 = await anon.request('GET', '/api/changelog');
+    if (r0.status !== 401) fail('GET /api/changelog', `signed out: ${r0.status}, not 401`);
+    await c.login('admin', password);
+    const want = JSON.parse(fs.readFileSync(path.join(REPO, 'changelog.json'), 'utf8')).builds.filter((e) => Number.isSafeInteger(e.build));
+    const r1 = await c.request('GET', '/api/changelog');
+    const v1 = json(r1);
+    if (r1.status !== 200 || !v1) fail('GET /api/changelog', `signed in: ${r1.status}`);
+    else {
+      const known = new Set(want.map((e) => e.build));
+      // (an image's waiting entry carries its own build number: only the numbered entries are compared)
+      const got = (v1.builds || []).filter((b) => known.has(b.build));
+      const same = JSON.stringify(got) === JSON.stringify(want.map(({ build, date, title, changes }) => ({ build, date, title, changes })));
+      if (!same) fail('GET /api/changelog', 'its builds are not changelog.json\'s');
+      if (v1.seen !== null && !arg('base')) fail('GET /api/changelog', `a new account has seen ${v1.seen}`);
+      if (!Array.isArray(v1.unseen)) fail('GET /api/changelog', 'no unseen list');
+    }
+    const newest = want[0]?.build;
+    const bad = await c.request('POST', '/api/changelog/seen', { body: { build: 'x' } });
+    if (bad.status !== 400) fail('POST /api/changelog/seen', `a build that is not one: ${bad.status}, not 400`);
+    const r2 = await c.request('POST', '/api/changelog/seen', { body: { build: newest } });
+    if (r2.status !== 200 || json(r2)?.seen !== newest) fail('POST /api/changelog/seen', `seen ${newest}: ${r2.status} ${r2.body}`);
+    const r3 = await c.request('POST', '/api/changelog/seen', { body: { build: want[1]?.build } });
+    if (json(r3)?.seen !== newest) fail('POST /api/changelog/seen', 'an older build moved it back');
+    const v4 = json(await c.request('GET', '/api/changelog'));
+    if (v4?.seen !== newest || (v4.unseen || []).length) fail('GET /api/changelog', `after seen ${newest}: seen ${v4?.seen}, unseen ${JSON.stringify(v4?.unseen)}`);
+    // Home Assistant: off until set up, the password never sent back
+    const m0 = await anon.request('GET', '/api/mqtt');
+    if (m0.status !== 401) fail('GET /api/mqtt', `signed out: ${m0.status}, not 401`);
+    const m1 = json(await c.request('GET', '/api/mqtt'));
+    if (m1?.settings?.enabled !== false || m1?.status?.state !== 'off' || m1?.settings?.passwordSet !== false) fail('GET /api/mqtt', `not off at first: ${JSON.stringify(m1)}`);
+    const m2r = await c.request('PUT', '/api/mqtt', { body: { host: 'broker.invalid', password: 'secret', controls: { vehicles: true } } });
+    const m2 = json(m2r);
+    if (m2r.status !== 200 || m2?.settings?.passwordSet !== true || 'password' in (m2?.settings || {}) || m2?.settings?.controls?.vehicles !== true || m2?.settings?.enabled !== false) fail('PUT /api/mqtt', `saved: ${m2r.status} ${m2r.body}`);
+    if (m2r.body.toString('utf8').includes('secret')) fail('PUT /api/mqtt', 'the password came back');
+    const m3 = await c.request('PUT', '/api/mqtt', { body: { port: 0 } });
+    if (m3.status !== 400) fail('PUT /api/mqtt', `port 0: ${m3.status}, not 400`);
+    const m4 = json(await c.request('PUT', '/api/mqtt', { body: { password: '', host: '', controls: { vehicles: false } } }));
+    if (m4?.settings?.passwordSet !== false) fail('PUT /api/mqtt', 'an empty password did not clear it');
+    // Run now's preview of a cleanup rule: answered, never saved
+    const P = 'POST /api/vehicles/:id/policy/preview';
+    const id = json(await c.request('GET', '/api/vehicles'))?.vehicles?.[0]?.id;
+    const policy = `/api/vehicles/${id}/policy`;
+    const before = json(await c.request('GET', policy))?.policy;
+    const p0 = await anon.request('POST', `${policy}/preview`, { body: {} });
+    if (p0.status !== 401) fail(P, `signed out: ${p0.status}, not 401`);
+    const p1 = await c.request('POST', '/api/vehicles/no-such-car/policy/preview', { body: {} });
+    if (p1.status !== 404) fail(P, `no such car: ${p1.status}, not 404`);
+    const days = before?.keepDays?.Recent === 11 ? 12 : 11;
+    const p2 = await c.request('POST', `${policy}/preview`, { body: { keepDays: { Recent: days } } });
+    const v2 = json(p2);
+    if (p2.status !== 200 || v2?.policy?.keepDays?.Recent !== days || typeof v2?.preview?.recordings !== 'number') fail(P, `asked: ${p2.status} ${p2.body}`);
+    const after = json(await c.request('GET', policy))?.policy;
+    if (!before || JSON.stringify(after) !== JSON.stringify(before)) fail(P, `the saved rule changed: ${JSON.stringify(after)}`);
+    // a day by the hour: every clip of that day's recordings, in the hours they are named for
+    const H = 'GET /api/vehicles/:id/hours';
+    const car = `/api/vehicles/${id}`;
+    const h0 = await anon.request('GET', `${car}/hours?date=2024-05-01`);
+    if (h0.status !== 401) fail(H, `signed out: ${h0.status}, not 401`);
+    const h1 = await c.request('GET', '/api/vehicles/no-such-car/hours?date=2024-05-01');
+    if (h1.status !== 404) fail(H, `no such car: ${h1.status}, not 404`);
+    const h2 = await c.request('GET', `${car}/hours`);
+    if (h2.status !== 400) fail(H, `no day: ${h2.status}, not 400`);
+    const day = json(await c.request('GET', `${car}/days`))?.days?.[0]?.day;
+    const h3 = await c.request('GET', `${car}/hours?date=${day}`);
+    const hours = json(h3)?.hours;
+    if (h3.status !== 200 || !hours?.length) fail(H, `${day}: ${h3.status} ${h3.body}`);
+    else if (hours.some((h) => h.map.length !== 60 || [...h.map].filter((m) => m === '1').length !== h.minutes || !h.minutes || !h.recordings.length || !h.picture)) fail(H, `${day}: ${JSON.stringify(hours)}`);
+  } catch (e) {
+    for (const [k] of ADDED) if (!out[k].length) fail(k, `could not be asked: ${e.message}`);
+  } finally {
+    anon.close();
+    c.close();
+  }
+  return out;
+}
+
 const AREAS = [
-  ['core', /^(GET|POST|PUT|PATCH|DELETE) \/(api\/(auth|accounts|security|logs|jobs|events)|healthz)/],
+  ['core', /^(GET|POST|PUT|PATCH|DELETE) \/(api\/(auth|accounts|security|logs|jobs|events|changelog)|healthz)/],
   ['converter', / \/api\/converter\//],
   ['nodes', / \/(api\/nodes|node\/v1)/],
   ['can', / \/api\/(can\/|sentryusb|vehicles\/:id\/sentry-usb)/],
@@ -130,6 +226,8 @@ function machine(v, route, other = flag('other-machine')) {
  * server runs with TZ=UTC), so both read as <today>. Yesterday too, for a
  * run that crosses midnight. The fixture's footage is from 2024, so no
  * footage day is touched.
+ * The archive's event files were made that day: their times read as <time>, as
+ * in the answers (there they were recent, and lib.js names a recent time so).
  */
 const RECORDED_DAY = '2026-11-19';
 const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -139,6 +237,7 @@ function machineOf(v, route, other) {
   if (typeof v === 'string') {
     return v.replace(/\d+(\.\d+)? [KMGT]?B free( of \d+(\.\d+)? [KMGT]?B)?/g, '<space> free').replace(/\b(ffmpeg|ffprobe) version \S+/g, '$1 version <version>').replace(TODAY, '<today>');
   }
+  if (typeof v === 'number' && v > 1e12 && v < 1e14 && utcDay(v) === RECORDED_DAY) return '<time>';
   if (Array.isArray(v)) return v.filter((x) => !space(x)).map((x) => machineOf(x, route, other));
   if (v && typeof v === 'object') {
     const drop = other ? containerDrop(v) : new Set();
@@ -262,6 +361,13 @@ async function main() {
       }
       r.answers = left;
     }
+    const added = await checkAdded(server, PASSWORD);
+    console.log('\nroutes added since the Node server:');
+    for (const [k, why] of ADDED) {
+      console.log(`${added[k].length ? 'DIFF ' : 'ok   '} ${k} (${why})`);
+      for (const p of added[k]) console.log(`      ${p}`);
+    }
+    const addedFailed = ADDED.filter(([k]) => added[k].length).length;
     const contract = JSON.parse(fs.readFileSync(path.join(REPO, 'docs', 'api-contract.json'), 'utf8'));
     const index = JSON.parse(fs.readFileSync(path.join(goldens, 'index.json'), 'utf8'));
     const rows = contract.routes.map((r) => {
@@ -287,8 +393,8 @@ async function main() {
     for (const k of lost) console.log(`  no longer compared: ${k}`);
     for (const k of gone) console.log(`  not in docs/api-contract.json any more: ${k}`);
     if (arg('json')) fs.writeFileSync(arg('json'), JSON.stringify({ rows, report }, null, 2));
-    const failed = count('different') + lost.length + gone.length;
-    console.log(`\n${failed ? 'FAIL' : 'PASS'}: ${failed ? `${count('different')} routes differ, ${lost.length + gone.length} no longer compared` : 'every compared route answers as the Node server did'}`);
+    const failed = count('different') + lost.length + gone.length + addedFailed;
+    console.log(`\n${failed ? 'FAIL' : 'PASS'}: ${failed ? `${count('different')} routes differ, ${lost.length + gone.length} no longer compared, ${addedFailed} added routes wrong` : 'every compared route answers as the Node server did'}`);
     return failed ? 1 : 0;
   } finally {
     // Shutdown can still write files: wait for exit before removing the folder.

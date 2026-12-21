@@ -194,6 +194,30 @@ fn vanished(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound
 }
 
+/// A folder this server may not open (not the source root): left out, as the footage scan
+/// does, and said once in the log.
+fn denied(e: &std::io::Error, dir: &Path) -> bool {
+    static SAID: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> = std::sync::Mutex::new(None);
+    if e.kind() != std::io::ErrorKind::PermissionDenied {
+        return false;
+    }
+    let new = {
+        let mut g = SAID.lock().unwrap_or_else(|p| p.into_inner());
+        let said = g.get_or_insert_with(Default::default);
+        said.len() < 4096 && said.insert(dir.to_path_buf())
+    };
+    if new {
+        super::say::warn_each("unread-folder", format!("[CONVERTER] {dir:?} may not be read by this server, so it is left out ({e})"));
+    }
+    true
+}
+
+/// Whether a clip's path below the source root goes through a folder the scans leave out
+/// (a NAS recycle bin or snapshot).
+pub fn in_system_folder(rel: &str) -> bool {
+    rel.rsplit_once('/').is_some_and(|(dirs, _)| dirs.split('/').any(crate::footage::should_skip_dir))
+}
+
 impl<'a> Walk<'a> {
     fn aborted(&self) -> bool {
         self.cancel.is_some_and(|c| c.load(AtOrd::SeqCst))
@@ -225,7 +249,7 @@ impl<'a> Walk<'a> {
     fn listed_with(&self, dir: &Path, issue: &dyn Fn(&Path, &std::io::Error)) -> CResult<Option<Vec<(String, fs::FileType)>>> {
         let entries = match self.list_with(dir, issue) {
             Ok(e) => e,
-            Err(e) if dir != self.source_root && !self.aborted() => { issue(dir,&e); return Ok(None); },
+            Err(e) if dir != self.source_root && !self.aborted() => { denied(&e, dir); issue(dir,&e); return Ok(None); },
             Err(e) => return Err(CError::new(super::owned::errno_code(&e),format!("Unreadable source root {}: {e}",dir.display()))),
         };
         let mut named: Vec<(String, fs::FileType)> = Vec::new();
@@ -289,6 +313,10 @@ impl<'a> Walk<'a> {
                 continue;
             }
             if t.is_dir() {
+                // (a NAS recycle bin, snapshots, lost+found: the footage scan's own rule)
+                if crate::footage::should_skip_dir(&name) {
+                    continue;
+                }
                 let child_group = group.or_else(|| canonical_group(&name));
                 if child_group.is_some_and(|g| !self.included.contains(&g)) {
                     continue;
@@ -492,7 +520,7 @@ impl Lister<'_> {
         });
         let entries = match read {
             Ok(e) => e,
-            Err(e) if dir != self.source_root => { (self.issue)(dir, &e); return Ok(None); }
+            Err(e) if dir != self.source_root => { denied(&e, dir); (self.issue)(dir, &e); return Ok(None); }
             Err(e) => return Err(CError::new(super::owned::errno_code(&e), format!("Unreadable source root {}: {e}", dir.display()))),
         };
         let mut named: Vec<(String, fs::FileType)> = Vec::new();
@@ -890,6 +918,45 @@ mod tests {
         assert!(other.join(&backup).exists() && !other.join(clip).exists(), "an unselected backup stays put");
         run("OtherClips");
         assert_eq!(fs::read(other.join(clip)).unwrap(), b"original");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn recycle_bins_snapshots_and_folders_that_may_not_be_read_are_left_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = crate::converter::testutil::tempdir().unwrap();
+        let root = d.path().join("car");
+        let clip = "RecentClips/2026-10-20_07-44-14-front.mp4";
+        for dir in ["", "#recycle/", "@Recycle/", "#snapshot/daily/", "$RECYCLE.BIN/", "lost+found/", "private/"] {
+            let p = root.join(format!("{dir}{clip}"));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"x").unwrap();
+        }
+        let mode = |name: &str, m: u32| fs::set_permissions(root.join(name), fs::Permissions::from_mode(m)).unwrap();
+        let found = |root: &Path| {
+            let mut out = Vec::new();
+            let r = scan(&json!({ "sourceRoot": root }), None, None, &mut |c| {
+                out.push(c.value["relativePath"].as_str().unwrap().to_string());
+                true
+            });
+            r.map(|()| out)
+        };
+        assert_eq!(found(&root).unwrap(), [clip.to_string(), format!("private/{clip}")]);
+        // (root reads every folder: the rest only as another user)
+        if unsafe { libc::geteuid() } != 0 {
+            mode("lost+found", 0o000);
+            mode("#recycle", 0o000);
+            mode("private", 0o000);
+            assert_eq!(found(&root).unwrap(), [clip.to_string()], "one folder that may not be read does not end the scan");
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(found(&root).is_err(), "the source folder itself must be readable");
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            for n in ["lost+found", "#recycle", "private"] {
+                mode(n, 0o755);
+            }
+        }
+        assert!(in_system_folder(&format!("#recycle/{clip}")) && in_system_folder("#snapshot/daily/SentryClips/a/b.mp4"));
+        assert!(!in_system_folder(clip) && !in_system_folder("clip.mp4"));
     }
 
     #[test]

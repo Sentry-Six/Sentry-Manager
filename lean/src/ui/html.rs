@@ -308,7 +308,7 @@ mod tests {
 
     /// A collapsed clip list is only its arrow: what electronApiShim.js adds to Studio's clip
     /// list (the moments, the vehicle picker) folds away with Studio's own parts, collapsed
-    /// (floating layout) and hidden (Classic layout), in web/studioEmbed.css and in the Sentry Six
+    /// (floating layout) and hidden (Classic layout), in web/studioEmbed.css and in the Sentry
     /// pack's copy the default interface serves (and its .zip). The camera labels are drawn at
     /// their exact places ("Front" read "Fro nt" with its letters snapped to whole pixels).
     #[test]
@@ -321,7 +321,7 @@ mod tests {
         assert!(shim.contains("select.className = 'sm-vehicle-select'"));
         let studio = read("src/renderer/style.css");
         let web = read("web/studioEmbed.css");
-        let pack = read("examples/ui-packs/sentry-six/web/studioEmbed.css");
+        let pack = read("examples/ui-packs/sentry/web/studioEmbed.css");
         assert!(pack.starts_with(&web), "the pack's copy starts with web/studioEmbed.css");
         for mode in ["collapsed", "hidden"] {
             let boxed = regex::Regex::new(&format!(r"\.clips-mode-{mode} \.clip-browser \{{[^}}]*width: 44px")).unwrap();
@@ -331,7 +331,7 @@ mod tests {
                 assert!(gone.is_match(&web), "{mode}: {added}");
             }
         }
-        let zip = std::fs::read(repo.join("examples/ui-packs/sentry-six.zip")).unwrap();
+        let zip = std::fs::read(repo.join("examples/ui-packs/sentry.zip")).unwrap();
         let entries = super::super::zip::read_zip(&zip, &Default::default()).unwrap();
         let css = entries.iter().find(|e| e.name == "web/studioEmbed.css").expect("in the pack's .zip");
         assert_eq!(css.data, pack.as_bytes(), "the .zip holds the folder's copy");

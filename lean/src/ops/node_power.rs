@@ -70,13 +70,25 @@ pub fn clean_report(v: &Value) -> Value {
     json!({ "cpuW": n(watts(&v["cpuW"])), "gpuW": n(watts(&v["gpuW"])), "totalW": n(watts(&v["totalW"])), "todayWh": n(wh(&v["todayWh"])), "weekWh": n(wh(&v["weekWh"])), "cpuUnavailable": unavailable(&v["cpuUnavailable"]), "gpus": gpus })
 }
 
+/// What a node that does not report now (asleep, off) used, from its last report at `at`: today's
+/// energy while that is today, the week's while it is in the 7 days ending today. Never its watts.
+/// Null once neither counts.
+pub fn last_known(report: &Value, at: i64, now: i64) -> Value {
+    use super::stats::energy::{day_key, week_keys};
+    let day = day_key(at);
+    if !report.is_object() || !week_keys(now).contains(&day) {
+        return Value::Null;
+    }
+    json!({ "last": true, "todayWh": if day == day_key(now) { report["todayWh"].clone() } else { Value::Null }, "weekWh": report["weekWh"].clone() })
+}
+
 /// A paired node as nodes.js power() lists it.
 #[derive(Clone, Debug)]
 pub struct NodeRow {
     pub id: String,
     pub name: String,
     pub online: bool,
-    /// clean_report's answer, or Null
+    /// clean_report's answer, last_known's while it does not report, or Null
     pub power: Value,
 }
 
@@ -100,13 +112,20 @@ pub fn combine(own: &Value, nodes: &[NodeRow], price_now: Option<f64>) -> (Vec<V
     let rows: Vec<Value> = nodes
         .iter()
         .map(|nd| {
-            let p = if nd.online && nd.power.is_object() { Some(&nd.power) } else { None };
+            let last = nd.power["last"] == true;
+            let p = if nd.online && nd.power.is_object() && !last { Some(&nd.power) } else { None };
             let g = |k: &str| p.map_or(Value::Null, |p| p[k].clone());
-            json!({
+            // (energy used stays used while the node is off)
+            let used = |k: &str| if last { nd.power[k].clone() } else { g(k) };
+            let mut row = json!({
                 "id": nd.id, "name": nd.name, "online": nd.online, "known": p.is_some(),
-                "cpuW": g("cpuW"), "gpuW": g("gpuW"), "totalW": g("totalW"), "todayWh": g("todayWh"), "weekWh": g("weekWh"),
+                "cpuW": g("cpuW"), "gpuW": g("gpuW"), "totalW": g("totalW"), "todayWh": used("todayWh"), "weekWh": used("weekWh"),
                 "cpuUnavailable": g("cpuUnavailable"), "gpus": p.map_or(json!([]), |p| if p["gpus"].is_array() { p["gpus"].clone() } else { json!([]) })
-            })
+            });
+            if last {
+                row["lastKnown"] = json!(true);
+            }
+            row
         })
         .collect();
     let (mut cpu, mut gpu, mut total, mut today, mut week) = (f(own, "cpuW"), f(own, "gpuW"), f(own, "totalW"), f(own, "todayWh"), f(own, "weekWh"));
@@ -166,6 +185,25 @@ mod tests {
         assert_eq!(c, json!({ "cpuW": null, "gpuW": null, "totalW": null, "todayWh": 5, "weekWh": null, "cpuUnavailable": null, "gpus": [{ "name": "A B", "w": 10 }] }));
         assert_eq!(clean_report(&json!([1])), Value::Null);
         assert_eq!(clean_report(&Value::Null), Value::Null);
+    }
+
+    #[test]
+    fn energy_a_node_used_stays_counted_while_it_is_off() {
+        let noon = |d: u32| {
+            use chrono::TimeZone;
+            chrono::Local.with_ymd_and_hms(2026, 11, d, 12, 0, 0).unwrap().timestamp_millis()
+        };
+        let own = json!({ "cpuW": 30, "gpuW": 70, "totalW": 100, "todayWh": 500, "weekWh": 2000, "todayCost": null, "weekCost": null });
+        let report = clean_report(&json!({ "cpuW": 20, "gpuW": 180, "totalW": 200, "todayWh": 400, "weekWh": 3000 }));
+        let off_on = |day: u32| combine(&own, &[NodeRow { id: "a".into(), name: "PC".into(), online: false, power: last_known(&report, noon(2), noon(day)) }], None);
+        let (rows, c) = off_on(2);
+        assert_eq!(json!([c["totalW"], c["todayWh"], c["weekWh"], c["reporting"]]), json!([100, 900, 5000, 1]));
+        assert_eq!(json!([rows[0]["online"], rows[0]["known"], rows[0]["totalW"], rows[0]["lastKnown"]]), json!([false, false, null, true]));
+        let c = off_on(3).1;
+        assert_eq!(json!([c["todayWh"], c["weekWh"]]), json!([500, 5000]), "the next day");
+        let (rows, c) = off_on(9);
+        assert_eq!(json!([c["todayWh"], c["weekWh"]]), json!([500, 2000]), "a week later");
+        assert!(rows[0].get("lastKnown").is_none());
     }
 
     // "this server and its nodes add up; offline, stale and older nodes are listed but not counted"

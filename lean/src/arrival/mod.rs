@@ -49,12 +49,21 @@ impl Area {
     /// The converter's `RuntimeOptions.before_replace_original`.
     pub fn before_replace_fn(&self) -> crate::converter::staging::BeforeReplaceFn {
         let ctx = self.ctx.clone();
-        record::before_replace_fn(self.recorder.clone(), Arc::new(move |line| ctx.log_converter("error", line)))
+        let hook = record::before_replace_fn(self.recorder.clone(), Arc::new(move |line| ctx.log_converter("error", line)));
+        let arrival = self.arrival.clone();
+        // (a line written for the original counts in "Checksums recorded" once its output is noted)
+        Box::new(move |r| {
+            hook(r)?;
+            arrival.original_recorded(r.source);
+            Ok(())
+        })
     }
 
     /// For `ConverterCtx::before_replace_original` (the same hook, by call).
     pub fn before_replace_original(&self, source: &str, source_root: &str, sha256: &str) -> Result<(), String> {
-        record::before_replace_original(&self.recorder, source, source_root, sha256, &|line| self.ctx.log_converter("error", line))
+        record::before_replace_original(&self.recorder, source, source_root, sha256, &|line| self.ctx.log_converter("error", line))?;
+        self.arrival.original_recorded(source);
+        Ok(())
     }
 
     /// The converter's onClipConverted: our in-place output, never hashed.

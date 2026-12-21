@@ -33,10 +33,84 @@ pub fn folder_type(dirs: &[&str]) -> &'static str {
     "Other"
 }
 
+/// A file's folder type (folder_type) in one byte: it reads, compares and prints as its name,
+/// as the &'static str it replaced (16 bytes in every file of a scan's list).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Typ {
+    RecentClips,
+    SentryClips,
+    SavedClips,
+    Other,
+}
+
+impl Typ {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Typ::RecentClips => "RecentClips",
+            Typ::SentryClips => "SentryClips",
+            Typ::SavedClips => "SavedClips",
+            Typ::Other => "Other",
+        }
+    }
+}
+
+/// (the four names folder_type gives; any other is Other, as the catalog reads a type)
+impl From<&str> for Typ {
+    fn from(s: &str) -> Typ {
+        match s {
+            "RecentClips" => Typ::RecentClips,
+            "SentryClips" => Typ::SentryClips,
+            "SavedClips" => Typ::SavedClips,
+            _ => Typ::Other,
+        }
+    }
+}
+
+impl std::ops::Deref for Typ {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<str> for Typ {
+    fn eq(&self, o: &str) -> bool {
+        self.as_str() == o
+    }
+}
+impl PartialEq<&str> for Typ {
+    fn eq(&self, o: &&str) -> bool {
+        self.as_str() == *o
+    }
+}
+impl PartialEq<Typ> for &str {
+    fn eq(&self, o: &Typ) -> bool {
+        *self == o.as_str()
+    }
+}
+
+impl std::fmt::Debug for Typ {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl std::fmt::Display for Typ {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl serde::Serialize for Typ {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Class {
     pub kind: Kind,
-    pub typ: &'static str,
+    pub typ: Typ,
     pub day: Option<super::short::Short>,
     pub camera: Option<super::short::Short>,
     pub event_id: Option<super::short::Short>,
@@ -138,6 +212,19 @@ fn tesla_clip(name: &str) -> Option<(&str, &str)> {
     Some((&name[0..10], camera))
 }
 
+/// The stamp of an event folder's name: the whole name, or its start when someone added words
+/// after it ("2025-03-04_12-30-00 parking lot"; `renamed`: whether such a name counts).
+pub fn event_stamp(folder: &str, renamed: bool) -> Option<&str> {
+    let b = folder.as_bytes();
+    if b.len() < 19 || !stamp_shape(&b[0..19]) || !is_valid_day(&folder[0..10]) {
+        return None;
+    }
+    match folder[19..].chars().next() {
+        None => Some(folder),
+        Some(c) => (renamed && !c.is_alphanumeric()).then(|| &folder[0..19]),
+    }
+}
+
 /// Classify a path relative to the footage root; None for files to leave out.
 pub fn classify(rel: &str) -> Option<Class> {
     let segments: Vec<&str> = rel.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
@@ -149,9 +236,9 @@ pub fn classify(rel: &str) -> Option<Class> {
     if dirs.iter().any(|d| d.starts_with('.')) {
         return None;
     }
-    let typ = folder_type(dirs);
+    let typ = Typ::from(folder_type(dirs));
     let parent = dirs.last().copied().unwrap_or("");
-    let event_id = (stamp_shape(parent.as_bytes()) && is_valid_day(&parent[0..10])).then(|| parent.into());
+    let event_id = event_stamp(parent, typ == "SentryClips" || typ == "SavedClips").map(|s| s.into());
 
     if let Some((day, camera)) = tesla_clip(name) {
         if is_valid_day(day) {
@@ -186,7 +273,7 @@ mod tests {
     #[test]
     fn clips_assets_and_left_out() {
         let c = classify("TeslaCam/RecentClips/2025-03-01_08-00-00-FRONT.mp4").unwrap();
-        assert_eq!((c.kind, c.typ, c.day.as_deref(), c.camera.as_deref()), (Kind::Clip, "RecentClips", Some("2025-03-01"), Some("front")));
+        assert_eq!((c.kind, c.typ, c.day.as_deref(), c.camera.as_deref()), (Kind::Clip, Typ::RecentClips, Some("2025-03-01"), Some("front")));
         let e = classify("TeslaCam/SentryClips/2025-03-04_12-30-00/event.json").unwrap();
         assert_eq!((e.kind, e.event_id.as_deref(), e.day.as_deref()), (Kind::Asset, Some("2025-03-04_12-30-00"), Some("2025-03-04")));
         assert!(classify("TeslaCam/RecentClips/a.mp4.mismatch-1").is_none());
@@ -196,6 +283,20 @@ mod tests {
         let d = classify("TeslaCam/RecentClips/2025-03-04/dashcam.mp4").unwrap();
         assert_eq!((d.day.as_deref(), d.camera), (Some("2025-03-04"), None));
         assert!(is_converter_artifact("x.sentry-six-.partial") && is_converter_artifact("BACKUP-a.mp4") && !is_converter_artifact("a.sentry-six.partial"));
+    }
+
+    #[test]
+    fn an_event_folder_renamed_with_words_after_its_stamp_stays_an_event() {
+        let dir = "TeslaCam/SavedClips/2026-11-03_10-12-40 parking lot hit";
+        for (name, kind) in [("event.json", Kind::Asset), ("thumb.png", Kind::Asset), ("event.mp4", Kind::Asset), ("2026-11-03_10-11-40-front.mp4", Kind::Clip)] {
+            let c = classify(&format!("{dir}/{name}")).unwrap();
+            assert_eq!((c.kind, c.event_id.as_deref(), c.day.as_deref()), (kind, Some("2026-11-03_10-12-40"), Some("2026-11-03")), "{name}");
+        }
+        assert_eq!(event_stamp("2026-11-03_10-12-40é", true), None);
+        assert_eq!(event_stamp("2026-11-03_10-12-401", true), None);
+        assert_eq!(event_stamp("my 2026-11-03_10-12-40", true), None);
+        assert_eq!(event_stamp("2026-11-03_10-12-40 x", false), None);
+        assert!(classify("TeslaCam/RecentClips/2026-11-03_10-12-40 x/event.json").is_none(), "only Sentry and Saved events");
     }
 
     #[test]

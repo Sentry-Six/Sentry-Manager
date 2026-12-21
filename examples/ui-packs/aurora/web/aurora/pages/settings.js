@@ -8,11 +8,11 @@ import {
 import nodesPage from './nodes.js';
 // the vehicle's car model and year (shared with every interface)
 import { carModelFields, wireCarModel, readCarModel } from '/web/carModelField.js';
-import { buildText, buildTip, behindText, latestText, latestTip } from '/web/buildLabel.js';
+import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } from '/web/buildLabel.js';
 
 const SECTIONS = [
   ['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'pin'], ['account', 'Account', 'key'], ['interface', 'Interface', 'sparkle'], ['updates', 'Updates', 'download'],
-  ['security', 'Security', 'lock'], ['system', 'System', 'cpu'], ['power', 'Electricity', 'bolt'], ['nodes', 'Nodes', 'nodes'], ['help', 'Help & feedback', 'chat']
+  ['security', 'Security', 'lock'], ['system', 'System', 'cpu'], ['power', 'Electricity', 'bolt'], ['nodes', 'Nodes', 'nodes'], ['homeassistant', 'Home Assistant', 'nodes'], ['help', 'Help & feedback', 'chat']
 ];
 // Server administration sections ask for resources only an administrator can read.
 const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
@@ -30,13 +30,13 @@ export default {
   async mount(ctx) {
     const { body, params } = ctx;
     const admin = await isAdmin();
-    const shown = admin ? SECTIONS : SECTIONS.filter(([k]) => !['nodes', 'security', 'help'].includes(k));
+    const shown = admin ? SECTIONS : SECTIONS.filter(([k]) => !['nodes', 'security', 'help', 'homeassistant'].includes(k));
     const section = shown.some(([k]) => k === params[0]) ? params[0] : 'vehicles';
     if (!ctx.alive()) return;
     const sub = section === 'vehicles' && !admin ? null : params[1] || null;
     let dead = false;
     let inner = null; // the Nodes page, when that section shows
-    if (section === 'nodes') document.title = 'Nodes · Settings · Sentry Six Manager';
+    if (section === 'nodes') document.title = 'Nodes · Settings · Sentry Manager';
     body.innerHTML = `<div class="set-layout"><nav class="set-nav" aria-label="Settings sections">${shown.map(([k, label, ico]) => `<a href="#/settings/${k}" class="${k === section ? 'on' : ''}"${k === section ? ' aria-current="page"' : ''}>${icon(ico)}${label}</a>`).join('')}</nav><div id="set-body"><p class="loading">Loading…</p></div></div>`;
     const box = $('#set-body', body);
     const draw = async () => {
@@ -103,7 +103,7 @@ async function vehicles(box, sub, { admin }) {
     const ok = s?.healthy;
     return `<div class="veh-row"><span class="orb">${icon('car')}</span><div style="min-width:0"><b>${esc(v.name)}</b> <span class="muted small">${esc(v.timezone)}</span><br>
       <span class="small mono" style="overflow-wrap:anywhere">${esc(v.source.type === 'smb' ? v.source.share : v.source.path)}</span><br>
-      <span class="small"><span class="dot ${ok ? (s.writable === false ? 'warn' : 'ok') : 'bad'}"></span> ${ok ? (s.writable === false ? 'Read-only' : 'Connected') : esc(s?.lastError || 'Unavailable')}${v.security ? ` · ${esc(v.security)}` : ''}${fin(s?.freeBytes) ? ` · ${bytes(s.freeBytes)} free` : ''}</span>${s?.warning ? `<br><span class="muted tiny">${esc(s.warning)}</span>` : ''}</div>
+      <span class="small"><span class="dot ${ok ? (s.writable === false ? 'warn' : 'ok') : 'bad'}"></span> ${ok ? (s.writable === false ? s.full ? 'Full: empty the Recycle Bin or free some space' : 'Read-only' : 'Connected') : esc(s?.lastError || 'Unavailable')}${v.security ? ` · ${esc(v.security)}` : ''}${fin(s?.freeBytes) ? ` · ${bytes(s.freeBytes)} free` : ''}</span>${s?.warning ? `<br><span class="muted tiny">${esc(s.warning)}</span>` : ''}</div>
       ${admin ? `<div class="row">${v.source.type === 'smb' ? `<button class="btn sm" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Reconnect</button>` : ''}<a class="btn sm" href="#/settings/vehicles/${encodeURIComponent(v.id)}">Edit</a></div>` : ''}</div>`;
   }).join('');
   box.innerHTML = `${editing !== null || sub === 'new' ? vehicleForm(editing === 'new' ? null : editing, sys) : ''}
@@ -178,7 +178,7 @@ async function vehicles(box, sub, { admin }) {
     } catch (x) { toast(x.message, 'bad'); }
   });
   $('#veh-del', form)?.addEventListener('click', async () => {
-    if (!(await confirmDialog({ title: `Remove ${editing.name}?`, body: '<p>Sentry Six Manager forgets the vehicle and disconnects its share. No footage is deleted.</p>', ok: 'Remove', danger: true }))) return;
+    if (!(await confirmDialog({ title: `Remove ${editing.name}?`, body: '<p>Sentry Manager forgets the vehicle and disconnects its share. No footage is deleted.</p>', ok: 'Remove', danger: true }))) return;
     try {
       await api(`/api/vehicles/${encodeURIComponent(editing.id)}`, { method: 'DELETE' });
       await loadVehicles();
@@ -243,7 +243,7 @@ async function iface(box) {
     <section class="panel"><div class="panel-head"><h2>Clock</h2><span class="muted small">for everyone</span></div>
       <label class="check" style="margin-top:6px"><input type="checkbox" id="clock24"${clockPref.h24 ? ' checked' : ''}> 24-hour clock (otherwise times read like 3:10 PM)</label></section>
     <section class="panel"><div class="panel-head"><h2>Interface</h2></div>
-      <p class="lead">How Sentry Six Manager looks and works for everyone who signs in. <b>Sentry Six</b> is the main interface; the others come with the app or were uploaded.</p>
+      <p class="lead">How Sentry Manager looks and works for everyone who signs in. <b>Sentry</b> is the main interface; the others come with the app or were uploaded.</p>
       ${ui.original ? `<div class="note warn" style="margin-top:12px">This browser shows the original interface because you opened <span class="mono">/original</span>${ui.active ? `; everyone else sees <b>${esc(ui.packs.find((x) => x.id === ui.active)?.name || '')}</b>` : ''}. <div class="actions start"><a class="btn sm" href="/original?off=1">Show the chosen interface</a></div></div>` : ''}
       <label class="field" style="margin-top:16px;max-width:420px">Interface for everyone<select class="input" id="ui-pick">${ui.packs.map((x) => `<option value="${esc(x.id)}"${x.id === ui.active ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
       <div style="margin-top:16px">${ui.packs.map((x) => `<div class="pack-row"><div style="min-width:0"><b>${esc(x.name)}</b>${x.id === ui.active ? ' <span class="chip green">In use</span>' : ''}${x.description ? `<br><span class="muted small">${esc(x.description)}</span>` : ''}<br><span class="muted tiny">${x.author ? `by ${esc(x.author)} · ` : ''}${(x.replaces || []).map((k) => (k === 'web' ? 'pages' : 'Viewer and Encoder')).join(', ')} · ${x.files} files${x.builtin ? ' · built in' : ` · uploaded ${esc(day(x.uploadedAt))}`}</span></div>
@@ -327,11 +327,14 @@ async function updates(box) {
   const l = u.latest;
   const behind = u.updateAvailable && behindText(u);
   box.innerHTML = `<section class="panel"><div class="panel-head"><h2>Updates</h2>${u.updateAvailable ? '<span class="chip green">Update available</span>' : ''}</div>
-    <p class="lead">${!u.enabled ? (u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Six Manager.` : 'This copy was built from source. To update it, build the image again from the new code.') : `Updates come as a new image: run ${how} where you set up Sentry Six Manager. Settings, footage and the Recycle Bin stay as they are.`}</p>
+    <p class="lead">${!u.enabled ? (u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Manager.` : 'This copy was built from source. To update it, build the image again from the new code.') : `Updates come as a new image: run ${how} where you set up Sentry Manager. Settings, footage and the Recycle Bin stay as they are.`}</p>
     ${behind ? `<p><b>${esc(behind)}.</b></p>` : ''}
+    ${comingHtml(u)}
     <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
-      ${u.enabled ? `<dt>Newest</dt><dd>${l ? `<span class="mono"${latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${esc(latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet'}${u.checkedAt ? ` <span class="muted">(checked ${esc(whenFull(u.checkedAt))})</span>` : ''}</dd>` : ''}</dl>
-    ${u.enabled ? `<div class="actions start"><button class="btn" type="button" id="upd">${icon('refresh')} Check now</button></div>` : ''}<sentry-changelog></sentry-changelog></section>`;
+      ${u.enabled ? `<dt>Newest</dt><dd>${l ? `<span class="mono"${latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${esc(latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet'}${u.checkedAt ? ` <span class="muted">(checked ${esc(whenFull(u.checkedAt))})</span>` : ''}${l && u.error ? `<br>The last check failed: ${esc(u.error)}` : ''}</dd>` : ''}</dl>
+    <div class="actions start">${u.enabled ? `<button class="btn" type="button" id="upd">${icon('refresh')} Check now</button>` : ''}<button class="btn" type="button" id="changelog">${icon('sparkle')} Changelog</button></div></section>`;
+  // every build's changes, any time (../whatsnew.js)
+  $('#changelog', box).addEventListener('click', () => import('../whatsnew.js').then((w) => w.showWhatsNew(null, { all: true })).catch((err) => toast(err.message, 'bad')));
   $('#upd', box)?.addEventListener('click', async (e) => {
     e.target.disabled = true;
     try {
@@ -357,7 +360,7 @@ async function security(box) {
   else if (tls.error) html += `<dt>Certificate</dt><dd>${esc(tls.error)}</dd></dl>`;
   else {
     html += `<dt>Certificate fingerprint</dt><dd class="mono small">${fp(tls.certificate?.fingerprint)}</dd>
-      <dt>Certificate</dt><dd>Sentry Six Manager’s own · until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
+      <dt>Certificate</dt><dd>Sentry Manager’s own · until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
       <dt>Covers</dt><dd>${esc((tls.hostnames || []).join(', '))}</dd>
       <dt>Certificate authority</dt><dd>until ${esc(tls.ca?.validTo || '?')} · <span class="mono small">${fp(tls.ca?.fingerprint)}</span></dd></dl>
       <p class="lead" style="margin-top:14px">Each device shows the browser’s certificate warning; continue past it to get in. Browsers forget that choice after a few days or a restart, and the page stops loading until you continue again. To be sure it is this server, compare the fingerprint above with the browser’s certificate details or the container log. If the fingerprint has changed and nothing changed here, don’t continue. No warning at all: install the certificate authority below (compare its fingerprint first).</p>
@@ -497,6 +500,13 @@ async function power(box) {
   });
 }
 
+// ---------- Home Assistant (web/mqttSettings.js, the same in every interface; admins only) ----------
+async function homeassistant(box) {
+  box.innerHTML = `<section class="panel"><div class="panel-head"><h2>${icon('nodes')} Home Assistant</h2></div><div id="mqtt-box" style="margin-top:14px"></div></section>`;
+  const { createMqttSettings } = await import('/web/mqttSettings.js');
+  if ($('#mqtt-box', box)) createMqttSettings($('#mqtt-box', box), { cls: { btn: 'btn sm', primary: 'btn primary', input: 'input' } });
+}
+
 // ---------- Help & feedback (web/reportsSettings.js, the same in every interface; admins only) ----------
 async function help(box) {
   box.innerHTML = `<section class="panel"><div class="panel-head"><h2>${icon('chat')} Help &amp; feedback</h2></div><p class="lead">Tell the developers what you think, or send them a diagnostics report when something is wrong.</p><div id="rep-box" style="margin-top:14px"></div></section>`;
@@ -504,7 +514,7 @@ async function help(box) {
   if ($('#rep-box', box)) createReportsSettings($('#rep-box', box), { cls: { btn: 'btn sm', primary: 'btn primary', input: 'input' }, h24: () => clockPref.h24 });
 }
 
-const SECTION = { vehicles, places, account, interface: iface, updates, security, system, power, help };
+const SECTION = { vehicles, places, account, interface: iface, updates, security, system, power, homeassistant, help };
 
 // Test connection: the SMB details as typed, checked by the server with a
 // one-off mount; nothing is saved

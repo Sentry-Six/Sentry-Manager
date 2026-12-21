@@ -5,7 +5,7 @@
 
 import { translations } from '../data/translations.js';
 
-// Sentry Six Manager sends English with the page and every other language as
+// Sentry Manager sends English with the page and every other language as
 // null (server/studioTranslations.js): one is fetched when first shown. Until
 // then t() falls back to English, as for any missing key.
 async function ensureLanguage(lang) {
@@ -33,36 +33,32 @@ const languageChangeListeners = [];
  */
 export async function initI18n() {
     let savedLang = null;
-    
+
     if (window.electronAPI?.getSetting) {
         savedLang = await window.electronAPI.getSetting('language');
     }
-    
+
     if (savedLang && savedLang in translations) {
         // Use saved language preference
         currentLanguage = savedLang;
     } else {
         // First launch or no saved preference - detect system language
+        // (not saved: nobody chose it, and another browser may speak another one)
         currentLanguage = detectSystemLanguage();
-        
-        // A watch-only browser can use its detected language without saving a server setting.
-        if (window.electronAPI?.setSetting && (await window.electronAPI.canSaveSettings?.()) !== false) {
-            await window.electronAPI.setSetting('language', currentLanguage);
-        }
     }
-    
+
     // (a language other than English is fetched now)
     if (!(await ensureLanguage(currentLanguage))) currentLanguage = 'en';
 
     // Apply language to HTML
     document.documentElement.lang = currentLanguage;
-    
+
     // Translate all elements with data-i18n attribute
     translatePage();
-    
+
     // Also translate option elements inside selects
     translateSelectOptions();
-    
+
     // Notify listeners so dropdowns can sync with detected language
     languageChangeListeners.forEach(listener => listener(currentLanguage));
 }
@@ -77,22 +73,22 @@ function detectSystemLanguage() {
     // navigator.languages returns a list of preferred languages in order
     // This works cross-platform: Windows, macOS, Linux
     const languages = navigator.languages || [navigator.language || 'en'];
-    
+
     // Get list of our supported language codes
     const supportedLanguages = Object.keys(translations);
-    
+
     // Try to find a match from the user's preferred languages
     for (const browserLang of languages) {
         // Extract the base language code (e.g., "en-US" -> "en", "zh-CN" -> "zh")
         const baseLang = browserLang.split('-')[0].toLowerCase();
-        
+
         // Check for exact match with our supported languages
         if (supportedLanguages.includes(baseLang)) {
             console.log(`Auto-detected language: ${baseLang} (from ${browserLang})`);
             return baseLang;
         }
     }
-    
+
     // Default to English if no match found
     console.log('No matching language found, defaulting to English');
     return 'en';
@@ -116,19 +112,19 @@ export function t(key, params = {}) {
     };
     let value = lookup(currentLanguage);
     if (typeof value !== 'string' && currentLanguage !== 'en') value = lookup('en');
-    
+
     // If still not found, return the key itself
     if (typeof value !== 'string') {
         console.warn(`Translation key not found: ${key}`);
         return key;
     }
-    
+
     // Replace parameters in string (e.g., {name} -> John)
     let result = value;
     for (const [param, val] of Object.entries(params)) {
         result = result.replace(new RegExp(`\\{${param}\\}`, 'g'), val);
     }
-    
+
     return result;
 }
 
@@ -149,21 +145,21 @@ export async function setLanguage(lang) {
         console.error(`Language not supported: ${lang}`);
         return;
     }
-    
+
     currentLanguage = lang;
     document.documentElement.lang = lang;
-    
+
     // Save to settings
-    if (window.electronAPI?.setSetting) {
+    if (window.electronAPI?.setSetting && (await window.electronAPI.canSaveSettings?.()) !== false) {
         await window.electronAPI.setSetting('language', lang);
     }
-    
+
     // Translate all elements with data-i18n attributes
     translatePage();
-    
+
     // Also translate option elements inside selects
     translateSelectOptions();
-    
+
     // Notify listeners (for dynamic dashboard updates)
     languageChangeListeners.forEach(listener => listener(lang));
 }
@@ -229,13 +225,13 @@ export function translatePage() {
             el.textContent = translation;
         }
     });
-    
+
     // Translate placeholders
     document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
         const key = el.getAttribute('data-i18n-placeholder');
         el.placeholder = t(key);
     });
-    
+
     // Translate titles/tooltips
     document.querySelectorAll('[data-i18n-title]').forEach(el => {
         const key = el.getAttribute('data-i18n-title');

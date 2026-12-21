@@ -1,6 +1,6 @@
 # Horizon
 
-A complete replacement interface for Sentry Six Manager in a retro-futuristic
+A complete replacement interface for Sentry Manager in a retro-futuristic
 synthwave / outrun style: neon HUD panels over an endless grid that runs toward a
 striped setting sun. Every page is new HTML, CSS and JavaScript that calls the
 server's JSON API directly. Nothing from the original `web/` or the Studio pages is

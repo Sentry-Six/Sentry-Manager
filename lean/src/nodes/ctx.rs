@@ -75,6 +75,11 @@ pub trait NodesCtx: Send + Sync {
     fn ffprobe_path(&self) -> String {
         "ffprobe".into()
     }
+    /// The owner set how many clips a node converts at once: the converter's saved settings and
+    /// jobs under way follow (`lanes`: the lane ids that mean that device). An error is told.
+    fn node_count_set(&self, _lanes: &[String], _n: i64) -> Result<(), String> {
+        Ok(())
+    }
     /// host.runtime: the converter's runtime for the worker side (None while it starts).
     fn runtime(&self) -> Option<Arc<dyn WorkerRuntime>> {
         None

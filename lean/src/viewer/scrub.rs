@@ -32,6 +32,20 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A keyframe sample larger than this is not read (a damaged sample table)
 const MAX_PICK_BYTES: u32 = 16 << 20;
 const SETTLE_MS: f64 = 2.0 * 60_000.0;
+/// A clip whose grid could not be made is not tried again for this long when it is asked for
+/// (a page asks each time the pointer passes it, and one try can take a minute)
+const FAILED_FOR: Duration = Duration::from_secs(120);
+/// The next clip is prepared with the one opened only while fewer than this many wait in line
+const AHEAD_LINE: usize = 8;
+/// How often a clip's preview is tried ahead before it is left to when the clip is opened.
+const TRIES: u32 = 3;
+/// What follows the filters in every grid's ffmpeg: one JPEG at -q:v 6, made with one encoder
+/// thread and one filter-graph thread. Left out, both counts follow every core the machine has
+/// (not the container's share), and each thread holds frames and tables of its own: about 3 MB
+/// more per ffmpeg on 4 cores, 10 to 20 MB on 32. The decoder is what takes the time; the scale
+/// to 240 pixels and the one JPEG are not measurably slower, and their output is the same at
+/// any thread count.
+const GRID_TAIL: [&str; 12] = ["-an", "-sn", "-dn", "-frames:v", "1", "-q:v", "6", "-threads", "1", "-filter_threads", "1", "-y"];
 
 /// A keyframe: (sample index, pts, duration, offset, size)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -279,6 +293,48 @@ fn random_hex(n: usize) -> String {
 
 type Waiter = Arc<(Mutex<Option<Option<PathBuf>>>, Condvar)>;
 
+/// Set once whoever asked for a grid is gone (its request dropped: the browser closed it).
+#[derive(Clone, Default)]
+pub struct Gone(Arc<std::sync::atomic::AtomicBool>);
+
+/// Says so when it is dropped.
+pub struct Here(Gone);
+
+impl Gone {
+    /// Held by the request while its answer is waited for.
+    pub fn held(&self) -> Here {
+        Here(self.clone())
+    }
+
+    fn is(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for Here {
+    fn drop(&mut self) {
+        self.0 .0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    /// who the request this thread answers is from
+    static ASKED_BY: std::cell::RefCell<Option<Gone>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Answer a request of `gone`: a grid it asks for (`get`, urgent) leaves the line when it is gone.
+pub fn asked_by<T>(gone: Gone, f: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            ASKED_BY.with(|a| *a.borrow_mut() = None);
+        }
+    }
+    ASKED_BY.with(|a| *a.borrow_mut() = Some(gone));
+    let _clear = Clear;
+    f()
+}
+
 struct Job {
     video: PathBuf,
     target: PathBuf,
@@ -303,6 +359,8 @@ pub struct ScrubFrames {
     probe_limit: Duration,
     most: Box<dyn Fn() -> usize + Send + Sync>,
     q: Mutex<Queue>,
+    /// clips whose grid could not be made (by its cache file), and when
+    failed: Mutex<HashMap<PathBuf, Instant>>,
     /// folders' clip names as listed lately (next_clip_of), by folder
     listings: Mutex<HashMap<PathBuf, Listing>>,
 }
@@ -345,7 +403,7 @@ fn is_clip_name(name: &str) -> Option<String> {
 
 impl ScrubFrames {
     pub fn new(dir: PathBuf, ffmpeg: String, ffprobe: Option<String>, most: impl Fn() -> usize + Send + Sync + 'static) -> Arc<ScrubFrames> {
-        Arc::new(ScrubFrames { dir, ffmpeg, ffprobe, run_limit: TIMEOUT, probe_limit: PROBE_TIMEOUT, most: Box::new(most), q: Mutex::new(Queue::default()), listings: Mutex::default() })
+        Arc::new(ScrubFrames { dir, ffmpeg, ffprobe, run_limit: TIMEOUT, probe_limit: PROBE_TIMEOUT, most: Box::new(most), q: Mutex::new(Queue::default()), failed: Mutex::default(), listings: Mutex::default() })
     }
 
     fn prune(&self) {
@@ -418,6 +476,8 @@ impl ScrubFrames {
 
     fn generate(&self, video: &Path, target: &Path, ahead: bool) -> Option<PathBuf> {
         let tmp = PathBuf::from(format!("{}.{}.{}.tmp.jpg", target.display(), std::process::id(), random_hex(4)));
+        // (each time: the folder may be deleted while the server runs)
+        let _ = std::fs::create_dir_all(&self.dir);
         let out = (|| {
             let plan = keyframe_plan(video);
             let gap = match &plan {
@@ -426,7 +486,7 @@ impl ScrubFrames {
             };
             let quick = gap <= 1.1;
             let vf_tile = format!("scale={FRAME_WIDTH}:-2,setsar=1,tile={COLS}x{ROWS}");
-            let tail = ["-an", "-sn", "-dn", "-frames:v", "1", "-q:v", "6", "-y"];
+            let tail = GRID_TAIL;
             let status = match plan.as_ref().filter(|p| quick && p.config.is_some() && !p.picks.is_empty()) {
                 Some(p) => {
                     let mut cmd = Command::new(&self.ffmpeg);
@@ -444,7 +504,9 @@ impl ScrubFrames {
                     let mut cmd = Command::new(&self.ffmpeg);
                     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
                     if quick {
-                        cmd.args(["-skip_frame", "nokey"]);
+                        // (keyframes alone: each stands by itself, so frame threads only add a
+                        // decoder copy and frames in flight; slice threads are as fast or faster)
+                        cmd.args(["-skip_frame", "nokey", "-thread_type", "slice"]);
                     } else {
                         cmd.args(["-skip_loop_filter", "all"]);
                     }
@@ -483,6 +545,13 @@ impl ScrubFrames {
             let me = self.clone();
             std::thread::spawn(move || {
                 let out = me.generate(&job.video, &job.target, job.ahead);
+                {
+                    let mut failed = me.failed.lock().unwrap();
+                    failed.retain(|_, at| at.elapsed() < FAILED_FOR);
+                    if out.is_none() {
+                        failed.insert(job.target.clone(), Instant::now());
+                    }
+                }
                 let w = {
                     let mut q = me.q.lock().unwrap();
                     q.running -= 1;
@@ -561,7 +630,9 @@ impl ScrubFrames {
             }
         }
         let target = self.cache_path_for(video)?;
-        if next {
+        // (a long line is of clips passed on the timeline: what comes after each of them is not
+        // where the pointer stops)
+        if next && self.q.lock().unwrap().jobs.len() < AHEAD_LINE {
             if let Some(n) = self.next_clip_of(video) {
                 let me = self.clone();
                 std::thread::spawn(move || {
@@ -575,6 +646,10 @@ impl ScrubFrames {
             }
             return Some(target);
         }
+        if touch && self.failed.lock().unwrap().get(&target).is_some_and(|at| at.elapsed() < FAILED_FOR) {
+            return None;
+        }
+        let gone = if urgent { ASKED_BY.with(|a| a.borrow().clone()) } else { None };
         let waiter = {
             let mut q = self.q.lock().unwrap();
             match q.in_flight.get(&target).cloned() {
@@ -617,11 +692,20 @@ impl ScrubFrames {
             let (got, timed_out) = waiter.1.wait_timeout(r, (deadline - now).min(look)).unwrap();
             r = got;
             if r.is_none() && timed_out.timed_out() {
-                // (still in line: the time starts again)
+                // (still in line: the time starts again; or, when whoever asked is gone and nobody
+                // else waits for it, out of the line: it would hold up the grid asked for now)
                 drop(r);
-                if self.q.lock().unwrap().jobs.iter().any(|j| j.target == target) {
+                let mut q = self.q.lock().unwrap();
+                if let Some(i) = q.jobs.iter().position(|j| j.target == target) {
+                    // (one is the line's own, one is this: others are taken under this lock)
+                    if gone.as_ref().is_some_and(Gone::is) && Arc::strong_count(&waiter) <= 2 {
+                        q.jobs.remove(i);
+                        q.in_flight.remove(&target);
+                        return None;
+                    }
                     deadline = Instant::now() + limit;
                 }
+                drop(q);
                 r = waiter.0.lock().unwrap();
             }
         }
@@ -648,12 +732,14 @@ pub struct ScrubPrepare {
     idle: Box<dyn Fn() -> bool + Send + Sync>,
     run: Mutex<(bool, bool)>,
     done: Mutex<HashMap<PathBuf, String>>,
+    /// clips whose preview could not be made: as it was then, and how often
+    failed: Mutex<HashMap<PathBuf, (String, u32)>>,
     pub stopped: std::sync::atomic::AtomicBool,
 }
 
 impl ScrubPrepare {
     pub fn new(ctx: Arc<dyn Ctx>, frames: Arc<ScrubFrames>, days: usize, idle: impl Fn() -> bool + Send + Sync + 'static) -> Arc<ScrubPrepare> {
-        Arc::new(ScrubPrepare { ctx, frames, days, max: 5000, pause_ms: 50, idle: Box::new(idle), run: Mutex::new((false, false)), done: Mutex::new(HashMap::new()), stopped: Default::default() })
+        Arc::new(ScrubPrepare { ctx, frames, days, max: 5000, pause_ms: 50, idle: Box::new(idle), run: Mutex::new((false, false)), done: Mutex::new(HashMap::new()), failed: Mutex::new(HashMap::new()), stopped: Default::default() })
     }
 
     /// SCRUB_PREPARE_DAYS (2; 0 turns it off; at most 30)
@@ -681,7 +767,8 @@ impl ScrubPrepare {
             days.reverse();
             days.truncate(self.days);
             for f in clips {
-                if !days.contains(&f.day.as_str()) || now - f.mtime_ms < SETTLE_MS {
+                // (either side of now: a car whose clock was ahead leaves file times in the future)
+                if !days.contains(&f.day.as_str()) || (now - f.mtime_ms).abs() < SETTLE_MS {
                     continue;
                 }
                 all.push((v.root.join(&f.rel), format!("{}/{}", f.size, js::num(js::js_round(f.mtime_ms))), f.day.to_string(), f.rel.to_string()));
@@ -714,14 +801,27 @@ impl ScrubPrepare {
             }
             let started = Instant::now();
             let grid = self.frames.get(real, false, false, false);
-            let mut done = self.done.lock().unwrap();
-            done.insert(real.clone(), key.clone());
-            if done.len() > 50_000 {
-                if let Some(k) = done.keys().next().cloned() {
-                    done.remove(&k);
+            // (one that could not be made is tried again after a later scan, a few times)
+            let settled = {
+                let mut failed = self.failed.lock().unwrap();
+                let mut tries = failed.remove(real).filter(|f| f.0 == *key).map_or(0, |f| f.1);
+                if grid.is_none() {
+                    tries += 1;
+                    if tries < TRIES {
+                        failed.insert(real.clone(), (key.clone(), tries));
+                    }
+                }
+                grid.is_some() || tries >= TRIES
+            };
+            if settled {
+                let mut done = self.done.lock().unwrap();
+                done.insert(real.clone(), key.clone());
+                if done.len() > 50_000 {
+                    if let Some(k) = done.keys().next().cloned() {
+                        done.remove(&k);
+                    }
                 }
             }
-            drop(done);
             if grid.is_some() && started.elapsed() > Duration::from_millis(20) {
                 made.fetch_add(1, Ordering::SeqCst);
                 if self.pause_ms > 0 {
@@ -875,6 +975,43 @@ mod tests {
     }
 
     #[test]
+    fn the_previews_folder_deleted_while_the_server_runs_is_made_again() {
+        let dir = testkit::tmp("scrub-deleted");
+        let ffmpeg = crate::thumbnails::fake::ffmpeg(&dir, &dir.join("runs.log"));
+        let frames = ScrubFrames::new(dir.join("scrub"), ffmpeg, None, || 1);
+        for i in 0..2 {
+            let clip = dir.join(format!("2026-10-01_10-0{i}-00-front.mp4"));
+            std::fs::write(&clip, b"not parsed").unwrap();
+            assert!(frames.get(&clip, true, false, true).is_some(), "clip {i}");
+            std::fs::remove_dir_all(dir.join("scrub")).unwrap();
+        }
+    }
+
+    #[test]
+    fn clips_prepared_ahead_whatever_side_of_now_their_time_is_and_tried_again_when_it_failed() {
+        let car = testkit::Car::new("scrub-ahead");
+        let clip = |min: u32, at: SystemTime| {
+            let p = car.root.join(format!("RecentClips/2026-10-01_10-0{min}-00-front.mp4"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"not parsed").unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(at).unwrap();
+            p
+        };
+        let future = clip(0, SystemTime::now() + Duration::from_secs(3 * 3600));
+        clip(1, SystemTime::now());
+        car.scan();
+        let frames = ScrubFrames::new(car.data.join("scrub"), script(&car.data.join("ffmpeg"), "exit 1\n"), None, || 1);
+        let mut ahead = ScrubPrepare::new(car.ctx.clone(), frames, 2, || true);
+        Arc::get_mut(&mut ahead).unwrap().pause_ms = 0;
+        let todo = || ahead.todo().into_iter().map(|c| c.0).collect::<Vec<_>>();
+        for _ in 0..TRIES {
+            assert_eq!(todo(), vec![future.clone()], "the one still being written waits");
+            ahead.pass();
+        }
+        assert!(todo().is_empty(), "a damaged clip is not tried for ever");
+    }
+
+    #[test]
     fn a_wait_in_line_behind_other_grids_is_not_given_up() {
         let dir = testkit::tmp("scrub-wait-in-line");
         let ffmpeg = crate::thumbnails::fake::ffmpeg(&dir, &dir.join("runs.log"));
@@ -897,6 +1034,89 @@ mod tests {
         let began = Instant::now();
         for (i, a) in asks.into_iter().enumerate() {
             assert!(a.join().unwrap().is_some(), "ask {i} after {:?}", began.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_grid_nobody_waits_for_any_more_leaves_the_line() {
+        let dir = testkit::tmp("scrub-gone");
+        let log = dir.join("runs.log");
+        let ffmpeg = script(&dir.join("ffmpeg"), &format!("for a; do last=$a; done\necho run >> '{}'\nsleep 2\necho x > \"$last\"\n", log.display()));
+        let frames = ScrubFrames::new(dir.join("scrub"), ffmpeg, None, || 1);
+        let clip = |i: u32| {
+            let p = dir.join(format!("2026-10-01_10-0{i}-00-front.mp4"));
+            std::fs::write(&p, b"not parsed").unwrap();
+            p
+        };
+        let (first, passed, kept) = (clip(0), clip(1), clip(2));
+        let ask = |c: &Path, gone: &Gone| {
+            let (f, c, gone) = (frames.clone(), c.to_path_buf(), gone.clone());
+            std::thread::spawn(move || asked_by(gone, || f.get(&c, true, false, true)))
+        };
+        let (stays, leaves) = (Gone::default(), Gone::default());
+        let here = leaves.held();
+        let a = ask(&first, &stays);
+        std::thread::sleep(Duration::from_millis(300));
+        let b = ask(&passed, &leaves);
+        // (one clip asked for by two: the one who stays gets it)
+        let (c, d) = (ask(&kept, &leaves), ask(&kept, &stays));
+        drop(here);
+        assert!(b.join().unwrap().is_none(), "the pointer went on");
+        assert!(a.join().unwrap().is_some());
+        assert!(d.join().unwrap().is_some());
+        let _ = c.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2, "the clip passed was never read");
+    }
+
+    #[test]
+    fn a_clip_that_gives_no_grid_is_not_read_again_each_time_it_is_asked_for() {
+        let dir = testkit::tmp("scrub-failed");
+        let log = dir.join("runs.log");
+        let frames = ScrubFrames::new(dir.join("scrub"), script(&dir.join("ffmpeg"), &format!("echo run >> '{}'\nexit 1\n", log.display())), None, || 1);
+        let clip = dir.join("2026-10-01_10-00-00-front.mp4");
+        std::fs::write(&clip, b"not parsed").unwrap();
+        for _ in 0..4 {
+            assert!(frames.get(&clip, true, false, true).is_none());
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    }
+
+    /// An ffmpeg that writes its arguments, one a line, to `log` and a byte to its output.
+    fn arg_logger(dir: &Path, log: &Path) -> String {
+        script(&dir.join("ffmpeg"), &format!("cat > /dev/null\nfor a; do echo \"$a\" >> '{0}'; last=$a; done\necho -- >> '{0}'\necho x > \"$last\"\n", log.display()))
+    }
+
+    #[test]
+    fn every_grid_is_encoded_and_filtered_on_one_thread() {
+        let dir = testkit::tmp("scrub-args");
+        let log = dir.join("args.log");
+        let ffmpeg = arg_logger(&dir, &log);
+        // keyframes every second for a clip the sample table cannot read (the decoder's own way)
+        let ffprobe = script(&dir.join("ffprobe"), "printf '0.0,K__\\n0.5,___\\n1.0,K__\\n'\n");
+        let frames = ScrubFrames::new(dir.join("scrub"), ffmpeg.clone(), Some(ffprobe), || 1);
+        let keyed = dir.join("2026-10-01_10-00-00-front.mp4");
+        testkit::clip(&keyed, 4, &vec![None; 16], 4);
+        let other = dir.join("2026-10-01_10-01-00-front.mp4");
+        std::fs::write(&other, b"not parsed: the probe decides").unwrap();
+        let sparse = dir.join("2026-10-01_10-02-00-front.mp4");
+        testkit::clip(&sparse, 4, &vec![None; 16], 8);
+        for clip in [&keyed, &other, &sparse] {
+            assert!(frames.get(clip, true, false, true).is_some());
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        let runs: Vec<Vec<&str>> = text.split("--\n").filter(|r| !r.is_empty()).map(|r| r.lines().collect()).collect();
+        assert_eq!(runs.len(), 3);
+        assert!(runs[0].contains(&"pipe:0"), "the keyframes piped in: {:?}", runs[0]);
+        assert!(runs[1].windows(4).any(|w| w == ["-skip_frame", "nokey", "-thread_type", "slice"]), "{:?}", runs[1]);
+        assert!(runs[2].contains(&"-skip_loop_filter"), "{:?}", runs[2]);
+        assert!(!runs[0].contains(&"-thread_type") && !runs[2].contains(&"-thread_type"), "every frame decoded: frame threads as before");
+        for run in &runs {
+            let out = run.iter().position(|a| *a == "-vf").unwrap();
+            let after = &run[out + 2..run.len() - 1];
+            assert_eq!(after, &GRID_TAIL[..], "{run:?}");
+            // (the decoder's own count stays before the input)
+            let input = run.iter().position(|a| *a == "-i").unwrap();
+            assert_eq!(run[..input].iter().filter(|a| **a == "-threads").count(), 1, "{run:?}");
         }
     }
 

@@ -294,6 +294,15 @@ fn write_hint(step: &str) -> Option<&'static str> {
     }
 }
 
+/// The hint when a folder vehicle's own folder refuses a new file: whose it is, and who the app is.
+/// (The write test, like the Recycle Bin, writes in that folder itself, not only in TeslaCam.)
+fn folder_hint(root: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let owner = std::fs::metadata(root).map(|m| format!(" belongs to {}:{} and", m.uid(), m.gid())).unwrap_or_default();
+    format!("The vehicle's top folder{owner} does not let the app ({uid}:{gid}) write in it, whoever owns the folders inside. On the server, change the owner of that folder itself (sudo chown {uid}:{gid} and the folder's path there), or mount the TeslaCam folder inside it instead.")
+}
+
 fn step_words(step: &str) -> &'static str {
     WRITE_STEPS.iter().find(|(k, _)| *k == step).map_or("", |(_, w)| w)
 }
@@ -329,7 +338,7 @@ pub fn errno_name(n: i32) -> &'static str {
         libc::ENOENT => "ENOENT",
         libc::ENOTDIR => "ENOTDIR",
         libc::EEXIST => "EEXIST",
-        libc::ENOSPC => "ENOSPC",
+        libc::ENOSPC | libc::EDQUOT => "ENOSPC",
         libc::EIO => "EIO",
         libc::EBUSY => "EBUSY",
         libc::ETXTBSY => "ETXTBSY",
@@ -521,9 +530,13 @@ pub struct ShareState {
     pub readable: bool,
     pub writable: Option<bool>,
     pub read_only: bool,
+    /// not writable only because the disk or share is full: deleting still works
+    pub full: bool,
     pub rename_overwrite: Option<bool>,
     pub total_bytes: Option<u64>,
     pub free_bytes: Option<u64>,
+    /// the device number of the file system (two folders on one have the same)
+    pub dev: Option<u64>,
     pub last_error: Option<String>,
     pub hint: Option<String>,
     pub warning: Option<String>,
@@ -547,6 +560,21 @@ pub enum ShareEvent {
 }
 
 pub type Events = Box<dyn Fn(&str, ShareEvent) + Send + Sync>;
+
+fn is_smb_mount(m: &Mount) -> bool {
+    m.fs_type == "cifs" || m.fs_type == "smb3"
+}
+
+/// Whether two share names are the same one (the kernel may write the slashes and the case differently).
+fn same_share(a: &str, b: &str) -> bool {
+    let plain = |s: &str| s.to_lowercase().split(['/', '\\']).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
+    plain(a) == plain(b)
+}
+
+/// Whether a failed write step says the disk is full (or the account's quota used up).
+fn says_full(error: &str) -> bool {
+    error.starts_with("ENOSPC") || [libc::ENOSPC, libc::EDQUOT].iter().any(|n| error.contains(&format!("(os error {n})")))
+}
 
 pub struct Share {
     pub id: String,
@@ -645,10 +673,19 @@ impl Share {
 
     pub fn ensure(&self, force_write_check: bool) -> Value {
         let _w = self.work.lock().unwrap();
+        if self.stopped.load(Ordering::SeqCst) {
+            return self.status();
+        }
         let mut force = force_write_check;
         let mount = self.current_mount();
         if self.smb_mode() {
-            let is_smb = mount.as_ref().is_some_and(|m| m.fs_type == "cifs" || m.fs_type == "smb3");
+            let other = self.another_share(mount.as_ref());
+            if let Some(source) = &other {
+                // (left from before the vehicle's share was changed: never taken for this one)
+                self.log(Level::Warn, &format!("{source} is still mounted at {}, which is not this vehicle's share; unmounting it.", self.root.display()));
+                self.unmount(true);
+            }
+            let is_smb = other.is_none() && mount.as_ref().is_some_and(is_smb_mount);
             if !is_smb && now() >= self.inner.lock().unwrap().next_mount_at {
                 let ok = self.mount();
                 force = force || ok;
@@ -682,8 +719,19 @@ impl Share {
         self.status()
     }
 
+    /// What is mounted at the folder when it is an SMB share, not this vehicle's and not mounted
+    /// by this server process (what it mounted itself is its own, however the kernel names it).
+    fn another_share(&self, mount: Option<&Mount>) -> Option<String> {
+        let m = mount.filter(|m| is_smb_mount(m))?;
+        let mine = self.smb.as_ref()?.get("share")?.as_str()?;
+        (!self.inner.lock().unwrap().mounted_by_us && !same_share(&m.source, mine)).then(|| m.source.clone())
+    }
+
     pub fn reconnect(&self) -> Value {
         let _w = self.work.lock().unwrap();
+        if self.stopped.load(Ordering::SeqCst) {
+            return self.status();
+        }
         {
             let mut i = self.inner.lock().unwrap();
             i.next_mount_at = 0.0;
@@ -698,6 +746,9 @@ impl Share {
     }
 
     fn mount(&self) -> bool {
+        if self.stopped.load(Ordering::SeqCst) {
+            return false;
+        }
         let smb = self.smb.clone().unwrap_or(Value::Null);
         let s = |k: &str| smb.get(k).map(super::js::string).unwrap_or_else(|| "undefined".into());
         self.log(Level::Info, &format!("Mounting {} at {} (SMB {}, {}, user {})", s("share"), self.root.display(), s("version"),
@@ -766,6 +817,17 @@ impl Share {
             i.st.checked_at = Some(now());
             i.st.warning = None;
         }
+        if let Some(source) = self.another_share(mount.as_ref()) {
+            // (it could not be unmounted: nothing is read, moved or deleted on it)
+            {
+                let mut i = self.inner.lock().unwrap();
+                i.st.readable = false;
+                i.st.writable = None;
+            }
+            self.fail(&format!("{source} is still mounted at {}, not this vehicle's share.", self.root.display()), Some("It is tried again by itself. If this stays, restart the container.".into()));
+            self.update_healthy();
+            return;
+        }
         let root = self.root.clone();
         let listed = with_timeout_one(&self.probe(), FS_TIMEOUT, "Listing the share", move || std::fs::read_dir(&root).map(drop));
         let local = !self.smb_mode();
@@ -800,20 +862,27 @@ impl Share {
             return;
         }
         let root = self.root.clone();
-        let space = with_timeout_one(&self.probe(), FS_TIMEOUT, "Reading free space", move || disk_space(&root));
+        let space = with_timeout_one(&self.probe(), FS_TIMEOUT, "Reading free space", move || {
+            use std::os::unix::fs::MetadataExt;
+            let space = disk_space(&root)?;
+            Ok((space, std::fs::metadata(&root).ok().map(|m| m.dev())))
+        });
         let due = {
             let mut i = self.inner.lock().unwrap();
             match space {
-                Ok((free, total)) => {
+                Ok(((free, total), dev)) => {
                     i.st.total_bytes = Some(total);
                     i.st.free_bytes = Some(free);
+                    i.st.dev = dev;
                 }
                 Err(_) => {
                     i.st.total_bytes = None;
                     i.st.free_bytes = None;
+                    i.st.dev = None;
                 }
             }
-            force_write_check || i.st.writable.is_none() || now() - i.st.write_checked_at.unwrap_or(0.0) > WRITE_CHECK_INTERVAL_MS
+            // (a full one is tried at every check: writable again soon after something was deleted)
+            force_write_check || i.st.full || i.st.writable.is_none() || now() - i.st.write_checked_at.unwrap_or(0.0) > WRITE_CHECK_INTERVAL_MS
         };
         if due {
             self.write_check();
@@ -848,6 +917,7 @@ impl Share {
                 let was = i.st.writable;
                 i.st.writable = Some(true);
                 i.st.read_only = false;
+                i.st.full = false;
                 was
             };
             if was == Some(false) {
@@ -863,12 +933,21 @@ impl Share {
             self.read_only(&format!("{} is on a read-only file system", self.root.display()));
             return;
         }
+        let full = says_full(r.error.as_deref().unwrap_or(""));
         {
             let mut i = self.inner.lock().unwrap();
             i.st.writable = Some(false);
             i.st.read_only = false;
+            i.st.full = full;
         }
-        self.fail(&format!("Share is not writable: {} failed ({})", r.step.unwrap_or_default(), r.error.unwrap_or_default()), r.hint);
+        if full {
+            // (always the same words, so a check every 30 s logs it once)
+            self.fail("Share is not writable: the disk or share is full", Some("Empty the Recycle Bin, or free some space on it.".into()));
+            return;
+        }
+        // (a folder vehicle: no NAS account to speak of)
+        let hint = if self.smb.is_none() && r.hint.is_some() && r.step.as_deref() == Some(step_words("write")) { Some(folder_hint(&self.root)) } else { r.hint };
+        self.fail(&format!("Share is not writable: {} failed ({})", r.step.unwrap_or_default(), r.error.unwrap_or_default()), hint);
     }
 
     fn read_only(&self, why: &str) {
@@ -876,6 +955,7 @@ impl Share {
             let mut i = self.inner.lock().unwrap();
             let was = i.st.read_only;
             i.st.read_only = true;
+            i.st.full = false;
             i.st.writable = Some(false);
             i.st.last_error = None;
             i.st.hint = None;
@@ -912,10 +992,23 @@ impl Share {
         i.st.healthy && i.st.writable == Some(true)
     }
 
+    /// Whether files can be deleted here: writable, or not writable only because it is full
+    /// (deleting needs no free space, and is what makes some).
+    pub fn can_delete(&self) -> bool {
+        let i = self.inner.lock().unwrap();
+        i.st.healthy && (i.st.writable == Some(true) || (i.st.full && !i.st.read_only))
+    }
+
+    /// (tests) The state as a check would leave it.
+    #[cfg(test)]
+    pub(crate) fn set_state(&self, f: impl FnOnce(&mut ShareState)) {
+        f(&mut self.inner.lock().unwrap().st);
+    }
+
     /// share.status(): the state with `network`.
     pub fn status(&self) -> Value {
         let st = self.state();
-        json!({
+        let mut out = json!({
             "mode": if self.smb_mode() { "smb" } else { "local" },
             "share": self.smb.as_ref().and_then(|s| s.get("share")).filter(|s| s.as_str().is_some_and(|x| !x.is_empty())),
             "path": self.root.to_string_lossy(), "healthy": st.healthy, "mounted": st.mounted, "fsType": st.fs_type, "source": st.source,
@@ -923,15 +1016,38 @@ impl Share {
             "totalBytes": st.total_bytes, "freeBytes": st.free_bytes, "lastError": st.last_error, "hint": st.hint, "warning": st.warning,
             "checkedAt": ms_or_null(st.checked_at), "writeCheckedAt": ms_or_null(st.write_checked_at), "mountedAt": ms_or_null(st.mounted_at),
             "network": st.fs_type.as_deref().is_some_and(|t| NETWORK_FS.contains(&t))
-        })
+        });
+        // (not writable only because it is full: no matter of permissions)
+        if st.full {
+            out["full"] = json!(true);
+        }
+        out
     }
 
     pub fn stop(&self) {
-        self.stopped.store(true, Ordering::Relaxed);
-        if self.inner.lock().unwrap().mounted_by_us {
-            self.unmount(false);
-        }
+        self.stopped.store(true, Ordering::SeqCst);
         if self.smb_mode() {
+            // (a mount or check under way ends first, for a few seconds at most; none starts now)
+            let mut held = None;
+            for _ in 0..100 {
+                match self.work.try_lock() {
+                    Ok(g) => held = Some(g),
+                    Err(std::sync::TryLockError::Poisoned(e)) => held = Some(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => {}
+                }
+                if held.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // whatever share is mounted there goes, also one mounted before this process started,
+            // and one with files open (lazily): the vehicle's next share is never taken for it
+            for lazy in [false, true] {
+                if !self.current_mount().as_ref().is_some_and(is_smb_mount) {
+                    break;
+                }
+                self.unmount(lazy);
+            }
             if let Some(m) = &self.mounter {
                 m.forget(&self.id);
             }
@@ -989,6 +1105,150 @@ mod tests {
         assert_eq!(mount_holding(&on, "relative/x"), None);
     }
 
+    /// A NAS mounter that keeps its mounts in a mount table file; `busy`: a plain umount fails
+    /// (files open), a lazy one works; `stuck`: both fail.
+    struct FakeNas {
+        dir: PathBuf,
+        busy: AtomicBool,
+        stuck: AtomicBool,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeNas {
+        fn new(name: &str) -> Arc<FakeNas> {
+            let dir = std::env::temp_dir().join(format!("lean-share-nas-{name}-{}-{}", std::process::id(), crate::footage::random_hex(3)));
+            std::fs::create_dir_all(dir.join("footage")).unwrap();
+            std::fs::write(dir.join("mountinfo"), "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+            Arc::new(FakeNas { dir, busy: AtomicBool::new(false), stuck: AtomicBool::new(false), calls: Mutex::new(Vec::new()) })
+        }
+        fn put(&self, id: &str, source: &str) {
+            let at = self.target(id);
+            std::fs::create_dir_all(&at).unwrap();
+            let t = std::fs::read_to_string(self.dir.join("mountinfo")).unwrap();
+            std::fs::write(self.dir.join("mountinfo"), format!("{t}40 1 0:50 / {} rw - cifs {source} rw\n", at.display())).unwrap();
+        }
+        fn core(self: &Arc<Self>) -> Arc<dyn Ctx> {
+            let core = super::super::ctx::LocalCore::memory();
+            core.set_mounter(self.clone());
+            Arc::new(core)
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Mounter for FakeNas {
+        fn mount(&self, id: &str, smb: &Value) -> MountResult {
+            let share = smb["share"].as_str().unwrap();
+            self.calls.lock().unwrap().push(format!("mount {share}"));
+            if self.stuck.load(Ordering::SeqCst) {
+                return MountResult { code: 32, output: "mount error(16): Device or resource busy".into(), ..Default::default() };
+            }
+            self.put(id, share);
+            MountResult::default()
+        }
+        fn unmount(&self, id: &str, lazy: bool) -> MountResult {
+            self.calls.lock().unwrap().push(if lazy { "umount -l".into() } else { "umount".into() });
+            if self.stuck.load(Ordering::SeqCst) || (self.busy.load(Ordering::SeqCst) && !lazy) {
+                return MountResult { code: 32, output: "target is busy.".into(), ..Default::default() };
+            }
+            let at = format!(" {} rw ", self.target(id).display());
+            let t = std::fs::read_to_string(self.dir.join("mountinfo")).unwrap();
+            let mut lines: Vec<&str> = t.lines().collect();
+            if let Some(i) = lines.iter().rposition(|l| l.contains(&at)) {
+                lines.remove(i);
+            }
+            std::fs::write(self.dir.join("mountinfo"), format!("{}\n", lines.join("\n"))).unwrap();
+            MountResult::default()
+        }
+        fn forget(&self, _id: &str) {}
+        fn target(&self, id: &str) -> PathBuf {
+            self.dir.join("footage").join(id)
+        }
+    }
+
+    fn nas_share(nas: &Arc<FakeNas>, share: &str) -> Arc<Share> {
+        Share::new("car", nas.target("car"), Some(json!({ "type": "smb", "share": share, "username": "u", "version": "3.1.1" })), nas.core(), nas.dir.join("mountinfo"), Box::new(|_, _| {}))
+    }
+
+    #[test]
+    fn an_edited_share_is_never_read_on_the_nas_mounted_before() {
+        use crate::footage::vehicles::{Options, Vehicles};
+        let nas = FakeNas::new("edit");
+        let footage = nas.dir.join("footage");
+        let v = Vehicles::new(nas.core(), Options { footage_root: footage.clone(), folder_roots: vec![footage], protected_dirs: vec![], mountinfo: nas.dir.join("mountinfo"), default_tz: None });
+        let healthy = || {
+            for _ in 0..400 {
+                if let Some(st) = v.share("car").map(|s| s.state()).filter(|s| s.healthy) {
+                    return st.source.unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("not healthy: {:?}", v.share("car").map(|s| s.state()));
+        };
+        let source = |share: &str, password: &str| json!({ "source": { "type": "smb", "share": share, "username": "u", "password": password } });
+        let mut car = source("//nasA/TeslaCam", "one");
+        car["name"] = json!("Car");
+        v.add(&car).unwrap();
+        assert_eq!(healthy(), "//nasA/TeslaCam");
+        // a clip plays: the plain umount is refused
+        nas.busy.store(true, Ordering::SeqCst);
+        v.update("car", &source("//nasB/TeslaCam", "one")).unwrap();
+        assert_eq!(healthy(), "//nasB/TeslaCam", "the first share read after the edit is the new one");
+        assert_eq!(nas.calls(), ["mount //nasA/TeslaCam", "umount", "umount -l", "mount //nasB/TeslaCam"]);
+        // another password alone: mounted again with it
+        v.update("car", &source("//nasB/TeslaCam", "two")).unwrap();
+        assert_eq!(healthy(), "//nasB/TeslaCam");
+        assert_eq!(nas.calls()[4..], ["umount", "umount -l", "mount //nasB/TeslaCam"]);
+        v.stop_all();
+        let _ = std::fs::remove_dir_all(&nas.dir);
+    }
+
+    #[test]
+    fn a_share_found_mounted_is_kept_when_it_is_this_vehicle_s_and_unmounted_when_it_is_not() {
+        // (the server process restarted: the mounts stayed)
+        let nas = FakeNas::new("found");
+        nas.put("car", "//nasA/TeslaCam");
+        let own = nas_share(&nas, "//NASA/TeslaCam").ensure(true);
+        assert_eq!((own["healthy"].as_bool(), nas.calls().len()), (Some(true), 0), "the same share: not mounted again");
+        let other = nas_share(&nas, "//nasB/TeslaCam").ensure(true);
+        assert_eq!((other["healthy"].as_bool(), other["source"].as_str()), (Some(true), Some("//nasB/TeslaCam")));
+        assert_eq!(nas.calls(), ["umount -l", "mount //nasB/TeslaCam"]);
+        // one that cannot be unmounted is never healthy, and nothing is deleted on it
+        nas.stuck.store(true, Ordering::SeqCst);
+        let s = nas_share(&nas, "//nasC/TeslaCam");
+        let st = s.ensure(true);
+        assert_eq!((st["healthy"].as_bool(), s.is_writable(), s.can_delete()), (Some(false), false, false));
+        assert!(st["lastError"].as_str().is_some_and(|e| e.contains("//nasB/TeslaCam is still mounted")), "{st}");
+        // stopping unmounts it although this process did not mount it
+        nas.stuck.store(false, Ordering::SeqCst);
+        s.stop();
+        assert!(!std::fs::read_to_string(nas.dir.join("mountinfo")).unwrap().contains("cifs"));
+        let _ = std::fs::remove_dir_all(&nas.dir);
+    }
+
+    #[test]
+    fn a_full_disk_is_told_from_a_share_that_cannot_be_written() {
+        assert!(says_full("ENOSPC: no space left on device, open '/x'"));
+        assert!(says_full(&std::io::Error::from_raw_os_error(libc::ENOSPC).to_string()));
+        assert!(says_full(&std::io::Error::from_raw_os_error(libc::EDQUOT).to_string()));
+        assert!(!says_full("EACCES: permission denied, open '/x'"));
+        let nas = FakeNas::new("full");
+        let s = Share::new("car", nas.dir.clone(), None, nas.core(), nas.dir.join("mountinfo"), Box::new(|_, _| {}));
+        let set = |read_only: bool, full: bool, healthy: bool| {
+            s.set_state(|st| (st.healthy, st.writable, st.read_only, st.full) = (healthy, Some(false), read_only, full));
+            (s.is_writable(), s.can_delete())
+        };
+        assert_eq!(set(false, true, true), (false, true), "full: deleting works");
+        assert_eq!(s.status()["full"], true);
+        assert_eq!(set(false, false, true), (false, false));
+        assert_eq!(set(true, true, true), (false, false));
+        assert_eq!(set(false, true, false), (false, false));
+        assert_eq!(s.ensure(false)["writable"], true, "a full share is tried again at the next check");
+        assert!(s.status().get("full").is_none(), "only said while it is full");
+        let _ = std::fs::remove_dir_all(&nas.dir);
+    }
+
     #[test]
     fn mount_table() {
         let m = find_mount(INFO, "/mnt/nas share").unwrap();
@@ -1021,6 +1281,30 @@ mod tests {
         assert_eq!(r.step.as_deref(), Some("writing a file"));
         assert!(r.error.unwrap().starts_with("ENOENT: no such file or directory, open"));
         assert_eq!(r.hint, None);
+    }
+
+    #[test]
+    fn a_folder_vehicle_whose_top_folder_is_not_the_app_s_says_so() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = std::env::temp_dir().join(format!("lean-share-top-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let root = d.join("car");
+        std::fs::create_dir_all(root.join("TeslaCam")).unwrap();
+        std::fs::write(d.join("mountinfo"), "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+        let m = std::fs::metadata(&root).unwrap();
+        assert!(folder_hint(&root).contains(&format!("belongs to {}:{} and", m.uid(), m.gid())));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // (permissions do not stop root)
+        if unsafe { libc::geteuid() } != 0 {
+            let share = Share::new("car", root.clone(), None, Arc::new(crate::footage::ctx::LocalCore::memory()), d.join("mountinfo"), Box::new(|_, _| {}));
+            share.ensure(true);
+            let st = share.state();
+            assert_eq!(st.writable, Some(false));
+            let hint = st.hint.unwrap_or_default();
+            assert!(hint.contains("top folder") && !hint.contains("NAS"), "{hint}");
+        }
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

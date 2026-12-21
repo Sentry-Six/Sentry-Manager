@@ -4,6 +4,8 @@
  * Includes changelog display with version comparison
  */
 
+import { escapeHtml } from '../lib/utils.js';
+
 // DOM helper
 const $ = id => document.getElementById(id);
 
@@ -84,21 +86,22 @@ function renderChangelog(entries) {
     const typeIcons = {
         feature: '✦',
         improvement: '↑',
-        fix: '✓'
+        fix: '✓',
+        security: '🔒'
     };
     
     return entries.map(entry => `
         <div class="changelog-version">
             <div class="changelog-version-header">
-                <span class="changelog-version-tag">v${entry.version}</span>
-                <span class="changelog-version-date">${formatDate(entry.date)}</span>
+                <span class="changelog-version-tag">v${escapeHtml(entry.version)}</span>
+                <span class="changelog-version-date">${escapeHtml(formatDate(entry.date))}</span>
             </div>
-            <div class="changelog-version-title">${entry.title}</div>
+            <div class="changelog-version-title">${escapeHtml(entry.title)}</div>
             <div class="changelog-changes">
                 ${entry.changes.map(change => `
                     <div class="changelog-item">
-                        <span class="changelog-item-type ${change.type}">${typeIcons[change.type] || '•'}</span>
-                        <span>${change.description}</span>
+                        <span class="changelog-item-type ${escapeHtml(change.type)}">${typeIcons[change.type] || '•'}</span>
+                        <span>${escapeHtml(change.description)}</span>
                     </div>
                 `).join('')}
             </div>

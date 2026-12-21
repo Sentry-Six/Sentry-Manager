@@ -12,12 +12,16 @@ use std::sync::Arc;
 
 pub const CLIP_S: f64 = 60.0;
 pub const DEFAULT_GAP_S: f64 = 300.0;
+const CLOCK_BACK_S: f64 = super::clock_back::HOUR;
 
 /// One minute of the car's own recording.
 #[derive(Debug, Clone, Copy)]
 pub struct Clip<'a> {
     pub key: &'a str,
+    /// its name's time, as if UTC
     pub t: f64,
+    /// the same on a clock that never goes back: an hour more for each repeated hour before it
+    pub run: f64,
     pub day: &'a str,
     pub rel: &'a str,
     pub front: bool,
@@ -25,10 +29,11 @@ pub struct Clip<'a> {
     pub rec_day: &'a str,
 }
 
-/// clipsOf: one per minute, oldest first, events left out.
-pub fn clips_of(recordings: &[Recording]) -> Vec<Clip<'_>> {
+/// clipsOf: one per minute, oldest first, events left out. `later`: the clips recorded after the
+/// clocks went back on their day (clock_back::later); they come after those from before it.
+pub fn clips_of<'a>(recordings: &'a [Recording], later: &HashSet<String>) -> Vec<Clip<'a>> {
     let mut out: Vec<Clip> = Vec::new();
-    let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut at: std::collections::HashMap<(&str, bool), usize> = std::collections::HashMap::new();
     for rec in recordings {
         if rec.event_id.is_some() || rec.typ == "SentryClips" || rec.typ == "SavedClips" {
             continue;
@@ -38,10 +43,13 @@ pub fn clips_of(recordings: &[Recording]) -> Vec<Clip<'_>> {
             let Some(i) = js::stamp_at(name) else { continue };
             let key = &name[i..i + 19];
             let front = name.len() >= 10 && name.as_bytes()[name.len() - 10..].eq_ignore_ascii_case(b"-front.mp4");
-            match at.get(key) {
+            let t = js::stamp_seconds(key);
+            let again = later.contains(rel);
+            match at.get(&(key, again)) {
                 None => {
-                    at.insert(key, out.len());
-                    out.push(Clip { key, t: js::stamp_seconds(key), day: &key[..10], rel, front, rec_id: &rec.id, rec_day: &rec.day });
+                    at.insert((key, again), out.len());
+                    // (an hour on for now; the running clock is set once they are in order)
+                    out.push(Clip { key, t, run: if again { t + CLOCK_BACK_S } else { t }, day: &key[..10], rel, front, rec_id: &rec.id, rec_day: &rec.day });
                 }
                 Some(&j) if front && !out[j].front => {
                     let c = &mut out[j];
@@ -54,16 +62,33 @@ pub fn clips_of(recordings: &[Recording]) -> Vec<Clip<'_>> {
             }
         }
     }
-    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap());
+    if later.is_empty() {
+        out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap());
+        return out;
+    }
+    out.sort_by(|a, b| a.day.cmp(b.day).then_with(|| (a.run > a.t).cmp(&(b.run > b.t))).then_with(|| a.t.partial_cmp(&b.t).unwrap()));
+    let (mut on, mut changed) = (0.0, "");
+    for c in out.iter_mut() {
+        if c.run > c.t && changed != c.day {
+            on += CLOCK_BACK_S;
+            changed = c.day;
+        }
+        c.run = c.t + on;
+    }
     out
 }
 
-/// When a clip had driving in it: [from, to] wall seconds, or None when it stood still.
+/// The numbers of a clip without driving in it.
+pub fn still() -> Stats {
+    Stats { n: 0, d: 0.0, m: 0, v: 0.0, f: -1, l: -1, a: None, z: None, b: 0, t: 0 }
+}
+
+/// When a clip had driving in it: [from, to] seconds of the running clock, or None when it stood still.
 pub fn activity_of(c: &Clip, s: Option<&Stats>) -> Option<(f64, f64)> {
     match s {
-        None => Some((c.t, c.t + CLIP_S)),
+        None => Some((c.run, c.run + CLIP_S)),
         Some(s) if s.m == 0 || s.f < 0 => None,
-        Some(s) => Some((c.t + s.f as f64, c.t + s.l as f64 + 1.0)),
+        Some(s) => Some((c.run + s.f as f64, c.run + s.l as f64 + 1.0)),
     }
 }
 
@@ -76,9 +101,14 @@ pub struct Drive<'a> {
 /// group: drives newest first, `limit` of them, `before` a clip key; (drives, more)
 pub fn group<'a>(clips: &[Clip<'a>], stats_for: &mut dyn FnMut(&Clip) -> Option<Stats>, gap_s: f64, limit: usize, before: Option<&str>) -> (Vec<Drive<'a>>, bool) {
     let mut i = clips.len() as i64 - 1;
-    if let Some((_, t)) = before.and_then(js::stamp_in) {
-        while i >= 0 && clips[i as usize].t >= t {
-            i -= 1;
+    if let Some((key, t)) = before.and_then(js::stamp_in) {
+        // (from its clip: the repeated hour has later ones under earlier names)
+        if let Some(at) = clips.iter().rposition(|c| c.key == key) {
+            i = at as i64 - 1;
+        } else {
+            while i >= 0 && clips[i as usize].t >= t {
+                i -= 1;
+            }
         }
     }
     let mut found: Vec<(usize, usize, f64, f64)> = Vec::new();
@@ -176,15 +206,18 @@ pub fn describe(d: &Drive, stats_of: &dyn Fn(&Clip) -> Option<Stats>, label: &La
             z = s.z;
         }
     }
-    let start = d.clips.iter().find(|c| c.t + CLIP_S > d.from).unwrap_or(first);
-    let second = js::js_round(d.from - start.t).max(0.0);
+    let start = d.clips.iter().find(|c| c.run + CLIP_S > d.from).unwrap_or(first);
+    let second = js::js_round(d.from - start.run).max(0.0);
+    // (its times as the car's clock showed them)
+    let last = &d.clips[d.clips.len() - 1];
+    let (from, to) = (d.from - (start.run - start.t), d.to - (last.run - last.t));
     let recs: HashSet<&str> = d.clips.iter().map(|c| c.rec_id).filter(|s| !s.is_empty()).collect();
     let r = read > 0;
     let mut m = Map::new();
     m.insert("id".into(), json!(first.key));
-    m.insert("date".into(), json!(js::wall(d.from)[..10]));
-    m.insert("start".into(), json!(js::wall(d.from)));
-    m.insert("end".into(), json!(js::wall(d.to)));
+    m.insert("date".into(), json!(js::wall(from)[..10]));
+    m.insert("start".into(), json!(js::wall(from)));
+    m.insert("end".into(), json!(js::wall(to)));
     m.insert("seconds".into(), num(js::js_round(d.to - d.from).max(0.0)));
     m.insert("clips".into(), json!(d.clips.len()));
     m.insert("recordings".into(), json!(recs.len()));
@@ -231,7 +264,7 @@ mod tests {
     fn back_to_back_is_one_drive_a_gap_starts_the_next() {
         let d = "2026-03-01";
         let r = recs(&[("RecentClips", &stamp(d, 8, 0)), ("RecentClips", &stamp(d, 8, 1)), ("RecentClips", &stamp(d, 8, 2)), ("RecentClips", &stamp(d, 8, 9)), ("RecentClips", &stamp(d, 8, 10))]);
-        let clips = clips_of(&r);
+        let clips = clips_of(&r, &HashSet::new());
         assert_eq!(clips.len(), 5);
         let (drives, more) = group(&clips, &mut |_| None, DEFAULT_GAP_S, 50, None);
         assert!(!more);
@@ -244,7 +277,7 @@ mod tests {
         assert_eq!((second["start"].clone(), second["end"].clone(), second["clips"].clone()), (json!("2026-03-01 08:00:00"), json!("2026-03-01 08:03:00"), json!(3)));
         // a gap of exactly the limit does not split (08:03 end to 08:08 start is 5 min)
         let r = recs(&[("RecentClips", &stamp(d, 8, 0)), ("RecentClips", &stamp(d, 8, 6))]);
-        assert_eq!(group(&clips_of(&r), &mut |_| None, DEFAULT_GAP_S, 50, None).0.len(), 1);
+        assert_eq!(group(&clips_of(&r, &HashSet::new()), &mut |_| None, DEFAULT_GAP_S, 50, None).0.len(), 1);
     }
 
     #[test]
@@ -257,7 +290,7 @@ mod tests {
             files.push(FileEntry { identity: None, rel: rel.into(), size: 10, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: d.into(), camera: c.camera, event_id: c.event_id });
         }
         let recs = crate::inventory::build_recordings(&std::sync::Arc::new(crate::scanner::FileList::from(files)), "v1");
-        let clips = clips_of(&recs);
+        let clips = clips_of(&recs, &HashSet::new());
         let got: Vec<(&str, f64, bool, &str)> = clips.iter().map(|c| (c.key, c.t, c.front, c.rel.rsplit('/').next().unwrap())).collect();
         let t = |m: i64| js::utc_seconds(2026, 3, 1, 8, m, 0);
         assert_eq!(got, [("2026-03-01_08-00-00", t(0), false, "2026-03-01_08-00-00-left_repeater.mp4"), ("2026-03-01_08-01-00", t(1), true, "2026-03-01_08-01-00-front.mp4"), ("2026-03-01_08-02-00", t(2), true, "2026-03-01_08-02-00-FRONT.mp4")]);
@@ -265,10 +298,40 @@ mod tests {
     }
 
     #[test]
+    fn the_hour_repeated_when_the_clocks_go_back_is_two_drives_not_one_mixed() {
+        use crate::viewer::clock_back::{self, tests::{clip, SUMMER, WINTER}};
+        let of = |h: &str, m: u32, s: u32, lag: f64| clip("RecentClips", &format!("2026-11-01_{h}-{m:02}-{s:02}"), lag);
+        // 01:50 to 01:59 in summer time and on into the second 01:00; then 01:50 again to 02:01
+        let mut files: Vec<FileEntry> = (50..60).map(|m| of("01", m, 0, SUMMER)).collect();
+        files.extend((0..3).map(|m| of("01", m, 0, WINTER)));
+        files.extend((50..60).map(|m| of("01", m, 30, WINTER)));
+        files.extend((0..2).map(|m| of("02", m, 30, WINTER)));
+        files.push(clip("RecentClips", "2026-11-02_08-00-00", WINTER));
+        files.sort_by(|a, b| a.rel.as_str().cmp(b.rel.as_str()));
+        let list = std::sync::Arc::new(crate::scanner::FileList::from(files));
+        let recs = crate::inventory::build_recordings(&list, "v1");
+        let clips = clips_of(&recs, &clock_back::later(&list, "America/New_York"));
+        assert_eq!(clips.len(), 26, "no clip is dropped");
+        let (drives, more) = group(&clips, &mut |_| None, DEFAULT_GAP_S, 50, None);
+        assert!(!more);
+        let got: Vec<Value> = drives.iter().map(|d| describe(d, &|_| None, &no_label)).map(|m| json!([m["start"], m["end"], m["seconds"], m["clips"]])).collect();
+        assert_eq!(got, [
+            json!(["2026-11-02 08:00:00", "2026-11-02 08:01:00", 60, 1]),
+            json!(["2026-11-01 01:50:30", "2026-11-01 02:02:30", 720, 12]),
+            json!(["2026-11-01 01:50:00", "2026-11-01 01:03:00", 780, 13]),
+        ]);
+        // a page at a time: each drive once
+        let (page, more) = group(&clips, &mut |_| None, DEFAULT_GAP_S, 2, None);
+        assert!(more);
+        let (rest, more) = group(&clips, &mut |_| None, DEFAULT_GAP_S, 2, Some(page[1].clips[0].key));
+        assert_eq!((rest.len(), rest[0].clips.len(), more), (1, 13, false));
+    }
+
+    #[test]
     fn events_are_not_drives() {
         let d = "2026-03-01";
         let r = recs(&[("RecentClips", &stamp(d, 8, 0)), ("SentryClips/2026-03-01_08-30-00", &stamp(d, 8, 29)), ("RecentClips", &stamp(d, 9, 0))]);
-        let clips = clips_of(&r);
+        let clips = clips_of(&r, &HashSet::new());
         assert_eq!(clips.len(), 2);
         assert_eq!(group(&clips, &mut |_| None, DEFAULT_GAP_S, 50, None).0.len(), 2);
     }
@@ -277,7 +340,7 @@ mod tests {
     fn standing_still_is_not_driving() {
         let d = "2026-03-01";
         let r = recs(&[("RecentClips", &stamp(d, 8, 0)), ("RecentClips", &stamp(d, 8, 1)), ("RecentClips", &stamp(d, 8, 2))]);
-        let clips = clips_of(&r);
+        let clips = clips_of(&r, &HashSet::new());
         let st = |c: &Clip| -> Option<Stats> {
             Some(match &c.key[11..16] {
                 "08-00" => Stats { n: 60, d: 300.0, m: 30, v: 15.0, f: 30, l: 59, a: Some((1.0, 2.0)), z: Some((1.1, 2.1)), b: 1, t: 0 },
@@ -299,7 +362,7 @@ mod tests {
     fn a_page_at_a_time() {
         let d = "2026-03-01";
         let r = recs(&[("RecentClips", &stamp(d, 8, 0)), ("RecentClips", &stamp(d, 9, 0)), ("RecentClips", &stamp(d, 10, 0))]);
-        let clips = clips_of(&r);
+        let clips = clips_of(&r, &HashSet::new());
         let (page, more) = group(&clips, &mut |_| None, DEFAULT_GAP_S, 2, None);
         assert_eq!((page.len(), more), (2, true));
         let next = &page[1].clips[0].key;

@@ -129,7 +129,8 @@ pub fn holds(s: &Server, abs: &str) -> bool {
         can.usb.fresh(&v.id);
     }
     let status = can.usb.get(&v.id).and_then(|st| crate::arrival::holds::TransferStatus::parse(&st.raw_json));
-    crate::arrival::holds::holds(status.as_ref(), crate::scanner::now_ms(), abs)
+    // (a share that is down is not asked when the file changed: held until it is back)
+    crate::arrival::holds::holds(status.as_ref(), crate::scanner::now_ms(), abs, || !healthy(&v.id) || crate::arrival::holds::changed_lately(abs))
 }
 
 /// can.usb.fresh(vid) for a vehicle whose real folder did not answer in time: looked at for 2 s
@@ -163,7 +164,8 @@ fn unknown_holds<'a>(
         if healthy(vid) {
             fresh(vid);
         }
-        held |= status(vid).is_some_and(|t| crate::arrival::holds::holds(Some(&t), now_ms, abs));
+        // (its folder has not answered: held, without asking the share when the file changed)
+        held |= status(vid).is_some_and(|t| crate::arrival::holds::holds(Some(&t), now_ms, abs, || true));
     }
     held
 }

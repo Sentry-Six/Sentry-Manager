@@ -11,7 +11,7 @@
     "status": 200,
     "headers": {
       "content-type": "text/csv; charset=utf-8",
-      "content-disposition": "attachment; filename=\"sentry-six-manager-stats-24h.csv\"",
+      "content-disposition": "attachment; filename=\"sentry-manager-stats-24h.csv\"",
       "cache-control": "no-store",
       "x-content-type-options": "nosniff"
     },

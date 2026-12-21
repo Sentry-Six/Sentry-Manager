@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 test('an expired session preserves the current Sentry Six route through sign-in', async (t) => {
-  const { api } = await import('../../examples/ui-packs/sentry-six/web/s6/core.js');
+  const { api } = await import('../../examples/ui-packs/sentry/web/s6/core.js');
   const location = { pathname: '/', search: '?display=compact', hash: '#/settings/system', href: '' };
   const original = Object.getOwnPropertyDescriptor(globalThis, 'location');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: location });

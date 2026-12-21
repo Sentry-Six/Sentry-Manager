@@ -58,7 +58,7 @@ function tiles(s, hist, showAll) {
       `<div class="big">${pct(cpu.usage)}<small>busy</small></div>${spark(day ? day.cpu : s.sparks?.cpu)}
       ${per.length > 1 ? `<div class="cores" style="--cols:${cols}" aria-label="Each core">${per.map((c, i) => `<i style="height:${Math.max(4, Math.min(100, c))}%" title="Core ${i}: ${pct(c)}"></i>`).join('')}</div>` : ''}
       ${rows([['Speed', fin(cpu.freqMHz) ? `${(cpu.freqMHz / 1000).toFixed(2)} GHz` : ''], ['Temperature', fin(cpu.tempC) ? temp(cpu.tempC) : ''], ['Load', Array.isArray(cpu.load) ? cpu.load.map((l) => (fin(l) ? l.toFixed(1) : '—')).join(' · ') : ''],
-        ['Sentry Six uses', fin(cpu.app?.usage) ? `${pct(cpu.app.usage)}${cpu.app.ffmpegCount ? ` (${cpu.app.ffmpegCount} × ffmpeg: ${pct(cpu.app.ffmpegUsage || 0)})` : ''}` : ''], ['Too hot, slowing down', cpu.throttling ? 'Yes' : '']])}`));
+        ['Sentry Manager uses', fin(cpu.app?.usage) ? `${pct(cpu.app.usage)}${cpu.app.ffmpegCount ? ` (${cpu.app.ffmpegCount} × ffmpeg: ${pct(cpu.app.ffmpegUsage || 0)})` : ''}` : ''], ['Too hot, slowing down', cpu.throttling ? 'Yes' : '']])}`));
   }
   for (const g of (s.gpus || []).filter(Boolean)) {
     const big = fin(g.busy) ? pct(g.busy) : fin(g.video) ? pct(g.video) : '—';
@@ -89,7 +89,7 @@ function tiles(s, hist, showAll) {
   const m = s.memory;
   if (m && fin(m.totalB) && m.totalB > 0) {
     out.push(tile('Memory', bytes(m.totalB), `<div class="big">${bytes(m.usedB)}<small>used</small></div>${meter(m.usedB / m.totalB, m.usedB / m.totalB > 0.95 ? 'bad' : '')}
-      ${rows([['Sentry Six uses', fin(m.appB) ? bytes(m.appB) : ''], ['Cache', fin(m.cacheB) ? bytes(m.cacheB) : ''], ['Swap', fin(m.swapTotalB) ? (m.swapTotalB ? `${bytes(m.swapUsedB || 0)} of ${bytes(m.swapTotalB)}` : 'none') : '']])}`));
+      ${rows([['Sentry Manager uses', fin(m.appB) ? bytes(m.appB) : ''], ['Cache', fin(m.cacheB) ? bytes(m.cacheB) : ''], ['Swap', fin(m.swapTotalB) ? (m.swapTotalB ? `${bytes(m.swapUsedB || 0)} of ${bytes(m.swapTotalB)}` : 'none') : '']])}`));
   }
   const fss = (s.filesystems || []).filter(Boolean);
   const disks = (s.disks || []).filter((d) => d && d.name);
@@ -165,7 +165,7 @@ export async function render(ctx) {
     if (!ctx.alive()) return;
     const h = snap?.host;
     $('#host-line').innerHTML = error && !snap ? '<span class="muted">Server details aren’t available right now.</span>'
-      : h ? esc([h.hostname, h.os, h.kernel && `kernel ${h.kernel}`, fin(h.uptimeS) && `on for ${span(h.uptimeS)}`, fin(h.appUptimeS) && `Sentry Six up ${span(h.appUptimeS)}`, h.version && (/^Build \d/.test(h.version) ? h.version : `version ${h.version}`)].filter(Boolean).join(' · ')) + (error ? ' · <span style="color:var(--warn)">not updating right now</span>' : '') : 'Asking the server…';
+      : h ? esc([h.hostname, h.os, h.kernel && `kernel ${h.kernel}`, fin(h.uptimeS) && `on for ${span(h.uptimeS)}`, fin(h.appUptimeS) && `Sentry Manager up ${span(h.appUptimeS)}`, h.version && (/^Build \d/.test(h.version) ? h.version : `version ${h.version}`)].filter(Boolean).join(' · ')) + (error ? ' · <span style="color:var(--warn)">not updating right now</span>' : '') : 'Asking the server…';
     if (!snap) {
       // nothing read yet: why, in place of the numbers (it also tries again every 2 s)
       if (error) {

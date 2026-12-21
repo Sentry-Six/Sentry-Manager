@@ -4,8 +4,11 @@
 import '/web/vehicleEncoding.js';
 import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
 import { clipFailureWhy, withKeptOriginals } from '/web/clipFailure.js';
+import { resultText, errorWords } from '/web/clipFailure.js';
+import { cpuLimitLine } from '/web/cpuLimits.js';
+import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
-import { h, ico, api, conv, app, car, carRoot, size, perSec, pc, fixed, count, span, stampFull, watt, wh, cash, ok, toast, ask, act, local, segs, onSegs, pill, bar, panelHead, bus, debounce, CLIENT, liveDraw } from '../core.js';
+import { h, ico, api, conv, app, car, carRoot, size, perSec, pc, fixed, count, span, stampFull, watt, wh, cash, ok, toast, ask, act, local, segs, onSegs, pill, bar, panelHead, bus, debounce, CLIENT, liveDraw, clockPref } from '../core.js';
 import { dial, setDial, ring, setRing } from '../gauges.js';
 import { splitDevices, deviceLabel, laneValue, jobLanes, groupMemory, groupBodyId, wireGroups } from '../nodelanes.js';
 
@@ -20,6 +23,7 @@ const PHASES = [
 const WHY = {
   REPLACEMENT_CONFIRMATION_REQUIRED: 'Tick the box to confirm replacing the originals.',
   REPLACEMENT_UNAVAILABLE: 'Replacing originals is not possible on this share.',
+  SOURCE_READ_ONLY: 'This vehicle\'s folder is read-only for this server, so its originals cannot be replaced. Give the server write access to it, or use a separate folder.',
   PATH_NOT_ALLOWED: 'That folder is outside the vehicle shares and the output folders.',
   PATH_OVERLAP: 'The destination cannot be inside the source, or the other way round.',
   PATH_UNAVAILABLE: 'That folder cannot be reached right now.',
@@ -42,8 +46,12 @@ const WHY = {
 function why(e) {
   if (e?.code === 'CONVERTER_FAILED') return window.SentryVehicleEncoding.errorText(e);
   if (e?.code === 'DEVICE_UNSUPPORTED' && e.details) return `${e.details.device} cannot encode ${String(e.details.codec).toUpperCase()}. Set it to 0 or choose the other codec.`;
-  return WHY[e?.code] || `Converter: ${e?.code || 'failed'}`;
+  return WHY[e?.code] || errorWords(e?.code);
 }
+
+// a refused read is not "the engine is off"
+const NOT_SHOWN = 'Only an admin can see the Encoder, and from outside only when the rules in Settings → Security allow it.';
+const readProblem = (err) => err?.code === 'CONVERTER_FAILED' ? window.SentryVehicleEncoding.errorText(err) : (/only watch|home network/i.test(String(err?.code || '')) ? NOT_SHOWN : err?.code === 'CONVERTER_STARTING' ? 'The converter is starting…' : 'What converts could not be read. Trying again when the server answers.');
 const must = (r) => {
   if (r?.ok) return r.value;
   throw Object.assign(new Error(why(r?.error)), { code: r?.error?.code });
@@ -61,11 +69,13 @@ export default {
     }
     let snap = null;
     let startupError = null;
+    let problem = ''; // why what converts cannot be shown
     let live = null;
     let enc = null;
     let price = null;
     let power = null; // /api/stats power (with nodes: every server's)
     let devices = [];
+    let devAnswer = null; // the devices answer (cpuLimits: CPU encodes at once here)
     let caps = {};
     let auto = null;
     let outRoots = [];
@@ -99,7 +109,7 @@ export default {
 
     el.innerHTML = `
       <section class="ptitle hud">
-        <div><h1 class="chrome">Encoder <span id="e-state"></span></h1><p id="e-sub">Warming up the converter…</p></div>
+        <div><h1 class="chrome">Encoder <span id="e-state"></span></h1><p id="e-sub">Warming up the converter…</p><p id="e-paused" role="status" style="color:var(--org)" hidden></p></div>
         <div class="pacts" id="e-acts"></div>
       </section>
       <div id="e-backup"></div>
@@ -172,8 +182,8 @@ export default {
       if (i.resultCode === 'source-unfinished-file') return ['kept as recorded', ''];
       if (i.state === 'completed' && i.offTarget) return [`kept off target · ${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`, 'org'];
       if (i.state === 'completed') return [i.kind === 'asset' || i.eligibleVideo === false ? 'copied' : 'done', 'grn'];
-      if (i.state === 'failed') return [`failed ${i.resultCode || i.failure?.code || ''}`, 'red'];
-      if (i.state === 'skipped') return [`skipped${i.resultCode ? ` ${i.resultCode}` : ''}`, ''];
+      if (i.state === 'failed') return [`failed: ${resultText(i.failure?.code || i.resultCode)}`, 'red'];
+      if (i.state === 'skipped') return [`skipped${i.resultCode ? `: ${resultText(i.resultCode)}` : ''}`, ''];
       return [i.state, ''];
     }
 
@@ -187,11 +197,14 @@ export default {
         return;
       }
       const s = snap;
-      const name = s?.state || 'idle';
+      const name = s?.state || (problem ? 'not shown' : 'idle');
       setHtml($('#e-state'), pill(name.replace('_', ' '), TONE[name] || ''));
+      const since = pausedLine(s, clockPref.h24);
+      if ($('#e-paused').textContent !== since) $('#e-paused').textContent = since;
+      $('#e-paused').hidden = !since;
       bus.emit('converter-state', s?.state || null);
       const jc = jobCar();
-      $('#e-sub').textContent = s ? `${jc?.name || s.config?.sourceRoot || ''} → ${String(s.config?.codec || '').toUpperCase()} · ${s.config?.outputMode === 'replace' ? 'replacing originals' : `copies in ${s.config?.destinationRoot}`} · verify ${s.config?.outputMode === 'replace' ? 'full' : s.config?.verifyMode || 'full'}${s.config?.autoConvert ? ' · automatic' : ''} · started ${stampFull(s.createdAt)} · job ${s.id.slice(0, 8)}` : 'The engine is off. Fill in the tune-up sheet to start a conversion.';
+      $('#e-sub').textContent = s ? `${jc?.name || s.config?.sourceRoot || ''} → ${String(s.config?.codec || '').toUpperCase()} · ${s.config?.outputMode === 'replace' ? 'replacing originals' : `copies in ${s.config?.destinationRoot}`} · verify ${s.config?.outputMode === 'replace' ? 'full' : s.config?.verifyMode || 'full'}${s.config?.autoConvert ? ' · automatic' : ''} · started ${stampFull(s.createdAt)} · job ${s.id.slice(0, 8)}` : problem || 'The engine is off. Fill in the tune-up sheet to start a conversion.';
       const recovery = recoveryText(s);
       if (recovery) {
         $('#e-acts').innerHTML = `<p role="status">${h(recovery)}</p>`;
@@ -243,9 +256,9 @@ export default {
         tachMax = want;
         $('#e-tach').innerHTML = dial({ max: tachMax, majors: 6, label: 'Throughput', unit: 'fps', red: 0.85, fmt: (x) => (tachMax >= 1000 ? `${(x / 1000).toFixed(1)}k` : String(Math.round(x))), cls: 'tach' });
       }
-      setDial($('#e-tach'), fps, fps ? fixed(fps, 0) : '0', RUNNING.has(s?.state) ? 'frames / s' : 'engine off');
+      setDial($('#e-tach'), fps, fps ? fixed(fps, 0) : '0', RUNNING.has(s?.state) ? 'frames / s' : !s && problem ? 'not shown' : 'engine off');
       const done = c ? c.done : 0;
-      setRing(el, c?.total ? done / c.total : 0, c ? `${done}/${c.total}` : '0/0', c?.total ? `${pc((done / c.total) * 100)}${s?.discoveryComplete === false ? ' · still finding clips' : ''}` : 'no job');
+      setRing(el, c?.total ? done / c.total : 0, c ? `${done}/${c.total}` : '0/0', c?.total ? `${pc((done / c.total) * 100)}${s?.discoveryComplete === false ? ' · still finding clips' : ''}` : problem ? 'not shown' : 'no job');
       const elapsed = s ? ((RUNNING.has(s.state) ? Date.now() : s.updatedAt) - s.createdAt) : null;
       const left = c ? c.total - done : 0;
       const per = done > 0 && elapsed ? elapsed / done : null;
@@ -259,7 +272,7 @@ export default {
       $('#e-read').innerHTML = [
         r('Speed', h(thr ? perSec(thr) : '—'), 'source read per second'),
         r('Time left', h(eta ? span(eta) : '—'), elapsed ? `running ${span(elapsed)}` : 'not running'),
-        r('Saved', h(size(s?.counters?.savedBytes)), srcB ? `${pc((1 - outB / srcB) * 100, 1)} smaller` : '—', 'grn'),
+        r(s?.config?.outputMode === 'separate' ? 'Copies smaller by' : 'Saved', h(size(s?.counters?.savedBytes)), srcB ? `${pc((1 - outB / srcB) * 100, 1)} smaller` : '—', 'grn'),
         r('Failed', c ? String(c.failed) : '—', c?.failed ? 'originals kept' : 'none', c?.failed ? 'red' : ''),
         r('Lanes', `${live?.encodingNow ?? enc?.workers?.length ?? 0}<span class="faint">/${conc}</span>`, `${live?.waitingOnNode || 0} clips waiting on nodes`),
         r('Fuel used', h(enc?.run && ok(enc.run.wh) ? wh(enc.run.wh) : '—'), [enc?.run && ok(enc.run.cost) ? cash(enc.run.cost, cur) : enc?.run?.avgW ? `avg ${watt(enc.run.avgW)}` : 'not measured', enc?.run?.nodeWh > 0 ? `${wh(enc.run.nodeWh)} on nodes` : ''].filter(Boolean).join(' · ')),
@@ -268,7 +281,7 @@ export default {
           [`this ${ok(power.totalW) ? Math.round(power.totalW) : '—'}`, ...power.nodes.map((n) => `${n.name} ${n.online && ok(n.totalW) ? Math.round(n.totalW) : n.online ? '?' : 'off'}`)].join(' · '))] : [])
       ].join('');
       el.querySelector('.dyno').classList.toggle('revving', RUNNING.has(s?.state));
-      status(s ? `${(s.state || '').replace('_', ' ')} · lap ${done}/${c?.total ?? 0}` : 'engine off');
+      status(s ? `${(s.state || '').replace('_', ' ')} · lap ${done}/${c?.total ?? 0}` : problem ? 'not shown' : 'engine off');
     }
 
     // ---------- cylinders (lanes) ----------
@@ -282,10 +295,10 @@ export default {
         if (Array.isArray(lanes) && lanes.length) {
           const all = devices.length ? devices : lanes.map((l) => ({ id: l.device, name: l.device }));
           const running = jobLanes(all, lanes);
-          ctl = `<div class="live-ctl"><span class="small dim">Conversions at once per device, for the running job</span>${laneFields(all, 'live', (d) => running.get(d.id) ?? 0)}<div class="row"><button class="btn go sm" type="button" id="e-lanes">Apply</button></div></div>`;
+          ctl = `<div class="live-ctl"><span class="small dim">Conversions at once per device, for the running job</span>${laneFields(all, 'live', (d) => running.get(d.id) ?? 0)}<div class="row"><button class="btn go sm" type="button" id="e-lanes">Apply</button></div>${liveCpu(s)}</div>`;
         } else {
           const cc = s.config?.concurrency || enc?.concurrency || 1;
-          ctl = `<div class="live-ctl"><span class="small dim">Cylinders firing (conversions at once), for the running job</span><div class="row"><button class="btn icon" type="button" data-cc="-1" aria-label="Fewer at once (−)">${ico('minus')}</button><output class="cc num" id="e-cc" aria-live="polite">${cc}</output><button class="btn icon" type="button" data-cc="1" aria-label="More at once (+)">${ico('plus')}</button></div></div>`;
+          ctl = `<div class="live-ctl"><span class="small dim">Cylinders firing (conversions at once), for the running job</span><div class="row"><button class="btn icon" type="button" data-cc="-1" aria-label="Fewer at once (−)">${ico('minus')}</button><output class="cc num" id="e-cc" aria-live="polite">${cc}</output><button class="btn icon" type="button" data-cc="1" aria-label="More at once (+)">${ico('plus')}</button></div>${liveCpu(s)}</div>`;
         }
       }
       const blocks = (devs.length ? devs : ws.length ? [{ name: 'CPU', workers: ws.length }] : []).map((d) => {
@@ -359,12 +372,12 @@ export default {
       const list = items.filter((i) => pick(i) && (!q || `${i.relativePath} ${i.state} ${i.resultCode || ''} ${i.failure?.detail || ''}`.toLowerCase().includes(q)))
         .sort((a, b) => (order[a.state] ?? 9) - (order[b.state] ?? 9) || String(a.relativePath).localeCompare(String(b.relativePath)));
       $('#e-itemn').textContent = `${list.length} shown of ${snap?.itemCount || items.length}${snap?.itemsTruncated ? ' (the server sends the newest 256)' : ''}`;
-      $('#e-items').innerHTML = `<thead><tr><th>Clip</th><th>Group</th><th>Camera</th><th>State</th><th class="r">In</th><th class="r">Out</th><th class="r">Saved</th><th class="r">Tries</th></tr></thead><tbody>
+      $('#e-items').innerHTML = `<thead><tr><th>Clip</th><th>Group</th><th>Camera</th><th>State</th><th class="r">In</th><th class="r">Out</th><th class="r">Smaller by</th><th class="r">Tries</th></tr></thead><tbody>
         ${list.slice(0, 400).map((i) => {
           const [l, tone] = itemLabel(i);
           const saved = i.outputBytes && i.sourceBytes && i.kind === 'video' ? (1 - i.outputBytes / i.sourceBytes) * 100 : null;
-          return `<tr><td data-label="Clip" class="mono small wrap-any">${h(String(i.relativePath || '').split('/').slice(-2).join('/'))}</td><td data-label="Group" class="small">${h(String(i.group || '').replace('Clips', ''))}</td><td data-label="Camera" class="small">${h(i.camera || i.assetType || '')}</td><td data-label="State">${pill(l, tone)}${whyBox(i)}</td><td data-label="In" class="r num">${size(i.sourceBytes)}</td><td data-label="Out" class="r num">${i.outputBytes ? size(i.outputBytes) : '—'}</td><td data-label="Saved" class="r num">${saved === null ? '—' : pc(saved, 1)}</td><td data-label="Tries" class="r num">${i.attempts ?? 0}</td></tr>`;
-        }).join('') || `<tr><td colspan="8" class="dim">${snap ? 'No clip matches.' : 'No conversion yet.'}</td></tr>`}</tbody>`;
+          return `<tr><td data-label="Clip" class="mono small wrap-any">${h(String(i.relativePath || '').split('/').slice(-2).join('/'))}</td><td data-label="Group" class="small">${h(String(i.group || '').replace('Clips', ''))}</td><td data-label="Camera" class="small">${h(i.camera || i.assetType || '')}</td><td data-label="State">${pill(l, tone)}${whyBox(i)}</td><td data-label="In" class="r num">${size(i.sourceBytes)}</td><td data-label="Out" class="r num">${i.outputBytes ? size(i.outputBytes) : '—'}</td><td data-label="Smaller by" class="r num">${saved === null ? '—' : pc(saved, 1)}</td><td data-label="Tries" class="r num">${i.attempts ?? 0}</td></tr>`;
+        }).join('') || `<tr><td colspan="8" class="dim">${snap ? 'No clip matches.' : problem ? h(problem) : 'No conversion yet.'}</td></tr>`}</tbody>`;
     }
     onSegs(el, 'ist', (x) => { flt.state = x; drawItems(); });
     $('#e-iq').addEventListener('input', debounce((e) => { flt.q = e.target.value; drawItems(); }, 120));
@@ -422,15 +435,16 @@ export default {
           <div class="fld">Clip groups, in order<ol class="grouplist">${form.groupOrder.map((g, i) => `<li><label class="chk"><input type="checkbox" name="g-${g}"${form.groups.includes(g) ? ' checked' : ''}> ${h(g)}</label><span class="row"><button class="btn icon ghost" type="button" data-up="${g}" aria-label="Move ${g} up"${i ? '' : ' disabled'}>${ico('up')}</button><button class="btn icon ghost" type="button" data-down="${g}" aria-label="Move ${g} down"${i < 2 ? '' : ' disabled'}>${ico('down')}</button></span></li>`).join('')}</ol></div>
           ${multi ? `<div class="fld">Conversions at once per device${laneFields(devices, 'next', laneNext)}</div>`
             : `<label class="fld">Conversions at once<input class="in num" type="number" inputmode="numeric" name="concurrency" min="1" max="64" value="${h(form.concurrency)}"></label>`}
+          <p class="hint cpu-limit" id="e-cpulimit" role="status" hidden></p>
           <button class="btn go wide" type="submit" id="e-start"${busyJob ? ' disabled' : ''}>${ico('play')}Start the engine</button>
           <p class="hint" id="e-startnote" role="status"${busyJob ? '' : ' hidden'}>${h(busyNote())}</p>
         </fieldset>`;
       const f = $('#e-form');
-      onSegs(f, 'codec', (x) => { form.codec = x; save(); });
+      onSegs(f, 'codec', (x) => { form.codec = x; save(); cpuNote(); });
       onSegs(f, 'outputMode', (x) => { form.outputMode = x; f.querySelectorAll('[data-out]').forEach((n) => { n.hidden = n.dataset.out !== x; }); save(); });
       onSegs(f, 'verifyMode', (x) => { form.verifyMode = x; save(); });
       if (f.profileId) {
-        f.profileId.onchange = () => { form.profileId = f.profileId.value; f.querySelectorAll('[data-show]').forEach((n) => { n.hidden = n.dataset.show !== form.profileId; }); f.querySelectorAll('[data-sized]').forEach((n) => { n.hidden = ['custom', 'quality'].includes(form.profileId); }); f.querySelectorAll('[data-unsized]').forEach((n) => { n.hidden = !['custom', 'quality'].includes(form.profileId); }); save(); };
+        f.profileId.onchange = () => { form.profileId = f.profileId.value; f.querySelectorAll('[data-show]').forEach((n) => { n.hidden = n.dataset.show !== form.profileId; }); f.querySelectorAll('[data-sized]').forEach((n) => { n.hidden = ['custom', 'quality'].includes(form.profileId); }); f.querySelectorAll('[data-unsized]').forEach((n) => { n.hidden = !['custom', 'quality'].includes(form.profileId); }); save(); cpuNote(); };
         f.keepOffTarget.onchange = () => { form.keepOffTarget = f.keepOffTarget.checked; save(); };
         f.keepLarger.onchange = () => { form.keepLarger = f.keepLarger.checked; save(); };
         f.vehicle.onchange = () => { form.vehicle = f.vehicle.value; form.dest = ''; save(); drawForm(); drawAuto(); };
@@ -447,9 +461,10 @@ export default {
           f.querySelector(`[data-${b.dataset.up ? 'up' : 'down'}="${g}"]`)?.focus();
         };
       });
-      f.oninput = () => { read(); save(); groupTotals(f); };
+      f.oninput = () => { read(); save(); groupTotals(f); cpuNote(); };
       wireGroups(f, groupMem);
       showSaved(veh);
+      cpuNote();
     }
     // the vehicle's saved settings (Encoding per vehicle) in one line;
     // "Load these" fills the sheet, nothing changes by itself
@@ -487,6 +502,20 @@ export default {
       });
     }
     const save = () => local.set('enc.form', form);
+    // under "Conversions at once": fewer CPU encodes run at once here than set, and why
+    function cpuNote() {
+      const n = $('#e-cpulimit');
+      if (!n) return;
+      const lanes = devices.length > 1 ? devices.map((d) => ({ device: d.id, concurrency: laneNext(d) })) : null;
+      const line = cpuLimitLine(devAnswer, { codec: form.codec, profileId: form.profileId, concurrency: form.concurrency, lanes });
+      n.textContent = line;
+      n.hidden = !line;
+    }
+    // the running job: fewer CPU encodes at once than set, and why
+    const liveCpu = (s) => {
+      const line = cpuLimitLine(devAnswer, { codec: s.config?.codec, profileId: s.config?.profileId, concurrency: s.config?.concurrency, lanes: s.config?.lanes });
+      return line ? `<span class="hint cpu-limit">${h(line)}</span>` : '';
+    };
     function read() {
       const f = $('#e-form');
       if (!f.vehicle) return;
@@ -549,6 +578,8 @@ export default {
     });
 
     // ---------- automatic ----------
+    let readWhy = () => '';
+    const nameOfRoot = (root) => app.vehicles.find((x) => carRoot(x) === root || x.root === root)?.name || '';
     function drawAuto() {
       const box = $('#e-auto');
       if (!auto) { box.innerHTML = `${panelHead(`${ico('refresh')}Automatic conversion`)}<p class="small dim">Not available.</p>`; return; }
@@ -561,7 +592,10 @@ export default {
       const wm = !w ? 'none' : w.follow === 'off-peak' ? 'offpeak' : 'hours';
       const as = auto.status || {};
       const last = as.sources?.[src] || {};
-      const line = as.checking ? 'checking for new clips…' : as.activeJobId ? `converting ${as.activeSource === src ? 'this vehicle' : 'another vehicle'}` : as.pausedForWindow ? 'waiting for the time window' : last.error ? `last check failed: ${last.error}` : Number.isSafeInteger(last.lastNewFiles) ? `${last.lastNewFiles} new clips at ${stampFull(last.lastCheckAt)}` : '';
+      const line = as.checking ? 'checking for new clips…' : as.activeJobId ? `converting ${as.activeSource === src ? 'this vehicle' : 'another vehicle'}` : as.pausedForWindow ? 'waiting for the time window' : last.error ? `last check failed: ${WHY[last.error] || last.error}` : Number.isSafeInteger(last.lastNewFiles) ? `${last.lastNewFiles} new clips at ${stampFull(last.lastCheckAt)}` : '';
+      const whyNow = () => { const now = auto?.settings || {}; return now.enabled && (now.configs || []).some((c) => c.sourceRoot === src) ? autoWhy(auto, src, nameOfRoot) : ''; };
+      readWhy = whyNow;
+      const why = whyNow();
       box.innerHTML = `${panelHead(`${ico('refresh')}Automatic conversion`, pill(on ? 'on' : 'off', on ? 'grn' : ''))}
         <p class="small dim">Checks ${h(veh?.name || 'the vehicle')}'s footage for new clips and converts them with the tune-up sheet above.</p>
         <form id="e-autof" class="grid2" style="margin-top:10px">
@@ -574,6 +608,7 @@ export default {
           <label class="chk span-all"><input type="checkbox" name="keep"${s.keepRunning ? ' checked' : ''}> Keep running past the window until the job ends</label>
           <div class="row span-all"><button class="btn go" type="submit">Save automatic</button><button class="btn" type="button" id="e-autonow">${ico('refresh')}Check now</button></div>
         </form>
+        <p class="small" style="margin-top:8px" data-auto-why${why ? '' : ' hidden'}>${why ? `${h(why)}.` : ''}</p>
         <p class="small faint" style="margin-top:8px">${h(line)}${as.nextCheckAt ? ` · next check ${h(stampFull(as.nextCheckAt))}` : ''}${(s.configs || []).length ? ` · ${count((s.configs || []).length, 'vehicle')} set up` : ''}</p>`;
       const f = $('#e-autof');
       f.wmode.onchange = () => f.querySelectorAll('[data-w]').forEach((n) => { n.hidden = f.wmode.value !== 'hours'; });
@@ -582,17 +617,22 @@ export default {
         const want = f.on.checked;
         const win = f.wmode.value === 'offpeak' ? { follow: 'off-peak' } : f.wmode.value === 'hours' ? { startHour: Number(f.start.value), endHour: Number(f.end.value) } : null;
         const others = (s.configs || []).filter((c) => (c.sourceRoot || c.config?.sourceRoot) !== src).length;
-        let body;
-        try {
-          body = { enabled: want || others > 0, intervalMinutes: Number(f.interval.value), window: win, holdManual: Boolean(win) && f.hold.checked, keepRunning: f.keep.checked, openAtLogin: Boolean(s.openAtLogin), ...(want ? { config: config(veh) } : mine ? { removeSource: src } : {}) };
-        } catch (err) { toast(err.message, 'bad'); return; }
+        const VE = window.SentryVehicleEncoding;
+        const body = { enabled: want || others > 0, intervalMinutes: Number(f.interval.value), window: win, holdManual: Boolean(win) && f.hold.checked, keepRunning: f.keep.checked, openAtLogin: Boolean(s.openAtLogin), ...(!want && mine ? { removeSource: src } : {}) };
+        // a new schedule alone leaves the vehicle's own settings as they are, and needs none from the form above
+        const reschedule = want && mine && VE.scheduleChanged(s, body);
+        if (want) {
+          try { body.config = config(veh); } catch (err) { if (!reschedule) { toast(err.message, 'bad'); return; } }
+        }
+        if (reschedule && body.config && (VE.sameSettings(mine, body.config)
+          || !(await ask({ title: `Change how ${veh.name} is converted too?`, body: `<p>The tune-up sheet above differs from the settings ${h(veh.name)} is converted with automatically.</p>`, yes: 'Use the sheet above', no: 'Change the schedule only' })))) delete body.config;
         await act(f.querySelector('[type=submit]'), async () => {
           auto = must(await call('setAuto', body));
-          toast(want ? 'Automatic conversion saved.' : 'Automatic conversion is off for this vehicle.');
+          toast(want ? 'Automatic conversion saved.' : mine ? 'Automatic conversion is off for this vehicle.' : 'Schedule saved.');
           drawAuto();
         });
       };
-      $('#e-autonow').onclick = (e) => act(e.currentTarget, async () => { auto = must(await call('checkAutoNow')); toast('Checking for new clips…'); drawAuto(); });
+      $('#e-autonow').onclick = (e) => act(e.currentTarget, async () => { auto = must(await call('checkAutoNow')); toast(checkedNow(auto, src, nameOfRoot)); drawAuto(); });
     }
 
     // ---------- dyno run (benchmark) ----------
@@ -605,7 +645,7 @@ export default {
         <div class="row" style="margin-top:10px">${segs('bcodec', [['h265', 'H.265'], ['av1', 'AV1'], ['both', 'Both']], local.get('bcodec', 'h265'), 'Benchmark codec')}
           ${b.running ? `<button class="btn danger" type="button" id="e-bcancel">${ico('stop')}Stop</button>` : `<button class="btn" type="button" id="e-brun"${snap && ACTIVE.has(snap.state) ? ' disabled' : ''}>${ico('tacho')}Run the dyno</button>`}</div>
         ${b.running ? `<div class="stack" style="margin-top:10px">${bar(p?.total ? ((p.index || 0) / p.total) * 100 : 4)}<span class="small mono">${h(p ? `${p.codec ? `${String(p.codec).toUpperCase()} · ` : ''}${p.step}${p.level ? ` · ${p.level} at once` : ''}${p.total ? ` · ${p.index}/${p.total}` : ''}` : 'starting…')}</span></div>` : ''}
-        ${runs.map((r) => `<div class="bench"><b>${h(String(r.codec || '').toUpperCase())}</b> <span class="small faint">${h(r.error ? `error: ${r.error}` : `${r.encoder?.codec || ''}${r.encoder?.hardware ? ' (hardware)' : ''} · ${r.clips} sample clips`)}</span>
+        ${runs.map((r) => `<div class="bench"><b>${h(String(r.codec || '').toUpperCase())}</b> <span class="small faint">${h(r.error ? why({ code: r.error }) : `${r.encoder?.codec || ''}${r.encoder?.hardware ? ' (hardware)' : ''} · ${r.clips} sample clips`)}</span>
           ${(r.results || []).length ? `<div class="tblwrap"><table class="tbl"><thead><tr><th>At once</th><th class="r">Clips/min</th><th class="r">fps</th><th class="r">Saved</th><th class="r">Time</th><th></th></tr></thead><tbody>${r.results.map((x) => `<tr class="${r.best?.level === x.level ? 'hi' : ''}"><td class="num">${h(x.level)}</td><td class="r num">${fixed(x.filesPerMinute, 1)}</td><td class="r num">${fixed(x.fps, 0)}</td><td class="r num">${ok(x.savedPercent) ? pc(x.savedPercent, 1) : '—'}</td><td class="r num">${h(x.seconds)} s</td><td>${x.ok ? (r.best?.level === x.level ? pill('best', 'grn') : '') : pill(`${x.failed} failed`, 'red')}</td></tr>`).join('')}</tbody></table></div>` : ''}
           ${r.best ? `<button class="btn sm" type="button" data-use="${h(r.best.level)}">Use ${h(r.best.level)} at once</button>` : ''}</div>`).join('')}`;
       onSegs($('#e-bench'), 'bcodec', (x) => local.set('bcodec', x));
@@ -646,7 +686,7 @@ export default {
     function take(s, force = false) {
       if (!s || !s.id) return;
       if (snap && s.id === snap.id && !force && Number.isSafeInteger(s.revision) && s.revision < rev) return;
-      if (snap && s.id === snap.id && !s.items && snap.items) s = { ...snap, ...s, items: snap.items };
+      if (snap && s.id === snap.id && !s.items && snap.items) s = { ...snap, ...s, items: snap.items, pause: s.pause };
       snap = withKeptOriginals(s);
       rev = s.revision ?? rev;
     }
@@ -659,7 +699,7 @@ export default {
         if (!alive) return;
         // (each part waits while text in it is highlighted)
         const box = (id) => $(id)?.closest('section') || $(id);
-        liveDraw([$('#e-state'), $('#e-sub'), $('#e-acts')], drawHead);
+        liveDraw([$('#e-state'), $('#e-sub'), $('#e-paused'), $('#e-acts')], drawHead);
         liveDraw([$('#e-tach'), $('#e-read')], drawDyno);
         liveDraw(box('#e-cyl'), drawCyl);
         liveDraw(box('#e-time'), drawTimes);
@@ -673,7 +713,7 @@ export default {
       const r = await call('getCurrent');
       if (!isCurrent()) return;
       startupError = ['CONVERTER_FAILED', 'CONVERTER_STARTING'].includes(r.error?.code) ? r.error : null;
-      if (r.ok) { if (r.value) take(r.value, true); else snap = null; }
+      if (r.ok) { if (r.value) take(r.value, true); else snap = null; problem = ''; } else problem = readProblem(r.error);
       drawAll();
     }
     function connect() {
@@ -717,7 +757,9 @@ export default {
           price = s.price;
           power = s.power || null;
           // a safety net for a missed live event: re-read the job now and then
-          if (startupError?.code === 'CONVERTER_STARTING' || (snap && ACTIVE.has(snap.state) && ++ticks % 3 === 0)) await refresh();
+          if (snap && ACTIVE.has(snap.state) && ++ticks % 3 === 0) await refresh();
+          // (the job could not be read before: asked again)
+          else if (problem && problem !== NOT_SHOWN) await refresh();
           drawAll();
         } catch { /* keep the last */ }
       }
@@ -728,6 +770,10 @@ export default {
     // ---------- start ----------
     const [d, a, st] = await Promise.all([call('devices'), call('getAuto'), api('/api/stats').catch(() => ({}))]);
     devices = d.ok ? d.value?.devices || [] : [];
+    devAnswer = d.ok ? d.value : null;
+    // (a node's number set under Nodes, also from another interface or browser)
+    const setCounts = window.SentryVehicleEncoding.withNodeCounts?.('horizon', form.lanes, devices, { missing: true });
+    if (setCounts) { form.lanes = setCounts; save(); }
     caps = c.ok ? c.value || {} : {};
     auto = a.ok ? a.value : null;
     const dataVol = (st?.filesystems || []).find((x) => !x.vehicle)?.path;
@@ -751,11 +797,13 @@ export default {
     loadLog();
     logTimer = setInterval(() => { if (document.visibilityState === 'visible' && snap && ACTIVE.has(snap.state)) loadLog(); }, 5000);
     if (params.get('new')) $('#e-form')?.scrollIntoView({ block: 'start' });
+    const stopWhy = keepWhy(() => $('#e-auto [data-auto-why]'), async () => { auto = must(await call('getAuto')); if (freshPause(snap, auto)) drawAll(); return readWhy(); });
 
     return {
       unmount() {
         alive = false;
         offRefresh();
+        stopWhy();
         clearTimeout(statsTimer);
         clearInterval(logTimer);
         es?.close();
@@ -767,6 +815,8 @@ export default {
       onKey(e) {
         if (e.key === '+' || e.key === '=') { bump(1); return true; }
         if (e.key === '-' || e.key === '_') { bump(-1); return true; }
+        // (Space on a focused button or tick box is that control's own key)
+        if (e.key === ' ' && e.target.closest?.('button, a[href], summary, input, [role=button], [role=switch], [role=tab]')) return false;
         if (e.key === ' ' && snap && ACTIVE.has(snap.state)) { jobAct(RUNNING.has(snap.state) ? 'pause' : 'resume'); return true; }
         return false;
       }

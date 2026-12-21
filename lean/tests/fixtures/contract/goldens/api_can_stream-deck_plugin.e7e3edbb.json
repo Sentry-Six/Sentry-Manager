@@ -8,7 +8,7 @@
     "status": 200,
     "headers": {
       "content-type": "application/octet-stream",
-      "content-disposition": "attachment; filename=\"Sentry_Six_CAN_Stats.streamDeckPlugin\"",
+      "content-disposition": "attachment; filename=\"Sentry_Manager_CAN_Stats.streamDeckPlugin\"",
       "cache-control": "no-store",
       "x-content-type-options": "nosniff"
     },

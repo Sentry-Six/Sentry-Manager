@@ -2,7 +2,10 @@
 //! Passwords are scrypt (N 16384, r 8, p 1, 64 bytes) with a 32-character hex
 //! salt, stored as hex: the hashes the Node server made verify here and the
 //! other way round. The cookie holds a random token; its SHA-256 is stored.
-//! Over HTTPS the cookie is `__Host-sm_session` (Secure), else `sm_session`.
+//! Over HTTPS the cookie is `__Host-sm_session_<letters>` (Secure), else `sm_session_<letters>`:
+//! browsers share cookies between the ports of one address, so each server has letters of its
+//! own (kept in manager.db) and two on one address no longer sign each other out. A cookie from
+//! before that (the name without letters) still signs in until it ends.
 
 use super::db::{now_ms, Db, DbError};
 use super::log::Scope;
@@ -17,6 +20,8 @@ pub const COOKIE: &str = "sm_session";
 pub const SECURE_COOKIE: &str = "__Host-sm_session";
 pub const SESSION_MS: i64 = 30 * 24 * 3600 * 1000;
 pub const CONFIRM_MS: i64 = 10 * 60 * 1000;
+/// manager.db: the letters in this server's cookie names
+pub const COOKIE_KEY: &str = "cookieName";
 
 pub fn sha256_hex(s: &str) -> String {
     hex(&Sha256::digest(s.as_bytes()))
@@ -145,8 +150,33 @@ struct Checking {
     running: usize,
 }
 
+/// What this server's cookie names end with ("_" and its letters, made once). "" (the names as
+/// before) when they cannot be read or kept.
+/// (Letters only: the reports' scrubbing knows a session cookie by its name.)
+fn cookie_suffix(db: &Db, log: &Scope) -> String {
+    let kept = match db.get(COOKIE_KEY) {
+        Ok(v) => v,
+        Err(e) => {
+            log.warn(format!("The sign-in cookie's name could not be read: {e}"));
+            return String::new();
+        }
+    };
+    if let Some(s) = kept.as_ref().and_then(|v| v.as_str()).filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_lowercase())) {
+        return format!("_{s}");
+    }
+    let made: String = random_bytes(8).iter().map(|b| (b'a' + b % 26) as char).collect();
+    match db.set(COOKIE_KEY, &serde_json::json!(made)) {
+        Ok(()) => format!("_{made}"),
+        Err(e) => {
+            log.warn(format!("The sign-in cookie's name could not be kept: {e}"));
+            String::new()
+        }
+    }
+}
+
 pub struct Auth {
     db: std::sync::Arc<Db>,
+    cookie_suffix: String,
     log: Scope,
     setup_file: Option<PathBuf>,
     /// key -> failures (insertion order kept: newest last)
@@ -167,6 +197,7 @@ pub struct ReqView<'a> {
 impl Auth {
     pub fn new(db: std::sync::Arc<Db>, log: Scope, setup_file: Option<PathBuf>) -> Auth {
         Auth {
+            cookie_suffix: cookie_suffix(&db, &log),
             db,
             log,
             setup_file,
@@ -228,7 +259,7 @@ impl Auth {
         let given: String = code.trim().to_uppercase().chars().filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit()).collect();
         let want: String = self.code.lock().unwrap().clone().unwrap_or_default().replace('-', "");
         if want.is_empty() || given.len() != want.len() || !same(given.as_bytes(), want.as_bytes()) {
-            return Err(refuse(403, "That setup code is not right. It is printed in the container log (docker logs sentry-six-manager)."));
+            return Err(refuse(403, "That setup code is not right. It is printed in the container log (docker logs sentry-manager)."));
         }
         self.set_password(username, password)?;
         *self.code.lock().unwrap() = None;
@@ -249,6 +280,19 @@ impl Auth {
         let (salt, hash) = salted(username, password)?;
         self.db.put_user_with(username, &salt, &hash, settings)?;
         Ok(())
+    }
+
+    /// The account a typed name means: that very name first, else the one account that differs
+    /// only by case (phones capitalise the first letter). Blanks around it do not count. From
+    /// here on only the stored name may be used: the account's role and two-step sign-in are
+    /// kept under it. (The whole list is read either way, so timing tells nothing.)
+    pub fn account_name(&self, typed: &str) -> Result<Option<String>, DbError> {
+        let name = typed.trim();
+        let mut like: Vec<String> = self.db.list_users()?.into_iter().map(|(u, _)| u).filter(|u| u.eq_ignore_ascii_case(name)).collect();
+        if like.iter().any(|u| u == name) {
+            return Ok(Some(name.to_string()));
+        }
+        Ok(if like.len() == 1 { like.pop() } else { None })
     }
 
     /// Whether this is the password (None: not a string, as a JSON body may send).
@@ -337,8 +381,13 @@ impl Auth {
         Ok(check())
     }
 
-    pub fn cookie_name(&self, secure: bool) -> &'static str {
-        if secure { SECURE_COOKIE } else { COOKIE }
+    pub fn cookie_name(&self, secure: bool) -> String {
+        format!("{}{}", if secure { SECURE_COOKIE } else { COOKIE }, self.cookie_suffix)
+    }
+
+    /// The cookie of a sign-in that waits for its two-step code.
+    pub fn pending_cookie_name(&self) -> String {
+        format!("sm_pending{}", self.cookie_suffix)
     }
 
     pub fn cookie_attrs(&self, secure: bool, max_age: i64) -> String {
@@ -347,9 +396,15 @@ impl Auth {
 
     /// The session token of this request (over HTTPS only the __Host- cookie counts).
     pub fn token(&self, r: &ReqView) -> Option<String> {
+        self.tokens(r).into_iter().next()
+    }
+
+    /// Its tokens: the one under this server's own cookie name first, then the one under the name
+    /// from before (this server's, or another's on the same address: no session here).
+    fn tokens(&self, r: &ReqView) -> Vec<String> {
         let cookies = parse_cookies(r.cookie);
-        let t = cookies.get(if r.secure { SECURE_COOKIE } else { COOKIE })?;
-        valid_token(t).then(|| t.clone())
+        let old = if r.secure { SECURE_COOKIE } else { COOKIE };
+        [self.cookie_name(r.secure).as_str(), old].iter().filter_map(|n| cookies.get(*n)).filter(|t| valid_token(t)).cloned().collect()
     }
 
     pub fn session_hash(&self, r: &ReqView) -> Option<String> {
@@ -370,7 +425,7 @@ impl Auth {
     /// Sign in: a fresh token every time. Returns the Set-Cookie value; an error when the
     /// session was not kept (its cookie would sign nobody in).
     pub fn login(&self, r: &ReqView, username: &str, ip: Option<&str>) -> Result<String, DbError> {
-        if let Some(old) = self.token(r) {
+        for old in self.tokens(r) {
             self.db.delete_session(&sha256_hex(&old))?;
         }
         let token = base64url(&random_bytes(32));
@@ -382,9 +437,10 @@ impl Auth {
     }
 
     /// Sign out; returns the Set-Cookie value that clears the cookie (an error when the
-    /// session could not be removed: it would still sign in).
+    /// session could not be removed: it would still sign in). A cookie under the name from before
+    /// stays in the browser (it may be another server's), with no session here any more.
     pub fn logout(&self, r: &ReqView) -> Result<String, DbError> {
-        if let Some(t) = self.token(r) {
+        for t in self.tokens(r) {
             let h = sha256_hex(&t);
             self.db.delete_session(&h)?;
             self.confirmed.lock().unwrap().remove(&h);
@@ -468,6 +524,20 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_name_finds_its_account_whatever_its_case() {
+        let (_db, a) = auth();
+        a.set_password("kyle", "correct horse").unwrap();
+        assert_eq!(a.account_name(" Kyle ").unwrap().as_deref(), Some("kyle"));
+        assert_eq!(a.account_name("kyl").unwrap(), None);
+        assert_eq!(a.account_name("").unwrap(), None);
+        // two that differ only by case (made before this was refused): each by its exact name only
+        a.set_password("Kyle", "another horse").unwrap();
+        assert_eq!(a.account_name("Kyle").unwrap().as_deref(), Some("Kyle"));
+        assert_eq!(a.account_name("kyle").unwrap().as_deref(), Some("kyle"));
+        assert_eq!(a.account_name("KYLE").unwrap(), None);
+    }
+
+    #[test]
     fn an_unreadable_account_or_session_is_an_error_not_a_wrong_password_or_signed_out() {
         let (db, a) = auth();
         a.set_password("u", "correct horse").unwrap();
@@ -534,10 +604,11 @@ mod tests {
         a.set_password("u", "correct horse").unwrap();
         let none = ReqView { secure: true, cookie: "", agent: "test agent" };
         let set = a.login(&none, "u", Some("10.0.0.1")).unwrap();
-        assert!(set.starts_with("__Host-sm_session="));
+        let name = a.cookie_name(true);
+        assert!(set.starts_with(&format!("{name}=")) && name.starts_with("__Host-sm_session_"));
         assert!(set.ends_with("HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000; Secure"));
         let token = set.split(';').next().unwrap().split_once('=').unwrap().1.to_string();
-        let cookie = format!("__Host-sm_session={token}");
+        let cookie = format!("{name}={token}");
         let r = ReqView { secure: true, cookie: &cookie, agent: "" };
         assert_eq!(a.user(&r).unwrap().as_deref(), Some("u"));
         assert!(a.recently_confirmed(&r));
@@ -545,7 +616,65 @@ mod tests {
         let plain = ReqView { secure: false, cookie: &cookie, agent: "" };
         assert_eq!(a.user(&plain).unwrap(), None);
         assert_eq!(db.sessions_for("u").unwrap()[0].agent.as_deref(), Some("test agent"));
-        assert_eq!(a.logout(&r).unwrap(), "__Host-sm_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure");
+        assert_eq!(a.logout(&r).unwrap(), format!("{name}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure"));
         assert_eq!(a.user(&r).unwrap(), None);
+    }
+
+    /// A browser's cookies after these Set-Cookie values, as its Cookie header.
+    fn jar(sets: &[&str]) -> String {
+        let mut m: IndexMap<String, String> = IndexMap::new();
+        for s in sets {
+            let (k, v) = s.split(';').next().unwrap().split_once('=').unwrap();
+            m.insert(k.to_string(), v.to_string());
+        }
+        m.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+    }
+
+    #[test]
+    fn two_servers_on_one_address_keep_their_own_sign_ins() {
+        let ((db, a), (_db2, b)) = (auth(), auth());
+        a.set_password("u", "correct horse").unwrap();
+        b.set_password("u", "correct horse").unwrap();
+        assert_ne!(a.cookie_name(true), b.cookie_name(true));
+        assert_ne!(a.pending_cookie_name(), b.pending_cookie_name());
+        // the names stay over a restart
+        let again = Auth::new(db.clone(), super::super::log::Logger::with("error", 10, true, None, 1).scope("auth"), None);
+        assert_eq!(again.cookie_name(true), a.cookie_name(true));
+        let view = |c: &str, f: &dyn Fn(&ReqView)| f(&ReqView { secure: true, cookie: c, agent: "" });
+        let sa = a.login(&ReqView { secure: true, cookie: "", agent: "" }, "u", None).unwrap();
+        let sb = b.login(&ReqView { secure: true, cookie: &jar(&[&sa]), agent: "" }, "u", None).unwrap();
+        view(&jar(&[&sa, &sb]), &|r| {
+            assert_eq!(a.user(r).unwrap().as_deref(), Some("u"));
+            assert_eq!(b.user(r).unwrap().as_deref(), Some("u"));
+            // signing out of one leaves the other
+            b.logout(r).unwrap();
+            assert_eq!(b.user(r).unwrap(), None);
+            assert_eq!(a.user(r).unwrap().as_deref(), Some("u"));
+        });
+    }
+
+    #[test]
+    fn a_cookie_from_before_still_signs_in_and_signs_out() {
+        let (db, a) = auth();
+        a.set_password("u", "correct horse").unwrap();
+        let token = base64url(&random_bytes(32));
+        db.add_session(&sha256_hex(&token), "u", now_ms() + SESSION_MS, None, None).unwrap();
+        let old = format!("__Host-sm_session={token}");
+        let r = ReqView { secure: true, cookie: &old, agent: "" };
+        assert_eq!(a.user(&r).unwrap().as_deref(), Some("u"), "nobody is signed out by the update");
+        assert!(a.confirm(&r, "u", Some("correct horse")).unwrap() && a.recently_confirmed(&r));
+        // signed in again: this server's own cookie counts, the session under the old name is over
+        let set = a.login(&r, "u", None).unwrap();
+        assert_eq!(a.user(&r).unwrap(), None);
+        let both = jar(&[&old, &set]);
+        let r = ReqView { secure: true, cookie: &both, agent: "" };
+        assert_eq!(a.user(&r).unwrap().as_deref(), Some("u"));
+        // one under each name (an older build ran in between): signing out ends both
+        db.add_session(&sha256_hex(&token), "u", now_ms() + SESSION_MS, None, None).unwrap();
+        a.logout(&r).unwrap();
+        assert!(db.sessions_for("u").unwrap().is_empty());
+        // over plain HTTP the __Host- name from before does not count either
+        db.add_session(&sha256_hex(&token), "u", now_ms() + SESSION_MS, None, None).unwrap();
+        assert_eq!(a.user(&ReqView { secure: false, cookie: &old, agent: "" }).unwrap(), None);
     }
 }

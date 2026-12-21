@@ -487,10 +487,23 @@ impl AcmeClient {
 
     /// The whole order: account, order, HTTP-01 for every name, finalize, chain.
     pub async fn issue(&mut self, domains: &[String], cert_key: &p256::SecretKey, mgr: &AcmeManager) -> Result<String, AcmeError> {
+        let saved = self.kid.is_some();
         self.account().await?;
         let d = self.directory().await?;
         let ids: Vec<Value> = domains.iter().map(|v| json!({ "type": "dns", "value": v })).collect();
-        let (order_res, created) = self.post_json(d["newOrder"].as_str().unwrap_or(""), Some(&json!({ "identifiers": ids })), false).await?;
+        let (new_order, names) = (d["newOrder"].as_str().unwrap_or(""), json!({ "identifiers": ids }));
+        let mut made = self.post_json(new_order, Some(&names), false).await;
+        if saved && made.as_ref().err().is_some_and(refuses_account) {
+            // the saved account is not this key's (the key was lost and made anew): it is asked for
+            // again (a server that knows the key answers with its account)
+            if let Some(l) = &self.log {
+                l.warn("Let's Encrypt does not accept the saved account with this key; registering the key again.");
+            }
+            self.kid = None;
+            self.account().await?;
+            made = self.post_json(new_order, Some(&names), false).await;
+        }
+        let (order_res, created) = made?;
         let order_url = order_res.header("location").ok_or_else(|| aerr("The ACME server sent no order URL."))?.to_string();
         let mut order = created;
         let authzs: Vec<String> = order["authorizations"].as_array().map(|a| a.iter().take(MAX_DOMAINS * 2).map(|x| super::accounts::js_string(Some(x))).collect()).unwrap_or_default();
@@ -551,6 +564,11 @@ impl AcmeClient {
         let cert = self.post(order["certificate"].as_str().unwrap(), None, false, "application/pem-certificate-chain").await?;
         Ok(String::from_utf8_lossy(&cert.body).into_owned())
     }
+}
+
+/// Whether a refused request means the account is not known or not this key's.
+fn refuses_account(e: &AcmeError) -> bool {
+    e.kind.as_deref().and_then(|k| k.strip_prefix("urn:ietf:params:acme:error:")).is_some_and(|k| matches!(k, "accountDoesNotExist" | "unauthorized" | "malformed"))
 }
 
 /// A failed check, explained for the owner.
@@ -905,7 +923,7 @@ impl AcmeManager {
             }
             None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::core::tls::crypto_provider();
         let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().map_err(|e| aerr(e.to_string()))?;
         let verifier = Arc::new(Pinned { pinned, inner });
         let cfg = rustls::ClientConfig::builder_with_provider(provider)
@@ -917,11 +935,12 @@ impl AcmeManager {
         Ok(Arc::new(cfg))
     }
 
-    fn account_key(&self) -> p256::SecretKey {
+    /// The account's key, and whether it was made just now (then no saved account is its).
+    fn account_key(&self) -> (p256::SecretKey, bool) {
         match read_small(&self.file("acme-account.key"), 256 * 1024) {
             Ok(b) => {
                 if let Some(k) = read_key(&String::from_utf8_lossy(&b)) {
-                    return k;
+                    return (k, false);
                 }
                 if let Some(l) = &self.log {
                     l.warn("The Let's Encrypt account key could not be read; making a new account.");
@@ -936,7 +955,7 @@ impl AcmeManager {
         }
         let k = new_key();
         let _ = write_secret(&self.dir, "acme-account.key", key_pem(&k).as_bytes());
-        k
+        (k, true)
     }
 
     /// Wait until this server answers plain HTTP on its port, then that it serves this token.
@@ -971,10 +990,10 @@ impl AcmeManager {
         let s = self.state();
         let out: Result<ChainInfo, AcmeError> = async {
             std::fs::create_dir_all(&self.dir).map_err(|e| aerr(e.to_string()))?;
-            let key = self.account_key();
+            let (key, new_key_made) = self.account_key();
             let roots = self.roots()?;
             let kid = s.get("accounts").and_then(|a| a.get(&self.config.directory)).and_then(Value::as_str).map(String::from);
-            let mut client = AcmeClient::new(&self.config.directory, key, roots, self.config.email.clone(), kid.clone(), self.config.port, self.log.clone())?;
+            let mut client = AcmeClient::new(&self.config.directory, key, roots, self.config.email.clone(), kid.clone().filter(|_| !new_key_made), self.config.port, self.log.clone())?;
             client.poll_ms = self.poll_ms;
             let cert_key = new_key();
             let key_pem_text = key_pem(&cert_key);
@@ -1186,9 +1205,25 @@ mod live {
         let m = Arc::new(m);
         let _ = cell.set(m.clone());
         assert!(m.current().is_none());
+        let account = || m.state().get("accounts").and_then(|a| a[&m.config.directory].as_str().map(String::from)).expect("a saved account");
+        let key_file = tls.join("acme-account.key");
         let ok = m.attempt("test").await;
+        // the account's key is lost, then left empty, then not the saved account's any more:
+        // each time the new key gets an account of its own and the certificate is issued
+        let mut seen = vec![ok.then(account)];
+        for step in ["lost", "empty", "another"] {
+            match step {
+                "lost" => std::fs::remove_file(&key_file).unwrap(),
+                "empty" => std::fs::write(&key_file, b"").unwrap(),
+                _ => std::fs::write(&key_file, key_pem(&new_key())).unwrap(),
+            }
+            let again = ok && m.attempt(step).await;
+            seen.push(again.then(account));
+        }
         let _ = child.kill();
         assert!(ok, "{:?}", m.state());
+        assert!(seen.iter().all(Option::is_some), "{seen:?} {:?}", m.state());
+        assert!((1..seen.len()).all(|i| !seen[..i].contains(&seen[i])), "{seen:?}");
         let cur = m.current().expect("issued");
         assert!(cur.info.valid_to > super::super::db::now_ms());
         use std::os::unix::fs::PermissionsExt;

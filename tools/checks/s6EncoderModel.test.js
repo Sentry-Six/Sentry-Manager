@@ -10,7 +10,7 @@ before(async () => {
   // The browser pack has no package.json. A data URL loads its import-free ESM
   // unchanged, without Node's module-type warning or a new package scope.
   const source = readFileSync(path.resolve(__dirname,
-    '../../examples/ui-packs/sentry-six/web/s6/encoderModel.js'));
+    '../../examples/ui-packs/sentry/web/s6/encoderModel.js'));
   const folders = readFileSync(path.resolve(__dirname, '../../web/folderWarning.js'));
   model = {...await import('data:text/javascript;base64,' + source.toString('base64')),
     ...await import('data:text/javascript;base64,' + folders.toString('base64'))};

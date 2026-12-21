@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Encoder · Sentry Studio</title>
     <!-- Sentry Studio's converter on a page of its own (the Encoder tab of
-         Sentry Six Manager): the converter markup from index.html with the
+         Sentry Manager): the converter markup from index.html with the
          same element IDs, driven by scripts/features/footageConverter.js
          through encoder.js. None of the viewer is here.
 
@@ -79,9 +79,12 @@
                     <h1 id="converterTitle" data-i18n="ui.converter.navConverter">Converter</h1>
                     <p class="converter-intro" data-i18n="ui.converter.intro">Convert original Tesla camera files while preserving their telemetry and folder structure.</p>
                 </div>
-                <div class="converter-live-state">
-                    <span class="converter-live-dot" aria-hidden="true"></span>
-                    <span id="converterStatus" role="status" aria-live="polite" aria-atomic="true" data-i18n="ui.converter.ready">Ready to configure</span>
+                <div class="converter-live-side">
+                    <div class="converter-live-state">
+                        <span class="converter-live-dot" aria-hidden="true"></span>
+                        <span id="converterStatus" role="status" aria-live="polite" aria-atomic="true" data-i18n="ui.converter.ready">Ready to configure</span>
+                    </div>
+                    <p id="converterPausedLine" class="converter-paused-line" role="status" hidden></p>
                 </div>
             </header>
 
@@ -254,6 +257,7 @@
                             <p id="converterLanesTotal" class="converter-disclosure"></p>
                         </div>
                         <p id="converterConcurrencyHint" class="converter-disclosure" data-i18n="ui.converter.parallelConversionsHint">How many clips are converted at the same time. Hardware encoders may limit simultaneous sessions; software encoding uses more CPU and memory.</p>
+                        <p id="converterCpuLimitNote" class="converter-disclosure converter-cpu-limit" role="status" hidden></p>
                     </fieldset>
 
                     <fieldset class="converter-fieldset">
@@ -290,7 +294,7 @@
                         <label class="converter-confirm-row">
                             <input id="converterAutoEnabled" type="checkbox">
                             <span><strong data-i18n="ui.converter.autoEnable">Convert this source's new clips automatically</strong>
-                            <small data-i18n="ui.converter.autoDetail">Each source has its own: its new clips are converted on the schedule below with the settings above, saved for this source when you turn this on or change an option here. Other sources keep theirs, on or off.</small></span>
+                            <small data-i18n="ui.converter.autoDetail">Each source has its own: its new clips are converted on the schedule below with the settings above, saved for this source when you turn this on. Changing the schedule leaves them as they are; turn this off and on to use other settings. Other sources keep theirs, on or off.</small></span>
                         </label>
                         <ul id="converterAutoList" class="converter-auto-list" hidden></ul>
                         <div class="converter-auto-grid">

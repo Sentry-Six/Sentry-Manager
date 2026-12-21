@@ -1,6 +1,6 @@
 // window.electronAPI for the Sentry Studio renderer running as a web page
-// inside Sentry Six Manager. Same method names and return shapes as
-// src/preload.js; calls go to the Sentry Six Manager server over HTTP, and
+// inside Sentry Manager. Same method names and return shapes as
+// src/preload.js; calls go to the Sentry Manager server over HTTP, and
 // converter progress arrives over Server-Sent Events.
 //
 // Two pages load it: Studio's index.html (the Viewer tab) and encoder.html
@@ -13,6 +13,9 @@
 //   vehicle=<id>           the vehicle shown (picked in the shell)
 //   source=/footage/<car>  the encoder's source (Footage > Review conversion)
 //   date=YYYY-MM-DD        the viewer opens on this day (Footage > Play day)
+//   at=<clip>~<second>     and at this moment
+//   hour=HH                only this hour of that day (Footage > By hour); export=1 opens the
+//                          Export panel with its start and end set (both: renderer/script.js)
 (function () {
   'use strict';
 
@@ -38,7 +41,7 @@
     const res = await fetch(url, { method: 'POST', headers, body: body === undefined ? '' : JSON.stringify(body), credentials: 'same-origin', signal });
     if (res.status === 401) {
       top.location.href = '/login';
-      throw new Error('Signed out');
+      throw Object.assign(new Error('Signed out'), { status: 401 });
     }
     const data = await res.json().catch(() => null);
     if (!res.ok) throw Object.assign(new Error(data?.error || res.statusText), { status: res.status });
@@ -61,6 +64,18 @@
   const saveWarnedAt = new Map();
   const SAVE_WARN_EVERY_MS = 30000;
   const settings = () => (settingsPromise ||= fetch('/api/studio/settings', { credentials: 'same-origin' }).then((r) => r.json()).catch(() => ({})));
+
+  // the language is this browser's own choice: the server's shared copy changed it for everybody,
+  // and may hold one nobody chose
+  const LANGUAGE_KEY = 'sm-studio-language';
+  let language;
+  function ownLanguage() {
+    try { return localStorage.getItem(LANGUAGE_KEY) || language; } catch { return language; }
+  }
+  function keepLanguage(value) {
+    language = value;
+    try { localStorage.setItem(LANGUAGE_KEY, value); } catch { /* (kept until the page closes) */ }
+  }
 
   // ---- converter: invoke + live progress
   // (the read-only calls the Encoder waits on to start: a stuck one ends as NETWORK_ERROR instead of a skeleton forever)
@@ -241,6 +256,21 @@
     });
   }
 
+  // The days that may hold what a link asks for, best first. The Viewer lists
+  // a RecentClips clip under its own date and an event under its folder's, so
+  // a drive past midnight goes on under the next day, and an event just after
+  // midnight is there too, while the link names the day each one started.
+  function daysToTry(wantDay, atClip, listed, startsWithEvent) {
+    const clipDay = /^\d{4}-\d{2}-\d{2}/.exec(atClip || '')?.[0];
+    const from = clipDay || wantDay;
+    if (!from) return [];
+    const after = new Date(`${from}T12:00:00Z`);
+    if (Number.isNaN(after.getTime())) return listed.includes(wantDay) ? [wantDay] : [];
+    after.setUTCDate(after.getUTCDate() + 1);
+    const next = after.toISOString().slice(0, 10);
+    return [...new Set([clipDay, wantDay, next])].filter((d) => listed.includes(d) && (d !== next || d === wantDay || startsWithEvent(d)));
+  }
+
   const notAvailable = (what) => ({ success: false, error: `${what} is not available in the web version.` });
   const toShell = (msg) => {
     try {
@@ -251,7 +281,22 @@
   };
 
   const listeners = new Map();
-  const reads = { active: 0, at: 0, error: null }; // folder reads, for the viewer's status line
+  // folder reads, for the viewer's status line (failed: how many could not be read at all)
+  const reads = { active: 0, at: 0, error: null, failed: 0, failedAt: 0 };
+  // no answer, or the server in trouble (a refusal, such as for a folder that is gone, is an answer)
+  const READ_WAITS = [400, 1500];
+  const passing = (err) => !err.status || err.status === 429 || err.status >= 500;
+  async function readFolder(dirPath) {
+    for (let i = 0; ; i += 1) {
+      try {
+        return await post('/api/studio/readDir', { path: dirPath });
+      } catch (err) {
+        // (one that just failed for good: the rest of a day's folders are not each waited for)
+        if (!passing(err) || i >= READ_WAITS.length || Date.now() - reads.failedAt < 10000) throw err;
+        await new Promise((resolve) => { setTimeout(resolve, READ_WAITS[i]); });
+      }
+    }
+  }
   window.electronAPI = {
     openFolder: (startPath) => picker({ title: 'Choose a folder', startPath }),
     openFile: (filters) => picker({ title: 'Choose a file', files: true, extensions: (filters || []).flatMap((f) => f.extensions || []) }),
@@ -261,14 +306,19 @@
     },
     readDir: (dirPath) => {
       reads.active++;
-      return post('/api/studio/readDir', { path: dirPath }).catch((err) => {
+      return readFolder(dirPath).catch((err) => {
         reads.error = err;
+        if (passing(err)) {
+          reads.failed += 1;
+          reads.failedAt = Date.now();
+        }
         return [];
       }).finally(() => {
         reads.active--;
         reads.at = Date.now();
       });
     },
+    readsFailed: () => reads.failed,
     readFile: async (filePath) => (await post('/api/studio/readFile', { path: filePath })).text,
     exists: (filePath) => post('/api/studio/exists', { path: filePath }).catch(() => false),
     stat: (filePath) => post('/api/studio/stat', { path: filePath }).catch(() => null),
@@ -277,15 +327,19 @@
       toShell({ type: 'showInFolder', path: filePath });
       return Promise.resolve();
     },
-    deleteFolder: (folderPath) => post('/api/studio/trashFolder', { path: folderPath }).catch((err) => ({ success: false, error: err.message })),
-    deleteFolderWithReload: async (folderPath, baseFolderPath) => {
-      const result = await post('/api/studio/trashFolder', { path: folderPath }).catch((err) => ({ success: false, error: err.message }));
+    // day: only that day's recordings, for a folder that holds several days
+    deleteFolder: (folderPath, day = null) => post('/api/studio/trashFolder', { path: folderPath, day: day || undefined }).catch((err) => ({ success: false, error: err.message })),
+    deleteFolderWithReload: async (folderPath, baseFolderPath, day = null) => {
+      const result = await post('/api/studio/trashFolder', { path: folderPath, day: day || undefined }).catch((err) => ({ success: false, error: err.message }));
+      // A failed move keeps the page as it is, so the caller can say why.
+      if (!result?.success) return result || { success: false };
       try {
         sessionStorage.setItem('sm-pending-delete', JSON.stringify({ ...result, folderPath, baseFolderPath }));
       } catch {
         // ignore
       }
       location.reload();
+      // (it is in the bin already: the caller must not ask for it a second time)
       return { ...result, reloading: true };
     },
     checkPendingDelete: async () => {
@@ -374,7 +428,27 @@
     installAndRestart: async () => ({ success: false }),
     skipUpdate: async () => ({ success: true }),
     exitApp: async () => ({ success: false }),
-    getChangelog: async () => null,
+    // What's new from the server's changelog (GET /api/changelog), in the
+    // shape the Studio's update and changelog windows read; null when it
+    // cannot be read
+    getChangelog: async () => {
+      try {
+        const res = await fetch('/api/changelog', { credentials: 'same-origin', headers: { 'X-Requested-With': 'sentry-six-manager' } });
+        if (!res.ok) return null;
+        const v = await res.json();
+        const kind = { new: 'feature', improved: 'improvement', fixed: 'fix', security: 'security' };
+        return {
+          versions: (Array.isArray(v?.builds) ? v.builds : []).map((b) => ({
+            version: Number.isSafeInteger(b.build) ? String(b.build) : 'next',
+            date: b.date || '',
+            title: String(b.title || ''),
+            changes: (b.changes || []).map((c) => ({ type: kind[c.type] || 'improvement', description: String(c.text || '') }))
+          }))
+        };
+      } catch {
+        return null;
+      }
+    },
     getUpdateChannel: async () => 'stable',
     setUpdateChannel: async () => ({ success: false }),
     devOpenDevTools: async () => {}, devResetSettings: async () => {}, devForceLatestVersion: async () => {}, devSetOldVersion: async () => {},
@@ -389,12 +463,17 @@
     getSetting: async (key) => {
       // The Encoder tab never loads footage into the viewer behind it.
       if (key === 'defaultFolder') return embed === 'encoder' ? null : startFolder;
+      // The Encoder tab has no visible map: use the street map there so Studio
+      // does not probe Google Satellite and show its fallback notice over the form.
+      if (key === 'mapTileProvider' && embed === 'encoder') return 'openfreemap';
+      if (key === 'language') return ownLanguage();
       const all = await settings();
       if (Object.prototype.hasOwnProperty.call(all, key)) return all[key];
       return WEB_DEFAULTS[key];
     },
     setSetting: async (key, value) => {
       if (key === 'defaultFolder') return true; // chosen by the manager per vehicle
+      if (key === 'language') { keepLanguage(value); return true; }
       const all = await settings();
       let st = saveState.get(key);
       if (!st) {
@@ -464,7 +543,7 @@
     removeAllListeners: (channel) => listeners.delete(channel)
   };
 
-  // Telemetry checks can never be Off in Sentry Six Manager (insurance requirement;
+  // Telemetry checks can never be Off in Sentry Manager (insurance requirement;
   // the server upgrades Off to Quick as well), so the choice is removed.
   window.addEventListener('DOMContentLoaded', () => {
     const select = document.getElementById('converterVerifyMode');
@@ -551,9 +630,17 @@
         select.addEventListener('change', () => toShell({ type: 'select-vehicle', id: select.value }));
         document.getElementById('chooseFolderBtn')?.before(select);
       }
+      // times in the clock format of Settings (the Viewer keeps window._timeFormat as it changes)
+      let timeFormat = '12h';
+      const clock24 = settings().then((s) => { timeFormat = s?.timeFormat || '12h'; });
+      const clock = (hms) => {
+        const [h, m, s] = hms.split('-').map(Number);
+        const tail = `:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+        return (window._timeFormat || timeFormat) === '24h' ? `${String(h).padStart(2, '0')}${tail}` : `${h % 12 || 12}${tail} ${h < 12 ? 'AM' : 'PM'}`;
+      };
       // Find moments: a list of the day's hard braking, swerves and top
       // speeds under the clip list; picking one plays it (web/moments.js)
-      import('/web/moments.js').then(({ createMoments }) => {
+      Promise.all([import('/web/moments.js'), clock24]).then(([{ createMoments }]) => {
         const browser = document.getElementById('clipBrowser');
         if (!browser) return;
         const box = document.createElement('section');
@@ -563,21 +650,30 @@
         list.style.cssText = 'padding:0 6px 8px;max-height:220px;overflow:auto';
         box.append(list);
         browser.append(box);
-        const moments = createMoments(list, {
-          speedUnit: () => (window.sentryViewer?.metric?.() ? 'kmh' : 'mph'),
-          onPick: (m) => window.sentryViewer?.seekTo(m.clip, Math.max(0, m.second - 3)),
-          now: () => window.sentryViewer?.now?.() || null,
-          // a starred moment of another day: this page again, on that day
-          openAt: (x) => {
-            const q = new URLSearchParams(location.search);
-            q.set('date', x.day);
-            q.set('at', `${x.clip}~${x.second}`);
-            location.search = q.toString();
-          }
-        });
+        // a moment of another day: this page again, on that day
+        const openAt = (x) => {
+          const q = new URLSearchParams(location.search);
+          q.delete('hour');
+          q.set('date', x.day);
+          q.set('at', `${x.clip}~${x.second}`);
+          location.search = q.toString();
+        };
         let shown = null;
+        const moments = createMoments(list, {
+          clock,
+          speedUnit: () => (window.sentryViewer?.metric?.() ? 'kmh' : 'mph'),
+          onPick: (m) => {
+            if (window.sentryViewer?.seekTo(m.clip, Math.max(0, m.second - 3))) return;
+            // a drive past midnight: its later clips are under the next day here
+            if (window.sentryViewer?.lacks?.(m.clip)) openAt({ day: shown, clip: m.clip, second: m.second });
+          },
+          now: () => window.sentryViewer?.now?.() || null,
+          openAt
+        });
+        window.addEventListener('timeFormatChanged', () => { if (shown) moments.refresh(); });
         const follow = () => {
-          const day = window.sentryViewer?.day?.() || document.getElementById('dayFilter')?.value;
+          // (the server lists moments under the day a recording began)
+          const day = window.sentryViewer?.firstDay?.() || document.getElementById('dayFilter')?.value;
           if (day && /^\d{4}-\d{2}-\d{2}$/.test(day) && day !== shown) { shown = day; moments.load(vehicleId, day); }
         };
         document.getElementById('dayFilter')?.addEventListener('change', () => setTimeout(follow, 1500));
@@ -594,41 +690,50 @@
           main: () => window.sentryViewer?.main?.(),
           buttons: document.getElementById('settingsBtn')?.parentElement || null,
           step: (dir) => window.sentryViewer?.step?.(dir),
-          where: () => { const n = window.sentryViewer?.now?.(); return n ? { vehicle: vehicleId, day: n.clip.slice(0, 10), ...n } : null; },
+          where: () => { const n = window.sentryViewer?.now?.(); return n ? { vehicle: vehicleId, day: window.sentryViewer?.day?.() || n.clip.slice(0, 10), ...n } : null; },
           resumeTo: (pos) => {
             const q = new URLSearchParams(location.search);
+            q.delete('hour');
             q.set('date', pos.day);
             q.set('at', `${pos.clip}~${pos.second}`);
             location.search = q.toString();
           },
+          clock,
           offerResume: !params.get('at') && !params.get('date'),
           // Studio's floating panels can cover the cameras
           stepsFixed: true
         });
       }).catch(() => { /* without them */ });
-      // a link to a moment: at=<clip>~<second>, once that day has loaded
+      const openDay = (day) => {
+        const days = document.getElementById('dayFilter');
+        if (days.value === day) return;
+        days.value = day;
+        days.dispatchEvent(new Event('change'));
+      };
       const wantAt = String(params.get('at') || '').split('~');
+      const wantDay = params.get('date');
+      // the days still to try, once Studio has listed them
+      let tries = [];
+      // a link to a moment: at=<clip>~<second>, once that day has loaded
       if (wantAt[0]) {
         const since = Date.now();
         const seekAt = setInterval(() => {
           if (window.sentryViewer?.seekTo(wantAt[0], Math.max(0, (Number(wantAt[1]) || 0) - 3)) || Date.now() - since > 180000) clearInterval(seekAt);
+          // that day is loaded and does not have the clip: the next one that may
+          else if (tries.length > 1 && window.sentryViewer?.lacks?.(wantAt[0], tries[0])) {
+            tries.shift();
+            openDay(tries[0]);
+          }
         }, 500);
       }
       // Footage > Play day: pick that day once Studio has listed the days
-      const wantDay = params.get('date');
-      if (wantDay) {
+      if (wantDay || wantAt[0]) {
         const since = Date.now();
         const pickDay = setInterval(() => {
-          const days = document.getElementById('dayFilter');
-          if (!days || ![...days.options].some((o) => o.value === wantDay)) {
-            if (Date.now() - since > 180000) clearInterval(pickDay);
-            return;
-          }
-          clearInterval(pickDay);
-          if (days.value !== wantDay) {
-            days.value = wantDay;
-            days.dispatchEvent(new Event('change'));
-          }
+          const listed = [...(document.getElementById('dayFilter')?.options || [])].map((o) => o.value).filter(Boolean);
+          tries = daysToTry(wantDay, wantAt[0], listed, (day) => Boolean(window.sentryViewer?.startsWithEvent?.(day)));
+          if (tries.length) openDay(tries[0]);
+          if (tries.length || Date.now() - since > 180000) clearInterval(pickDay);
         }, 300);
       }
       // Studio reads the folders in the background; once that has gone

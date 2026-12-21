@@ -415,7 +415,7 @@ fn interrupted_pair(mounted: bool, extra: bool, after_close: &str) {
     let rec = c.app.state_of("car").unwrap();
     let id = item_id();
     let anchor = journal::Root::open(&c.app.vehicle("car").unwrap()).unwrap();
-    let files = plan_recording(&anchor.path, &anchor.store, &id, &rec.recordings[0], &rec).unwrap();
+    let files = plan_recording(&anchor.path, &anchor.store, &id, &rec.recordings[0], &rec, None).unwrap();
     let bin = root.join(&files[0].bin_rel);
     let source = root.join(CLIP);
     let reader = mounted.then(|| Reader::open(&source));

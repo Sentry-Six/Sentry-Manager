@@ -3,6 +3,8 @@ import { describeRows, deleteVerification, readOnlyBin, restoreItem, restoreResu
 
 import { api, esc, enc, icon, bytes, plural, when, emptyState, confirmDialog, toast, fail, busy, chip, CATEGORY, liveDraw } from '../core.js';
 import { state, vehiclePicker, vehicleById, loadVehicles } from '../state.js';
+import { readBinNote, KEPT_SAFE } from '/web/cleanupNotes.js';
+import { movedWhen, filesElsewhere, offTheList } from '/web/footageDays.js';
 
 let filter = null; // a vehicle id, or null for all
 
@@ -11,16 +13,31 @@ export async function render(ctx) {
   const { view } = ctx;
   if (filter && !vehicleById(filter)) filter = null;
   let items = [];
-  const load = async () => { items = (await api(`/api/bin${filter ? `?vehicle=${enc(filter)}` : ''}`)).items; };
+  let note = { auto: false, text: '' };
+  // whose list is on the page (a vehicle id, or null for all): Empty acts on that one only
+  let shown = null;
+  let asked = 0;
+  // (false: a newer load is under way, its answer counts)
+  const load = async () => {
+    const mine = ++asked;
+    const whose = filter;
+    const [out, words] = await Promise.all([api(`/api/bin${whose ? `?vehicle=${enc(whose)}` : ''}`), readBinNote(whose ? [vehicleById(whose)].filter(Boolean) : state.vehicles, api)]);
+    if (mine !== asked) return false;
+    items = out.items;
+    note = words;
+    shown = whose;
+    return true;
+  };
   await load();
   if (!ctx.alive()) return;
 
   const draw = () => {
     const total = items.reduce((n, i) => n + i.bytes, 0);
-    const v = filter ? vehicleById(filter) : null;
+    const v = shown ? vehicleById(shown) : null;
     view.innerHTML = `<div class="page">
-      <div class="page-head"><div><h1>Recycle Bin</h1><p class="lede">Cleanup can permanently delete eligible items after the time set for each vehicle. Restore returns files to Footage.</p></div>
-        <div class="head-actions">${state.vehicles.length > 1 ? vehiclePicker({ allowAll: true, selected: filter || '', id: 'bin-vehicle' }) : ''}</div></div>
+      <div class="page-head"><div><h1>Recycle Bin</h1>${note.auto ? '' : `<p class="lede">${esc(note.text)}</p>`}</div>
+        <div class="head-actions">${state.vehicles.length > 1 ? vehiclePicker({ allowAll: true, selected: shown || '', id: 'bin-vehicle' }) : ''}</div></div>
+      ${note.auto ? `<div class="note note-warn">${icon('info')}<span>${esc(note.text)}</span></div>` : ''}
       ${items.length ? `<div class="card">
           <div class="row-between" style="margin-bottom:6px"><div><b>${plural(items.length, 'item')}</b> <span class="muted">· ${bytes(total)} of files</span></div>
             <button class="btn btn-danger btn-sm" type="button" id="empty">${icon('trash')} Empty Recycle Bin</button></div>
@@ -28,7 +45,7 @@ export async function render(ctx) {
             const cat = CATEGORY[i.category] || CATEGORY.Other;
             const vname = state.vehicles.length > 1 ? vehicleById(i.vehicleId)?.name : '';
             return `<li class="list-item" data-item="${esc(i.id)}"><div class="grow"><b>${esc(cat.word)} · ${esc(i.startAt || i.label)}</b>
-              <div class="row" style="margin-top:6px">${chip(i.reason === 'encoder-backup' ? 'Encoder original' : i.reason === 'policy' ? 'Moved by a cleanup rule' : i.reason === 'recovered' ? 'Recovered' : 'Moved by you', i.reason === 'policy' ? 'violet' : 'grey')}<span class="muted small">${esc(vname ? `${vname} · ` : '')}${bytes(i.bytes)} · ${plural(i.files.length, 'file')} · moved ${esc(when(i.trashedAt))}</span></div>
+              <div class="row" style="margin-top:6px">${chip(i.reason === 'encoder-backup' ? 'Encoder original' : i.reason === 'policy' ? 'Moved by a cleanup rule' : i.reason === 'recovered' ? 'Recovered' : 'Moved by you', i.reason === 'policy' ? 'violet' : 'grey')}<span class="muted small">${esc(vname ? `${vname} · ` : '')}${bytes(i.bytes)} · ${plural(i.files.length, 'file')} · moved ${esc(esc(movedWhen(i, when)))}</span></div>
               ${i.files.some((f) => f.conflict) ? '<p class="small" style="color:var(--warn);margin-top:6px">Some files couldn’t be put back because a file with the same name is there now.</p>' : ''}</div>
               <div class="item-actions"><button class="btn btn-primary btn-sm" type="button" data-restore>${icon('restore')} Restore</button>
               <button class="btn btn-ghost btn-sm" type="button" data-delete>Delete forever</button></div></li>`;
@@ -37,7 +54,20 @@ export async function render(ctx) {
     </div>`;
     wire();
   };
-  const refresh = async () => { try { await load(); } catch (err) { return fail(err); } if (ctx.alive()) draw(); return undefined; };
+  // (when it fails, the list and the picker go back to the vehicle still shown)
+  const refresh = async () => {
+    const mine = asked + 1;
+    try {
+      if (!(await load())) return undefined;
+    } catch (err) {
+      if (mine !== asked || !ctx.alive()) return undefined;
+      filter = shown;
+      draw();
+      return fail(err);
+    }
+    if (ctx.alive()) draw();
+    return undefined;
+  };
   const wire = () => {
     describeRows(view, items);
     if (!admin) readOnlyBin(view);
@@ -58,7 +88,10 @@ export async function render(ctx) {
           try {
             const result = await api(`/api/bin/${enc(item.id)}/delete`, { body: { confirm: true } });
             toast(`Deleted. ${bytes(result.bytes)} of files removed.` + deleteVerification([result]), { kind: 'good' });
-          } catch (err) { fail(err); }
+          } catch (err) {
+            if (!filesElsewhere(err)) fail(err);
+            else await offTheList(item.id, esc(item.label), api, confirmDialog).then((off) => off && toast('Removed from the list.', { kind: 'good' }), fail);
+          }
         });
         await loadVehicles().catch(() => {});
         refresh();
@@ -66,12 +99,13 @@ export async function render(ctx) {
     });
     view.querySelector('#empty')?.addEventListener('click', async (e) => {
       const total = items.reduce((n, i) => n + i.bytes, 0);
-      const v = filter ? vehicleById(filter) : null;
+      const v = shown ? vehicleById(shown) : null;
+      const whose = shown;
       const ids = items.map(item => item.id);
       if (!(await confirmDialog({ title: 'Empty the Recycle Bin?', body: `<p>${plural(items.length, 'item')} (${bytes(total)})${v ? ` of ${esc(v.name)}` : ''} will be permanently deleted.</p><p class="muted">This can’t be undone.</p>`, ok: 'Empty Recycle Bin', danger: true }))) return;
       await busy(e.currentTarget, async () => {
         try {
-          const out = await api('/api/bin/empty', { body: { ids, confirm: true, vehicle: filter || null } });
+          const out = await api('/api/bin/empty', { body: { ids, confirm: true, vehicle: whose } });
           toast(emptyResult(out, bytes), { kind: out.failed ? 'bad' : 'good' });
         } catch (err) { fail(err); }
       });

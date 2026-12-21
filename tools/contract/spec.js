@@ -20,6 +20,8 @@
 // machine itself (CPU, memory, disks), which no two servers share.
 
 const SKIP = {
+  'GET /api/vehicles/:id/hours': 'hourly footage was added after the Node server and is checked by frozen.js',
+  'GET /api/mqtt': 'MQTT settings are checked live by frozen.js',
   'GET /api/changelog': 'release-specific notes added after the Node server; covered by the signed-in route and registry tests',
   'GET /api/events': 'live stream (Server-Sent Events): see docs/api-contract.md "Live updates"',
   'GET /api/converter/events': 'live stream (Server-Sent Events): see docs/api-contract.md "Live updates"',

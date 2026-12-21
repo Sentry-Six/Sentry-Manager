@@ -308,8 +308,25 @@ pub fn ids_of_head(head: Option<&Map<String, Value>>) -> Option<IndexMap<String,
 
 /// Write a file whole or not at all.
 pub fn write_atomic(file: &Path, body: &[u8]) -> std::io::Result<()> {
+    write_whole(file, body, false)
+}
+
+/// write_atomic, its bytes on the disk before it gets its name (a power cut leaves no empty file).
+pub fn write_synced(file: &Path, body: &[u8]) -> std::io::Result<()> {
+    write_whole(file, body, true)
+}
+
+fn write_whole(file: &Path, body: &[u8], sync: bool) -> std::io::Result<()> {
     let tmp = file.with_file_name(format!("{}.{}.tmp", file.file_name().unwrap().to_string_lossy(), std::process::id()));
-    let r = std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, file));
+    let put = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(body)?;
+        if sync {
+            super::util::sync_file(&f)?;
+        }
+        Ok(())
+    };
+    let r = put().and_then(|_| std::fs::rename(&tmp, file));
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

@@ -180,6 +180,54 @@ fn a_damaged_journal_line_that_adds_clips_is_refused() {
 
 /// Every poll lists the jobs: a damaged job is copied aside once, not once per poll.
 #[test]
+fn only_an_old_finished_job_nothing_needs_is_removed() {
+    let root = tmp("remove");
+    let store = quiet(&root);
+    let day = 86_400_000i64;
+    let now = 200 * day;
+    let make = |id: &str, state: &str, at: i64, clip_state: &str, extra: Value| {
+        let mut c = clip(0);
+        c["state"] = json!(clip_state);
+        match clip_state {
+            "completed" => (c["outputPath"], c["outputBytes"]) = (c["sourcePath"].clone(), json!(1)),
+            "failed" => c["failure"] = json!({ "code": "encode-failed", "retryable": false }),
+            _ => {}
+        }
+        let mut j = initial(id, vec![c]);
+        j.insert("state".into(), json!(state));
+        j.insert("updatedAt".into(), json!(at));
+        if state == "completed" {
+            j.insert("summaryDismissed".into(), json!(true));
+        }
+        for (k, v) in extra.as_object().unwrap() {
+            j.insert(k.clone(), v.clone());
+        }
+        store.create(&j).unwrap();
+    };
+    make("old", "completed", 100 * day, "completed", json!({}));
+    make("cancelled", "cancelled", 100 * day, "cancelled", json!({}));
+    make("recent", "completed", 190 * day, "completed", json!({}));
+    make("failed-clip", "completed", 100 * day, "failed", json!({}));
+    make("next-part", "completed", 100 * day, "completed", json!({ "moreAfter": "SentryClips/a" }));
+    make("paused", "paused", 100 * day, "queued", json!({}));
+    make("set-aside", "completed", 100 * day, "completed", json!({}));
+    fs::write(root.join("set-aside/job.json.set-aside-x"), b"{}").unwrap();
+    store.summaries().unwrap();
+    let gone: Vec<String> = store.job_folders().unwrap().into_iter().filter(|id| store.remove_finished(id, now - 90 * day).unwrap()).collect();
+    assert_eq!(gone, ["cancelled", "old"]);
+    assert!(!root.join("old").exists() && store.load("old").unwrap().is_none());
+    assert_eq!(store.summaries().unwrap().len(), 5);
+    assert!(store.load("set-aside").unwrap().is_some() && store.load("failed-clip").unwrap().is_some());
+    // what a stop left of a removal is no job, and goes
+    fs::create_dir_all(root.join(".removed-x")).unwrap();
+    fs::write(root.join(".removed-x/job.json"), b"{}").unwrap();
+    assert!(store.job_folders().unwrap().iter().all(|n| !n.contains("removed")));
+    store.clear_removed();
+    assert!(!root.join(".removed-x").exists());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn a_damaged_job_is_copied_aside_once_however_often_it_is_read() {
     let root = tmp("corrupt-once");
     let store = quiet(&root);
@@ -392,7 +440,7 @@ fn apply_step(store: &JobStore, prev: &Manifest, step: &Value) -> R<Manifest> {
     if step.get("complete") == Some(&json!(true)) {
         let mut counters = super::super::contracts::create_empty_counters();
         for it in prev.items.iter() {
-            counters = super::super::contracts::add_completed_file(&counters, it.value());
+            counters = super::super::contracts::add_completed_file(&counters, &it.value());
         }
         let summary = super::super::contracts::serialize_summary(&counters);
         return store.transition(prev.id(), Patch::new().set("state", json!("completed")).set("counters", counters).set("summary", summary));
@@ -973,4 +1021,154 @@ fn a_job_that_includes_other_folders_is_created_and_reloads() {
     m["config"]["groupOrder"] = json!(["SavedClips", "SentryClips", "OtherClips"]);
     assert!(store.create(&m).is_err(), "the order names the three Tesla groups only");
     fs::remove_dir_all(root).unwrap();
+}
+
+// ---- clips kept on disk -------------------------------------------------------
+
+/// How the store read a job file before its clips were read one at a time (the whole file
+/// parsed, normalize_manifest of its value), for comparison: Some(JSON) or None (set aside).
+fn read_whole(bytes: &[u8], id: &str) -> Option<String> {
+    serde_json::from_str::<Value>(&String::from_utf8_lossy(bytes)).ok().and_then(|v| normalize_manifest(&v).ok()).filter(|m| m.id() == id).map(|m| m.to_json())
+}
+
+fn varied_clip(i: usize) -> Value {
+    let mut c = clip(i);
+    match i % 5 {
+        0 => {
+            c["state"] = json!("completed");
+            c["outputPath"] = c["sourcePath"].clone();
+            c["outputBytes"] = json!(20_000_000 + i);
+            c["resultCode"] = json!("converted-cleanup-pending");
+        }
+        1 => {
+            c["state"] = json!("failed");
+            c["failure"] = json!({ "code": "decode-failed", "retryable": false });
+        }
+        2 => c["ownedPaths"] = json!({ "stagedSource": format!("/data/converter-temp/{i}.mp4") }),
+        3 => {
+            c["relativePath"] = json!(format!("SentryClips/é ü q {i}/x-front.mp4"));
+            c["sourcePath"] = json!(format!("/footage/car/TeslaCam/SentryClips/é ü q {i}/x-front.mp4"));
+        }
+        _ => {}
+    }
+    c
+}
+
+#[test]
+fn a_job_file_read_a_clip_at_a_time_is_the_job_read_whole() {
+    let root = tmp("stream-same");
+    let store = quiet(&root);
+    let created = store.create(&initial("job-s", (0..600).map(varied_clip).collect())).unwrap();
+    let path = root.join("job-s").join(MANIFEST_NAME);
+    let written = fs::read(&path).unwrap();
+    assert_eq!(read_whole(&written, "job-s").as_deref(), Some(created.to_json().as_str()));
+    let text = String::from_utf8(written.clone()).unwrap();
+    let pretty = serde_json::to_string_pretty(&serde_json::from_str::<Value>(&text).unwrap()).unwrap();
+    // files as this store writes them, and others: each must read back as reading it whole did
+    let variants: Vec<(&str, Vec<u8>)> = vec![
+        ("as written", written.clone()),
+        ("pretty", pretty.clone().into_bytes()),
+        ("no newline", text.trim_end().as_bytes().to_vec()),
+        ("a field twice", text.replacen("{\"schemaVersion\":1,", "{\"schemaVersion\":7,\"schemaVersion\":1,", 1).into_bytes()),
+        ("items twice", text.replacen("\"items\":[", "\"items\":[],\"items\":[", 1).into_bytes()),
+        ("items first empty", text.replacen("\"items\":[", "\"items\":[{\"id\":\"x\"}],\"items\":[", 1).into_bytes()),
+        ("trailing text", format!("{text}x").into_bytes()),
+        ("cut short", written[..written.len() / 2].to_vec()),
+        ("not UTF-8", { let mut b = written.clone(); let at = text.find("é").unwrap(); b[at] = 0xff; b }),
+        ("a bad clip", text.replacen("\"state\":\"queued\"", "\"state\":7", 1).into_bytes()),
+        ("a clip field unknown", text.replacen("\"attempts\":0", "\"attempts\":0,\"secret\":1", 1).into_bytes()),
+        ("two clips one id", text.replacen("item-000002", "item-000001", 1).into_bytes()),
+        ("another id", text.replacen("\"id\":\"job-s\"", "\"id\":\"job-t\"", 1).into_bytes()),
+        ("not an object", b"[1,2]".to_vec()),
+        ("items not a list", text.replacen("\"items\":[", "\"items\":{\"a\":[", 1).replacen("],\"counters\"", "]},\"counters\"", 1).into_bytes()),
+        ("empty", vec![]),
+    ];
+    for (name, bytes) in variants {
+        fs::write(&path, &bytes).unwrap();
+        let bodies = Bodies::create(&root).unwrap();
+        let want = read_whole(&bytes, "job-s");
+        match stream::read_job_file(&path, Some(&bodies)).unwrap() {
+            stream::Streamed::Read(m) if m.id() == "job-s" => {
+                assert_eq!(Some(m.to_json()), want, "{name}: read a clip at a time, not as whole");
+                assert!(m.items.iter().all(|i| i.kept_in() == Some(bodies.id())), "{name}: clips kept on disk");
+            }
+            stream::Streamed::Other | stream::Streamed::Read(_) => {}
+            _ => panic!("{name}: unchanged file read as changed or missing"),
+        }
+        // and the store answers what it answered (the same job, or the file set aside)
+        let fresh = quiet(&root);
+        match fresh.load("job-s") {
+            Ok(Some(m)) => assert_eq!(Some(m.to_json()), want, "{name}"),
+            Err(e) => {
+                assert!(want.is_none(), "{name}: refused ({}) but reads whole", e.code);
+                assert_eq!(e.code, "CORRUPT_MANIFEST", "{name}");
+            }
+            Ok(None) => panic!("{name}: missing"),
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clips_are_kept_on_disk_read_back_changed_and_written_whole() {
+    let root = tmp("kept");
+    let store = quiet(&root);
+    let created = store.create(&initial("job-k", (0..2500).map(varied_clip).collect())).unwrap();
+    // written whole: every clip kept in the job's file of clips
+    let home = created.items[0].kept_in();
+    assert!(home.is_some() && created.items.iter().all(|i| i.kept_in() == home));
+    // read back (a new store, as after a restart): in a file of its own
+    let other = quiet(&root);
+    let read = other.load("job-k").unwrap().unwrap();
+    assert_eq!(read.to_json(), created.to_json());
+    assert!(read.items.iter().all(|i| i.kept_in().is_some() && i.kept_in() != home));
+    // changes: the new clips are kept on disk; the journal holds them as before
+    let mut cur = store.transition("job-k", Patch::new().set("state", json!("waiting"))).unwrap();
+    for r in 0..1500 {
+        let id = format!("item-{:06}", 5 * (r % 400) + 5);
+        let items: Vec<ItemIn> = cur.items.iter().map(|i| if i.id() == id { changed(i, json!({ "attempts": r % 3 + 1 })) } else { ItemIn::Trusted(i.clone()) }).collect();
+        cur = store.transition("job-k", Patch::new().items(items)).unwrap();
+        assert!(cur.items.iter().all(|i| i.kept_in().is_some()), "change {r}");
+    }
+    // (1500 changes: the job was written whole again on the way, its clips moved to a new file)
+    let homes: std::collections::HashSet<_> = cur.items.iter().map(|i| i.kept_in()).collect();
+    assert_eq!(homes.len(), 1);
+    assert_ne!(homes.into_iter().next().unwrap(), home);
+    // what a restart reads (job file and journal) is what the store holds
+    let after = quiet(&root).load("job-k").unwrap().unwrap();
+    assert_eq!(after.to_json(), cur.to_json());
+    assert_eq!(after.items[4].value(), cur.items[4].value());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_journal_read_a_record_at_a_time_replays_as_before_and_a_torn_line_is_ignored() {
+    let root = tmp("journal-stream");
+    let store = quiet(&root);
+    store.create(&initial("job-j", (0..50).map(varied_clip).collect())).unwrap();
+    let mut cur = store.transition("job-j", Patch::new().set("state", json!("waiting"))).unwrap();
+    let mut seen = vec![];
+    for r in 0..30 {
+        let mut items: Vec<ItemIn> = cur.items.iter().map(|i| if i.id() == "item-000003" { changed(i, json!({ "attempts": r % 3 + 1 })) } else { ItemIn::Trusted(i.clone()) }).collect();
+        if r % 10 == 0 {
+            items.push(ItemIn::Raw(clip(1000 + r)));
+        }
+        cur = store.transition("job-j", Patch::new().items(items)).unwrap();
+        seen.push(cur.to_json());
+    }
+    let journal = root.join("job-j").join(JOURNAL_NAME);
+    let full = fs::read(&journal).unwrap();
+    assert_eq!(quiet(&root).load("job-j").unwrap().unwrap().to_json(), *seen.last().unwrap());
+    // a crash in the middle of the last record: the job as of the record before
+    let last_start = full[..full.len() - 1].iter().rposition(|b| *b == b'\n').unwrap() + 1;
+    for cut in [last_start + 1, last_start + (full.len() - last_start) / 2, full.len() - 1] {
+        fs::write(&journal, &full[..cut]).unwrap();
+        assert_eq!(quiet(&root).load("job-j").unwrap().unwrap().to_json(), seen[seen.len() - 2], "cut at {cut}");
+    }
+    // a damaged record that is not the last: set aside, as before
+    let mut damaged = full.clone();
+    damaged[last_start - 5] = b'{';
+    fs::write(&journal, &damaged).unwrap();
+    assert_eq!(quiet(&root).load("job-j").unwrap_err().code, "CORRUPT_MANIFEST");
+    let _ = fs::remove_dir_all(&root);
 }

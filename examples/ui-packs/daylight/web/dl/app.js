@@ -5,7 +5,6 @@ import { $, $$, api, esc, icon, store, toast, reducedMotion, clockPref } from '.
 import { state, emit, on, loadVehicles, loadNotes, loadJobs, unreadCount, binCount } from './state.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
 
-import('/web/changelog.js').then(m => m.startChangelog()).catch(() => {});
 
 const ROUTES = {
   home: { label: 'Today', icon: 'home', group: 'main', load: () => import('./pages/home.js') },
@@ -81,7 +80,7 @@ export function updateBadges() {
   set('encoder', converting ? '•' : '', 'busy');
   set('more', unread ? String(unread) : '', 'bad');
   $('#bell-top').setAttribute('aria-label', unread ? `Alerts, ${unread} new` : 'Alerts');
-  document.title = `${unread ? `(${unread}) ` : ''}${ROUTES[current.route]?.label || 'Today'} · Sentry Six`;
+  document.title = `${unread ? `(${unread}) ` : ''}${ROUTES[current.route]?.label || 'Today'} · Sentry Manager`;
 }
 
 // ---------- the server's bars at the top of the page ----------
@@ -304,10 +303,12 @@ document.addEventListener('error', (e) => {
   state.loaded = true;
   render();
   connect();
+  // once after an update: what changed (whatsnew.js)
+  import('./whatsnew.js').then((m) => m.whatsNewAfterUpdate()).catch(() => {});
 })();
 
 // Footage thumbnails flip through their recording under the mouse (web/scrub.js)
-import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.thumb')).catch(() => {});
+import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.thumb, .dh-pic')).catch(() => {});
 // saved by converting, month by month, wherever a page puts a placeholder (web/savingsChart.js)
 import('/web/savingsChart.js').then((m) => m.watchSavingsCharts(document.body)).catch(() => {});
 // the hidden Nerd settings: tap Version seven times on the Settings page (web/nerd.js)

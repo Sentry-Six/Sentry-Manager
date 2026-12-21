@@ -9,7 +9,7 @@ let overviewStatus;
 before(async () => {
   // The browser pack has no package.json: load status.js and its one import
   // (format.js) as data URLs, the way the other s6 checks load their modules.
-  const dir = path.resolve(__dirname, '../../examples/ui-packs/sentry-six/web/s6');
+  const dir = path.resolve(__dirname, '../../examples/ui-packs/sentry/web/s6');
   const url = (src) => 'data:text/javascript;base64,' + Buffer.from(src).toString('base64');
   const format = url(readFileSync(path.join(dir, 'format.js'), 'utf8'));
   const status = readFileSync(path.join(dir, 'status.js'), 'utf8').replace("from './format.js'", `from '${format}'`);

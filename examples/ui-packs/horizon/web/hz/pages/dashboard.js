@@ -251,7 +251,7 @@ export default {
       const e = s.encoder;
       $('#d-enc').innerHTML = e ? `<div class="row"><span class="pill ${e.running ? 'cyan' : 'org'}">${h(e.state || 'idle')}</span><span class="small dim">${e.workers.length} of ${e.concurrency ?? '—'} lanes busy${e.device ? ` · ${h(e.device.encoder)}${e.device.gpuName ? ` on ${h(e.device.gpuName)}` : ''}` : ''}</span></div>
           ${e.workers.map((w) => `<div class="lane-mini"><span class="mono ell small">${h(String(w.relativePath || '').split('/').pop())}</span>${bar(w.durationUs ? (w.outTimeUs / w.durationUs) * 100 : 0)}<span class="num small">${ok(w.fps) ? `${Math.round(w.fps)} fps` : ''}</span></div>`).join('')}
-          <p class="small faint">${fixed(e.run?.clips)} clips this run · saved ${size(e.run?.savedB)}${e.run && ok(e.run.wh) ? ` · ${wh(e.run.wh)}${e.run.nodeWh > 0 ? ` (${wh(e.run.nodeWh)} on nodes)` : ''}` : ''}</p>` : '<p class="small dim">The engine is idle. No conversion is running.</p><a class="btn sm" href="#/encoder?new=1">' + ico('play') + 'Start a conversion</a>';
+          <p class="small faint">${fixed(e.run?.clips)} clips this run, ${size(e.run?.savedB)} smaller${e.run && ok(e.run.wh) ? ` · ${wh(e.run.wh)}${e.run.nodeWh > 0 ? ` (${wh(e.run.nodeWh)} on nodes)` : ''}` : ''}</p>` : '<p class="small dim">The engine is idle. No conversion is running.</p><a class="btn sm" href="#/encoder?new=1">' + ico('play') + 'Start a conversion</a>';
       $('#d-fs').innerHTML = (s.filesystems || []).map((f) => {
         const u = ok(f.usedB) && f.totalB ? (f.usedB / f.totalB) * 100 : null;
         return `<div class="fs"><div class="row"><b>${h(f.label)}</b><span class="num small dim">${u === null ? '—' : `${size(f.freeB)} free`}</span></div>${bar(u, u > 92 ? 'red' : u > 80 ? 'org' : '')}<p class="mono tiny faint ell">${h(f.path)}</p>
@@ -270,17 +270,17 @@ export default {
       const savedTxt = (s) => (s?.bytes ? `${size(s.bytes)} · ${count(s.clips, 'clip')} replaced` : 'none yet');
       const all = app.vehicles.reduce((t, v) => ({ bytes: t.bytes + (v.saved?.bytes || 0), clips: t.clips + (v.saved?.clips || 0) }), { bytes: 0, clips: 0 });
       // and how many days of footage there are (any car's; one day once)
-      box.innerHTML = `<p class="small num">Freed by conversions: <b>${savedTxt(all)}</b> · Days of footage: <b>${ok(app.footageDays) ? count(app.footageDays, 'day') : '—'}</b></p>` + app.vehicles.map((v) => {
+      box.innerHTML = `<p class="small num">Saved by conversions: <b>${savedTxt(all)}</b> · Days of footage: <b>${ok(app.footageDays) ? count(app.footageDays, 'day') : '—'}</b></p>` + app.vehicles.map((v) => {
         const sh = v.share || {};
         const u = ok(sh.totalBytes) && sh.totalBytes ? (1 - sh.freeBytes / sh.totalBytes) * 100 : null;
         const cats = Object.entries(v.inventory?.byCategory || {}).map(([c, x]) => pill(`${c} ${x.recordings}`, c === 'Sentry' ? 'org' : c === 'Saved' ? 'grn' : 'cyan')).join('');
-        return `<div class="carcard"><div class="row"><b>${h(v.name)}</b>${!sh.healthy ? pill('offline', 'red') : sh.writable === false ? pill('read-only', 'org') : pill('online', 'grn')}</div>
+        return `<div class="carcard"><div class="row"><b>${h(v.name)}</b>${!sh.healthy ? pill('offline', 'red') : v.scanError ? pill('footage not readable', 'red') : sh.writable === false ? pill(sh.full ? 'share full' : 'read-only', 'org') : pill('online', 'grn')}</div>
           ${bar(u, u > 95 ? 'red' : u > 85 ? 'org' : '')}
-          <p class="small dim num">${size(sh.freeBytes)} free of ${size(sh.totalBytes)} · ${size(v.inventory?.bytes)} of footage · ${ok(v.inventory?.days) ? count(v.inventory.days, 'day') : '— days'} · freed ${savedTxt(v.saved)}</p>
+          <p class="small dim num">${size(sh.freeBytes)} free of ${size(sh.totalBytes)} · ${size(v.inventory?.bytes)} of footage · ${ok(v.inventory?.days) ? count(v.inventory.days, 'day') : '— days'} · saved ${savedTxt(v.saved)}</p>
           ${(() => { const f = fullIn(v.storage); return f ? `<p class="small num ${f.tone === 'bad' ? 'badtx' : f.tone === 'warn' ? 'warm' : 'dim'}">${h(f.text)}</p>` : ''; })()}
           <div class="row">${cats}</div>
           <div data-savings-chart="${h(v.id)}"></div>
-          ${sh.warning ? `<p class="small warm">${h(sh.warning)}</p>` : ''}${sh.lastError ? `<p class="small badtx">${h(sh.lastError)}</p>` : ''}
+          ${v.scanError ? `<p class="small badtx">${h(v.scanError)}</p>` : sh.warning ? `<p class="small warm">${h(sh.warning)}</p>` : ''}${sh.lastError ? `<p class="small badtx">${h(sh.lastError)}</p>` : ''}
           ${app.admin ? `<div class="row"><button class="btn sm" type="button" data-scan="${h(v.id)}">${ico('refresh')}Refresh inventory</button>${sh.healthy ? '' : `<button class="btn sm" type="button" data-recon="${h(v.id)}">Reconnect</button>`}</div>` : ''}</div>`;
       }).join('');
       box.querySelectorAll('[data-scan]').forEach((b) => { b.onclick = () => act(b, async () => { await api(`/api/vehicles/${encodeURIComponent(b.dataset.scan)}/scan`, { body: {} }); toast('Refreshing the inventory. Jobs shows the progress.'); }); });

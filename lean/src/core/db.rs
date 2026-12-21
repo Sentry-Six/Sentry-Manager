@@ -105,14 +105,21 @@ pub struct Job {
     pub finished_at: Option<i64>,
     pub result: Value,
     pub external_id: Option<String>,
+    /// of its time from start to end, what it was paused or over (a conversion retried days later)
+    pub idle_ms: i64,
 }
 
 impl Job {
-    /// jobRow's JSON (the key order of the Node answer).
+    /// jobRow's JSON (the key order of the Node answer), with tookMs, the time it ran, where
+    /// that is not simply finishedAt - startedAt.
     pub fn to_json(&self) -> Value {
-        json!({ "id": self.id, "type": self.kind, "vehicleId": self.vehicle_id, "status": self.status, "title": self.title,
+        let mut v = json!({ "id": self.id, "type": self.kind, "vehicleId": self.vehicle_id, "status": self.status, "title": self.title,
             "detail": self.detail, "startedAt": self.started_at, "finishedAt": self.finished_at, "result": self.result,
-            "externalId": self.external_id })
+            "externalId": self.external_id });
+        if let (Some(end), true) = (self.finished_at, self.idle_ms > 0) {
+            v["tookMs"] = json!((end - self.started_at - self.idle_ms).max(0));
+        }
+        v
     }
 }
 
@@ -233,6 +240,16 @@ fn misfit(e: &rusqlite::Error) -> bool {
     matches!(e, FromSqlConversionFailure(..) | IntegralValueOutOfRange(..) | Utf8Error(_) | InvalidColumnIndex(_) | InvalidColumnName(_) | InvalidColumnType(..))
 }
 
+/// How bad a notification's level is: an open one raised at a higher rank is a new entry.
+pub(crate) fn level_rank(level: &str) -> u8 {
+    match level {
+        "critical" => 3,
+        "warning" => 2,
+        "info" => 1,
+        _ => 0,
+    }
+}
+
 /// query_row's answer: None for no row (or one that does not fit), an error when the database failed.
 pub(crate) fn one<T>(r: rusqlite::Result<T>) -> rusqlite::Result<Option<T>> {
     match r {
@@ -271,6 +288,7 @@ fn job_row(r: &Row) -> rusqlite::Result<Job> {
         // `r.result ? parse(r.result, null) : null`
         result: result.filter(|s| !s.is_empty()).and_then(|s| parse(&s)).unwrap_or(Value::Null),
         external_id: r.get("external_id")?,
+        idle_ms: r.get("idle_ms")?,
     })
 }
 
@@ -334,6 +352,8 @@ impl Db {
         for col in ["agent TEXT", "ip TEXT", "seen_at INTEGER"] {
             let _ = conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {col}"));
         }
+        // (what a job's "Took" leaves out; also added to databases from before)
+        let _ = conn.execute_batch("ALTER TABLE jobs ADD COLUMN idle_ms INTEGER NOT NULL DEFAULT 0");
         conn.execute_batch(CATALOG_SCHEMA)?;
         Ok(Db { conn: Mutex::new(conn), read: None, file: None, identity: None, last_notify_changed: Mutex::new(true) })
     }
@@ -677,6 +697,12 @@ impl Db {
         Ok(())
     }
 
+    /// What a job's "Took" leaves out: the time it was paused or over before it ran again.
+    pub fn set_job_idle(&self, id: i64, idle_ms: i64) -> DbResult<()> {
+        self.conn().execute("UPDATE jobs SET idle_ms = ? WHERE id = ?", params![idle_ms.max(0), id])?;
+        Ok(())
+    }
+
     pub fn job_by_external(&self, external_id: &str) -> DbResult<Option<Job>> {
         let c = self.reader();
         let mut s = c.prepare_cached("SELECT * FROM jobs WHERE external_id = ?")?;
@@ -754,26 +780,38 @@ impl Db {
         let level = n.level.clone().unwrap_or_else(|| "warning".into());
         let c = self.conn();
         let mut changed = true;
+        let mut worse = None;
         let mut out = None;
         if let Some(key) = n.dedupe_key.as_deref().filter(|k| !k.is_empty()) {
-            if let Some(id) = one(c.query_row("SELECT id FROM notifications WHERE dedupe_key = ? AND resolved_at IS NULL", [key], |r| r.get::<_, i64>(0)))? {
-                let ch = c.execute(
-                    "UPDATE notifications SET level = ?, title = ?, message = ?, updated_at = ? WHERE id = ? AND (level IS NOT ? OR title IS NOT ? OR message IS NOT ?)",
-                    params![level, n.title, n.message, now, id, level, n.title, n.message],
-                )?;
-                changed = ch > 0;
-                out = Some(id);
+            if let Some((id, was)) = one(c.query_row("SELECT id, level FROM notifications WHERE dedupe_key = ? AND resolved_at IS NULL", [key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))))? {
+                if level_rank(&level) > level_rank(&was) {
+                    worse = Some(id);
+                } else {
+                    let ch = c.execute(
+                        "UPDATE notifications SET level = ?, title = ?, message = ?, updated_at = ? WHERE id = ? AND (level IS NOT ? OR title IS NOT ? OR message IS NOT ?)",
+                        params![level, n.title, n.message, now, id, level, n.title, n.message],
+                    )?;
+                    changed = ch > 0;
+                    out = Some(id);
+                }
             }
         }
         let id = match out {
             Some(id) => id,
             None => {
-                c.execute(
+                // (one that turned worse is news: closed, and a new, unread entry opened, both or neither)
+                let tx = c.unchecked_transaction()?;
+                if let Some(id) = worse {
+                    tx.execute("UPDATE notifications SET resolved_at = ? WHERE id = ?", params![now, id])?;
+                }
+                tx.execute(
                     "INSERT INTO notifications (kind, level, vehicle_id, title, message, created_at, updated_at, dedupe_key)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     params![n.kind, level, n.vehicle_id, n.title, n.message, now, now, n.dedupe_key],
                 )?;
-                c.last_insert_rowid()
+                let id = tx.last_insert_rowid();
+                tx.commit()?;
+                id
             }
         };
         *self.last_notify_changed.lock().unwrap() = changed;
@@ -1061,6 +1099,21 @@ mod tests {
     }
 
     #[test]
+    fn took_leaves_out_the_days_between_a_conversion_and_its_retry() {
+        let db = Db::memory().unwrap();
+        let id = db.start_job(&NewJob { kind: "conversion".into(), title: "Convert".into(), external_id: Some("converter:9".into()), ..Default::default() }).unwrap();
+        let hour = 3_600_000;
+        let at = |from: i64, to: i64| db.conn().execute("UPDATE jobs SET started_at = ?, finished_at = ? WHERE id = ?", params![from, to, id]).unwrap();
+        at(hour, 4 * hour);
+        assert!(db.job_by_external("converter:9").unwrap().unwrap().to_json().get("tookMs").is_none(), "only where it differs");
+        // (retried 69 h after its end, for 5 minutes)
+        at(hour, 73 * hour + 300_000);
+        db.set_job_idle(id, 69 * hour).unwrap();
+        let j = db.job_by_external("converter:9").unwrap().unwrap().to_json();
+        assert_eq!((j["startedAt"].as_i64(), j["tookMs"].as_i64()), (Some(hour), Some(3 * hour + 300_000)));
+    }
+
+    #[test]
     fn notifications_dedupe() {
         let db = Db::memory().unwrap();
         let n = NewNotification { kind: "share".into(), title: "down".into(), dedupe_key: Some("share:a".into()), ..Default::default() };
@@ -1070,6 +1123,13 @@ mod tests {
         assert!(!db.last_notify_changed());
         assert_eq!(db.notify(&NewNotification { message: Some("more".into()), ..n.clone() }).unwrap(), id);
         assert!(db.last_notify_changed());
+        // one that turned worse is a new, unread entry; a better one keeps its entry
+        db.mark_read(&[id]).unwrap();
+        let worse = db.notify(&NewNotification { level: Some("critical".into()), ..n.clone() }).unwrap();
+        assert!(worse > id && db.last_notify_changed());
+        let open = db.notifications(true, 200, None).unwrap();
+        assert!(open.len() == 1 && open[0]["level"] == "critical" && open[0]["readAt"].is_null());
+        assert_eq!(db.notify(&n).unwrap(), worse);
         db.resolve_prefix("share:").unwrap();
         assert!(db.notifications(true, 200, None).unwrap().is_empty());
         let all = db.notifications(false, 200, None).unwrap();

@@ -69,7 +69,7 @@ fn encode_without_telemetry(source: &Path, target: &Path, profile: &str) -> Time
     let inspected = Inspected {codec:"h264".into(), duration_seconds:timeline.samples.iter().map(|s|s.duration_us).sum::<i64>() as f64 / 1_000_000.0};
     let plan = initial_plan(&json!({"codec":"h265","profileId":profile,"bitrateKbps":100}), source_bytes.len() as u64,
         &inspected, &timeline, selected, vec![]).unwrap();
-    let args = EncodeRequest { source:source.to_str().unwrap(), target:target.to_str().unwrap(), codec:"h265", encoder:&plan.selected,
+    let args = EncodeRequest { drop_frames: &[], ticket: None, source:source.to_str().unwrap(), target:target.to_str().unwrap(), codec:"h265", encoder:&plan.selected,
         bitrate:plan.bitrate, quality:plan.quality.as_deref(), duration_us:plan.duration_us, window:None, hold_frames:plan.hold_frames, smallest:plan.smallest, keep_order:plan.keep_order,
         decode:None, lane_id:None }.local_args().unwrap();
     let r = Command::new("ffmpeg").args(args).output().unwrap();
@@ -190,18 +190,34 @@ fn source_checks_single_frame_is_kept_without_an_encode_or_problem() {
 }
 
 #[test]
-fn source_checks_zero_duration_inside_the_clip_has_a_precise_refusal() {
+fn source_checks_zero_duration_inside_rejects_a_candidate_with_the_original_positive_timing() {
     let dir = tempdir().unwrap();
     let source = dir.path().join("source.mp4");
     let output = dir.path().join("output.mp4");
     generate(&source, &vec![400; 48]);
     encode(&source, &output);
-    let mut ticks = vec![400;48]; ticks[12] = 0;
+    let mut ticks = vec![400; 48];
+    ticks[12] = 0;
+    retime_generated(&source, &ticks);
+    for mode in ["quick", "full"] {
+        let v = verify(&source, &output, mode);
+        assert!(!v.ok, "{mode} accepted an extra frame: {}", v.to_json());
+    }
+}
+
+#[test]
+fn source_checks_unprovable_zero_duration_has_a_precise_refusal() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("source.mp4");
+    let output = dir.path().join("output.mp4");
+    generate(&source, &vec![400; 48]);
+    encode(&source, &output);
+    let mut ticks = vec![400;48]; ticks[0] = 0;
     fs::write(&source, lead_in::retime_to_source(&fs::read(&source).unwrap(), 10000, &ticks).unwrap()).unwrap();
     let v = verify(&source, &output, "quick");
     assert_eq!(v.reason, Some(R::SOURCE_INVALID));
-    assert_eq!(v.details["kind"], "nonpositive-sample-duration");
-    assert_eq!(v.details["sampleIndex"], 12);
+    assert_eq!(v.details["zeroLength"]["kind"], "zero-length-frame");
+    assert_eq!(v.details["zeroLength"]["sampleIndexes"][0], 0);
     assert!(!v.retryable);
 }
 
@@ -420,7 +436,8 @@ fn readonly_proven_source_defects_are_kept_without_encoding() {
         generate(&source,&vec![400;48]);
         let mut bytes=fs::read(&source).unwrap();
         match kind {
-            "duplicate-timestamp" => { let mut ticks=vec![400;48]; ticks[12]=0; bytes=lead_in::retime_to_source(&bytes,10000,&ticks).unwrap(); }
+            // A duplicate at the start cannot be attributed to a prior frame.
+            "duplicate-timestamp" => { let mut ticks=vec![400;48]; ticks[0]=0; bytes=lead_in::retime_to_source(&bytes,10000,&ticks).unwrap(); }
             "nal-boundary" => {let tree=mp4w::parse(&bytes).unwrap(); let (track,_)=mp4w::select_video_track(&tree).unwrap(); let samples=mp4w::build_sample_index(&tree,track).unwrap(); let at=samples[7].offset as usize; bytes[at..at+4].copy_from_slice(&u32::MAX.to_be_bytes());}
             "missing-sample-entry" => {let tree=mp4w::parse(&bytes).unwrap(); let at=tree.node(tree.find(mp4w::ROOT,b"stsz")[0]).content as usize+8; bytes[at..at+4].copy_from_slice(&49u32.to_be_bytes());}
             _ => {let tree=mp4w::parse(&bytes).unwrap(); let n=tree.node(tree.find(mp4w::ROOT,b"stsz")[0]); let start=n.start as usize; let end=(n.content+4) as usize; let oldend=(n.start+n.size) as usize; bytes[start..start+4].copy_from_slice(&((end-start) as u32).to_be_bytes()); bytes[end+4..end+8].copy_from_slice(b"free"); bytes[end..end+4].copy_from_slice(&((oldend-end) as u32).to_be_bytes());}

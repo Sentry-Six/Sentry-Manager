@@ -11,6 +11,14 @@ you to confirm (and for your password, unless you entered it in the last 10
 minutes). Protected recordings, and recordings the converter is working on,
 can't be trashed.
 
+An item whose files are not in the Recycle Bin of the vehicle's current
+folder or share (it was changed since) cannot be restored or deleted here.
+**Delete forever** then offers to **remove it from the list**: no file is
+deleted, and setting the vehicle back to the earlier folder lists it again.
+An item moved while the server's clock was wrong shows an unknown date, and
+its days for *Empty the Recycle Bin after* count from when a cleanup first
+met it.
+
 CAN Bridge logs go with their footage: when footage is deleted for good, the
 logs of the same car and minutes go too (while it is only in the Recycle Bin
 they stay). Logs that no footage covers 7 days after they were recorded are
@@ -33,7 +41,11 @@ waiting for their check. Watch-only accounts cannot delete footage at all.
 
 A **policy** keeps a number of days per category (Recent, Sentry, Saved,
 Other) and moves older recordings to the Recycle Bin once a day. It previews
-what the next run would move. Protected recordings are always skipped.
+what the next run would move. Protected recordings are always skipped. A
+policy turned on, or whose rule or time you change, after its time today first
+runs the next day. A recording a policy moved comes back from the Recycle Bin
+protected, so the next run doesn't move it again (so does anything you restore
+while a policy moves this vehicle's recordings).
 
 **Empty the Recycle Bin after (days)**, on the same page, is off by default:
 then nothing is deleted for good until you empty the bin. With a number,
@@ -42,11 +54,12 @@ that, and the policy's last result says how much it freed.
 
 ## Jobs
 
-**Jobs** lists what Sentry Six Manager did and is doing for the selected
+**Jobs** lists what Sentry Manager did and is doing for the selected
 vehicle: inventory scans, conversions (with the energy they used), moves to
 and from the Recycle Bin and policy runs, newest first, with how long each
 took. A job that a restart stopped (a scan, a move) shows as *interrupted*;
-a conversion carries on where it was.
+a conversion carries on where it was. A finished video export has its download
+here while the server keeps it ([Export a video](export.md)).
 
 **Clear jobs** takes the finished ones (done, failed, cancelled and
 interrupted) off the list after you confirm how many, so what shows up next

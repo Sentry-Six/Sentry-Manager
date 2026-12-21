@@ -1,7 +1,7 @@
-# Sentry Six Manager: web UI on https://<docker-host>:9000
+# Sentry Manager: web UI on https://<docker-host>:9000
 #
 #   docker compose up -d
-#   docker logs sentry-six-manager     (the setup code and the HTTPS fingerprint)
+#   docker logs sentry-manager     (the setup code and the HTTPS fingerprint)
 #
 # Update:  docker compose pull && docker compose up -d
 #
@@ -12,10 +12,10 @@
 # that # (nothing else): the rest of the line is already lined up.
 
 services:
-  sentry-six-manager:
+  sentry-manager:
     # latest, or set SENTRY_TAG in .env to follow another image tag
     image: ghcr.io/sentry-six/sentry-manager:${SENTRY_TAG:-latest}
-    container_name: sentry-six-manager
+    container_name: sentry-manager
     restart: unless-stopped
     # time to stop cleanly mid-conversion (it carries on after an update)
     stop_grace_period: 1m

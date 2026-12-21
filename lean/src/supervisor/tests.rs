@@ -316,13 +316,21 @@ fn the_launch_plan_drops_privileges_and_cleans_the_environment() {
 }
 
 #[test]
-fn ids_like_node() {
+fn ids_are_1000_unless_set_and_root_only_when_set_to_0() {
     assert_eq!(id_env(None), 1000);
     assert_eq!(id_env(Some("568".into())), 568);
-    assert_eq!(id_env(Some("".into())), 0, "Number('') is 0: not separate");
-    assert_eq!(id_env(Some("1e3".into())), 1000);
-    assert_eq!(id_env(Some("-1".into())), 0);
-    assert_eq!(id_env(Some("1.5".into())), 0);
+    for v in ["", " ", "1e3", "1000a", "-1", "1.5", "99999999999"] {
+        assert_eq!(id_env(Some(v.into())), 1000, "{v:?}");
+    }
+    assert_eq!(id_env(Some("0".into())), 0);
+    assert!(id_of("1000a").is_none() && id_of("0") == Some(0));
+    // a blank PGID alone does not run the app as root
+    let dir = tmp("blank-id");
+    let mut cfg = base_cfg(&dir);
+    cfg.pgid = id_env(Some("".into()));
+    let p = launch::plan(&cfg, Vec::new(), &launch::Facts { is_root: true, tls: false, setpriv: true, groups: vec![], drop_bounding_set: true });
+    assert!(p.program == "setpriv" && p.args.contains(&"--regid=1000".to_string()), "{p:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -408,6 +416,35 @@ fn data_is_root_pgid_sticky_and_root_folders_stay_roots() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn data_copied_by_root_is_given_back_to_the_app() {
+    if !is_root() {
+        return eprintln!("skipped: needs root");
+    }
+    let dir = tmp("copied");
+    let cfg = base_cfg(&dir);
+    std::fs::create_dir_all(cfg.data.join("thumbs/a")).unwrap();
+    std::fs::write(cfg.data.join("manager.db"), "db").unwrap();
+    let lines = Mutex::new(Vec::new());
+    let log = |m: String| lines.lock().unwrap().push(m);
+    dirs::prepare_dirs(&cfg, &log, &log).unwrap();
+    // a root copy to another disk: every file is root's, the note of the owner says otherwise
+    for p in ["manager.db", "thumbs", "thumbs/a"] {
+        dirs::chown(&cfg.data.join(p), 0, 0).unwrap();
+    }
+    lines.lock().unwrap().clear();
+    dirs::prepare_dirs(&cfg, &log, &log).unwrap();
+    let uid = |p: &str| std::fs::symlink_metadata(cfg.data.join(p)).unwrap().uid();
+    assert_eq!(["manager.db", "thumbs", "thumbs/a"].map(uid), [1000, 1000, 1000]);
+    assert_eq!(["tls", ".supervisor", ".supervisor/owner"].map(uid), [0, 0, 0]);
+    assert_eq!(lines.lock().unwrap().len(), 1);
+    // nothing wrong: nothing is walked again
+    lines.lock().unwrap().clear();
+    dirs::prepare_dirs(&cfg, &log, &log).unwrap();
+    assert!(lines.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn signals_stop_the_app_and_its_code_is_the_supervisors() {
     let dir = tmp("signal");
@@ -444,6 +481,28 @@ async fn never_runs_a_program_from_data_and_a_signal_while_waiting_exits_at_once
     tx.send(libc::SIGINT).unwrap();
     assert_eq!(tokio::time::timeout(Duration::from_secs(5), run).await.unwrap().unwrap(), 0);
     assert!(!dir.join("PLANTED").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_bad_tls_hostname_is_left_out_before_the_certificates_are_set_up() {
+    let dir = tmp("tls-names");
+    let mut cfg = base_cfg(&dir);
+    cfg.is_root = true;
+    cfg.tls_hostnames = "https://nas.local, 203.0.113.5, nas.lan".into();
+    cfg.tls_cert_file = None;
+    cfg.tls_key_file = None;
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let s2 = seen.clone();
+    let factory: ctx::TlsFactory = Arc::new(move |setup: &TlsSetup, _log: Log| {
+        s2.lock().unwrap().push(setup.hostnames.clone());
+        Err("only the names are looked at".to_string())
+    });
+    let sup = Supervisor::new(cfg, Some(factory));
+    sup.setup_tls().await;
+    assert_eq!(*seen.lock().unwrap(), ["nas.lan"]);
+    let lines = serde_json::to_string(&sup.state.lock().unwrap().early).unwrap();
+    assert!(lines.contains("https://nas.local") && lines.contains("203.0.113.5"), "{lines}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

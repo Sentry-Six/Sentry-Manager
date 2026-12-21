@@ -51,7 +51,7 @@
     try {
       const out = await call('/api/auth/2fa/enable', { code: $('code').value.trim() });
       $('codes').replaceChildren(...out.recovery.map((c) => Object.assign(document.createElement('code'), { textContent: c })));
-      $('download').href = `data:text/plain;charset=utf-8,${encodeURIComponent(`Sentry Six Manager recovery codes\n\n${out.recovery.join('\n')}\n`)}`;
+      $('download').href = `data:text/plain;charset=utf-8,${encodeURIComponent(`Sentry Manager recovery codes\n\n${out.recovery.join('\n')}\n`)}`;
       $('lead').hidden = true;
       show('done');
     } catch (err) {

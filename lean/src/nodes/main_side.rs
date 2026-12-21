@@ -1,4 +1,4 @@
-//! nodes.js, the main side: other Sentry Six Managers paired here encode
+//! nodes.js, the main side: other Sentry Managers paired here encode
 //! clips for this one. Each GPU of a node, and its CPU, is a lane in the
 //! Encoder (device "node:<id>@<its device>"; "node:<id>" for a node of an
 //! older version, which lists no devices): this server reads the clip from
@@ -13,7 +13,7 @@ use super::ctx::{Level, NodesCtx};
 use super::pin::{accept_authority, Pin};
 use super::{base64url, hmac_hex, is_local_device, jnum, normalize_code, pair_text, peer_str, peer_text, random_bytes, safe_int, same_hex, NodeError};
 use crate::converter::contracts::{node_device_of, node_key_of};
-use crate::ops::node_power::{clean_report, NodeRow};
+use crate::ops::node_power::{clean_report, last_known, NodeRow};
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
@@ -24,6 +24,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 pub const SETTINGS_KEY: &str = "nodes";
+/// What each node had used when it last answered: written when one stops answering and when this
+/// server stops, so one that is off stays in the totals after a restart.
+pub const POWERS_KEY: &str = "nodes-last-power";
 pub const MAX_NODES: usize = 8;
 pub const INFO_TTL_MS: i64 = 30_000;
 const POWER_STALE_MS: i64 = 2 * INFO_TTL_MS + 15_000;
@@ -34,6 +37,16 @@ const UPLOADS_AT_ONCE: usize = 2;
 const QUEUE_WAIT_MS: i64 = 30 * 60_000;
 const MAX_NODE_DEVICES: usize = 16;
 const MAX_SLOTS: i64 = 8;
+/// how long a benchmark waits for a node that is busy with other clips
+const BENCHMARK_BUSY_WAIT_MS: i64 = 30_000;
+
+/// Why a failed encode ended, as a line before its close (none: the node could not encode the
+/// clip): the node cannot be reached,
+pub const UNREACHABLE_LINE: &str = "unreachable=1";
+/// it answered and was then lost with the clip,
+pub const LOST_LINE: &str = "lost=1";
+/// or it stayed busy with other clips.
+pub const BUSY_LINE: &str = "busy=1";
 
 // ---- upload slots: clips uploaded to one node at once (for every Nodes of this process, as Node's module map)
 
@@ -175,6 +188,12 @@ pub fn parse_address(text: &Value) -> Option<(String, u16)> {
         return None;
     }
     Some((host, port))
+}
+
+/// A stored node's address as the Nodes page shows it (without the usual port 9000).
+fn address_text(node: &Value) -> String {
+    let host = super::js_text(&node["host"]);
+    if safe_int(&node["port"]) == Some(9000) { host } else { format!("{host}:{}", crate::ops::js::to_string(&node["port"])) }
 }
 
 // ---- what is known of each node
@@ -323,6 +342,8 @@ pub enum ChildEvent {
 
 struct EncodeShared {
     closed: AtomicBool,
+    /// the node answered for this clip
+    reached: AtomicBool,
     tx: Mutex<Option<mpsc::Sender<ChildEvent>>>,
     controller: Cancel,
     upload: Mutex<Option<(Cancel, Arc<AtomicBool>)>>,
@@ -482,13 +503,15 @@ fn valid_job_id(v: &Value) -> Option<String> {
 impl Nodes {
     pub fn new(ctx: Arc<dyn NodesCtx>, name: Option<String>, poll_ms: Option<u64>) -> Nodes {
         let name = name.unwrap_or_else(|| ctx.hostname());
+        let kept = ctx.setting(POWERS_KEY).ok().flatten().unwrap_or(Value::Null);
+        let powers = kept.as_object().into_iter().flatten().filter_map(|(id, p)| Some((id.clone(), (p["at"].as_i64()?, p.clone())))).collect();
         Nodes(Arc::new(NInner {
             ctx,
             name,
             poll_ms: poll_ms.unwrap_or(POLL_MS),
             info: Mutex::new(HashMap::new()),
             last_moved: Mutex::new(HashMap::new()),
-            powers: Mutex::new(HashMap::new()),
+            powers: Mutex::new(powers),
             working: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashMap::new()),
             saving: Mutex::new(()),
@@ -507,6 +530,16 @@ impl Nodes {
         let mut w = self.0.working.lock().unwrap();
         let n = w.get(id).copied().unwrap_or(if by < 0 { 1 } else { 0 });
         w.insert(id.into(), (n + by).max(0));
+    }
+
+    #[cfg(test)]
+    pub fn note_converting(&self, id: &str, by: i64) {
+        self.work(id, by);
+    }
+
+    /// This server's conversions have clips on the node now (a benchmark's are not counted).
+    pub fn converting_on(&self, id: &str) -> bool {
+        self.0.working.lock().unwrap().get(id).copied().unwrap_or(0) > 0
     }
 
     /// manager.db failing: logged here (once), a 500 to whoever asked.
@@ -559,7 +592,32 @@ impl Nodes {
         }
     }
 
-    fn note_power(&self, id: &str, json: &Value) {
+    /// Writes what each node used (see POWERS_KEY), when that changed. (under `saving`)
+    fn keep_powers(&self) {
+        let now: Map<String, Value> = {
+            let p = self.0.powers.lock().unwrap();
+            let mut ids: Vec<&String> = p.keys().collect();
+            ids.sort();
+            ids.into_iter().map(|id| (id.clone(), json!({ "at": p[id].0, "todayWh": p[id].1["todayWh"], "weekWh": p[id].1["weekWh"] }))).collect()
+        };
+        let now = Value::Object(now);
+        // (a figure for the totals only: not kept, it is missing after a restart, as before)
+        if let Ok(had) = self.0.ctx.setting(POWERS_KEY) {
+            if had.unwrap_or_else(|| json!({})) != now {
+                if let Err(e) = self.0.ctx.set_setting(POWERS_KEY, &now) {
+                    self.0.ctx.log(Level::Warn, &format!("What the nodes used last was not kept: {e}"));
+                }
+            }
+        }
+    }
+
+    /// This server stops.
+    pub fn close(&self) {
+        let _g = self.0.saving.lock().unwrap();
+        self.keep_powers();
+    }
+
+    pub(super) fn note_power(&self, id: &str, json: &Value) {
         let power = clean_report(&json["power"]);
         if power.is_null() {
             self.0.powers.lock().unwrap().remove(id);
@@ -639,10 +697,14 @@ impl Nodes {
             Err(e) => {
                 // offline: its devices as last known, so their lanes stay
                 let known = before.as_ref().and_then(|b| b.devices.clone()).or_else(|| self.by_id(&id).ok().flatten().and_then(|n| stored_devices(&n)));
+                let stopped = before.as_ref().is_some_and(|b| b.online);
                 let info = Info { at: self.now(), online: false, error: Some(e.message), name: None, encoders: json!({}), slots: None, busy: None, encoding: None, devices: known, hardware: before.map(|b| b.hardware).unwrap_or(Value::Null) };
                 let _g = self.0.saving.lock().unwrap();
                 if still_listed() {
                     self.0.info.lock().unwrap().insert(id.clone(), info.clone());
+                    if stopped {
+                        self.keep_powers();
+                    }
                 }
                 info
             }
@@ -739,23 +801,34 @@ impl Nodes {
             let (nid, nname) = (super::js_text(&node["id"]), node["name"].clone());
             let name_text = crate::ops::js::to_string(&nname);
             let online = i.online;
+            // (the number the owner set last under Nodes, see use_count: the pages' own rows follow it)
+            let at_once = &node["atOnce"];
             let Some(devices) = &i.devices else {
-                out.push(json!({
+                let mut row = json!({
                     "id": format!("node:{nid}"), "kind": "node", "nodeId": nid, "nodeName": nname, "deviceName": null, "name": format!("{name_text} (node)"),
                     "node": null, "index": null, "pci": null, "slots": i.slots,
                     "online": online, "encoders": if online { i.encoders.clone() } else { json!({ "h265": null, "av1": null }) }
-                }));
+                });
+                if at_once["device"].is_null() && at_once.is_object() {
+                    row["atOnce"] = json!({ "count": at_once["count"], "at": at_once["at"] });
+                }
+                out.push(row);
                 continue;
             };
             let fallback = default_device_of(Some(devices));
+            let set_on = at_once["device"].as_str().or(fallback.as_deref()).filter(|_| at_once.is_object());
             for d in devices {
-                out.push(json!({
+                let mut row = json!({
                     "id": format!("node:{nid}@{}", d.id), "kind": "node", "nodeId": nid, "nodeName": nname,
                     "deviceId": d.id, "deviceKind": d.kind, "deviceName": d.name, "name": format!("{name_text} · {}", d.name),
                     "isDefault": Some(&d.id) == fallback.as_ref(),
                     "node": null, "index": null, "pci": null, "slots": d.slots,
                     "online": online, "encoders": if online { d.encoders_json() } else { json!({ "h265": null, "av1": null }) }
-                }));
+                });
+                if set_on == Some(d.id.as_str()) {
+                    row["atOnce"] = json!({ "count": at_once["count"], "at": at_once["at"] });
+                }
+                out.push(row);
             }
         }
         Ok(out)
@@ -771,7 +844,9 @@ impl Nodes {
             let p = self.0.powers.lock().unwrap().get(&id).cloned();
             let power = match p {
                 Some((at, power)) if online && t - at <= POWER_STALE_MS => power,
-                _ => Value::Null,
+                // (asleep or off: the energy it used today and this week stays counted)
+                Some((at, power)) => last_known(&power, at, t),
+                None => Value::Null,
             };
             json!({ "id": id, "name": node["name"], "online": online, "power": power })
         }).collect()
@@ -812,12 +887,10 @@ impl Nodes {
                 None => json!(i.as_ref().and_then(|i| i.slots)),
             };
             let online = i.as_ref().is_some_and(|i| i.online);
-            let port = safe_int(&node["port"]);
-            let host = super::js_text(&node["host"]);
             let mut o = Map::new();
             o.insert("id".into(), node["id"].clone());
             o.insert("name".into(), node["name"].clone());
-            o.insert("address".into(), json!(if port == Some(9000) { host } else { format!("{host}:{}", crate::ops::js::to_string(&node["port"])) }));
+            o.insert("address".into(), json!(address_text(node)));
             if let Some(p) = node.get("pairedAt") {
                 o.insert("pairedAt".into(), p.clone());
             }
@@ -916,6 +989,37 @@ impl Nodes {
             o.insert("name".into(), json!(clean));
         })?;
         Ok(Some((node["name"].clone(), clean)))
+    }
+
+    /// The node's address changed (a new one from the router): kept only when the same node answers
+    /// there, with its pinned certificate and this pairing's token. Its id, and so its lanes, name,
+    /// vehicles and trust, stay. Ok(None) when there is no such node.
+    pub fn set_address(&self, id: &str, address: &Value) -> Result<Option<(String, String)>, NodeError> {
+        let Some((host, port)) = parse_address(address) else { return Err(NodeError::bad("Enter the node's address, like 192.168.1.30 or nas.local:9000.")) };
+        let nodes = self.stored()?;
+        let Some(node) = nodes.iter().find(|n| n["id"].as_str() == Some(id)).cloned() else { return Ok(None) };
+        if nodes.iter().any(|n| n["id"] != node["id"] && n["host"].as_str() == Some(&host) && safe_int(&n["port"]) == Some(port as i64)) {
+            return Err(NodeError::bad("Another node is already paired at that address."));
+        }
+        let mut moved = node.clone();
+        moved["host"] = json!(host);
+        moved["port"] = json!(port);
+        let target = Nodes::target(&moved);
+        // (without a pin any server would be believed, and be sent the token)
+        if target.pin.is_none() {
+            return Err(NodeError::bad("This node's certificate is not known: remove it and pair it again."));
+        }
+        let r = request(&target, Options::get("/node/v1/info", 8000))?;
+        if r.status != 200 || !crate::ops::js::truthy(&r.json) {
+            let e = peer_text(&r.json["error"], 160);
+            return Err(NodeError::new(format!("The node answered at that address, but refused ({}). Its address was not changed.", if e.is_empty() { format!("HTTP {}", r.status) } else { e }), 502, "NODE_ERROR"));
+        }
+        self.update(id, |o| {
+            o.insert("host".into(), json!(host));
+            o.insert("port".into(), json!(port));
+        })?;
+        self.refresh_now(&moved);
+        Ok(Some((address_text(&node), address_text(&moved))))
     }
 
     /// The vehicles a node converts for first, in order (at most 64).
@@ -1025,6 +1129,7 @@ impl Nodes {
         }
         let shared = Arc::new(EncodeShared {
             closed: AtomicBool::new(false),
+            reached: AtomicBool::new(false),
             tx: Mutex::new(Some(tx)),
             controller: Cancel::new(),
             upload: Mutex::new(None),
@@ -1058,6 +1163,14 @@ impl Nodes {
                     }
                     let f = s.clone();
                     std::thread::spawn(move || f.forget());
+                    let why = match e.code {
+                        "NODE_BUSY" => Some(BUSY_LINE),
+                        "NODE_UNREACHABLE" | "NODE_TIMEOUT" => Some(if s.reached.load(Ordering::SeqCst) { LOST_LINE } else { UNREACHABLE_LINE }),
+                        _ => None,
+                    };
+                    if let Some(line) = why {
+                        s.emit(format!("{line}\n"));
+                    }
                     s.close(Some(1), None);
                 }
             }
@@ -1091,7 +1204,7 @@ impl Nodes {
         }
         let settings = Value::Object(settings).to_string();
         let target = &s.target;
-        let wait_until = self.now() + BUSY_WAIT_MS;
+        let wait_until = self.now() + if req.benchmark { BENCHMARK_BUSY_WAIT_MS } else { BUSY_WAIT_MS };
         let mut beat = Beat::new(s);
         let sent: Answer;
         loop {
@@ -1101,6 +1214,9 @@ impl Nodes {
                 Err(_) => None,
             };
             // unreachable: fail over at once (only a node that answers "busy" is waited for)
+            if free.is_some() {
+                s.reached.store(true, Ordering::SeqCst);
+            }
             let free = match free {
                 Some(f) if f.status == 200 => f,
                 other => {
@@ -1366,6 +1482,32 @@ impl Nodes {
         }
         self.refresh_now(&node);
         Ok(self.0.info.lock().unwrap().get(&super::js_text(&node["id"])).cloned())
+    }
+}
+
+impl Nodes {
+    /// set_slots by the owner (the benchmark's "Use N at once"): remembered with its time, for
+    /// the pages' own rows. The lane ids that mean that device: its own, and the whole node's for
+    /// its default one.
+    pub fn use_count(&self, id: &str, slots: &Value) -> Result<Vec<String>, NodeError> {
+        self.set_slots(id, slots)?;
+        let nid = Nodes::node_id_of(id);
+        let Some(node) = self.by_id(&nid)? else { return Err(NodeError::new("No such node.", 404, "NODE_ERROR")) };
+        let default = default_device_of(self.known_devices(&node).as_ref());
+        let on = node_device_of(id).map(String::from).or_else(|| default.clone());
+        let mark = json!({ "device": on, "count": slots, "at": self.now() });
+        // (not kept, which save logged: only the rows other browsers remember stay as they were)
+        self.update(&nid, |o| {
+            o.insert("atOnce".into(), mark.clone());
+        }).ok();
+        let mut lanes = vec![];
+        if let Some(d) = &on {
+            lanes.push(format!("node:{nid}@{d}"));
+        }
+        if on == default {
+            lanes.push(format!("node:{nid}"));
+        }
+        Ok(lanes)
     }
 }
 

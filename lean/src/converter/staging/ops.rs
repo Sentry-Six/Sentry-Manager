@@ -757,8 +757,9 @@ impl Tx {
         let mtime = match r {
             Ok(m) => m,
             Err(mut e) => {
+                let code = if REFUSED.contains(&e.code.as_str()) { READ_ONLY } else { "REPLACEMENT_FAILED" };
                 self.drop_unfinished_copy(op, &candidate, "replacementCandidate", &mut paths, &mut arts, &artifact, &mut e);
-                return Err(if e.tx { e } else { txe("REPLACEMENT_FAILED") });
+                return Err(if e.tx { e } else { txe(code) });
             }
         };
         Ok(Prepared {

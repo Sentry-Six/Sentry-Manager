@@ -1,4 +1,4 @@
-//! Helper servers ("nodes"): other Sentry Six Managers that encode clips for
+//! Helper servers ("nodes"): other Sentry Managers that encode clips for
 //! this one (server/nodes.js, the main side), this server encoding for a
 //! main (server/nodeWorker.js, the worker side), Nodes > Benchmark
 //! (server/nodeBenchmark.js), the picture check of a node's encodes

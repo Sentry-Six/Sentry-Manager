@@ -10,7 +10,7 @@ export async function render(ctx) {
     intro: false, edit: ctx.query?.get('edit') || null,
     classes: { card: 'card', btn: 'btn', primary: 'btn btn-primary', input: 'input', field: 'field', check: 'check', muted: 'muted' },
     toast: (text, bad) => toast(text, { kind: bad ? 'bad' : 'good' }),
-    confirm: (text) => confirmDialog({ title: 'Replace originals?', body: `<p>${esc(text)}</p>`, ok: 'Replace originals', danger: true })
+    confirm: (text, { title = 'Replace originals?', ok = 'Replace originals' } = {}) => confirmDialog({ title, body: `<p>${esc(text)}</p>`, ok, danger: true })
   });
   ctx.cleanup(() => v.destroy());
   await v.ready;

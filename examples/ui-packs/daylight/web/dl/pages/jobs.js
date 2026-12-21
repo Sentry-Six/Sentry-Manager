@@ -2,6 +2,7 @@
 
 import { api, esc, enc, icon, plural, when, duration, chip, emptyState, confirmDialog, toast, fail, busy, fin, details, liveDraw } from '../core.js';
 import { state, vehiclePicker, vehicleById, loadJobs } from '../state.js';
+import { jobDownloads } from '/web/exportPanel.js';
 
 let filter = null;
 const STATUS = { running: ['In progress', 'teal'], done: ['Done', 'good'], failed: ['Problem', 'bad'], cancelled: ['Stopped', 'grey'], interrupted: ['Interrupted', 'warn'] };
@@ -17,7 +18,18 @@ export async function render(ctx) {
   const { view } = ctx;
   if (filter && !vehicleById(filter)) filter = null;
   let jobs = [];
-  const load = async () => { jobs = (await api(`/api/jobs${filter ? `?vehicle=${enc(filter)}` : ''}`)).jobs; };
+  let downloads = {}; // finished exports' videos, while they are still on the server
+  let asked = 0;
+  // (false: a newer load is under way, its answer counts)
+  const load = async () => {
+    const mine = ++asked;
+    const got = (await api(`/api/jobs${filter ? `?vehicle=${enc(filter)}` : ''}`)).jobs;
+    const links = await jobDownloads(got);
+    if (mine !== asked) return false;
+    downloads = links;
+    jobs = got;
+    return true;
+  };
   await load();
   if (!ctx.alive()) return;
   const draw = () => {
@@ -27,8 +39,9 @@ export async function render(ctx) {
       const [word, tone] = STATUS[j.status] || [j.status, 'grey'];
       const vname = state.vehicles.length > 1 && j.vehicleId ? vehicleById(j.vehicleId)?.name : '';
       return `<li class="list-item"><div class="grow"><div class="row-between"><b>${esc(j.title)}</b>${chip(word, tone, j.status === 'running' ? 'bolt' : j.status === 'done' ? 'check' : '')}</div>
-        <p class="muted small" style="margin-top:4px">${esc(TYPE[j.type] || j.type)}${vname ? ` · ${esc(vname)}` : ''} · started ${esc(when(j.startedAt))}${j.finishedAt && j.status !== 'interrupted' ? ` · took ${duration(j.finishedAt - j.startedAt)}` : ''}</p>
+        <p class="muted small" style="margin-top:4px">${esc(TYPE[j.type] || j.type)}${vname ? ` · ${esc(vname)}` : ''} · started ${esc(when(j.startedAt))}${j.finishedAt && j.status !== 'interrupted' ? ` · took ${duration(j.tookMs ?? j.finishedAt - j.startedAt)}` : ''}</p>
         ${j.detail ? `<p class="small" style="margin-top:4px">${esc(j.detail)}</p>` : ''}
+        ${downloads[j.id] ? `<p style="margin-top:6px">${downloads[j.id]}</p>` : ''}
         ${energyText(j.energy) ? `<p class="small muted" style="margin-top:4px">${icon('bolt')} ${esc(energyText(j.energy))}</p>` : ''}</div></li>`;
     };
     view.innerHTML = `<div class="page">
@@ -42,7 +55,14 @@ export async function render(ctx) {
     view.querySelector('#jobs-vehicle')?.addEventListener('change', (e) => { filter = e.target.value || null; refresh(); });
     view.querySelector('#clear').onclick = (e) => busy(e.currentTarget, clear);
   };
-  const refresh = async () => { try { await load(); } catch (err) { return fail(err); } if (ctx.alive()) draw(); return undefined; };
+  const refresh = async () => {
+    const mine = asked + 1;
+    try {
+      if (!(await load())) return undefined;
+    } catch (err) { return mine === asked ? fail(err) : undefined; }
+    if (ctx.alive()) draw();
+    return undefined;
+  };
   const clear = async () => {
     const body = { vehicle: filter || null };
     let preview;

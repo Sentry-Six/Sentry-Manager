@@ -2,32 +2,33 @@
 import { esc, api, upload, state, current, setVehicle, loadVehicles, bytes, isoish, icon, toast, confirmDialog, busy, fin, store, liveDraw, clockPref } from '../core.js';
 // the vehicle's car model and year (shared with every interface)
 import { carModelFields, wireCarModel, readCarModel } from '/web/carModelField.js';
-import { buildText, buildTip, behindText, latestText, latestTip } from '/web/buildLabel.js';
+import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } from '/web/buildLabel.js';
 import { seg, wireSeg, chip } from '../ui.js';
+import { openChangelog } from '../whatsnew.js';
 // Nodes is a section here (#/settings/nodes; #/nodes opens it): its page module as it was, taken down with Settings.
 import nodesPage from './nodes.js';
 
-const TABS = [['vehicles', 'Vehicles'], ['places', 'Places'], ['account', 'Account'], ['interface', 'Interface'], ['updates', 'Updates'], ['security', 'Security'], ['system', 'System'], ['power', 'Electricity'], ['appearance', 'Appearance'], ['nodes', 'Nodes'], ['help', 'Help & feedback']];
-// Server administration sections ask for resources only an administrator can read.
+const TABS = [['vehicles', 'Vehicles'], ['places', 'Places'], ['account', 'Account'], ['interface', 'Interface'], ['updates', 'Updates'], ['security', 'Security'], ['system', 'System'], ['power', 'Electricity'], ['appearance', 'Appearance'], ['nodes', 'Nodes'], ['homeassistant', 'Home Assistant'], ['help', 'Help & feedback']];
+// Help & feedback is for admins only (a watch-only account does not see it, and /api/reports refuses it)
 const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
 const WEEK = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [0, 'Sun']];
 
 export default {
   async mount(el, { sub, params, go, seq }) {
     const admin = await isAdmin();
-    const shown = admin ? TABS : TABS.filter(([k]) => !['nodes', 'security', 'help'].includes(k));
+    const shown = admin ? TABS : TABS.filter(([k]) => !['nodes', 'security', 'help', 'homeassistant'].includes(k));
     // left while asking: the shared page is the next page's now
     if (!seq()) return {};
     const tab = shown.some(([k]) => k === sub.split('/')[0]) ? sub.split('/')[0] : 'vehicles';
     let inner = null; // the Nodes page, when that section shows
-    if (tab === 'nodes') document.title = 'Nodes · Settings · Flux · Sentry Six Manager';
+    if (tab === 'nodes') document.title = 'Nodes · Settings · Flux · Sentry Manager';
     el.innerHTML = `<div class="phead"><div><h1>Settings</h1></div></div>
       <div class="settings">
         <nav class="stabs" aria-label="Settings sections">${shown.map(([k, l]) => `<a href="#/settings/${k}" class="${k === tab ? 'on' : ''}"${k === tab ? ' aria-current="page"' : ''}>${l}</a>`).join('')}</nav>
         <div class="spanel" id="sp"><div class="loading"><i></i><i></i><i></i></div></div>
       </div>`;
     const box = el.querySelector('#sp');
-    const sections = { vehicles, places, account, interface: iface, updates, security, system, power, appearance, help, nodes: async (b) => { inner = await nodesPage.mount(b, { sub: '', params, go, seq }); } };
+    const sections = { vehicles, places, account, interface: iface, updates, security, system, power, appearance, help, homeassistant, nodes: async (b) => { inner = await nodesPage.mount(b, { sub: '', params, go, seq }); } };
     // a section that can't load (a watch-only account's Security, say) says so in its own panel:
     // the section list stays, so the other sections are a click away
     const draw = () => sections[tab](box, { params, go, admin }).catch((err) => {
@@ -56,7 +57,7 @@ async function vehicles(box, { params, go, admin }) {
     <div class="tscroll"><table class="dtable stack"><thead><tr><th>name</th><th>footage source</th><th>status</th>${admin ? '<th class="r">actions</th>' : ''}</tr></thead><tbody>
     ${state.vehicles.map((x) => `<tr><td><b>${esc(x.name)}</b><div class="faint small">${esc(x.timezone)} · <span class="mono">${esc(x.id)}</span></div></td>
       <td class="small"><span class="mono wrap">${esc(x.source.type === 'smb' ? x.source.share : x.source.path)}</span>${x.security ? `<div class="faint">${esc(x.security)}</div>` : ''}</td>
-      <td>${x.share?.healthy ? (x.share.writable === false ? chip('read-only', 'amber') : chip('connected', 'green')) : chip('unavailable', 'red')}${x.share?.lastError ? `<div class="small bad-text">${esc(x.share.lastError)}</div>` : ''}</td>
+      <td>${x.share?.healthy ? (x.share.writable === false ? chip(x.share.full ? 'share full' : 'read-only', 'amber') : chip('connected', 'green')) : chip('unavailable', 'red')}${x.share?.lastError ? `<div class="small bad-text">${esc(x.share.lastError)}</div>` : ''}</td>
       ${admin ? `<td class="r nowrap"><button class="btn sm" type="button" data-scan="${esc(x.id)}">${icon('refresh')}Scan</button><button class="btn sm" type="button" data-recon="${esc(x.id)}">Reconnect</button><a class="btn sm" href="#/settings/vehicles?edit=${encodeURIComponent(x.id)}">Edit</a></td>` : ''}</tr>`).join('') || '<tr><td colspan="4" class="muted">No vehicles yet.</td></tr>'}
     </tbody></table></div></section>
     ${adding || v ? vehicleForm(v) : ''}`;
@@ -194,7 +195,7 @@ async function iface(box) {
   const activeName = ui.packs.find((x) => x.id === ui.active)?.name;
   box.innerHTML = `<section class="card">
     <header class="card-h"><h2>Interface</h2>${chip(ui.active ? activeName || 'pack' : 'Original', 'violet')}</header>
-    <p class="small muted">How Sentry Six Manager looks and works for everyone who signs in. <b>Sentry Six</b> is the main interface; the others come with the app or were uploaded.</p>
+    <p class="small muted">How Sentry Manager looks and works for everyone who signs in. <b>Sentry</b> is the main interface; the others come with the app or were uploaded.</p>
     ${ui.original ? `<div class="note amber small">This browser shows the original interface because you opened <span class="mono">/original</span>${ui.active ? `; everyone else sees <b>${esc(activeName || '')}</b>` : ''}. <a href="/original?off=1">Show the chosen interface</a></div>` : ''}
     <label class="field narrow">Interface for everyone<select class="input" id="ui-pick">${ui.packs.map((x) => `<option value="${esc(x.id)}"${x.id === ui.active ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
     ${ui.packs.length ? `<div class="tscroll"><table class="dtable stack"><thead><tr><th>pack</th><th>changes</th><th>uploaded</th><th class="r"></th></tr></thead><tbody>${ui.packs.map((x) => `<tr><td><b>${esc(x.name)}</b>${x.id === ui.active ? ` ${chip('in use', 'green')}` : ''}${x.description ? `<div class="small muted">${esc(x.description)}</div>` : ''}${x.author ? `<div class="small faint">by ${esc(x.author)}</div>` : ''}</td>
@@ -249,16 +250,26 @@ async function updates(box) {
   const l = u.latest;
   const behind = u.updateAvailable && behindText(u);
   box.innerHTML = `<section class="card"><header class="card-h"><h2>Updates</h2>${u.updateAvailable ? chip('update available', 'green') : ''}</header>
-    <p class="small muted">${u.enabled ? 'Updates come as a new image. To install one, run <code>docker compose pull &amp;&amp; docker compose up -d</code> where you set up Sentry Six Manager. Settings, footage and the Recycle Bin stay.' : u.image ? 'Checking for updates is turned off (UPDATE_CHECK=off). To update, run <code>docker compose pull &amp;&amp; docker compose up -d</code>.' : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
+    <p class="small muted">${u.enabled ? 'Updates come as a new image. To install one, run <code>docker compose pull &amp;&amp; docker compose up -d</code> where you set up Sentry Manager. Settings, footage and the Recycle Bin stay.' : u.image ? 'Checking for updates is turned off (UPDATE_CHECK=off). To update, run <code>docker compose pull &amp;&amp; docker compose up -d</code>.' : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
     ${behind ? `<p class="small">${esc(behind)}.</p>` : ''}
+    ${comingHtml(u, { list: 'small' })}
     <dl class="kv"><dt>running</dt><dd class="mono" title="${esc(buildTip(cur, u.tag))}">${esc(running)}</dd>${u.image ? `<dt>image</dt><dd class="mono">${esc(u.image)}</dd>` : ''}
-      ${u.enabled ? `<dt>newest</dt><dd class="mono"${l && latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${l ? esc(latestText(l)) : esc(u.error || 'not checked yet')}</dd><dt>checked</dt><dd>${esc(isoish(u.checkedAt))}</dd>` : ''}</dl>
-    ${u.enabled ? `<div class="row-actions"><button class="btn" type="button" id="upd-check">${icon('refresh')}Check now</button></div>` : ''}<sentry-changelog></sentry-changelog></section>`;
+      ${u.enabled ? `<dt>newest</dt><dd class="mono"${l && latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${l ? esc(latestText(l)) : esc(u.error || 'not checked yet')}</dd><dt>checked</dt><dd>${esc(isoish(u.checkedAt))}${l && u.error ? ` · failed: ${esc(u.error)}` : ''}</dd>` : ''}</dl>
+    <div class="row-actions">${u.enabled ? `<button class="btn" type="button" id="upd-check">${icon('refresh')}Check now</button>` : ''}<button class="btn" type="button" id="upd-log">${icon('bolt')}Changelog</button></div></section>`;
+  // every build's changes, any time (the window that comes up once after an update)
+  box.querySelector('#upd-log').addEventListener('click', openChangelog);
   box.querySelector('#upd-check')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
     const out = await api('/api/updates/check', { body: {} });
     toast(out.error || (out.updateAvailable ? 'An update is available.' : 'This is the newest version.'), out.error ? 'bad' : 'ok');
     updates(box);
   }));
+}
+
+// ---------- Home Assistant (web/mqttSettings.js, the same in every interface; admins only) ----------
+async function homeassistant(box) {
+  box.innerHTML = `<section class="card"><header class="card-h"><h2>Home Assistant</h2></header><div id="mqtt-box" style="margin-top:12px"></div></section>`;
+  const { createMqttSettings } = await import('/web/mqttSettings.js');
+  if (box.querySelector('#mqtt-box')) createMqttSettings(box.querySelector('#mqtt-box'), { cls: { btn: 'btn sm', primary: 'btn primary', input: 'input' } });
 }
 
 // ---------- Help & feedback (web/reportsSettings.js, the same in every interface; admins only) ----------

@@ -10,7 +10,7 @@
 
 use super::contracts;
 use super::ctx::ConverterCtx;
-use super::service::{kept_and_waiting, kept_reason, legacy_unfinished, Fail, Listener, SResult, Service, INSPECTION_FAILED, INSPECTION_INCONCLUSIVE, INSPECTION_DETAIL};
+use super::service::{kept_reason, legacy_unfinished, Fail, Listener, SResult, Service, INSPECTION_FAILED, INSPECTION_INCONCLUSIVE, INSPECTION_DETAIL};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -90,15 +90,50 @@ pub trait ServiceApi: Send + Sync {
         Err(Fail::code("OPERATION_FAILED"))
     }
     fn subscribe(&self, l: Listener) -> u64;
+    /// The answer of command `name` (pause, resume, cancel, retryFailed, dismissSummary,
+    /// setConcurrency, setLanes; `arg` its value) as a [`Snap`], when the service can give it
+    /// without a copy of every clip; None: it cannot (then the command's own method is used).
+    fn command_snap(&self, _name: &str, _id: &str, _arg: &Value) -> Option<SResult<super::service::Snap>> {
+        None
+    }
+}
+
+/// A command's answer: the job's snapshot as a value, or as a Snap (its clips not copied).
+enum Answer {
+    Value(Value),
+    Snap(super::service::Snap),
+}
+
+impl Answer {
+    fn config(&self) -> &Value {
+        match self {
+            Answer::Value(v) => &v["config"],
+            Answer::Snap(s) => s.head().get("config").unwrap_or(&Value::Null),
+        }
+    }
+    /// sanitize_snapshot of the snapshot
+    fn sanitized(&self) -> R<Value> {
+        match self {
+            Answer::Value(v) => sanitize_snapshot(v),
+            Answer::Snap(s) => sanitize_snap(s),
+        }
+    }
 }
 
 /// runtime.runBenchmark / cancelBenchmark, as the channels call them
 pub trait BenchmarkApi: Send + Sync {
     fn run(&self, req: &super::runtime::BenchRequest, on_progress: &(dyn Fn(Value) + Sync)) -> Result<Value, String>;
     fn cancel(&self);
+    /// a benchmark runs now
+    fn running(&self) -> bool {
+        false
+    }
 }
 
 impl BenchmarkApi for super::runtime::Converter {
+    fn running(&self) -> bool {
+        self.benchmark_running()
+    }
     fn run(&self, req: &super::runtime::BenchRequest, on_progress: &(dyn Fn(Value) + Sync)) -> Result<Value, String> {
         self.run_benchmark(req, on_progress)
     }
@@ -156,6 +191,18 @@ impl ServiceApi for Service {
     }
     fn set_lanes(&self, id: &str, l: &Value) -> SResult<Value> {
         Service::set_lanes(self, id, l)
+    }
+    fn command_snap(&self, name: &str, id: &str, arg: &Value) -> Option<SResult<super::service::Snap>> {
+        Some(match name {
+            "pause" => self.pause_snap(id),
+            "resume" => self.resume_snap(id),
+            "cancel" => self.cancel_snap(id),
+            "retryFailed" => self.retry_failed_snap(id),
+            "dismissSummary" => self.dismiss_summary_snap(id),
+            "setConcurrency" => self.set_concurrency_snap(id, arg),
+            "setLanes" => self.set_lanes_snap(id, arg),
+            _ => return None,
+        })
     }
     fn subscribe(&self, l: Listener) -> u64 {
         Service::subscribe(self, l)
@@ -245,7 +292,17 @@ pub fn sanitize_snapshot(snapshot: &Value) -> R<Value> {
     let Some(items) = items.filter(|i| i.len() > 256) else { return bounded(snapshot, MAX_SNAPSHOT_BYTES, true, true) };
     // (the fields in their order, the clip list's place kept for the shortened list)
     let head: Map<String, Value> = m.iter().map(|(k, v)| (k.clone(), if k == "items" { Value::Null } else { v.clone() })).collect();
-    truncated(&head, items.len(), |n| &items[n], |n| items[n].clone())
+    let active = head.get("activeItemId");
+    truncated(
+        &head,
+        items.len(),
+        |n| {
+            let it = &items[n];
+            let id = it.get("id");
+            (it.get("state").and_then(Value::as_str), it.get("resultCode").and_then(Value::as_str).unwrap_or("").contains("cleanup-pending"), id.is_some() && id == active, it["kind"] == "video", it["resultCode"] == "gpu-memory-retry", super::service::ClipDisposition::of(it))
+        },
+        |n| items[n].clone(),
+    )
 }
 
 /// sanitize_snapshot(snap.to_value()), the clips not copied but the ones sent
@@ -255,13 +312,25 @@ pub fn sanitize_snap(snap: &super::service::Snap) -> R<Value> {
     }
     let mut head = snap.head().clone();
     head.insert("items".into(), Value::Null);
-    truncated(&head, snap.len(), |n| snap.stored(n), |n| snap.item(n))
+    let active = head.get("activeItemId").and_then(Value::as_str).map(str::to_string);
+    truncated(
+        &head,
+        snap.len(),
+        |n| {
+            // (what the job holds of every clip: no clip read back but the ones sent)
+            let c = snap.clip(n);
+            (Some(c.state_str()), c.cleanup_pending(), active.as_deref() == Some(c.id()), c.video, c.gpu_retry, c.disposition)
+        },
+        |n| snap.item(n),
+    )
 }
 
 /// A snapshot of more than 256 clips (head: its fields, "items" among them): the active clip,
-/// the latest failed ones and the last ones. Count reasons from the stored clips; only the
-/// selected rows need a public copy with private fields stripped and failure detail added.
-fn truncated<'a>(head: &Map<String, Value>, count: usize, stored: impl Fn(usize) -> &'a Value, item: impl Fn(usize) -> Value) -> R<Value> {
+/// the latest failed ones and the last ones, with the clips counted. `facts(n)` tells of clip
+/// n as the snapshot shows it stored: its state (when a string), whether its resultCode holds
+/// "cleanup-pending", and whether its id is the job's activeItemId; `item(n)` is the clip as
+/// sent.
+fn truncated<'a>(head: &Map<String, Value>, count: usize, facts: impl Fn(usize) -> (Option<&'a str>, bool, bool, bool, bool, super::service::ClipDisposition), item: impl Fn(usize) -> Value) -> R<Value> {
     let mut state_counts = Map::new();
     let mut video_states = BTreeMap::new();
     let mut by_state = [0usize; ITEM_STATE_KEYS.len()];
@@ -269,53 +338,46 @@ fn truncated<'a>(head: &Map<String, Value>, count: usize, stored: impl Fn(usize)
     let mut cleanup_pending = 0usize;
     let mut active_index = None;
     let mut failed: Vec<usize> = Vec::new();
+    let (mut kept_counts, mut folder_waits, mut in_use) = (BTreeMap::new(), 0, 0);
     let mut failures = BTreeMap::new();
     let mut gpu_retries = 0;
-    let active = head.get("activeItemId");
     for n in 0..count {
-        let clip = stored(n);
-        let st = &clip["state"];
-        if clip["kind"] == "video" {
-            if let Some(state) = st.as_str() {
-                // The public snapshot uses active for processing so the privacy filter preserves the count.
-                let state = if state == "processing" { "active" } else { state };
-                *video_states.entry(state).or_insert(0usize) += 1;
+        let (st, cleanup, active, video, retry, disposition) = facts(n);
+        disposition.count(&mut kept_counts, &mut folder_waits, &mut in_use);
+        if retry && matches!(st, Some("queued" | "processing")) { gpu_retries += 1; }
+        if let Some(state) = st.filter(|_| video) {
+            *video_states.entry(if state == "processing" { "active" } else { state }).or_insert(0usize) += 1;
+        }
+        if let Some(st) = st {
+            for (i, k) in ITEM_STATE_KEYS.iter().enumerate() {
+                if st == *k {
+                    by_state[i] += 1;
+                }
+            }
+            if st == "processing" {
+                processing += 1;
+            }
+            if st == "failed" {
+                failed.push(n);
             }
         }
-        let result = clip["resultCode"].as_str().unwrap_or("");
-        for (i, k) in ITEM_STATE_KEYS.iter().enumerate() {
-            if st == k {
-                by_state[i] += 1;
-            }
-        }
-        if st == "processing" {
-            processing += 1;
-        }
-        if st == "failed" {
-            failed.push(n);
-            let failure = &clip["failure"];
-            // A stored clip and its public copy must land in the same group.
-            // Never merge a new inspection failure into the legacy group.
-            let result = if result == INSPECTION_FAILED && !legacy_unfinished(clip) && failure["retryable"] == false {
-                INSPECTION_INCONCLUSIVE
-            } else { result };
-            let key = (failure["code"].as_str().unwrap_or(""), result, failure["retryable"].as_bool(), clip["encoder"].as_str().unwrap_or(""));
-            *failures.entry(key).or_insert(0usize) += 1;
-        }
-        if (st == "queued" || st == "processing") && result == "gpu-memory-retry" {
-            gpu_retries += 1;
-        }
-        if result.contains("cleanup-pending") {
+        if cleanup {
             cleanup_pending += 1;
         }
-        if active_index.is_none() {
-            let id = clip.get("id");
-            if id.is_some() && id == active {
-                active_index = Some(n);
-            }
+        if active_index.is_none() && active {
+            active_index = Some(n);
         }
     }
-    let (kept_counts, folder_waits, in_use) = kept_and_waiting((0..count).map(stored));
+    for &n in &failed {
+        let clip = item(n);
+        let failure = &clip["failure"];
+        let result = clip["resultCode"].as_str().unwrap_or("");
+        let result = if result == INSPECTION_FAILED && !legacy_unfinished(&clip) && failure["retryable"] == false {
+            INSPECTION_INCONCLUSIVE
+        } else { result };
+        let key = (failure["code"].as_str().unwrap_or("").to_owned(), result.to_owned(), failure["retryable"].as_bool(), clip["encoder"].as_str().unwrap_or("").to_owned());
+        *failures.entry(key).or_insert(0usize) += 1;
+    }
     let failure_counts = Value::Array(failures.into_iter().map(|((code, result, retryable, encoder), count)| {
         if result == INSPECTION_INCONCLUSIVE {
             return json!({"code":code, "resultCode":INSPECTION_FAILED, "retryable":retryable, "encoder":encoder, "count":count, "detail":INSPECTION_DETAIL});
@@ -393,7 +455,7 @@ pub fn sanitize_live_progress(p: &Value) -> R<Value> {
             _ => return fail("INVALID_PROGRESS"),
         }
     }
-    for k in ["waitingOnNode", "encodingNow"] {
+    for k in ["waitingOnNode", "encodingNow", "waitingForMemory"] {
         if let Some(v) = m.get(k) {
             match super::jobstore::normalize::safe_int_of(v) {
                 Some(n) if (0..=10_000).contains(&n) => {
@@ -682,8 +744,16 @@ pub struct Bridge {
     clients: Mutex<HashMap<String, (Arc<Sink>, Arc<std::sync::atomic::AtomicBool>)>>,
     senders: Arc<Mutex<HashMap<String, Sender>>>,
     vetted: Mutex<HashMap<String, usize>>,
-    extras: Mutex<Extras>,
     previews: Mutex<Option<Arc<crate::wire::converter_preview::Previews>>>,
+    extras: Arc<Mutex<Extras>>,
+}
+
+/// The snapshot of a job at rest, with why it is (`pause`: Auto::pause_reason), where that is known.
+fn with_pause(auto: Option<&super::auto_convert::Auto>, mut snap: Value) -> Value {
+    if let Some(p) = auto.and_then(|a| a.pause_reason(&snap)) {
+        snap["pause"] = p;
+    }
+    snap
 }
 
 /// validateCapabilities(staging.capabilities + destinationContainment)
@@ -702,8 +772,10 @@ pub fn capabilities(staging: &Value) -> Value {
 
 impl Bridge {
     pub fn new(service: Arc<dyn ServiceApi>, ctx: Arc<dyn ConverterCtx>, capabilities: Value) -> Arc<Bridge> {
-        let b = Arc::new(Bridge { service: service.clone(), ctx: ctx.clone(), capabilities, clients: Mutex::new(HashMap::new()), senders: Arc::new(Mutex::new(HashMap::new())), vetted: Mutex::new(HashMap::new()), extras: Mutex::new(Extras::default()), previews: Mutex::new(None) });
+        let b = Arc::new(Bridge { service: service.clone(), ctx: ctx.clone(), capabilities, clients: Mutex::new(HashMap::new()), senders: Arc::new(Mutex::new(HashMap::new())), vetted: Mutex::new(HashMap::new()), extras: Default::default(), previews: Mutex::new(None) });
         let senders = b.senders.clone();
+        // (weak: the extras hold the service, which holds this listener)
+        let extras = Arc::downgrade(&b.extras);
         let dropped_logged = Arc::new(std::sync::atomic::AtomicBool::new(false));
         service.subscribe(Arc::new(move |event: &super::service::Event| {
             let kind = event["type"].as_str().unwrap_or("");
@@ -723,10 +795,14 @@ impl Bridge {
             let (Some(rev), true) = (rev.filter(|r| *r >= 0), super::jobstore::normalize::is_safe_id(id) && !super::jobstore::normalize::is_windows_reserved(id)) else { return };
             let snapshot = if kind == "snapshot" { event.snap().map_or_else(|| sanitize_snapshot(&event["snapshot"]), sanitize_snap) } else { sanitize_live_progress(&event["progress"]).map(|p| json!({ "id": id, "revision": rev, "progress": p })) };
             let snapshot = match snapshot {
+                Ok(s) if kind == "snapshot" => {
+                    let auto = extras.upgrade().and_then(|e| e.lock().unwrap_or_else(|p| p.into_inner()).auto.clone());
+                    with_pause(auto.as_deref(), s)
+                }
                 Ok(s) => s,
                 Err(e) => {
                     if !dropped_logged.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        eprintln!("[CONVERTER] A live update could not be sent to the window: {}", e.code);
+                        super::say::warn(format!("[CONVERTER] A live update could not be sent to the window: {}", e.code));
                     }
                     return;
                 }
@@ -890,15 +966,44 @@ impl Bridge {
         out
     }
 
+    /// Command `name`'s answer: as a Snap where the service gives one, else its own method's.
+    fn answer(&self, name: &str, id: &str, arg: &Value, plain: impl FnOnce(&dyn ServiceApi, &str) -> SResult<Value>) -> SResult<Answer> {
+        match self.service.command_snap(name, id, arg) {
+            Some(r) => r.map(Answer::Snap),
+            None => plain(&*self.service, id).map(Answer::Value),
+        }
+    }
+
     fn current_job(&self) -> R<Value> {
         let summaries = self.service.list_summaries()?;
         let Some(chosen) = choose_current(&summaries)? else { return Ok(Value::Null) };
         let id = chosen["id"].as_str().unwrap_or("");
         let got = self.service.get_sanitized(id).unwrap_or_else(|| self.service.get(id).map(|s| sanitize_snapshot(&s)));
         match got {
-            Ok(s) => s,
-            Err(_) => Ok(choose_current(&self.service.list()?)?.unwrap_or(Value::Null)),
+            Ok(s) => s.map(|s| self.with_pause(s)),
+            Err(_) => Ok(self.with_pause(choose_current(&self.service.list()?)?.unwrap_or(Value::Null))),
         }
+    }
+
+    fn with_pause(&self, snap: Value) -> Value {
+        with_pause(self.extras().auto.as_deref(), snap)
+    }
+
+    /// Automatic conversion's state as answered: with status.paused, why each job at rest is, the
+    /// owner's own jobs too: { <job id>: { why, since, code, sourceRoot, automatic } }. No key
+    /// when none is.
+    fn auto_answer(&self, auto: &super::auto_convert::Auto, state: &Value) -> R<Value> {
+        let mut out = bounded(state, MAX_PAYLOAD_BYTES, false, true)?;
+        let paused: Map<String, Value> = self.service.list_summaries().unwrap_or_default().iter().filter_map(|j| {
+            let mut p = auto.pause_reason(j)?;
+            p["sourceRoot"] = j["config"]["sourceRoot"].clone();
+            p["automatic"] = json!(j["config"]["autoConvert"] == true);
+            Some((j["id"].as_str()?.to_string(), p))
+        }).take(64).collect();
+        if !paused.is_empty() {
+            out["status"]["paused"] = Value::Object(paused);
+        }
+        Ok(out)
     }
 
     fn handle(&self, name: &str, p: Option<&Value>, client: Option<&str>) -> R<Value> {
@@ -929,6 +1034,8 @@ impl Bridge {
             }
             "start" => {
                 let config = without_null_keep_recent(validate_start_config(p, &replacement)?);
+                self.not_during_a_benchmark()?;
+                self.not_on_a_read_only_folder(&config)?;
                 self.check_lane_encoders(&config)?;
                 Ok(json!({ "jobId": safe_job_id(Some(&json!(self.service.start(&config)?)))? }))
             }
@@ -978,10 +1085,10 @@ impl Bridge {
                 // paused by the owner: no automatic resume runs it on until they resume it
                 // (recorded before the pause, between two of automatic conversion's ticks)
                 let snap = match self.extras().auto {
-                    Some(auto) => auto.owner_pause(&id, || self.service.pause(&id))?,
-                    None => self.service.pause(&id)?,
+                    Some(auto) => auto.owner_pause(&id, || self.answer("pause", &id, &Value::Null, |s, id| s.pause(id)))?,
+                    None => self.answer("pause", &id, &Value::Null, |s, id| s.pause(id))?,
                 };
-                sanitize_snapshot(&snap)
+                Ok(self.with_pause(snap.sanitized()?))
             }
             "setConcurrency" => {
                 let m = p.and_then(Value::as_object);
@@ -990,22 +1097,23 @@ impl Bridge {
                 }
                 let m = m.unwrap();
                 let id = safe_job_id(m.get("jobId"))?;
-                let snap = self.service.set_concurrency(&id, &m["concurrency"])?;
+                let snap = self.answer("setConcurrency", &id, &m["concurrency"], |s, id| s.set_concurrency(id, &m["concurrency"]))?;
+                let config = snap.config();
                 // an automatic job's saved settings follow
-                if snap["config"]["autoConvert"] == true {
+                if config["autoConvert"] == true {
                     if let Some(auto) = self.extras().auto {
-                        let root = snap["config"]["sourceRoot"].as_str();
-                        let lanes = snap["config"]["lanes"].as_array().filter(|a| !a.is_empty()).map(|_| snap["config"]["lanes"].clone());
+                        let root = config["sourceRoot"].as_str();
+                        let lanes = config["lanes"].as_array().filter(|a| !a.is_empty()).map(|_| config["lanes"].clone());
                         let kept = match lanes {
                             Some(l) => auto.set_lanes(&l, root),
                             None => auto.set_concurrency(&m["concurrency"], root),
                         };
                         if let Err(e) = kept {
-                            eprintln!("[CONVERTER] The running conversion uses the new number of clips at once, but later automatic conversions will not: it could not be saved ({e})");
+                            super::say::warn(format!("[CONVERTER] The running conversion uses the new number of clips at once, but later automatic conversions will not: it could not be saved ({e})"));
                         }
                     }
                 }
-                sanitize_snapshot(&snap)
+                Ok(self.with_pause(snap.sanitized()?))
             }
             "setLanes" => {
                 let Some(m) = p.and_then(Value::as_object).filter(|m| m.len() == 2 && m.contains_key("jobId") && m.contains_key("lanes")) else { return fail("INVALID_REQUEST") };
@@ -1013,15 +1121,16 @@ impl Bridge {
                     Ok(Some(l)) => l,
                     _ => return fail("INVALID_LANES"),
                 };
-                let snap = self.service.set_lanes(&safe_job_id(m.get("jobId"))?, &lanes)?;
-                if snap["config"]["autoConvert"] == true {
+                let snap = self.answer("setLanes", &safe_job_id(m.get("jobId"))?, &lanes, |s, id| s.set_lanes(id, &lanes))?;
+                let config = snap.config();
+                if config["autoConvert"] == true {
                     if let Some(auto) = self.extras().auto {
-                        if let Err(e) = auto.set_lanes(&lanes, snap["config"]["sourceRoot"].as_str()) {
-                            eprintln!("[CONVERTER] The running conversion uses the new lanes at once, but later automatic conversions will not: they could not be saved ({e})");
+                        if let Err(e) = auto.set_lanes(&lanes, config["sourceRoot"].as_str()) {
+                            super::say::warn(format!("[CONVERTER] The running conversion uses the new lanes at once, but later automatic conversions will not: they could not be saved ({e})"));
                         }
                     }
                 }
-                sanitize_snapshot(&snap)
+                Ok(self.with_pause(snap.sanitized()?))
             }
             "devices" => {
                 no_payload(p)?;
@@ -1032,22 +1141,35 @@ impl Bridge {
             }
             "resume" => {
                 let id = job_id(p)?;
+                self.not_during_a_benchmark()?;
                 let (snap, mark) = match self.extras().auto {
                     Some(auto) => {
-                        let (r, m) = auto.owner_guarded(&id, || self.service.resume(&id));
+                        let (r, m) = auto.owner_guarded(&id, || self.answer("resume", &id, &Value::Null, |s, id| s.resume(id)));
                         (r?, Some(m))
                     }
-                    None => (self.service.resume(&id)?, None),
+                    None => (self.answer("resume", &id, &Value::Null, |s, id| s.resume(id))?, None),
                 };
                 // resumed by the owner: "pause my own conversions" leaves it alone now
                 // (a Pause that came in meanwhile is newer and stays)
                 if let (Some(auto), Some(mark)) = (self.extras().auto, mark) {
                     auto.owner_resumed_since(&id, mark);
                 }
-                sanitize_snapshot(&snap)
+                Ok(self.with_pause(snap.sanitized()?))
             }
-            "cancel" | "discard" | "retryFailed" | "retryTemporary" => {
+            "cancel" => {
                 let id = job_id(p)?;
+                // (said first, so automatic conversion never sees the cancelled job without knowing
+                // that the owner cancelled it)
+                let noted = self.extras().auto.filter(|auto| auto.owner_cancels(&id));
+                let answer = self.answer("cancel", &id, &Value::Null, |s, id| s.cancel(id));
+                if let (Err(_), Some(auto)) = (&answer, &noted) {
+                    auto.cancel_refused(&id);
+                }
+                answer?.sanitized()
+            }
+            "discard" | "retryFailed" | "retryTemporary" => {
+                let id = job_id(p)?;
+                if name != "discard" { self.not_during_a_benchmark()?; }
                 let auto = self.extras().auto;
                 // (Cancel may wait for the run to go idle: not under job_control; the job ends,
                 // and an ended job's record is dropped on the next tick anyway)
@@ -1063,7 +1185,6 @@ impl Bridge {
                     }
                 };
                 let (ended, out) = match name {
-                    "cancel" => (true, sanitize_snapshot(&self.service.cancel(&id)?)),
                     "discard" => {
                         self.service.discard(&id)?;
                         (true, self.current_job())
@@ -1083,7 +1204,7 @@ impl Bridge {
                 }
                 out
             }
-            "dismissSummary" => sanitize_snapshot(&self.service.dismiss_summary(&job_id(p)?)?),
+            "dismissSummary" => self.answer("dismissSummary", &job_id(p)?, &Value::Null, |s, id| s.dismiss_summary(id))?.sanitized(),
             "getCapabilities" => {
                 no_payload(p)?;
                 Ok(self.capabilities.clone())
@@ -1128,7 +1249,7 @@ impl Bridge {
             "getAuto" => {
                 no_payload(p)?;
                 let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
-                bounded(&auto.get_state(), MAX_PAYLOAD_BYTES, false, true)
+                self.auto_answer(&auto, &auto.get_state())
             }
             "requestSpeedTest" | "applySpeedTest" => {
                 let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
@@ -1142,18 +1263,18 @@ impl Bridge {
                 let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
                 let Some(m) = p.and_then(Value::as_object).filter(|m| m.len() == 1 && m.contains_key("config")) else { return fail("INVALID_REQUEST") };
                 let config = validate_start_config(m.get("config"), &replacement)?;
-                bounded(&auto.save_vehicle(&config).map_err(code_err)?, MAX_PAYLOAD_BYTES, false, true)
+                self.auto_answer(&auto, &auto.save_vehicle(&config).map_err(code_err)?)
             }
             "forgetVehicle" => {
                 let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
                 let Some(m) = p.and_then(Value::as_object).filter(|m| m.len() == 1) else { return fail("INVALID_REQUEST") };
                 let Some(root) = m.get("forgetSource").and_then(Value::as_str).filter(|r| !r.is_empty() && js_len(r) <= 4096) else { return fail("INVALID_REQUEST") };
-                bounded(&auto.forget_vehicle(root).map_err(code_err)?, MAX_PAYLOAD_BYTES, false, true)
+                self.auto_answer(&auto, &auto.forget_vehicle(root).map_err(code_err)?)
             }
             "checkAutoNow" => {
                 no_payload(p)?;
                 let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
-                bounded(&auto.check_now(), MAX_PAYLOAD_BYTES, false, true)
+                self.auto_answer(&auto, &auto.check_now())
             }
             _ => fail("UNKNOWN_CHANNEL"),
         }
@@ -1161,6 +1282,24 @@ impl Bridge {
 }
 
 impl Bridge {
+    /// Nothing starts converting while a benchmark measures this server: both would be slower
+    /// and its suggestion wrong.
+    fn not_during_a_benchmark(&self) -> R<()> {
+        if self.extras().benchmark.is_some_and(|b| b.running()) {
+            return fail("BENCHMARK_ACTIVE");
+        }
+        Ok(())
+    }
+
+    /// Originals in a folder this server cannot write are not converted to be replaced: every
+    /// clip would fail at its save, after the whole encode.
+    fn not_on_a_read_only_folder(&self, config: &Value) -> R<()> {
+        if config["outputMode"] == "replace" && self.ctx.source_read_only(config["sourceRoot"].as_str().unwrap_or("")) {
+            return fail(super::staging::READ_ONLY);
+        }
+        Ok(())
+    }
+
     /// checkLaneEncoders(config, devices): a lane on a GPU that cannot encode the codec is refused
     fn check_lane_encoders(&self, config: &Value) -> R<()> {
         let Some(lanes) = config["lanes"].as_array() else { return Ok(()) };
@@ -1272,9 +1411,12 @@ impl Bridge {
         };
         let enabled = m["enabled"] == true;
         let config = if !enabled || m.get("config").map_or(true, Value::is_null) { Value::Null } else { validate_start_config(m.get("config"), replacement)? };
-        if enabled && config.is_null() && !m.contains_key("removeSource") {
+        // (the schedule alone needs no settings once a vehicle is automatic: configure keeps them all)
+        let has_vehicles = || auto.get_state()["settings"]["configs"].as_array().is_some_and(|a| !a.is_empty());
+        if enabled && config.is_null() && !m.contains_key("removeSource") && !has_vehicles() {
             return fail("AUTO_CONFIG_REQUIRED");
         }
+        self.not_on_a_read_only_folder(&config)?;
         let mut next = json!({ "enabled": enabled, "intervalMinutes": m["intervalMinutes"], "window": window, "holdManual": m.get("holdManual") == Some(&json!(true)), "keepRunning": m["keepRunning"], "openAtLogin": m["openAtLogin"], "config": config });
         if let Some(r) = m.get("removeSource") {
             next["removeSource"] = r.clone();
@@ -1282,10 +1424,8 @@ impl Bridge {
         if let Some(s) = schedule {
             next["schedule"] = s;
         }
-        if let Some(c) = m.get("catchUp") {
-            next["catchUp"] = c.clone();
-        }
-        bounded(&auto.configure(&next).map_err(code_err)?, MAX_PAYLOAD_BYTES, false, true)
+        if let Some(c) = m.get("catchUp") { next["catchUp"] = c.clone(); }
+        self.auto_answer(&auto, &auto.configure(&next).map_err(code_err)?)
     }
 }
 
@@ -1350,7 +1490,7 @@ mod snap_tests {
         let failure_counts = json!(failures.into_iter().map(|((code,result,retryable,encoder),count)|
             json!({"code":code,"resultCode":result,"retryable":retryable,"encoder":encoder,"count":count})).collect::<Vec<_>>());
         let gpu_retries=items.iter().filter(|i| (i["state"]=="queued" || i["state"]=="processing") && i["resultCode"]=="gpu-memory-retry").count();
-        let (kept_counts, folder_waits, in_use) = kept_and_waiting(items);
+        let (kept_counts, folder_waits, in_use) = super::super::service::kept_and_waiting(items);
         let too_short = kept_counts.get("too-short").copied().unwrap_or(0);
         let mut limit = 256usize;
         loop {
@@ -1510,6 +1650,47 @@ mod tests {
 
     struct Guard(std::path::PathBuf);
 
+    /// Guard, with every folder read-only
+    struct ReadOnly(Guard);
+
+    impl ConverterCtx for ReadOnly {
+        fn data_path(&self) -> std::path::PathBuf {
+            self.0.data_path()
+        }
+        fn temp_path(&self) -> std::path::PathBuf {
+            self.0.temp_path()
+        }
+        fn resolve_path(&self, p: &str, must_exist: bool) -> Option<String> {
+            self.0.resolve_path(p, must_exist)
+        }
+        fn source_read_only(&self, _root: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn replacing_originals_in_a_read_only_folder_is_refused_before_any_encode() {
+        let base = std::env::temp_dir().join(format!("lean-read-only-{}", std::process::id()));
+        for d in ["allowed/src", "allowed/out"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let caps = capabilities(&json!({ "separatePublication": "native-atomic", "ownershipCleanup": "atomic-expected-ownership", "replacement": "available" }));
+        let service = Arc::new(Fake::default());
+        let bridge = Bridge::new(service.clone(), Arc::new(ReadOnly(Guard(base.clone()))), caps);
+        let mut config = json!({
+            "sourceRoot": base.join("allowed/src"), "destinationRoot": null, "codec": "h265", "profileId": "balanced", "networkMode": "direct",
+            "outputMode": "replace", "includedGroups": ["RecentClips"], "replacementConfirmed": true, "concurrency": 1
+        });
+        assert_eq!(bridge.invoke("start", Some(config.clone()), None), json!({ "ok": false, "error": { "code": "SOURCE_READ_ONLY", "retryable": false } }));
+        assert!(service.0.lock().unwrap().1.is_empty(), "no job was made");
+        // copies to another folder need no write beside the originals
+        config["outputMode"] = json!("separate");
+        config["destinationRoot"] = json!(base.join("allowed/out"));
+        config["replacementConfirmed"] = json!(false);
+        assert_eq!(bridge.invoke("start", Some(config), None)["ok"], true);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     impl ConverterCtx for Guard {
         fn data_path(&self) -> std::path::PathBuf {
             self.0.clone()
@@ -1570,6 +1751,107 @@ mod tests {
         }
         assert!(differences.is_empty(), "{} of {} differ:\n{}", differences.len(), requests.as_array().unwrap().len(), differences.join("\n"));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A benchmark that runs, or not.
+    struct Bench(std::sync::atomic::AtomicBool);
+
+    impl BenchmarkApi for Bench {
+        fn run(&self, _r: &super::super::runtime::BenchRequest, _p: &(dyn Fn(Value) + Sync)) -> Result<Value, String> {
+            Err("BENCHMARK_ACTIVE".into())
+        }
+        fn cancel(&self) {}
+        fn running(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn no_conversion_starts_while_a_benchmark_runs() {
+        let base = std::env::temp_dir().join(format!("lean-bench-active-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("allowed/src")).unwrap();
+        let caps = capabilities(&json!({ "separatePublication": "native-atomic", "ownershipCleanup": "atomic-expected-ownership", "replacement": "available" }));
+        let bridge = Bridge::new(Arc::new(Fake::default()), Arc::new(Guard(base.clone())), caps);
+        let bench = Arc::new(Bench(std::sync::atomic::AtomicBool::new(true)));
+        bridge.set_extras(Extras { devices: None, auto: None, benchmark: Some(bench.clone()) });
+        let config = json!({
+            "sourceRoot": base.join("allowed/src"), "destinationRoot": null, "codec": "h265", "profileId": "balanced", "networkMode": "direct",
+            "outputMode": "replace", "includedGroups": ["RecentClips"], "replacementConfirmed": true, "concurrency": 1
+        });
+        let refused = json!({ "ok": false, "error": { "code": "BENCHMARK_ACTIVE", "retryable": false } });
+        let job = Some(json!({ "jobId": "job-1" }));
+        assert_eq!(bridge.invoke("start", Some(config.clone()), None), refused);
+        assert_eq!(bridge.invoke("resume", job.clone(), None), refused);
+        assert_eq!(bridge.invoke("retryFailed", job.clone(), None), refused);
+        // it ended: the same requests are taken
+        bench.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(bridge.invoke("start", Some(config), None)["ok"], true);
+        assert_eq!(bridge.invoke("resume", job.clone(), None)["ok"], true);
+        assert_eq!(bridge.invoke("retryFailed", job, None)["ok"], true);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+
+    #[test]
+    fn the_schedule_alone_is_saved_and_leaves_every_vehicle_as_it_is() {
+        use super::super::auto_convert::{Auto, AutoOptions, Scanner};
+        let base = std::env::temp_dir().join(format!("lean-schedule-{}", std::process::id()));
+        for d in ["allowed/a", "allowed/b"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let caps = capabilities(&json!({ "separatePublication": "native-atomic", "ownershipCleanup": "atomic-expected-ownership", "replacement": "available" }));
+        let service = Arc::new(Fake::default());
+        let none: Arc<Scanner> = Arc::new(|_c: &Value, _a: &std::sync::atomic::AtomicBool, _o: &mut dyn FnMut(Value) -> bool| Ok(()));
+        let mut o = AutoOptions::new(service.clone(), none, base.join("auto"));
+        o.timer = false;
+        let auto = Auto::new(o);
+        let bridge = Bridge::new(service, Arc::new(Guard(base.clone())), caps);
+        bridge.set_extras(Extras { devices: None, auto: Some(auto.clone()), benchmark: None });
+        let schedule = json!({ "enabled": true, "intervalMinutes": 180, "window": { "startHour": 1, "endHour": 5 }, "holdManual": true, "keepRunning": true, "openAtLogin": false });
+        // no vehicle yet: there is nothing to convert
+        assert_eq!(bridge.invoke("setAuto", Some(schedule.clone()), None)["error"]["code"], "AUTO_CONFIG_REQUIRED");
+        assert_eq!(auto.get_state()["settings"]["enabled"], false);
+        for (d, codec) in [("a", "h265"), ("b", "av1")] {
+            let config = json!({
+                "sourceRoot": base.join("allowed").join(d), "destinationRoot": null, "codec": codec, "profileId": "balanced", "networkMode": "direct",
+                "outputMode": "replace", "includedGroups": ["RecentClips"], "replacementConfirmed": true, "concurrency": 1
+            });
+            let sent = json!({ "enabled": true, "intervalMinutes": 60, "window": null, "keepRunning": false, "openAtLogin": false, "config": config });
+            assert_eq!(bridge.invoke("setAuto", Some(sent), None)["ok"], true);
+        }
+        let before = auto.get_state();
+        assert_eq!(before["settings"]["configs"].as_array().unwrap().len(), 2);
+        assert_eq!(bridge.invoke("setAuto", Some(schedule), None)["ok"], true);
+        let after = auto.get_state();
+        assert_eq!((&after["settings"]["configs"], &after["saved"]), (&before["settings"]["configs"], &before["saved"]));
+        assert_eq!((&after["settings"]["enabled"], &after["settings"]["intervalMinutes"]), (&json!(true), &json!(180)));
+        assert_eq!(after["settings"]["window"], json!({ "startHour": 1, "endHour": 5 }));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_job_at_rest_says_why_in_the_answers_the_pages_read() {
+        use super::super::auto_convert::{Auto, AutoOptions, Scanner};
+        let base = std::env::temp_dir().join(format!("lean-pause-why-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let caps = capabilities(&json!({ "separatePublication": "native-atomic", "ownershipCleanup": "atomic-expected-ownership", "replacement": "available" }));
+        let service = Arc::new(Fake::default());
+        let none: Arc<Scanner> = Arc::new(|_c: &Value, _a: &std::sync::atomic::AtomicBool, _o: &mut dyn FnMut(Value) -> bool| Ok(()));
+        let mut o = AutoOptions::new(service.clone(), none, base.join("auto"));
+        o.timer = false;
+        let auto = Auto::new(o);
+        let bridge = Bridge::new(service.clone(), Arc::new(Guard(base.clone())), caps);
+        bridge.set_extras(Extras { devices: None, auto: Some(auto), benchmark: None });
+        let set = |state: &str| service.0.lock().unwrap().1 = vec![("job-1".into(), json!({ "id": "job-1", "state": state, "revision": 1, "updatedAt": 1234, "config": { "sourceRoot": "/manual" }, "items": [] }))];
+        set("encoding");
+        assert_eq!(bridge.invoke("getCurrent", None, None)["value"].get("pause"), None);
+        assert_eq!(bridge.invoke("getAuto", None, None)["value"]["status"].get("paused"), None);
+        set("paused");
+        let why = json!({ "why": "owner", "since": 1234 });
+        assert_eq!(bridge.invoke("pause", Some(json!({ "jobId": "job-1" })), None)["value"]["pause"], why);
+        assert_eq!(bridge.invoke("getCurrent", None, None)["value"]["pause"], why);
+        assert_eq!(bridge.invoke("getAuto", None, None)["value"]["status"]["paused"], json!({ "job-1": { "why": "owner", "since": 1234, "sourceRoot": "/manual", "automatic": false } }));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

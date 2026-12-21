@@ -283,6 +283,61 @@ const SOURCE_CHANGED_REASONS = [
     [/ctime_ns/, 'changedCtime', `The file changed after it was checked: its metadata time (ctime) changed while it was read. ${KEPT} Run it again.`],
 ];
 
+// failures without a detail that still need plain words: an encode stopped
+// from outside (out of memory, or killed), tried again 3 times by the server
+// (web/clipFailure.js has the same words for the other interfaces)
+const NO_DETAIL_REASONS = {
+    'out-of-memory': ['failedOutOfMemory', 'The server ran out of memory while encoding this clip, so Linux stopped the encode. It was tried again 3 times, and fewer clips now encode at once on the CPU. Retry failed runs it again; if it keeps happening, lower Clips at once or give the server more memory.'],
+    'encoder-killed': ['failedEncoderKilled', 'Something outside the app stopped the encode (it was killed). It was tried again 3 times. Retry failed runs it again.'],
+    'source-read-only': ['failedSourceReadOnly', 'This server cannot write to the clip\'s folder, so its original could not be replaced and was kept as it is. Give the server write access to the folder, then use Retry failed, or convert to a separate folder.'],
+};
+
+// every code a clip fails with, and the codes of a check or a button that did not work, in a few
+// words: [key, words, codes] (web/clipFailure.js has the same table for the other interfaces)
+const CODE_WORDS = [
+    ['whyEncode', 'the encode failed', 'encoder-failed node-encode-failed'],
+    ['whyNoEncoder', 'no working encoder was found for it', 'encoder-unavailable node-no-encoder unsupported device-unsupported'],
+    ['whyCheck', 'the new file did not pass its check', 'verification-failed decode-failed probe-failed container-invalid codec-mismatch dimension-mismatch duration-mismatch frame-count-mismatch empty-output candidate-unreadable candidate-changed snapshot-failed snapshot-cleanup-failed snapshot-transfer-failed node-picture-mismatch invalid-publication-artifact publication-artifact-changed final-validation-failed destination-validation-failed'],
+    ['whyTelemetry', 'the driving data could not be carried over', 'telemetry-invalid telemetry-mismatch source-timeline-mismatch'],
+    ['whySize', 'the new file missed its size target', 'profile-size'],
+    ['whyNotSmaller', 'the new file was not smaller', 'not-smaller no-savings keep-original'],
+    ['whyUnreadable', 'the original could not be read; it may be damaged', 'source-unreadable source-invalid video-inspection-failed'],
+    ['whyNotVideo', 'not a kind of video the Encoder converts', 'unsupported-codec unsupported-container'],
+    ['whyMissing', 'the original is no longer there', 'source-missing enoent'],
+    ['whyChanged', 'the original changed meanwhile', 'source-changed'],
+    ['whySafety', 'a safety check stopped it', 'unsafe-owned-path unsafe-destination-path source-outside-root'],
+    ['whyFull', 'not enough free space', 'insufficient-staging-space insufficient-replacement-space enospc edquot'],
+    ['whySave', 'the new file could not be saved', 'destination-write-failed replacement-failed staging-failed atomic-promotion-unsupported replacement-space-unavailable transaction-state-persist-failed checksum-record-failed'],
+    ['whyExists', 'another file has its name already', 'destination-collision replacement-collision partial-collision'],
+    ['whyCleanup', 'temporary files are still to be removed', 'cleanup-pending completed-cleanup-pending converted-cleanup-pending owned-cleanup-failed'],
+    ['whyRecovery', 'stopped while a file was being saved; resume the job', 'recovery-required manual-intervention recovery-failed rollback-failed replacement-record-stale'],
+    ['whyStopped', 'stopped before it was done', 'cancelled interrupted node-withdrawn'],
+    ['whyShare', 'the share did not answer', 'enotconn enetdown ehostunreach econnreset etimedout eio ehostdown estale eagain econnaborted enetunreach'],
+    ['whyReadOnly', 'its folder is read-only', 'source-read-only erofs'],
+    ['whyMemory', 'the server ran out of memory', 'out-of-memory'],
+    ['whyKilled', 'something outside the app stopped the encode', 'encoder-killed'],
+    ['whyStarting', 'the Encoder is starting or stopping; try again in a moment', 'converter-starting service-shutdown auto-unavailable devices-unavailable benchmark-unavailable'],
+    ['whyUnreachable', 'the folder can\'t be reached right now; is the share connected?', 'source-unavailable path-unavailable'],
+    ['whyDenied', 'this server has no permission to use the folder', 'eacces eperm'],
+    ['whyNotAllowed', 'the folder is outside the vehicle shares and output folders', 'path-not-allowed'],
+    ['whyOverlap', 'the output folder can\'t be inside the footage folder, or the other way round', 'path-overlap'],
+    ['whyBadSetting', 'one of the settings can\'t be used; reload the page and set it again', 'invalid-path invalid-bitrate invalid-codec invalid-profile invalid-quality invalid-lanes invalid-concurrency invalid-verify-mode invalid-network-mode invalid-output-mode invalid-group-selection invalid-group-order invalid-keep-larger invalid-keep-off-target invalid-auto-settings invalid-auto-window auto-config-required'],
+    ['whyJobGone', 'the job is gone or its state has changed; reload the page', 'job-not-found job-not-paused job-not-active job-not-completed job-not-retryable no-failed-items'],
+    ['whyJobActive', 'another conversion is running; finish or cancel it first', 'job-active'],
+    ['whyNetwork', 'the server can\'t be reached', 'network-error timeout'],
+    ['whyOther', 'something went wrong; the server log has more', 'operation-failed auto-check-failed worker-panicked producer-panicked benchmark-failed discovery-failed invalid-transaction-input invalid-request']
+];
+
+/** The words for a converter code, or null when it has none. */
+function codeWords(code, message = (_key, fallback) => fallback) {
+    const c = String(code || '').toLowerCase().replace(/_/g, '-');
+    const hit = CODE_WORDS.find(([, , codes]) => c && codes.split(' ').includes(c));
+    return hit ? message(hit[0], hit[1]) : null;
+}
+
+// replacing originals in a folder this server cannot write to
+const SOURCE_READ_ONLY_WORDS = ['errorSourceReadOnly', 'This folder is read-only for this server, so its originals can\'t be replaced. Give the server write access to it, or choose a separate folder.'];
+
 const UNFINISHED_FILE = "The car stopped recording before this file was finished, so it can't be played. It was left as is.";
 
 function legacyUnfinished(item) {
@@ -299,11 +354,82 @@ function refusalWhy(item, message = (_key, fallback) => fallback) {
     }
     const detail = typeof failure?.detail === 'string' ? failure.detail.trim() : '';
     if (failure?.code === 'video-inspection-failed') return detail ? { plain: detail, detail: '' } : null;
-    if (!detail) return null;
+    if (!detail) {
+        const words = Object.hasOwn(NO_DETAIL_REASONS, failure?.code) ? NO_DETAIL_REASONS[failure.code] : null;
+        return words ? { plain: message(words[0], words[1]), detail: '' } : null;
+    }
     const changed = failure?.code === 'source-changed';
     const hit = (changed ? SOURCE_CHANGED_REASONS : REFUSAL_REASONS).find(([pattern]) => pattern.test(detail));
     const plain = hit ? message(hit[1], hit[2]) : changed ? message('changedOther', `The file changed after it was checked. ${KEPT}`) : message('refusalOther', 'A safety check on the file did not pass, so it was not touched.');
     return { plain, detail: hit?.[1] === 'refusalNotKnown' ? '' : detail };
+}
+
+// web/vehicleEncoding.js has the same function for the packs' Encoders;
+// tools/nodeCounts.test.js keeps the two the same.
+/**
+ * The Encoder's remembered rows (device id → clips at once) with the number
+ * the owner set last for a node (Nodes > Benchmark, "Use N at once"; the
+ * devices answer's atOnce), each taken once per interface, so a row set by
+ * hand afterwards stays. A row that is Off stays Off; one never set takes it
+ * only with `missing`. null: nothing to change.
+ */
+function withNodeCounts(ui, lanes, devices, { missing = false, storage } = {}) {
+    const key = `nodeCountsSeen:${ui}`;
+    const next = { ...(lanes || {}) };
+    let fresh = false;
+    let changed = false;
+    try {
+        const store = storage || globalThis.localStorage;
+        const seen = JSON.parse(store.getItem(key) || '{}') || {};
+        for (const d of devices || []) {
+            const set = d?.atOnce;
+            if (!set || !Number.isSafeInteger(set.count) || seen[d.id] === set.at) continue;
+            seen[d.id] = set.at;
+            fresh = true;
+            // (a whole node's row, saved before nodes listed their GPUs, is its default device's)
+            const node = String(d.id).split('@')[0];
+            const row = d.id in next ? d.id : d.isDefault === true && node in next ? node : null;
+            if (row ? !(next[row] > 0) : !missing || d.isDefault === false) continue;
+            if (row) delete next[row];
+            next[d.id] = set.count;
+            changed = true;
+        }
+        if (fresh) store.setItem(key, JSON.stringify(seen));
+    } catch (_) { return null; }
+    return changed ? next : null;
+}
+
+// "Clips at once" on the CPU: the server runs fewer CPU encodes at once than
+// the setting when more would not fit its memory, would leave each fewer than
+// two CPUs, or after an encode ran out of memory (the devices answer's
+// cpuLimits). web/cpuLimits.js has the same words for the other interfaces;
+// tools/cpuLimits.test.js keeps them the same.
+const CPU_LIMIT_NAMES = { av1: 'AV1', h265: 'H.265' };
+function cpuLimitLine(answer, run = {}, message = (_key, fallback, params) => String(fallback).replace(/\{(\w+)\}/g, (match, name) => params?.[name] ?? match)) {
+    const key = run.profileId === 'smallest' || run.codec !== 'av1' ? 'h265' : 'av1';
+    const limit = answer?.cpuLimits?.[key];
+    if (!limit || !Number.isSafeInteger(limit.atOnce) || limit.atOnce < 1 || limit.reason === 'none') return '';
+    let setting;
+    const lanes = Array.isArray(run.lanes) ? run.lanes.filter((l) => l && Number(l.concurrency) > 0) : [];
+    if (run.profileId === 'smallest') setting = Number(run.concurrency) || lanes.reduce((n, l) => n + Number(l.concurrency), 0);
+    else if (lanes.length) setting = Number(lanes.find((l) => l.device === 'cpu')?.concurrency) || 0;
+    else {
+        const devices = Array.isArray(answer?.devices) ? answer.devices : [];
+        const chosen = answer?.defaultDevices?.[key];
+        const cpu = chosen ? chosen === 'cpu' : !devices.some((d) => d && d.id !== 'cpu' && d.kind !== 'cpu' && d.kind !== 'node');
+        setting = cpu ? Number(run.concurrency) || 1 : 0;
+    }
+    if (!(setting > limit.atOnce)) return '';
+    const gb = (bytes) => {
+        const n = Math.round((Number(bytes) / 1024 ** 3) * 10) / 10;
+        return `${Number.isInteger(n) ? n : n.toFixed(1)} GB`;
+    };
+    // (the server counts front-camera clips: another camera's clip counts less)
+    const params = { codec: CPU_LIMIT_NAMES[key], count: limit.atOnce, clips: limit.atOnce === 1 ? 'clip' : 'clips', each: gb(limit.perEncodeBytes), memory: gb(limit.memoryBytes), cpus: limit.cpus, usable: limit.usableCpus || limit.cpus };
+    if (limit.reason === 'memory') return message('cpuLimitMemory', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server (each uses about {each} of its {memory} memory with {cpus} CPUs; other cameras\' clips use less, so more of them run).', params);
+    if (limit.reason === 'after-out-of-memory') return message('cpuLimitAfterOom', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server: an encode ran out of memory, so fewer run until the server restarts.', params);
+    if (limit.reason === 'cpus') return message('cpuLimitCpus', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server, so each gets at least 2 of its {usable} CPUs.', params);
+    return message('cpuLimitOther', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server.', params);
 }
 
 // What a replace job did with leftover files of an earlier replace
@@ -473,6 +599,7 @@ function collectElements(root) {
         concurrencyCustomRow: byId('converterConcurrencyCustomRow'),
         lanes: byId('converterLanes'),
         lanesTotal: byId('converterLanesTotal'),
+        cpuLimitNote: byId('converterCpuLimitNote'),
         outputOptions: all('[data-converter-output]'),
         replaceOption: byId('converterReplaceOption'),
         replaceInput: byId('converterOutputReplace'),
@@ -488,6 +615,7 @@ function collectElements(root) {
         retryButton: byId('converterRetry'),
         dismissButton: byId('converterDismissSummary'),
         status: byId('converterStatus'),
+        pausedLine: byId('converterPausedLine'),
         currentFile: byId('converterCurrentFile'),
         currentProgress: byId('converterCurrentProgress'),
         nodeWaiting: byId('converterNodeWaiting'),
@@ -778,7 +906,23 @@ function createFootageConverterController(options = {}) {
         return (jobActive() ? snapshot?.config?.profileId : selectedProfile()) !== 'smallest';
     }
 
+    // the devices answer (its cpuLimits: how many CPU encodes run at once here)
+    let devicesAnswer = null;
+
+    // under "Parallel conversions": fewer CPU encodes run at once than set, and why
+    function updateCpuLimitNote() {
+        if (!elements.cpuLimitNote) return;
+        const config = jobActive() ? snapshot?.config : null;
+        const run = config
+            ? { codec: config.codec, profileId: config.profileId, concurrency: config.concurrency, lanes: config.lanes }
+            : { codec: selectedCodec(), profileId: selectedProfile(), concurrency: rowsShown() ? undefined : selectedConcurrency(), lanes: rowsShown() ? activeLanes() : null };
+        const line = cpuLimitLine(devicesAnswer, run, message);
+        setText(elements.cpuLimitNote, line);
+        setHidden(elements.cpuLimitNote, !line);
+    }
+
     function updateRowsShown() {
+        updateCpuLimitNote();
         if (!lanesMode()) return;
         setHidden(elements.lanes, !rowsShown());
         setHidden(elements.concurrency, rowsShown());
@@ -903,6 +1047,13 @@ function createFootageConverterController(options = {}) {
         } catch (_) { return null; }
     }
 
+    // A device's remembered number (one saved for the whole node is its
+    // default device's); undefined: none
+    function storedFor(stored, device) {
+        if (stored?.has(device.id)) return stored.get(device.id);
+        return isNodeDeviceLane(device) && device.isDefault === true ? stored?.get(nodeKeyOfLane(device.id)) : undefined;
+    }
+
     function rememberLanes() {
         lanesUntouched = false;
         try {
@@ -938,6 +1089,7 @@ function createFootageConverterController(options = {}) {
     }
 
     function renderLanes() {
+        updateCpuLimitNote();
         if (!lanesMode()) return;
         const codec = laneCodec();
         const total = lanesSum(activeLanes());
@@ -1128,7 +1280,23 @@ function createFootageConverterController(options = {}) {
         if (!force && (key === syncedLanes || requestedLanes !== null || requestedConcurrency !== null || stepperFocused())) return;
         syncedLanes = key;
         lanesUntouched = false;
-        for (const device of laneDevices) laneCounts.set(device.id, lanes.find((lane) => lane.device === device.id)?.concurrency ?? 0);
+        // (a job that ended before the owner set the node's number has the old one)
+        const ended = config === snapshot?.config && !jobActive();
+        const kept = ended ? storedLanes() : null;
+        let newer = false;
+        for (const device of laneDevices) {
+            let count = lanes.find((lane) => lane.device === device.id)?.concurrency ?? 0;
+            if (ended && device.atOnce?.at > snapshot.updatedAt) {
+                newer = true;
+                // (the remembered row wins, also when it is Off)
+                count = storedFor(kept, device) ?? (count > 0 ? device.atOnce.count : 0);
+            }
+            laneCounts.set(device.id, count);
+        }
+        // (that job used only a node that is Off now: every row as remembered)
+        if (newer && kept && !laneDevices.some((device) => laneCounts.get(device.id) > 0)) {
+            for (const device of laneDevices) laneCounts.set(device.id, storedFor(kept, device) ?? 0);
+        }
         renderLanes();
     }
 
@@ -1179,6 +1347,8 @@ function createFootageConverterController(options = {}) {
         try {
             answer = unwrap(await api.getConverterDevices());
         } catch (_) { return undefined; }
+        devicesAnswer = answer && typeof answer === 'object' ? answer : null;
+        updateCpuLimitNote();
         const listed = (Array.isArray(answer?.devices) ? answer.devices : [])
             .filter((device) => device && typeof device.id === 'string' && device.id)
             .map((device) => ({ ...device, name: typeof device.name === 'string' && device.name.trim() ? device.name.trim() : device.id }));
@@ -1198,11 +1368,14 @@ function createFootageConverterController(options = {}) {
             : null;
         // first time: the default GPU gets the single number, the rest Off
         // (a whole-node number saved before is its default device's now)
-        const stored = storedLanes();
-        const storedFor = (device) => (stored.has(device.id) ? stored.get(device.id)
-            : isNodeDeviceLane(device) && device.isDefault === true ? stored.get(nodeKeyOfLane(device.id)) : undefined);
-        const remembered = stored && laneDevices.some((device) => storedFor(device) !== undefined);
-        if (remembered) for (const device of laneDevices) laneCounts.set(device.id, storedFor(device) ?? 0);
+        let stored = storedLanes();
+        const set = withNodeCounts('studio', stored && Object.fromEntries(stored), laneDevices, { storage });
+        if (set) {
+            stored = new Map(Object.entries(set));
+            try { storage?.setItem?.(LANES_STORAGE_KEY, JSON.stringify(set)); } catch (_) { /* preference only */ }
+        }
+        const remembered = stored && laneDevices.some((device) => storedFor(stored, device) !== undefined);
+        if (remembered) for (const device of laneDevices) laneCounts.set(device.id, storedFor(stored, device) ?? 0);
         else firstTimeLanes();
         lanesUntouched = !remembered;
         buildLanes();
@@ -1223,6 +1396,9 @@ function createFootageConverterController(options = {}) {
         if (value && value !== fullKey) return value;
         return String(fallback).replace(/\{(\w+)\}/g, (match, name) => params?.[name] ?? match);
     }
+
+    // a code in plain words (the bare code when it has none)
+    const words = (code) => codeWords(code, message) || String(code);
 
     function setChecked(optionsList, dataKey, value) {
         for (const entry of optionsList) entry.checked = entry.dataset?.[dataKey] === value;
@@ -1399,6 +1575,7 @@ function createFootageConverterController(options = {}) {
     }
 
     function render() {
+        updateCpuLimitNote();
         const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
         const counters = snapshot?.counters || {};
         const activeItem = items.find((item) => item.id === snapshot?.activeItemId)
@@ -1421,6 +1598,7 @@ function createFootageConverterController(options = {}) {
         setText(elements.status, snapshot
             ? statusLabel ? message(...statusLabel) : message('statusReady', 'Converter ready')
             : message('ready', 'Ready to configure'));
+        renderPausedLine();
         // clips sent ahead to a node wait there: counted apart, not as converting
         const live = active && snapshot?.id && nodeWaiting.jobId === snapshot.id ? nodeWaiting : null;
         const waitingOnNode = live ? live.count : 0;
@@ -1494,7 +1672,7 @@ function createFootageConverterController(options = {}) {
             }));
         }
         renderBackupCleanup(elements.backupCleanup, snapshot?.backupCleanup, message);
-        renderRows(elements.errorRows, failedItems.map((item) => [item.relativePath || item.id, item.failure?.code || 'operation-failed', refusalWhy(item, message)]));
+        renderRows(elements.errorRows, failedItems.map((item) => [item.relativePath || item.id, words(item.failure?.code || 'operation-failed'), refusalWhy(item, message)]));
         setHidden(elements.errorRows, failedItems.length === 0);
         // Kept originals belong with the other retained clips, outside the
         // failure list and its Retry failed action.
@@ -1529,6 +1707,15 @@ function createFootageConverterController(options = {}) {
         renderAutoStatus();
     }
 
+    // Since when and why the job is paused, in the words every interface has
+    // (web/autoStatus.js, handed in by encoder.js: { line, fresh }).
+    let pauseWords = null;
+    function renderPausedLine() {
+        const line = pauseWords?.line(snapshot) || '';
+        setText(elements.pausedLine, line);
+        setHidden(elements.pausedLine, !line);
+    }
+
     let lastFps = null;
     // clips waiting in a node's queue: sent with live progress only, kept
     // across the job's full updates (which carry no progress) until it changes
@@ -1546,7 +1733,7 @@ function createFootageConverterController(options = {}) {
         if (code === 'CANCELLED') return message('benchmarkCancelled', 'Benchmark cancelled.');
         if (code === 'BENCHMARK_ACTIVE') return message('benchmarkBusy', 'A benchmark is already running.');
         if (code === 'BENCHMARK_SOURCE_REQUIRED') return message('benchmarkSourceRequired', 'No original (H.264) Tesla clips were found in the source folder, and the benchmark needs some: every clip there may already be converted. Choose a folder that still has originals.');
-        return message('benchmarkFailed', 'Benchmark failed: {code}', { code });
+        return message('benchmarkFailed', 'Benchmark failed: {code}', { code: words(code) });
     }
 
     const formatRate = (value) => String(value >= 100 ? Math.round(value) : value);
@@ -1665,7 +1852,7 @@ function createFootageConverterController(options = {}) {
                 add(deviceName
                     ? message('benchmarkDeviceCodecUnsupported', "{codec}: this GPU can't encode it, so it was not tested", { codec })
                     : message('benchmarkCodecUnsupported', '{codec}: not supported on this computer', { codec }));
-            } else if (run.error) add(message('benchmarkCodecFailed', '{codec}: benchmark failed ({code})', { codec, code: run.error }));
+            } else if (run.error) add(message('benchmarkCodecFailed', '{codec}: benchmark failed ({code})', { codec, code: words(run.error) }));
             else if (run.best) {
                 const saved = run.results.find((entry) => entry.level === run.best.level)?.savedPercent;
                 add(message('benchmarkCodecBest', '{codec}: fastest at {count} at once — {rate} files/min, saves {saved}', {
@@ -1680,13 +1867,13 @@ function createFootageConverterController(options = {}) {
                     }));
                 }
             } else if (Array.isArray(run.results) && run.results.length) {
-                const codes = [...new Set(run.results.flatMap((entry) => entry.failures || []))];
+                const codes = [...new Set(run.results.flatMap((entry) => entry.failures || []).map(words))];
                 add(message('benchmarkCodecAllFailed', '{codec}: no setting finished ({codes})', { codec, codes: codes.join(', ') || '—' }));
             }
             if (Array.isArray(run.skipped) && run.skipped.length) {
                 add(message('benchmarkCodecSkipped', '{codec}: left out {count} clip(s) that fail on their own: {clips}', {
                     codec, count: run.skipped.length,
-                    clips: run.skipped.map((entry) => `${entry.name} (${entry.code})`).join(', ')
+                    clips: run.skipped.map((entry) => `${entry.name} (${words(entry.code)})`).join(', ')
                 }));
             }
         }
@@ -2047,8 +2234,8 @@ function createFootageConverterController(options = {}) {
     // Edits to the automatic options wait for Save schedule: one stray click must not
     // change what runs (an unchecked window would convert around the clock).
     let autoDraft = null;
-    function setAutoDirty(dirty) {
-        autoDraft = dirty ? { source: currentSource() } : null;
+    function setAutoDirty(dirty, sourceChanged = false) {
+        autoDraft = dirty ? { source: currentSource(), sourceChanged: sourceChanged || !!autoDraft?.sourceChanged } : null;
         setHidden(elements.autoSave, !dirty);
         setHidden(elements.autoDiscard, !dirty);
         if (dirty && elements.autoStatus) elements.autoStatus.textContent = message('autoUnsaved', 'Unsaved changes: Save schedule to apply them');
@@ -2063,7 +2250,7 @@ function createFootageConverterController(options = {}) {
         if (elements.autoEnabled?.checked && settings?.window && !windowOn
             && !confirmAction(message('autoAnyHourConfirm', 'Convert at any hour of the day? Without a time window, conversion can run around the clock.'))) return;
         // (a save that fails keeps the draft and its Save and Discard)
-        if (!(await saveAuto())) return;
+        if (!(await saveAuto({ scheduleOnly: !draft.sourceChanged }))) return;
         // A different car or another edit can have its own draft by the time Save returns.
         if (draft === autoDraft) setAutoDirty(false);
         renderAuto();
@@ -2104,6 +2291,24 @@ function createFootageConverterController(options = {}) {
         renderAutoStatus();
     }
 
+    // What keeps new clips from converting now (status.blocked, and clips Sentry USB is still copying).
+    function autoBlocked(status, source, last) {
+        const b = status.blocked || {};
+        if (b.why === 'window') return message('autoBlockedWindow', 'Not converting now: outside the time window');
+        if (b.why === 'off-peak') return message('autoBlockedPeak', 'Not converting now: waiting for off-peak electricity');
+        if (b.why === 'benchmark') return message('autoBlockedBenchmark', 'Not converting now: a benchmark is running');
+        if (b.why === 'busy') {
+            return b.state === 'paused'
+                ? message('autoBlockedPaused', 'Not converting now: a paused conversion has to finish or be cancelled first')
+                : message('autoBlockedBusy', 'Not converting now: another conversion has to finish first');
+        }
+        if (b.why === 'devices' && b.sourceRoots?.includes(source)) return message('autoBlockedDevices', 'Not converting now: none of its devices is available');
+        if (Number.isSafeInteger(last.heldFiles) && last.heldFiles > 0) {
+            return message('autoHeld', '{count} clip(s) held back while Sentry USB is copying', { count: last.heldFiles });
+        }
+        return '';
+    }
+
     // Status line only (also refreshed with job updates, e.g. a pause).
     function renderAutoStatus() {
         const settings = autoState?.settings;
@@ -2126,7 +2331,9 @@ function createFootageConverterController(options = {}) {
                 ? message('autoConvertingOther', 'Converting {name}\'s new clips…', { name: sourceLabel(status.activeSource) })
                 : message('autoCheckingOther', 'Checking {name} for new clips…', { name: sourceLabel(status.activeSource) });
         } else if (status.checking) text = message('autoChecking', 'Checking for new clips…');
-        else if (jobId && own.pausedForDevices) {
+        else if (jobId && own.pausedForDevices && status.paused?.[jobId]?.why === 'devices') {
+            text = message('autoBlockedDevices', 'Not converting now: none of its devices is available');
+        } else if (jobId && own.pausedForDevices) {
             text = message('autoWaitingDevice', 'Waiting for a free GPU or node — another vehicle comes first on it');
         } else if (jobId && own.pausedForWindow && settings.window?.follow === 'off-peak') {
             text = message('autoPausedPeak', 'Paused while electricity costs more — resumes when off-peak starts');
@@ -2142,14 +2349,16 @@ function createFootageConverterController(options = {}) {
             const parts = [];
             // this folder's own last check
             const last = status.sources?.[source] || {};
-            if (last.error) parts.push(message('autoError', 'Last check failed: {code}', { code: last.error }));
+            const why = autoBlocked(status, source, last);
+            if (why) parts.push(why);
+            if (last.error) parts.push(message('autoError', 'Last check failed: {code}', { code: last.error === 'SOURCE_READ_ONLY' ? message(...SOURCE_READ_ONLY_WORDS) : words(last.error) }));
             else if (Number.isSafeInteger(last.lastNewFiles)) {
                 parts.push(last.lastNewFiles === 0
                     ? message('autoNoneNew', 'No new clips at {time}', { time: clockTime(last.lastCheckAt) })
                     : message('autoFoundNew', '{count} new clips found at {time}', { count: last.lastNewFiles, time: clockTime(last.lastCheckAt) }));
             }
             if (status.nextCheckAt) parts.push(message('autoNext', 'Next check {time}', { time: clockTime(status.nextCheckAt) }));
-            else parts.push(message('autoSoon', 'Checks shortly'));
+            else if (!why) parts.push(message('autoSoon', 'Checks shortly'));
             text = parts.join(' · ');
         }
         setText(elements.autoStatus, text);
@@ -2180,6 +2389,7 @@ function createFootageConverterController(options = {}) {
         try {
             autoState = unwrap(await api.getConverterAuto());
             startupFailureShown = false;
+            if (pauseWords?.fresh(snapshot, autoState)) renderPausedLine();
             renderAuto();
         } catch (error) {
             if (error?.code === 'CONVERTER_FAILED') showStartupFailure(error);
@@ -2191,9 +2401,9 @@ function createFootageConverterController(options = {}) {
         return Number.isSafeInteger(value) && value >= 0 && value <= 23 ? value : fallback;
     }
 
-    async function saveAuto() {
+    async function saveAuto({ scheduleOnly = false } = {}) {
         if (typeof api.setConverterAuto !== 'function') return false;
-        const enabled = elements.autoEnabled?.checked === true;
+        const enabled = scheduleOnly ? autoConfigs().length > 0 : elements.autoEnabled?.checked === true;
         try {
             const windowOn = elements.autoWindowEnabled?.checked === true;
             const window = elements.autoOffPeak?.checked === true ? { follow: 'off-peak' }
@@ -2207,10 +2417,11 @@ function createFootageConverterController(options = {}) {
                 holdManual: Boolean(window) && elements.autoHoldManual?.checked === true,
                 keepRunning: elements.autoKeepRunning?.checked === true,
                 openAtLogin: elements.autoLogin?.checked === true,
-                // Turning it on (or changing an option while on) saves the
-                // job settings above for this source's automatic runs;
-                // turning it off removes only this source.
-                ...(enabled ? { config: configFromControls() } : autoConfigFor(source) ? { removeSource: source } : {})
+                // Turning it on saves the job settings above for this
+                // source's automatic runs; turning it off removes only this
+                // source; the schedule alone leaves every source's settings.
+                ...(scheduleOnly ? {}
+                    : enabled ? { config: configFromControls() } : autoConfigFor(source) ? { removeSource: source } : {})
             };
             autoState = unwrap(await api.setConverterAuto(settings));
         } catch (error) {
@@ -2242,7 +2453,7 @@ function createFootageConverterController(options = {}) {
                 updateOutputMode();
             }
         } catch (error) {
-            notify(message('folderSelectionFailed', 'Folder selection failed: {code}', { code: error.code || 'OPERATION_FAILED' }), { type: 'error' });
+            notify(message('folderSelectionFailed', 'Folder selection failed: {code}', { code: words(error.code || 'OPERATION_FAILED') }), { type: 'error' });
         }
     }
 
@@ -2298,6 +2509,7 @@ function createFootageConverterController(options = {}) {
             GROUP_REQUIRED: ['errorGroupRequired', 'Select at least one Tesla clip group.'],
             REPLACEMENT_CONFIRMATION_REQUIRED: ['errorReplacementConfirmation', 'Acknowledge and confirm replacement before starting.'],
             REPLACEMENT_UNAVAILABLE: ['errorReplacementUnavailable', 'Replace originals is not available on this system.'],
+            SOURCE_READ_ONLY: SOURCE_READ_ONLY_WORDS,
             AUTO_WINDOW_INVALID: ['errorAutoWindow', 'Choose different start and end hours for the time window.'],
             RECOVERY_REQUIRED: ['errorRecoveryRequired', 'This job stopped in the middle of replacing an original. Resume it to finish safely.'],
             INVALID_MANIFEST: ['errorInvalidManifest', "This job's saved record couldn't be updated. Use Cancel to set it aside."],
@@ -2317,11 +2529,11 @@ function createFootageConverterController(options = {}) {
             });
         }
         if (error?.code === 'LANES_TOO_MANY') return message(...labels.LANES_TOO_MANY, { max: MAX_CONCURRENCY });
-        if (error?.code === 'NETWORK_ERROR') return message('errorNetwork', "Couldn't reach Sentry Six Manager. If the browser warned about this site's certificate, reload the page and continue past it, or install the certificate authority from Settings › Security & HTTPS.");
-        if (error?.code === 'HTTP_ERROR') return message('errorHttp', 'Sentry Six Manager answered {status}. Try again; if it keeps happening, look in Health › Logs.', { status: error.status || '?' });
+        if (error?.code === 'NETWORK_ERROR') return message('errorNetwork', "Couldn't reach Sentry Manager. If the browser warned about this site's certificate, reload the page and continue past it, or install the certificate authority from Settings › Security & HTTPS.");
+        if (error?.code === 'HTTP_ERROR') return message('errorHttp', 'Sentry Manager answered {status}. Try again; if it keeps happening, look in Health › Logs.', { status: error.status || '?' });
         return labels[error?.code]
             ? message(...labels[error.code])
-            : message('errorActionFailed', 'Converter action failed: {code}', { code: error?.code || 'OPERATION_FAILED' });
+            : message('errorActionFailed', 'Converter action failed: {code}', { code: words(error?.code || 'OPERATION_FAILED') });
     }
 
     async function start() {
@@ -2462,10 +2674,12 @@ function createFootageConverterController(options = {}) {
             option.addEventListener?.('change', () => {
                 if (lanesMode() && lanesUntouched && !jobActive()) firstTimeLanes();
                 renderLanes();
+                updateCpuLimitNote();
             });
         }
         elements.concurrency?.addEventListener?.('change', () => {
             updateConcurrencyCustomVisibility();
+            updateCpuLimitNote();
             if (customConcurrencySelected()) elements.concurrencyCustom?.focus?.();
             // Custom… only opens the box; the number typed there is what counts
             if (customConcurrencySelected()) return;
@@ -2476,6 +2690,7 @@ function createFootageConverterController(options = {}) {
             }
         });
         elements.concurrencyCustom?.addEventListener?.('change', () => {
+            updateCpuLimitNote();
             const value = normalizeConcurrency(elements.concurrencyCustom.value);
             if (value === null) {
                 const clamped = Math.min(MAX_CONCURRENCY, Math.max(MIN_CONCURRENCY, Math.round(Number(elements.concurrencyCustom.value)) || DEFAULT_CONCURRENCY));
@@ -2514,7 +2729,7 @@ function createFootageConverterController(options = {}) {
         });
         for (const control of [elements.autoEnabled, elements.autoInterval, elements.autoWindowEnabled, elements.autoOffPeak,
             elements.autoHoldManual, elements.autoStart, elements.autoEnd, elements.autoKeepRunning, elements.autoLogin]) {
-            control?.addEventListener?.('change', () => setAutoDirty(true));
+            control?.addEventListener?.('change', () => setAutoDirty(true, control === elements.autoEnabled));
         }
         elements.autoSave?.addEventListener?.('click', () => saveAutoChanges());
         elements.autoDiscard?.addEventListener?.('click', () => { setAutoDirty(false); refreshAuto(); });
@@ -2531,6 +2746,10 @@ function createFootageConverterController(options = {}) {
         // not awaited: the page is drawn as usual and switches to one row per
         // GPU when (and if) the answer says there are several
         void loadDevices().catch(() => {});
+        Promise.resolve(options.pauseWords).then((words) => {
+            pauseWords = words || null;
+            renderPausedLine();
+        }, () => {});
         if (typeof api.onConverterProgress === 'function') unsubscribe = api.onConverterProgress(handleProgress);
         if (subscribeLanguage) {
             unsubscribeLanguage = subscribeLanguage(() => {
@@ -2646,7 +2865,8 @@ function initFootageConverter(options = {}) {
         t: options.t,
         getLocale: options.getLocale,
         onLanguageChange: options.onLanguageChange,
-        confirm: options.confirm
+        confirm: options.confirm,
+        pauseWords: options.pauseWords
     });
     return controller.init().then(() => controller);
 }
@@ -2657,5 +2877,9 @@ export {
     createSidebarPanelSwitcher,
     formatBytes,
     initFootageConverter,
-    refusalWhy
+    cpuLimitLine,
+    refusalWhy,
+    codeWords,
+    CODE_WORDS,
+    withNodeCounts
 };

@@ -144,6 +144,7 @@ impl NodesApi {
 
     /// On exit (index.js nodeWorker.close()).
     pub fn close(&self) {
+        self.nodes.close();
         self.worker.close();
     }
 
@@ -264,10 +265,16 @@ impl NodesApi {
         if let Some(params) = route("POST", "/api/nodes/:id/slots") {
             let id = &params["id"];
             let n = r.body.get("slots").map(crate::ops::js::number).unwrap_or(f64::NAN);
-            if let Err(e) = self.nodes.set_slots(id, &super::jnum(n)) {
-                return Some(fail(e));
-            }
+            let lanes = match self.nodes.use_count(id, &super::jnum(n)) {
+                Ok(l) => l,
+                Err(e) => return Some(fail(e)),
+            };
             ctx.audit(Level::Info, &format!("Node {id} set to {} clips at once: {by}", crate::ops::js::num_text(n)));
+            // (the vehicles' settings and the jobs under way follow: each job tells the node its own
+            // number, so theirs would undo this one)
+            if let Err(e) = ctx.node_count_set(&lanes, n as i64) {
+                return Some(Reply::error(500, &format!("The node now converts {} at once, but the vehicles' settings could not be changed ({e}). Try again.", crate::ops::js::num_text(n))));
+            }
             return Some(Reply::ok(json!({ "ok": true })));
         }
         if let Some(params) = route("PUT", "/api/nodes/:id") {
@@ -302,7 +309,7 @@ impl NodesApi {
         if given("trusted") && !b["trusted"].is_boolean() {
             return Reply::error(400, "Trusted is on or off.");
         }
-        if b["trusted"] == json!(true) {
+        if b["trusted"] == json!(true) || given("address") {
             if let Some(no) = confirm(r.caller) {
                 return no;
             }
@@ -316,6 +323,17 @@ impl NodesApi {
         }
         let mut out = Map::new();
         out.insert("ok".into(), json!(true));
+        // (first: it is refused when the node does not answer there, and then nothing is saved)
+        if given("address") {
+            match self.nodes.set_address(id, &b["address"]) {
+                Ok(Some((was, now))) => {
+                    ctx.audit(Level::Info, &format!("Node {id} address changed from {was} to {now}: {by}"));
+                    out.insert("address".into(), json!(now));
+                }
+                Ok(None) => return Reply::error(404, "No such node."),
+                Err(e) => return Reply::error(if e.status <= 500 { e.status } else { 502 }, &e.message),
+            }
+        }
         if given("name") {
             match self.nodes.rename(id, &b["name"]) {
                 Ok(Some((previous, name))) => {

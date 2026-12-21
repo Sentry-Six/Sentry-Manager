@@ -1,6 +1,6 @@
 # sentry-lean: the lean backend
 
-The Sentry Six Manager server, in Rust: one binary that answers the **same
+The Sentry Manager server, in Rust: one binary that answers the **same
 API** as the Node server it replaced, so the stock UIs in `web/`,
 `src/renderer/` and the interface packs work as before. It is the shipped
 app (the root `Dockerfile`). The Node server was removed from the repository

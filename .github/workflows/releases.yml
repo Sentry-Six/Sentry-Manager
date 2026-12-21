@@ -1,0 +1,61 @@
+name: Releases
+
+# Manual recovery of one published Image run. Never infer build numbers
+# from this workflow's run count or create a batch of historical releases.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Published Image run number to recover
+        required: true
+        type: string
+      rewrite:
+        description: Also write the title and notes of the releases that are there again, from changelog.json
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: releases
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Recover the requested release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD: ${{ inputs.build }}
+          REWRITE: ${{ inputs.rewrite }}
+        run: |
+          node tools/changelog/changelog.js check
+          [[ "$BUILD" =~ ^[1-9][0-9]*$ ]] || exit 1
+          n="$BUILD"
+          sha="$(node -e 'const e = require("./changelog.json").builds.find(e => e.build === Number(process.env.BUILD)); if (!e?.commit) throw Error("No published commit for that build"); console.log(e.commit)')"
+          git cat-file -e "$sha^{commit}"
+          node tools/changelog/changelog.js release "$n" > release.json
+          node -e 'const r = require("./release.json"); require("fs").writeFileSync("notes.md", r.body + "\n"); require("fs").writeFileSync("title.txt", r.title)'
+          if gh release view "build-$n" >/dev/null 2>&1; then
+            if [ "$REWRITE" = true ]; then
+              gh release edit "build-$n" --title "$(cat title.txt)" --notes-file notes.md
+            fi
+          else
+            gh release create "build-$n" --target "$sha" --title "$(cat title.txt)" --notes-file notes.md --latest=false
+          fi

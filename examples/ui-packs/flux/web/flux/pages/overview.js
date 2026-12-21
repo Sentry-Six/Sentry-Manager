@@ -280,7 +280,7 @@ export default {
       $('#ov-enc-card').hidden = !e;
       if (e) {
         $('#ov-enc').innerHTML = `<div class="kv tight"><dt>state</dt><dd>${chip(e.state || 'idle', e.running ? 'cyan' : 'amber')}</dd><dt>lanes</dt><dd class="num">${e.workers.length} / ${e.concurrency ?? '—'}</dd>
-          <dt>device</dt><dd>${esc(e.device ? `${e.device.encoder}${e.device.gpuName ? ` · ${e.device.gpuName}` : ''}` : '—')}</dd><dt>clips</dt><dd class="num">${num(e.run?.clips)}</dd><dt>saved</dt><dd class="num">${bytes(e.run?.savedB)}</dd></div>
+          <dt>device</dt><dd>${esc(e.device ? `${e.device.encoder}${e.device.gpuName ? ` · ${e.device.gpuName}` : ''}` : '—')}</dd><dt>clips</dt><dd class="num">${num(e.run?.clips)}</dd><dt>smaller by</dt><dd class="num">${bytes(e.run?.savedB)}</dd></div>
           ${e.workers.map((w) => `<div class="lane-mini"><span class="mono ell" title="${esc(w.relativePath)}">${esc(String(w.relativePath || '').split('/').pop())}</span>${meter(w.durationUs ? (w.outTimeUs / w.durationUs) * 100 : 0, 'cyan')}<span class="num">${fin(w.fps) ? `${w.fps} fps` : ''}</span></div>`).join('')}`;
       }
       // storage
@@ -333,14 +333,14 @@ export default {
       box.innerHTML = state.vehicles.map((v) => {
         const s = v.share || {};
         const used = fin(s.totalBytes) && s.totalBytes ? (1 - s.freeBytes / s.totalBytes) * 100 : null;
-        const status = !s.healthy ? chip('unavailable', 'red') : s.writable === false ? chip('read-only', 'amber') : chip('online', 'green');
+        const status = !s.healthy ? chip('unavailable', 'red') : v.scanError ? chip('footage not readable', 'red') : s.writable === false ? chip(s.full ? 'share full' : 'read-only', 'amber') : chip('online', 'green');
         const cats = Object.entries(v.inventory?.byCategory || {}).map(([c, x]) => `<span class="cat ${c}">${esc(c)} ${x.recordings}</span>`).join('');
         return `<div class="veh"><div class="veh-top"><b>${esc(v.name)}</b>${status}</div>
           ${meter(used, used > 95 ? 'red' : used > 85 ? 'amber' : 'violet')}
-          <div class="small muted num">${bytes(s.freeBytes)} free of ${bytes(s.totalBytes)} · ${bytes(v.inventory?.bytes)} footage · ${fin(v.inventory?.days) ? plural(v.inventory.days, 'day') : '— days'} · freed by conversions ${v.saved?.bytes ? `${bytes(v.saved.bytes)} · ${plural(v.saved.clips, 'clip')} replaced` : 'none yet'}</div>
+          <div class="small muted num">${bytes(s.freeBytes)} free of ${bytes(s.totalBytes)} · ${bytes(v.inventory?.bytes)} footage · ${fin(v.inventory?.days) ? plural(v.inventory.days, 'day') : '— days'} · saved by conversions ${v.saved?.bytes ? `${bytes(v.saved.bytes)} · ${plural(v.saved.clips, 'clip')} replaced` : 'none yet'}</div>
           <div class="cats">${cats}</div>
           <div data-savings-chart="${esc(v.id)}"></div>
-          ${s.warning ? `<p class="small amber-text">${esc(s.warning)}</p>` : ''}${s.lastError ? `<p class="small bad-text">${esc(s.lastError)}</p>` : ''}
+          ${s.warning ? `<p class="small amber-text">${esc(s.warning)}</p>` : ''}${s.lastError ? `<p class="small bad-text">${esc(s.lastError)}</p>` : v.scanError ? `<p class="small bad-text">${esc(v.scanError)}</p>` : ''}
           <div class="small faint">${v.scanning ? 'scanning…' : `scanned ${ago(v.inventory?.scannedAt)}`} · ${esc(v.timezone || '')}</div>
           <div class="row-actions">${state.admin ? `<button class="btn sm" type="button" data-scan="${esc(v.id)}">${icon('refresh')}Refresh inventory</button>${s.healthy ? '' : `<button class="btn sm" type="button" data-reconnect="${esc(v.id)}">Reconnect</button>`}` : ''}<a class="btn sm" href="#/footage">Footage</a></div></div>`;
       }).join('');

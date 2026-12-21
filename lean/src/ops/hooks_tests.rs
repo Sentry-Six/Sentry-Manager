@@ -84,6 +84,43 @@ fn job_snapshots_record_savings_and_mark_the_job() {
     o.stop();
 }
 
+// two jobs at once: each stays counted whichever reports last
+#[test]
+fn jobs_that_run_at_the_same_time_are_all_counted() {
+    let (_ctx, o) = ops();
+    let snap = |id: &str, running: bool| o.job_snapshot(&JobSnapshot { id: id.into(), running, ..Default::default() });
+    let jobs = || o.converting.lock().unwrap().jobs.clone();
+    for id in ["a", "b", "a", "b"] {
+        snap(id, true);
+    }
+    assert_eq!(jobs(), ["a", "b"]);
+    snap("a", false);
+    assert_eq!(jobs(), ["b"]);
+    snap("b", false);
+    assert!(jobs().is_empty());
+    o.stop();
+}
+
+// a dismissed "disk is nearly full" alert: not raised again by a restart, but once the disk
+// had room in between
+#[test]
+fn a_dismissed_full_disk_alert_stays_away_over_a_restart_until_there_is_room_again() {
+    let (ctx, o) = ops();
+    let raise = |o: &Ops, n: i64| o.notes.raise(&store::Note::new("server", "warning", format!("Data volume is {n}% full")).key("server:fs-full:Data volume")).unwrap();
+    let disk = |used: i64| json!({ "filesystems": [{ "label": "Data volume", "vehicle": false, "totalB": 100, "usedB": used, "freeB": 100 - used, "reachable": true }] });
+    let id = raise(&o, 92).unwrap();
+    o.notes.dismiss(id as f64).unwrap();
+    o.stop();
+    let o = Ops::new(ctx.clone(), Arc::new(reports::NoNetwork), HashMap::new());
+    assert_eq!(raise(&o, 93), None, "the same full disk after a restart");
+    o.forget_full_disks(&disk(93));
+    o.forget_full_disks(&json!({ "filesystems": [] }));
+    assert_eq!(raise(&o, 93), None);
+    o.forget_full_disks(&disk(50));
+    assert!(raise(&o, 91).is_some(), "there was room in between: news");
+    o.stop();
+}
+
 // savings by month: backfilled at the start from the job history
 #[test]
 fn savings_backfill_at_the_start() {

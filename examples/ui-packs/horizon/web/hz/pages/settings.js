@@ -1,16 +1,18 @@
 // Settings: the garage (vehicles), places (Home, Work), account, interface packs, the background
 // effect, updates, security, system and the electricity price.
-import { h, ico, api, send, app, pickCar, loadCars, size, stampFull, toast, ask, act, ok, local, segs, onSegs, pill, panelHead, liveDraw, clockPref } from '../core.js';
+import { h, ico, api, send, app, pickCar, loadCars, size, stampFull, toast, ask, act, ok, local, segs, onSegs, pill, panelHead, liveDraw, clockPref, whatsNew } from '../core.js';
 // Nodes is a section here (#/settings/nodes; #/nodes opens it): its page module as it was, taken down with Settings.
 import nodesPage from './nodes.js';
 // the vehicle's car model and year (shared with every interface)
 import { carModelFields, wireCarModel, readCarModel } from '/web/carModelField.js';
-import { buildText, buildTip, behindText, latestText, latestTip } from '/web/buildLabel.js';
+import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } from '/web/buildLabel.js';
 // the one mph/km/h choice of every page: temperatures and tire pressures follow it
 import '/web/units.js';
 
-const TABS = [['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'map'], ['account', 'Account', 'lock'], ['interface', 'Interface', 'horizon'], ['display', 'Background', 'hud'], ['updates', 'Updates', 'download'], ['security', 'Security', 'shield'], ['system', 'System', 'info'], ['power', 'Electricity', 'bolt'], ['nodes', 'Nodes', 'nodes'], ['help', 'Help & feedback', 'chat']];
-// Server administration sections ask for resources only an administrator can read.
+const TABS = [['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'map'], ['account', 'Account', 'lock'], ['interface', 'Interface', 'horizon'], ['display', 'Background', 'hud'], ['updates', 'Updates', 'download'], ['security', 'Security', 'shield'], ['system', 'System', 'info'], ['power', 'Electricity', 'bolt'], ['nodes', 'Nodes', 'nodes'], ['homeassistant', 'Home Assistant', 'nodes'], ['help', 'Help & feedback', 'chat']];
+// Help & feedback and Home Assistant are for admins only (their routes refuse anyone else)
+const ADMIN_ONLY = ['help', 'homeassistant'];
+// Help & feedback is for admins only (a watch-only account does not see it, and /api/reports refuses it)
 const isAdmin = () => api('/api/auth/me', { timeout: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
 const WEEK = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [0, 'Sun']];
 let system = null;
@@ -18,11 +20,11 @@ let system = null;
 export default {
   async mount(el, { sub, params, go, status, alive }) {
     const admin = await isAdmin();
-    const shown = admin ? TABS : TABS.filter(([k]) => !['nodes', 'security', 'help'].includes(k));
+    const shown = admin ? TABS : TABS.filter(([k]) => !['nodes', 'security', 'help', 'homeassistant'].includes(k));
     if (!alive()) return {};
     const tab = shown.some(([k]) => k === sub.split('/')[0]) ? sub.split('/')[0] : 'vehicles';
     let inner = null; // the Nodes page, when that section shows
-    if (tab === 'nodes') document.title = 'Nodes · Settings · Horizon · Sentry Six Manager';
+    if (tab === 'nodes') document.title = 'Nodes · Settings · Horizon · Sentry Manager';
     el.innerHTML = `<section class="ptitle hud"><div><h1 class="chrome">Settings</h1><p><a class="btn sm" href="#/health">${ico('shield')}Health</a> <a class="btn sm" href="#/account">${ico('lock')}Account</a></p></div></section>
       <div class="settings">
         <nav class="stabs hud" aria-label="Settings sections">${shown.map(([k, l, i]) => `<a href="#/settings/${k}" class="stab${k === tab ? ' on' : ''}"${k === tab ? ' aria-current="page"' : ''}>${ico(i)}<span>${l}</span></a>`).join('')}</nav>
@@ -31,7 +33,7 @@ export default {
     status(shown.find(([k]) => k === tab)[1]);
     el.querySelector('.stab.on')?.scrollIntoView?.({ block: 'nearest', inline: 'center' });
     const box = el.querySelector('#sp');
-    const parts = { vehicles, places, account, interface: iface, display, updates, security, system: sys, power, help, nodes: async (b) => { inner = await nodesPage.mount(b, { sub: '', params, go, alive, status: () => {} }); } };
+    const parts = { vehicles, places, account, interface: iface, display, updates, security, system: sys, power, help, homeassistant, nodes: async (b) => { inner = await nodesPage.mount(b, { sub: '', params, go, alive, status: () => {} }); } };
     // a section that can't load (a watch-only account's Security, say) says so in its own panel:
     // the section list stays, so the other sections are a tap away
     const draw = () => parts[tab](box, { params, go, admin }).catch((err) => {
@@ -57,7 +59,7 @@ async function vehicles(box, { params, go, admin }) {
   const adding = admin && params.get('add') === '1';
   const v = editId ? app.vehicles.find((x) => x.id === editId) : null;
   box.innerHTML = `<section class="panel hud">${panelHead(`${ico('car')}Garage`, admin ? `<a class="btn go sm" href="#/settings/vehicles?add=1">${ico('plus')}Add vehicle</a>` : '')}
-    <div class="garage">${app.vehicles.map((x) => `<div class="bay"><div class="bay-h"><b>${h(x.name)}</b>${x.share?.healthy ? (x.share.writable === false ? pill('read-only', 'org') : pill('connected', 'grn')) : pill('unavailable', 'red')}</div>
+    <div class="garage">${app.vehicles.map((x) => `<div class="bay"><div class="bay-h"><b>${h(x.name)}</b>${x.share?.healthy ? (x.share.writable === false ? pill(x.share.full ? 'share full' : 'read-only', 'org') : pill('connected', 'grn')) : pill('unavailable', 'red')}</div>
       <p class="small dim mono wrap-any">${h(x.source.type === 'smb' ? x.source.share : x.source.path)}</p>
       <p class="small faint">${h(x.timezone)} · id <span class="mono">${h(x.id)}</span>${x.security ? ` · ${h(x.security)}` : ''}</p>
       ${x.share?.lastError ? `<p class="small badtx">${h(x.share.lastError)}</p>` : ''}
@@ -194,7 +196,7 @@ async function iface(box) {
   const activeName = ui.packs.find((x) => x.id === ui.active)?.name;
   box.innerHTML = `<section class="panel hud cyan">
     ${panelHead(`${ico('horizon')}Interface`, pill(ui.active ? activeName || 'pack' : 'Original', 'mag'))}
-    <p class="small dim">How Sentry Six Manager looks and works for everyone who signs in. <b>Sentry Six</b> is the main interface; the others come with the app or were uploaded.</p>
+    <p class="small dim">How Sentry Manager looks and works for everyone who signs in. <b>Sentry</b> is the main interface; the others come with the app or were uploaded.</p>
     ${ui.original ? `<div class="note org" style="margin-top:10px">This browser shows the original interface because you opened <span class="mono">/original</span>${ui.active ? `; everyone else sees <b>${h(activeName || '')}</b>` : ''}. <a href="/original?off=1">Show the chosen interface</a></div>` : ''}
     <label class="fld" style="max-width:420px;margin-top:12px">Interface for everyone<select class="in" id="ui-pick">${ui.packs.map((x) => `<option value="${h(x.id)}"${x.id === ui.active ? ' selected' : ''}>${h(x.name)}</option>`).join('')}</select></label>
     ${ui.packs.length ? `<ul class="packs">${ui.packs.map((x) => `<li class="pack"><div class="grow"><b>${h(x.name)}</b> ${x.id === ui.active ? pill('in use', 'grn') : ''}${x.description ? `<p class="small dim">${h(x.description)}</p>` : ''}<p class="small faint">${x.author ? `by ${h(x.author)} · ` : ''}${h((x.replaces || []).map((k) => (k === 'web' ? 'pages' : 'Studio pages')).join(', '))} · ${h(x.files)} files · ${size(x.bytes)}${x.builtin ? ' · built in' : ` · uploaded ${h(stampFull(Date.parse(x.uploadedAt)))}`}</p></div>
@@ -298,16 +300,26 @@ async function updates(box) {
   const l = u.latest;
   const behind = u.updateAvailable && behindText(u);
   box.innerHTML = `<section class="panel hud">${panelHead(`${ico('download')}Updates`, u.updateAvailable ? pill('update available', 'grn') : '')}
-    <p class="small dim">${u.enabled ? 'Updates come as a new image. To install one, run <code>docker compose pull &amp;&amp; docker compose up -d</code> where you set up Sentry Six Manager. Settings, footage and the Recycle Bin stay.' : u.image ? 'Checking for updates is turned off (UPDATE_CHECK=off). To update, run <code>docker compose pull &amp;&amp; docker compose up -d</code>.' : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
+    <p class="small dim">${u.enabled ? 'Updates come as a new image. To install one, run <code>docker compose pull &amp;&amp; docker compose up -d</code> where you set up Sentry Manager. Settings, footage and the Recycle Bin stay.' : u.image ? 'Checking for updates is turned off (UPDATE_CHECK=off). To update, run <code>docker compose pull &amp;&amp; docker compose up -d</code>.' : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
     ${behind ? `<p class="small">${h(behind)}.</p>` : ''}
+    ${comingHtml(u, { details: 'arch', list: 'small' })}
     <dl class="kv" style="margin-top:12px"><dt>Running</dt><dd class="mono" title="${h(buildTip(cur, u.tag))}">${h(running)}</dd>${u.image ? `<dt>Image</dt><dd class="mono">${h(u.image)}</dd>` : ''}
-      ${u.enabled ? `<dt>Newest</dt><dd class="mono"${l && latestTip(l) ? ` title="${h(latestTip(l))}"` : ''}>${l ? h(latestText(l)) : h(u.error || 'not checked yet')}</dd><dt>Checked</dt><dd>${h(stampFull(u.checkedAt))}</dd>` : ''}</dl>
-    ${u.enabled ? `<div class="row" style="margin-top:12px"><button class="btn" type="button" id="upd">${ico('refresh')}Check now</button></div>` : ''}<sentry-changelog></sentry-changelog></section>`;
+      ${u.enabled ? `<dt>Newest</dt><dd class="mono"${l && latestTip(l) ? ` title="${h(latestTip(l))}"` : ''}>${l ? h(latestText(l)) : h(u.error || 'not checked yet')}</dd><dt>Checked</dt><dd>${h(stampFull(u.checkedAt))}${l && u.error ? ` · failed: ${h(u.error)}` : ''}</dd>` : ''}</dl>
+    <div class="row" style="margin-top:12px">${u.enabled ? `<button class="btn" type="button" id="upd">${ico('refresh')}Check now</button>` : ''}<button class="btn" type="button" id="changelog">${ico('info')}Changelog</button></div></section>`;
+  // every build's changes, any time (the same window as after an update)
+  box.querySelector('#changelog').onclick = () => whatsNew();
   box.querySelector('#upd')?.addEventListener('click', (e) => act(e.currentTarget, async () => {
     const out = await api('/api/updates/check', { body: {} });
     toast(out.error || (out.updateAvailable ? 'An update is available.' : 'This is the newest version.'), out.error ? 'bad' : 'ok');
     updates(box);
   }));
+}
+
+// ---------- Home Assistant (web/mqttSettings.js, the same in every interface; admins only) ----------
+async function homeassistant(box) {
+  box.innerHTML = `<section class="panel hud">${panelHead(`${ico('nodes')}Home Assistant`, '')}<div id="mqtt-box" style="margin-top:12px"></div></section>`;
+  const { createMqttSettings } = await import('/web/mqttSettings.js');
+  if (box.querySelector('#mqtt-box')) createMqttSettings(box.querySelector('#mqtt-box'), { cls: { btn: 'btn sm', primary: 'btn go', input: 'in' } });
 }
 
 // ---------- Help & feedback (web/reportsSettings.js, the same in every interface; admins only) ----------

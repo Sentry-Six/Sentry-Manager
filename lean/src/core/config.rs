@@ -27,7 +27,7 @@
 //! | `FFMPEG_PATH`, `FFPROBE_PATH` | `ffmpeg`, `ffprobe` | tools |
 //! | `TZ` | the system's | time zone |
 //! | `SCAN_INTERVAL_MINUTES` | `15` | background rescans |
-//! | `DEFAULT_UI` | `sentry-six` | the interface pack shown first |
+//! | `DEFAULT_UI` | `sentry` | the interface pack shown first |
 //! | `SCRUB_PREPARE_DAYS` | `2` | scrub previews made ahead |
 //! | `UPDATE_CHECK` | on (`off`/`false`/`0`/`no` turn it off) | image update checks |
 //! | `APP_VERSION` | none | the version in the interface zip |
@@ -140,7 +140,7 @@ impl Config {
             extra_roots: list("EXTRA_ROOTS"),
             footage_path: get("FOOTAGE_PATH"),
             vehicle_name: get("VEHICLE_NAME"),
-            default_ui: or("DEFAULT_UI", "sentry-six").trim().to_lowercase(),
+            default_ui: or("DEFAULT_UI", "sentry").trim().to_lowercase(),
             update_check: !matches!(or("UPDATE_CHECK", "").to_lowercase().as_str(), "off" | "false" | "0" | "no"),
             env,
         }

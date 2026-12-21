@@ -259,6 +259,17 @@ impl EventSpots {
     }
 }
 
+impl EventSpots {
+    /// What a page before this one read of an event's event.json, while the file is the same:
+    /// nothing is read from the share.
+    pub fn known(&self, vid: &str, files: &Files, rec: &Recording) -> Option<Map<String, Value>> {
+        let rel = rec.event_json()?;
+        let f = files.get(rel)?;
+        let stamp = format!("{}/{}", f.size, num(js::js_round(f.mtime_ms)));
+        self.cache.lock().unwrap().get(&format!("{vid}/{rel}")).filter(|(s, _)| *s == stamp).map(|(_, i)| i.clone())
+    }
+}
+
 /// inventory.js eventInfo: the picked fields of a small event.json
 pub fn event_info(ctx: &dyn Ctx, vid: &str, rec: &Recording) -> Option<Map<String, Value>> {
     use std::io::Read;
@@ -298,12 +309,31 @@ fn events_of(recs: &[Recording], n: usize) -> Vec<&Recording> {
     list
 }
 
-/// /api/vehicles/:id/event-map
-pub fn event_map(ctx: &dyn Ctx, spots: &EventSpots, vid: &str) -> Result<Value, (u16, String)> {
+/// How many events the map answers at a time.
+const MAP_EVENTS: usize = 1000;
+
+/// /api/vehicles/:id/event-map: the newest events, or those older than `before` (a startKey). When
+/// there are older ones still: `total`, `older` (how many) and `next`, the `before` that gives them.
+pub fn event_map(ctx: &dyn Ctx, spots: &EventSpots, vid: &str, before: Option<&str>) -> Result<Value, (u16, String)> {
+    if before.is_some_and(|b| !(b.len() == 19 && js::stamp_at(b) == Some(0))) {
+        return Err((400, "before is a clip time (YYYY-MM-DD_HH-MM-SS).".into()));
+    }
     let places = place_list(ctx).map_err(super::ctx::failed)?;
     let recs = ctx.recordings(vid).unwrap_or_default();
     let files = ctx.files(vid);
-    let list = events_of(&recs, 1000);
+    let key = |r: &Recording| r.start_key.clone().unwrap_or_else(|| "undefined".into());
+    let mut list = events_of(&recs, usize::MAX);
+    let total = list.len();
+    if let Some(b) = before {
+        list.retain(|r| js::locale_cmp(&key(r), b).is_lt());
+    }
+    // (events of the same start stay together: the next page begins after them)
+    let mut n = list.len().min(MAP_EVENTS);
+    while n > 0 && n < list.len() && key(list[n]) == key(list[n - 1]) {
+        n += 1;
+    }
+    let older = list.len() - n;
+    list.truncate(n);
     let mut out = Vec::new();
     for rec in &list {
         let Some(spot) = spots.get(ctx, vid, files.as_ref(), rec) else { continue };
@@ -317,7 +347,13 @@ pub fn event_map(ctx: &dyn Ctx, spots: &EventSpots, vid: &str) -> Result<Value, 
     }
     out.sort_by(|a, b| js::locale_cmp(&b.0, &a.0));
     let n = out.len();
-    Ok(json!({ "events": out.into_iter().map(|x| x.1).collect::<Vec<_>>(), "withoutPosition": list.len() - n }))
+    let mut answer = json!({ "events": out.into_iter().map(|x| x.1).collect::<Vec<_>>(), "withoutPosition": list.len() - n });
+    if older > 0 {
+        answer["total"] = json!(total);
+        answer["older"] = json!(older);
+        answer["next"] = json!(list.last().map(|r| key(r)));
+    }
+    Ok(answer)
 }
 
 /// The spots of a car's events with a street or town (the drives' labeller), newest 3,000.
@@ -336,34 +372,46 @@ pub fn drive_spots(ctx: &dyn Ctx, spots: &EventSpots, vid: &str) -> Vec<(f64, f6
     out
 }
 
-/// /api/places/suggestions
+/// How many events of each car the suggestions and the counts are worked out from.
+const SUGGEST_EVENTS: usize = 1500;
+
+/// /api/places/suggestions: from each car's newest events of 90 days. When a car had more than
+/// SUGGEST_EVENTS: `cut`, how many were used of each car, and `since`, the day from which all are.
 pub fn suggestions(ctx: &dyn Ctx, spots: &EventSpots) -> Result<Value, (u16, String)> {
     let places = place_list(ctx).map_err(super::ctx::failed)?;
     let since = js::iso(js::now_ms() - 90.0 * 86400000.0)[..10].to_string();
-    let mut recs: Vec<(String, String, Recording)> = Vec::new();
+    let mut events = 0;
+    let mut cut: Option<String> = None;
+    let mut list = Vec::new();
     for v in ctx.vehicles() {
-        for rec in ctx.recordings(&v.id).unwrap_or_default().iter() {
-            if rec.event_id.is_some() && (rec.day.is_empty() || rec.day >= since) {
-                recs.push((v.id.clone(), if v.name.is_empty() { v.id.clone() } else { v.name.clone() }, rec.clone()));
-            }
+        let recs = ctx.recordings(&v.id).unwrap_or_default();
+        let files = ctx.files(&v.id);
+        let name = if v.name.is_empty() { &v.id } else { &v.name };
+        let mut mine = events_of(&recs, usize::MAX);
+        mine.retain(|r| r.day.is_empty() || r.day >= since);
+        if mine.len() > SUGGEST_EVENTS {
+            mine.truncate(SUGGEST_EVENTS);
+            let day = mine[SUGGEST_EVENTS - 1].day.clone();
+            cut = Some(cut.take().map_or(day.clone(), |c| c.max(day)));
+        }
+        events += mine.len();
+        for rec in mine {
+            let Some(s) = spots.get(ctx, &v.id, files.as_ref(), rec) else { continue };
+            let Some(pos) = s.pos else { continue };
+            let info = s.info.as_ref();
+            let at = match info.and_then(|i| i.get("timestamp")) {
+                Some(Value::String(t)) if !t.is_empty() => json!(t),
+                _ => rec.start.clone().map(Value::from).or_else(|| (!rec.day.is_empty()).then(|| json!(rec.day))).unwrap_or(Value::Null),
+            };
+            list.push(Spot { lat: pos.0, lon: pos.1, key: json!(rec.start_key), at, city: text_or_null(info, "city"), street: text_or_null(info, "street"), vehicle: json!(name) });
         }
     }
-    recs.sort_by(|a, b| js::locale_cmp(b.2.start_key.as_deref().unwrap_or("undefined"), a.2.start_key.as_deref().unwrap_or("undefined")));
-    recs.truncate(1500);
-    let mut list = Vec::new();
-    let mut files: HashMap<String, Option<Files>> = HashMap::new();
-    for (vid, name, rec) in &recs {
-        let fs = files.entry(vid.clone()).or_insert_with(|| ctx.files(vid)).clone();
-        let Some(s) = spots.get(ctx, vid, fs.as_ref(), rec) else { continue };
-        let Some(pos) = s.pos else { continue };
-        let info = s.info.as_ref();
-        let at = match info.and_then(|i| i.get("timestamp")) {
-            Some(Value::String(t)) if !t.is_empty() => json!(t),
-            _ => rec.start.clone().map(Value::from).or_else(|| (!rec.day.is_empty()).then(|| json!(rec.day))).unwrap_or(Value::Null),
-        };
-        list.push(Spot { lat: pos.0, lon: pos.1, key: json!(rec.start_key), at, city: text_or_null(info, "city"), street: text_or_null(info, "street"), vehicle: json!(name) });
+    let mut answer = json!({ "days": 90, "events": events, "withPosition": list.len(), "suggestions": suggest_places(&list, &places), "counts": count_at_places(&list, &places) });
+    if let Some(day) = cut {
+        answer["cut"] = json!(SUGGEST_EVENTS);
+        answer["since"] = json!(day);
     }
-    Ok(json!({ "days": 90, "events": recs.len(), "withPosition": list.len(), "suggestions": suggest_places(&list, &places), "counts": count_at_places(&list, &places) }))
+    Ok(answer)
 }
 
 fn random_hex(n: usize) -> String {
@@ -511,6 +559,62 @@ mod tests {
         big.insert(1, b' ');
         std::fs::write(dir.join("event.json"), &big).unwrap();
         assert_eq!(event_info(&*car.ctx, "v1", rec), None, "one byte over");
+    }
+
+    /// A car's scan: an event every `every_min` minutes back from `first_min` minutes ago. The files
+    /// are only in the list, but for `at`: an event.json with that position.
+    fn events(car: &crate::viewer::testkit::Car, vid: &str, n: usize, first_min: usize, every_min: usize, at: Option<f64>) {
+        let now = js::now_ms();
+        let mut list = Vec::new();
+        for i in 0..n {
+            let key = js::iso(now - (first_min + i * every_min) as f64 * 60_000.0)[..19].replace('T', "_").replace(':', "-");
+            for file in [format!("{key}-front.mp4"), "event.json".to_string()] {
+                let rel = format!("SentryClips/{key}/{file}");
+                if let (Some(lat), "event.json") = (at, file.as_str()) {
+                    std::fs::create_dir_all(car.root.join(format!("SentryClips/{key}"))).unwrap();
+                    std::fs::write(car.root.join(&rel), json!({ "est_lat": lat.to_string(), "est_lon": "-74.1" }).to_string()).unwrap();
+                }
+                let c = crate::footage::classify(&rel).unwrap();
+                list.push(crate::scanner::FileEntry { identity: None, rel: rel.into(), size: 10, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: key[..10].into(), camera: c.camera, event_id: c.event_id });
+            }
+        }
+        let files = std::sync::Arc::new(crate::scanner::FileList::from(list));
+        let recs = crate::inventory::build_recordings(&files, vid);
+        assert_eq!(recs.iter().filter(|r| r.event_id.is_some()).count(), n);
+        car.ctx.files.lock().unwrap().insert(vid.into(), files);
+        car.ctx.recs.lock().unwrap().insert(vid.into(), std::sync::Arc::new(recs));
+    }
+
+    #[test]
+    fn the_map_says_how_many_older_events_there_are_and_answers_them_when_asked() {
+        let car = crate::viewer::testkit::Car::new("map-pages");
+        let spots = EventSpots::default();
+        events(&car, "v1", 1200, 10, 10, None);
+        let first = event_map(&*car.ctx, &spots, "v1", None).unwrap();
+        assert_eq!((first["total"].clone(), first["older"].clone(), first["withoutPosition"].clone()), (json!(1200), json!(200), json!(1000)));
+        let rest = event_map(&*car.ctx, &spots, "v1", first["next"].as_str()).unwrap();
+        assert_eq!(rest, json!({ "events": [], "withoutPosition": 200 }), "the last page says nothing of older ones");
+        assert_eq!(event_map(&*car.ctx, &spots, "v1", Some("yesterday")).unwrap_err().0, 400);
+    }
+
+    #[test]
+    fn a_busy_car_does_not_push_another_car_s_events_out_of_the_counts() {
+        let mut car = crate::viewer::testkit::Car::new("suggest-busy");
+        let mut other = car.ctx.vehicles[0].clone();
+        other.id = "v2".into();
+        std::sync::Arc::get_mut(&mut car.ctx).unwrap().vehicles.push(other);
+        let home = add(&*car.ctx, &json!({ "name": "Home", "lat": 40.5, "lon": -74.1 })).unwrap()["place"]["id"].as_str().unwrap().to_string();
+        events(&car, "v1", 1500, 10, 18, None);
+        events(&car, "v2", 5, 60 * 1440, 30, Some(40.5));
+        let all = suggestions(&*car.ctx, &EventSpots::default()).unwrap();
+        assert_eq!((all["counts"][&home].clone(), all["events"].clone()), (json!(5), json!(1505)));
+        assert!(all.get("cut").is_none() && all.get("since").is_none());
+        // over the cap: said, with the day from which every event counts
+        events(&car, "v1", 1600, 10, 18, None);
+        let cut = suggestions(&*car.ctx, &EventSpots::default()).unwrap();
+        assert_eq!((cut["counts"][&home].clone(), cut["cut"].clone()), (json!(5), json!(1500)));
+        let day = js::iso(js::now_ms() - (10 + 1499 * 18) as f64 * 60_000.0)[..10].to_string();
+        assert!(cut["since"] == json!(day) || cut["since"] == json!(js::add_days(&day, -1)), "{} is about {day}", cut["since"]);
     }
 
     #[test]

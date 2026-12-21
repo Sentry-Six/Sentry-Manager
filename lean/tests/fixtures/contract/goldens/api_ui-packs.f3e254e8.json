@@ -12,17 +12,17 @@
       "x-content-type-options": "nosniff"
     },
     "body": {
-      "active": "sentry-six",
+      "active": "sentry",
       "original": false,
       "packs": [
         {
-          "author": "Sentry Six Manager",
+          "author": "Sentry Manager",
           "builtin": true,
-          "bytes": 681712,
+          "bytes": 706572,
           "description": "The Sentry family: what matters first, with Liquid Glass and details one tap away.",
-          "files": 42,
-          "id": "sentry-six",
-          "name": "Sentry Six",
+          "files": 43,
+          "id": "sentry",
+          "name": "Sentry",
           "replaces": [
             "web"
           ],
@@ -31,9 +31,9 @@
         {
           "author": "Aurora",
           "builtin": true,
-          "bytes": 415543,
+          "bytes": 451810,
           "description": "A night sky with drifting northern lights behind a frosted-glass, spatial interface: a floating dock, glass windows, a Sky home with a glowing storage ring, a filmstrip of days, a cockpit-style six-camera Viewer and an orbiting Encoder.",
-          "files": 31,
+          "files": 32,
           "id": "aurora",
           "name": "Aurora",
           "replaces": [
@@ -44,9 +44,9 @@
         {
           "author": "Daylight pack",
           "builtin": true,
-          "bytes": 397732,
+          "bytes": 440317,
           "description": "A calm, friendly interface: a Today page that answers your questions first, a calendar of footage, a big six-camera Viewer, guided conversions, light and dark looks.",
-          "files": 32,
+          "files": 33,
           "id": "daylight",
           "name": "Daylight",
           "replaces": [
@@ -57,9 +57,9 @@
         {
           "author": "Flux",
           "builtin": true,
-          "bytes": 411522,
+          "bytes": 456435,
           "description": "A dense, dark control console for people who want every number: live canvas telemetry, a command palette (Ctrl/Cmd+K), keyboard shortcuts everywhere, sortable tables, a six-camera synced viewer with telemetry and a lane-level encoder view.",
-          "files": 29,
+          "files": 30,
           "id": "flux",
           "name": "Flux",
           "replaces": [
@@ -68,9 +68,9 @@
           "uploadedAt": null
         },
         {
-          "author": "Sentry Six Manager examples",
+          "author": "Sentry Manager examples",
           "builtin": true,
-          "bytes": 419576,
+          "bytes": 461449,
           "description": "Retro-futuristic synthwave cockpit: neon HUD panels over an endless grid that runs toward a setting sun. Dashboard instrument cluster, track-list footage, heads-up Viewer and a dyno-room Encoder.",
           "files": 28,
           "id": "horizon",

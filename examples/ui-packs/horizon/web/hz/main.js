@@ -1,9 +1,9 @@
 // Horizon shell: the dashboard HUD strip with its radio display, the phone tuner
 // bar and quick-action button, routing, keyboard, live updates and badges.
-import { qs, qsa, h, ico, api, conv, app, car, pickCar, loadCars, loadNotes, bus, toast, sheet, act, clockPref } from './core.js';
+import { qs, qsa, h, ico, api, conv, app, car, pickCar, loadCars, loadNotes, bus, toast, sheet, act, clockPref, whatsNew } from './core.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
+import { errorWords } from '/web/clipFailure.js';
 
-import('/web/changelog.js').then(m => m.startChangelog()).catch(() => {});
 
 export const PAGES = [
   { id: 'dashboard', label: 'Dashboard', short: 'Dash', icon: 'dash' },
@@ -183,7 +183,7 @@ async function render() {
   qs('#radio-ch').textContent = `CH ${String(p.n).padStart(2, '0')}`;
   qs('#radio-name').textContent = p.label;
   radioSub();
-  document.title = `${p.label} · Horizon · Sentry Six Manager`;
+  document.title = `${p.label} · Horizon · Sentry Manager`;
   document.body.dataset.route = route;
   view.className = `view v-${route}`;
   // each visit gets its own box, so a late reply of the page just left only ever
@@ -222,6 +222,9 @@ qs('#seek-prev').onclick = () => seek(-1);
 qs('#seek-next').onclick = () => seek(1);
 bus.on('car', () => {
   if (mounted?.onCar) mounted.onCar();
+  // the Viewer still opening the other car's footage: start again with this one
+  // (its day or recording means nothing here)
+  else if (!mounted && mountedId === 'viewer') go('#/viewer');
   else if (['footage', 'policies', 'jobs', 'bin', 'dashboard'].includes(mountedId)) render();
 });
 
@@ -312,7 +315,7 @@ async function quick() {
             const id = cur.ok ? cur.value?.id : null;
             if (!id) return;
             const r = await conv(a, { jobId: id });
-            if (r.ok) { toast(a === 'pause' ? 'Conversion paused.' : 'Conversion resumed.'); converterState(r.value?.state || (a === 'pause' ? 'paused' : 'encoding')); bus.emit('converter-refresh'); } else toast(`Converter: ${r.error?.code || 'failed'}`, 'bad');
+            if (r.ok) { toast(a === 'pause' ? 'Conversion paused.' : 'Conversion resumed.'); converterState(r.value?.state || (a === 'pause' ? 'paused' : 'encoding')); bus.emit('converter-refresh'); } else toast(errorWords(r.error?.code), 'bad');
           }
         };
       });
@@ -350,6 +353,18 @@ qs('#tuner').addEventListener('wheel', (e) => {
 
 // dialogs: a click on the backdrop closes
 qs('#hz-dlg').addEventListener('click', (e) => { if (e.target.id === 'hz-dlg') e.target.close('no'); });
+// and Tab goes round inside an open dialog, never out to the page or the browser
+qs('#hz-dlg').addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab') return;
+  const dlg = e.currentTarget;
+  const all = [...dlg.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')].filter((el) => !el.disabled && el.getClientRects().length);
+  if (!all.length) return;
+  const first = all[0], last = all[all.length - 1];
+  if (e.shiftKey ? document.activeElement === first || !dlg.contains(document.activeElement) : document.activeElement === last) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  }
+});
 
 // ---------- start ----------
 (async () => {
@@ -367,10 +382,12 @@ qs('#hz-dlg').addEventListener('click', (e) => { if (e.target.id === 'hz-dlg') e
   live();
   refreshJobs();
   pollConverter();
+  // What's new, once per update for this account (web/changelog.js keeps the count on the server)
+  import('/web/changelog.js').then((m) => m.whatsNewOnce((builds) => { whatsNew(builds); })).catch(() => {});
 })();
 
 // Footage thumbnails flip through their recording under the mouse (web/scrub.js)
-import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.album-art, .tk-art, .pl-art')).catch(() => {});
+import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.album-art, .tk-art, .pl-art, .dh-pic')).catch(() => {});
 // saved by converting, month by month, wherever a page puts a placeholder (web/savingsChart.js)
 import('/web/savingsChart.js').then((m) => m.watchSavingsCharts(document.body)).catch(() => {});
 // the hidden Nerd settings: tap Version seven times on the Settings page (web/nerd.js)

@@ -172,7 +172,7 @@ fn complete_visual_descriptions(mut entries: &[u8], count: u32) -> bool {
 }
 
 /// readAvcConfig: (NAL length size, avcC record)
-fn read_avc_config<'a>(tree: &Tree<'a>, track: usize) -> CResult<(usize, &'a [u8])> {
+pub(super) fn read_avc_config<'a>(tree: &Tree<'a>, track: usize) -> CResult<(usize, &'a [u8])> {
     let b = tree.find(track, b"stsd");
     if b.len() != 1 || tree.node(b[0]).parent != Some(mp4w::sample_table(tree, track)?) {
         return Err(terr("UNSUPPORTED_CONTAINER", "Video track must contain exactly one stsd box"));
@@ -540,7 +540,7 @@ mod tests {
             samples: ss,
             events,
             lead_in: LeadIn { frames: Some(0), hold: 0, sync_sample_index: Some(0), reason: None, timescale: None, duration_ticks: None },
-            undecodable: Undecodable { frames: Some(0), samples: vec![], reason: None, timescale: None, duration_ticks: None },
+            undecodable: Undecodable { frames: Some(0), samples: vec![], reason: None, timescale: None, duration_ticks: None, zero_length: vec![] },
         }
     }
     fn outs(n: usize) -> Vec<OutputSample> {
@@ -558,7 +558,7 @@ mod tests {
     #[test]
     fn dropped_sample_records_go_to_the_frame_before() {
         let mut t = timeline((0..5).map(|i| (i * 33_333, 33_333, vec![rec(i as u8)])).collect());
-        t.undecodable = Undecodable { frames: Some(1), samples: vec![2], reason: None, timescale: Some(1000), duration_ticks: Some(vec![33, 67, 33, 33]) };
+        t.undecodable = Undecodable { frames: Some(1), samples: vec![2], reason: None, timescale: Some(1000), duration_ticks: Some(vec![33, 67, 33, 33]), zero_length: vec![] };
         let m = map_to_output(&t, &outs(4)).unwrap();
         assert_eq!(m[1].sei_nals, vec![rec(1), rec(2)]);
         assert_eq!(m[2].sei_nals, vec![rec(3)]);
@@ -586,9 +586,27 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_length_samples_records_go_to_the_frame_before() {
+        // sample 2 lasts no time (sample 3 starts at its time): left out like a skipped frame
+        let mut t = timeline(vec![(0, 33_333, vec![rec(0)]), (33_333, 33_333, vec![rec(1)]), (66_666, 0, vec![rec(2)]), (66_666, 33_333, vec![rec(3)]), (99_999, 33_333, vec![])]);
+        t.undecodable = Undecodable { frames: Some(1), samples: vec![2], reason: None, timescale: Some(1000), duration_ticks: Some(vec![33, 33, 33, 33]), zero_length: vec![2] };
+        let m = map_to_output(&t, &outs(4)).unwrap();
+        assert_eq!(m[0].sei_nals, vec![rec(0)]);
+        assert_eq!(m[1].sei_nals, vec![rec(1), rec(2)]);
+        assert_eq!(m[2].sei_nals, vec![rec(3)]);
+        assert!(m[3].sei_nals.is_empty());
+        // and two together, the second record of the pair after the first
+        let mut t = timeline(vec![(0, 33_333, vec![rec(0)]), (33_333, 0, vec![rec(1)]), (33_333, 0, vec![rec(2)]), (33_333, 33_333, vec![rec(3)])]);
+        t.undecodable = Undecodable { frames: Some(2), samples: vec![1, 2], reason: None, timescale: Some(1000), duration_ticks: Some(vec![33, 33]), zero_length: vec![1, 2] };
+        let m = map_to_output(&t, &outs(2)).unwrap();
+        assert_eq!(m[0].sei_nals, vec![rec(0), rec(1), rec(2)]);
+        assert_eq!(m[1].sei_nals, vec![rec(3)]);
+    }
+
+    #[test]
     fn a_dropped_sample_goes_to_the_picture_shown_before_it() {
         let mut t = timeline((0..13).map(|i| (i * 33_333, 33_333, vec![rec(i as u8)])).collect());
-        t.undecodable = Undecodable { frames: Some(1), samples: vec![4], reason: None, timescale: Some(1000), duration_ticks: None };
+        t.undecodable = Undecodable { frames: Some(1), samples: vec![4], reason: None, timescale: Some(1000), duration_ticks: None, zero_length: vec![] };
         let order = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 11, 10];
         let m = map_to_output(&t, &reordered(&order)).unwrap();
         assert_eq!(m[1].sei_nals, vec![rec(3), rec(4)], "sample 1 is the 4th picture shown");

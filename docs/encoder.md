@@ -21,7 +21,9 @@ what. The schedule, the time window and off-peak are shared: each check goes
 through the automatic vehicles one after another, one conversion at a time,
 and a vehicle whose share is down doesn't hold up the others. Settings are
 changed while nothing is converting (the vehicle picker is locked during a
-conversion).
+conversion). Cancelling an automatic conversion leaves the clips that are there now
+as they are. Clips that arrive later still convert by themselves, and *Check now*
+or saving the vehicle's settings converts the rest too.
 
 **Encoding per vehicle** (Encoder → *Encoding per vehicle*; in the example
 interfaces, its own page next to the Encoder) shows one card per vehicle with
@@ -34,7 +36,10 @@ same checks as a run you start, including the confirmation for replacing
 originals; settings can be saved with automatic conversion off, and turning
 it off keeps them. In the Encoder, the picked vehicle's saved settings show
 in one line ("Model 3 saved settings: H.265 · Balanced · Replace · Quick")
-with *Load these*, which fills the form only when you click it.
+with *Load these*, which fills the form only when you click it. When a
+vehicle gets a new footage folder, its settings go with it, unless the new
+folder already has its own. Settings of a folder no vehicle uses show below
+the vehicles, with *Remove*.
 
 - **Telemetry is always kept.** Tesla stores speed, GPS, gear, Autopilot and
   more in every video frame. The converter copies that into the H.265 or AV1
@@ -44,8 +49,8 @@ with *Load these*, which fills the form only when you click it.
   clip it converted (name, size and date in the data folder), and checks
   other clips' MP4 header while it scans the folders, so clips that are
   already H.265 or AV1 are skipped right away and never wait for a
-  conversion slot. Waiting and time remaining count only clips that will be
-  converted.
+  conversion slot (with a separate destination they are copied there as they
+  are). Waiting and time remaining count only clips that will be converted.
 - **Hardware panel.** While a conversion runs, Live run shows the encoder
   and GPU in use, video-engine and CPU load, watts and temperatures, and the
   energy used so far (Wh or kWh, clips and GB saved per kWh, cost), beside
@@ -97,8 +102,10 @@ with *Load these*, which fills the form only when you click it.
   writes. [Unraid share settings](https://docs.unraid.net/unraid-os/using-unraid-to/manage-storage/shares/#split-level)
 - **Separate destination**, if you pick it: the originals stay and the
   converted copies go to a folder you choose (under `/data/converted` or a
-  vehicle's share). If the share cannot guarantee a safe replacement, this
-  is the only option offered.
+  vehicle's share). A vehicle whose folder is read-only for this server can
+  only be converted this way: replacing its originals is refused at the
+  start. Run it again and the clips already at the
+  destination are skipped; nothing there is ever overwritten.
 - **Time remaining covers every clip.** The scan finds the whole archive
   (up to 50,000 clips per job) while the first clips convert; until it
   reaches the end, Discovered shows a `+` and the time remaining reads
@@ -109,10 +116,28 @@ with *Load these*, which fills the form only when you click it.
   back. An encode that reports no progress for 10 minutes (a stuck GPU or
   share) is stopped and redone the slower way, or fails. The automatic
   window resumes its job even when the pause had not taken effect yet.
+- **Your Pause stays yours.** A job you paused waits until you resume it,
+  also when the app had already paused it for the hours or for its devices,
+  and also after a restart. A pause by the app that a power cut lost is
+  asked again at the next start. While a node is being benchmarked,
+  automatic conversion starts and resumes nothing.
+- **The Logs say why.** One line each time a conversion goes to rest or goes
+  on, with the reason, one at the start for each that stays paused, and a
+  warning when it could not be resumed. Tick *Everything* in the Overview's
+  Logs to see them all.
 - **Unusual Tesla clips convert too.** Some clips start partway into a
-  group of frames, or have a frame Tesla's encoder skipped; both convert
-  with every frame at its original time and the telemetry intact, and are
-  verified like any other clip.
+  group of frames, have a frame Tesla's encoder skipped, have a frame
+  that lasts no time (two frames at the same moment), or have a frame that
+  repeats the frame number of the one before it (a clip can have both,
+  anywhere in it); all of them convert with every frame at its
+  original time and the telemetry intact, and are verified like any other
+  clip. A frame that lasts no time is left out like a skipped one (its
+  telemetry goes with the frame before it), so the converted clip has one
+  frame fewer. A frame with a repeated number is kept: the decoder shows it
+  like any other. Such a clip is always encoded on this
+  server, never on a node. A clip whose very first frame lasts no time, or
+  one before its first keyframe, is not converted: it fails as
+  `source-invalid` and the details say why.
 - **Frames stay on the GPU.** On NVIDIA (NVDEC into NVENC) and on AMD and
   Intel through VA-API, a clip is decoded and encoded on the GPU without
   copying each frame to the computer's memory and back. A GPU or driver that
@@ -163,9 +188,9 @@ with *Load these*, which fills the form only when you click it.
 - **After a restart** the Encoder page shows the job that is running now,
   even if the page was left open while the server restarted.
 
-## Guided setup (Sentry Six)
+## Guided setup (Sentry)
 
-In the Sentry Six interface, the Encoder walks through what to keep as
+In the Sentry interface, the Encoder walks through what to keep as
 recorded, how much to shrink older footage, and when to run.
 
 ![Step 1: how much of your newest footage stays as recorded](images/encoder-setup-1.png)
@@ -251,7 +276,7 @@ Normal recordings incur no extra decode at admission.
 The same decode checks both shutdown cases. For clips declaring two frames or
 lasting at most 100 ms, one playable frame qualifies as **Too short to shrink**
 (`too-short`). A clean, complete decode with packets and an explicitly empty
-list of frames qualifies as `source-no-playable-frames`. Sentry Six shows
+list of frames qualifies as `source-no-playable-frames`. Sentry shows
 **The car stopped recording before any picture could play.** Genuine short clips with multiple
 playable frames continue through normal shrinking and verification.
 
@@ -478,6 +503,64 @@ macOS gives no GPU to, so on a Mac (Apple Silicon or Intel) conversions
 always use the CPU encoder; no setting can change that. Settings → System
 says so. A Linux or Windows computer with a GPU can encode for it as a node.
 
+## CPU encodes and memory
+
+A CPU encoder's memory grows with the number of CPUs: SVT-AV1 sizes itself
+by every CPU the machine has online (in Docker that is the host's, whatever
+the container's CPU limit), and x265 less so. On a 32-thread CPU one AV1
+encode of a front camera takes about 4.5 GB, so five at once do not fit in a
+container with 15 GB, Linux kills some of them, and the rest run slower than
+two would. So the server runs at most as many CPU encodes at once as fit:
+
+- **The limit.** About 80% of the container's memory limit (or the machine's
+  memory when there is none), less the app's own memory and 1 GB, divided by
+  what one encode takes: an estimate (AV1: about 1.75 GB plus 0.085 GB per
+  online CPU for a front camera, measured 2.06 GB at 4 CPUs and about 4.5 GB
+  at 32; x265: about 1.1 GB plus 6 MB per CPU; a side camera about a third
+  of that), or the most an encode of that kind has used on this server so
+  far, whichever is more. Each CPU encode also gets at least 2 of the CPUs
+  the container may use. The limit is never below 1, and *Clips at once*
+  stays the upper bound: it is only ever fewer. With 15 GB and 32 threads
+  that is 2 front-camera AV1 encodes at once; with 4 CPUs and 4 GB, 1 (two
+  would plan on more than the 4 GB).
+- **It counts front-camera clips.** A side camera's encode counts as its
+  share of a front camera's (about a third), so with room for 2 front-camera
+  clips, 2 side-camera clips and a front one run together, or up to 5 side
+  ones; side clips never keep a front clip out while its memory is there.
+- **Room for one more.** Past the first, a CPU encode starts only while the
+  memory still free (MemAvailable, and the container's limit less its use;
+  file cache counts as free, since Linux drops it before it kills) leaves room for it beside what the running ones may still take.
+- **Every job shares it**, automatic conversion too. Only the encode itself
+  waits: reading, checking and saving other clips go on meanwhile. GPU
+  encodes and nodes are not limited this way. A GPU lane's clip that falls
+  back to the CPU encoder is. The benchmark's CPU levels run under the same
+  limit, so a level above it shows what the server really does at that
+  setting.
+- **Where it shows.** Under *Clips at once* (the Encoder, *Encoding per
+  vehicle*, and each example interface), when fewer run than set: "AV1 on the
+  CPU: at most 2 front-camera clips at once on this server (each uses about
+  4.5 GB of its 15 GB memory with 32 CPUs; other cameras' clips use less, so
+  more of them run)." The `devices` answer carries it as `cpuLimits`
+  (per codec: `atOnce`, `reason` memory, cpus, after-out-of-memory or none,
+  `perEncodeBytes`, `memoryBytes`, `cpus`, `usableCpus`), and the job's live
+  progress has `waitingForMemory` while clips wait for memory.
+
+**An encode Linux stops for lack of memory** (the kernel's OOM killer) is not
+a cancel. The app tells the two apart by the kernel's OOM-kill counters
+(cgroup v2 `memory.events`, cgroup v1 `memory.oom_control`, and
+`/proc/vmstat`), which the kernel raises before it kills: an encode ended by
+SIGKILL while they rose ran out of memory. Such a clip is encoded again with
+the same encoder (not counted as a new attempt), after a short pause and once
+there is memory for it, up to 3 times; from then on, one fewer of that kind
+runs at once until the server restarts. If it still runs out of memory, the
+clip fails as `out-of-memory`, which can be retried (*Retry failed*), and the
+original is kept as it was. A check (Quick or Full) that Linux stops for lack
+of memory is treated the same way. A SIGKILL the counters did not count
+(another program killed it) fails as `encoder-killed` after the same 3 tries.
+A Cancel or Stop, and an encode the app ends itself (one that stalls), still
+read as before. Replacing originals keeps its backups and rollback as always:
+a clip encoded again starts from a fresh encode.
+
 ## Several GPUs or CPUs
 
 Pass the whole of `/dev/dri` (and, for NVIDIA, every GPU in the `deploy:`
@@ -500,7 +583,7 @@ shows "2 × <CPU model>" and each socket's use, temperature and package power
 
 ## Nodes: other servers that encode
 
-Another computer running Sentry Six Manager (a gaming PC with a better GPU,
+Another computer running Sentry Manager (a gaming PC with a better GPU,
 say) can encode clips for this one. It becomes one more row under
 **Parallel conversions**, next to this server's GPUs and CPU.
 
@@ -519,6 +602,11 @@ under Parallel conversions); the node keeps its own name. On the node,
 **Encode with** chooses how it encodes: its **GPU** (the default; the CPU only
 on a computer without one), **GPU, then CPU if it fails**, or **CPU only**. A clip the node can't encode comes back here.
 
+**Change address** is for a node that got a new address from the router: enter
+the new one (it asks for your password). It is saved only when the same node
+answers there, and the node keeps its name, its vehicles and its rows under
+Parallel conversions.
+
 **Vehicles first** (per node, on the Nodes page) gives a node its own
 vehicles for automatic conversion, in order. Automatic conversion then runs
 a conversion per vehicle at the same time, each on devices of its own: a
@@ -536,7 +624,8 @@ lends the node a few sample clips from your footage and converts them at 1,
 2, 4, 6 and 8 at once, timing each level. The node needs no footage of its
 own; the encoded files are deleted and the footage is only read. It lends
 original (H.264) clips, newest first, from anywhere in your footage; when the
-Encoder has converted them all, it lends converted ones and says so. **Use N
+Encoder has converted them all, it lends converted ones and says so. It is
+refused while the node converts clips for this server. **Use N
 at once** then sets the node to the lightest setting within 5% of the
 fastest, and its row under Parallel conversions too.
 
@@ -557,7 +646,9 @@ server while they wait. If a node stops converting for 30 minutes, the clips
 waiting on it are encoded here instead. If a node is offline or fails
 a clip, that clip is encoded here instead (two at a time, so a node's whole
 queue failing over never swamps this server), on this server's GPU when it has
-one (the CPU otherwise).
+one (the CPU otherwise). With every one of this server's own rows set to
+**Off**, clips wait for an offline node instead, until it is back or you turn
+a row on here, pause or cancel.
 
 Security:
 

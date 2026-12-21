@@ -44,7 +44,10 @@ esac
   t.after(() => api.close());
 
   const file = path.join(dir, 'changelog.json');
-  const history = require('../../changelog.json').versions.filter(e => Number.isInteger(e.build) && e.build <= 32);
+  const history = require('../../changelog.json').builds.filter(e => Number.isInteger(e.build) && e.build <= 32)
+    .map(e => ({ ...e, version: 'v' + e.build, changes: e.changes.map(c => ({
+      type: ({ new: 'feature', improved: 'improvement', fixed: 'fix' })[c.type], description: c.text
+    })) }));
   const draft = { versions: [{ ...history[0], version: 'viewer', build: 'next' }, ...history] };
   const image = 'ghcr.io/sentry-six/sentry-manager';
   const manifest = `reading manifest latest in ${image}: `;

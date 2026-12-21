@@ -16,7 +16,7 @@ const routes = localRequire('../../lean/tests/fixtures/contract/routes.json').ro
 test('frozen: built-in pack sizes follow assets while metadata and uploaded sizes stay exact', () => {
   const { machine } = localRequire('./frozen');
   const route = 'GET /api/ui-packs';
-  const before = {body:{packs:[{id:'sentry-six',builtin:true,bytes:634132,files:39},{id:'uploaded',builtin:false,bytes:1200,files:2}]}};
+  const before = {body:{packs:[{id:'sentry',builtin:true,bytes:634132,files:39},{id:'uploaded',builtin:false,bytes:1200,files:2}]}};
   const after = structuredClone(before);
   after.body.packs[0].bytes = 647203;
   assert.deepEqual(machine(before,route), machine(after,route));
@@ -93,7 +93,8 @@ async function run(t, { mode = 'graceful', different = false, removeError = fals
     }
   });
   vm.runInContext(fs.readFileSync(file, 'utf8'), context, { filename: file });
-  vm.runInContext('startLean = start', context);
+  // This fixture only exercises shutdown. The real run checks every added route.
+  vm.runInContext('startLean = start; checkAdded = async () => Object.fromEntries(ADDED.map(([key]) => [key, []]))', context);
   const code = await vm.runInContext('main()', context);
   return { code, child, dir, removal, messages, warnings, logs, proc };
 }

@@ -4,7 +4,8 @@
 //!   <vehicle id>.json  {"v":2,"dirs":{"<folder>":{"<name>":[size,mtimeMs,ino,at,kind]}}}
 //!   <vehicle id>.log   one JSON array a line: ["<rel>",size,mtimeMs,ino,at,kind] or ["<rel>"]
 //!
-//! kind: 'h' hashed (a line written), 'c' our conversion's output, 's'
+//! kind: 'h' hashed (a line written), 'c' our conversion's output, 'r' our
+//! conversion's output whose original's line the converter wrote, 's'
 //! skipped (encoded, not ours). A v1 snapshot ({"v":1,"files":{rel:[...]}})
 //! is read and rewritten as v2; a torn journal line is skipped and the next
 //! save rewrites the snapshot.

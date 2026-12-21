@@ -14,7 +14,7 @@ before(async () => {
   };
   const source = readFileSync(path.resolve(__dirname, '../../web/carModelField.js'), 'utf8').replace(/^import .*$/m, '');
   m = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
-  const block = readFileSync(path.resolve(__dirname, '../../examples/ui-packs/sentry-six/web/s6/carData.js'));
+  const block = readFileSync(path.resolve(__dirname, '../../examples/ui-packs/sentry/web/s6/carData.js'));
   ({ carDataBlock } = await import('data:text/javascript;base64,' + block.toString('base64')));
 });
 

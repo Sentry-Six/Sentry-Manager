@@ -158,6 +158,8 @@ pub struct EncodeRequest<'a> {
     /// Start and end in source microseconds; None encodes the whole clip.
     pub window: Option<(i64, i64)>,
     pub hold_frames: i64,
+    /// pictures the encode leaves out (lead_in::filtered_frames); only encoded here
+    pub drop_frames: &'a [usize],
     /// Smallest (CPU only), and whether its clip keeps the original's frame order
     pub smallest: Option<super::super::planner::Smallest>,
     pub keep_order: bool,
@@ -165,6 +167,8 @@ pub struct EncodeRequest<'a> {
     pub decode: Option<&'a [String]>,
     /// the lane (chosen GPU) this clip runs on
     pub lane_id: Option<&'a str>,
+    /// a CPU encode's place at the CPU gate: its memory is sampled into it while it runs
+    pub ticket: Option<&'a super::cpu_gate::Ticket>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -172,6 +176,7 @@ pub(crate) enum ChildError {
     StartFailed,
     Failed,
     Crashed(String),
+    Retry(&'static str),
     Stalled,
     Cancelled,
     Withdrawn,
@@ -195,6 +200,7 @@ impl EncodeRequest<'_> {
             quality: r.quality,
             hw_frames: r.decode.is_some_and(|d| d.iter().any(|a| a == "-hwaccel_output_format")),
             device,
+            drop_frames: r.drop_frames,
             hold_frames: if r.window.is_some() { 0 } else { r.hold_frames },
             smallest: r.smallest,
             keep_order: r.smallest.is_some() && r.keep_order,
@@ -203,6 +209,9 @@ impl EncodeRequest<'_> {
         .map_err(|_| "encoder-start-failed")?;
         let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-n"].iter().map(|s| s.to_string()).collect();
         args.extend(r.decode.unwrap_or(&[]).iter().cloned());
+        if !r.encoder.hardware && r.decode.map_or(true, |d| d.is_empty()) {
+            args.extend(super::super::planner::cpu_decode_args());
+        }
         if let Some((start, _)) = r.window {
             args.extend(["-ss".into(), format!("{start}us")]);
         }
@@ -228,10 +237,48 @@ impl Service {
     fn live_counts(s: &RtState) -> (usize, usize) {
         let waiting = s.encodes.iter().filter(|(_, l)| l["waitingOnNode"] == true).count();
         let now = s.encodes.iter().filter(|(_, l)| l["waitingOnNode"] != true && (l["remote"] != true || l["started"] == true)).count();
-        (waiting, now)
+        (waiting + s.node_waits, now)
     }
 
-    fn note_waiting(&self, rt: &Arc<Runtime>) {
+    /// the job's speed now: every live encode's frames per second (None: none has said yet)
+    fn live_fps(s: &RtState) -> Option<Value> {
+        (!s.encode_fps.is_empty()).then(|| super::super::jobstore::normalize::num(round_to(s.encode_fps.values().sum(), 10.0)))
+    }
+
+    /// The progress event of clip `id`'s encode, when it sends one. The position is the
+    /// lead's only: another clip sends the speed alone.
+    fn speed_event(s: &mut RtState, id: &str, progress: &Map<String, Value>) -> Option<Value> {
+        if !s.sends_speed(id) {
+            return None;
+        }
+        let mut lp = progress.clone();
+        if let Some(fps) = Self::live_fps(s) {
+            lp.insert("fps".into(), fps);
+        } else {
+            lp.insert("fps".into(), json!(0));
+        }
+        if s.is_lead(id) {
+            s.last_progress = Some(Value::Object(lp.clone()));
+        } else {
+            lp.remove("outTimeUs");
+        }
+        let (w, e) = Self::live_counts(s);
+        lp.insert("waitingOnNode".into(), json!(w));
+        lp.insert("encodingNow".into(), json!(e));
+        Self::memory_waits_into(s, &mut lp);
+        Some(Value::Object(lp))
+    }
+
+    /// waitingForMemory: clips waiting for memory before their encode (only while there are)
+    fn memory_waits_into(s: &RtState, p: &mut Map<String, Value>) {
+        if s.memory_waits > 0 {
+            p.insert("waitingForMemory".into(), json!(s.memory_waits));
+        } else {
+            p.remove("waitingForMemory");
+        }
+    }
+
+    pub(super) fn note_waiting(&self, rt: &Arc<Runtime>) {
         let progress = {
             let s = rt.lock();
             let mut p = Map::new();
@@ -241,9 +288,15 @@ impl Service {
                     p.insert(k.clone(), v.clone());
                 }
             }
+            // (the speed now, not the last one sent)
+            match Self::live_fps(&s) {
+                Some(fps) => p.insert("fps".into(), fps),
+                None => p.remove("fps"),
+            };
             let (w, e) = Self::live_counts(&s);
             p.insert("waitingOnNode".into(), json!(w));
             p.insert("encodingNow".into(), json!(e));
+            Self::memory_waits_into(&s, &mut p);
             Value::Object(p)
         };
         self.emit(rt, "progress", vec![("progress", progress)]);
@@ -297,12 +350,16 @@ impl Service {
         if super::super::process::cuda_by_index(&args) {
             cmd.env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
         }
+        // (the OOM killer counts its kill before it sends the SIGKILL: read again at the end)
+        let oom_before = (self.0.o.oom_kills)();
         let mut child = cmd.spawn().map_err(|_| ChildError::StartFailed)?;
         let pid = child.id() as i32;
+        let mut peak = 0u64;
+        let mut sampled = Instant::now() - Duration::from_secs(1);
         let live = {
             let mut s = rt.lock();
             s.children.insert(item_id.to_string(), ChildEntry { pid, termination_requested: false, remote: None, withdrawn: false });
-            let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string));
+            let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath"));
             let live = json!({
                 "jobId": s.manifest.id(), "itemId": item_id, "relativePath": rel, "encoder": r.encoder.codec,
                 "hardware": r.encoder.hardware, "decode": if r.decode.is_some_and(|d| !d.is_empty()) { "gpu" } else { "cpu" },
@@ -406,16 +463,7 @@ impl Service {
                             }
                             Progress::Phase(ph) => {
                                 progress.insert("phase".into(), json!(ph));
-                                if s.is_lead(&id2) {
-                                    let fps: f64 = s.encode_fps.values().sum();
-                                    let mut lp = progress.clone();
-                                    lp.insert("fps".into(), super::super::jobstore::normalize::num(round_to(fps, 10.0)));
-                                    s.last_progress = Some(Value::Object(lp.clone()));
-                                    let (w, e) = Self::live_counts(s);
-                                    lp.insert("waitingOnNode".into(), json!(w));
-                                    lp.insert("encodingNow".into(), json!(e));
-                                    emit_progress = Some(Value::Object(lp));
-                                }
+                                emit_progress = Self::speed_event(s, &id2, &progress);
                             }
                             Progress::Nothing => {}
                         }
@@ -438,19 +486,32 @@ impl Service {
                     let _ = reader.join();
                     let _ = stderr_reader.join();
                     use std::os::unix::process::ExitStatusExt;
+                    let oom_after = (self.0.o.oom_kills)();
                     let s = rt.lock();
-                    let stopped = s.stopped() || s.recovery_required || s.children.get(item_id).is_some_and(|c| c.termination_requested);
-                    break if stopped {
-                        Err(ChildError::Cancelled)
-                    } else if status.signal().is_some() {
-                        Err(ChildError::Crashed(status.to_string()))
-                    } else if gpu.is_some() && memory_error.load(Ordering::SeqCst) {
-                        Err(ChildError::GpuMemoryExhausted)
-                    } else if status.code() == Some(0) {
-                        Ok(())
-                    } else {
-                        Err(ChildError::Failed)
-                    };
+                    let controlled = s.cancel_requested || s.stop_requested || s.recovery_required;
+                    let ended_here = s.children.get(item_id).is_some_and(|c| c.termination_requested);
+                    let result = super::cpu_gate::classify_exit(controlled, ended_here, status.code(), status.signal(), oom_before, oom_after);
+                    drop(s);
+                    if let Err(why @ ("out-of-memory" | "encoder-killed")) = result {
+                        let rel = rt.lock().manifest.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
+                        let words = if why == "out-of-memory" { "Linux ended it: the server ran out of memory" } else { "it was killed (SIGKILL) by something other than this app" };
+                        super::super::say::warn_each("encode-stopped", format!("[CONVERTER] The {} encode of {rel:?} stopped: {words}{}", r.encoder.codec, if peak > 0 { format!(" (it used {} MB at its peak)", peak >> 20) } else { String::new() }));
+                    }
+                    // what the next such encode is planned with: a finished encode's peak, or
+                    // the least one killed for lack of memory needed
+                    if let (Ok(()) | Err("out-of-memory"), Some(t)) = (&result, r.ticket) {
+                        t.learn(peak);
+                    }
+                    // Some drivers report allocation failure only on stderr and exit zero.
+                    if !controlled && !ended_here && gpu.is_some() && memory_error.load(Ordering::SeqCst) {
+                        break Err(ChildError::GpuMemoryExhausted);
+                    }
+                    break result.map_err(|why| match why {
+                            "cancelled" => ChildError::Cancelled,
+                            "out-of-memory" | "encoder-killed" => ChildError::Retry(why),
+                            _ if status.signal().is_some() => ChildError::Crashed(status.to_string()),
+                            _ => ChildError::Failed,
+                        });
                 }
                 Ok(None) => {}
                 Err(_) => break Err(ChildError::StartFailed),
@@ -479,6 +540,16 @@ impl Service {
                 });
                 break Err(ChildError::Stalled);
             }
+            // (about once a second; a reaped process has no memory to read)
+            if let Some(t) = r.ticket {
+                if sampled.elapsed() >= Duration::from_secs(1) {
+                    sampled = Instant::now();
+                    if let Some(p) = super::cpu_gate::peak_of(pid) {
+                        peak = peak.max(p);
+                        t.note_memory(peak);
+                    }
+                }
+            }
             if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) = reader_ended.recv_timeout(Duration::from_millis(50)) {
                 std::thread::sleep(after_close);
                 after_close = (after_close * 2).min(Duration::from_millis(50));
@@ -505,6 +576,7 @@ impl Service {
     /// saving stay here.
     fn run_remote(&self, rt: &Arc<Runtime>, item_id: &str, r: &EncodeRequest) -> Result<(), ChildError> {
         let Some(nodes) = self.0.o.remote_nodes.clone() else { return Err(ChildError::StartFailed) };
+        if !r.drop_frames.is_empty() { return Err(ChildError::StartFailed); }
         let device = r.encoder.device.as_ref().map(|d| d.id.clone()).unwrap_or_default();
         let child = nodes
             .encode(crate::nodes::main_side::EncodeRequest {
@@ -524,7 +596,7 @@ impl Service {
         {
             let mut s = rt.lock();
             s.children.insert(item_id.to_string(), ChildEntry { pid: 0, termination_requested: false, remote: Some(kill.clone()), withdrawn: false });
-            let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string));
+            let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath"));
             let live = json!({
                 "jobId": s.manifest.id(), "itemId": item_id, "relativePath": rel, "encoder": r.encoder.codec,
                 "hardware": r.encoder.hardware, "decode": "cpu", "device": null, "node": name,
@@ -544,6 +616,8 @@ impl Service {
         let mut last = Instant::now();
         let mut buffered = String::new();
         let mut progress = Map::new();
+        // the node said it cannot be reached, or was lost with the clip (nodes::main_side)
+        let mut gone: Option<&'static str> = None;
         let result = loop {
             match child.events.recv_timeout(Duration::from_millis(100)) {
                 Ok(crate::nodes::main_side::ChildEvent::Stdout(text)) => {
@@ -552,6 +626,11 @@ impl Service {
                     let mut lines: Vec<String> = buffered.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
                     buffered = lines.pop().unwrap_or_default();
                     for line in lines {
+                        match line.as_str() {
+                            crate::nodes::main_side::UNREACHABLE_LINE => gone = Some("node-unreachable"),
+                            crate::nodes::main_side::LOST_LINE => gone = Some("node-lost"),
+                            _ => {}
+                        }
                         self.remote_line(rt, item_id, &line, &mut progress);
                     }
                 }
@@ -559,16 +638,19 @@ impl Service {
                     let s = rt.lock();
                     let controlled = s.cancel_requested || s.stop_requested || s.recovery_required;
                     let withdrawn = s.children.get(item_id).is_some_and(|c| c.withdrawn);
+                    let ended_here = s.children.get(item_id).is_some_and(|c| c.termination_requested);
+                    // (a node's encode ended by a signal nobody here sent, its OOM killer's
+                    // among them, failed there: this server's own encoder takes the clip)
                     break if withdrawn && !controlled {
                         Err(ChildError::Withdrawn)
-                    } else if controlled || s.children.get(item_id).is_some_and(|c| c.termination_requested) {
+                    } else if controlled || ended_here {
                         Err(ChildError::Cancelled)
                     } else if let Some(signal) = signal {
                         Err(ChildError::Crashed(signal))
                     } else if code == Some(0) {
                         Ok(())
                     } else {
-                        Err(ChildError::Failed)
+                        Err(gone.map_or(ChildError::Failed, ChildError::Retry))
                     };
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -605,7 +687,6 @@ impl Service {
         {
             let mut s = rt.lock();
             let s = &mut *s;
-            let is_lead = s.is_lead(id);
             let live = s.encodes.iter_mut().find(|(i, _)| i == id).map(|(_, v)| v);
             let Some(l) = live else { return };
             match p {
@@ -633,16 +714,7 @@ impl Service {
                 Progress::Bitrate(v) => l["bitrateKbps"] = v,
                 Progress::Phase(ph) => {
                     progress.insert("phase".into(), json!(ph));
-                    if is_lead {
-                        let fps: f64 = s.encode_fps.values().sum();
-                        let mut lp = progress.clone();
-                        lp.insert("fps".into(), super::super::jobstore::normalize::num(round_to(fps, 10.0)));
-                        s.last_progress = Some(Value::Object(lp.clone()));
-                        let (w, e) = Self::live_counts(s);
-                        lp.insert("waitingOnNode".into(), json!(w));
-                        lp.insert("encodingNow".into(), json!(e));
-                        emit_progress = Some(Value::Object(lp));
-                    }
+                    emit_progress = Self::speed_event(s, id, progress);
                 }
                 Progress::Nothing => {}
             }
@@ -704,7 +776,7 @@ mod tests {
             for (smallest, keep_order) in [(None, false), (Some(Smallest::default()), false), (Some(Smallest::default()), true)] {
                 if smallest.is_some() && codec != "libx265" { continue; }
                 for window in [None, Some((2_000_000, 8_000_000))] {
-                    let request = EncodeRequest { source: "source.mp4", target: "output.mp4", codec: family, encoder: &encoder,
+                    let request = EncodeRequest { drop_frames: &[], ticket: None, source: "source.mp4", target: "output.mp4", codec: family, encoder: &encoder,
                         bitrate: Some(200_000.0), quality: None, duration_us: Some(6_000_000), window,
                         hold_frames: 0, smallest, keep_order, decode: None, lane_id: None };
                     let args = request.local_args().unwrap();
@@ -746,7 +818,7 @@ mod tests {
 
         for (name, smallest, keep_order) in [("bitrate", None, false), ("smallest", Some(Smallest::default()), false), ("smallest-ordered", Some(Smallest::default()), true)] {
             let target = dir.path().join(format!("{name}.mp4"));
-            converter.service.run_child(&rt, name, &EncodeRequest {
+            converter.service.run_child(&rt, name, &EncodeRequest { drop_frames: &[], ticket: None,
                 source: source.to_str().unwrap(), target: target.to_str().unwrap(), codec: "h265", encoder: &selected,
                 bitrate: if smallest.is_some() { None } else { Some(200_000.0) }, quality: None,
                 duration_us: Some(20_000_000), window: Some((7_000_000, 13_000_000)),
@@ -772,7 +844,7 @@ mod tests {
         let calls_before = calls.lock().unwrap().len();
         for window in [(-1, 6_000_000), (0, 0), (13_000_000, 7_000_000), (i64::MIN, i64::MAX)] {
             let target = dir.path().join("invalid.mp4");
-            let result = converter.service.run_child(&rt, "invalid", &EncodeRequest {
+            let result = converter.service.run_child(&rt, "invalid", &EncodeRequest { drop_frames: &[], ticket: None,
                 source: source.to_str().unwrap(), target: target.to_str().unwrap(), codec: "h265", encoder: &selected,
                 bitrate: Some(200_000.0), quality: None, duration_us: None, window: Some(window),
                 hold_frames: 0, smallest: None, keep_order: false, decode: None, lane_id: None,

@@ -25,6 +25,10 @@ pub trait ConverterCtx: Send + Sync {
     fn before_replace_original(&self, _source: &str, _source_root: &str, _sha256: &str, _size: u64) -> Result<(), String> {
         Ok(())
     }
+    /// Whether a vehicle's folder is read-only for this server: its originals cannot be replaced.
+    fn source_read_only(&self, _source_root: &str) -> bool {
+        false
+    }
     /// A clip was converted (thumbnails and previews refresh it).
     fn clip_converted(&self, _output_path: &str) {}
     /// The audit / log line ("Converter converter:start failed: ...").

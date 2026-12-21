@@ -35,6 +35,7 @@ const STYLE = `
 .sentry-nerd .nd-logbox tr:first-child td{border-top:0}
 .sentry-nerd .nd-logbox td{padding:4px 8px}
 .sentry-nerd td.nd-wrap{white-space:normal;min-width:150px;max-width:240px}
+.sentry-nerd td.nd-msg{white-space:normal;overflow-wrap:anywhere;min-width:220px;width:100%}
 .sentry-nerd .nd-count{margin-left:auto;font-size:12px;align-self:flex-end;padding-bottom:6px}
 .sentry-nerd .nd-live{display:inline-block;vertical-align:middle;margin-left:6px;padding:0 7px;border-radius:999px;border:1px solid #3c6b3f;font:600 10.5px/1.6 system-ui,sans-serif;letter-spacing:.04em;color:#a8e6ad;opacity:.75}
 .sentry-nerd .nd-live::before{content:'';display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:5px;vertical-align:1px;background:#777}
@@ -348,6 +349,7 @@ export function openNerdPanel() {
   let deck = null; // the last /api/can/stream-deck (the Stream Deck link)
   let deckToken = null; // a link's token, shown once after it is made
   let files = { logs: [] }; // the last /api/can/files
+  let canLog = null; // the server's newest log lines about CAN (null: not read yet)
   const filter = { key: '', check: '', text: '' }; // the Received logs filter (kept across live redraws)
   const $ = (s) => body.querySelector(s);
 
@@ -375,7 +377,7 @@ export function openNerdPanel() {
   // the sidecar's "format": both are read here, and both download as candump text
   const FORMAT = {
     'canbridge-candump-xz/1': ['candump', 'Candump text, xz'],
-    'canbridge-columns-xz/2': ['columns', 'The same lines as columns, xz: about 2.4 times smaller. Only Sentry Six Manager and the CAN Bridge read it; "candump .log" gives the text.']
+    'canbridge-columns-xz/2': ['columns', 'The same lines as columns, xz: about 2.4 times smaller. Only Sentry Manager and the CAN Bridge read it; "candump .log" gives the text.']
   };
   // the sidecar's "closed_because"
   const CLOSED = {
@@ -406,13 +408,13 @@ export function openNerdPanel() {
         ? `<p>On since ${esc(when(st.since))}. The app uploads finished logs to:</p>
            <div class="nd-box nd-mono">${esc(url)}</div>
            <p class="${st.port?.listening ? 'nd-muted' : 'nd-warn'}">${st.port?.listening ? `Port ${port} is open for the CAN Bridge (only its uploads; it closes when this is turned off).` : st.port?.error ? `Port ${port} could not open: ${esc(st.port.error)}` : `Port ${port} is opening…`}
-             If Sentry Six Manager runs in Docker, the port must also be published (<code>${port}:${port}</code>).</p>
+             If Sentry Manager runs in Docker, the port must also be published (<code>${port}:${port}</code>).</p>
            <div class="nd-row"><button type="button" class="nd-btn nd-danger" data-off>Turn off…</button></div>`
         : `<p>Off: port ${port} is closed, and the upload address answers "not found".</p>
            <div class="nd-row"><button type="button" class="nd-btn" data-on>Turn on…</button></div>`}
       ${carDataHtml()}
       ${deckHtml()}
-      ${https || st.port?.https ? '' : '<p class="nd-warn">This page is on plain HTTP. The app only uploads over HTTPS: open Sentry Six Manager with https:// for the address and the certificate it pins.</p>'}
+      ${https || st.port?.https ? '' : '<p class="nd-warn">This page is on plain HTTP. The app only uploads over HTTPS: open Sentry Manager with https:// for the address and the certificate it pins.</p>'}
 
       <h3>Tokens (one per car)</h3>
       <p class="nd-muted">Each token is for one car: its first upload ties it to that car's CAN Bridge key, and from then on it can only send that car's logs. A token can only upload: it cannot see footage, download logs or change anything else. Only a fingerprint of it is kept here.</p>
@@ -494,15 +496,15 @@ export function openNerdPanel() {
     }).join('');
     return `<h3>Keeping logs</h3>
       <label class="nd-lab nd-check"><input type="checkbox" data-keep${k.withFootage !== false ? ' checked' : ''}> Delete CAN logs with their footage</label>
-      <p class="nd-muted">A log is <b>paired</b> with the footage of its car that covers its minute (Recent, Sentry and Saved clips). When that footage is deleted for good (the Recycle Bin emptied, by hand or after N days), its logs go too; while it is only in the Recycle Bin they stay, and a restore keeps them. Protected footage keeps its logs. A log from a minute with no footage (an archive gap, Sentry off) stays while it is newer than the car's oldest footage, and goes once all footage before it is gone. Only keys chosen for a car below are touched, never a log still arriving or waiting for its check, and nothing while a car's share is unreachable or its scan incomplete. ${k.withFootage !== false ? '' : 'Off: deleting footage leaves its logs.'}</p>
-      <label class="nd-lab nd-check"><input type="checkbox" data-unlinked${k.deleteUnlinked !== false ? ' checked' : ''}> Delete logs not linked to footage after <input type="number" min="1" max="365" step="1" value="${days}" data-unlinked-days aria-label="Days" style="width:4.5em"> days</label>
-      <p class="nd-muted">A log is <b>not linked</b> when no footage of its car covers its minute. One still not linked ${days} days after it was recorded (or after it arrived, when the bridge sent it late) is deleted: the archive had that long to bring its clips. Footage in the Recycle Bin and protected footage still link. ${k.deleteUnlinked !== false ? '' : 'Off: logs with no footage are kept'}${k.deleteUnlinked !== false ? '' : k.withFootage !== false ? ' while newer than the car\'s oldest footage.' : ' until you delete them (at most 200,000 per car).'}</p>
+      <p class="nd-muted">A log is <b>paired</b> with the footage of its car that covers its minute (Recent, Sentry and Saved clips). When that footage is deleted for good (the Recycle Bin emptied, by hand or after N days), its logs go too; while it is only in the Recycle Bin they stay, and a restore keeps them. Protected footage keeps its logs. A log from a minute with no footage (an archive gap, Sentry off) stays while it is newer than the car's oldest footage, and goes once all footage before it has been gone for the days set below. Only keys chosen for a car below are touched, never a log still arriving or waiting for its check, and nothing while a car's share is unreachable or its scan incomplete. ${k.withFootage !== false ? '' : 'Off: deleting footage leaves its logs.'}</p>
+      <label class="nd-lab nd-check"><input type="checkbox" data-unlinked${k.deleteUnlinked !== false ? ' checked' : ''}> Delete logs not linked to footage after at least <input type="number" min="1" max="365" step="1" value="${days}" data-unlinked-days aria-label="Days" style="width:4.5em"> days</label>
+      <p class="nd-muted">A log is <b>not linked</b> when no footage of its car covers its minute. One still not linked ${days} days after it was recorded (or after it arrived, when the bridge sent it late) is deleted, once footage from a day or more after it has been here that long too: until then its clips may still be on their way. Logs stay while the car's Sentry USB still has clips to copy, and when the time zone looks wrong (the log fits footage some hours off). Footage in the Recycle Bin and protected footage still link. ${k.deleteUnlinked !== false ? '' : 'Off: logs with no footage are kept'}${k.deleteUnlinked !== false ? '' : k.withFootage !== false ? ' while newer than the car\'s oldest footage.' : ' until you delete them (at most 200,000 per car).'}</p>
       ${lines ? `<ul class="nd-muted">${lines}</ul>` : ''}`;
   }
   // the Received logs footage column: paired, no footage, or no car chosen for the key
   const FOOTAGE = {
     paired: ['paired', 'nd-ok', 'Footage of this car covers this log\'s minute: they are kept and deleted together.'],
-    none: ['no footage', 'nd-muted', 'Not linked: no footage of this car covers this minute (an archive gap, Sentry off, or deleted). Deleted once it is still not linked the set number of days after it was recorded (Keeping logs).']
+    none: ['no footage', 'nd-muted', 'Not linked: no footage of this car covers this minute (an archive gap, Sentry off, or deleted). Deleted once it is still not linked the set number of days after it was recorded and later footage has been here that long too; kept when the time zone looks wrong (Keeping logs).']
   };
 
   // the Received logs: a box of its own height (the header row stays), filtered here
@@ -550,6 +552,22 @@ export function openNerdPanel() {
       <p>${st.index.running ? `Decoding${st.index.current ? ` <span class="nd-mono">${esc(st.index.current)}</span>` : ''}… ${st.index.pending ? `${st.index.pending} log${st.index.pending === 1 ? '' : 's'} to go.` : ''}` : 'Every usable log is decoded and ready for the Viewer.'}
         ${st.index.lastError ? `<br><span class="nd-warn">Last problem: ${esc(st.index.lastError)}</span>` : ''}</p>
       <p class="nd-muted">Each log is decoded once when it arrives and passes its check (Model 3/Y DBC, model3dbc), into signals per minute, so the Viewer's dashboard has them at once: Customize, then pick any signal under "CAN".</p>`;
+  }
+
+  // the server's own log lines about CAN: shown only here, the Logs pages leave them out
+  function drawCanLog() {
+    const box = $('[data-canlog-box]');
+    if (!box) return;
+    if (busyIn(box)) { stale.canLog = true; return; }
+    stale.canLog = false;
+    box.hidden = !canLog?.length;
+    $('[data-canlog-sum]').textContent = !canLog ? 'The CAN log could not be loaded.' : canLog.length ? `What the server did with the CAN Bridge's logs: the newest ${canLog.length.toLocaleString()} line${canLog.length === 1 ? '' : 's'}, newest first. Only shown here, not in the Logs.` : 'No CAN lines yet.';
+    const { scrollTop, scrollLeft } = box;
+    box.innerHTML = canLog?.length ? `<table><thead><tr><th>Time</th><th>Level</th><th>Message</th></tr></thead><tbody>
+      ${canLog.map((l) => `<tr><td>${esc(when(l.at))}</td><td class="${{ error: 'nd-bad', warn: 'nd-warn' }[l.level] || 'nd-muted'}">${esc(l.level)}</td><td class="nd-msg">${esc(l.message)}</td></tr>`).join('')}
+    </tbody></table>` : '';
+    box.scrollTop = scrollTop;
+    box.scrollLeft = scrollLeft;
   }
 
   // the car key pickers: their options follow the keys there are, the choice stays (not while one is open)
@@ -664,6 +682,11 @@ export function openNerdPanel() {
       </section>
       <section data-dl>${DL_HTML}</section>
       <div data-index></div>
+      <section>
+        <h3>CAN log</h3>
+        <p class="nd-muted" data-canlog-sum></p>
+        <div class="nd-logbox" data-canlog-box tabindex="0" role="region" aria-label="CAN log" hidden></div>
+      </section>
       <div class="nd-row"><button type="button" class="nd-btn" data-hide>Hide the Nerd button</button></div>`;
     const onFilter = () => {
       filter.key = $('[data-f-key]').value;
@@ -689,16 +712,17 @@ export function openNerdPanel() {
   }
   // a part left out while the reader was busy in it: drawn from what is here
   // already, as they leave it (no new request to the server)
-  const stale = { top: false, logs: false };
+  const stale = { top: false, logs: false, canLog: false };
   let leaveTimer = null;
   const onLeave = () => {
-    if (closed || !(stale.top || stale.logs)) return;
+    if (closed || !(stale.top || stale.logs || stale.canLog)) return;
     clearTimeout(leaveTimer);
     // (after the focus has moved on)
     leaveTimer = setTimeout(() => {
       if (closed || !st) return;
       if (stale.top && !busyIn($('[data-top]'))) drawTop();
       if (stale.logs) drawLogs();
+      if (stale.canLog) drawCanLog();
     }, 0);
   };
   body.addEventListener('focusout', onLeave);
@@ -714,9 +738,10 @@ export function openNerdPanel() {
         again = false;
         let s2;
         let f2;
+        let l2;
         schedule.fetched();
         try {
-          [s2, f2, deck] = await Promise.all([api('/api/can/settings'), api('/api/can/files?limit=2000'), api('/api/can/stream-deck').catch(() => null)]);
+          [s2, f2, deck, l2] = await Promise.all([api('/api/can/settings'), api('/api/can/files?limit=2000'), api('/api/can/stream-deck').catch(() => null), api('/api/logs?scope=can&level=all&limit=300').catch(() => null)]);
         } catch (err) {
           // (a live update that failed keeps what is shown)
           if (!st) body.innerHTML = `<p class="nd-warn">${esc(err.status === 403 ? 'Only an admin account can change these.' : err.message)}</p>`;
@@ -726,11 +751,13 @@ export function openNerdPanel() {
         const first = !st;
         st = s2;
         files = f2;
+        if (l2) canLog = l2.lines; // (one that failed keeps what is shown)
         if (first) firstDraw();
         if (first || !busyIn($('[data-top]'))) drawTop(); else stale.top = true;
         syncKeys();
         drawLogs();
         $('[data-index]').innerHTML = indexHtml();
+        drawCanLog();
         if (first) defaultRange();
       } while (again);
     })().finally(() => {
@@ -780,7 +807,7 @@ export function openNerdPanel() {
     const keep = e.target.closest('[data-keep]');
     if (keep) {
       const on = keep.checked;
-      if (on && !confirm('Delete CAN logs with their footage? Logs whose footage was deleted for good, and logs older than all of a car\'s footage, are deleted (they cannot be brought back).')) { keep.checked = false; return; }
+      if (on && !confirm('Delete CAN logs with their footage? Logs whose footage was deleted for good, and logs older than all of a car\'s footage for the days set below it, are deleted (they cannot be brought back).')) { keep.checked = false; return; }
       await confirmThen('/api/can/keep', post('', { withFootage: on }));
       await draw();
       return;
@@ -790,7 +817,7 @@ export function openNerdPanel() {
       const box = body.querySelector('[data-unlinked]');
       const n = Number(body.querySelector('[data-unlinked-days]')?.value);
       if (!Number.isInteger(n) || n < 1 || n > 365) { alert('Days: a whole number from 1 to 365.'); await draw(); return; }
-      if (box.checked && !confirm(`Delete CAN logs that are still not linked to footage ${n} days after they were recorded? Logs older than that with no footage go at the next look; they cannot be brought back.`)) { await draw(); return; }
+      if (box.checked && !confirm(`Delete CAN logs that are still not linked to footage ${n} days after they were recorded? Logs older than that with no footage go once later footage has been here that long too; they cannot be brought back.`)) { await draw(); return; }
       await confirmThen('/api/can/keep', post('', { deleteUnlinked: box.checked, unlinkedDays: n }));
       await draw();
       return;

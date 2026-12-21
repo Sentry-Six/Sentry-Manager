@@ -10,6 +10,7 @@
 //! clip-thumbnails/, drive-data/.
 
 pub mod archive_gap;
+pub mod clock_back;
 pub mod ctx;
 pub mod drive_data;
 pub mod drives;

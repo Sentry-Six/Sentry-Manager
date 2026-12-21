@@ -1,4 +1,4 @@
-# Working on Sentry Six Manager
+# Working on Sentry Manager
 
 ## Pushing to main (owner's rule)
 
@@ -47,6 +47,12 @@ any stray branch.
 - No co-author trailers in commits, no model names in commits or code.
 - No pull requests unless the owner asks.
 - Run `cargo test --release --locked` in lean/ before every push.
+- Every change for `main` adds its lines to the waiting `"build": "next"`
+  entry of `changelog.json` (short, plain words for the owner; new, improved,
+  fixed or security), then `node tools/changelog/changelog.js write`. The Image
+  workflow closes the entry on `main` once a build is published, so pull
+  `main` before adding lines; only if that step failed, run
+  `node tools/changelog/changelog.js close <N> <commit>`. See docs/updates.md.
 - Never access the owner's Z: drive (on the "water" PC) in any way, not even
   to read or list it: it holds everything critical. A session on that PC that
   needs something from Z: stops and names the file or folder; the owner

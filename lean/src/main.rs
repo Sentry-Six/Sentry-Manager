@@ -18,6 +18,7 @@ fn main() {
     // before any thread: as the top of server/index.js, and the supervisor's channel (fd 3)
     sentry_lean::supervisor::link::drop_malloc_arena_max();
     let fd = sentry_lean::supervisor::ipc::take_from_env();
+    sentry_lean::ops::routes::mend_tz();
     // Large blocks (128 KiB and up: a job file being written, a read buffer) get pages of their
     // own, given back when freed. glibc would otherwise raise this threshold to the size of each
     // large block freed (up to 32 MiB) and put the next ones in the heap among small blocks,
@@ -73,6 +74,9 @@ async fn run(fd: Option<std::os::fd::OwnedFd>, open_files: u64) {
     };
     if open_files < 4096 {
         state.log.warn(format!("Open-files limit is {open_files}: the web port takes fewer connections (raise the container's nofile limit)"));
+    }
+    if let Some(line) = sentry_lean::ops::routes::tz_warning() {
+        state.log.warn(line);
     }
     match restored {
         Ok(true) => state.log.warn(sentry_lean::ops::snapshots::restored_line(&state.config.db_file())),

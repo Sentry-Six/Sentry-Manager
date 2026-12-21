@@ -457,6 +457,34 @@ a.kpi:hover { border-color: var(--violet); transform: translateY(-1px); }
 .xp { --xp-bg: var(--panel); --xp-fg: var(--text); --xp-muted: var(--muted); --xp-line: var(--line); --xp-field: var(--bg-2);
   --xp-accent: var(--violet-strong); --xp-accent-fg: #fff; --xp-radius: var(--r); --xp-font: var(--sans); }
 
+/* a day by the hour (web/dayHours.js): Footage's rows and the Viewer's buttons, events in the colours of their type */
+:root { --dh-fg: var(--text); --dh-muted: var(--muted); --dh-line: var(--line); --dh-field: var(--panel); --dh-radius: 9px; --dh-font: var(--sans);
+  --dh-have: oklch(0.62 0.11 215); --dh-gap: var(--panel-3); --dh-accent: oklch(0.54 0.23 293); --dh-accent-fg: #fff;
+  --dh-sentry: var(--amber); --dh-saved: var(--green); --dh-can: #7dff8a; --dh-encoded: var(--cyan); }
+.day-view { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 10px; }
+.dh-switch { padding: 2px; gap: 2px; border-radius: 8px; background: var(--bg-2); border: 1px solid var(--line); }
+.dh-switch .dh-b { min-height: 28px; padding: 0 12px; border: 0; border-radius: 6px; color: var(--muted); font: 500 12.5px var(--sans); }
+.dh-switch .dh-b:hover { color: var(--text); }
+.dh-switch .dh-b[aria-pressed="true"] { background: var(--panel-3); color: var(--text); box-shadow: inset 0 0 0 1px var(--line), 0 1px 6px -2px oklch(0.62 0.23 293 / 0.6); }
+.dh-list { gap: 8px; }
+.dh-row:hover { border-color: oklch(0.4 0.03 275); }
+.dh-h { font: 650 14.5px/1.3 var(--mono); }
+.dh-meta, .dh-ticks { font-family: var(--mono); }
+.dh-meta { font-size: 12px; }
+.btn.dh-b { min-height: 32px; }
+.btn.dh-go, .dh-hours .btn[aria-pressed="true"] { background: var(--dh-accent); border-color: transparent; color: var(--dh-accent-fg); }
+.btn.dh-go:hover { filter: brightness(1.12); }
+.hour-key { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); }
+.hour-key i { display: inline-block; width: 9px; height: 9px; margin-right: 5px; border-radius: 2px; }
+.hour-key .k-have { background: var(--dh-have); } .hour-key .k-sentry { background: var(--dh-sentry); } .hour-key .k-saved { background: var(--dh-saved); }
+/* (by the pane's own width, as the table) */
+@container recs (max-width: 600px) {
+  .dh-row { grid-template-columns: 88px minmax(0, 1fr); }
+  .dh-act { grid-column: 1 / -1; }
+  .dh-act .dh-b { flex: 1; }
+}
+.vw-hours { margin-top: 8px; }
+
 /* encoder */
 .enc-setup .card + .card, .enc-live .card + .card { margin-top: 12px; }
 .grouplist { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 4px; }
@@ -575,6 +603,25 @@ label.sub-block { display: flex; gap: 8px; align-items: flex-start; }
 .dlg h2 { font-size: 16px; }
 .dlg-body { color: var(--text-2); display: grid; gap: 8px; font-size: 13.5px; overflow-wrap: anywhere; }
 .dlg-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; flex-wrap: wrap; position: sticky; bottom: -18px; background: var(--panel); padding: 8px 0 0; }
+/* What's new (flux/whatsnew.js): the dialog look, a head and foot that stay, a body that scrolls */
+.dlg.wn { width: min(640px, calc(100vw - 24px)); max-height: min(760px, calc(100dvh - 48px)); overflow: hidden; }
+.dlg.wn[open] { display: flex; flex-direction: column; }
+.wn-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 12px 12px 18px; border-bottom: 1px solid var(--line-soft); }
+.wn-head h2 { font-size: 16px; }
+.wn-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px 18px 14px; display: grid; align-content: start; outline: none; }
+.wn-body:focus-visible { box-shadow: inset 0 0 0 2px var(--violet-soft); }
+.wn-build { padding: 14px 0 6px; border-bottom: 1px solid var(--line-soft); overflow-wrap: anywhere; }
+.wn-build:last-child { border-bottom: 0; }
+.wn-build h3 { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; font: 600 13px var(--mono); color: var(--text); }
+.wn-date { font: 11.5px var(--mono); color: var(--faint); }
+.wn-title { margin: 4px 0 2px; color: var(--text-2); font-size: 13.5px; }
+.wn-kind { display: inline-flex; align-items: center; gap: 6px; margin: 10px 0 4px; padding: 2px 8px; border-radius: 4px; font: 600 10.5px var(--mono); text-transform: uppercase; letter-spacing: .1em; background: var(--violet-soft); color: var(--violet); }
+.wn-kind.improved { background: var(--cyan-soft); color: var(--cyan); }
+.wn-kind.fixed { background: var(--green-soft); color: var(--green); }
+.wn-kind.security { background: var(--amber-soft); color: var(--amber); }
+.wn-list { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 13px; color: var(--text-2); line-height: 1.45; }
+.wn-list li::marker { color: var(--faint); }
+.wn-foot { display: flex; justify-content: flex-end; padding: 10px 18px; border-top: 1px solid var(--line-soft); }
 .kb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 18px; }
 .kb-grid h3 { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .12em; color: var(--violet); margin-bottom: 6px; }
 .kb-row { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid var(--line-soft); font-size: 12.5px; }
@@ -614,6 +661,12 @@ label.sub-block { display: flex; gap: 8px; align-items: flex-start; }
 
 /* ---------- phone / narrow: one column, top bar + slide-out menu ---------- */
 @media (max-width: 860px) {
+  .dlg.wn { width: calc(100vw - 16px); height: calc(100dvh - 16px); max-width: none; max-height: calc(100dvh - 16px); }
+  .wn-head { padding: 6px 6px 6px 14px; }
+  .wn-head .btn.icon { width: 44px; height: 44px; }
+  .wn-body { padding: 2px 14px 12px; }
+  .wn-foot { padding: 8px 14px max(8px, env(safe-area-inset-bottom)); }
+  .wn-foot .btn { min-height: 44px; flex: 1; justify-content: center; }
   .app, .app.collapsed { grid-template-columns: minmax(0, 1fr); }
   .side { position: fixed; left: 0; top: 0; bottom: 0; width: min(280px, 84vw); height: auto; transform: translateX(-102%); transition: transform var(--t) var(--ease); box-shadow: 30px 0 60px -30px #000; }
   .app.menu-open .side { transform: none; }
@@ -727,7 +780,8 @@ label.sub-block { display: flex; gap: 8px; align-items: flex-start; }
   .kpi { min-height: 64px; }
   .livedot { min-height: 44px; }
   .crumb { display: none; }
-  a:not(.btn):not(.kpi):not(.brand):not([data-route]) { display: inline-block; min-height: 44px; line-height: 44px; }
+  .btn.dh-b, .dh-switch .dh-b { min-height: 44px; }
+  a:not(.btn):not(.kpi):not(.brand):not(.dh-pic):not([data-route]) { display: inline-block; min-height: 44px; line-height: 44px; }
   .kv a, .faint a, .muted a, .small a, p a { min-height: 44px; line-height: 44px; }
   .tc-tip { font-size: 12px; }
   .daypick label { min-height: 44px; padding: 0 10px; }

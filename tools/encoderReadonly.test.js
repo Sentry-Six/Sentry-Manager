@@ -1,5 +1,6 @@
+require('./checks/webImports');
 const test=require('node:test'); const assert=require('node:assert/strict');
-const load=()=>import('../examples/ui-packs/sentry-six/web/s6/encoderModel.js');
+const load=()=>import('../examples/ui-packs/sentry/web/s6/encoderModel.js');
 const unfinished = "The car stopped recording before this file was finished, so it can't be played. It was left as is.";
 const inspection = 'video-inspection-failed';
 const legacy = {kind:'video', state:'failed', attempts:0, relativePath:'RecentClips/old.mp4',
@@ -25,7 +26,7 @@ test('unfinished originals and old detail-free failures are kept together withou
 
 test('hidden legacy rows count once, leaving other failures in attention and the right Activity line', async () => {
   const {clipFailures} = await load();
-  const {describeJob} = await import('../examples/ui-packs/sentry-six/web/s6/jobs.js');
+  const {describeJob} = await import('../examples/ui-packs/sentry/web/s6/jobs.js');
   const snapshot = {id:'mixed', itemsTruncated:true, items:[legacy], itemKeptCounts:{'source-nal-boundary':1},
     itemStateCounts:{failed:302}, itemFailureCounts:[{code:inspection, retryable:false, count:300},
       {code:inspection, retryable:true, count:1}, {code:inspection, retryable:false, detail:'read error', count:1}]};
@@ -60,7 +61,7 @@ test('discovery skips show a bounded count and paths without becoming failed cli
 });
 
 test('old Activity conversion details hide unclassified skips and preserve the recorded outcome', async () => {
- const {describeJob} = await import('../examples/ui-packs/sentry-six/web/s6/jobs.js');
+ const {describeJob} = await import('../examples/ui-packs/sentry/web/s6/jobs.js');
  const detail = '2 converted, 15 skipped, 1 failed · 3 MB saved';
  for (const status of ['running', 'done', 'failed', 'interrupted', 'cancelled']) {
    const outcome = describeJob({type:'conversion', status, detail}).outcome;
@@ -72,7 +73,7 @@ test('old Activity conversion details hide unclassified skips and preserve the r
 });
 
 test('Activity shows only the kept and waiting counts supplied alongside the original conversion detail', async () => {
- const {describeJob} = await import('../examples/ui-packs/sentry-six/web/s6/jobs.js');
+ const {describeJob} = await import('../examples/ui-packs/sentry/web/s6/jobs.js');
  const detail = 'paused: 2 converted, 15 skipped, 1 failed · 3 MB saved';
  const result = {itemKeptCounts:{'too-short':1, 'no-savings':2}, itemFolderWaitCount:4};
  assert.equal(describeJob({type:'conversion', status:'running', detail, result}).outcome,
@@ -82,7 +83,7 @@ test('Activity shows only the kept and waiting counts supplied alongside the ori
 });
 
 test('an older Activity row can show known reasons from its own current snapshot', async () => {
- const {describeJob} = await import('../examples/ui-packs/sentry-six/web/s6/jobs.js');
+ const {describeJob} = await import('../examples/ui-packs/sentry/web/s6/jobs.js');
  const job = {type:'conversion', status:'done', externalId:'converter:previous', detail:'12 converted, 576 skipped, 0 failed'};
  const snapshot = {id:'previous', itemsTruncated:true, itemKeptCounts:{'no-savings':35}, itemFolderWaitCount:2};
  assert.equal(describeJob(job, snapshot).outcome, '12 converted, 35 kept as recorded, 2 waiting for folder access, 0 failed');
@@ -90,7 +91,7 @@ test('an older Activity row can show known reasons from its own current snapshot
 });
 
 test('conversion progress still counts handled assets, kept clips and folder waits as processed items', async () => {
- const {counts} = await import('../examples/ui-packs/sentry-six/web/s6/convert.js');
+ const {counts} = await import('../examples/ui-packs/sentry/web/s6/convert.js');
  const items = [
    {state:'completed',resultCode:'converted'}, {state:'skipped',resultCode:'asset-retained'},
    {state:'skipped',resultCode:'no-savings'}, {state:'skipped',resultCode:'folder-not-writable'},

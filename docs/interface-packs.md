@@ -2,12 +2,12 @@
 
 [← Back to the README](../README.md)
 
-Settings → Interface sets how Sentry Six Manager looks and works for
-everyone who signs in. **Sentry Six** (by Chad, ChadR23) is the main
+Settings → Interface sets how Sentry Manager looks and works for
+everyone who signs in. **Sentry** (by Chad, ChadR23) is the main
 interface: every server uses it until an admin chooses another. Four more
 come with the app (Aurora, Daylight, Flux and Horizon), and the list also
 shows every pack you uploaded. The classic interface (Original) is no longer
-offered: a server that was on it moves to Sentry Six. It stays as the
+offered: a server that was on it moves to Sentry. It stays as the
 fallback: `/original` opens it in one browser if an interface ever breaks,
 and `DEFAULT_UI=original` makes it the main one again. A switch applies at once:
 open pages reload by themselves, with no restart.
@@ -40,7 +40,7 @@ are always in the drop-down (their source and zips are in
 and keyboard shortcuts for the numbers people. **Horizon** (`horizon.zip`) is a
 synthwave dashboard over a neon grid that scrolls toward a setting sun. **Aurora**
 (`aurora.zip`) floats glass windows over drifting northern lights, with a
-cockpit-style Viewer. **Sentry Six** (`sentry-six.zip`) uses the family's dark Liquid Glass theme, a quieter Overview, date-range footage browsing, and grouped Settings. It keeps the shared Viewer, Encoder and Sentry USB behavior. It is the default interface.
+cockpit-style Viewer. **Sentry** (`sentry.zip`) uses the family's dark Liquid Glass theme, a quieter Overview, date-range footage browsing, and grouped Settings. It keeps the shared Viewer, Encoder and Sentry USB behavior. It is the default interface.
 
 Every page also gets the server's own bars at the top, whatever the pack: a
 red **critical update** bar (fixed to the top of the window) and an amber

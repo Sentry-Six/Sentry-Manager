@@ -243,6 +243,9 @@ pub struct Picture {
     pub frame_num: u64,
     pub field: u64,
     pub resets: bool,
+    /// The picture marks its references itself: adaptive_ref_pic_marking on
+    /// a non-IDR picture, long_term_reference_flag on an IDR one
+    pub marking: bool,
 }
 
 pub struct ParameterSets {
@@ -324,10 +327,13 @@ pub fn parse_slice_header(nal: &[u8], sets: &ParameterSets) -> R<Picture> {
             }
         }
         let mut resets = false;
+        let mut marking = false;
         if ref_idc != 0 {
             if idr {
-                r.u(2)?;
+                r.u(1)?;
+                marking = r.u(1)? == 1;
             } else if r.u(1)? == 1 {
+                marking = true;
                 let mut count = 0;
                 loop {
                     if count > 64 {
@@ -359,7 +365,7 @@ pub fn parse_slice_header(nal: &[u8], sets: &ParameterSets) -> R<Picture> {
                 }
             }
         }
-        Ok(Picture { first_mb, slice_type, idr, ref_idc, frame_num, field, resets })
+        Ok(Picture { first_mb, slice_type, idr, ref_idc, frame_num, field, resets, marking })
     })
 }
 
@@ -397,11 +403,16 @@ pub fn avc_parameter_sets(avcc: &[u8]) -> R<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     Ok((sps, pps))
 }
 
-/// droppedPictures(pictures, maxFrameNum, pocType)
-pub fn dropped_pictures(pictures: &[Picture], max_frame_num: u64, poc_type: u64) -> R<Vec<usize>> {
+/// droppedPictures(pictures, maxFrameNum, pocType), and a reference picture
+/// that repeats the frame_num before it, which FFmpeg's decoder shows like
+/// any other (see `repeat_is_shown`).
+pub fn dropped_pictures(pictures: &[Picture], max_frame_num: u64, poc_type: u64, max_ref_frames: u64) -> R<Vec<usize>> {
     let mut dropped: Vec<usize> = Vec::new();
     let mut prev: Option<u64> = None;
+    // a picture since the last IDR marked its references itself
+    let mut marked = false;
     for (i, p) in pictures.iter().enumerate() {
+        marked = (marked && !p.idr) || p.marking;
         if p.field != 0 {
             return Err(gap("Field pictures are not supported"));
         }
@@ -423,13 +434,10 @@ pub fn dropped_pictures(pictures: &[Picture], max_frame_num: u64, poc_type: u64)
             return Err(gap("Non-reference pictures are not supported"));
         }
         if p.frame_num == pr {
-            if poc_type != 2 || p.slice_type % 5 != 0 {
+            if p.slice_type % 5 != 0 || !repeat_is_shown(poc_type, max_ref_frames, marked) {
                 return Err(gap("Repeated frame_num"));
             }
-            // A reference P picture with POC type 2 repeats the previous POC,
-            // not its timestamp. FFmpeg outputs equal POCs (only a lower POC
-            // is out of order), so both pictures and their telemetry survive.
-            // It is not a gap and must not invalidate proven drops elsewhere.
+            // (prev_frame_num stays the same: nothing else changes)
             continue;
         }
         if p.frame_num != (pr + 1) % max_frame_num {
@@ -446,6 +454,28 @@ pub fn dropped_pictures(pictures: &[Picture], max_frame_num: u64, poc_type: u64)
         return Err(gap("The last picture is dropped"));
     }
     Ok(dropped)
+}
+
+/// A reference picture whose frame_num is the one before it (an IDR's 0
+/// included) is decoded and shown by FFmpeg's H.264 decoder (libavcodec
+/// 6.1 to 8.1) like any other, keeping its time, with no message, when:
+/// - h264_field_start: frame_num equal to prev_frame_num is no gap (neither
+///   the gap shortening nor the gap loop runs);
+/// - POC type 2 (h264_parse.c ff_h264_init_poc): frame_num_offset is not
+///   moved (frame_num is not below prev_frame_num), so its picture order
+///   count is the previous picture's; h264_select_output_frame then finds it
+///   not out of order (`out->poc < next_outputed_poc` is false for an equal
+///   count) and outputs it. (Other POC types take the count from the slice
+///   header, which this model does not read.)
+/// - one reference frame and no picture since the IDR marking references
+///   itself (h264_refs.c): the sliding window takes the previous picture,
+///   the only short-term reference, out first, so the current one is added
+///   without "illegal short term buffer state detected" (logged, with
+///   missing references, when the window holds more than one frame).
+/// ff_h264_field_end then sets prev_frame_num to the same value, so the
+/// pictures after it are modelled exactly as without the repeat.
+fn repeat_is_shown(poc_type: u64, max_ref_frames: u64, marked: bool) -> bool {
+    poc_type == 2 && max_ref_frames == 1 && !marked
 }
 
 fn first_vcl<'a>(nals: &[&'a [u8]]) -> Option<&'a [u8]> {
@@ -466,14 +496,23 @@ pub struct Undecodable {
     pub timescale: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ticks: Option<Vec<u64>>,
+    /// The samples of `samples` that last no time and are not the last one
+    /// (the car's file gave two frames the same time). The decoder shows
+    /// them, so the encode leaves them out itself (lead_in::filtered_frames);
+    /// like a skipped frame, each one's time (none) goes to the frame before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zero_length: Vec<usize>,
 }
+
+/// At most this many zero-length frames in one clip are left out (more are refused)
+pub const MAX_ZERO_LENGTH_FRAMES: usize = 600;
 
 impl Undecodable {
     fn none(reason: Option<&str>) -> Undecodable {
-        Undecodable { frames: Some(0), samples: vec![], reason: reason.map(String::from), timescale: None, duration_ticks: None }
+        Undecodable { frames: Some(0), samples: vec![], reason: reason.map(String::from), timescale: None, duration_ticks: None, zero_length: vec![] }
     }
     fn unknown(reason: &str) -> Undecodable {
-        Undecodable { frames: None, samples: vec![], reason: Some(reason.into()), timescale: None, duration_ticks: None }
+        Undecodable { frames: None, samples: vec![], reason: Some(reason.into()), timescale: None, duration_ticks: None, zero_length: vec![] }
     }
 }
 
@@ -535,6 +574,104 @@ impl FrameNumScanner {
     }
 
     pub fn describe(&self, samples: &[Sample], timescale: u32, lead_in: &super::lead_in::LeadIn) -> Undecodable {
+        let tail = if !samples.is_empty() && samples.last().unwrap().duration == 0 { 1 } else { 0 };
+        let real = samples.len() - tail;
+        // samples that last no time before the last one: none in the clips
+        // the Node converter knew, whose rules then stay exactly as they were
+        let zero: Vec<usize> = (0..real).filter(|&i| samples[i].duration == 0).collect();
+        if zero.is_empty() {
+            return self.describe_skipped(samples, timescale, lead_in);
+        }
+        if zero.len() > MAX_ZERO_LENGTH_FRAMES {
+            return Undecodable::unknown("zero-length-frames");
+        }
+        // where the decoder starts showing pictures, and the ones it skips
+        let (start, found) = if self.reason == Some("gaps-allowed") {
+            // (gaps are concealed: nothing skipped; it starts at the first keyframe)
+            match lead_in.frames {
+                Some(f) => (f, vec![]),
+                None => return Undecodable::unknown("lead-in"),
+            }
+        } else if let Some(r) = self.reason {
+            return Undecodable::unknown(r);
+        } else {
+            if self.pictures.len() != samples.len() {
+                return Undecodable::unknown("unreadable");
+            }
+            let Some(start) = self.pictures.iter().position(|p| p.as_ref().is_some_and(|p| p.idr)) else { return Undecodable::unknown("zero-length-no-keyframe") };
+            if start >= real {
+                return Undecodable::unknown("zero-length-no-keyframe");
+            }
+            let decoded = &self.pictures[start..real];
+            if decoded.iter().any(|p| p.is_none()) {
+                return Undecodable::unknown("unreadable");
+            }
+            let decoded: Vec<Picture> = decoded.iter().map(|p| p.clone().unwrap()).collect();
+            let sps = self.sps.as_ref().unwrap();
+            match dropped_pictures(&decoded, 1u64 << sps.log2_max_frame_num, sps.poc_type, sps.max_ref_frames) {
+                Ok(f) => (start, f.into_iter().map(|p| p + start).collect::<Vec<usize>>()),
+                Err(_) => return Undecodable::unknown("frame-num"),
+            }
+        };
+        if lead_in.frames != Some(start) || (start > 0 && lead_in.hold != start) {
+            return Undecodable::unknown("lead-in");
+        }
+        // the first frame has no frame before it to take its place, and a
+        // frame before the first keyframe is never decoded (the held frames
+        // stand in for those)
+        if zero[0] == 0 {
+            return Undecodable::unknown("zero-length-first");
+        }
+        if zero[0] < start {
+            return Undecodable::unknown("zero-length-lead-in");
+        }
+        let mut dropped: Vec<usize> = found.iter().chain(zero.iter()).copied().collect();
+        dropped.sort_unstable();
+        dropped.dedup();
+        match Self::merged_ticks(samples, timescale, real, &dropped) {
+            Ok(ticks) => {
+                // (one the decoder skips is not left out a second time)
+                let zero_length = zero.into_iter().filter(|z| !found.contains(z)).collect();
+                Undecodable { frames: Some(dropped.len()), samples: dropped, reason: None, timescale: Some(timescale), duration_ticks: Some(ticks), zero_length }
+            }
+            Err(r) => Undecodable::unknown(r),
+        }
+    }
+
+    /// Each output frame's duration: a dropped sample's time goes to the frame before.
+    fn merged_ticks(samples: &[Sample], timescale: u32, real: usize, dropped: &[usize]) -> Result<Vec<u64>, &'static str> {
+        if samples[0].pts != 0 || timescale == 0 {
+            return Err("timing");
+        }
+        let dropped: HashSet<usize> = dropped.iter().copied().collect();
+        let mut ticks: Vec<u64> = Vec::new();
+        for i in 0..real {
+            let s = &samples[i];
+            // (after a sample that lasts no time, the next one starts at its time)
+            if s.pts != s.dts || (i > 0 && (s.pts < samples[i - 1].pts || (s.pts == samples[i - 1].pts && samples[i - 1].duration != 0))) {
+                return Err("reordered");
+            }
+            if s.duration < 0 || (s.duration == 0 && !dropped.contains(&i)) || s.duration as u64 > UINT32_MAX {
+                return Err("timing");
+            }
+            if !dropped.contains(&i) {
+                ticks.push(s.duration as u64);
+            } else if let Some(l) = ticks.last_mut() {
+                *l += s.duration as u64;
+            } else {
+                // durationTicks[-1] += d in JS gives NaN at the end: never
+                // reached, a dropped picture always follows an IDR
+                return Err("timing");
+            }
+            if *ticks.last().unwrap() > UINT32_MAX {
+                return Err("timing");
+            }
+        }
+        Ok(ticks)
+    }
+
+    /// describeUndecodable as the Node converter had it (no zero-length frame before the last)
+    fn describe_skipped(&self, samples: &[Sample], timescale: u32, lead_in: &super::lead_in::LeadIn) -> Undecodable {
         if self.reason == Some("gaps-allowed") {
             return Undecodable::none(Some("gaps-allowed"));
         }
@@ -556,7 +693,7 @@ impl FrameNumScanner {
         }
         let decoded: Vec<Picture> = decoded.iter().map(|p| p.clone().unwrap()).collect();
         let sps = self.sps.as_ref().unwrap();
-        let found: Vec<usize> = match dropped_pictures(&decoded, 1u64 << sps.log2_max_frame_num, sps.poc_type) {
+        let found: Vec<usize> = match dropped_pictures(&decoded, 1u64 << sps.log2_max_frame_num, sps.poc_type, sps.max_ref_frames) {
             Ok(f) => f.into_iter().map(|p| p + start).collect(),
             Err(_) => return Undecodable::unknown("frame-num"),
         };
@@ -566,33 +703,10 @@ impl FrameNumScanner {
         if lead_in.frames != Some(start) || (start > 0 && lead_in.hold != start) {
             return Undecodable::unknown("lead-in");
         }
-        if samples[0].pts != 0 || timescale == 0 {
-            return Undecodable::unknown("timing");
+        match Self::merged_ticks(samples, timescale, real, &found) {
+            Ok(ticks) => Undecodable { frames: Some(found.len()), samples: found, reason: None, timescale: Some(timescale), duration_ticks: Some(ticks), zero_length: vec![] },
+            Err(r) => Undecodable::unknown(r),
         }
-        let dropped: HashSet<usize> = found.iter().copied().collect();
-        let mut ticks: Vec<u64> = Vec::new();
-        for i in 0..real {
-            let s = &samples[i];
-            if s.pts != s.dts || (i > 0 && s.pts <= samples[i - 1].pts) {
-                return Undecodable::unknown("reordered");
-            }
-            if s.duration <= 0 || s.duration as u64 > UINT32_MAX {
-                return Undecodable::unknown("timing");
-            }
-            if !dropped.contains(&i) {
-                ticks.push(s.duration as u64);
-            } else if let Some(l) = ticks.last_mut() {
-                *l += s.duration as u64;
-            } else {
-                // durationTicks[-1] += d in JS gives NaN at the end: never
-                // reached, a dropped picture always follows an IDR
-                return Undecodable::unknown("timing");
-            }
-            if *ticks.last().unwrap() > UINT32_MAX {
-                return Undecodable::unknown("timing");
-            }
-        }
-        Undecodable { frames: Some(found.len()), samples: found, reason: None, timescale: Some(timescale), duration_ticks: Some(ticks) }
     }
 }
 
@@ -616,7 +730,7 @@ mod tests {
     use super::*;
 
     fn pic(idr: bool, frame_num: u64) -> Picture {
-        Picture { first_mb: 0, slice_type: if idr { 7 } else { 5 }, idr, ref_idc: 3, frame_num, field: 0, resets: false }
+        Picture { first_mb: 0, slice_type: if idr { 7 } else { 5 }, idr, ref_idc: 3, frame_num, field: 0, resets: false, marking: false }
     }
 
     #[test]
@@ -626,19 +740,124 @@ mod tests {
         p.push(pic(false, 2));
         p.push(pic(true, 0));
         p.push(pic(false, 1));
-        assert_eq!(dropped_pictures(&p, 16, 2).unwrap(), vec![14]);
+        assert_eq!(dropped_pictures(&p, 16, 2, 1).unwrap(), vec![14]);
         // a gap without the wrap is concealed: nothing dropped
         let q = vec![pic(true, 0), pic(false, 1), pic(false, 5), pic(false, 6)];
-        assert_eq!(dropped_pictures(&q, 16, 2).unwrap(), Vec::<usize>::new());
+        assert_eq!(dropped_pictures(&q, 16, 2, 1).unwrap(), Vec::<usize>::new());
         // other POC types are not modelled
-        assert!(dropped_pictures(&q, 16, 0).is_err());
+        assert!(dropped_pictures(&q, 16, 0, 1).is_err());
         // more pictures after a dropped one
         let mut r = p.clone();
         r[15] = pic(false, 3);
-        assert!(dropped_pictures(&r, 16, 2).is_err());
+        assert!(dropped_pictures(&r, 16, 2, 1).is_err());
         // the last one dropped
-        assert!(dropped_pictures(&p[..15], 16, 2).is_err());
-        assert!(dropped_pictures(&[pic(false, 1)], 16, 2).is_err());
+        assert!(dropped_pictures(&p[..15], 16, 2, 1).is_err());
+        assert!(dropped_pictures(&[pic(false, 1)], 16, 2, 1).is_err());
+    }
+
+    fn seq(frame_nums: &[u64]) -> Vec<Picture> {
+        frame_nums.iter().enumerate().map(|(i, &n)| pic(i == 0, n)).collect()
+    }
+
+    #[test]
+    fn a_repeated_frame_num_is_shown() {
+        // FFmpeg shows it (POC type 2, one reference frame): nothing dropped,
+        // with the pictures after it moved down by one or not (a gap of one
+        // after it, concealed), three in a row, across the wrap
+        let wrap = |tail: &[u64]| (0..16).chain(tail.iter().copied()).collect::<Vec<u64>>();
+        for n in [vec![0, 1, 2, 2, 3, 4], vec![0, 1, 2, 2, 4, 5], vec![0, 1, 2, 2, 2, 3], vec![0, 1, 2, 2, 3, 3, 4], wrap(&[15, 0, 1]), wrap(&[0, 0, 1])] {
+            assert_eq!(dropped_pictures(&seq(&n), 16, 2, 1).unwrap(), Vec::<usize>::new(), "{n:?}");
+        }
+        // right after the IDR (its frame_num 0)
+        assert_eq!(dropped_pictures(&seq(&[0, 0, 1, 2]), 16, 2, 1).unwrap(), Vec::<usize>::new());
+        let mut p = seq(&[0, 1, 2]);
+        p.extend([pic(true, 0), pic(false, 0), pic(false, 1)]);
+        assert_eq!(dropped_pictures(&p, 16, 2, 1).unwrap(), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_repeat_keeps_the_frame_num_the_next_gap_is_measured_from() {
+        // 0..5, 5 again, 6..13, then 2 (across the wrap), then an IDR: the
+        // repeat changes nothing, the 2 is still the dropped one
+        let mut n: Vec<u64> = (0..6).collect();
+        n.push(5);
+        n.extend(6..14);
+        n.push(2);
+        let mut p = seq(&n);
+        p.push(pic(true, 0));
+        assert_eq!(dropped_pictures(&p, 16, 2, 1).unwrap(), vec![15]);
+        // repeats right before the dropped one (7, 7, 7 then 3)
+        let mut q = seq(&[0, 1, 2, 3, 4, 5, 6, 7, 7, 7, 3]);
+        q.push(pic(true, 0));
+        assert_eq!(dropped_pictures(&q, 16, 2, 1).unwrap(), vec![10]);
+        // a gap of one with no wrap, then a repeat: concealed, nothing dropped
+        assert_eq!(dropped_pictures(&seq(&[0, 1, 3, 3, 4]), 16, 2, 1).unwrap(), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_repeated_frame_num_ffmpeg_treats_otherwise_is_still_refused() {
+        let repeat = seq(&[0, 1, 2, 2, 3]);
+        let refused = |p: &[Picture], poc: u64, refs: u64| dropped_pictures(p, 16, poc, refs).err().map(|e| e.message);
+        // other picture order counts (from the slice header: not read here)
+        assert_eq!(refused(&repeat, 0, 1), Some("Repeated frame_num"));
+        assert_eq!(refused(&repeat, 1, 1), Some("Repeated frame_num"));
+        // more than one reference frame: FFmpeg logs an illegal short-term
+        // buffer state and loses references
+        assert_eq!(refused(&repeat, 2, 2), Some("Repeated frame_num"));
+        assert_eq!(refused(&repeat, 2, 0), Some("Repeated frame_num"));
+        // the repeat, or a picture since the IDR, marking references itself
+        let mut m = repeat.clone();
+        m[3].marking = true;
+        assert_eq!(refused(&m, 2, 1), Some("Repeated frame_num"));
+        let mut m = repeat.clone();
+        m[1].marking = true;
+        assert_eq!(refused(&m, 2, 1), Some("Repeated frame_num"));
+        let mut m = repeat.clone();
+        m[0].marking = true;
+        assert_eq!(refused(&m, 2, 1), Some("Repeated frame_num"));
+        // (one before the last IDR does not count)
+        let mut m = seq(&[0, 1]);
+        m[1].marking = true;
+        m.extend(seq(&[0, 1, 1, 2]));
+        assert_eq!(dropped_pictures(&m, 16, 2, 1).unwrap(), Vec::<usize>::new());
+        // (a non-repeat marking references itself is modelled as before)
+        let mut m = seq(&[0, 1, 2, 3]);
+        m[2].marking = true;
+        assert_eq!(dropped_pictures(&m, 16, 2, 1).unwrap(), Vec::<usize>::new());
+        // a non-reference picture, repeat or not
+        let mut m = repeat.clone();
+        m[3].ref_idc = 0;
+        assert_eq!(refused(&m, 2, 1), Some("Non-reference pictures are not supported"));
+        // a repeat of the dropped picture (it follows a dropped picture)
+        let mut d: Vec<Picture> = seq(&(0..14).collect::<Vec<u64>>());
+        d.extend([pic(false, 2), pic(false, 2), pic(true, 0)]);
+        assert_eq!(refused(&d, 2, 1), Some("Pictures follow a dropped picture"));
+        // a field, a reset: as before
+        let mut f = repeat.clone();
+        f[3].field = 1;
+        assert_eq!(refused(&f, 2, 1), Some("Field pictures are not supported"));
+        let mut r = repeat;
+        r[3].resets = true;
+        assert_eq!(refused(&r, 2, 1), Some("Memory-management resets are not supported"));
+    }
+
+    #[test]
+    fn slice_headers_with_a_repeated_frame_num_read_back() {
+        // the test clip helper rewrites frame_num in place; the scanner reads
+        // it back, and the IDR's long-term flag and a P picture's marking
+        let clip = std::fs::read(crate::reference::dir().join("job-clip.mp4")).unwrap();
+        let before = super::super::testutil::frame_nums(&clip);
+        let rep = super::super::testutil::with_repeated_frame_num(&clip, &[10], true);
+        assert_eq!(rep.len(), clip.len());
+        let after = super::super::testutil::frame_nums(&rep);
+        assert_eq!(after[10], before[9]);
+        assert_eq!(after[11], before[10]);
+        assert_eq!(&after[..10], &before[..10]);
+        let t = super::super::timeline::extract(&rep).unwrap();
+        assert_eq!(t.undecodable.frames, Some(0), "nothing dropped");
+        assert_eq!(t.undecodable.reason, None);
+        let t = super::super::timeline::extract(&clip).unwrap();
+        assert_eq!(t.undecodable.frames, Some(0));
     }
 
     #[test]
@@ -649,10 +868,10 @@ mod tests {
         p.extend([pic(false, 1), pic(false, 2), pic(false, 4)]);
         p.extend((5..16).map(|n| pic(false, n)));
         p.extend([pic(false, 1), pic(true, 0), pic(false, 1)]);
-        assert_eq!(dropped_pictures(&p, 16, 2).unwrap(), vec![32]);
+        assert_eq!(dropped_pictures(&p, 16, 2, 1).unwrap(), vec![32]);
         p[18].slice_type = 0; // Both encodings of a P slice (0 and 5).
-        assert_eq!(dropped_pictures(&p, 16, 2).unwrap(), vec![32]);
-        for poc in [0, 1] { assert!(dropped_pictures(&p, 16, poc).is_err()); }
+        assert_eq!(dropped_pictures(&p, 16, 2, 1).unwrap(), vec![32]);
+        for poc in [0, 1] { assert!(dropped_pictures(&p, 16, poc, 1).is_err()); }
         for bad in [
             Picture { ref_idc: 0, ..p[18].clone() },
             Picture { field: 1, ..p[18].clone() },
@@ -661,10 +880,10 @@ mod tests {
         ] {
             let mut unknown = p.clone();
             unknown[18] = bad;
-            assert!(dropped_pictures(&unknown, 16, 2).is_err());
+            assert!(dropped_pictures(&unknown, 16, 2, 1).is_err());
         }
         p[33] = pic(false, 2);
-        assert!(dropped_pictures(&p, 16, 2).is_err(), "a picture after a wrap gap remains unknown");
+        assert!(dropped_pictures(&p, 16, 2, 1).is_err(), "a picture after a wrap gap remains unknown");
     }
 
     #[test]
@@ -679,7 +898,7 @@ mod tests {
 
     #[test]
     fn undecodable_count_needs_ordered_samples() {
-        let u = Undecodable { frames: Some(2), samples: vec![3, 9], reason: None, timescale: Some(1), duration_ticks: Some(vec![]) };
+        let u = Undecodable { frames: Some(2), samples: vec![3, 9], reason: None, timescale: Some(1), duration_ticks: Some(vec![]), zero_length: vec![] };
         assert_eq!(undecodable_frames(Some(&u)), 2);
         let v = Undecodable { samples: vec![9, 3], ..u.clone() };
         assert_eq!(undecodable_frames(Some(&v)), 0);

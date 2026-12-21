@@ -1,6 +1,6 @@
 'use strict';
 
-// The Sentry Six pack must work on phones without AbortSignal.any (before
+// The Sentry pack must work on phones without AbortSignal.any (before
 // Safari 17.4, Chromium 116) or AbortSignal.timeout (before Safari 16,
 // Chromium 103): these run its helpers and reads with both taken away.
 
@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
-const core = pathToFileURL(path.join(__dirname, '..', 'examples', 'ui-packs', 'sentry-six', 'web', 's6', 'core.js')).href;
+const core = pathToFileURL(path.join(__dirname, '..', 'examples', 'ui-packs', 'sentry', 'web', 's6', 'core.js')).href;
 
 const realAny = AbortSignal.any;
 const realTimeout = AbortSignal.timeout;

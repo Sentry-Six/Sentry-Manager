@@ -1,4 +1,5 @@
 'use strict';
+require('./checks/webImports');
 
 // The Encoder page's failed clips: an unsafe-owned-path refusal shows why, in
 // plain words, with the check's own words under them.
@@ -80,8 +81,41 @@ test('every interface says the same as the Studio page', async () => {
   for (const [code, details] of [['source-changed', CHANGED.map(([d]) => d).concat('not known: x')], ['unsafe-owned-path', unsafe]]) {
     for (const detail of details) assert.deepEqual(clipFailureWhy({ code, detail }), refusalWhy({ code, detail }), `${code} ${detail}`);
   }
+  for (const code of ['out-of-memory', 'encoder-killed', 'source-read-only']) {
+    assert.ok(clipFailureWhy({ code }).plain, code);
+    assert.deepEqual(clipFailureWhy({ code }), refusalWhy({ code }), code);
+  }
   assert.equal(clipFailureWhy({ code: 'source-changed' }), null);
   assert.equal(clipFailureWhy(undefined), null);
+});
+
+test('every failure code has plain words, the same in every interface, and no code is shown bare', async () => {
+  const fs = require('node:fs');
+  const studio = await load();
+  const shared = await loadShared();
+  const table = (file) => {
+    const src = fs.readFileSync(path.join(__dirname, '..', file), 'utf8').replace(/\r\n/g, '\n');
+    return src.slice(src.indexOf('const CODE_WORDS = ['), src.indexOf('\n];', src.indexOf('const CODE_WORDS = [')));
+  };
+  assert.ok(studio.CODE_WORDS.length > 20);
+  assert.equal(table('web/clipFailure.js'), table('src/renderer/scripts/features/footageConverter.js'));
+  const codes = studio.CODE_WORDS.flatMap(([, , list]) => list.split(' '));
+  assert.equal(new Set(codes).size, codes.length, 'each code once');
+  // the checks a converted clip can fail (verifier.rs)
+  const verifier = fs.readFileSync(path.join(__dirname, '../lean/src/converter/verifier.rs'), 'utf8');
+  const reasons = [...verifier.slice(verifier.indexOf('pub mod reasons'), verifier.indexOf('use reasons')).matchAll(/&str = "([a-z-]+)"/g)].map((m) => m[1]).filter((c) => c !== 'invalid-input');
+  assert.ok(reasons.length > 15);
+  for (const code of [...reasons, 'source-read-only', 'encoder-failed', 'destination-collision', 'insufficient-replacement-space', 'operation-failed']) {
+    assert.ok(shared.codeWords(code), code);
+    assert.equal(studio.codeWords(code), shared.resultText(code), code);
+    assert.equal(shared.codeWords(code.toUpperCase().replace(/-/g, '_')), shared.codeWords(code));
+  }
+  assert.equal(studio.codeWords('source-read-only', (key) => `<${key}>`), '<whyReadOnly>');
+  assert.equal(studio.codeWords('brand-new'), null);
+  assert.equal(shared.errorWords('SOURCE_UNAVAILABLE'), 'The folder can\'t be reached right now; is the share connected?');
+  assert.equal(shared.errorWords('BRAND_NEW'), 'Something went wrong (brand new); the server log has more.');
+  assert.equal(shared.errorWords('This account can only watch footage.'), 'This account can only watch footage.');
+  assert.match(shared.errorWords(undefined), /^Something went wrong/);
 });
 
 test('the clips tables of the other interfaces show a failed clip\'s reason', () => {
@@ -98,7 +132,7 @@ test('the clips tables of the other interfaces show a failed clip\'s reason', ()
 test('Expert shows unfinished files with kept clips and only retries other failures', async () => {
   const { createFootageConverterController, refusalWhy } = await load();
   const { clipFailureWhy, withKeptOriginals, UNFINISHED_FILE } = await loadShared();
-  const { KEPT_REASONS } = await import('../examples/ui-packs/sentry-six/web/s6/encoderModel.js');
+  const { KEPT_REASONS } = await import('../examples/ui-packs/sentry/web/s6/encoderModel.js');
   assert.equal(UNFINISHED_FILE, KEPT_REASONS['source-unfinished-file']);
   const code = 'video-inspection-failed';
   const old = {kind:'video', state:'failed', relativePath:'old.mp4', resultCode:code, failure:{code, retryable:false}};
@@ -141,6 +175,15 @@ test('Expert shows unfinished files with kept clips and only retries other failu
   assert.deepEqual(paged.videoStateCounts, paged.itemStateCounts);
   assert.equal(paged.itemKeptCounts['source-unfinished-file'], 302);
   assert.equal(withKeptOriginals(paged), paged);
+});
+
+test('a converter request refused in the Sentry interface or in Horizon\'s top bar says why in words', () => {
+  const fs = require('node:fs');
+  const pack = (f) => fs.readFileSync(path.join(__dirname, '../examples/ui-packs', f), 'utf8');
+  const core = pack('sentry/web/s6/core.js');
+  assert.equal(core.match(/throw await refused\(out\)/g)?.length, 2);
+  assert.match(core, /new Error\(out\?\.error\?\.message \|\| errorWords\(code\)\), \{ code \}/);
+  assert.match(pack('horizon/web/hz/main.js'), /toast\(errorWords\(r\.error\?\.code\), 'bad'\)/);
 });
 
 test('a cancel that failed for the connection or a sign-out never offers to set the job aside', async () => {
@@ -226,7 +269,7 @@ test('each Encoder page shows the reason as text after startup fails', async (t)
     if (url === '/api/auth/me') return Response.json({ role: 'admin' });
     return Response.json(++reads === 1 ? starting : { ok: false, error: { ...failed.error, message: 'Cannot open <folder>.' } });
   });
-  for (const folder of ['aurora/web/aurora', 'daylight/web/dl', 'sentry-six/web/s6', 'flux/web/flux', 'horizon/web/hz']) {
+  for (const folder of ['aurora/web/aurora', 'daylight/web/dl', 'sentry/web/s6', 'flux/web/flux', 'horizon/web/hz']) {
     const base = new URL(`examples/ui-packs/${folder}/`, root);
     const source = readFileSync(new URL('pages/encoder.js', base), 'utf8')
       .replace("import { go } from '../app.js';", '')
@@ -238,7 +281,7 @@ test('each Encoder page shows the reason as text after startup fails', async (t)
     reads = 0;
     if (folder.startsWith('aurora')) await page.default.mount(ctx);
     else if (folder.startsWith('daylight')) await page.render(ctx);
-    else if (folder.startsWith('sentry-six')) await page.render(view, ctx);
+    else if (folder.startsWith('sentry')) await page.render(view, ctx);
     else await page.default.mount(view, ctx);
     assert.equal(reads, 2, folder);
     assert.match(view.innerHTML, /role="alert".*Cannot open &lt;folder&gt;\. Fix the problem, then restart the container\./, folder);

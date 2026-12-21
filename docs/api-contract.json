@@ -1,35 +1,35 @@
 {
   "generatedFrom": "Originally tools/contract/routes.js (former Node source); new Rust routes maintained by hand with lean/src/wire/routes.rs. See tools/contract/README.md.",
   "totals": {
-    "serverRoutes": 198,
-    "serverRouterRoutes": 178,
+    "serverRoutes": 203,
+    "serverRouterRoutes": 183,
     "serverInlineRoutes": 20,
-    "serverApiRoutes": 189,
-    "serverDistinctApiPaths": 164,
+    "serverApiRoutes": 194,
+    "serverDistinctApiPaths": 168,
     "byAccess": {
-      "admin": 99,
+      "admin": 102,
       "can-now-token": 2,
       "can-token": 3,
       "metrics-token": 1,
       "node-token": 6,
       "public": 7,
-      "signed-in": 80
+      "signed-in": 82
     },
-    "uiCallSites": 799,
-    "uiDistinctCalls": 209,
+    "uiCallSites": 804,
+    "uiDistinctCalls": 214,
     "uiCallSitesBySource": {
       "aurora": 104,
-      "built-in": 242,
+      "built-in": 247,
       "daylight": 110,
       "flux": 113,
       "horizon": 110,
-      "sentry-six": 117,
+      "sentry": 117,
       "studio": 3
     },
     "uiMethodUnknown": 52,
     "liveChannels": 2,
     "liveEventTypes": 5,
-    "converterIpcChannels": 23,
+    "converterIpcChannels": 28,
     "uiCallsWithoutRoute": 0,
     "routesNoUiCalls": 14,
     "routesNoUiCallsExternal": 12,
@@ -54,7 +54,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -307,7 +307,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -328,7 +328,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -349,7 +349,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -370,7 +370,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -391,7 +391,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -412,7 +412,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -434,7 +434,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -526,7 +526,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -547,7 +547,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -568,7 +568,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -590,7 +590,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -689,7 +689,7 @@
       "callSites": 3,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -706,7 +706,7 @@
       "callSites": 2,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -723,7 +723,7 @@
       "callSites": 2,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -805,7 +805,7 @@
       "callSites": 4,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -822,7 +822,7 @@
       "callSites": 2,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -839,7 +839,7 @@
       "callSites": 3,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -856,7 +856,7 @@
       "callSites": 2,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -889,7 +889,7 @@
       "callSites": 2,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ],
       "contract": "bytes is the actual size of each database backup, including the footage catalog."
     },
@@ -907,7 +907,7 @@
       "callSites": 2,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -924,7 +924,7 @@
       "callSites": 2,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -948,7 +948,7 @@
       "callSites": 3,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -966,7 +966,7 @@
       "callSites": 3,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -983,7 +983,7 @@
       "callSites": 3,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1052,7 +1052,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ],
       "contract": "Each vehicle summary includes its cleanup policy revision."
     },
@@ -1171,7 +1171,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1192,7 +1192,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1213,7 +1213,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1234,7 +1234,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1255,7 +1255,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1276,7 +1276,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1297,7 +1297,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1318,7 +1318,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1339,7 +1339,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1360,7 +1360,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1381,7 +1381,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1402,7 +1402,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1423,7 +1423,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1444,7 +1444,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1465,7 +1465,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1486,7 +1486,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1507,7 +1507,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1570,7 +1570,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1846,7 +1846,7 @@
       "callSites": 4,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1927,7 +1927,7 @@
       "callSites": 2,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -1944,7 +1944,7 @@
       "callSites": 2,
       "calledFrom": [
         "built-in",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -2518,7 +2518,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -2595,7 +2595,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -2672,7 +2672,7 @@
       "source": "server/index.js:3668",
       "callSites": 1,
       "calledFrom": [
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -2695,7 +2695,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ],
       "contract": "Each item includes held, locations, binDays and scheduled. File entries expose location, optional conflict, claimRel, restoreTo and copyTo paths, and proofPending while an unstable-inode member awaits its landed SHA-256."
     },
@@ -2717,7 +2717,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ],
       "contract": "Restore puts verified bin members back in Footage, including a split or interrupted trash item, using its journal without a prior scan. Optional alternate requests new subfolders for conflicting names. The response reports restored, paths, remaining, conflicts, missing, failed, accessErrors, alternateAvailable and copies. A verified alternate copy can leave its original held."
     },
@@ -2781,7 +2781,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ],
       "contract": "The policy includes revision and the separately stored lastResult. Preview includes permanentDeletes, the currently eligible count."
     },
@@ -2802,7 +2802,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ],
       "contract": "Saving increments revision. Changing the rule cannot be undone by a concurrent run saving its result."
     },
@@ -2823,7 +2823,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ],
       "contract": "Pass the confirmed policy in expect, including revision. lastResult includes blocked, partial, overLimitBytes, failedDeletes and logical bytes removed when applicable."
     },
@@ -2849,7 +2849,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -2870,7 +2870,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -2891,7 +2891,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six",
+        "sentry",
         "studio"
       ]
     },
@@ -2915,7 +2915,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -2939,7 +2939,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -2963,7 +2963,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -2984,7 +2984,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -3004,7 +3004,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -3025,7 +3025,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -3046,7 +3046,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -3067,7 +3067,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -3112,7 +3112,7 @@
       "kind": "router",
       "response": "json",
       "query": [],
-      "source": "lean/src/ops/routes.rs:Ops::handle",
+      "source": "lean/src/core/changelog.rs:get",
       "callSites": 1,
       "calledFrom": [
         "aurora",
@@ -3120,13 +3120,14 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six",
+        "sentry",
         "studio"
       ],
       "responseBody": {
-        "build": "Running image build number, or null for a source build",
-        "versions": "Installed releases, newest first, excluding unreleased entries",
-        "newer": "Published entries after build through the newest image reported by Updates, or [] if unavailable"
+        "current": "Installed image build or null",
+        "seen": "Last build seen by this account or null",
+        "unseen": "Build numbers to show this account",
+        "builds": "Newest first, with build, date, title and changes of type and text"
       }
     },
     {
@@ -3147,7 +3148,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -3168,7 +3169,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -3189,7 +3190,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -3205,7 +3206,7 @@
       "source": "lean/src/wire/converter_preview.rs:image",
       "callSites": 1,
       "calledFrom": [
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -3391,7 +3392,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -3415,7 +3416,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -3439,7 +3440,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six",
+        "sentry",
         "studio"
       ]
     },
@@ -3481,7 +3482,7 @@
         "daylight",
         "flux",
         "horizon",
-        "sentry-six"
+        "sentry"
       ]
     },
     {
@@ -3714,6 +3715,113 @@
       "note": "HTTPS only; :id is 32 hex characters",
       "callSites": 0,
       "calledFrom": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/changelog/seen",
+      "area": "Other (settings, interface, updates, snapshots, dashboards)",
+      "auth": "session",
+      "access": "signed-in",
+      "confirmPassword": false,
+      "kind": "router",
+      "response": "json",
+      "query": [],
+      "source": "lean/src/core/changelog.rs:seen",
+      "callSites": 1,
+      "calledFrom": [
+        "aurora",
+        "built-in",
+        "daylight",
+        "flux",
+        "horizon",
+        "sentry"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/mqtt",
+      "area": "Other (settings, interface, updates, snapshots, dashboards)",
+      "auth": "session",
+      "access": "admin",
+      "confirmPassword": false,
+      "kind": "router",
+      "response": "json",
+      "query": [],
+      "source": "lean/src/wire/mod.rs",
+      "callSites": 1,
+      "calledFrom": [
+        "aurora",
+        "built-in",
+        "daylight",
+        "flux",
+        "horizon",
+        "sentry"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/mqtt",
+      "area": "Other (settings, interface, updates, snapshots, dashboards)",
+      "auth": "session",
+      "access": "admin",
+      "confirmPassword": false,
+      "kind": "router",
+      "response": "json",
+      "query": [],
+      "source": "lean/src/wire/mod.rs",
+      "callSites": 1,
+      "calledFrom": [
+        "aurora",
+        "built-in",
+        "daylight",
+        "flux",
+        "horizon",
+        "sentry"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/vehicles/:id/policy/preview",
+      "area": "Cleanup (policies and Move to trash)",
+      "auth": "session",
+      "access": "admin",
+      "confirmPassword": false,
+      "kind": "router",
+      "response": "json",
+      "query": [],
+      "source": "lean/src/footage/routes.rs",
+      "callSites": 1,
+      "calledFrom": [
+        "aurora",
+        "built-in",
+        "daylight",
+        "flux",
+        "horizon",
+        "sentry"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/vehicles/:id/hours",
+      "area": "Footage and catalog",
+      "auth": "session",
+      "access": "signed-in",
+      "confirmPassword": false,
+      "kind": "router",
+      "response": "json",
+      "query": [
+        "date"
+      ],
+      "source": "lean/src/wire/viewer.rs",
+      "callSites": 1,
+      "calledFrom": [
+        "aurora",
+        "built-in",
+        "daylight",
+        "flux",
+        "horizon",
+        "sentry"
+      ]
     }
   ],
   "converterIpcChannels": [
@@ -3888,7 +3996,7 @@
           "examples/ui-packs/daylight/web/dl/app.js",
           "examples/ui-packs/flux/web/flux/main.js",
           "examples/ui-packs/horizon/web/hz/main.js",
-          "examples/ui-packs/sentry-six/web/s6/main.js",
+          "examples/ui-packs/sentry/web/s6/main.js",
           "web/app.js"
         ],
         "inventory": [
@@ -3900,7 +4008,7 @@
           "examples/ui-packs/flux/web/flux/pages/footage.js",
           "examples/ui-packs/flux/web/flux/pages/overview.js",
           "examples/ui-packs/horizon/web/hz/main.js",
-          "examples/ui-packs/sentry-six/web/s6/main.js",
+          "examples/ui-packs/sentry/web/s6/main.js",
           "web/app.js"
         ],
         "jobs": [
@@ -3918,7 +4026,7 @@
           "examples/ui-packs/flux/web/flux/main.js",
           "examples/ui-packs/flux/web/flux/pages/overview.js",
           "examples/ui-packs/horizon/web/hz/main.js",
-          "examples/ui-packs/sentry-six/web/s6/main.js",
+          "examples/ui-packs/sentry/web/s6/main.js",
           "web/app.js"
         ],
         "vehicles": [
@@ -3929,7 +4037,7 @@
           "examples/ui-packs/flux/web/flux/main.js",
           "examples/ui-packs/flux/web/flux/pages/overview.js",
           "examples/ui-packs/horizon/web/hz/main.js",
-          "examples/ui-packs/sentry-six/web/s6/main.js",
+          "examples/ui-packs/sentry/web/s6/main.js",
           "web/app.js",
           "web/nerd.js"
         ]
@@ -7493,7 +7601,7 @@
       "method": "GET",
       "path": "/api/converter/events",
       "raw": "/api/converter/events?client=${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/convert.js:246",
+      "source": "examples/ui-packs/sentry/web/s6/convert.js:246",
       "how": "EventSource",
       "route": "GET /api/converter/events"
     },
@@ -7501,7 +7609,7 @@
       "method": "POST",
       "path": "/api/auth/confirm",
       "raw": "/api/auth/confirm",
-      "source": "examples/ui-packs/sentry-six/web/s6/core.js:114",
+      "source": "examples/ui-packs/sentry/web/s6/core.js:114",
       "how": "api({ body })",
       "route": "POST /api/auth/confirm"
     },
@@ -7509,7 +7617,7 @@
       "method": "POST",
       "path": "/api/converter/invoke/{…}",
       "raw": "/api/converter/invoke/${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/core.js:173",
+      "source": "examples/ui-packs/sentry/web/s6/core.js:173",
       "how": "api({ method })",
       "route": "POST /api/converter/invoke/:name"
     },
@@ -7517,7 +7625,7 @@
       "method": "?",
       "path": "/api/converter/invoke/{…}",
       "raw": "/api/converter/invoke/${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/core.js:260",
+      "source": "examples/ui-packs/sentry/web/s6/core.js:260",
       "how": "request()",
       "route": "POST /api/converter/invoke/:name",
       "methodGuess": [
@@ -7528,7 +7636,7 @@
       "method": "GET",
       "path": "/api/vehicles",
       "raw": "/api/vehicles",
-      "source": "examples/ui-packs/sentry-six/web/s6/main.js:192",
+      "source": "examples/ui-packs/sentry/web/s6/main.js:192",
       "how": "api",
       "route": "GET /api/vehicles"
     },
@@ -7536,7 +7644,7 @@
       "method": "GET",
       "path": "/api/notifications",
       "raw": "/api/notifications?open=1",
-      "source": "examples/ui-packs/sentry-six/web/s6/main.js:193",
+      "source": "examples/ui-packs/sentry/web/s6/main.js:193",
       "how": "api",
       "route": "GET /api/notifications"
     },
@@ -7544,7 +7652,7 @@
       "method": "GET",
       "path": "/api/settings",
       "raw": "/api/settings",
-      "source": "examples/ui-packs/sentry-six/web/s6/main.js:194",
+      "source": "examples/ui-packs/sentry/web/s6/main.js:194",
       "how": "api",
       "route": "GET /api/settings"
     },
@@ -7552,7 +7660,7 @@
       "method": "GET",
       "path": "/api/updates",
       "raw": "/api/updates",
-      "source": "examples/ui-packs/sentry-six/web/s6/main.js:236",
+      "source": "examples/ui-packs/sentry/web/s6/main.js:236",
       "how": "api",
       "route": "GET /api/updates"
     },
@@ -7560,7 +7668,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry-six/web/s6/main.js:236",
+      "source": "examples/ui-packs/sentry/web/s6/main.js:236",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7568,7 +7676,7 @@
       "method": "GET",
       "path": "/api/events",
       "raw": "/api/events",
-      "source": "examples/ui-packs/sentry-six/web/s6/main.js:244",
+      "source": "examples/ui-packs/sentry/web/s6/main.js:244",
       "how": "EventSource",
       "route": "GET /api/events"
     },
@@ -7576,7 +7684,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/activity.js:10",
+      "source": "examples/ui-packs/sentry/web/s6/pages/activity.js:10",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7584,7 +7692,7 @@
       "method": "POST",
       "path": "/api/jobs/clear",
       "raw": "/api/jobs/clear",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/activity.js:57",
+      "source": "examples/ui-packs/sentry/web/s6/pages/activity.js:57",
       "how": "api({ body })",
       "route": "POST /api/jobs/clear"
     },
@@ -7592,7 +7700,7 @@
       "method": "POST",
       "path": "/api/jobs/clear",
       "raw": "/api/jobs/clear",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/activity.js:69",
+      "source": "examples/ui-packs/sentry/web/s6/pages/activity.js:69",
       "how": "api({ body })",
       "route": "POST /api/jobs/clear"
     },
@@ -7600,7 +7708,7 @@
       "method": "GET",
       "path": "/api/jobs",
       "raw": "/api/jobs${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/activity.js:92",
+      "source": "examples/ui-packs/sentry/web/s6/pages/activity.js:92",
       "how": "api",
       "route": "GET /api/jobs"
     },
@@ -7608,7 +7716,7 @@
       "method": "GET",
       "path": "/api/speeds/status",
       "raw": "/api/speeds/status",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/activity.js:93",
+      "source": "examples/ui-packs/sentry/web/s6/pages/activity.js:93",
       "how": "api",
       "route": "GET /api/speeds/status"
     },
@@ -7616,7 +7724,7 @@
       "method": "GET",
       "path": "/api/stats",
       "raw": "/api/stats",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/activity.js:94",
+      "source": "examples/ui-packs/sentry/web/s6/pages/activity.js:94",
       "how": "api",
       "route": "GET /api/stats"
     },
@@ -7624,7 +7732,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/bin.js:10",
+      "source": "examples/ui-packs/sentry/web/s6/pages/bin.js:10",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7632,7 +7740,7 @@
       "method": "GET",
       "path": "/api/bin",
       "raw": "/api/bin?vehicle=${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/bin.js:31",
+      "source": "examples/ui-packs/sentry/web/s6/pages/bin.js:31",
       "how": "api",
       "route": "GET /api/bin"
     },
@@ -7640,7 +7748,7 @@
       "method": "GET",
       "path": "/api/vehicles/{…}/policy",
       "raw": "/api/vehicles/${…}/policy",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/bin.js:32",
+      "source": "examples/ui-packs/sentry/web/s6/pages/bin.js:32",
       "how": "api",
       "route": "GET /api/vehicles/:id/policy"
     },
@@ -7648,7 +7756,7 @@
       "method": "POST",
       "path": "/api/bin/{…}/{…}",
       "raw": "/api/bin/${…}/${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/bin.js:72",
+      "source": "examples/ui-packs/sentry/web/s6/pages/bin.js:72",
       "how": "api({ body })",
       "route": "POST /api/bin/:item/restore"
     },
@@ -7656,7 +7764,7 @@
       "method": "GET",
       "path": "/api/bin/{…}/thumbnail",
       "raw": "/api/bin/${…}/thumbnail",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/bin.js:142",
+      "source": "examples/ui-packs/sentry/web/s6/pages/bin.js:142",
       "how": "html link",
       "route": "GET /api/bin/:item/thumbnail"
     },
@@ -7664,7 +7772,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/footage.js:32",
+      "source": "examples/ui-packs/sentry/web/s6/pages/footage.js:32",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7672,7 +7780,7 @@
       "method": "?",
       "path": "/api/vehicles/{…}",
       "raw": "/api/vehicles/${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/footage.js:41",
+      "source": "examples/ui-packs/sentry/web/s6/pages/footage.js:41",
       "how": "value",
       "route": "PUT /api/vehicles/:id",
       "methodGuess": [
@@ -7684,7 +7792,7 @@
       "method": "GET",
       "path": "/api/media",
       "raw": "/api/media?path=${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/footage.js:201",
+      "source": "examples/ui-packs/sentry/web/s6/pages/footage.js:201",
       "how": "html link",
       "route": "GET /api/media"
     },
@@ -7692,7 +7800,7 @@
       "method": "GET",
       "path": "/api/speeds/status",
       "raw": "/api/speeds/status",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/footage.js:388",
+      "source": "examples/ui-packs/sentry/web/s6/pages/footage.js:388",
       "how": "api",
       "route": "GET /api/speeds/status"
     },
@@ -7700,7 +7808,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/health.js:9",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:9",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7708,7 +7816,7 @@
       "method": "GET",
       "path": "/api/vehicles/{…}/integrity",
       "raw": "/api/vehicles/${…}/integrity",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/health.js:31",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:31",
       "how": "api",
       "route": "GET /api/vehicles/:id/integrity"
     },
@@ -7716,7 +7824,7 @@
       "method": "GET",
       "path": "/api/support-bundle",
       "raw": "/api/support-bundle",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/health.js:51",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:51",
       "how": "html link",
       "route": "GET /api/support-bundle"
     },
@@ -7724,7 +7832,7 @@
       "method": "POST",
       "path": "/api/vehicles/{…}/integrity",
       "raw": "/api/vehicles/${…}/integrity",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/health.js:61",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:61",
       "how": "api({ method })",
       "route": "POST /api/vehicles/:id/integrity"
     },
@@ -7732,7 +7840,7 @@
       "method": "GET",
       "path": "/api/support-bundle",
       "raw": "/api/support-bundle",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/health.js:73",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:73",
       "how": "html link",
       "route": "GET /api/support-bundle"
     },
@@ -7740,7 +7848,7 @@
       "method": "GET",
       "path": "/api/logs/search",
       "raw": "/api/logs/search?${…}&download=1",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/health.js:83",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:83",
       "how": "link",
       "route": "GET /api/logs/search"
     },
@@ -7748,7 +7856,7 @@
       "method": "GET",
       "path": "/api/logs/search",
       "raw": "/api/logs/search?${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/health.js:84",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:84",
       "how": "api",
       "route": "GET /api/logs/search"
     },
@@ -7756,7 +7864,7 @@
       "method": "GET",
       "path": "/api/snapshots",
       "raw": "/api/snapshots",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/health.js:117",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:117",
       "how": "api",
       "route": "GET /api/snapshots"
     },
@@ -7764,7 +7872,7 @@
       "method": "POST",
       "path": "/api/snapshots",
       "raw": "/api/snapshots",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/health.js:133",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:133",
       "how": "api({ method })",
       "route": "POST /api/snapshots"
     },
@@ -7772,7 +7880,7 @@
       "method": "POST",
       "path": "/api/snapshots/{…}/restore",
       "raw": "/api/snapshots/${…}/restore",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/health.js:146",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:146",
       "how": "api({ method })",
       "route": "POST /api/snapshots/:name/restore"
     },
@@ -7780,7 +7888,7 @@
       "method": "?",
       "path": "/api/health/run",
       "raw": "/api/health/run",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/health.js:158",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:158",
       "how": "api(url, a ? opts : opts)",
       "route": "POST /api/health/run",
       "methodGuess": [
@@ -7791,7 +7899,7 @@
       "method": "?",
       "path": "/api/health",
       "raw": "/api/health",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/health.js:158",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:158",
       "how": "api(url, a ? opts : opts)",
       "route": "GET /api/health",
       "methodGuess": [
@@ -7802,7 +7910,7 @@
       "method": "GET",
       "path": "/api/notifications",
       "raw": "/api/notifications",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/notifications.js:12",
+      "source": "examples/ui-packs/sentry/web/s6/pages/notifications.js:12",
       "how": "api",
       "route": "GET /api/notifications"
     },
@@ -7810,7 +7918,7 @@
       "method": "POST",
       "path": "/api/notifications/read",
       "raw": "/api/notifications/read",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/notifications.js:24",
+      "source": "examples/ui-packs/sentry/web/s6/pages/notifications.js:24",
       "how": "api({ body })",
       "route": "POST /api/notifications/read"
     },
@@ -7818,7 +7926,7 @@
       "method": "POST",
       "path": "/api/notifications/{…}/dismiss",
       "raw": "/api/notifications/${…}/dismiss",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/notifications.js:29",
+      "source": "examples/ui-packs/sentry/web/s6/pages/notifications.js:29",
       "how": "api({ body })",
       "route": "POST /api/notifications/:id/dismiss"
     },
@@ -7826,7 +7934,7 @@
       "method": "GET",
       "path": "/api/vehicles/{…}/days",
       "raw": "/api/vehicles/${…}/days?limit=40",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/overview.js:29",
+      "source": "examples/ui-packs/sentry/web/s6/pages/overview.js:29",
       "how": "api",
       "route": "GET /api/vehicles/:id/days"
     },
@@ -7834,7 +7942,7 @@
       "method": "GET",
       "path": "/api/health",
       "raw": "/api/health",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/overview.js:30",
+      "source": "examples/ui-packs/sentry/web/s6/pages/overview.js:30",
       "how": "api",
       "route": "GET /api/health"
     },
@@ -7842,7 +7950,7 @@
       "method": "GET",
       "path": "/api/jobs",
       "raw": "/api/jobs",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/overview.js:31",
+      "source": "examples/ui-packs/sentry/web/s6/pages/overview.js:31",
       "how": "api",
       "route": "GET /api/jobs"
     },
@@ -7850,7 +7958,7 @@
       "method": "GET",
       "path": "/api/vehicles/{…}/recordings/{…}/thumbnail",
       "raw": "/api/vehicles/${…}/recordings/${…}/thumbnail",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/overview.js:57",
+      "source": "examples/ui-packs/sentry/web/s6/pages/overview.js:57",
       "how": "html link",
       "route": "GET /api/vehicles/:id/recordings/:rid/thumbnail"
     },
@@ -7858,7 +7966,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/server.js:6",
+      "source": "examples/ui-packs/sentry/web/s6/pages/server.js:6",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7866,7 +7974,7 @@
       "method": "GET",
       "path": "/api/stats/export.csv",
       "raw": "/api/stats/export.csv?range=${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/server.js:38",
+      "source": "examples/ui-packs/sentry/web/s6/pages/server.js:38",
       "how": "link",
       "route": "GET /api/stats/export.csv"
     },
@@ -7874,7 +7982,7 @@
       "method": "GET",
       "path": "/api/stats",
       "raw": "/api/stats",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/server.js:49",
+      "source": "examples/ui-packs/sentry/web/s6/pages/server.js:49",
       "how": "api",
       "route": "GET /api/stats"
     },
@@ -7882,7 +7990,7 @@
       "method": "GET",
       "path": "/api/stats/history",
       "raw": "/api/stats/history?range=24h",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/server.js:50",
+      "source": "examples/ui-packs/sentry/web/s6/pages/server.js:50",
       "how": "api",
       "route": "GET /api/stats/history"
     },
@@ -7890,7 +7998,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:41",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:41",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7898,7 +8006,7 @@
       "method": "?",
       "path": "/api/updates",
       "raw": "/api/updates",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:48",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:48",
       "how": "value",
       "route": "GET /api/updates",
       "methodGuess": [
@@ -7909,7 +8017,7 @@
       "method": "?",
       "path": "/api/security",
       "raw": "/api/security",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:49",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:49",
       "how": "value",
       "route": "GET /api/security",
       "methodGuess": [
@@ -7920,7 +8028,7 @@
       "method": "?",
       "path": "/api/system",
       "raw": "/api/system",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:50",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:50",
       "how": "value",
       "route": "GET /api/system",
       "methodGuess": [
@@ -7931,7 +8039,7 @@
       "method": "?",
       "path": "/api/settings",
       "raw": "/api/settings",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:51",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:51",
       "how": "value",
       "route": "GET /api/settings",
       "methodGuess": [
@@ -7942,7 +8050,7 @@
       "method": "?",
       "path": "/api/system",
       "raw": "/api/system",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:51",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:51",
       "how": "value",
       "route": "GET /api/system",
       "methodGuess": [
@@ -7953,7 +8061,7 @@
       "method": "?",
       "path": "/api/settings",
       "raw": "/api/settings",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:52",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:52",
       "how": "value",
       "route": "GET /api/settings",
       "methodGuess": [
@@ -7964,7 +8072,7 @@
       "method": "?",
       "path": "/api/ui-packs",
       "raw": "/api/ui-packs",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:52",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:52",
       "how": "value",
       "route": "GET /api/ui-packs",
       "methodGuess": [
@@ -7975,7 +8083,7 @@
       "method": "?",
       "path": "/api/notification-rules",
       "raw": "/api/notification-rules",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:53",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:53",
       "how": "value",
       "route": "GET /api/notification-rules",
       "methodGuess": [
@@ -7987,7 +8095,7 @@
       "method": "?",
       "path": "/api/settings",
       "raw": "/api/settings",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:70",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:70",
       "how": "value",
       "route": "GET /api/settings",
       "methodGuess": [
@@ -7998,7 +8106,7 @@
       "method": "?",
       "path": "/api/updates",
       "raw": "/api/updates",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:71",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:71",
       "how": "value",
       "route": "GET /api/updates",
       "methodGuess": [
@@ -8009,7 +8117,7 @@
       "method": "?",
       "path": "/api/system",
       "raw": "/api/system",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:72",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:72",
       "how": "value",
       "route": "GET /api/system",
       "methodGuess": [
@@ -8020,7 +8128,7 @@
       "method": "?",
       "path": "/api/security",
       "raw": "/api/security",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:73",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:73",
       "how": "value",
       "route": "GET /api/security",
       "methodGuess": [
@@ -8031,7 +8139,7 @@
       "method": "?",
       "path": "/api/ui-packs",
       "raw": "/api/ui-packs",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:74",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:74",
       "how": "value",
       "route": "GET /api/ui-packs",
       "methodGuess": [
@@ -8042,7 +8150,7 @@
       "method": "?",
       "path": "/api/notification-rules",
       "raw": "/api/notification-rules",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:75",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:75",
       "how": "value",
       "route": "GET /api/notification-rules",
       "methodGuess": [
@@ -8054,7 +8162,7 @@
       "method": "?",
       "path": "/api/system",
       "raw": "/api/system",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:76",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:76",
       "how": "value",
       "route": "GET /api/system",
       "methodGuess": [
@@ -8065,7 +8173,7 @@
       "method": "?",
       "path": "/api/places",
       "raw": "/api/places",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:87",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:87",
       "how": "value",
       "route": "GET /api/places",
       "methodGuess": [
@@ -8077,7 +8185,7 @@
       "method": "?",
       "path": "/api/vehicles/{…}/policy",
       "raw": "/api/vehicles/${…}/policy",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:91",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:91",
       "how": "value",
       "route": "GET /api/vehicles/:id/policy",
       "methodGuess": [
@@ -8089,7 +8197,7 @@
       "method": "?",
       "path": "/api/vehicles",
       "raw": "/api/vehicles",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:96",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:96",
       "how": "value",
       "route": "GET /api/vehicles",
       "methodGuess": [
@@ -8101,7 +8209,7 @@
       "method": "?",
       "path": "/api/notification-rules",
       "raw": "/api/notification-rules",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:98",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:98",
       "how": "value",
       "route": "GET /api/notification-rules",
       "methodGuess": [
@@ -8113,7 +8221,7 @@
       "method": "?",
       "path": "/api/nodes",
       "raw": "/api/nodes",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:101",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:101",
       "how": "value",
       "route": "GET /api/nodes",
       "methodGuess": [
@@ -8125,7 +8233,7 @@
       "method": "?",
       "path": "/api/updates",
       "raw": "/api/updates",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:103",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:103",
       "how": "value",
       "route": "GET /api/updates",
       "methodGuess": [
@@ -8136,7 +8244,7 @@
       "method": "?",
       "path": "/api/security",
       "raw": "/api/security",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:113",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:113",
       "how": "value",
       "route": "GET /api/security",
       "methodGuess": [
@@ -8147,7 +8255,7 @@
       "method": "?",
       "path": "/api/system",
       "raw": "/api/system",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:114",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:114",
       "how": "value",
       "route": "GET /api/system",
       "methodGuess": [
@@ -8158,7 +8266,7 @@
       "method": "?",
       "path": "/api/settings",
       "raw": "/api/settings",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:116",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:116",
       "how": "value",
       "route": "GET /api/settings",
       "methodGuess": [
@@ -8169,7 +8277,7 @@
       "method": "?",
       "path": "/api/metrics/settings",
       "raw": "/api/metrics/settings",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:124",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:124",
       "how": "value",
       "route": "GET /api/metrics/settings",
       "methodGuess": [
@@ -8180,7 +8288,7 @@
       "method": "?",
       "path": "/api/reports",
       "raw": "/api/reports",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:125",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:125",
       "how": "value",
       "route": "GET /api/reports",
       "methodGuess": [
@@ -8191,7 +8299,7 @@
       "method": "POST",
       "path": "/api/auth/logout",
       "raw": "/api/auth/logout",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:156",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:156",
       "how": "api({ method })",
       "route": "POST /api/auth/logout"
     },
@@ -8199,7 +8307,7 @@
       "method": "PUT",
       "path": "/api/notification-rules",
       "raw": "/api/notification-rules",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:279",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:279",
       "how": "api({ method })",
       "route": "PUT /api/notification-rules"
     },
@@ -8207,7 +8315,7 @@
       "method": "GET",
       "path": "/api/metrics/settings",
       "raw": "/api/metrics/settings",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:298",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:298",
       "how": "api",
       "route": "GET /api/metrics/settings"
     },
@@ -8215,7 +8323,7 @@
       "method": "POST",
       "path": "/api/metrics/enable",
       "raw": "/api/metrics/enable",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:311",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:311",
       "how": "api({ method })",
       "route": "POST /api/metrics/enable"
     },
@@ -8223,7 +8331,7 @@
       "method": "POST",
       "path": "/api/metrics/disable",
       "raw": "/api/metrics/disable",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:316",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:316",
       "how": "api({ method })",
       "route": "POST /api/metrics/disable"
     },
@@ -8231,7 +8339,7 @@
       "method": "GET",
       "path": "/api/ui-packs/original.zip",
       "raw": "/api/ui-packs/original.zip",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:323",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:323",
       "how": "html link",
       "route": "GET /api/ui-packs/original.zip"
     },
@@ -8239,7 +8347,7 @@
       "method": "PUT",
       "path": "/api/ui-packs/active",
       "raw": "/api/ui-packs/active",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:326",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:326",
       "how": "api({ method })",
       "route": "PUT /api/ui-packs/active"
     },
@@ -8247,7 +8355,7 @@
       "method": "PUT",
       "path": "/api/settings/appearance",
       "raw": "/api/settings/appearance",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:340",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:340",
       "how": "api({ method })",
       "route": "PUT /api/settings/appearance"
     },
@@ -8255,7 +8363,7 @@
       "method": "PUT",
       "path": "/api/settings/appearance",
       "raw": "/api/settings/appearance",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:347",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:347",
       "how": "api({ method })",
       "route": "PUT /api/settings/appearance"
     },
@@ -8263,7 +8371,7 @@
       "method": "DELETE",
       "path": "/api/ui-packs/{…}",
       "raw": "/api/ui-packs/${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:370",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:370",
       "how": "api({ method })",
       "route": "DELETE /api/ui-packs/:id"
     },
@@ -8271,7 +8379,7 @@
       "method": "POST",
       "path": "/api/ui-packs/upload",
       "raw": "/api/ui-packs/upload",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings.js:381",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:381",
       "how": "fetch({ method })",
       "route": "POST /api/ui-packs/upload"
     },
@@ -8279,7 +8387,7 @@
       "method": "GET",
       "path": "/api/vehicles/{…}/policy",
       "raw": "/api/vehicles/${…}/policy",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/cleanup.js:14",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/cleanup.js:14",
       "how": "api",
       "route": "GET /api/vehicles/:id/policy"
     },
@@ -8287,7 +8395,7 @@
       "method": "PUT",
       "path": "/api/vehicles/{…}/policy",
       "raw": "/api/vehicles/${…}/policy",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/cleanup.js:47",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/cleanup.js:47",
       "how": "api({ method })",
       "route": "PUT /api/vehicles/:id/policy"
     },
@@ -8295,7 +8403,7 @@
       "method": "PUT",
       "path": "/api/vehicles/{…}/policy",
       "raw": "/api/vehicles/${…}/policy",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/cleanup.js:62",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/cleanup.js:62",
       "how": "api({ method })",
       "route": "PUT /api/vehicles/:id/policy"
     },
@@ -8303,7 +8411,7 @@
       "method": "GET",
       "path": "/api/vehicles/{…}/policy",
       "raw": "/api/vehicles/${…}/policy",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/cleanup.js:66",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/cleanup.js:66",
       "how": "api",
       "route": "GET /api/vehicles/:id/policy"
     },
@@ -8311,7 +8419,7 @@
       "method": "POST",
       "path": "/api/vehicles/{…}/policy/run",
       "raw": "/api/vehicles/${…}/policy/run",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/cleanup.js:79",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/cleanup.js:79",
       "how": "api({ body })",
       "route": "POST /api/vehicles/:id/policy/run"
     },
@@ -8319,7 +8427,7 @@
       "method": "GET",
       "path": "/api/vehicles",
       "raw": "/api/vehicles",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/forms.js:11",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/forms.js:11",
       "how": "api",
       "route": "GET /api/vehicles"
     },
@@ -8327,7 +8435,7 @@
       "method": "PUT",
       "path": "/api/settings/power",
       "raw": "/api/settings/power",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/forms.js:129",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/forms.js:129",
       "how": "api({ method })",
       "route": "PUT /api/settings/power"
     },
@@ -8335,7 +8443,7 @@
       "method": "GET",
       "path": "/api/security/ca.crt",
       "raw": "/api/security/ca.crt",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/forms.js:205",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/forms.js:205",
       "how": "html link",
       "route": "GET /api/security/ca.crt"
     },
@@ -8343,7 +8451,7 @@
       "method": "PUT",
       "path": "/api/security/hostnames",
       "raw": "/api/security/hostnames",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/forms.js:223",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/forms.js:223",
       "how": "api({ method })",
       "route": "PUT /api/security/hostnames"
     },
@@ -8351,7 +8459,7 @@
       "method": "POST",
       "path": "/api/vehicles/test-smb",
       "raw": "/api/vehicles/test-smb",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/forms.js:351",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/forms.js:351",
       "how": "api({ body })",
       "route": "POST /api/vehicles/test-smb"
     },
@@ -8359,7 +8467,7 @@
       "method": "POST",
       "path": "/api/vehicles",
       "raw": "/api/vehicles",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/forms.js:424",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/forms.js:424",
       "how": "api({ body })",
       "route": "POST /api/vehicles"
     },
@@ -8367,7 +8475,7 @@
       "method": "PUT",
       "path": "/api/vehicles/{…}",
       "raw": "/api/vehicles/${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/forms.js:425",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/forms.js:425",
       "how": "api({ method })",
       "route": "PUT /api/vehicles/:id"
     },
@@ -8375,7 +8483,7 @@
       "method": "DELETE",
       "path": "/api/vehicles/{…}/saved",
       "raw": "/api/vehicles/${…}/saved",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/forms.js:449",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/forms.js:449",
       "how": "api({ method })",
       "route": "DELETE /api/vehicles/:id/saved"
     },
@@ -8383,7 +8491,7 @@
       "method": "DELETE",
       "path": "/api/vehicles/{…}",
       "raw": "/api/vehicles/${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/forms.js:469",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/forms.js:469",
       "how": "api({ method })",
       "route": "DELETE /api/vehicles/:id"
     },
@@ -8391,7 +8499,7 @@
       "method": "POST",
       "path": "/api/updates/check",
       "raw": "/api/updates/check",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/forms.js:482",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/forms.js:482",
       "how": "api({ body })",
       "route": "POST /api/updates/check"
     },
@@ -8399,7 +8507,7 @@
       "method": "POST",
       "path": "/api/auth/password",
       "raw": "/api/auth/password",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/forms.js:499",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/forms.js:499",
       "how": "api({ body })",
       "route": "POST /api/auth/password"
     },
@@ -8407,7 +8515,7 @@
       "method": "GET",
       "path": "/api/nodes",
       "raw": "/api/nodes",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:12",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:12",
       "how": "api",
       "route": "GET /api/nodes"
     },
@@ -8415,7 +8523,7 @@
       "method": "GET",
       "path": "/api/vehicles",
       "raw": "/api/vehicles",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:13",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:13",
       "how": "api",
       "route": "GET /api/vehicles"
     },
@@ -8423,7 +8531,7 @@
       "method": "GET",
       "path": "/api/nodes/{…}/benchmark",
       "raw": "/api/nodes/${…}/benchmark",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:19",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:19",
       "how": "api",
       "route": "GET /api/nodes/:id/benchmark"
     },
@@ -8431,7 +8539,7 @@
       "method": "POST",
       "path": "/api/nodes",
       "raw": "/api/nodes",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:165",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:165",
       "how": "api({ body })",
       "route": "POST /api/nodes"
     },
@@ -8439,7 +8547,7 @@
       "method": "POST",
       "path": "/api/nodes/{…}/benchmark",
       "raw": "/api/nodes/${…}/benchmark",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:179",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:179",
       "how": "api({ body })",
       "route": "POST /api/nodes/:id/benchmark"
     },
@@ -8447,7 +8555,7 @@
       "method": "DELETE",
       "path": "/api/nodes/{…}/benchmark",
       "raw": "/api/nodes/${…}/benchmark",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:190",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:190",
       "how": "api({ method })",
       "route": "DELETE /api/nodes/:id/benchmark"
     },
@@ -8455,7 +8563,7 @@
       "method": "POST",
       "path": "/api/nodes/{…}/slots",
       "raw": "/api/nodes/${…}/slots",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:202",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:202",
       "how": "api({ body })",
       "route": "POST /api/nodes/:id/slots"
     },
@@ -8463,7 +8571,7 @@
       "method": "PUT",
       "path": "/api/nodes/{…}",
       "raw": "/api/nodes/${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:273",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:273",
       "how": "api({ method })",
       "route": "PUT /api/nodes/:id"
     },
@@ -8471,7 +8579,7 @@
       "method": "PUT",
       "path": "/api/nodes/{…}",
       "raw": "/api/nodes/${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:290",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:290",
       "how": "api({ method })",
       "route": "PUT /api/nodes/:id"
     },
@@ -8479,7 +8587,7 @@
       "method": "PUT",
       "path": "/api/nodes/{…}",
       "raw": "/api/nodes/${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:337",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:337",
       "how": "api({ method })",
       "route": "PUT /api/nodes/:id"
     },
@@ -8487,7 +8595,7 @@
       "method": "DELETE",
       "path": "/api/nodes/{…}",
       "raw": "/api/nodes/${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:355",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:355",
       "how": "api({ method })",
       "route": "DELETE /api/nodes/:id"
     },
@@ -8495,7 +8603,7 @@
       "method": "POST",
       "path": "/api/nodes/worker",
       "raw": "/api/nodes/worker",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:364",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:364",
       "how": "api({ body })",
       "route": "POST /api/nodes/worker"
     },
@@ -8503,7 +8611,7 @@
       "method": "POST",
       "path": "/api/nodes/worker/pair",
       "raw": "/api/nodes/worker/pair",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:376",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:376",
       "how": "api({ body })",
       "route": "POST /api/nodes/worker/pair"
     },
@@ -8511,7 +8619,7 @@
       "method": "DELETE",
       "path": "/api/nodes/worker/pair",
       "raw": "/api/nodes/worker/pair",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:384",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:384",
       "how": "api({ method })",
       "route": "DELETE /api/nodes/worker/pair"
     },
@@ -8519,7 +8627,7 @@
       "method": "DELETE",
       "path": "/api/nodes/worker/mains/{…}",
       "raw": "/api/nodes/worker/mains/${…}",
-      "source": "examples/ui-packs/sentry-six/web/s6/pages/settings/helpers.js:399",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/helpers.js:399",
       "how": "api({ method })",
       "route": "DELETE /api/nodes/worker/mains/:id"
     },
@@ -10518,6 +10626,46 @@
       "source": "web/changelog.js:readChangelog",
       "how": "fetch",
       "route": "GET /api/changelog"
+    },
+    {
+      "method": "POST",
+      "path": "/api/changelog/seen",
+      "raw": "/api/changelog/seen",
+      "source": "web/changelog.js",
+      "how": "api",
+      "route": "POST /api/changelog/seen"
+    },
+    {
+      "method": "GET",
+      "path": "/api/mqtt",
+      "raw": "/api/mqtt",
+      "source": "web/mqttSettings.js",
+      "how": "api",
+      "route": "GET /api/mqtt"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/mqtt",
+      "raw": "/api/mqtt",
+      "source": "web/mqttSettings.js",
+      "how": "api",
+      "route": "PUT /api/mqtt"
+    },
+    {
+      "method": "POST",
+      "path": "/api/vehicles/:id/policy/preview",
+      "raw": "/api/vehicles/:id/policy/preview",
+      "source": "web/app.js",
+      "how": "api",
+      "route": "POST /api/vehicles/:id/policy/preview"
+    },
+    {
+      "method": "GET",
+      "path": "/api/vehicles/:id/hours",
+      "raw": "/api/vehicles/:id/hours",
+      "source": "web/dayHours.js",
+      "how": "api",
+      "route": "GET /api/vehicles/:id/hours"
     }
   ],
   "mismatches": {

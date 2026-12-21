@@ -6,7 +6,7 @@ the pages answer. **Phase 0** measures the stock image (build 143) so there
 is something to compare with; **Phase 3** measures a new image the same way
 and puts the two side by side.
 
-Everything runs in the one Sentry Six Manager container being measured.
+Everything runs in the one Sentry Manager container being measured.
 The scripts read it from the outside (`docker stats`, `docker exec` with
 `sh` and `cat` over `/proc` and the container's cgroup files) and through
 its normal web API over HTTPS. Nothing is sent anywhere else.
@@ -30,7 +30,7 @@ its normal web API over HTTPS. Nothing is sent anywhere else.
    - when the data folder is not new or empty, or when it is inside the
      archive (or the other way round),
    - when port 9100 or 10100 (or the ones given) is in use, the container
-     name exists, or another Sentry Six Manager container runs (it would
+     name exists, or another Sentry Manager container runs (it would
      share CPU, disk and page cache; `--allow-other` overrides, and it is
      recorded).
 2. Pulls the image and records its **digest**, image id and
@@ -100,13 +100,13 @@ sudo for `--cache cold`.
 On the Docker host, in a copy of this repository:
 
 ```sh
-IMAGE=ghcr.io/skittles-fivem/sentry-manager@sha256:b366c96f5caac430d2ca83e7abc284c0a9cd5695b794d93279e602bf0124800b
+IMAGE=ghcr.io/sentry-six/sentry-manager@sha256:b366c96f5caac430d2ca83e7abc284c0a9cd5695b794d93279e602bf0124800b
 ARCHIVE=/mnt/tank/tesla      # fill in
 BENCH=/srv/bench             # fill in
 PUID=1000 PGID=1000 TZNAME=UTC   # fill in
 
 # 0. one container at a time: stop the installed app (it reads the same archive)
-docker stop sentry-six-manager
+docker stop sentry-manager
 
 # 1. a dry run: every check that needs no Docker, and the docker command it would run
 tools/bench/run.sh run --name baseline --image "$IMAGE" --archive "$ARCHIVE" \
@@ -130,7 +130,7 @@ tools/bench/run.sh run --name constrained-1g --image "$IMAGE" --archive "$ARCHIV
 node tools/bench/report.js bench-runs/baseline-* bench-runs/constrained-* --out bench-runs/phase0.md
 
 # 6. the installed app back on
-docker start sentry-six-manager
+docker start sentry-manager
 ```
 
 Each run takes as long as the first index plus 30 minutes. A run's data

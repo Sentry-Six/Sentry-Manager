@@ -75,3 +75,24 @@ export function hostVersion(version, prefix = 'version ') {
   if (!version) return '';
   return /^Build \d/.test(String(version)) ? String(version) : `${prefix}${version}`;
 }
+
+/**
+ * Settings > Updates, while a newer build is out: what it brings, read by the
+ * update check from that build's own changelog (`u.latest.notes`, newest
+ * first). An HTML <details> (escaped here), or '' when there is nothing to show.
+ * `cls` names the interface's own classes: { details, list }.
+ */
+export function comingHtml(u, cls = {}) {
+  const notes = u?.updateAvailable && Array.isArray(u?.latest?.notes) ? u.latest.notes.filter((b) => buildNumber(b?.build) && Array.isArray(b.changes) && b.changes.length) : [];
+  if (!notes.length) return '';
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  const label = { new: 'New', improved: 'Improved', fixed: 'Fixed', security: 'Security' };
+  const order = Object.keys(label);
+  const count = notes.reduce((n, b) => n + b.changes.length, 0);
+  const what = notes.length === 1 ? `Build ${buildNumber(notes[0].build)}` : `Builds ${buildNumber(notes[notes.length - 1].build)}–${buildNumber(notes[0].build)}`;
+  const body = notes.map((b) => {
+    const items = [...b.changes].sort((x, y) => order.indexOf(x.type) - order.indexOf(y.type)).map((c) => `<li><b>${esc(label[c.type] || 'Changed')}:</b> ${esc(c.text)}</li>`).join('');
+    return `<p><b>Build ${buildNumber(b.build)}</b>${b.title ? ` · ${esc(b.title)}` : ''}</p><ul${cls.list ? ` class="${esc(cls.list)}"` : ''}>${items}</ul>`;
+  }).join('');
+  return `<details${cls.details ? ` class="${esc(cls.details)}"` : ''} data-coming><summary>What ${what} ${notes.length === 1 ? 'brings' : 'bring'} (${count} change${count === 1 ? '' : 's'})</summary>${body}</details>`;
+}

@@ -1,10 +1,10 @@
-# Sentry Six Manager
+# Sentry Manager
 
 [![Downloads](docs/badges/downloads.svg)](https://github.com/Sentry-Six/Sentry-Manager/pkgs/container/sentry-manager)
 [![Open Collective](https://img.shields.io/badge/Open%20Collective-donate-7FADF2?logo=opencollective&logoColor=white)](https://opencollective.com/sentry-six)
 
 Watch, convert and look after your Tesla's dashcam archive from any browser.
-Sentry Six Manager runs on your NAS or home server in Docker. It brings the
+Sentry Manager runs on your NAS or home server in Docker. It brings the
 [Sentry Studio](https://github.com/ChadR23/Sentry-Six) viewer and converter to
 the web, and adds what an always-on archive needs: vehicles on SMB shares, a
 Recycle Bin, retention policies, jobs and notifications.
@@ -13,7 +13,7 @@ Recycle Bin, retention policies, jobs and notifications.
 
 ![The Viewer: all six cameras of a parked car at a Tesla service center](docs/images/viewer-service-center.png)
 
-*Screenshots come from a real Sentry Six Manager on Unraid. Pictures recorded at home are blurred.*
+*Screenshots come from a real Sentry Manager on Unraid. Pictures recorded at home are blurred.*
 
 - **Viewer.** All six cameras in sync, with the telemetry dashboard (speed,
   gear, Autopilot, blinkers, steering, G-force) and the drive on a map. It
@@ -49,10 +49,10 @@ every command, what you should see after it, and what to do if you don't
 The short version, with Docker and Compose 2.24 or newer:
 
 ```bash
-mkdir sentry-six-manager && cd sentry-six-manager
+mkdir sentry-manager && cd sentry-manager
 curl -fsSLO https://raw.githubusercontent.com/Sentry-Six/Sentry-Manager/main/docker-compose.yml
 docker compose up -d
-docker logs sentry-six-manager
+docker logs sentry-manager
 ```
 
 Open `https://<server>:9000`, continue past the one-time certificate
@@ -93,12 +93,13 @@ in *System → Shell*, then stop and start the app ([TrueNAS](docs/truenas.md#up
 | [Vehicles and SMB shares](docs/vehicles-and-shares.md) | Footage on a share or on the same machine, permissions |
 | [Sentry USB](docs/sentry-usb.md) | The Pi that archives the car's clips: the Sentry USB tab (its storage and version, the car's battery, temperatures and tires, read from the share, no pairing), the files both sides write on the share, and converting without upsetting its checks |
 | [CAN Bridge](docs/can-bridge-api.md) | The car's own data (speed, battery, 12 V system, temperatures…) from a Screenmate One, synced to the footage in the Viewer (its car-data bar is in the Horizon interface only, off until turned on in the Nerd settings) |
+| [Home Assistant](docs/home-assistant.md) | The server and each vehicle in Home Assistant through MQTT: footage, shares, conversions, alerts, updates and the car's data, with the controls you allow |
 | [Phones and tablets](docs/phones-and-tablets.md) | Supported devices |
 | [Updates](docs/updates.md) | Updating, critical updates, how images are built |
 | [Automatic updates](docs/auto-updates.md) | Watchtower, to install new versions for you |
 | [Security](docs/security.md) | HTTPS and the certificate, sign-in, what runs as root |
 | [Privacy](docs/privacy.md) | Everything that leaves your server: what goes out by itself, and what the developers get only if you opt in |
-| [Your own interface](docs/interface-packs.md) | Sentry Six (the main interface, by Chad), the four others that come with the app, and making your own |
+| [Your own interface](docs/interface-packs.md) | Sentry (the main interface, by Chad), the four others that come with the app, and making your own |
 | [Settings](docs/settings.md) | Every `.env` setting |
 | [Development](docs/development.md) | Building and testing |
 
@@ -116,7 +117,7 @@ Sentry Six is built by a small volunteer team. Donations through [Open Collectiv
 
 ## Credits and license
 
-Sentry Six Manager is built on [Sentry Studio](https://github.com/ChadR23/Sentry-Six),
+Sentry Manager is built on [Sentry Studio](https://github.com/ChadR23/Sentry-Six),
 the Sentry Six viewer and converter. [skittles](https://github.com/skittles-fivem)
 turned it into this server app and built much of it before handing it to the
 Sentry Six project. Thank you, skittles.

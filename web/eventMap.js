@@ -26,6 +26,7 @@ const STYLE = `
 .sentry-em li .em-grow{flex:1;min-width:0}
 .sentry-em button.em-btn{all:unset;box-sizing:border-box;cursor:pointer;padding:5px 10px;border-radius:7px;border:1px solid rgba(127,127,127,.45);font-weight:600;font-size:13px;white-space:nowrap}
 .sentry-em button.em-btn:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+.sentry-em [data-older][hidden]{display:none}
 .sentry-em .em-tag{font-size:11px;font-weight:700;padding:1px 7px;border-radius:999px;background:rgba(255,211,74,.22);white-space:nowrap}
 .sentry-em button.em-btn[aria-pressed="true"]{background:rgba(127,127,127,.25)}
 .sentry-em input{padding:5px 8px;border-radius:7px;border:1px solid rgba(127,127,127,.45);background:transparent;color:inherit;font:inherit;min-width:0}
@@ -48,7 +49,7 @@ export function createEventMapPage(el, { vehicleId, vehicleName = '', openEvent 
     document.head.appendChild(style);
   }
   el.innerHTML = `<div class="sentry-em">
-    <div class="em-row"><span class="em-muted" data-sum>Loading the events…</span>
+    <div class="em-row"><span class="em-muted" data-sum>Loading the events…</span><button type="button" class="em-btn" data-older hidden>Show older</button>
       <span class="em-key"><i style="background:${COLOR.Sentry}"></i>Sentry</span><span class="em-key"><i style="background:${COLOR.Saved}"></i>Saved</span></div>
     <div class="em-row" data-placefilter hidden></div>
     <div class="em-map" data-map></div>
@@ -72,17 +73,29 @@ export function createEventMapPage(el, { vehicleId, vehicleName = '', openEvent 
 
   const when = (ev) => { try { return new Date(`${ev.startKey.slice(0, 10)}T${ev.startKey.slice(11).replace(/-/g, ':')}`).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); } catch { return ev.start || ev.day; } };
   let withoutPosition = 0;
+  let total = 0; // every event of the car, while some are not loaded
+  let older = 0; // how many are not
+  let pages = 1; // the server answers the newest 1,000 first, then older ones a page at a time
   let loads = 0;
   async function loadEvents() {
     if (!vehicleId) { $('[data-sum]').textContent = 'Add a vehicle first.'; return; }
     const mine = ++loads; // a newer load wins
     try {
-      const r = await fetch(`/api/vehicles/${encodeURIComponent(vehicleId)}/event-map`, { credentials: 'same-origin' });
-      const d = await r.json();
-      if (!r.ok) throw new Error(d.error || 'Could not load the events.');
-      if (!alive || mine !== loads) return;
-      allEvents = d.events;
-      withoutPosition = d.withoutPosition;
+      const list = [];
+      let without = 0;
+      let d = { next: '' };
+      for (let i = 0; i < pages && (i === 0 || d.next); i += 1) {
+        const r = await fetch(`/api/vehicles/${encodeURIComponent(vehicleId)}/event-map${d.next ? `?before=${encodeURIComponent(d.next)}` : ''}`, { credentials: 'same-origin' });
+        d = await r.json();
+        if (!r.ok) throw new Error(d.error || 'Could not load the events.');
+        if (!alive || mine !== loads) return;
+        list.push(...d.events);
+        without += d.withoutPosition;
+      }
+      allEvents = list;
+      withoutPosition = without;
+      older = d.older || 0;
+      total = d.total || 0;
       if (shownPlace && shownPlace !== '-' && !allEvents.some((ev) => ev.place === shownPlace)) shownPlace = null;
       drawEvents();
     } catch (err) {
@@ -93,7 +106,8 @@ export function createEventMapPage(el, { vehicleId, vehicleName = '', openEvent 
   function drawEvents() {
     events = shownPlace ? allEvents.filter((ev) => (ev.place || '') === (shownPlace === '-' ? '' : shownPlace)) : allEvents;
     drawFilter();
-    $('[data-sum]').textContent = `${vehicleName ? `${vehicleName}: ` : ''}${events.length} event${events.length === 1 ? '' : 's'} with a position${withoutPosition ? ` (${withoutPosition} without one)` : ''}`;
+    $('[data-sum]').textContent = `${vehicleName ? `${vehicleName}: ` : ''}${events.length} event${events.length === 1 ? '' : 's'} with a position${withoutPosition ? ` (${withoutPosition} without one)` : ''}${older ? `, from the newest ${(total - older).toLocaleString('en-US')} of ${total.toLocaleString('en-US')} events` : ''}`;
+    $('[data-older]').hidden = !older;
     map.setPins(events.map((ev, i) => ({ lat: ev.lat, lon: ev.lon, color: COLOR[ev.category] || '#6aa9ff', title: `${ev.category} · ${when(ev)}${ev.place ? ` · at ${ev.place}` : ''}${ev.reason ? ` · ${reasonText(ev.reason)}` : ''}`, i })), { onPick: (p) => openEvent(events[p.i]) });
     $('[data-list]').innerHTML = events.slice(0, 50).map((ev, i) => `<li><i style="background:${COLOR[ev.category] || '#6aa9ff'}"></i>
         <span class="em-grow"><b>${esc(when(ev))}</b> · ${esc(ev.category)}${ev.place ? ` <span class="em-tag">at ${esc(ev.place)}</span>` : ''}${ev.reason ? ` · ${esc(reasonText(ev.reason))}` : ''}<br><span class="em-muted">${esc([ev.street, ev.city].filter(Boolean).join(', '))}</span></span>
@@ -110,6 +124,17 @@ export function createEventMapPage(el, { vehicleId, vehicleName = '', openEvent 
   el.addEventListener('click', async (e) => {
     const f = e.target.closest('[data-place-f]');
     if (f) { shownPlace = f.dataset.placeF === '' ? null : f.dataset.placeF; drawEvents(); return; }
+    const more = e.target.closest('[data-older]');
+    if (more) {
+      if (more.disabled) return;
+      more.disabled = true;
+      const had = allEvents;
+      pages += 1;
+      await loadEvents();
+      if (allEvents === had) pages -= 1; // not loaded: the next click asks again
+      more.disabled = false;
+      return;
+    }
     const o = e.target.closest('[data-open]');
     if (o) { openEvent(events[Number(o.dataset.open)]); return; }
     const rn = e.target.closest('[data-rename]');

@@ -1,4 +1,4 @@
-# Sentry Six Manager: performance improvements, ranked
+# Sentry Manager: performance improvements, ranked
 
 These are ranked by the gain you would actually see, divided by effort and risk. Your priorities set the order: conversion speed first, then how fast pages respond, then power use.
 

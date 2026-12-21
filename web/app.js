@@ -1,8 +1,7 @@
 'use strict';
 
 (() => {
-  import('/web/changelog.js').then(m => m.startChangelog()).catch(() => {});
-  const $ = (id) => document.getElementById(id);
+    const $ = (id) => document.getElementById(id);
   // AbortSignal.timeout is missing on older phones (before Safari 16, Chromium 103)
   const timeoutSignal = (ms) => {
     if (typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms);
@@ -71,7 +70,7 @@
       clearTimeout(timer);
       if (ctrl?.signal.aborted) throw new Error('The server took too long to answer.');
       // the server is down, or its certificate changed and the browser no longer accepts it
-      throw new Error('Can\'t reach Sentry Six Manager. Reload the page; if the browser warns about the certificate, install the certificate authority (Settings → Security) so it trusts the page for good.');
+      throw new Error('Can\'t reach Sentry Manager. Reload the page; if the browser warns about the certificate, install the certificate authority (Settings → Security) so it trusts the page for good.');
     }
     if (res.status === 401 && !path.startsWith('/api/auth/')) {
       location.href = `/login?next=${encodeURIComponent(location.pathname + location.hash)}`;
@@ -92,7 +91,7 @@
   /** Ask for the password and confirm it with the server; throws if cancelled. */
   async function confirmPassword() {
     for (let attempt = 0; attempt < 3; attempt++) {
-      const password = await passwordDialog(attempt ? 'That password was not right. Try again.' : 'This change affects where footage comes from or what code runs, so Sentry Six Manager asks for your password again.');
+      const password = await passwordDialog(attempt ? 'That password was not right. Try again.' : 'This change affects where footage comes from or what code runs, so Sentry Manager asks for your password again.');
       if (password === null) throw new Error('Not changed: the password was not confirmed.');
       try {
         await api('/api/auth/confirm', { body: { password } }, true);
@@ -322,7 +321,7 @@
     }
     if (held.page && !selecting(page)) {
       held.page = false;
-      render();
+      if (!policyEdited()) render();
     }
   }
   document.addEventListener('pointerdown', (e) => { pressing = e.button === 0 ? e.target : null; }, true);
@@ -829,13 +828,15 @@
     const inv = v.inventory;
     const known = fin(s.totalBytes) && s.totalBytes > 0 && fin(s.freeBytes);
     const used = known ? (1 - s.freeBytes / s.totalBytes) * 100 : null;
-    const problem = !s.healthy ? '<span class="chip red">Share unavailable</span>' : s.writable === false ? '<span class="chip amber">Read-only share</span>' : '';
+    const problem = !s.healthy ? '<span class="chip red">Share unavailable</span>' : v.scanError ? '<span class="chip red">Footage not readable</span>' : s.writable === false ? `<span class="chip amber">${s.full ? 'Share full' : 'Read-only share'}</span>` : '';
     const scanned = v.scanning ? 'scanning…' : inv ? sinceText(inv.scannedAt, at) || '—' : 'not yet';
-    const inventory = ndTile('Inventory', 'last discovered', ndBig(inv && fin(inv.bytes) ? size(inv.bytes) : '—', 'all categories')
+    // (the folder answers, but the footage is not there: its drive is not mounted)
+    const unread = s.healthy && v.scanError ? `<div class="note amber">${esc(v.scanError)}</div>` : '';
+    const inventory = ndTile('Inventory', 'last discovered', unread + ndBig(inv && fin(inv.bytes) ? size(inv.bytes) : '—', 'all categories')
       + ndKv([
         ['Recordings', inv ? Number(inv.recordings || 0).toLocaleString() : '—'],
-        ['Freed by conversions', savedText(v.saved)],
-        ...(all.length > 1 ? [['Freed, all vehicles', savedText(savedTotal(all))]] : []),
+        ['Saved by conversions', savedText(v.saved)],
+        ...(all.length > 1 ? [['Saved, all vehicles', savedText(savedTotal(all))]] : []),
         // days with any footage, and since when
         ['Days of footage', inv && fin(inv.days) ? `${inv.days.toLocaleString()}${inv.firstDay ? ` <span class="muted small">since ${esc(new Date(`${inv.firstDay}T12:00:00`).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }))}</span>` : ''}` : '—'],
         ...(all.length > 1 && fin(allDays) ? [['All vehicles, days', allDays.toLocaleString()]] : []),
@@ -1233,6 +1234,7 @@
   // for the whole day. A day the reader opens lists its recordings and stays
   // open (live updates, filters, paging, coming back to the page) until they
   // close it or pick another vehicle; picking a date in the filter opens it.
+  // An open day shows its hours at first, or its recordings (web/dayHours.js).
   pages.footage = async () => {
     const v = current();
     const f = state.footage;
@@ -1246,25 +1248,45 @@
     if (f.vehicleId !== v.id) Object.assign(f, { vehicleId: v.id, open: new Set(), offset: 0 });
     const q = new URLSearchParams({ category: f.category, offset: String(f.offset), limit: String(DAYS_PER_PAGE) });
     if (f.date) q.set('date', f.date);
+    if (f.prot) q.set('protected', f.prot);
+    const seq = renderSeq;
     let data;
     try {
-      data = await api(`/api/vehicles/${v.id}/days?${q}`);
+      [data, footDays] = await Promise.all([api(`/api/vehicles/${v.id}/days?${q}`), import('/web/footageDays.js')]);
+      if (seq !== renderSeq) return; // another page or vehicle was opened meanwhile
     } catch (err) {
+      if (seq !== renderSeq) return;
       page.innerHTML = `${html}<div class="empty">${esc(err.message)}</div>`;
       return;
     }
     // the recordings of the open days
-    const recQ = (day) => new URLSearchParams({ category: f.category, date: day, limit: '500' });
+    const recQ = (day) => new URLSearchParams({ category: f.category, date: day, limit: '500', ...(f.prot ? { protected: f.prot } : {}) });
+    // (a day whose recordings could not be read says so: null, never an empty day)
     const loaded = await Promise.all(data.days.filter((d) => f.open.has(d.day))
-      .map((d) => api(`/api/vehicles/${v.id}/recordings?${recQ(d.day)}`).then((x) => [d.day, x.recordings], () => [d.day, []])));
+      .map((d) => api(`/api/vehicles/${v.id}/recordings?${recQ(d.day)}`).then((x) => [d.day, x.recordings], () => [d.day, null])));
+    if (seq !== renderSeq) return;
     f.dayRecs = new Map(loaded);
-    f.data = { recordings: loaded.flatMap(([, list]) => list) };
+    f.data = { recordings: loaded.flatMap(([, list]) => list || []) };
+    // (the recordings are there beside the hours: ticking the day selects those)
+    const byHour = await hoursOfDays(v, data.days.map((d) => d.day).filter((day) => f.open.has(day)));
+    if (seq !== renderSeq) return;
+    // a day that changes to its hours: recordings ticked one by one do not stay selected out of sight
+    // (a whole day does, its own box says so)
+    for (const day of byHour.keys()) {
+      if (f.dayHours?.has(day)) continue;
+      const recs = f.dayRecs.get(day) || [];
+      const whole = footDays.ofOneDay(recs).list;
+      const keep = new Set(whole.every((r) => f.selected.has(r.id)) ? whole.map((r) => r.id) : []);
+      for (const r of recs) if (!keep.has(r.id)) f.selected.delete(r.id);
+    }
+    f.dayHours = byHour;
     const sel = [...f.selected];
     const selRecs = f.data.recordings.filter((r) => f.selected.has(r.id));
     html += `<div class="filters">
         <label class="field">Category<select class="input" id="f-cat">
           ${['all', 'Recent', 'Sentry', 'Saved', 'Other'].map((c) => `<option value="${c}"${f.category === c ? ' selected' : ''}>${c === 'all' ? 'All categories' : `${c}`}</option>`).join('')}</select></label>
         <label class="field">Capture date<input class="input" type="date" id="f-date" value="${esc(f.date)}"${data.dates.length ? ` min="${data.dates[data.dates.length - 1]}" max="${data.dates[0]}"` : ''}></label>
+        <label class="field" title="${esc(footDays.PROTECTED_HELP)}">Protected<select class="input" id="f-prot">${footDays.protectedOptions(f.prot)}</select></label>
         ${f.date ? '<button class="btn ghost" id="f-clear">Clear date</button>' : ''}
       </div>
       <div id="usb-status" hidden></div>
@@ -1278,6 +1300,10 @@
         <button class="btn green" id="sel-review" type="button">Review conversion</button>
         <button class="btn" id="speed-index" type="button" title="Read every clip's speed now, for the Viewer's speed graph">Index speeds</button>
       </div></div>`;
+    // scans wait for a drive the footage was on: someone can say it is not coming back
+    if (footDays.driveGone(data.error)) {
+      html += `<div class="note amber" style="margin:0 0 20px">${data.days.length ? `${esc(data.error)} ` : ''}<button class="btn" id="drive-gone" type="button">${footDays.DRIVE_GONE.button}</button></div>`;
+    }
     if (!data.days.length) {
       html += `<div class="empty">${data.error ? esc(data.error) : data.scanning ? 'Scanning the share…' : 'No recordings match. Try another category or date, or refresh the inventory.'}</div>`;
     } else {
@@ -1294,9 +1320,15 @@
 
     $('f-cat').onchange = (e) => { f.category = e.target.value; f.offset = 0; render(); };
     $('f-date').onchange = (e) => { f.date = e.target.value; f.offset = 0; if (f.date) f.open.add(f.date); render(); };
+    $('f-prot').onchange = (e) => { f.prot = e.target.value; f.offset = 0; f.selected.clear(); render(); };
     if ($('f-clear')) $('f-clear').onclick = () => { f.date = ''; f.offset = 0; render(); };
     if ($('pg-prev')) $('pg-prev').onclick = () => { f.offset = Math.max(0, f.offset - DAYS_PER_PAGE); render(); };
     if ($('pg-next')) $('pg-next').onclick = () => { f.offset += DAYS_PER_PAGE; render(); };
+    if ($('drive-gone')) {
+      $('drive-gone').onclick = async () => {
+        footDays.sayDriveGone(v.id, api, confirmDialog).then((said) => said && toast('Refreshing the inventory…'), (err) => toast(err.message, true));
+      };
+    }
     $('sel-clear').onclick = () => { f.selected.clear(); render(); };
     $('sel-trash').onclick = () => trash(v, [...f.selected]);
     $('sel-protect').onclick = () => protect(v, [...f.selected], true);
@@ -1315,10 +1347,21 @@
       el.querySelector('[data-delete-through]').onclick = () => deleteDays(v, day, true);
       el.querySelector('[data-select-day]').onchange = async (e) => {
         const on = e.target.checked;
-        const list = f.dayRecs.get(day) || await api(`/api/vehicles/${v.id}/recordings?${recQ(day)}`).then((x) => x.recordings, () => []);
-        list.forEach((r) => (on ? f.selected.add(r.id) : f.selected.delete(r.id)));
+        try {
+          const all = f.dayRecs.get(day) || (await api(`/api/vehicles/${v.id}/recordings?${recQ(day)}`)).recordings;
+          // (never clips of the next day with it)
+          const { list, left } = footDays.ofOneDay(all);
+          if (on) {
+            list.forEach((r) => f.selected.add(r.id));
+            if (left) toast(footDays.leftText(left));
+          } else all.forEach((r) => f.selected.delete(r.id));
+        } catch (err) {
+          toast(err.message, true);
+        }
         render();
       };
+      const again = el.querySelector('[data-day-retry]');
+      if (again) again.onclick = () => render();
     });
     page.querySelectorAll('.rec').forEach((el) => {
       const id = el.dataset.id;
@@ -1344,6 +1387,45 @@
     }, () => {});
   }
 
+  let footDays = null; // web/footageDays.js, once the Footage page has loaded it
+  let dayHours = null; // web/dayHours.js, the same
+  let dayHoursLoad = null;
+  const isDay = (day) => /^\d{4}-\d\d-\d\d$/.test(day);
+  /** The open days by the hour: day -> GET …/hours, null for one that could not be read. Empty in the recordings view. */
+  async function hoursOfDays(v, days) {
+    dayHoursLoad ||= import('/web/dayHours.js').then((m) => {
+      m.addHoursCss();
+      m.wireHours(page, { onView: dayViewPicked });
+      dayHours = m;
+    }, () => { dayHoursLoad = null; }); // (without it: the recordings, and asked for again next time)
+    await dayHoursLoad;
+    if (dayHours?.dayView() !== 'hours') return new Map();
+    const f = state.footage;
+    const q = (day) => new URLSearchParams({ date: day, ...(f.category === 'all' ? {} : { category: f.category }), ...(f.prot ? { protected: f.prot } : {}) });
+    return new Map(await Promise.all(days.filter(isDay).map((day) => api(`/api/vehicles/${v.id}/hours?${q(day)}`).then((x) => [day, x], () => [day, null]))));
+  }
+  /** "By hour" or "By recording" picked: the page again, the focus back on the switch of that day. */
+  async function dayViewPicked(view) {
+    const day = document.activeElement?.closest?.('.day')?.dataset.day;
+    await render();
+    if (day) page.querySelector(`.day[data-day="${CSS.escape(day)}"] [data-dh-view="${view}"]`)?.focus({ preventScroll: true });
+  }
+  const HOUR_CHIP = { sentry: 'amber', saved: 'green', can: 'can', encoded: 'blue', protected: 'green' };
+  /** What an open day shows: its hours or its recordings, under the switch between them. */
+  function dayBody(v, d, recs, failed) {
+    const unread = (what) => `<p class="muted">The ${what} of this day could not be read. <button class="btn sm" type="button" data-day-retry>Try again</button></p>`;
+    const byHour = state.footage.dayHours;
+    const head = dayHours && isDay(d.day) ? `<div class="day-view">${dayHours.viewSwitchHtml()}${byHour.has(d.day) ? '<span class="muted small">To protect, delete or look into one recording, pick By recording.</span>' : ''}</div>` : '';
+    if (!byHour.has(d.day)) return `${head}${failed ? unread('recordings') : recs.map((r) => recCard(v, r)).join('') || '<p class="muted">No recordings.</p>'}`;
+    const hours = byHour.get(d.day);
+    if (!hours) return `${head}${unread('hours')}`;
+    if (!hours.hours.length) return `${head}<p class="muted">No footage by the hour on this day.</p>`;
+    const viewer = (hour, more = {}) => `#/viewer?${new URLSearchParams({ vehicle: v.id, day: d.day, hour: String(hour).padStart(2, '0'), ...more })}`;
+    return `${head}${dayHours.hoursHtml(hours.hours, {
+      vehicleId: v.id, h24: clockPref.h24, bytes, play: (h) => viewer(h), export: (h) => viewer(h, { export: '1' }),
+      tag: (t) => `<span class="chip ${HOUR_CHIP[t.kind] || ''}">${esc(t.text)}</span>`
+    })}`;
+  }
   const DAYS_PER_PAGE = 30;
   const CODEC_NAMES = { h265: 'H.265', av1: 'AV1', h264: 'H.264' };
   // footMinutes of web/duration.js (app.js is not a module; test/duration.test.js checks the two agree)
@@ -1374,7 +1456,7 @@
         await new Promise((r) => setTimeout(r, 3000));
         s = await api('/api/speeds/status');
       }
-      if (b.isConnected && (start || was)) toast(s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : 'Every clip is indexed already.');
+      if (b.isConnected && (start || was)) toast(`${s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : s.failed ? '' : 'Every clip is indexed already.'}${s.failed ? ` ${s.failed.toLocaleString()} clip${s.failed === 1 ? '' : 's'} could not be read.` : ''}`.trim());
     } catch (err) {
       if (start) toast(err.message, true);
     } finally {
@@ -1447,10 +1529,13 @@
     if (!c) return '';
     const counts = [c.piMissed ? `Pi missed ${c.piMissed} min` : '', c.carMissed ? `Car didn't record ${c.carMissed} min` : '', c.unknown ? `Unknown ${c.unknown} min` : '', c.waiting ? `On its way ${c.waiting} min` : '', c.deleted ? `Deleted in Manager ${c.deleted} min` : ''].filter(Boolean);
     const cover = c.coverage === 'none' ? ' Sentry USB\'s list doesn\'t cover this day (it starts with Sentry USB test.27), so it can\'t tell what the car wrote.' : c.coverage === 'partial' ? ' The list covers only part of this day.' : '';
+    const kept = c.notArchived ? ` ${c.notArchived.toLocaleString()} file${c.notArchived === 1 ? '' : 's'} the car wrote ${c.notArchived === 1 ? 'is' : 'are'} of a kind this share doesn't get.` : '';
+    // (all here is said only of a day the list covers whole)
+    const sum = counts.length ? `${counts.join(' · ')}.` : c.coverage === 'full' && !c.notArchived ? 'Every clip the car wrote is here.' : '';
     const runs = (c.runs || []).map((r) => `<li class="cf-run ${esc(r.kind)}"><span class="cf-when">${esc(r.when)}</span> <span class="chip ${r.kind === 'pi' ? 'amber' : 'slate'}">${esc(CF_KIND[r.kind] || r.kind)}</span> <span class="cf-why">${esc(r.why)}</span></li>`).join('');
     return `<div class="note carfiles-note" id="cf-${esc(d.day)}">
       <dl class="cf-counts"><dt>The car wrote</dt><dd>${esc(c.carText)}</dd><dt>On the share</dt><dd>${esc(c.shareText)}</dd></dl>
-      <p class="cf-sum">${counts.length ? esc(`${counts.join(' · ')}.`) : 'Every clip the car wrote is here.'}${esc(cover)}</p>
+      <p class="cf-sum">${esc(`${sum}${kept}${cover}`.trim())}</p>
       ${runs ? `<ul class="cf-runs">${runs}</ul>` : ''}
     </div>`;
   }
@@ -1458,8 +1543,10 @@
   function dayCard(v, d) {
     const f = state.footage;
     const open = f.open.has(d.day);
+    const failed = f.dayRecs.get(d.day) === null;
     const recs = f.dayRecs.get(d.day) || [];
-    const allSelected = recs.length > 0 && recs.every((r) => f.selected.has(r.id));
+    const whole = footDays.ofOneDay(recs).list;
+    const allSelected = whole.length > 0 && whole.every((r) => f.selected.has(r.id));
     const cat = (name, chip, word) => (d.byCategory[name] ? `<span class="chip ${chip}">${plural(d.byCategory[name], word)}</span>` : '');
     const thumb = d.thumbId
       ? `<img loading="lazy" alt="" data-fallback="${esc(d.day)}" src="/api/vehicles/${encodeURIComponent(v.id)}/recordings/${encodeURIComponent(d.thumbId)}/thumbnail">`
@@ -1479,10 +1566,10 @@
           <button class="btn" data-delete-through>Delete through this date</button>
         </div>
       </div>
-      <button class="day-toggle" type="button" data-toggle aria-expanded="${open}">${open ? '▾ Hide recordings' : `▸ Show ${plural(d.recordings, 'recording')}`}</button>
+      <button class="day-toggle" type="button" data-toggle aria-expanded="${open}">${open ? `▾ Hide ${f.dayHours.has(d.day) ? 'hours' : 'recordings'}` : `▸ Show ${plural(d.recordings, 'recording')}${dayHours?.dayView() === 'hours' && isDay(d.day) ? ' by the hour' : ''}`}</button>
       ${open ? dayArchiveNote(d) : ''}
       ${open ? dayCarFilesNote(d) : ''}
-      ${open ? `<div class="recs">${recs.map((r) => recCard(v, r)).join('') || '<p class="muted">No recordings.</p>'}</div>` : ''}
+      ${open ? `<div class="recs">${dayBody(v, d, recs, failed)}</div>` : ''}
     </article>`;
   }
 
@@ -1502,29 +1589,37 @@
     const f = state.footage;
     const body = { day, through, category: f.category };
     let preview;
+    let CAME_LATER;
+    let laterText;
     try {
-      preview = await api(`/api/vehicles/${v.id}/trash-days`, { body: { ...body, preview: true } });
+      ({ CAME_LATER, laterText } = await import('/web/cleanupNotes.js'));
+      preview = await api(`/api/vehicles/${v.id}/trash-days`, { body: { ...body, preview: true, crossing: true } });
     } catch (err) {
       toast(err.message, true);
       return;
     }
     const what = through ? `${esc(dayTitle(day))} and every older day` : esc(dayTitle(day));
     const scope = f.category === 'all' ? '' : ` (${esc(f.category)} only, as filtered)`;
-    if (!preview.recordings) {
-      toast(preview.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.');
+    if (!preview.recordings && !preview.crossing) {
+      toast(preview.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : preview.arrivedLater ? CAME_LATER : preview.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.');
       return;
     }
     const ok = await confirmDialog({
       title: through ? 'Delete through this date?' : 'Delete this day?',
-      body: `<p>${plural(preview.recordings, 'recording')} from ${what}${scope}, ${bytes(preview.bytes)}${through && preview.days > 1 ? ` over ${plural(preview.days, 'day')}` : ''}, move to the Recycle Bin.</p>
-        <p>You can restore it until permanent deletion by you or a cleanup rule.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay${preview.protected === 1 ? 's' : ''}.` : ''}</p>${canWithHtml(preview.can, through)}`,
+      body: `${preview.recordings ? `<p>${plural(preview.recordings, 'recording')} from ${what}${scope}, ${bytes(preview.bytes)}${through && preview.days > 1 ? ` over ${plural(preview.days, 'day')}` : ''}, move to the Recycle Bin.</p>` : ''}${footDays.crossingHtml(preview, through, bytes)}
+        <p>They stay in the Bin until you empty it, or until your cleanup policy does if it is set to. You can restore them until then.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay${preview.protected === 1 ? 's' : ''}.` : ''}${footDays.runsOnText(preview)}${laterText(preview.arrivedLater)}</p>${canWithHtml(preview.can || (!preview.recordings && preview.crossing?.can), through)}`,
       ok: through ? 'Delete through this date' : 'Delete this day',
       danger: true
     });
     if (!ok) return;
     const withCan = withCanChecked();
+    const crossing = footDays.crossingChecked();
+    if (!preview.recordings && !crossing) {
+      toast('Nothing was moved.');
+      return;
+    }
     try {
-      const out = await api(`/api/vehicles/${v.id}/trash-days`, { body: { waitForResult: true, ...body, ...(withCan ? { withCan: true } : {}) } });
+      const out = await api(`/api/vehicles/${v.id}/trash-days`, { body: { waitForResult: true, ...body, ...(withCan ? { withCan: true } : {}), ...(crossing ? { crossing: true } : {}) } });
       toast((await import('/web/binResults.js')).showMove(out) + (out.can?.skip ? ` CAN data: ${out.can.skip}.` : ''));
       f.selected.clear();
     } catch (err) {
@@ -1598,7 +1693,11 @@
 
   async function protect(v, ids, on) {
     if (!ids.length) return;
-    await api(`/api/vehicles/${v.id}/protect`, { body: { ids, protected: on } }).then(() => toast(on ? 'Protected: policies and Move to trash will skip it.' : 'Protection removed.'), (err) => toast(err.message, true));
+    await api(`/api/vehicles/${v.id}/protect`, { body: { ids, protected: on } }).then((out) => {
+      // (missing: recordings that changed since the page was loaded, so their ids are gone)
+      const gone = Number(out.missing) || 0;
+      toast(`${on ? 'Protected: policies and Move to trash will skip it.' : 'Protection removed.'}${gone ? ` ${gone.toLocaleString()} changed since the page was loaded and ${gone === 1 ? 'stays as it was' : 'stay as they were'}: refresh and try again.` : ''}`, gone > 0);
+    }, (err) => toast(err.message, true));
     render();
   }
 
@@ -1630,8 +1729,9 @@
   async function play(v, id) {
     try {
       const d = await api(`/api/vehicles/${v.id}/recordings/${id}`);
-      // events open their own folder; drives open the clip folder they are in
-      openStudio('viewer', { folder: d.folderPath });
+      // events open their own folder; drives open the clip folder they are in, at
+      // their day and first clip (that folder can hold every day there is)
+      openStudio('viewer', { folder: d.folderPath, ...(!d.eventId && d.startKey ? { date: d.day, at: `${d.startKey}~0` } : {}) });
     } catch (err) {
       toast(err.message, true);
     }
@@ -1729,7 +1829,8 @@
   pages.viewer = () => {
     page.innerHTML = '';
     // a link to a moment, as the other interfaces take it (the Nerd panel's
-    // CAN search): #/viewer?day=YYYY-MM-DD&at=<clip>~<second>
+    // CAN search): #/viewer?day=YYYY-MM-DD&at=<clip>~<second>, or to an hour of
+    // a day (Footage > By hour): &hour=HH, with &export=1 for the Export panel
     const q = new URLSearchParams(location.hash.split('?')[1] || '');
     if (q.get('day') || q.get('at')) {
       if (q.get('vehicle') && q.get('vehicle') !== state.vehicleId && state.vehicles.some((v) => v.id === q.get('vehicle'))) {
@@ -1739,7 +1840,7 @@
         state.footage.offset = 0;
         state.footage.selected.clear();
       }
-      const url = studioUrl('viewer', { ...(q.get('day') ? { date: q.get('day') } : {}), ...(q.get('at') ? { at: q.get('at') } : {}) });
+      const url = studioUrl('viewer', { ...(q.get('day') ? { date: q.get('day') } : {}), ...Object.fromEntries(['at', 'hour', 'export'].filter((k) => q.get(k)).map((k) => [k, q.get(k)])) });
       if (frames.viewer?.dataset.src === url) { frames.viewer.remove(); delete frames.viewer; } // the same moment again: seek again
       pendingFrame.viewer = url;
       history.replaceState(null, '', '#/viewer');
@@ -1778,7 +1879,7 @@
     vehicleEncoding = window.SentryVehicleEncoding.mount($('vehicle-encoding'), {
       classes: { card: 'card', btn: 'btn', primary: 'btn solid', input: 'input', field: 'field', check: 'check', muted: 'muted' },
       toast, encoderHref: '#/encoder', edit,
-      confirm: (text) => confirmDialog({ title: 'Replace originals?', body: `<p>${esc(text)}</p>`, ok: 'Replace originals', danger: true })
+      confirm: (text, { title = 'Replace originals?', ok = 'Replace originals' } = {}) => confirmDialog({ title, body: `<p>${esc(text)}</p>`, ok, danger: true })
     });
     await vehicleEncoding.ready;
   }
@@ -1801,15 +1902,18 @@
   // Policies | Per car (web/subTabs.js): #/policies/<tab>, #/policies the one used last
   const POLICY_TABS = [['retention', 'Policies'], ['per-car', 'Per car']];
   let policiesTab = 'retention';
+  // something was typed in the policy's form and is not saved: a live update does not redraw it
+  let policyTyped = false;
+  function policyEdited() { return state.route === 'policies' && policiesTab === 'retention' && policyTyped; }
   pages.policies = async (sub) => {
-    const { policyResult } = await import('/web/binResults.js');
     const seq = renderSeq;
+    const { policyResult } = await import('/web/binResults.js');
     const [{ pickSubTab, subTabsHtml }, { makeFormReadOnly }] = await Promise.all([import('/web/subTabs.js'), import('/web/readOnlyForm.js')]);
     if (seq !== renderSeq) return;
     policiesTab = pickSubTab('sentry-policies-tab', POLICY_TABS.map(([k]) => k), sub);
     const bar = subTabsHtml(POLICY_TABS, policiesTab, { href: (k) => `#/policies/${k}`, label: 'Policies sections', cls: 'pills', item: 'pill', on: 'active' });
     if (policiesTab === 'per-car') {
-      document.title = 'Per car · Policies · Sentry Six Manager';
+      document.title = 'Per car · Policies · Sentry Manager';
       return perCar(head('Your archive workspace', 'Policies') + bar);
     }
     const v = current();
@@ -1818,7 +1922,8 @@
       page.innerHTML = `${html}<div class="empty">Add a vehicle in Settings first.</div>`;
       return;
     }
-    const { policy, preview } = await api(`/api/vehicles/${v.id}/policy`);
+    const [{ policy, preview }, { firstRunText }] = await Promise.all([api(`/api/vehicles/${v.id}/policy`), import('/web/cleanupNotes.js')]);
+    if (seq !== renderSeq) return; // the user moved on while this loaded
     html += `<div class="card"><h2>Retention for ${esc(v.name)}</h2>
       <p>Recordings older than the number of days below are moved to the Recycle Bin once a day. Protected recordings are always skipped, and nothing is deleted for good unless you set the Recycle Bin to empty itself after some days. Leave a field empty to keep that category forever.</p>
       <form id="pol" style="margin-top:22px">
@@ -1827,16 +1932,18 @@
         <div class="form" style="margin-top:16px"><label class="field">Run at (server time)<input class="input" type="time" name="runAt" value="${esc(policy.runAt)}"></label>
           <label class="field">Empty the Recycle Bin after (days)<input class="input" type="number" min="1" max="365" name="binDays" value="${policy.binDays ?? ''}" placeholder="never: you empty it"></label>
           <label class="field">Keep the footage under (GB)<input class="input" type="number" min="1" step="any" name="maxGB" value="${policy.maxGB ?? ''}" placeholder="no limit"></label></div>
-        <div class="note${preview.recordings ? ' amber' : ''}">${preview.recordings ? `With these settings, the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : 'With these settings, nothing would be moved right now.'}
-          ${policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${esc(policyResult(policy.lastResult, bytes))}.` : ''}</div>
+        <div class="note${preview.recordings ? ' amber' : ''}">${preview.recordings ? `With these settings, the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage could not be read yet, so what would move is not known.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these settings, nothing would be moved right now.'}
+          ${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${when(policy.lastTryAt)}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.${policy.lastResult?.binWaits ? ' Old items in the Recycle Bin wait: the server was off for days or its date jumped, so they are deleted once it has run for a day.' : ''}` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : firstRunText(policy) ? `<br>${esc(firstRunText(policy))}` : ''}</div>
         <div class="form-actions"><button class="btn" type="button" id="pol-run">Run now</button><button class="btn solid" type="submit">Save policy</button></div>
       </form></div>`;
     page.innerHTML = html;
+    policyTyped = false;
     const form = $('pol');
     if (!state.admin) {
       makeFormReadOnly(form);
       return;
     }
+    form.oninput = form.onchange = () => { policyTyped = true; };
     const read = () => {
       const fd = new FormData(form);
       return { enabled: fd.get('enabled') === 'on', runAt: fd.get('runAt'), keepDays: Object.fromEntries(['Recent', 'Sentry', 'Saved', 'Other'].map((c) => [c, fd.get(`keep-${c}`) || null])), binDays: fd.get('binDays') || null, maxGB: fd.get('maxGB') || null };
@@ -1853,12 +1960,19 @@
     };
     $('pol-run').onclick = async () => {
       try {
-        await api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body: read() });
-        const p = await api(`/api/vehicles/${v.id}/policy`);
-        if (!p.preview.recordings && !p.preview.permanentDeletes) return toast('Nothing to move right now.');
-        if (!(await confirmDialog({ title: 'Run the policy now?', body: `<p>${plural(p.preview.recordings, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. This run can also permanently delete ${Number(p.preview.permanentDeletes || 0)} eligible bin items.</p>`, ok: 'Run now' }))) return;
-        const out = await api(`/api/vehicles/${v.id}/policy/run`, { body: { expect: p.policy } });
-        toast(policyResult(out.lastResult, bytes));
+        // (counted for the form as it is; nothing is saved before the yes)
+        const body = read();
+        const p = await api(`/api/vehicles/${v.id}/policy/preview`, { body });
+        // (a run with nothing to move still empties the Recycle Bin of old items, when set to)
+        const n = p.preview.recordings;
+        const bin = Number(p.policy.binDays) || 0;
+        if (p.preview.known === false) return toast('The footage could not be read yet, so nothing can be moved.', true);
+        if (!n && !bin) return toast('Nothing to move right now.');
+        const { emptyLine, ranText } = await import('/web/cleanupNotes.js');
+        if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>The policy is also saved as it is on the page.</p>`, ok: 'Run now', danger: bin > 0 }))) return;
+        const { policy: saved } = await api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body });
+        const out = await api(`/api/vehicles/${v.id}/policy/run`, { body: { expect: saved } });
+        toast(out.lastResult ? policyResult(out.lastResult, bytes) : ranText(out.moved?.length, bin, out.binWaits));
         render();
       } catch (err) {
         toast(err.message, true);
@@ -1867,8 +1981,16 @@
   };
 
   pages.jobs = async () => {
+    const seq = renderSeq;
     const v = current();
     const { jobs } = await api(`/api/jobs${v ? `?vehicle=${encodeURIComponent(v.id)}` : ''}`);
+    if (seq !== renderSeq) return; // another page or vehicle was opened meanwhile
+    // a finished export's video, while it is still on the server
+    let downloads = {};
+    if (jobs.some((j) => j.type === 'export' && j.status === 'done')) {
+      try { downloads = await (await import('/web/exportPanel.js')).jobDownloads(jobs, 'btn sm'); } catch { /* the list shows without them */ }
+      if (seq !== renderSeq) return;
+    }
     const running = jobs.filter((j) => j.status === 'running').length;
     setBadge('badge-jobs', running ? String(running) : '', 'busy');
     // (cancelled and interrupted: grey)
@@ -1881,8 +2003,8 @@
     const clear = `<button class="btn" id="jobs-clear" type="button"${finished ? '' : ' disabled title="No finished jobs to clear"'}>Clear jobs</button>`;
     page.innerHTML = head('Your archive workspace', 'Jobs', clear) + pills() + `<div class="card">
       ${jobs.length ? `<table class="table"><thead><tr><th>Job</th><th>Status</th><th>Details</th><th>Started</th><th>Took</th>${withEnergy ? '<th>Energy</th>' : ''}</tr></thead><tbody>
-        ${jobs.map((j) => `<tr><td><b>${esc(j.title)}</b><br><span class="muted small">${esc(j.type)}</span></td><td>${chip(j.status)}</td><td class="small">${esc(j.detail || '')}</td><td class="small">${when(j.startedAt)}</td>
-          <td class="small mono">${j.status === 'interrupted' ? '—' : j.finishedAt ? took(j.finishedAt - j.startedAt) : '…'}</td>${withEnergy ? `<td class="small mono energy">${esc(energy(j.energy))}</td>` : ''}</tr>`).join('')}</tbody></table>`
+        ${jobs.map((j) => `<tr><td><b>${esc(j.title)}</b><br><span class="muted small">${esc(j.type)}</span></td><td>${chip(j.status)}</td><td class="small">${esc(j.detail || '')}${downloads[j.id] ? `<div>${downloads[j.id]}</div>` : ''}</td><td class="small">${when(j.startedAt)}</td>
+          <td class="small mono">${j.status === 'interrupted' ? '—' : j.finishedAt ? took(j.tookMs ?? j.finishedAt - j.startedAt) : '…'}</td>${withEnergy ? `<td class="small mono energy">${esc(energy(j.energy))}</td>` : ''}</tr>`).join('')}</tbody></table>`
         : '<p>No jobs yet. Scans, conversions, Recycle Bin actions and policy runs show up here.</p>'}</div>`;
     $('jobs-clear').onclick = () => clearJobs(v);
   };
@@ -1921,16 +2043,22 @@
   }
 
   pages.bin = async () => {
+    const seq = renderSeq;
     const { describeRows, deleteVerification, readOnlyBin, restoreItem, restoreResult, emptyResult } = await import('/web/binResults.js');
     const v = current();
-    const { items } = await api(`/api/bin${v ? `?vehicle=${encodeURIComponent(v.id)}` : ''}`);
+    const [{ items }, note, days] = await Promise.all([
+      api(`/api/bin${v ? `?vehicle=${encodeURIComponent(v.id)}` : ''}`),
+      import('/web/cleanupNotes.js').then((m) => m.readBinNote(v ? [v] : [], api)),
+      import('/web/footageDays.js')
+    ]);
+    if (seq !== renderSeq) return; // another page or vehicle was opened meanwhile
     const total = items.reduce((n, i) => n + i.bytes, 0);
     page.innerHTML = head('Your archive workspace', 'Recycle Bin', items.length ? '<button class="btn danger" id="bin-empty">Empty Recycle Bin</button>' : '') + pills() + `
-      <div class="note green" style="margin:0 0 20px">Cleanup can permanently delete eligible items after the time set for each vehicle. Restore returns files to Footage.</div>
+      <div class="note ${note.auto ? 'amber' : 'green'}" style="margin:0 0 20px">${esc(note.text)}</div>
       <div class="card">${items.length ? `<p class="muted" style="margin-bottom:12px">${plural(items.length, 'item')} · ${bytes(total)}</p>
         <table class="table"><thead><tr><th>Recording</th><th>Size</th><th>Moved</th><th>Why</th><th></th></tr></thead><tbody>
         ${items.map((i) => `<tr data-item="${esc(i.id)}"><td><b>${esc(i.label)}</b><br><span class="muted small">${plural(i.files.length, 'file')}${i.files.some((f) => f.conflict) ? ' · some files could not be restored (name taken)' : ''}</span></td>
-          <td class="mono small">${bytes(i.bytes)}</td><td class="small">${when(i.trashedAt)}</td><td class="small">${i.reason === 'policy' ? 'Policy' : 'You'}</td>
+          <td class="mono small">${bytes(i.bytes)}</td><td class="small">${esc(days.movedWhen(i, when))}</td><td class="small">${i.reason === 'policy' ? 'Policy' : 'You'}</td>
           <td class="actions"><button class="btn sm" data-restore>Restore</button><button class="btn sm danger" data-delete>Delete forever</button></td></tr>`).join('')}</tbody></table>`
         : '<p>The Recycle Bin is empty.</p>'}</div>`;
     describeRows(page, items);
@@ -1954,7 +2082,8 @@
           const result = await api(`/api/bin/${encodeURIComponent(id)}/delete`, { body: { confirm: true } });
           toast('Deleted.' + deleteVerification([result]));
         } catch (err) {
-          toast(err.message, true);
+          if (!days.filesElsewhere(err)) toast(err.message, true);
+          else await days.offTheList(id, esc(item.label), api, confirmDialog).then((off) => off && toast('Removed from the list.'), (e) => toast(e.message, true));
         }
         await loadVehicles().catch(() => {});
         render();
@@ -1976,7 +2105,7 @@
     }
   };
 
-  // Nodes: other servers running Sentry Six Manager encode clips for this one
+  // Nodes: other servers running Sentry Manager encode clips for this one
   // (server/nodes.js), and this one can encode for another (server/nodeWorker.js).
   // Clips go over HTTPS to the paired certificate only; nodes never get share
   // passwords and never touch footage.
@@ -2031,7 +2160,7 @@
         <td>${n.online ? '<span class="chip green"><span class="dot ok"></span>Online</span>' : `<span class="chip red"><span class="dot bad"></span>Offline</span><br><span class="muted small words">${esc(n.error || '')}</span>`}</td>
         <td class="small">${nodeEncoders(n)}</td>
         <td class="small">${n.online && n.slots ? (n.encoding === null ? `${n.busy ?? 0} of ${n.slots} busy` : `${n.encoding} of ${n.slots} converting${n.busy > n.encoding ? ` · ${n.busy - n.encoding} waiting` : ''}`) : '—'}</td>
-        <td class="actions">${n.online && !benches[n.id] ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="h265"${benchRunning ? ' disabled' : ''}>Benchmark</button>${n.encoders?.av1 ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="av1"${benchRunning ? ' disabled' : ''}>Benchmark AV1</button>` : ''}` : ''}<button class="btn sm" data-rename-node="${esc(n.id)}">Rename</button><button class="btn sm" data-remove-node="${esc(n.id)}">Remove</button></td></tr>${carsPanel(n)}${trustPanel(n)}${benchPanel(n)}`).join('');
+        <td class="actions">${n.online && !benches[n.id] ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="h265"${benchRunning ? ' disabled' : ''}>Benchmark</button>${n.encoders?.av1 ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="av1"${benchRunning ? ' disabled' : ''}>Benchmark AV1</button>` : ''}` : ''}<button class="btn sm" data-rename-node="${esc(n.id)}">Rename</button><button class="btn sm" data-address-node="${esc(n.id)}">Change address</button><button class="btn sm" data-remove-node="${esc(n.id)}">Remove</button></td></tr>${carsPanel(n)}${trustPanel(n)}${benchPanel(n)}`).join('');
     const pairing = worker.pairing;
     const mins = pairing ? Math.max(1, Math.round((pairing.expiresAt - Date.now()) / 60000)) : 0;
     const mainRows = worker.mains.map((m) => `<tr>
@@ -2039,10 +2168,10 @@
         <td class="small">Paired ${when(m.pairedAt)}${m.lastSeenAt ? `<br><span class="muted">last seen ${when(m.lastSeenAt)}</span>` : ''}</td>
         <td class="actions"><button class="btn sm" data-revoke-main="${esc(m.id)}">Revoke</button></td></tr>`).join('');
 
-    document.title = 'Nodes · Settings · Sentry Six Manager';
+    document.title = 'Nodes · Settings · Sentry Manager';
     page.innerHTML = head('Your archive workspace', 'Settings') + settingsBar('nodes') + `
       <div class="card"><h2>Nodes this server uses</h2>
-        <p class="muted" style="margin-top:6px">Other servers running Sentry Six Manager can encode clips for this one. This server reads each clip, sends it to the node over HTTPS and checks the encoded file before it saves anything, as with its own GPUs. Nodes never get your share passwords and never touch the footage.</p>
+        <p class="muted" style="margin-top:6px">Other servers running Sentry Manager can encode clips for this one. This server reads each clip, sends it to the node over HTTPS and checks the encoded file before it saves anything, as with its own GPUs. Nodes never get your share passwords and never touch the footage.</p>
         ${nodes.length ? `<table class="table" style="margin-top:14px"><thead><tr><th>Node</th><th>Status</th><th>Encoders</th><th>Clips</th><th></th></tr></thead><tbody>${nodeRows}</tbody></table>
           <p class="muted small" style="margin-top:10px">Each node is a group under <a href="#/encoder">Encoder</a> → Parallel conversions: open it to pick which of its GPUs (and its CPU) convert, and how many clips each converts at once.</p>` : '<p style="margin-top:12px">No nodes yet.</p>'}
         <form id="node-add" class="form" style="margin-top:18px">
@@ -2195,6 +2324,21 @@
         render();
       });
     });
+    page.querySelectorAll('[data-address-node]').forEach((b) => {
+      b.onclick = once(async () => {
+        const n = nodes.find((x) => x.id === b.dataset.addressNode);
+        const asked = confirmDialog({ title: 'Change address', ok: 'Save',
+          body: `<label class="field">Node address<input class="input" id="node-new-address" maxlength="200" autocomplete="off" value="${esc(n?.address || '')}"></label><p class="muted small">The new address of the same computer, for example after the router gave it another one. It is saved only when the paired node answers there; its name, vehicles and settings stay. This asks for your password.</p>` });
+        const input = $('node-new-address');
+        input.select();
+        input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); $('dialog').close('ok'); } };
+        const ok = await asked;
+        const address = input.value.trim();
+        if (!ok || !address || address === n?.address) return;
+        await api(`/api/nodes/${encodeURIComponent(b.dataset.addressNode)}`, { method: 'PUT', body: { address } }).then(() => toast('Address changed.'), (err) => toast(err.message, true));
+        render();
+      });
+    });
     page.querySelectorAll('[data-remove-node]').forEach((b) => {
       b.onclick = once(async () => {
         const n = nodes.find((x) => x.id === b.dataset.removeNode);
@@ -2230,11 +2374,14 @@
   };
 
   pages.notifications = async () => {
-    const { notifications } = await api('/api/notifications');
+    const seq = renderSeq;
+    // (dismissed for everyone, so by an admin only)
+    const [{ notifications }, admin] = await Promise.all([api('/api/notifications'), api('/api/auth/me').then((me) => me.role === 'admin', () => true)]);
+    if (seq !== renderSeq) return; // another page was opened meanwhile
     page.innerHTML = head('Your archive workspace', 'Notifications') + `<div class="card">
       ${notifications.length ? `<ul class="alerts" style="margin:0">${notifications.map((n) => `<li class="alert-item" style="${n.resolvedAt ? 'opacity:.6' : ''}"><span class="dot ${n.resolvedAt ? '' : n.level === 'critical' ? 'bad' : n.level === 'info' ? 'ok' : 'warn'}"></span>
         <div><b>${esc(unitText(n.title))}</b><span>${esc(unitText(n.message || ''))}</span><br><span class="muted small">${when(n.createdAt)}${n.resolvedAt ? ` · resolved ${when(n.resolvedAt)}` : ''}</span></div>
-        ${n.resolvedAt ? '<span></span>' : `<button class="btn sm" data-dismiss="${n.id}">Dismiss</button>`}</li>`).join('')}</ul>` : '<p>No notifications.</p>'}</div>`;
+        ${n.resolvedAt || !admin ? '<span></span>' : `<button class="btn sm" data-dismiss="${n.id}">Dismiss</button>`}</li>`).join('')}</ul>` : '<p>No notifications.</p>'}</div>`;
     page.querySelectorAll('[data-dismiss]').forEach((b) => {
       b.onclick = async () => {
         await api(`/api/notifications/${encodeURIComponent(b.dataset.dismiss)}/dismiss`, { body: {} }).catch((err) => toast(err.message, true));
@@ -2265,7 +2412,7 @@
     const tab = pickSubTab('sentry-drives-tab', DRIVES_TABS.map(([k]) => k), sub);
     const bar = subTabsHtml(DRIVES_TABS, tab, { href: (k) => `#/drives/${k}`, label: 'Drives sections', cls: 'pills', item: 'pill', on: 'active' });
     const label = DRIVES_TABS.find(([k]) => k === tab)[1];
-    if (tab !== 'trips') document.title = `${label} · Drives · Sentry Six Manager`;
+    if (tab !== 'trips') document.title = `${label} · Drives · Sentry Manager`;
     if (tab === 'driving') return mountShared('dr-page', 'Drives', '/web/driving.js', (m, el) => m.createDrivingPage(el, { vehicleId: v?.id, vehicleName: v?.name }), bar);
     if (tab === 'map') return mountShared('em-page', 'Drives', '/web/eventMap.js', (m, el) => m.createEventMapPage(el, { vehicleId: v?.id, vehicleName: v?.name, openEvent: (ev) => openStudio('viewer', { date: ev.day, at: `${ev.startKey}~0` }) }), bar);
     return mountShared('dv-page', 'Drives', '/web/drives.js', (m, el) => m.createDrivesPage(el, { vehicleId: v?.id, vehicleName: v?.name, h24: () => clockPref.h24, open: (at) => openStudio('viewer', { date: at.day, at: `${at.clip}~${at.second}` }) }), bar);
@@ -2291,12 +2438,12 @@
     }
     const seq = renderSeq;
     const editing = state.admin && (sub?.startsWith('vehicle/') ? sub.slice(8) : sub === 'vehicle-new' ? 'new' : null);
-    const [settings, upd, sys, sec, ui, bl, rep, work] = await Promise.all([api('/api/settings'), api('/api/updates'), api('/api/system').catch(() => null), state.admin && api('/api/security').catch(() => null), api('/api/ui-packs').catch(() => null), import('/web/buildLabel.js'), state.admin && api('/api/reports').catch(() => null), state.admin && api('/api/settings/work-limits').catch(() => null)]);
+    const [settings, upd, sys, sec, ui, bl, rep, work, mq] = await Promise.all([api('/api/settings'), api('/api/updates'), api('/api/system').catch(() => null), state.admin && api('/api/security').catch(() => null), api('/api/ui-packs').catch(() => null), import('/web/buildLabel.js'), state.admin && api('/api/reports').catch(() => null), state.admin && api('/api/settings/work-limits').catch(() => null), state.admin && api('/api/mqtt').catch(() => null)]);
     if (seq !== renderSeq) return; // the user moved on while this loaded
     state.system = sys || state.system;
     state.power = settings.power || state.power || null;
     // (the Logs are on the Overview)
-    const sections = [['vehicles', 'Vehicles'], ['places', 'Places'], ['updates', 'Updates'], ['account', 'Account'], ui && ['interface', 'Interface'], sec && ['security', 'Security'], (sys || settings.power || work) && ['system', 'System'], rep && ['help', 'Help & feedback']].filter(Boolean);
+    const sections = [['vehicles', 'Vehicles'], ['places', 'Places'], ['updates', 'Updates'], ['account', 'Account'], ui && ['interface', 'Interface'], sec && ['security', 'Security'], (sys || settings.power || work) && ['system', 'System'], mq && ['homeassistant', 'Home Assistant'], rep && ['help', 'Help & feedback']].filter(Boolean);
     const show = editing || !sections.some(([k]) => k === sub) ? 'vehicles' : sub;
     let html = head('Your archive workspace', 'Settings') + settingsBar('settings');
     html += `<nav class="set-tabs" aria-label="Settings sections">${sections.map(([k, label]) => `<button type="button" data-tab="${k}">${label}</button>`).join('')}</nav>`;
@@ -2304,7 +2451,7 @@
       ${state.vehicles.length ? `<table class="table" style="margin-top:14px"><thead><tr><th>Name</th><th>Footage</th><th>Status</th>${state.admin ? '<th></th>' : ''}</tr></thead><tbody>
       ${state.vehicles.map((v) => `<tr><td class="words"><b>${esc(v.name)}</b><br><span class="muted small">${esc(v.timezone)}</span></td>
         <td class="small"><span class="mono">${esc(v.source.type === 'smb' ? v.source.share : v.source.path)}</span>${v.security ? `<br><span class="muted">${esc(v.security)}</span>` : ''}</td>
-        <td class="small words">${v.share?.healthy ? (v.share.writable === false ? 'Read-only' : 'Connected') : esc(v.share?.lastError || 'Unavailable')}</td>
+        <td class="small words">${v.share?.healthy ? (v.share.writable === false ? v.share.full ? 'Full: empty the Recycle Bin or free some space' : 'Read-only' : 'Connected') : esc(v.share?.lastError || 'Unavailable')}</td>
         ${state.admin ? `<td class="actions"><a class="btn sm" href="#/settings/vehicle/${esc(v.id)}">Edit</a></td>` : ''}</tr>`).join('')}</tbody></table>` : '<p style="margin-top:12px">No vehicles yet.</p>'}
       ${editing ? vehicleForm(editing === 'new' ? null : state.vehicles.find((v) => v.id === editing)) : ''}</div>`;
 
@@ -2334,6 +2481,8 @@
     if (settings.power && state.admin) html += powerCard(settings.power, sys?.timezone);
     // Background work (web/workLimitsSettings.js; admins only)
     if (work) html += '<div class="card" data-section="system"><h2>Background work</h2><div id="work-box" style="margin-top:12px"></div></div>';
+    // Home Assistant (web/mqttSettings.js, the same in every interface; admins only)
+    if (mq) html += `<div class="card" data-section="homeassistant"><h2>Home Assistant</h2><div id="mqtt-box" style="margin-top:14px"></div></div>`;
     // Help & feedback (web/reportsSettings.js, the same in every interface; admins only)
     if (rep) html += `<div class="card" data-section="help"><h2>Help &amp; feedback</h2><div id="rep-box" style="margin-top:14px"></div></div>`;
     page.innerHTML = html;
@@ -2342,6 +2491,12 @@
     if (ui && state.admin) wireInterface(ui);
     if (sec) wireSecurity(sec);
     if (settings.power && state.admin) wirePower(settings.power);
+    if (mq && $('mqtt-box')) {
+      const box = $('mqtt-box');
+      import('/web/mqttSettings.js').then((m) => {
+        if ($('mqtt-box') === box) m.createMqttSettings(box, { cls: { btn: 'btn sm', primary: 'btn sm solid', input: 'input' } });
+      }).catch(() => { box.textContent = 'Home Assistant could not load. Reload the page.'; });
+    }
     if (rep && $('rep-box')) {
       const box = $('rep-box');
       import('/web/reportsSettings.js').then((m) => {
@@ -2489,18 +2644,20 @@
     const how = '<code>docker compose pull &amp;&amp; docker compose up -d</code>';
     if (!u.enabled) {
       return `<div class="card" data-section="updates"><h2>Updates</h2>
-        <p>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Six Manager.` : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
-        <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd></dl><sentry-changelog></sentry-changelog></div>`;
+        <p>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Manager.` : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
+        <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd></dl>
+        <div class="form-actions"><button class="btn" id="upd-changelog" type="button">Changelog</button></div></div>`;
     }
     const l = u.latest;
     const latest = l ? `<span${bl.latestTip(l) ? ` title="${esc(bl.latestTip(l))}"` : ''}>${esc(bl.latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet';
     const behind = u.updateAvailable && bl.behindText(u);
     return `<div class="card" data-section="updates"><h2>Updates</h2>
-      <p>Updates come as a new image. To install one, run ${how} where you set up Sentry Six Manager. Settings, footage and the Recycle Bin stay as they are.</p>
+      <p>Updates come as a new image. To install one, run ${how} where you set up Sentry Manager. Settings, footage and the Recycle Bin stay as they are.</p>
       <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
-        <dt>Newest</dt><dd${l ? ' class="mono"' : ''}>${latest}${u.checkedAt ? ` <span class="muted">(checked ${when(u.checkedAt)})</span>` : ''}</dd></dl>
+        <dt>Newest</dt><dd${l ? ' class="mono"' : ''}>${latest}${u.checkedAt ? ` <span class="muted">(checked ${when(u.checkedAt)})</span>` : ''}${l && u.error ? `<br>The last check failed: ${esc(u.error)}` : ''}</dd></dl>
       ${u.updateAvailable ? `<div class="note green">${behind ? `${esc(behind)}.` : 'An update is available.'}</div>` : ''}
-      ${state.admin ? '<div class="form-actions"><button class="btn" id="upd-check" type="button">Check now</button></div>' : ''}<sentry-changelog></sentry-changelog></div>`;
+      ${bl.comingHtml(u)}
+      <div class="form-actions"><button class="btn" id="upd-changelog" type="button">Changelog</button>${state.admin ? '<button class="btn" id="upd-check" type="button">Check now</button>' : ''}</div></div>`;
   }
 
   // Settings > Interface: the built-in interface or a pack of the owner's own
@@ -2509,7 +2666,7 @@
     const day = (iso) => (iso ? new Date(iso).toLocaleDateString() : '');
     if (!state.admin) return `<div class="card" data-section="interface"><h2>Interface</h2><p>${ui.original ? 'This browser is using the original interface.' : 'An administrator chooses the interface for everyone.'}</p>${ui.original ? '<a class="btn sm" href="/original?off=1">Show the chosen interface</a>' : ''}</div>`;
     return `<div class="card" data-section="interface"><h2>Interface</h2>
-      <p class="muted small" style="margin-top:6px">How Sentry Six Manager looks and works for everyone who signs in. <b>Sentry Six</b> is the main interface; Daylight, Flux, Horizon and Aurora come with the app, and you can upload packs of your own. (This page is the classic interface, kept as the fallback at /original.)</p>
+      <p class="muted small" style="margin-top:6px">How Sentry Manager looks and works for everyone who signs in. <b>Sentry</b> is the main interface; Daylight, Flux, Horizon and Aurora come with the app, and you can upload packs of your own. (This page is the classic interface, kept as the fallback at /original.)</p>
       ${ui.original ? `<div class="ui-original-note"><p>This browser shows the <b>original</b> interface, as you opened <span class="mono">/original</span>${ui.active ? `; everyone else sees <b>${esc(ui.packs.find((x) => x.id === ui.active)?.name || '')}</b>` : ''}.</p><a class="btn sm" href="/original?off=1">Show the chosen interface</a></div>` : ''}
       <div class="form" style="margin-top:14px"><label class="field">Interface<select class="input" id="ui-pick">
         ${ui.packs.map((x) => `<option value="${esc(x.id)}"${x.id === ui.active ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}
@@ -2606,10 +2763,10 @@
       body += `<dt>Certificate</dt><dd>${esc(tls.error)}</dd></dl>`;
     } else {
       body += `<dt>Certificate fingerprint (SHA-256)</dt><dd class="mono small">${esc(tls.certificate?.fingerprint || '?').replace(/:/g, ':<wbr>')}</dd>
-        <dt>Certificate</dt><dd>Sentry Six Manager's own · stays the same until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
+        <dt>Certificate</dt><dd>Sentry Manager's own · stays the same until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
         <dt>Certificate covers</dt><dd>${esc((tls.hostnames || []).join(', '))}</dd>
-        <dt>Certificate authority</dt><dd>valid until ${esc(ca?.validTo || '?')} · fingerprint <span class="mono small">${esc(ca?.fingerprint || '?').replace(/:/g, ':<wbr>')}</span></dd></dl>
-        <p style="margin-top:14px">Every phone, tablet and computer shows the browser's certificate warning; continue past it (Advanced, then Proceed / visit this website / Accept the Risk) to get in. Browsers forget that choice after a few days or a restart, and then the page stops loading until you continue again. To be sure it is this server, compare the certificate fingerprint above with the one in the browser's certificate details or the container log (<code>docker logs sentry-six-manager</code>). If the fingerprint has changed and you changed nothing here, don't continue.</p>
+        <dt>Certificate authority</dt><dd>${ca?.key ? `${esc(ca.key)} · ` : ''}valid until ${esc(ca?.validTo || '?')} · fingerprint <span class="mono small">${esc(ca?.fingerprint || '?').replace(/:/g, ':<wbr>')}</span></dd></dl>
+        <p style="margin-top:14px">Every phone, tablet and computer shows the browser's certificate warning once; continue past it (Advanced, then Proceed / visit this website / Accept the Risk) and the device remembers. To be sure it is this server, compare the certificate fingerprint above with the one in the browser's certificate details or the container log (<code>docker logs sentry-manager</code>). If a device that continued before warns again and you changed nothing here, don't continue.</p>
         <p style="margin-top:10px">No warning at all: install the certificate authority on a device instead (download it below and compare its fingerprint before trusting it). It can only vouch for local names and private IP addresses.</p>
         ${covered ? '' : `<div class="note amber">You opened this page as <b>${esc(host)}</b>, which the certificate does not cover, so it warns even on devices with the certificate authority installed. <button class="btn sm" type="button" id="sec-add-host" data-host="${esc(host)}">Add ${esc(host)}</button></div>`}
         <details class="more" style="margin-top:10px"><summary>How to install the certificate authority</summary>
@@ -2625,6 +2782,18 @@
           <p class="muted small full">The IP addresses or names you type in the browser to reach this server; only devices with the certificate authority installed need them. Saving makes a new certificate, so devices that continued past the warning see it once more. Names from TLS_HOSTNAMES: ${esc((tls.fromEnv || []).join(', ') || 'none')}.</p>
           <div class="full form-actions" style="margin-top:0"><a class="btn" href="/api/security/ca.crt" download>Download certificate authority</a><button class="btn solid" type="submit">Save names</button></div>
         </form>`;
+      const pq = tls.postQuantum;
+      if (pq) {
+        const on = !!sec.postQuantumOn;
+        body += `<h3 style="margin:26px 0 4px">Post-quantum certificate</h3>
+        <p class="muted small" style="margin:0 0 10px">The connection itself is already safe from future quantum computers on current browsers (post-quantum key exchange, always on). This adds a post-quantum (${esc(pq.algorithm)}) certificate, so a quantum computer could not pretend to be this server either. Install this second certificate authority on your devices the same way as the one above, then turn it on: Chrome 150 and newer (and Edge, and Firefox once it ships it) then get the post-quantum certificate; every other browser and device keeps the classic one. While it is on, Chrome on a device without this second certificate authority shows the certificate warning.</p>
+        <dl class="kv">
+          <dt>Post-quantum certificate</dt><dd>${on ? '<b>on</b> for the browsers that can check it' : 'off: every device gets the classic certificate'}</dd>
+          <dt>Its fingerprint (SHA-256)</dt><dd class="mono small">${esc(pq.certificate?.fingerprint || '?').replace(/:/g, ':<wbr>')}</dd>
+          <dt>Post-quantum certificate authority</dt><dd>${esc(pq.ca?.key || pq.algorithm)} · valid until ${esc(pq.ca?.validTo || '?')} · fingerprint <span class="mono small">${esc(pq.ca?.fingerprint || '?').replace(/:/g, ':<wbr>')}</span></dd>
+        </dl>
+        <div class="form-actions" style="margin-top:12px"><a class="btn" href="/api/security/pq-ca.crt" download>Download post-quantum certificate authority</a><button class="btn ${on ? '' : 'solid'}" type="button" id="sec-pq" data-on="${on ? '' : '1'}">${on ? 'Turn off' : 'Turn on'}</button></div>`;
+      }
     }
     // sign-in protection for a server open to the internet (web/accessSettings.js, the same in every interface)
     body += `<h3 style="margin:26px 0 4px">Sign-in protection</h3><p class="muted small" style="margin:0 0 14px">Rules for a server that is reachable from the internet. They decide by the address each request comes from; the home network is defined at the bottom.</p><div id="sec-access"></div>`;
@@ -2658,6 +2827,25 @@
     }
     const add = $('sec-add-host');
     if (add) add.onclick = () => save([...(sec.tls?.editable || []), add.dataset.host]);
+    const pqBtn = $('sec-pq');
+    if (pqBtn) {
+      pqBtn.onclick = async () => {
+        const on = pqBtn.dataset.on === '1';
+        const ok = await confirmDialog(on
+          ? { title: 'Turn on the post-quantum certificate?', body: '<p>Chrome 150 and newer will get the post-quantum certificate. On a device where only the first certificate authority is installed, Chrome then shows the certificate warning until you install the post-quantum one too (or continue past it once). Other browsers and devices don\'t change.</p>', ok: 'Turn on' }
+          : { title: 'Turn off the post-quantum certificate?', body: '<p>Every device gets the classic certificate again. The connection stays protected by the post-quantum key exchange.</p>', ok: 'Turn off' });
+        if (!ok) return;
+        pqBtn.disabled = true;
+        try {
+          await api('/api/security/post-quantum', { method: 'PUT', body: { on } });
+          toast(`${on ? 'Turned on' : 'Turned off'}. Reloading the page for the new certificate…`);
+          setTimeout(() => location.reload(), 2500);
+        } catch (err) {
+          toast(err.message, true);
+          pqBtn.disabled = false;
+        }
+      };
+    }
     const box = $('sec-access');
     if (box) {
       import('/web/accessSettings.js').then((m) => {
@@ -2784,13 +2972,14 @@
       }
       if ($('veh-del')) {
         $('veh-del').onclick = async () => {
-          if (!(await confirmDialog({ title: 'Remove this vehicle?', body: '<p>Sentry Six Manager forgets the vehicle and unmounts its share. No footage is deleted.</p>', ok: 'Remove', danger: true }))) return;
+          if (!(await confirmDialog({ title: 'Remove this vehicle?', body: '<p>Sentry Manager forgets the vehicle and unmounts its share. No footage is deleted.</p>', ok: 'Remove', danger: true }))) return;
           await api(`/api/vehicles/${encodeURIComponent(editing)}`, { method: 'DELETE' }).catch((err) => toast(err.message, true));
           await loadVehicles();
           location.hash = '#/settings';
         };
       }
     }
+    if ($('upd-changelog')) $('upd-changelog').onclick = () => openChangelog();
     const check = $('upd-check');
     if (check) {
       check.onclick = async () => {
@@ -2815,6 +3004,83 @@
         toast(err.message, true);
       }
     };
+  }
+
+  // ---------- What's new (web/changelog.js) ----------
+  // One window for both: after an update (the builds this account has not
+  // been shown, once) and Settings > Updates > Changelog (every build, any time).
+  let whatsNewDlg = null;
+  let whatsNewBack = null;
+  function whatsNewDialog() {
+    if (whatsNewDlg) return whatsNewDlg;
+    const dlg = document.createElement('dialog');
+    dlg.className = 'wn';
+    dlg.setAttribute('aria-labelledby', 'wn-title');
+    dlg.innerHTML = `<div class="wn-head"><h2 id="wn-title">What's new</h2>
+      <button class="btn ghost wn-x" type="button" aria-label="Close"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+      <div class="wn-body"></div>
+      <div class="form-actions wn-foot"><button class="btn solid" type="button">Close</button></div>`;
+    dlg.querySelectorAll('.wn-x, .wn-foot .btn').forEach((b) => { b.onclick = () => dlg.close(); });
+    // a click on the dimmed page around it closes it too
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+    // Tab goes round inside it, never out to the browser's bar
+    dlg.addEventListener('keydown', (e) => {
+      if (e.key !== 'Tab') return;
+      const all = [...dlg.querySelectorAll('button:not(:disabled), [href]')];
+      const edge = e.shiftKey ? all[0] : all[all.length - 1];
+      if (document.activeElement === edge || !dlg.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? all[all.length - 1] : all[0]).focus();
+      }
+    });
+    // (Escape closes it by itself) back to what opened it
+    dlg.addEventListener('close', () => {
+      const back = whatsNewBack;
+      whatsNewBack = null;
+      if (back?.isConnected) back.focus();
+    });
+    document.body.append(dlg);
+    whatsNewDlg = dlg;
+    return dlg;
+  }
+  function openWhatsNew(title, bodyHtml) {
+    const dlg = whatsNewDialog();
+    dlg.querySelector('#wn-title').textContent = title;
+    const body = dlg.querySelector('.wn-body');
+    body.innerHTML = bodyHtml;
+    body.scrollTop = 0;
+    if (!dlg.open) {
+      whatsNewBack = document.activeElement;
+      dlg.showModal();
+    }
+    dlg.querySelector('.wn-x').focus();
+    return body;
+  }
+  // each build: "Build 173 · Nov 30, 2026", its title, then its changes by kind
+  // (the kind as words, its mark only for the eye)
+  function whatsNewHtml(cl, builds) {
+    if (!builds.length) return '<p>No changes are listed yet.</p>';
+    const tone = { new: 'green', improved: 'blue', fixed: 'violet', security: 'amber' };
+    return builds.map((b) => {
+      const day = cl.changelogDate(b.date);
+      return `<section class="wn-build"><h3>${esc(cl.buildHeading(b))}${day ? ` <span class="wn-date">${esc(day)}</span>` : ''}</h3>
+        ${b.title ? `<p class="wn-sum">${esc(b.title)}</p>` : ''}
+        ${cl.groupChanges(b).map((g) => `<h4 class="wn-kind"><span class="chip ${tone[g.type] || ''}"><span aria-hidden="true">${esc(g.mark)}</span> ${esc(g.label)}</span></h4>
+          <ul>${g.items.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>`).join('')}</section>`;
+    }).join('');
+  }
+  // Settings > Updates > Changelog: every build, read now
+  async function openChangelog() {
+    const body = openWhatsNew('Changelog', '<p class="muted" role="status">Reading the changelog…</p>');
+    try {
+      const cl = await import('/web/changelog.js');
+      const { builds } = await cl.loadChangelog();
+      if (whatsNewDlg.open) body.innerHTML = whatsNewHtml(cl, builds);
+    } catch (err) {
+      if (!whatsNewDlg.open) return;
+      body.innerHTML = `<p role="alert">${esc(err?.message || 'The changelog could not be read.')}</p><div class="form-actions" style="justify-content:flex-start"><button class="btn" type="button" data-retry>Try again</button></div>`;
+      body.querySelector('[data-retry]').onclick = () => openChangelog();
+    }
   }
 
   // Phones show each table row as a stacked block; the cells carry their column name.
@@ -2867,8 +3133,8 @@
     if (state.route !== 'overview') stopMonitor();
     document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.route === state.route));
     const label = document.querySelector(`#nav a[data-route="${state.route}"] span`)?.textContent || '';
-    $('crumb').textContent = `Sentry Six Manager${label ? ` / ${label}` : ''}`;
-    document.title = `${label || 'Overview'} · Sentry Six Manager`;
+    $('crumb').textContent = `Sentry Manager${label ? ` / ${label}` : ''}`;
+    document.title = `${label || 'Overview'} · Sentry Manager`;
     const embedded = state.route === 'viewer' || (state.route === 'encoder' && !rest.length);
     $('topbar').hidden = embedded;
     // give Studio the room it needs on smaller windows; the sidebar comes back after
@@ -2951,7 +3217,7 @@
     }[state.route] || [];
     // (not while the reader fills in a field: the redraw would take it
     // away; a switch the page keeps itself, data-kept, is redrawn as it is)
-    if (topics.some((t) => affects.includes(t)) && !document.querySelector('dialog[open]') && !document.activeElement?.matches('input:not([data-kept]), select, textarea')) {
+    if (topics.some((t) => affects.includes(t)) && !policyEdited() && !document.querySelector('dialog[open]') && !document.activeElement?.matches('input:not([data-kept]), select, textarea')) {
       // a highlight on the page: the update waits until it is gone
       if (selecting(page)) held.page = true;
       else render();
@@ -2990,11 +3256,13 @@
     if (LOGS_HASH.test(location.hash)) revealUntil = Date.now() + 8000;
     render();
     connect();
+    // after an update: what changed, once per account (web/changelog.js)
+    import('/web/changelog.js').then((cl) => cl.whatsNewOnce((builds) => openWhatsNew(`What's new`, whatsNewHtml(cl, builds)))).catch(() => {});
   })();
 })();
 
 // Footage thumbnails flip through their recording under the mouse (web/scrub.js)
-import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.day-thumb, .thumb')).catch(() => {});
+import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.day-thumb, .thumb, .dh-pic')).catch(() => {});
 // saved by converting, month by month, wherever a page puts a placeholder (web/savingsChart.js)
 import('/web/savingsChart.js').then((m) => m.watchSavingsCharts(document.body)).catch(() => {});
 // the hidden Nerd settings: tap Version seven times on the Settings page (web/nerd.js)

@@ -124,7 +124,7 @@ export async function api(path, opts = {}, retried = false) {
   } catch {
     clearTimeout(timer);
     if (ctrl?.signal.aborted) throw new ApiError('The server took too long to answer.', 0);
-    throw new ApiError('Can’t reach Sentry Six Manager right now. Check your connection and try again.', 0);
+    throw new ApiError('Can’t reach Sentry Manager right now. Check your connection and try again.', 0);
   }
   // the answer's body is under the same clock
   const data = await res.json().catch(() => ({}));

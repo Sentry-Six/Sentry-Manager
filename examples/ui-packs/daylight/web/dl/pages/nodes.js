@@ -1,4 +1,4 @@
-// Helper servers (Nodes): other servers running Sentry Six Manager that
+// Helper servers (Nodes): other servers running Sentry Manager that
 // convert clips for this one, and letting another server use this one.
 
 import { api, esc, enc, icon, plural, when, chip, emptyState, details, confirmDialog, promptDialog, toast, fail, busy, liveDraw } from '../core.js';
@@ -62,6 +62,7 @@ export async function render(ctx) {
     <div class="row" style="margin-top:14px">
       ${n.online && !benches[n.id] ? `<button class="btn btn-sm" type="button" data-bench-start="${esc(n.id)}" data-codec="h265"${benchRunning() ? ' disabled' : ''}>${icon('speed')} Speed test</button>${n.encoders?.av1 ? `<button class="btn btn-sm" type="button" data-bench-start="${esc(n.id)}" data-codec="av1"${benchRunning() ? ' disabled' : ''}>Speed test AV1</button>` : ''}` : ''}
       <button class="btn btn-sm" type="button" data-rename="${esc(n.id)}">Rename</button>
+      <button class="btn btn-sm" type="button" data-address="${esc(n.id)}">Change address</button>
       <button class="btn btn-ghost btn-sm" type="button" data-remove="${esc(n.id)}">Remove</button></div>
     <details class="more" data-panel="${esc(n.id)}"${openPanels.has(n.id) ? ' open' : ''}><summary>More details</summary><div class="more-body">
       ${Array.isArray(n.devices) && n.devices.length
@@ -75,7 +76,7 @@ export async function render(ctx) {
     const pairing = w.pairing;
     const mins = pairing ? Math.max(1, Math.round((pairing.expiresAt - Date.now()) / 60000)) : 0;
     view.innerHTML = `<div class="page">
-      <div class="page-head"><div><h1>Helper servers</h1><p class="lede">Other computers running Sentry Six Manager can convert clips for this one (these are called Nodes). They never get your passwords and never touch your footage directly.</p></div></div>
+      <div class="page-head"><div><h1>Helper servers</h1><p class="lede">Other computers running Sentry Manager can convert clips for this one (these are called Nodes). They never get your passwords and never touch your footage directly.</p></div></div>
       <section><h2 style="margin-bottom:14px">Helpers this server uses</h2>
         ${data.nodes.length ? `<ul class="grid grid-2" style="padding:0;margin:0">${data.nodes.map(nodeCard).join('')}</ul>` : emptyState({ art: 'nodes', title: 'No helpers yet', text: 'Pair another server below and conversions get faster.' })}
         <form class="card section stack" id="add-node"><h3>Pair a helper</h3>
@@ -161,6 +162,15 @@ export async function render(ctx) {
         const name = await promptDialog({ title: 'Rename helper', label: 'Name', value: n?.name || '', note: 'Shown here and on the Encoder page. The other server keeps its own name.' });
         if (!name || !name.trim() || name.trim() === n?.name) return;
         await api(`/api/nodes/${enc(n.id)}`, { method: 'PUT', body: { name: name.trim() } }).then(() => toast('Renamed.', { kind: 'good' }), fail);
+        refresh();
+      });
+    });
+    view.querySelectorAll('[data-address]').forEach((b) => {
+      b.onclick = once(async () => {
+        const n = nodeOf(b.dataset.address);
+        const address = (await promptDialog({ title: 'Change address', label: 'Its address', value: n?.address || '', note: 'The new address of the same computer, for example after the router gave it another one. It is saved only when the paired helper answers there; its name, vehicles and settings stay. This asks for your password.' }))?.trim();
+        if (!address || address === n?.address) return;
+        await api(`/api/nodes/${enc(n.id)}`, { method: 'PUT', body: { address } }).then(() => toast('Address changed.', { kind: 'good' }), fail);
         refresh();
       });
     });

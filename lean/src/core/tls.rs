@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const LEAF_DAYS: u32 = 825;
@@ -71,6 +72,31 @@ pub fn parse_hostnames(value: &str) -> Result<Vec<String>, super::auth::Refusal>
         }
     }
     Ok(out)
+}
+
+/// TLS_HOSTNAMES at start: the names the built-in certificate can cover, and a
+/// line for each one left out (one bad name must not keep the server from
+/// starting; names typed in Settings are refused instead). With an own
+/// certificate (`own`) a public address is normal, so it gets no line.
+pub fn usable_hostnames(value: &str, own: bool) -> (Vec<String>, Vec<String>) {
+    let (mut names, mut left_out): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for raw in value.split(|c: char| c.is_whitespace() || c == ',') {
+        match parse_hostnames(raw) {
+            Ok(list) => {
+                for h in list {
+                    if is_ip(&h) && !ip_permitted(&canonical_name(&h)) {
+                        if !own {
+                            left_out.push(format!("TLS_HOSTNAMES: {h} is a public IP address and is left out: use TLS_CERT_FILE/TLS_KEY_FILE with a real certificate for it."));
+                        }
+                    } else if !names.contains(&h) {
+                        names.push(h);
+                    }
+                }
+            }
+            Err(e) => left_out.push(format!("TLS_HOSTNAMES: {} It is left out.", e.message)),
+        }
+    }
+    (names, left_out)
 }
 
 pub fn ip_permitted(ip: &str) -> bool {
@@ -201,6 +227,36 @@ pub fn cert_info(pem: &str) -> Value {
         "subject": dn_text(c.subject()), "issuer": dn_text(c.issuer()), "names": san_names(&c) })
 }
 
+/// `cert_info` with the key's kind ("ML-DSA-65", "ECDSA P-384", …) as `key`.
+fn keyed_info(pem: &str) -> Value {
+    let mut info = cert_info(pem);
+    let key = pem_der(pem).and_then(|der| x509_parser::parse_x509_certificate(&der).ok().map(|(_, c)| key_kind(&c)));
+    if let (Value::Object(o), Some(k)) = (&mut info, key) {
+        o.insert("key".into(), k);
+    }
+    info
+}
+
+/// The certificate's key, as Settings names it: "ECDSA P-256", "ECDSA P-384", "ML-DSA-65", … (null for others).
+fn key_kind(c: &x509_parser::certificate::X509Certificate) -> Value {
+    let alg = &c.public_key().algorithm;
+    let name = match alg.algorithm.to_id_string().as_str() {
+        "1.2.840.10045.2.1" => match alg.parameters.as_ref().and_then(|p| p.as_oid().ok()).map(|o| o.to_id_string()).as_deref() {
+            Some("1.2.840.10045.3.1.7") => "ECDSA P-256",
+            Some("1.3.132.0.34") => "ECDSA P-384",
+            Some("1.3.132.0.35") => "ECDSA P-521",
+            _ => "ECDSA",
+        },
+        "1.2.840.113549.1.1.1" => "RSA",
+        "1.3.101.112" => "Ed25519",
+        "2.16.840.1.101.3.4.3.17" => "ML-DSA-44",
+        "2.16.840.1.101.3.4.3.18" => "ML-DSA-65",
+        "2.16.840.1.101.3.4.3.19" => "ML-DSA-87",
+        _ => return Value::Null,
+    };
+    Value::String(name.into())
+}
+
 fn hostname() -> String {
     let mut buf = [0u8; 256];
     if unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } != 0 {
@@ -217,6 +273,23 @@ pub struct Material {
     pub cert: Vec<u8>,
     pub own: bool,
     pub acme: bool,
+    /// The post-quantum key and certificate (PEM) of the local CA's ML-DSA
+    /// twin, served instead to clients that can check it (see `server_config`)
+    pub pq: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+/// The post-quantum certificates' algorithm: ML-DSA-65 (FIPS 204, NIST
+/// level 3), the middle set, which Chrome 150+ accepts from a private CA.
+pub const PQ_ALG: &str = "ML-DSA-65";
+/// The TLS signature scheme a client lists when it can check `PQ_ALG`.
+pub const PQ_SCHEME: rustls::SignatureScheme = rustls::SignatureScheme::ML_DSA_65;
+
+/// One certificate authority and the server certificate it signs: the
+/// classic ECDSA P-256 pair every device accepts, or its post-quantum twin.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Classic,
+    PostQuantum,
 }
 
 pub struct TlsManager {
@@ -224,8 +297,20 @@ pub struct TlsManager {
     log: Option<Scope>,
     pub extra_hostnames: Vec<String>,
     own_cert: Option<(PathBuf, PathBuf)>,
+    /// the own certificate was read and in use at least once
+    own_read: AtomicBool,
+    /// the own certificate could not be used: the built-in one stands in for it
+    own_failed: AtomicBool,
     pub acme: Option<Arc<AcmeManager>>,
     last_served: Mutex<Option<String>>,
+}
+
+/// Your own key and certificate, checked to load and to belong together.
+fn read_own(cert: &Path, key: &Path) -> Result<Material, String> {
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let m = Material { key: read(key)?, cert: read(cert)?, own: true, acme: false, pq: None };
+    server_config(&m, true).map_err(|e| format!("{}: {e}", cert.display()))?;
+    Ok(m)
 }
 
 struct Files {
@@ -234,6 +319,8 @@ struct Files {
     key: PathBuf,
     crt: PathBuf,
     names: PathBuf,
+    /// the extra DNS names the CA's name constraints permit
+    ca_names: PathBuf,
 }
 
 impl TlsManager {
@@ -248,11 +335,29 @@ impl TlsManager {
             }
         }
         let acme = acme.filter(|_| own_cert.is_none()).map(|a| Arc::new(AcmeManager::new(a, dir.clone(), log.clone())));
-        TlsManager { dir, log, extra_hostnames: hostnames, own_cert, acme, last_served: Mutex::new(None) }
+        TlsManager { dir, log, extra_hostnames: hostnames, own_cert, own_read: AtomicBool::new(false), own_failed: AtomicBool::new(false), acme, last_served: Mutex::new(None) }
+    }
+
+    /// The own certificate, unless the built-in one stands in for it.
+    fn own(&self) -> Option<&(PathBuf, PathBuf)> {
+        self.own_cert.as_ref().filter(|_| !self.own_failed.load(Ordering::SeqCst))
     }
 
     fn files(&self) -> Files {
-        Files { ca_key: self.dir.join("ca.key"), ca_crt: self.dir.join("ca.crt"), key: self.dir.join("server.key"), crt: self.dir.join("server.crt"), names: self.dir.join("hostnames.json") }
+        self.files_of(Kind::Classic)
+    }
+
+    /// The classic files, or the post-quantum twins beside them (pq-ca.key, pq-ca.crt, pq-server.key, …).
+    fn files_of(&self, kind: Kind) -> Files {
+        let p = if kind == Kind::PostQuantum { "pq-" } else { "" };
+        Files {
+            ca_key: self.dir.join(format!("{p}ca.key")),
+            ca_crt: self.dir.join(format!("{p}ca.crt")),
+            key: self.dir.join(format!("{p}server.key")),
+            crt: self.dir.join(format!("{p}server.crt")),
+            names: self.dir.join("hostnames.json"),
+            ca_names: self.dir.join(format!("{p}ca-names.json")),
+        }
     }
 
     pub fn stored_hostnames(&self) -> Vec<String> {
@@ -288,7 +393,21 @@ impl TlsManager {
     /// Make sure CA and server certificate exist and fit.
     pub fn ensure(&self) -> Result<Material, String> {
         if let Some((cert, key)) = &self.own_cert {
-            return Ok(Material { key: std::fs::read(key).map_err(|e| e.to_string())?, cert: std::fs::read(cert).map_err(|e| e.to_string())?, own: true, acme: false });
+            match read_own(cert, key) {
+                Ok(m) => {
+                    self.own_read.store(true, Ordering::SeqCst);
+                    if self.own_failed.swap(false, Ordering::SeqCst) {
+                        self.info("Your own certificate (TLS_CERT_FILE) can be used now and replaces the built-in one.");
+                    }
+                    return Ok(m);
+                }
+                // (it was in use before: the caller goes on with the copy it has)
+                Err(e) if self.own_read.load(Ordering::SeqCst) => return Err(e),
+                Err(e) => {
+                    self.own_failed.store(true, Ordering::SeqCst);
+                    self.warn(&format!("Your own certificate (TLS_CERT_FILE/TLS_KEY_FILE) could not be used, so the built-in one is served for now. It is tried again at the next start and once a day. The reason: {e}"));
+                }
+            }
         }
         if let Some(a) = &self.acme {
             if let Some(issued) = a.current() {
@@ -297,14 +416,63 @@ impl TlsManager {
                     self.info(&format!("HTTPS certificate: Let's Encrypt for {}, fingerprint (SHA-256) {}", a.config.domains.join(", "), issued.fingerprint));
                 }
                 *last = Some(issued.fingerprint.clone());
-                return Ok(Material { key: issued.key, cert: issued.cert, own: false, acme: true });
+                return Ok(Material { key: issued.key, cert: issued.cert, own: false, acme: true, pq: None });
             }
         }
         let f = self.files();
         std::fs::DirBuilder::new().recursive(true).create(&self.dir).map_err(|e| e.to_string())?;
         let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
-        if !f.ca_key.exists() || !f.ca_crt.exists() || !self.ca_covers(&self.hostnames()) {
-            self.create_ca()?;
+        self.ensure_kind(Kind::Classic)?;
+        let ca_pem = std::fs::read_to_string(&f.ca_crt).map_err(|e| e.to_string())?;
+        self.info(&format!(
+            "HTTPS certificate fingerprint (SHA-256), as browsers show it: {}",
+            fingerprint(&std::fs::read_to_string(&f.crt).unwrap_or_default()).unwrap_or_else(|| "null".into())
+        ));
+        self.info(&format!("HTTPS certificate authority fingerprint (SHA-256): {}", fingerprint(&ca_pem).unwrap_or_else(|| "null".into())));
+        // the post-quantum twin: never in the way of HTTPS itself (an openssl
+        // without ML-DSA, a failed write): without it every client gets the classic one
+        // (with Let's Encrypt configured, the local certificates only bridge the wait: no twin)
+        if self.acme.is_some() {
+            return Ok(Material { key: std::fs::read(&f.key).map_err(|e| e.to_string())?, cert: std::fs::read(&f.crt).map_err(|e| e.to_string())?, own: false, acme: false, pq: None });
+        }
+        let pq = match self.ensure_kind(Kind::PostQuantum) {
+            Ok(()) => {
+                let p = self.files_of(Kind::PostQuantum);
+                let read = || -> Result<(Vec<u8>, Vec<u8>), String> { Ok((std::fs::read(&p.key).map_err(|e| e.to_string())?, std::fs::read(&p.crt).map_err(|e| e.to_string())?)) };
+                match read() {
+                    Ok(kc) => {
+                        let fp = |path: &Path| fingerprint(&std::fs::read_to_string(path).unwrap_or_default()).unwrap_or_else(|| "null".into());
+                        self.info(&format!("Post-quantum ({PQ_ALG}) certificate fingerprint (SHA-256): {}", fp(&p.crt)));
+                        self.info(&format!("Post-quantum ({PQ_ALG}) certificate authority fingerprint (SHA-256): {}", fp(&p.ca_crt)));
+                        Some(kc)
+                    }
+                    Err(e) => {
+                        self.warn(&format!("The post-quantum certificate could not be read, so every device gets the classic one: {e}"));
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                self.warn(&format!("The post-quantum certificate could not be made, so every device gets the classic one: {e}"));
+                None
+            }
+        };
+        Ok(Material { key: std::fs::read(&f.key).map_err(|e| e.to_string())?, cert: std::fs::read(&f.crt).map_err(|e| e.to_string())?, own: false, acme: false, pq })
+    }
+
+    fn warn(&self, m: &str) {
+        if let Some(l) = &self.log {
+            l.warn(m);
+        }
+    }
+
+    /// One kind's CA (made when missing or when it cannot vouch for every name)
+    /// and server certificate (issued again when missing, near its end, short
+    /// of a name, or not signed by that CA).
+    fn ensure_kind(&self, kind: Kind) -> Result<(), String> {
+        let f = self.files_of(kind);
+        if !f.ca_key.exists() || !f.ca_crt.exists() || !self.ca_covers_kind(kind, &self.hostnames()) {
+            self.create_ca_kind(kind)?;
         }
         let leaf = cert_info(&std::fs::read_to_string(&f.crt).unwrap_or_default());
         let want = self.hostnames();
@@ -314,21 +482,16 @@ impl TlsManager {
                 let have: Vec<String> = leaf["names"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(canonical_name).collect()).unwrap_or_default();
                 want.iter().any(|n| !have.contains(n))
             }
-            || !self.signed_by_ca();
+            || !self.signed_by_kind(kind)
+            || !f.key.exists();
         if stale {
-            self.issue_leaf(&want)?;
+            self.issue_leaf_kind(kind, &want)?;
         }
-        let ca_pem = std::fs::read_to_string(&f.ca_crt).map_err(|e| e.to_string())?;
-        self.info(&format!(
-            "HTTPS certificate fingerprint (SHA-256), as browsers show it: {}",
-            fingerprint(&std::fs::read_to_string(&f.crt).unwrap_or_default()).unwrap_or_else(|| "null".into())
-        ));
-        self.info(&format!("HTTPS certificate authority fingerprint (SHA-256): {}", fingerprint(&ca_pem).unwrap_or_else(|| "null".into())));
-        Ok(Material { key: std::fs::read(&f.key).map_err(|e| e.to_string())?, cert: std::fs::read(&f.crt).map_err(|e| e.to_string())?, own: false, acme: false })
+        Ok(())
     }
 
-    fn ca_permitted_dns(&self) -> Option<Vec<String>> {
-        let text = std::fs::read_to_string(self.dir.join("ca-names.json")).ok()?;
+    fn ca_permitted_dns(&self, kind: Kind) -> Option<Vec<String>> {
+        let text = std::fs::read_to_string(self.files_of(kind).ca_names).ok()?;
         match serde_json::from_str::<Value>(&text).ok()? {
             Value::Array(a) => Some(a.iter().map(|v| super::accounts::js_string(Some(v))).collect()),
             _ => Some(Vec::new()),
@@ -336,19 +499,65 @@ impl TlsManager {
     }
 
     pub fn ca_covers(&self, names: &[String]) -> bool {
-        let Some(extra) = self.ca_permitted_dns() else { return false };
+        self.ca_covers_kind(Kind::Classic, names)
+    }
+
+    fn ca_covers_kind(&self, kind: Kind, names: &[String]) -> bool {
+        let Some(extra) = self.ca_permitted_dns(kind) else { return false };
         names.iter().all(|n| if is_ip(n) { ip_permitted(n) } else { dns_permitted(n, &extra) })
     }
 
     pub fn signed_by_ca(&self) -> bool {
-        let f = self.files();
+        self.signed_by_kind(Kind::Classic)
+    }
+
+    /// The server certificate names this kind's CA as its issuer and was
+    /// signed by it: the signature checked for ECDSA; for ML-DSA (which
+    /// x509-parser cannot check) the issuer's key identifier must be the CA's
+    /// own, which openssl writes from the CA's public key.
+    fn signed_by_kind(&self, kind: Kind) -> bool {
+        let f = self.files_of(kind);
         let (Ok(ca), Ok(leaf)) = (std::fs::read_to_string(&f.ca_crt), std::fs::read_to_string(&f.crt)) else { return false };
         let (Some(ca), Some(leaf)) = (pem_der(&ca), pem_der(&leaf)) else { return false };
         let (Ok((_, ca)), Ok((_, leaf))) = (x509_parser::parse_x509_certificate(&ca), x509_parser::parse_x509_certificate(&leaf)) else { return false };
-        leaf.issuer().as_raw() == ca.subject().as_raw() && leaf.verify_signature(Some(ca.public_key())).is_ok()
+        if leaf.issuer().as_raw() != ca.subject().as_raw() {
+            return false;
+        }
+        match kind {
+            Kind::Classic => leaf.verify_signature(Some(ca.public_key())).is_ok(),
+            Kind::PostQuantum => {
+                use x509_parser::extensions::ParsedExtension;
+                let ski = ca.extensions().iter().find_map(|e| match e.parsed_extension() {
+                    ParsedExtension::SubjectKeyIdentifier(k) => Some(k.0.to_vec()),
+                    _ => None,
+                });
+                let aki = leaf.extensions().iter().find_map(|e| match e.parsed_extension() {
+                    ParsedExtension::AuthorityKeyIdentifier(a) => a.key_identifier.as_ref().map(|k| k.0.to_vec()),
+                    _ => None,
+                });
+                ski.is_some() && ski == aki
+            }
+        }
     }
 
-    fn create_ca(&self) -> Result<(), String> {
+    /// openssl's key options for a kind: classic ECDSA P-384 (CNSA 1.0, as
+    /// Chrome asks of CA keys from 2027), or ML-DSA.
+    fn keygen(kind: Kind) -> Vec<&'static str> {
+        match kind {
+            Kind::Classic => vec!["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"],
+            Kind::PostQuantum => vec!["-algorithm", PQ_ALG],
+        }
+    }
+
+    /// The digest openssl signs with (ML-DSA signs the whole message: none).
+    fn digest(kind: Kind) -> Option<&'static str> {
+        match kind {
+            Kind::Classic => Some("-sha384"),
+            Kind::PostQuantum => None,
+        }
+    }
+
+    fn create_ca_kind(&self, kind: Kind) -> Result<(), String> {
         let names = self.hostnames();
         for ip in names.iter().filter(|n| is_ip(n)) {
             if !ip_permitted(ip) {
@@ -372,51 +581,72 @@ impl TlsManager {
             .collect::<Vec<_>>()
             .join(",");
         let id = super::auth::hex(&super::auth::random_bytes(4));
-        let f = self.files();
+        let f = self.files_of(kind);
         let tmp_key = format!("{}.tmp", f.ca_key.display());
         let tmp_crt = format!("{}.tmp", f.ca_crt.display());
-        openssl(&["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", &tmp_key])?;
+        let mut gen = vec!["genpkey"];
+        gen.extend(Self::keygen(kind));
+        gen.extend(["-out", tmp_key.as_str()]);
+        openssl(&gen)?;
         std::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-        let subj = format!("/O=Sentry Six Manager/CN=Sentry Six Manager local CA {id}");
+        let subj = match kind {
+            Kind::Classic => format!("/O=Sentry Manager/CN=Sentry Manager local CA {id}"),
+            Kind::PostQuantum => format!("/O=Sentry Manager/CN=Sentry Manager post-quantum CA {id}"),
+        };
         let nc = format!("nameConstraints=critical,{constraints}");
-        openssl(&[
-            "req", "-x509", "-new", "-key", &tmp_key, "-sha256", "-days", "3650", "-subj", &subj, "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0", "-addext",
-            "keyUsage=critical,keyCertSign,cRLSign", "-addext", &nc, "-out", &tmp_crt,
-        ])?;
+        let mut req = vec!["req", "-x509", "-new", "-key", tmp_key.as_str()];
+        req.extend(Self::digest(kind));
+        req.extend([
+            "-days", "3650", "-subj", &subj, "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", &nc, "-out", &tmp_crt,
+        ]);
+        openssl(&req)?;
         std::fs::rename(&tmp_key, &f.ca_key).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp_crt, &f.ca_crt).map_err(|e| e.to_string())?;
-        write_replace(&self.dir.join("ca-names.json"), serde_json::to_string(&extra_dns).unwrap().as_bytes()).map_err(|e| e.to_string())?;
+        write_replace(&f.ca_names, serde_json::to_string(&extra_dns).unwrap().as_bytes()).map_err(|e| e.to_string())?;
         let _ = std::fs::remove_file(&f.crt);
-        if let Some(l) = &self.log {
-            l.warn("Created a new HTTPS certificate authority. Install /data/tls/ca.crt on your devices (Settings > Security) to trust the page.");
+        match kind {
+            Kind::Classic => self.warn("Created a new HTTPS certificate authority. Install /data/tls/ca.crt on your devices (Settings > Security) to trust the page."),
+            Kind::PostQuantum => self.warn(&format!(
+                "Created a new post-quantum ({PQ_ALG}) certificate authority. Install /data/tls/pq-ca.crt on your devices too (Settings > Security) before turning the post-quantum certificate on."
+            )),
         }
         Ok(())
     }
 
-    fn issue_leaf(&self, names: &[String]) -> Result<(), String> {
-        let f = self.files();
+    fn issue_leaf_kind(&self, kind: Kind, names: &[String]) -> Result<(), String> {
+        let f = self.files_of(kind);
+        let p = if kind == Kind::PostQuantum { "pq-" } else { "" };
         let san = names.iter().map(|n| if is_ip(n) { format!("IP:{n}") } else { format!("DNS:{n}") }).collect::<Vec<_>>().join(",");
-        let ext = self.dir.join("server.ext");
+        let ext = self.dir.join(format!("{p}server.ext"));
         std::fs::write(&ext, ["basicConstraints=critical,CA:FALSE", "keyUsage=critical,digitalSignature", "extendedKeyUsage=serverAuth", &format!("subjectAltName={san}")].join("\n"))
             .map_err(|e| e.to_string())?;
         let tmp_key = format!("{}.tmp", f.key.display());
         let tmp_crt = format!("{}.tmp", f.crt.display());
-        let csr = self.dir.join("server.csr");
+        let csr = self.dir.join(format!("{p}server.csr"));
         let (csr_s, ext_s) = (csr.display().to_string(), ext.display().to_string());
-        openssl(&["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", &tmp_key])?;
+        let mut gen = vec!["genpkey"];
+        gen.extend(Self::keygen(kind));
+        gen.extend(["-out", tmp_key.as_str()]);
+        openssl(&gen)?;
         std::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
         let cn = names.iter().find(|n| !is_ip(n)).cloned().unwrap_or_else(|| "localhost".into());
-        let subj = format!("/O=Sentry Six Manager/CN={cn}");
+        let subj = format!("/O=Sentry Manager/CN={cn}");
         openssl(&["req", "-new", "-key", &tmp_key, "-subj", &subj, "-out", &csr_s])?;
         let serial = format!("0x{}", super::auth::hex(&super::auth::random_bytes(16)));
         let days = LEAF_DAYS.to_string();
         let (ca_crt, ca_key) = (f.ca_crt.display().to_string(), f.ca_key.display().to_string());
-        openssl(&["x509", "-req", "-in", &csr_s, "-CA", &ca_crt, "-CAkey", &ca_key, "-set_serial", &serial, "-days", &days, "-sha256", "-extfile", &ext_s, "-out", &tmp_crt])?;
+        let mut x = vec!["x509", "-req", "-in", csr_s.as_str(), "-CA", &ca_crt, "-CAkey", &ca_key, "-set_serial", &serial, "-days", &days];
+        x.extend(Self::digest(kind));
+        x.extend(["-extfile", ext_s.as_str(), "-out", tmp_crt.as_str()]);
+        openssl(&x)?;
         std::fs::rename(&tmp_key, &f.key).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp_crt, &f.crt).map_err(|e| e.to_string())?;
         let _ = std::fs::remove_file(&csr);
         let _ = std::fs::remove_file(&ext);
-        self.info(&format!("Issued the HTTPS certificate for {}", names.join(", ")));
+        match kind {
+            Kind::Classic => self.info(&format!("Issued the HTTPS certificate for {}", names.join(", "))),
+            Kind::PostQuantum => self.info(&format!("Issued the post-quantum ({PQ_ALG}) HTTPS certificate for {}", names.join(", "))),
+        }
         Ok(())
     }
 
@@ -433,11 +663,15 @@ impl TlsManager {
             }
         }
         let f = self.files();
-        let before = fingerprint(&std::fs::read_to_string(&f.ca_crt).unwrap_or_default());
+        // either CA: a device with the post-quantum one installed needs the new one as much
+        let cas = || [Kind::Classic, Kind::PostQuantum].map(|k| fingerprint(&std::fs::read_to_string(self.files_of(k).ca_crt).unwrap_or_default()));
+        let before = cas();
         write_replace(&f.names, serde_json::to_string(&names).unwrap().as_bytes()).map_err(|e| HttpError::internal(e.to_string()))?;
         let out = self.ensure().map_err(HttpError::internal)?;
-        let after = fingerprint(&std::fs::read_to_string(&f.ca_crt).unwrap_or_default());
-        Ok((out, before != after))
+        let after = cas();
+        // (a post-quantum CA made for the first time replaces nothing)
+        let replaced = before[0] != after[0] || (before[1].is_some() && before[1] != after[1]);
+        Ok((out, replaced))
     }
 
     pub fn challenge(&self, token: &str) -> Option<String> {
@@ -446,7 +680,7 @@ impl TlsManager {
 
     pub fn status(&self) -> Result<Value, String> {
         let read = |p: &Path| std::fs::read_to_string(p).map(|t| cert_info(&t)).unwrap_or(Value::Null);
-        if let Some((cert, _)) = &self.own_cert {
+        if let Some((cert, _)) = self.own() {
             let c = cert_info(&std::fs::read_to_string(cert).map_err(|e| e.to_string())?);
             let names = if c.is_null() { json!([]) } else { c["names"].clone() };
             return Ok(json!({ "mode": "own", "certificate": c, "ca": null, "hostnames": names }));
@@ -484,18 +718,34 @@ impl TlsManager {
         }
         let ca = cert_info(&std::fs::read_to_string(&f.ca_crt).map_err(|e| format!("ENOENT: no such file or directory, open '{}': {e}", f.ca_crt.display()))?);
         let certificate = cert_info(&std::fs::read_to_string(&f.crt).map_err(|e| e.to_string())?);
-        Ok(json!({
+        let p = self.files_of(Kind::PostQuantum);
+        let pq_ca = keyed_info(&std::fs::read_to_string(&p.ca_crt).unwrap_or_default());
+        let pq_cert = keyed_info(&std::fs::read_to_string(&p.crt).unwrap_or_default());
+        let mut out = json!({
             "mode": "local-ca", "ca": ca, "certificate": certificate,
             "hostnames": self.hostnames(), "editable": self.stored_hostnames(), "fromEnv": self.extra_hostnames,
             "containerHostname": hostname()
-        }))
+        });
+        // (only where there is one: without it the answer is the one it always was)
+        if !pq_ca.is_null() && !pq_cert.is_null() {
+            out["postQuantum"] = json!({ "algorithm": PQ_ALG, "ca": pq_ca, "certificate": pq_cert });
+        }
+        Ok(out)
     }
 
     pub fn ca_pem(&self) -> Option<Vec<u8>> {
-        if self.own_cert.is_some() {
+        if self.own().is_some() {
             return None;
         }
         std::fs::read(self.files().ca_crt).ok()
+    }
+
+    /// The post-quantum CA's certificate (None with an own certificate or Let's Encrypt, or before it is made).
+    pub fn pq_ca_pem(&self) -> Option<Vec<u8>> {
+        if self.own().is_some() || self.acme.is_some() {
+            return None;
+        }
+        std::fs::read(self.files_of(Kind::PostQuantum).ca_crt).ok()
     }
 }
 
@@ -549,7 +799,19 @@ impl TlsSource {
                 cert: std::fs::read(s.dir.join("server.crt")).map_err(|e| e.to_string())?,
                 own: false,
                 acme: false,
+                pq: match (std::fs::read(s.dir.join("pq-server.key")), std::fs::read(s.dir.join("pq-server.crt"))) {
+                    (Ok(k), Ok(c)) => Some((k, c)),
+                    _ => None,
+                },
             }),
+        }
+    }
+
+    /// The post-quantum CA's certificate, when there is one.
+    pub fn pq_ca_pem(&self) -> Option<Vec<u8>> {
+        match self {
+            TlsSource::Local(m) => m.pq_ca_pem(),
+            TlsSource::Supervised(s) => std::fs::read(s.dir.join("pq-ca.crt")).ok(),
         }
     }
 
@@ -617,6 +879,24 @@ pub fn export_for_app(m: &TlsManager, out: &Path) -> Result<Material, String> {
     let mut files: Vec<(&str, Vec<u8>, u32)> = vec![("server.key", material.key.clone(), 0o600), ("server.crt", material.cert.clone(), 0o644), ("status.json", status.into_bytes(), 0o644)];
     if let Some(ca) = m.ca_pem() {
         files.push(("ca.crt", ca, 0o644));
+    } else {
+        // (an own certificate took over from the built-in one: its CA is not offered any more)
+        let _ = std::fs::remove_file(out.join("ca.crt"));
+    }
+    // the post-quantum twin (its CA's key stays here too); when there is none
+    // (any more), none of an earlier export is left for the app to serve
+    let pq_ca = m.pq_ca_pem();
+    match (&material.pq, pq_ca) {
+        (Some((key, cert)), Some(ca)) => {
+            files.push(("pq-server.key", key.clone(), 0o600));
+            files.push(("pq-server.crt", cert.clone(), 0o644));
+            files.push(("pq-ca.crt", ca, 0o644));
+        }
+        _ => {
+            for name in ["pq-server.key", "pq-server.crt", "pq-ca.crt"] {
+                let _ = std::fs::remove_file(out.join(name));
+            }
+        }
     }
     for (name, data, mode) in files {
         let file = out.join(name);
@@ -637,16 +917,48 @@ pub fn server_config(m: &Material, alpn_h2: bool) -> Result<Arc<rustls::ServerCo
     if certs.is_empty() {
         return Err("no certificate in the PEM".into());
     }
-    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(&m.key[..])).map_err(|e| e.to_string())?.ok_or("no key in the PEM")?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::core::tls::crypto_provider();
+    let classic = certified_key(&provider, certs, &m.key)?;
+    // a twin that cannot be loaded is left out: everyone gets the classic one
+    let pq = m.pq.as_ref().and_then(|(key, cert)| {
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> = pem_ders(cert).into_iter().map(rustls::pki_types::CertificateDer::from).collect();
+        (!certs.is_empty()).then(|| certified_key(&provider, certs, key).ok()).flatten()
+    });
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| e.to_string())?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| e.to_string())?;
+        .with_cert_resolver(Arc::new(PickCert { classic, pq }));
     cfg.alpn_protocols = if alpn_h2 { vec![b"h2".to_vec(), b"http/1.1".to_vec()] } else { vec![b"http/1.1".to_vec()] };
     Ok(Arc::new(cfg))
+}
+
+/// A chain and its private key (PEM), checked to belong together.
+fn certified_key(provider: &rustls::crypto::CryptoProvider, certs: Vec<rustls::pki_types::CertificateDer<'static>>, key_pem: &[u8]) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(key_pem)).map_err(|e| e.to_string())?.ok_or("no key in the PEM")?;
+    let signer = provider.key_provider.load_private_key(key).map_err(|e| e.to_string())?;
+    let ck = rustls::sign::CertifiedKey::new(certs, signer);
+    ck.keys_match().map_err(|e| e.to_string())?;
+    Ok(Arc::new(ck))
+}
+
+/// Which certificate a client gets: the post-quantum one when it says it can
+/// check ML-DSA (Chrome 150+, Firefox with it on), else the classic ECDSA one,
+/// which every device accepts. (ML-DSA signs only in TLS 1.3, which every
+/// client that lists it speaks.)
+#[derive(Debug)]
+struct PickCert {
+    classic: Arc<rustls::sign::CertifiedKey>,
+    pq: Option<Arc<rustls::sign::CertifiedKey>>,
+}
+
+impl rustls::server::ResolvesServerCert for PickCert {
+    fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        match &self.pq {
+            Some(pq) if hello.signature_schemes().contains(&PQ_SCHEME) => Some(pq.clone()),
+            _ => Some(self.classic.clone()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -671,6 +983,157 @@ mod tests {
 
     use super::*;
 
+    /// A full handshake in memory; the leaf certificate the client was given.
+    fn handshake(server: Arc<rustls::ServerConfig>, client: Arc<rustls::ClientConfig>) -> Result<Vec<u8>, rustls::Error> {
+        let mut s = rustls::ServerConnection::new(server)?;
+        let mut c = rustls::ClientConnection::new(client, "localhost".try_into().unwrap())?;
+        for _ in 0..20 {
+            let mut buf = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut buf).unwrap();
+            }
+            let mut rest = &buf[..];
+            while !rest.is_empty() {
+                s.read_tls(&mut rest).unwrap();
+                s.process_new_packets()?;
+            }
+            let mut buf = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut buf).unwrap();
+            }
+            let mut rest = &buf[..];
+            while !rest.is_empty() {
+                c.read_tls(&mut rest).unwrap();
+                c.process_new_packets()?;
+            }
+            if !c.is_handshaking() && !s.is_handshaking() {
+                break;
+            }
+        }
+        Ok(c.peer_certificates().unwrap()[0].to_vec())
+    }
+
+    /// A client trusting `ca`; `pq`: whether it lists (and can check) ML-DSA.
+    fn client(ca: &[u8], pq: bool) -> Arc<rustls::ClientConfig> {
+        let mut provider = (*crypto_provider()).clone();
+        if !pq {
+            let keep = |s: &rustls::SignatureScheme| !matches!(s, rustls::SignatureScheme::ML_DSA_44 | rustls::SignatureScheme::ML_DSA_65 | rustls::SignatureScheme::ML_DSA_87);
+            let algs = provider.signature_verification_algorithms;
+            let mapping: Vec<_> = algs.mapping.iter().filter(|(s, _)| keep(s)).cloned().collect();
+            provider.signature_verification_algorithms = rustls::crypto::WebPkiSupportedAlgorithms { all: algs.all, mapping: Box::leak(mapping.into_boxed_slice()) };
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(rustls::pki_types::CertificateDer::from(ca.to_vec())).unwrap();
+        Arc::new(rustls::ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth())
+    }
+
+    #[test]
+    fn the_post_quantum_twin_goes_only_to_clients_that_can_check_it() {
+        let dir = std::env::temp_dir().join(format!("lean-tls-pq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = TlsManager::new(dir.clone(), None, vec![], None, None, None);
+        let material = m.ensure().unwrap();
+        let st = m.status().unwrap();
+        assert_eq!(keyed_info(&String::from_utf8(m.ca_pem().unwrap()).unwrap())["key"], "ECDSA P-384");
+        assert_eq!(keyed_info(&String::from_utf8(material.cert.clone()).unwrap())["key"], "ECDSA P-384");
+        assert!(st["ca"].get("key").is_none(), "the classic answer keeps its shape");
+        // an openssl without ML-DSA (before 3.5, like Ubuntu 24.04's; the image has 3.5):
+        // HTTPS goes on with the classic certificate alone
+        let mldsa = std::process::Command::new("openssl").args(["list", "-signature-algorithms"]).output().map(|o| String::from_utf8_lossy(&o.stdout).contains(PQ_ALG)).unwrap_or(false);
+        if !mldsa {
+            assert!(material.pq.is_none() && st["postQuantum"].is_null() && m.pq_ca_pem().is_none());
+            let classic_ca = pem_der(&String::from_utf8(m.ca_pem().unwrap()).unwrap()).unwrap();
+            let classic_leaf = pem_der(&String::from_utf8(material.cert.clone()).unwrap()).unwrap();
+            assert_eq!(handshake(server_config(&material, false).unwrap(), client(&classic_ca, true)).unwrap(), classic_leaf);
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let (_, pq_cert) = material.pq.clone().expect("a post-quantum twin");
+        assert_eq!(st["postQuantum"]["algorithm"], PQ_ALG);
+        assert_eq!(st["postQuantum"]["ca"]["key"], "ML-DSA-65");
+        assert_eq!(st["postQuantum"]["certificate"]["key"], "ML-DSA-65");
+        assert!(m.signed_by_kind(Kind::PostQuantum) && m.signed_by_kind(Kind::Classic));
+        let classic_ca = pem_der(&String::from_utf8(m.ca_pem().unwrap()).unwrap()).unwrap();
+        let pq_ca = pem_der(&String::from_utf8(m.pq_ca_pem().unwrap()).unwrap()).unwrap();
+        let classic_leaf = pem_der(&String::from_utf8(material.cert.clone()).unwrap()).unwrap();
+        let pq_leaf = pem_der(&String::from_utf8(pq_cert).unwrap()).unwrap();
+
+        let cfg = server_config(&material, false).unwrap();
+        // Chrome 150+: lists ML-DSA, trusts the post-quantum CA
+        assert_eq!(handshake(cfg.clone(), client(&pq_ca, true)).unwrap(), pq_leaf);
+        // any other client: the classic certificate, checked against the classic CA
+        assert_eq!(handshake(cfg.clone(), client(&classic_ca, false)).unwrap(), classic_leaf);
+        // a client that lists ML-DSA but trusts only the classic CA gets the twin and refuses it (the warning)
+        assert!(handshake(cfg, client(&classic_ca, true)).is_err());
+        // turned off: everyone gets the classic one
+        let off = Material { pq: None, ..material.clone() };
+        assert_eq!(handshake(server_config(&off, false).unwrap(), client(&classic_ca, true)).unwrap(), classic_leaf);
+
+        // nothing is made again while it all fits
+        let again = m.ensure().unwrap();
+        assert_eq!(again.cert, material.cert);
+        assert_eq!(again.pq, material.pq);
+        // a new name: both certificates are issued again (from the same CAs, which cover it)
+        let (renamed, replaced) = m.set_hostnames(&["nas.lan".into()]).unwrap();
+        assert!(!replaced);
+        assert_ne!(renamed.pq, material.pq);
+        assert!(m.status().unwrap()["postQuantum"]["certificate"]["names"].as_array().unwrap().iter().any(|n| n == "nas.lan"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bad_names_from_the_environment_are_left_out_not_fatal() {
+        let (names, left_out) = usable_hostnames("https://nas.local, 203.0.113.5, NAS.lan nas.lan,192.168.1.4", false);
+        assert_eq!(names, ["nas.lan", "192.168.1.4"]);
+        assert_eq!(left_out.len(), 2, "{left_out:?}");
+        assert!(left_out[0].contains("\"https://nas.local\"") && left_out[1].contains("203.0.113.5 is a public IP address"), "{left_out:?}");
+        let (names, left_out) = usable_hostnames("203.0.113.5,nas.lan", true);
+        assert_eq!((names, left_out.len()), (vec!["nas.lan".to_string()], 0), "with an own certificate a public address is normal");
+        assert_eq!(usable_hostnames("", false), (vec![], vec![]));
+        // the server opens with them
+        let dir = std::env::temp_dir().join(format!("lean-tls-envnames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let env = [("DATA_PATH", dir.to_string_lossy().into_owned()), ("TLS_HOSTNAMES", "https://nas.local,203.0.113.5,nas.lan".into())];
+        let config = crate::core::Config::from_map(env.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+        let st = crate::core::AppState::open_with(config, crate::core::log::Logger::with("error", 100, true, None, 1)).map_err(|e| format!("did not open: {e}")).unwrap();
+        match &st.tls {
+            Some(TlsSource::Local(m)) => assert_eq!(m.extra_hostnames, ["nas.lan"]),
+            _ => panic!("its own certificate authority"),
+        }
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_own_certificate_that_cannot_be_read_is_stood_in_for_until_it_can() {
+        let dir = std::env::temp_dir().join(format!("lean-tls-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("my.crt"), dir.join("my.key"));
+        let m = TlsManager::new(dir.join("tls"), None, vec!["nas.lan".into()], Some(cert.display().to_string()), Some(key.display().to_string()), None);
+        let out = dir.join("app");
+        let built_in = export_for_app(&m, &out).expect("the built-in certificate stands in");
+        assert!(!built_in.own);
+        assert!(server_config(&built_in, true).is_ok());
+        assert_eq!(m.status().unwrap()["mode"], "local-ca");
+        assert!(out.join("ca.crt").exists());
+        // a file that is there but no certificate is no better
+        std::fs::write(&cert, b"not a certificate").unwrap();
+        std::fs::write(&key, b"not a key").unwrap();
+        assert!(!m.ensure().unwrap().own);
+        // readable at last: it is used, and the built-in CA is not offered any more
+        std::fs::write(&cert, &built_in.cert).unwrap();
+        std::fs::write(&key, &built_in.key).unwrap();
+        assert!(export_for_app(&m, &out).unwrap().own);
+        assert_eq!(m.status().unwrap()["mode"], "own");
+        assert!(m.ca_pem().is_none() && !out.join("ca.crt").exists());
+        // one that was in use is never swapped for the built-in one
+        std::fs::remove_file(&key).unwrap();
+        assert!(export_for_app(&m, &out).is_err());
+        assert_eq!(std::fs::read(out.join("server.crt")).unwrap(), built_in.cert, "the copy in use stays");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn names() {
         assert_eq!(parse_hostnames("NAS.lan, [fd00::5] 192.168.1.4 nas.lan").unwrap(), vec!["nas.lan", "fd00::5", "192.168.1.4"]);
@@ -686,4 +1149,20 @@ mod tests {
         assert!(!dns_permitted("example.com", &[]));
         assert!(dns_permitted("a.example.com", &["example.com".into()]));
     }
+}
+
+/// The crypto every TLS connection here uses (the HTTPS server, the node
+/// links, Let's Encrypt and outgoing requests): aws-lc-rs with the
+/// post-quantum hybrids preferred, X25519MLKEM768 (what current browsers
+/// offer) then SECP256R1MLKEM768, so traffic recorded today stays private
+/// once quantum computers can break X25519 and P-256. A client that offers
+/// neither gets X25519, P-256 or P-384 as before. (Hybrids exist only in
+/// TLS 1.3; the certificates stay ECDSA P-256 until browsers accept
+/// post-quantum ones.)
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx_group::X25519MLKEM768, kx_group::SECP256R1MLKEM768, kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ..default_provider()
+    })
 }

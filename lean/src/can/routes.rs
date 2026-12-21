@@ -331,7 +331,7 @@ impl Can {
             let search = Arc::new(CanSearch::new(can_index_dir(&*ctx)));
             let w = me.clone();
             let w2 = me.clone();
-            let prune = Arc::new(CanPrune::new(
+            let mut prune = CanPrune::new(
                 ctx.clone(),
                 logs.clone(),
                 trust.clone(),
@@ -345,7 +345,10 @@ impl Can {
                         c.ctx.announce("can");
                     }
                 }),
-            ));
+            );
+            let w = me.clone();
+            prune.usb_waits = Box::new(move |vid| w.upgrade().is_some_and(|c| super::sentry_usb::archive_unfinished(c.usb.get(vid).as_ref())));
+            let prune = Arc::new(prune);
             let ix = index.clone();
             let w = me.clone();
             let mut sync = CanSync::new(
@@ -508,6 +511,20 @@ impl Can {
         self.can_map().map_err(|e| failed(&*self.ctx, &e))
     }
     /// canKeysFor(vid): the keys the Viewer reads for a car (mapped to it, or unmapped with one car).
+    /// A car's latest values from the CAN Bridge (metric), and where it was then (latitude,
+    /// longitude, accuracy in m) when the GPS was heard: Home Assistant's car data (wire/mqtt.rs).
+    pub fn car_now(&self, vid: &str) -> Option<(super::now::Latest, Option<(f64, f64, Option<f64>)>)> {
+        let now = util::now_ms();
+        let best = self.keys_for(vid).iter().filter_map(|k| super::now::latest_stats(&*self.index, k, true, now)).max_by(|a, b| a.at.total_cmp(&b.at))?;
+        let names: std::collections::HashSet<String> = ["GPSLatitude04F", "GPSLongitude04F", "GPSAccuracy04F"].iter().map(|s| s.to_string()).collect();
+        let got = super::now::NowSource::clip_data(&*self.index, &best.key, best.at - 120_000.0, best.at + 60_000.0, &names);
+        let last = |n: &str| got.get(n).and_then(|p| p.last()).map(|p| p.1).filter(|x| x.is_finite());
+        let place = match (last("GPSLatitude04F"), last("GPSLongitude04F")) {
+            (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 && (la, lo) != (0.0, 0.0) => Some((la, lo, last("GPSAccuracy04F"))),
+            _ => None,
+        };
+        Some((best, place))
+    }
     pub fn keys_for(&self, vid: &str) -> Vec<String> {
         self.keys_in(&self.shown_map(), vid)
     }
@@ -811,8 +828,13 @@ impl Can {
             }))
             .ok_or_else(|| he(404, "Not a clip of a vehicle."))?;
         let base = p.rsplit('/').next().unwrap_or(p);
-        let start = prune::start_of(&v, base).ok_or_else(|| he(400, "Not a TeslaCam clip name."))?;
+        let mut start = prune::start_of(&v, base).ok_or_else(|| he(400, "Not a TeslaCam clip name."))?;
         let keys = self.keys_in(&self.route_map()?, &v.id);
+        // (the hour that comes twice when the clocks go back: the one the CAN data fits)
+        if prune::starts_of(&v, base).is_some_and(|s| s.1.is_some()) {
+            let real = self.ctx.resolve_clip(p).filter(|r| !self.ctx.hidden_path(r));
+            start = self.sync.start_for(&v, &keys, base, real.as_deref()).unwrap_or(start);
+        }
         Ok((v, keys, start))
     }
 
@@ -1383,7 +1405,7 @@ impl Can {
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .header(header::CONTENT_LENGTH, zip.len())
             .header(header::CACHE_CONTROL, "no-store")
-            .header(header::CONTENT_DISPOSITION, attachment("Sentry Six CAN Stats.streamDeckPlugin"))
+            .header(header::CONTENT_DISPOSITION, attachment("Sentry Manager CAN Stats.streamDeckPlugin"))
             .body(Body::from(zip))
             .unwrap())
     }
@@ -1701,7 +1723,7 @@ impl Can {
                             return false;
                         }
                     }
-                    let note = format!("\n# Sentry Six Manager: cut here: this bundle holds at most {} bytes of this log's candump text; download the log alone (\"candump .log\") for all of it\n", max);
+                    let note = format!("\n# Sentry Manager: cut here: this bundle holds at most {} bytes of this log's candump text; download the log alone (\"candump .log\") for all of it\n", max);
                     if let Err(e) = put(note.as_bytes()) {
                         err = Some(e);
                     }
@@ -1726,13 +1748,13 @@ impl Can {
         match r {
             Ok(()) => {
                 if let Some(t) = found.truncated {
-                    put(format!("\n# Sentry Six Manager: this log ends early: {}\n", t.replace(['\r', '\n'], " ")).as_bytes())?;
+                    put(format!("\n# Sentry Manager: this log ends early: {}\n", t.replace(['\r', '\n'], " ")).as_bytes())?;
                 }
             }
             // (the decoder stayed busy with another download: the bundle goes on without this text)
-            Err(e) if e.busy => put(b"\n# Sentry Six Manager: skipped: the columns decoder was busy with another download; download this log alone (\"candump .log\") for its candump text\n")?,
+            Err(e) if e.busy => put(b"\n# Sentry Manager: skipped: the columns decoder was busy with another download; download this log alone (\"candump .log\") for its candump text\n")?,
             Err(e) if e.retry => return Err(std::io::Error::other(e.message)),
-            Err(e) => put(format!("\n# Sentry Six Manager: could not read this log as candump text: {}\n", e.message.replace(['\r', '\n'], " ")).as_bytes())?,
+            Err(e) => put(format!("\n# Sentry Manager: could not read this log as candump text: {}\n", e.message.replace(['\r', '\n'], " ")).as_bytes())?,
         }
         Ok(())
     }
@@ -1771,7 +1793,7 @@ impl Can {
                     if let Some(t) = tx.take() {
                         let _ = t.send(Err(e));
                     } else if !e.retry {
-                        let _ = w.write_all(format!("\n# Sentry Six Manager: could not read this log as candump text: {}\n", e.message.replace(['\r', '\n'], " ")).as_bytes());
+                        let _ = w.write_all(format!("\n# Sentry Manager: could not read this log as candump text: {}\n", e.message.replace(['\r', '\n'], " ")).as_bytes());
                     }
                 }
                 Ok(()) => {
@@ -1782,7 +1804,7 @@ impl Can {
                         }
                     } else if failed.is_none() {
                         if let Some(t) = found.truncated {
-                            let _ = w.write_all(format!("\n# Sentry Six Manager: this log ends early: {}\n", t.replace(['\r', '\n'], " ")).as_bytes());
+                            let _ = w.write_all(format!("\n# Sentry Manager: this log ends early: {}\n", t.replace(['\r', '\n'], " ")).as_bytes());
                         }
                     }
                 }
@@ -1898,7 +1920,7 @@ impl Can {
                         Ok((f, len)) => (None, zip::Source::Sized(len, Box::new(f))),
                         Err(e) => {
                             gone.lock().unwrap().push(name.clone());
-                            (Some(format!("{entry}.missing.txt")), zip::Source::Data(format!("Sentry Six Manager: {name} was deleted while this bundle was being made ({e}), so it is not in it.\n").into_bytes()))
+                            (Some(format!("{entry}.missing.txt")), zip::Source::Data(format!("Sentry Manager: {name} was deleted while this bundle was being made ({e}), so it is not in it.\n").into_bytes()))
                         }
                     })),
                 });
@@ -1993,7 +2015,7 @@ impl Can {
             let v = json!({
                 "vehicleKey": k3, "from": iso_of(from), "to": iso_of(to), "madeAt": iso_of(util::now_ms()), "logs": manifest,
                 "ids": { "count": list.len(), "unknown": list.iter().filter(|e| e.name.is_none()).count() },
-                "note": format!("The .log.xz files are exactly as the CAN Bridge uploaded them and signed them (xz; \"format\" says which: canbridge-candump-xz/1 is candump text, canbridge-columns-xz/2 the same lines as columns, which only Sentry Six Manager and the CAN Bridge's tools/columns-to-candump.js read).{} ids.csv is every CAN id seen in the range, from the index (frames per minute); \"unknown\" ones are not in the DBC set this server decodes the car with (its model's: model3dbc with opendbc's and the firmware overrides for a Model 3/Y, docs/can-bridge-api.md).", if with_text { " Each .log beside it is that log as candump text, made from it for this download (not signed: check the .log.xz)." } else { "" })
+                "note": format!("The .log.xz files are exactly as the CAN Bridge uploaded them and signed them (xz; \"format\" says which: canbridge-candump-xz/1 is candump text, canbridge-columns-xz/2 the same lines as columns, which only Sentry Manager and the CAN Bridge's tools/columns-to-candump.js read).{} ids.csv is every CAN id seen in the range, from the index (frames per minute); \"unknown\" ones are not in the DBC set this server decodes the car with (its model's: model3dbc with opendbc's and the firmware overrides for a Model 3/Y, docs/can-bridge-api.md).", if with_text { " Each .log beside it is that log as candump text, made from it for this download (not signed: check the .log.xz)." } else { "" })
             });
             format!("{}\n", json::pretty(&v)).into_bytes()
         };

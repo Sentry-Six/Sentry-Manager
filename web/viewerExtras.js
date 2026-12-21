@@ -18,6 +18,7 @@
 //     step: (dir) => …,            // one frame back (-1) or forward (+1), all cameras
 //     where: () => ({ vehicle, day, clip, second }) | null,   // for resume
 //     resumeTo: (pos) => …,        // go there (a link with at=…)
+//     clock: (hms) => …,           // "HH-MM-SS" in the page's clock format (12-hour without it)
 //     offerResume: true            // false when the page was opened at a given moment
 //   });
 //   extras.destroy();
@@ -140,7 +141,7 @@ export function followCarData(attach, { load = () => import('/web/statDash.js') 
   return () => { gone = true; off(); dash?.destroy(); dash = null; };
 }
 
-export function attachViewerExtras({ stage, videos: listVideos = () => [], main: mainVideo = () => null, buttons = null, step = null, where: whereNow = null, resumeTo = null, offerResume = true, stepsFixed = false, carData = false } = {}) {
+export function attachViewerExtras({ stage, videos: listVideos = () => [], main: mainVideo = () => null, buttons = null, step = null, where: whereNow = null, resumeTo = null, offerResume = true, stepsFixed = false, carData = false, clock = clockOf } = {}) {
   addCss();
   // a page may attach this before everything it asks about exists yet
   const videos = () => { try { return (listVideos() || []).filter(Boolean); } catch { return []; } };
@@ -173,37 +174,47 @@ export function attachViewerExtras({ stage, videos: listVideos = () => [], main:
   let lastSave = 0;
   const remember = () => {
     const pos = where?.();
-    if (!pos?.vehicle || !pos.clip || Date.now() - lastSave < 4000) return;
+    if (held || !pos?.vehicle || !pos.clip || Date.now() - lastSave < 4000) return;
     lastSave = Date.now();
     saveResume({ ...pos, second: Math.floor(pos.second || 0) });
   };
-  const ticker = setInterval(remember, 5000);
+  // until the offer below is answered or turns out not to be needed, the spot saved before
+  // stays (a slow load, or an offer not seen), unless half a minute of footage has played here
+  let held = Boolean(offerResume && where && resumeTo);
+  let played = 0;
+  const ticker = setInterval(() => {
+    if (held && where?.() && !paused()) { played += 5; held = played < 30; }
+    remember();
+  }, 5000);
   cleanups.push(() => { clearInterval(ticker); lastSave = 0; remember(); });
-  if (offerResume && where && resumeTo) {
-    // what this page opened on, to tell a saved spot elsewhere from here
-    let gone = false; // the page was left before the offer came
-    cleanups.push(() => { gone = true; clearTimeout(offer); });
-    const offer = setTimeout(() => {
-      if (gone) return;
+  if (held) {
+    // what this page opened on, to tell a saved spot elsewhere from here: asked once a clip
+    // has been there for 2 seconds (a slow connection can take long to list the clips)
+    let seen = 0;
+    cleanups.push(() => clearInterval(offer));
+    const offer = setInterval(() => {
       const here = where();
-      const saved = here?.vehicle ? readResume(here.vehicle) : null;
-      if (!saved || (saved.clip === here.clip && Math.abs(saved.second - (here.second || 0)) < 10)) return;
-      if (saved.second < 5 && saved.clip === here.clip) return;
+      seen = here?.vehicle && here.clip ? seen + 1 : 0;
+      if (seen < 5) return;
+      clearInterval(offer);
+      const saved = readResume(here.vehicle);
+      if (!held || !saved || (saved.clip === here.clip && (saved.second < 5 || Math.abs(saved.second - (here.second || 0)) < 10))) { held = false; return; }
       const box = document.createElement('div');
       // (at the top where the page's own controls sit at the bottom)
       box.className = `sentry-x-resume${stepsFixed ? ' top' : ''}`;
       box.setAttribute('role', 'status');
       const at = timeAfter(saved.clip, saved.second);
       box.innerHTML = '<span></span><button type="button" data-go>Resume</button><button type="button" data-no>No thanks</button>';
-      box.firstChild.textContent = `Pick up where you left off: ${dayOf(saved.day)}, ${at ? clockOf(at) : saved.clip}?`;
+      box.firstChild.textContent = `Pick up where you left off: ${dayOf(saved.day)}, ${at ? clock(at) : saved.clip}?`;
       box.addEventListener('click', (e) => {
         if (e.target.closest('[data-go]')) resumeTo(saved);
+        if (e.target.closest('[data-no]')) held = false;
         if (e.target.closest('[data-go], [data-no]')) box.remove();
       });
       document.body.appendChild(box);
       const hide = setTimeout(() => box.remove(), 15000);
       cleanups.push(() => { clearTimeout(hide); box.remove(); });
-    }, 2500);
+    }, 500);
   }
 
   // ---- zoom a still (paused): wheel or pinch over a camera, drag to move
@@ -229,6 +240,7 @@ export function attachViewerExtras({ stage, videos: listVideos = () => [], main:
     const z = zoom.get(v);
     if (!z || z.s <= 1.01) {
       zoom.delete(v);
+      zoomWatch?.unobserve(v);
       touchOf(v);
       v.style.scale = '';
       v.style.translate = '';
@@ -263,9 +275,29 @@ export function attachViewerExtras({ stage, videos: listVideos = () => [], main:
     z.x = Math.min(0, Math.max(v.offsetWidth * (1 - s), px - ux * s));
     z.y = Math.min(0, Math.max(v.offsetHeight * (1 - s), py - uy * s));
     z.s = s;
+    z.w = v.offsetWidth;
+    z.h = v.offsetHeight;
     zoom.set(v, z);
+    zoomWatch?.observe(v);
     apply(v);
   }
+  // a zoomed camera that changed size (the phone turned, the window resized): the shift is in
+  // pixels of the old size, and could leave the whole picture outside its box
+  function refit() {
+    for (const [v, z] of zoom) {
+      const w = v.offsetWidth;
+      const h = v.offsetHeight;
+      if (!w || !h || (w === z.w && h === z.h)) continue;
+      z.x = Math.min(0, Math.max(w * (1 - z.s), z.x * (w / (z.w || w))));
+      z.y = Math.min(0, Math.max(h * (1 - z.s), z.y * (h / (z.h || h))));
+      z.w = w;
+      z.h = h;
+      apply(v);
+    }
+  }
+  const zoomWatch = window.ResizeObserver ? new ResizeObserver(refit) : null;
+  if (!zoomWatch) on(window, 'resize', refit);
+  cleanups.push(() => zoomWatch?.disconnect());
   const resetAll = () => { for (const v of [...zoom.keys()]) { zoom.delete(v); apply(v); } };
   on(stage, 'wheel', (e) => {
     const v = videoAt(e);
@@ -279,7 +311,9 @@ export function attachViewerExtras({ stage, videos: listVideos = () => [], main:
   const pts = new Map();
   let pinch = null;
   let drag = null;
+  let movedAt = 0; // when a drag of the picture was let go (its click comes just after)
   on(stage, 'pointerdown', (e) => {
+    movedAt = 0;
     const v = videoAt(e);
     if (!v || !paused()) return;
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY, v });
@@ -313,12 +347,19 @@ export function attachViewerExtras({ stage, videos: listVideos = () => [], main:
   const up = (e) => {
     pts.delete(e.pointerId);
     if (pts.size < 2) pinch = null;
-    if (!pts.size) drag = null;
+    if (!pts.size) {
+      if (drag?.moved) movedAt = performance.now();
+      drag = null;
+    }
   };
   on(stage, 'pointerup', up, true);
   on(stage, 'pointercancel', up, true);
   // a click that only moved the zoomed picture does not also act (swap cameras)
-  on(stage, 'click', (e) => { if (drag?.moved) { e.stopPropagation(); e.preventDefault(); } }, true);
+  on(stage, 'click', (e) => {
+    const after = movedAt && performance.now() - movedAt < 400;
+    movedAt = 0;
+    if (after) { e.stopPropagation(); e.preventDefault(); }
+  }, true);
   // a zoomed camera takes touches itself (no page zoom or scroll) while paused
   const touchMode = () => { for (const v of videos()) touchOf(v); };
 

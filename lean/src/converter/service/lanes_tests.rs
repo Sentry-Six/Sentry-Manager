@@ -122,7 +122,7 @@ fn sample_timeline() -> Timeline {
 }
 
 /// The service's tools: every clip H.264, every encode verified ok or not as
-/// the test says, the encoder chosen by the real planner.
+/// the test says (a clip that begins with "hevc" is H.265), the encoder chosen by the real planner.
 pub struct FakeTools {
     pub planner: Arc<Planner<Arc<FakeProbe>>>,
     pub ffmpeg: String,
@@ -130,14 +130,18 @@ pub struct FakeTools {
     /// the snapshot registry a passing verdict records its snapshot in
     pub registry: OnceLock<Arc<crate::converter::snapshot::Registry>>,
     pub verified: Mutex<Vec<String>>,
+    /// every clip's timeline (None: sample_timeline's)
+    pub timeline: Option<Timeline>,
 }
 impl Tools for FakeTools {
     fn video_dimensions(&self,_s:&str,_c:&Arc<AtomicBool>)->Option<(u64,u64)> {Some((2896,1876))}
-    fn inspect_video(&self, _s: &str, _c: &Arc<AtomicBool>) -> CResult<Inspected> {
-        Ok(Inspected { codec: "h264".into(), duration_seconds: 2.0 })
+    fn inspect_video(&self, s: &str, _c: &Arc<AtomicBool>) -> CResult<Inspected> {
+        // (a clip that cannot be read fails as ffprobe says it, without the share's error)
+        let bytes = fs::read(s).map_err(|_| CError::code("VIDEO_INSPECTION_FAILED"))?;
+        Ok(Inspected { codec: if bytes.starts_with(b"hevc") { "h265" } else { "h264" }.into(), duration_seconds: 2.0 })
     }
     fn read_timeline(&self, _s: &str, _c: &AtomicBool) -> CResult<Timeline> {
-        Ok(sample_timeline())
+        Ok(self.timeline.clone().unwrap_or_else(sample_timeline))
     }
     fn write_telemetry(&self, _codec: &str, _p: &str, _t: &Timeline, _c: &AtomicBool) -> CResult<()> {
         Ok(())
@@ -227,11 +231,21 @@ pub struct HarnessOptions {
     pub nodes: Option<Arc<dyn super::lanes::NodeLanes>>,
     pub compare: Option<Arc<dyn Fn(&str, &str, &Arc<AtomicBool>, Option<f64>) -> Value + Send + Sync>>,
     pub hold_discovered: Option<Arc<dyn Fn(&Value, &Value) -> bool + Send + Sync>>,
+    pub timeline: Option<Timeline>,
+    /// while set, every node is listed as one that cannot be reached
+    pub nodes_away: Option<Arc<AtomicBool>>,
+    /// while set, no node is listed (removed)
+    pub nodes_removed: Option<Arc<AtomicBool>>,
+    /// the nodes that cannot be reached now, by id
+    pub away: Arc<Mutex<Vec<String>>>,
+    /// the free space beside the originals
+    pub free_space: Option<u64>,
+    pub clip_limit: Option<usize>,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { gpu_memory: None, clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None }
+        HarnessOptions { gpu_memory: None, clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, away: Default::default(), free_space: None, clip_limit: None }
     }
 }
 
@@ -263,7 +277,7 @@ impl Harness {
         }
         let probe = Arc::new(FakeProbe { works: o.works.clone(), calls: AtomicUsize::new(0), advertised: None });
         let planner = Arc::new(Planner::new(probe.clone(), "linux", "ffmpeg"));
-        let tools = Arc::new(FakeTools { planner: planner.clone(), ffmpeg: ffmpeg.to_string_lossy().to_string(), verify_ok: o.verify_ok, registry: OnceLock::new(), verified: Mutex::new(vec![]) });
+        let tools = Arc::new(FakeTools { planner: planner.clone(), ffmpeg: ffmpeg.to_string_lossy().to_string(), verify_ok: o.verify_ok, registry: OnceLock::new(), verified: Mutex::new(vec![]), timeline: o.timeline.clone() });
         let tools2 = tools.clone();
         let devices = o.devices.clone();
         let resolved = Arc::new(Mutex::new(vec![]));
@@ -279,6 +293,10 @@ impl Harness {
         disc.fixed = Some(Arc::new(move || dev3.clone()));
         ro.discovery = Some(disc);
         let (nodes, compare) = (o.nodes.clone(), o.compare.clone());
+        if let Some(free) = o.free_space {
+            ro.replacement_free_space = Some(Box::new(move |_| Ok(free)));
+        }
+        let (away, removed, clip_limit, gone) = (o.nodes_away.clone(), o.nodes_removed.clone(), o.clip_limit, o.away.clone());
         ro.tune = Some(Box::new(move |so| {
             if let Some(gate) = o.gpu_memory { so.gpu_memory = gate; }
             if let Some(n) = nodes {
@@ -289,10 +307,26 @@ impl Harness {
             so.compare_picture = compare;
             so.resolve_device = Some(Arc::new(move |id: &str| {
                 r2.lock().unwrap().push(id.to_string());
-                dev2.iter().find(|d| d["id"] == id).cloned()
+                let mut d = dev2.iter().find(|d| d["id"] == id).cloned()?;
+                if d["kind"] == "node" && removed.as_ref().is_some_and(|r| r.load(Ordering::SeqCst)) {
+                    return None;
+                }
+                if d["kind"] == "node" && (away.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)) || gone.lock().unwrap().iter().any(|g| g == id)) {
+                    d["encoders"] = Value::Null;
+                    d["online"] = json!(false);
+                }
+                Some(d)
             }));
+            if let Some(n) = clip_limit {
+                so.job_clip_limit = n;
+            }
+            // (a share or node that comes back is seen soon)
+            so.backoff_initial_ms = 50;
+            so.backoff_max_ms = 200;
             so.default_device = Some(Arc::new(move |_c: &str| default.clone()));
             so.encode_stall_ms = 60_000;
+            // (the lanes run as many CPU encodes at once as set, on any machine)
+            so.read_host = Arc::new(super::cpu_gate::roomy_host);
         }));
         let conv = Converter::open(ro).unwrap();
         let _ = tools2.registry.set(conv.registry.clone());
@@ -1034,7 +1068,7 @@ fn folder_scope_repairs_during_successive_encodes_run_without_a_permission_pause
     }
     let id = h.service().start(&h.config(json!({}))).unwrap();
     let rt = h.service().ensure_runtime(&id).unwrap();
-    assert!(until(|| h.held().len() == 1 && rt.manifest().items.iter().filter(|i| i.str("resultCode") == Some("folder-not-writable")).count() == 2));
+    assert!(until(|| h.held().len() == 1 && rt.manifest().items.iter().filter(|i| i.str("resultCode").as_deref() == Some("folder-not-writable")).count() == 2));
     for (i, folder) in locked.iter().enumerate() {
         fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
         h.finish(&h.held()[0]);
@@ -1080,4 +1114,112 @@ fn a_found_clip_is_queued_while_the_scan_passes_over_clips_it_does_not_take() {
     let done = h.finish_job(&id);
     assert_eq!(done["state"], "completed");
     every_clip_encoded(&h, &done, 2);
+}
+
+fn results(job: &Value) -> Vec<String> {
+    let mut all: Vec<String> = job["items"].as_array().unwrap().iter().map(|i| format!("{}:{}", i["state"].as_str().unwrap_or(""), i["resultCode"].as_str().unwrap_or(""))).collect();
+    all.sort();
+    all
+}
+
+/// The clips no encode was started for.
+fn not_started(h: &Harness, clips: usize) -> Vec<PathBuf> {
+    let started: Vec<String> = h.spawned().into_iter().flat_map(|s| s.args).collect();
+    (0..clips).map(|i| h.dir.path().join("footage/RecentClips").join(clip_name(i))).filter(|p| !started.iter().any(|a| a.ends_with(p.file_name().unwrap().to_str().unwrap()))).collect()
+}
+
+#[test]
+fn a_second_run_to_a_separate_folder_skips_what_is_there_and_copies_h265_clips() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    let h = Harness::new(HarnessOptions { clips: 2, hold: false, verify_ok: true, ..Default::default() });
+    let id = h.service().start(&h.config(json!({}))).unwrap();
+    assert_eq!(results(&h.finish_job(&id)), vec!["completed:converted"; 2]);
+    let encoded = h.spawned().len();
+    // two new clips, one of them H.265 already
+    let rc = h.dir.path().join("footage/RecentClips");
+    fs::write(rc.join(clip_name(2)), vec![0u8; 4000]).unwrap();
+    fs::write(rc.join(clip_name(3)), b"hevc already").unwrap();
+    let id = h.service().start(&h.config(json!({}))).unwrap();
+    let job = h.finish_job(&id);
+    assert_eq!(results(&job), vec!["completed:converted", "completed:copied", "skipped:already-in-destination", "skipped:already-in-destination"]);
+    assert_eq!(h.spawned().len(), encoded + 1, "only the new H.264 clip is encoded");
+    assert_eq!(fs::read(h.dir.path().join("out/RecentClips").join(clip_name(3))).unwrap(), b"hevc already", "copied as it is");
+}
+
+#[test]
+fn a_clip_still_being_copied_when_found_is_converted_by_the_size_it_has_then() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    let h = Harness::new(HarnessOptions { clips: 3, verify_ok: true, ..Default::default() });
+    let id = h.service().start(&h.config(json!({}))).unwrap();
+    assert!(until(|| h.held().len() == 1 && h.service().get(&id).unwrap()["discoveryComplete"] == true));
+    // (the last one: the next may be read already while the first encodes)
+    let grown = not_started(&h, 3).pop().unwrap();
+    fs::write(&grown, vec![0u8; 9000]).unwrap();
+    let job = h.finish_job(&id);
+    assert_eq!(results(&job), vec!["completed:converted"; 3]);
+    let item = job["items"].as_array().unwrap().iter().find(|i| i["relativePath"].as_str().is_some_and(|r| r.ends_with(grown.file_name().unwrap().to_str().unwrap()))).unwrap().clone();
+    assert_eq!(item["sourceBytes"], 9000, "{item}");
+}
+
+#[test]
+fn a_dropped_share_pauses_the_queued_clips_and_a_deleted_clip_is_missing() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    let h = Harness::new(HarnessOptions { clips: 4, verify_ok: true, ..Default::default() });
+    let id = h.service().start(&h.config(json!({}))).unwrap();
+    assert!(until(|| h.held().len() == 1 && h.service().get(&id).unwrap()["discoveryComplete"] == true));
+    fs::remove_file(not_started(&h, 4).pop().unwrap()).unwrap();
+    let (share, away) = (h.dir.path().join("footage"), h.dir.path().join("footage-away"));
+    fs::rename(&share, &away).unwrap();
+    h.finish_all();
+    let state = || h.service().get(&id).unwrap()["state"].as_str().unwrap_or("").to_string();
+    assert!(until(|| state().contains("network")), "paused for the share: {}", state());
+    fs::rename(&away, &share).unwrap();
+    let job = h.finish_job(&id);
+    assert_eq!(results(&job), vec!["completed:converted", "completed:converted", "completed:converted", "failed:source-missing"]);
+}
+
+#[test]
+fn retry_failed_does_not_start_the_next_part_again() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    let h = Harness::new(HarnessOptions { clips: 3, hold: false, verify_ok: true, clip_limit: Some(2), ..Default::default() });
+    fs::write(h.ctl.join("fail-if"), "front.mp4").unwrap();
+    let first = h.service().start(&h.config(json!({}))).unwrap();
+    let jobs = || h.service().list().unwrap();
+    assert!(until(|| jobs().len() == 2 && jobs().iter().all(|j| ["completed", "failed"].contains(&j["state"].as_str().unwrap_or("")))), "the next part runs by itself");
+    assert!(until(|| h.service().get(&first).unwrap()["moreAfter"].is_null()), "the first part no longer names it");
+    fs::remove_file(h.ctl.join("fail-if")).unwrap();
+    h.service().retry_failed(&first).unwrap();
+    assert_eq!(results(&h.finish_job(&first)), vec!["completed:converted"; 2]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(jobs().len(), 2, "the next part is not run again");
+}
+
+#[test]
+fn another_clip_sends_the_speed_while_the_lead_is_not_encoding() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    let h = Harness::new(HarnessOptions { clips: 2, ..Default::default() });
+    let id = h.service().start(&h.config(json!({ "concurrency": 2 }))).unwrap();
+    assert!(until(|| h.held().len() == 2 && h.service().active_encodes().len() == 2));
+    let rt = h.service().ensure_runtime(&id).unwrap();
+    {
+        let mut s = rt.lock();
+        let lead = s.lead_item_id().unwrap();
+        let other = s.encodes.iter().map(|(i, _)| i.clone()).find(|i| *i != lead).unwrap();
+        assert!(s.sends_speed(&lead) && !s.sends_speed(&other));
+        let at = s.encodes.iter().position(|(i, _)| *i == lead).unwrap();
+        let live = s.encodes.remove(at);
+        assert!(s.sends_speed(&other), "the lead is checked or saved now");
+        s.encodes.insert(at, live);
+    }
+    h.finish_job(&id);
 }

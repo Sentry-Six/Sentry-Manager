@@ -659,6 +659,7 @@
                                     <small class="converter-disclosure" data-i18n="ui.converter.parallelCustomHint">More than your graphics card or drive can handle makes conversion slower, not faster. The benchmark finds the best number for this PC.</small>
                                 </label>
                                 <p id="converterConcurrencyHint" class="converter-disclosure" data-i18n="ui.converter.parallelConversionsHint">How many clips are converted at the same time. Hardware encoders may limit simultaneous sessions; software encoding uses more CPU and memory.</p>
+                                <p id="converterCpuLimitNote" class="converter-disclosure converter-cpu-limit" role="status" hidden></p>
                             </fieldset>
 
                             <fieldset class="converter-fieldset">
@@ -695,7 +696,7 @@
                                 <label class="converter-confirm-row">
                                     <input id="converterAutoEnabled" type="checkbox">
                                     <span><strong data-i18n="ui.converter.autoEnable">Convert new clips automatically</strong>
-                                    <small data-i18n="ui.converter.autoDetail">Checks the source folder on a schedule and converts only clips it hasn't handled yet, with the settings above (saved when you turn this on or change an option here).</small></span>
+                                    <small data-i18n="ui.converter.autoDetail">Checks the source folder on a schedule and converts only clips it hasn't handled yet, with the settings above (saved when you turn this on; changing the schedule leaves them as they are).</small></span>
                                 </label>
                                 <div class="converter-auto-grid">
                                     <label class="converter-field" for="converterAutoInterval">
@@ -875,6 +876,9 @@
             </section>
 
         </div>
+
+        <!-- The hours of the day on screen (web/dayHours.js, drawn by script.js) -->
+        <div id="hoursRow" class="hours-row" hidden></div>
 
         <!-- Controls -->
         <div class="controls">

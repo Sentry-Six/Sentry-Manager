@@ -68,6 +68,37 @@ fn a_day_file_round_trips() {
 }
 
 #[test]
+fn a_day_file_reads_as_its_whole_value_does() {
+    // (what parse_day was: the file read whole as one value)
+    let whole = |text: &str| match serde_json::from_str::<Value>(text).ok() {
+        None => None,
+        Some(Value::Object(o)) => Some(Some(o.into_iter().map(|(k, v)| (k, Entry::from_value(v))).collect::<Entries>())),
+        Some(_) => Some(None),
+    };
+    let shown = |d: Option<Option<Entries>>| d.map(|d| d.map(|d| day_value(&d).to_string()));
+    let a = clip().to_string();
+    for text in [
+        format!(r#"{{"a":{a},"b":[1,2,null,null],"odd":[1],"x":"y","n":null}}"#),
+        format!(r#"{{"a":[1,2,null,null],"b":{a},"a":[3,4,null,null]}}"#),
+        format!(r#" {{ "a" : {a} }} "#),
+        "{}".into(),
+        "[1]".into(),
+        "3".into(),
+        "null".into(),
+        format!(r#"{{"a":{a}}} x"#),
+        format!(r#"{{"a":{a}"#),
+        r#"{"a":[1,2,[0.1,1e2,-0],{"b":null,"t":null,"v":null,"g":[],"k":2}]}"#.into(),
+        "".into(),
+    ] {
+        assert_eq!(shown(read_day(&text)), shown(whole(&text)), "{text}");
+        assert_eq!(parse_day(&text).map(|d| day_value(&d).to_string()), whole(&text).flatten().map(|d| day_value(&d).to_string()), "{text}");
+    }
+    let day = parse_day(&format!(r#"{{"a":[1,2,null,null],"b":{a},"a":[3,4,null,null]}}"#)).unwrap();
+    assert_eq!(day.keys().collect::<Vec<_>>(), ["a", "b"]);
+    assert_eq!(day["a"].num(0), Some(3.0));
+}
+
+#[test]
 fn a_summary_in_another_key_order_stays_as_read() {
     let text = r#"[10,20,[1,2],{"k":2,"g":[],"v":[0,2],"t":null,"b":null}]"#;
     let e = Entry::from_value(serde_json::from_str(text).unwrap());

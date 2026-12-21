@@ -7,11 +7,12 @@
 
 use super::cancel::Cancel;
 use super::ctx::{Level, NodesCtx};
-use super::main_side::{EncodeRequest, Nodes};
+use super::main_side::{EncodeRequest, Nodes, BUSY_LINE};
 use crate::converter::contracts::js_round;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -192,7 +193,8 @@ impl NodeBenchmark {
         fallback.unwrap_or((Vec::new(), false))
     }
 
-    fn encode_one(&self, node: &str, s: &Sample, codec: &str, signal: &Cancel) -> bool {
+    /// Whether the node encoded the sample; `busy` is set when it was full of other clips.
+    fn encode_one(&self, node: &str, s: &Sample, codec: &str, signal: &Cancel, busy: &AtomicBool) -> bool {
         let target = self.0.work_dir.join(format!("{}.mp4", super::hex(&super::random_bytes(8))));
         let child = match self.0.nodes.encode(EncodeRequest {
             device: format!("node:{node}"), source: s.file.clone(), target: target.clone(), codec: codec.into(), bitrate: Some(s.bitrate), quality: None,
@@ -205,13 +207,17 @@ impl NodeBenchmark {
         let id = signal.on_abort(move || {
             k.kill("SIGTERM");
         });
-        let (code, _) = child.wait();
+        let (code, _) = child.wait_with(|text| {
+            if text.lines().any(|l| l == BUSY_LINE) {
+                busy.store(true, Ordering::SeqCst);
+            }
+        });
         signal.remove(id);
         let _ = std::fs::remove_file(&target);
         code == Some(0)
     }
 
-    fn run_level(&self, node: &str, level: i64, list: &[Sample], codec: &str, signal: &Cancel) -> Value {
+    fn run_level(&self, node: &str, level: i64, list: &[Sample], codec: &str, signal: &Cancel, busy: &AtomicBool) -> Value {
         let n = (level * 2).max(2) as usize;
         let queue: Mutex<std::collections::VecDeque<Sample>> = Mutex::new((0..n).map(|i| list[i % list.len()].clone()).collect());
         let started = Instant::now();
@@ -219,11 +225,11 @@ impl NodeBenchmark {
         std::thread::scope(|sc| {
             for _ in 0..level {
                 sc.spawn(|| loop {
-                    if signal.aborted() {
+                    if signal.aborted() || busy.load(Ordering::SeqCst) {
                         break;
                     }
                     let Some(s) = queue.lock().unwrap().pop_front() else { break };
-                    if self.encode_one(node, &s, codec, signal) {
+                    if self.encode_one(node, &s, codec, signal, busy) {
                         *done.lock().unwrap() += 1;
                     } else {
                         *failed.lock().unwrap() += 1;
@@ -268,7 +274,11 @@ impl NodeBenchmark {
                 return Ok(());
             }
             self.set(id, |s| s.phase = Some(format!("Converting {level} at once")));
-            let result = self.run_level(id, level, &list, codec, signal);
+            let busy = AtomicBool::new(false);
+            let result = self.run_level(id, level, &list, codec, signal, &busy);
+            if busy.load(Ordering::SeqCst) {
+                return Err("The node is busy with other clips. Benchmark it when it is done.".into());
+            }
             let mut stop = false;
             self.set(id, |s| {
                 s.results.push(result.clone());
@@ -295,6 +305,9 @@ impl NodeBenchmark {
         if codec != "h265" && codec != "av1" {
             return Err((400, "Codec: h265 or av1.".into()));
         }
+        if self.0.nodes.converting_on(id) {
+            return Err((409, "This node is converting clips now. Benchmark it when the conversion is done or paused.".into()));
+        }
         let controller = Cancel::new();
         self.0.states.lock().unwrap().insert(id.into(), State {
             codec: codec.into(), state: "running", phase: Some("Starting".into()), results: vec![], suggested: None, error: None,
@@ -305,7 +318,8 @@ impl NodeBenchmark {
         let me = self.clone();
         let (id2, codec2) = (id.to_string(), codec.to_string());
         std::thread::spawn(move || {
-            let r = me.benchmark(&id2, &codec2, &controller);
+            // (one that crashes has ended too: automatic conversion waits while a benchmark runs)
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.benchmark(&id2, &codec2, &controller))).unwrap_or_else(|_| Err("The benchmark stopped unexpectedly. Try it again.".into()));
             let now = me.0.ctx.now_ms();
             me.set(&id2, |s| {
                 match &r {

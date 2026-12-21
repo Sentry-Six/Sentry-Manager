@@ -7,6 +7,7 @@ import { notify } from '../ui/notifications.js';
 import { formatTimeHMS } from '../ui/timeDisplay.js';
 import { initBlurZoneEditor, getNormalizedCoordinates, resetBlurZoneEditor, generateMaskImage, getCanvasDimensions } from '../ui/blurZoneEditor.js';
 import { filePathToUrl } from '../lib/utils.js';
+import { onePedalScale } from '../core/seiExtractor.js';
 import { parseTimestampKeyToEpochMs } from '../core/clipBrowser.js';
 import { t, getCurrentLanguage, onLanguageChange } from '../lib/i18n.js';
 
@@ -2194,6 +2195,8 @@ export async function startExport() {
                                 // Extract SEI data from this segment
                                 const mp4 = new DashcamMP4(buffer);
                                 const frames = mp4.parseFrames(SeiMetadata);
+                                // (the pedal as 0-1, whichever scale this car records)
+                                await onePedalScale(frames.flatMap(f => DashcamMP4.recordsOf(f).map(([, sei]) => ({ sei }))), entry.file.path || entry.file.webkitRelativePath || entry.file.name);
 
                                 // Convert segment-relative timestamps to absolute time
                                 for (const frame of frames) {

@@ -43,6 +43,11 @@ const FIRST_FOLLOW_UP_MS: i64 = 500;
 const MIN_GAP_MS: i64 = 250;
 const SAVE_EVERY_MS: i64 = 5 * 60 * 1000;
 const REPROBE_MS: i64 = 10 * 60 * 1000;
+/// An alert still raised when sampling ends is looked at again at the next tick, then after 5
+/// minutes and at most hourly, each time long enough to clear it (alerts::HOLD_MS).
+const ALERT_LOOK_MS: i64 = alerts::HOLD_MS + 10_000;
+const ALERT_WAIT_FIRST_MS: i64 = 5 * 60 * 1000;
+const ALERT_WAIT_MAX_MS: i64 = 60 * 60 * 1000;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const TOP_PROCESSES: usize = 40;
 
@@ -325,6 +330,8 @@ struct Engine {
     last_save: i64,
     dirty: bool,
     ticked_day: Option<String>,
+    /// when raised alerts are looked at next with nothing else sampling, and the wait before it
+    alert_look: Option<(i64, i64)>,
     ffmpeg: Value,
     ffmpeg_asked: bool,
     warned: HashSet<String>,
@@ -396,6 +403,7 @@ impl Stats {
             last_save: now,
             dirty: false,
             ticked_day: None,
+            alert_look: None,
             ffmpeg_asked: o.ffmpeg_version.is_some(),
             ffmpeg: ffmpeg.clone(),
             warned: HashSet::new(),
@@ -522,7 +530,7 @@ impl Stats {
             .take(TOP_PROCESSES)
             .map(|x| {
                 let name = if x.pid == p.app_pid {
-                    "sentry-six-manager".to_string()
+                    "sentry-manager".to_string()
                 } else if let Some(enc) = encoders.get(&x.pid).and_then(|e| e.encoder.clone()).filter(|s| !s.is_empty()) {
                     format!("{} · {enc}", x.comm)
                 } else {
@@ -848,12 +856,22 @@ impl Stats {
 
     /// Called once a minute by the app's housekeeping: on the first call of a
     /// day, while nothing samples, the network counters are read once and saved.
+    /// An alert still raised is sampled for again now and then, so it clears.
     pub fn tick(&self) {
         let mut e = self.e.lock().unwrap();
+        if !e.alerts.any_raised() {
+            e.alert_look = None;
+        }
         if e.stopped || e.sampling {
             return;
         }
         let t = self.now();
+        if e.alerts.any_raised() && e.alert_look.is_none_or(|(next, _)| t >= next) {
+            let wait = e.alert_look.map_or(ALERT_WAIT_FIRST_MS, |(_, w)| (w * 2).min(ALERT_WAIT_MAX_MS));
+            e.alert_look = Some((t + wait, wait));
+            self.touch_in(&mut e, Some(ALERT_LOOK_MS));
+            return;
+        }
         let day = energy::day_key(t);
         if e.ticked_day.as_deref() == Some(day.as_str()) {
             return;
@@ -880,10 +898,15 @@ impl Stats {
 
     /// Energy from now on also counts for this job (None: no job). A job keeps sampling running.
     pub fn mark_job(&self, job: Option<&str>) {
+        self.mark_jobs(&job.map(String::from).into_iter().collect::<Vec<_>>());
+    }
+
+    /// mark_job for every job that runs now: the energy is split evenly over them.
+    pub fn mark_jobs(&self, jobs: &[String]) {
         let mut e = self.e.lock().unwrap();
-        e.energy.mark_job(job);
+        e.energy.mark_jobs(jobs);
         e.dirty = true;
-        if job.is_some() {
+        if !jobs.is_empty() {
             self.start(&mut e);
         }
     }

@@ -249,6 +249,10 @@
       return '/';
     }
   })();
+  // a sign-in sent before the server answered waits for the handler below
+  let early = false;
+  const hold = (e) => { e.preventDefault(); early = true; };
+  $('form').addEventListener('submit', hold);
   const me = await fetch('/api/auth/me', { credentials: 'same-origin' }).then((r) => r.json()).catch(() => ({}));
   if (me.user) {
     location.replace(next);
@@ -316,7 +320,7 @@
     }
     document.body.classList.remove('igniting');
     const data = res ? await res.json().catch(() => ({})) : {};
-    const msg = data.error || (res ? `Sign-in failed (${res.status}).` : 'Sentry Six Manager cannot be reached.');
+    const msg = data.error || (res ? `Sign-in failed (${res.status}).` : 'Sentry Manager cannot be reached.');
     // (a banned address is told to try later: no countdown)
     if (res && res.status === 429 && data.code !== 'BANNED') {
       const m = /(\d+)\s*s/.exec(msg);
@@ -326,4 +330,6 @@
     $('err').textContent = msg;
     form.password.select();
   });
+  form.removeEventListener('submit', hold);
+  if (early) form.requestSubmit();
 })();

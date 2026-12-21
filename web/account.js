@@ -66,7 +66,7 @@ export function createAccountPage(el, { scope } = {}) {
     <section aria-labelledby="sa-a" data-accounts-box hidden><h2 id="sa-a">Accounts</h2>
       <p class="sa-muted" style="margin:0"><b>Admin</b>: everything. <b>Watch only</b>: footage, the Viewer, maps, exports and starred moments; no deleting, converting or settings.</p>
       <div data-accounts></div>
-      <form class="sa-row" data-add><input name="username" placeholder="New account name" aria-label="New account name" required pattern="[A-Za-z0-9._@-]{1,64}">
+      <form class="sa-row" data-add><input name="username" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="New account name" aria-label="New account name" required pattern="[A-Za-z0-9._@-]{1,64}">
         <input name="password" type="password" placeholder="Its password (8+ characters)" aria-label="Its password" minlength="8" required autocomplete="new-password">
         <select name="role" aria-label="Role"><option value="viewer">Watch only</option><option value="admin">Admin</option></select>
         <button type="submit" class="sa-btn">Add account</button></form></section>
@@ -107,7 +107,7 @@ export function createAccountPage(el, { scope } = {}) {
     if (recovery) {
       box.innerHTML = `<p><span class="sa-on">On.</span> Keep these recovery codes somewhere safe: each signs in once without the phone. They are not shown again.</p>
         <div class="sa-codes">${recovery.map((c) => `<code>${esc(c)}</code>`).join('')}</div>
-        <div class="sa-row"><a class="sa-btn" download="sentry-six-manager-recovery-codes.txt" href="data:text/plain;charset=utf-8,${encodeURIComponent(`Sentry Six Manager recovery codes for ${me?.user}\n\n${recovery.join('\n')}\n`)}">Download them</a><button type="button" class="sa-btn" data-done>Done</button></div>`;
+        <div class="sa-row"><a class="sa-btn" download="sentry-manager-recovery-codes.txt" href="data:text/plain;charset=utf-8,${encodeURIComponent(`Sentry Manager recovery codes for ${me?.user}\n\n${recovery.join('\n')}\n`)}">Download them</a><button type="button" class="sa-btn" data-done>Done</button></div>`;
       return;
     }
     if (setup) {
@@ -148,6 +148,7 @@ export function createAccountPage(el, { scope } = {}) {
       const setup = await guarded(() => api('/api/auth/2fa/start', { method: 'POST' }));
       if (setup) draw2fa(setup);
     } else if (t.closest('[data-2fa-off]')) {
+      if (!confirm('Turn two-step sign-in off? Signing in then needs only the password, and the recovery codes stop working.')) return;
       if (await guarded(() => api('/api/auth/2fa/disable', { method: 'POST' }))) draw2fa();
     } else if (t.closest('[data-done]')) {
       draw2fa();

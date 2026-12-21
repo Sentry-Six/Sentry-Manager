@@ -1,4 +1,4 @@
-Sentry Six Manager
+Sentry Manager
 Copyright 2025-2026 Jhoan Romero
 
 Built on Sentry Studio (https://github.com/ChadR23/Sentry-Six), the Sentry Six
@@ -11,15 +11,15 @@ remain under their original licenses (MIT or Apache 2.0, as noted per
 section). The PolyForm Noncommercial terms do NOT apply to those; the terms
 named in each section below do.
 
-If a file is not listed below, it is original work of the Sentry Six Manager
+If a file is not listed below, it is original work of the Sentry Manager
 authors and is covered by the PolyForm Noncommercial License 1.0.0.
 
 ================================================================================
 1. Earlier releases  --  MIT License
 ================================================================================
 
-Sentry Six Manager was released under the MIT License up to and including
-commit 0688e30 (2026-11-13). Copies of those releases keep the MIT terms
+Sentry Manager (then named Sentry Six Manager) was released under the MIT
+License up to and including commit 0688e30 (2026-11-13). Copies of those releases keep the MIT terms
 below. Code carried over from them keeps this copyright notice, as the MIT
 License requires:
 

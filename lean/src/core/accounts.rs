@@ -115,6 +115,16 @@ fn meta_key(u: &str) -> String {
     format!("account:{u}")
 }
 
+/// Where an account's Viewer dashboards are kept (ui/mod.rs).
+fn dash_key(u: &str) -> String {
+    format!("dash:{u}")
+}
+
+/// Which notifications a watch-only account read (ops/notes.rs read_key).
+fn read_key(u: &str) -> String {
+    format!("notify-read:{u}")
+}
+
 /// The JSON an /api/accounts answer lists.
 pub fn account_json(username: &str, created_at: i64, role: &str, two_factor: bool) -> Value {
     json!({ "username": username, "createdAt": created_at, "role": role, "twoFactor": two_factor })
@@ -126,7 +136,7 @@ impl Accounts {
     }
 
     pub fn with_clock(db: Arc<Db>, now: Box<dyn Fn() -> i64 + Send + Sync>) -> Accounts {
-        Accounts { db, issuer: "Sentry Six Manager".into(), pending: Mutex::new(HashMap::new()), records: Mutex::new(()), now }
+        Accounts { db, issuer: "Sentry Manager".into(), pending: Mutex::new(HashMap::new()), records: Mutex::new(()), now }
     }
 
     /// `{ role: 'admin', ...stored }`; an error when the account's record cannot be read
@@ -197,6 +207,10 @@ impl Accounts {
         }
         // (its record goes with it: a later account of that name never takes its role or two-step secret)
         self.db.delete_user_with(username, &[(&meta_key(username), &Value::Null)])?;
+        // (and its Viewer dashboards and read notifications; what could not be cleared goes when
+        // the name is used again)
+        let _ = self.db.del(&dash_key(username));
+        let _ = self.db.del(&read_key(username));
         Ok(())
     }
 
@@ -206,7 +220,29 @@ impl Accounts {
         if !ROLES.contains(&role) {
             return Err(refuse(400, "The role is admin or viewer."));
         }
+        // (what a removed account of that name left, also one removed before it went with it)
+        self.db.del(&dash_key(username))?;
+        self.db.del(&read_key(username))?;
         Ok((meta_key(username), json!({ "role": role })))
+    }
+
+    // ---- what's new
+    /// The newest build whose changes this account has seen (What's new), None before the first.
+    pub fn changelog_seen(&self, username: &str) -> Result<Option<u64>, DbError> {
+        Ok(self.meta(username)?.get("changelogSeen").and_then(Value::as_u64).filter(|n| *n > 0))
+    }
+
+    /// Records that this account has seen the changes up to `build` (never goes back); the newest seen.
+    pub fn set_changelog_seen(&self, username: &str, build: u64, current: Option<u64>) -> Result<u64, DbError> {
+        let _one = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.meta(username)?;
+        let was = m.get("changelogSeen").and_then(Value::as_u64).unwrap_or(0);
+        if build <= was && current.is_none_or(|n| was <= n) {
+            return Ok(was);
+        }
+        m.insert("changelogSeen".into(), json!(build));
+        self.set_meta(username, &m)?;
+        Ok(build)
     }
 
     // ---- two-step sign-in
@@ -378,6 +414,7 @@ static VIEWER_POSTS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"^/api/dashboards$",
         r"^/api/notifications/[^/]+/(read|dismiss)$",
         r"^/api/notifications/read$",
+        r"^/api/changelog/seen$",
         r"^/api/studio/(readDir|readFile|exists|stat|thumbnail)$",
     ]
     .iter()
@@ -401,6 +438,7 @@ static VIEWER_HIDDEN: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"^/api/sentryusb/security",
         r"^/api/reports(/|$)",
         r"^/api/settings/work-limits",
+        r"^/api/mqtt",
     ]
     .iter()
     .map(|r| Regex::new(r).unwrap())
@@ -434,6 +472,18 @@ mod tests {
     }
 
     #[test]
+    fn switching_images_rebases_a_higher_seen_build_once() {
+        let (_, accounts) = accounts_at(Arc::new(AtomicI64::new(0)));
+        accounts.set_changelog_seen("user", 191, Some(191)).unwrap();
+        let builds = [json!({"build":52}), json!({"build":51})];
+        let unseen = || super::super::changelog::unseen(&builds, Some(52), accounts.changelog_seen("user").unwrap());
+        assert_eq!(unseen(), [52]);
+        assert_eq!(accounts.set_changelog_seen("user", 52, Some(52)).unwrap(), 52);
+        assert!(unseen().is_empty());
+        assert_eq!(accounts.set_changelog_seen("user", 51, Some(52)).unwrap(), 52);
+    }
+
+    #[test]
     fn totp_as_node() {
         // values from server/accounts.js
         assert_eq!(totp("JBSWY3DPEHPK3PXP", 1), "996554");
@@ -461,6 +511,25 @@ mod tests {
         a.remove("two").unwrap();
         assert_eq!(db.get("account:two").unwrap(), Some(Value::Null));
         assert_eq!(a.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_new_account_never_gets_a_removed_one_s_dashboards() {
+        let (db, a) = accounts_at(Arc::new(AtomicI64::new(0)));
+        db.put_user("boss", "s", "h").unwrap();
+        db.put_user("guest", "s", "h").unwrap();
+        a.set_role("guest", "viewer").unwrap();
+        db.set("dash:guest", &json!({ "boards": [{ "id": "b1" }] })).unwrap();
+        db.set("dash:boss", &json!({ "boards": [{ "id": "b2" }] })).unwrap();
+        db.set("notify-read:guest", &json!({ "1": 1 })).unwrap();
+        a.remove("guest").unwrap();
+        assert_eq!((db.get("dash:guest").unwrap(), db.get("notify-read:guest").unwrap()), (None, None));
+        // left by an account removed before this
+        db.set("dash:guest", &json!({ "boards": [{ "id": "b1" }] })).unwrap();
+        db.set("notify-read:guest", &json!({ "1": 1 })).unwrap();
+        assert_eq!(a.first_record("guest", "viewer").unwrap().0, "account:guest");
+        assert_eq!((db.get("dash:guest").unwrap(), db.get("notify-read:guest").unwrap()), (None, None));
+        assert!(db.get("dash:boss").unwrap().is_some(), "nobody else's");
     }
 
     #[test]
@@ -495,7 +564,7 @@ mod tests {
         db.put_user("u", "s", "h").unwrap();
         let s = a.start_totp("u").unwrap();
         let secret = s["secret"].as_str().unwrap().to_string();
-        assert!(s["uri"].as_str().unwrap().starts_with("otpauth://totp/Sentry%20Six%20Manager%3Au?secret="));
+        assert!(s["uri"].as_str().unwrap().starts_with("otpauth://totp/Sentry%20Manager%3Au?secret="));
         let now = clock.load(Ordering::SeqCst);
         let code = totp(&secret, now / 1000 / 30);
         let recovery = a.enable_totp("u", &code).unwrap();

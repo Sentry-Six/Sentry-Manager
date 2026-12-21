@@ -220,9 +220,25 @@ pub fn serialized_header_size(payload: u64, original_header: u64) -> CResult<u64
 
 /// serializeBox(type, payload, forceExtended)
 pub fn serialize_box(typ: &[u8; 4], payload: &[u8], original_header: u64) -> CResult<Vec<u8>> {
-    let h = serialized_header_size(payload.len() as u64, original_header)?;
-    let total = payload.len() as u64 + h;
-    let mut out = Vec::with_capacity(total as usize);
+    let mut out = Vec::new();
+    append_box(&mut out, typ, payload, original_header)?;
+    Ok(out)
+}
+
+/// serialize_box written onto the end of `out` (no copy of the payload of its own: a
+/// rebuilt file's media data goes straight into the new file)
+pub fn append_box(out: &mut Vec<u8>, typ: &[u8; 4], payload: &[u8], original_header: u64) -> CResult<()> {
+    append_box_header(out, typ, payload.len() as u64, original_header)?;
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+/// The header serialize_box gives a box with `payload` bytes, written onto the end of
+/// `out` (its payload is then appended by the caller, piece by piece)
+pub fn append_box_header(out: &mut Vec<u8>, typ: &[u8; 4], payload: u64, original_header: u64) -> CResult<()> {
+    let h = serialized_header_size(payload, original_header)?;
+    let total = payload + h;
+    out.reserve(total as usize);
     if h == 16 {
         out.extend_from_slice(&1u32.to_be_bytes());
         out.extend_from_slice(typ);
@@ -231,8 +247,7 @@ pub fn serialize_box(typ: &[u8; 4], payload: &[u8], original_header: u64) -> CRe
         out.extend_from_slice(&(total as u32).to_be_bytes());
         out.extend_from_slice(typ);
     }
-    out.extend_from_slice(payload);
-    Ok(out)
+    Ok(())
 }
 
 pub fn make_box(typ: &[u8; 4], payload: &[u8]) -> CResult<Vec<u8>> {
@@ -549,6 +564,12 @@ pub fn track_timescale(tree: &Tree, track: usize, err: fn(&str, String) -> CErro
 /// rewriteChunkOffsets(buffer, tree, delta): the whole file again with every
 /// chunk offset moved by `delta`, stco tables promoted to co64 where needed.
 pub fn rewrite_chunk_offsets(tree: &Tree, delta: i128) -> CResult<Vec<u8>> {
+    rewrite_chunk_offsets_with_room(tree, delta, 0)
+}
+
+/// rewrite_chunk_offsets, its Vec with room for `room` more bytes (what the caller then
+/// inserts: no second copy of the whole file)
+pub fn rewrite_chunk_offsets_with_room(tree: &Tree, delta: i128, room: usize) -> CResult<Vec<u8>> {
     let tracks = tracks_with_unique_ids(tree)?;
     let mut all = Vec::new();
     for t in tracks {
@@ -625,7 +646,7 @@ pub fn rewrite_chunk_offsets(tree: &Tree, delta: i128) -> CResult<Vec<u8>> {
         Ok(payload + serialized_header_size(payload, n.header)?)
     }
     let shape: Vec<(usize, bool)> = tables.iter().map(|t| (t.offsets.len(), t.co64)).collect();
-    planned(tree, ROOT, &by_node, &shape)?;
+    let total = planned(tree, ROOT, &by_node, &shape)?;
 
     fn ser(
         tree: &Tree,
@@ -654,20 +675,18 @@ pub fn rewrite_chunk_offsets(tree: &Tree, delta: i128) -> CResult<Vec<u8>> {
                     p[8 + k * 4..12 + k * 4].copy_from_slice(&(v as u32).to_be_bytes());
                 }
             }
-            out.extend(serialize_box(if *co64 { b"co64" } else { b"stco" }, &p, n.header)?);
+            append_box(out, if *co64 { b"co64" } else { b"stco" }, &p, n.header)?;
             return Ok(());
         }
-        let payload = if !n.children.is_empty() {
+        if !n.children.is_empty() {
             let mut p = Vec::new();
             for &c in &n.children {
                 ser(tree, c, by_node, tables_out, &mut p)?;
             }
-            p
+            append_box(out, &n.typ, &p, n.header)
         } else {
-            tree.payload(i)?.to_vec()
-        };
-        out.extend(serialize_box(&n.typ, &payload, n.header)?);
-        Ok(())
+            append_box(out, &n.typ, tree.payload(i)?, n.header)
+        }
     }
     let mut tables_out = Vec::new();
     for t in &tables {
@@ -677,7 +696,8 @@ pub fn rewrite_chunk_offsets(tree: &Tree, delta: i128) -> CResult<Vec<u8>> {
         }
         tables_out.push((t.co64, v));
     }
-    let mut out = Vec::with_capacity(tree.buf.len());
+    // (the rebuilt file's own size: one allocation, never grown and copied)
+    let mut out = Vec::with_capacity(usize::try_from(total).unwrap_or(0).saturating_add(room));
     ser(tree, ROOT, &by_node, &tables_out, &mut out)?;
     Ok(out)
 }
@@ -748,6 +768,32 @@ pub mod tests {
         let big = rewrite_chunk_offsets(&t, 1 << 33).unwrap();
         assert_eq!(big.len(), f.len() + 4);
         assert!(big.windows(4).any(|w| w == b"co64"));
+        // with room for what the caller inserts: the same bytes, in one allocation that
+        // already holds the rebuilt file (promoted tables too) and the room
+        for (delta, room) in [(100, 0), (100, 64), (1 << 33, 0), (1 << 33, 1000)] {
+            let r = rewrite_chunk_offsets_with_room(&t, delta, room).unwrap();
+            assert_eq!(r, rewrite_chunk_offsets(&t, delta).unwrap());
+            assert!(r.capacity() >= r.len() + room, "{delta} {room}");
+        }
+    }
+
+    #[test]
+    fn a_box_written_onto_the_end_is_the_box_serialize_box_gives() {
+        for (payload, header) in [(&b""[..], 8), (&b"abc"[..], 8), (&b"abcdef"[..], 16), (&[7u8; 300][..], 16)] {
+            let alone = serialize_box(b"mdat", payload, header).unwrap();
+            let mut out = b"before".to_vec();
+            append_box(&mut out, b"mdat", payload, header).unwrap();
+            assert_eq!(&out[..6], b"before");
+            assert_eq!(&out[6..], &alone[..]);
+            let mut pieces = b"before".to_vec();
+            append_box_header(&mut pieces, b"mdat", payload.len() as u64, header).unwrap();
+            pieces.extend_from_slice(payload);
+            assert_eq!(pieces, out);
+        }
+        // a payload too big for an ordinary header is refused, with nothing written
+        let mut out = vec![1u8];
+        assert!(append_box_header(&mut out, b"mdat", UINT32_MAX, 8).is_err());
+        assert_eq!(out, [1u8]);
     }
 
     /// A one-track file whose stsz says `count` samples of `default` bytes each (a table of

@@ -71,6 +71,20 @@ pub fn free_bytes(p: &Path) -> Option<f64> {
     Some(s.f_bavail as f64 * s.f_frsize as f64)
 }
 
+/// A written file's bytes forced to the disk before it gets its name, so a power cut never leaves
+/// an empty file under it. (A file system that cannot do that, as some network shares, is let be.)
+pub fn sync_file(f: &std::fs::File) -> std::io::Result<()> {
+    match f.sync_all() {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS | libc::EBADF | libc::EPERM | libc::EACCES)) => Ok(()),
+        r => r,
+    }
+}
+
+/// A folder's new names forced to the disk, where the file system can.
+pub fn sync_dir(dir: &Path) {
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+}
+
 /// Random bytes from the kernel.
 pub fn random(n: usize) -> Vec<u8> {
     let mut b = vec![0u8; n];

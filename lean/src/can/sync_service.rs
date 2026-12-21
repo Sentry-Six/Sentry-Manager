@@ -32,6 +32,9 @@ pub struct CanSync {
     running: Mutex<bool>,
     cv: Condvar,
     status: Mutex<(bool, u64, usize, Option<String>)>,
+    /// the start worked out for a clip of the hour that comes twice (see `start_for`), by its CAN
+    /// keys and file; forgotten when a log is indexed
+    passes: Mutex<HashMap<(String, PathBuf), f64>>,
 }
 
 fn front_of(real: &Path) -> PathBuf {
@@ -59,7 +62,7 @@ fn relative(root: &Path, p: &Path) -> Option<String> {
 
 impl CanSync {
     pub fn new(dir: PathBuf, ctx: Arc<dyn CanCtx>, series: SeriesFn, keys_for: Box<dyn Fn(&str) -> Vec<String> + Send + Sync>) -> CanSync {
-        CanSync { dir, ctx, series, keys_for, idle: Box::new(|| true), pause_ms: 200, stores: Mutex::new(HashMap::new()), todo: Mutex::new(IndexMap::new()), running: Mutex::new(false), cv: Condvar::new(), status: Mutex::new((false, 0, 0, None)) }
+        CanSync { dir, ctx, series, keys_for, idle: Box::new(|| true), pause_ms: 200, stores: Mutex::new(HashMap::new()), todo: Mutex::new(IndexMap::new()), running: Mutex::new(false), cv: Condvar::new(), status: Mutex::new((false, 0, 0, None)), passes: Mutex::new(HashMap::new()) }
     }
 
     fn file_of(&self, key: &str) -> PathBuf {
@@ -131,6 +134,38 @@ impl CanSync {
         let mut k = keys.to_vec();
         k.sort();
         k.join(",")
+    }
+
+    /// A clip's start: its name's. In the hour that comes twice when the clocks go back the name
+    /// does not say which one: the one there is CAN data of, and with data of both the one whose
+    /// data fits the clip's own telemetry better. When that does not tell either, the name's
+    /// usual time, as before. `real`: the clip's file, when it may be read.
+    pub fn start_for(&self, v: &Car, keys: &[String], name: &str, real: Option<&Path>) -> Option<f64> {
+        let (one, other) = super::prune::starts_of(v, name)?;
+        let (Some(other), false) = (other, keys.is_empty()) else { return Some(one) };
+        let front = real.map(front_of);
+        let id = front.clone().map(|f| (Self::keys_tag(keys), f));
+        if let Some(t) = id.as_ref().and_then(|id| self.passes.lock().unwrap().get(id).copied()) {
+            return Some(t);
+        }
+        let has = |t: f64| (self.series)(keys, t - SEARCH_MS, t + 60_000.0 + SEARCH_MS).values().any(|p| !p.is_empty());
+        let start = match (has(one), has(other), &front) {
+            (true, true, Some(f)) => {
+                let (a, b) = (self.estimate(keys, f, one), self.estimate(keys, f, other));
+                // (a file that does not answer now: not remembered)
+                if a.failed || b.failed {
+                    return Some(one);
+                }
+                let fit = |e: &Estimate| (["clock", "speed"].iter().position(|m| *m == e.result.method).unwrap_or(2), e.result.matches);
+                if fit(&b) > fit(&a) { other } else { one }
+            }
+            (false, true, _) => other,
+            _ => one,
+        };
+        if let Some(id) = id {
+            self.passes.lock().unwrap().insert(id, start);
+        }
+        Some(start)
     }
 
     /// forClip: a clip's sync (worked out on its own now, for its whole drive in the background).
@@ -234,10 +269,15 @@ impl CanSync {
         if keys.is_empty() {
             return Ok(());
         }
-        let Some((rec_id, fronts)) = self.recording_of(&v, rel) else { return Ok(()) };
+        let Some((rec_id, mut fronts)) = self.recording_of(&v, rel) else { return Ok(()) };
         if fronts.is_empty() {
             return Ok(());
         }
+        for c in &mut fronts {
+            let name = c.rel.rsplit('/').next().unwrap_or(&c.rel);
+            c.start = self.start_for(&v, &keys, name, Some(&c.real)).unwrap_or(c.start);
+        }
+        fronts.sort_by(|a, b| a.start.total_cmp(&b.start));
         let mut meta: Vec<(PathBuf, f64, String)> = Vec::new();
         let mut dc: Vec<DriveClip> = Vec::new();
         for c in fronts {
@@ -281,6 +321,7 @@ impl CanSync {
         if !from.is_finite() || !to.is_finite() {
             return;
         }
+        self.passes.lock().unwrap().clear();
         let mut cars = Vec::new();
         let mut stores: Vec<String> = vec![key.to_string()];
         for v in self.ctx.vehicles() {
@@ -355,5 +396,55 @@ impl CanSync {
         while *r {
             r = self.cv.wait(r).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod pass_tests {
+    use super::*;
+
+    struct NoCtx;
+    impl CanCtx for NoCtx {
+        fn data_dir(&self) -> PathBuf {
+            std::env::temp_dir()
+        }
+        fn setting(&self, _: &str) -> Result<Option<Value>, String> {
+            Ok(None)
+        }
+        fn set_setting(&self, _: &str, _: Value) -> Result<(), String> {
+            Ok(())
+        }
+        fn vehicles(&self) -> Vec<Car> {
+            Vec::new()
+        }
+        fn scan_of(&self, _: &str) -> Option<Scan> {
+            None
+        }
+        fn rescan(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn share_healthy(&self, _: &str) -> bool {
+            true
+        }
+        fn announce(&self, _: &str) {}
+        fn audit(&self, _: &str, _: &str) {}
+    }
+
+    #[test]
+    fn a_clip_of_the_hour_that_comes_twice_starts_where_its_can_data_is() {
+        let utc = |h| super::super::tz::utc_ms(2026, 11, 1, h, 30, 0) as f64;
+        let start = |data_at: Option<f64>, name: &str| {
+            let series: SeriesFn = Box::new(move |_, from, to| data_at.filter(|t| *t >= from && *t <= to).map(|t| ("DI_vehicleSpeed".to_string(), vec![(t, 1.0)])).into_iter().collect());
+            let sync = CanSync::new(std::env::temp_dir(), Arc::new(NoCtx), series, Box::new(|_| Vec::new()));
+            let car = Car { id: "car1".into(), name: "Car".into(), timezone: "America/Chicago".into(), root: None, studio_root: None, car: None };
+            sync.start_for(&car, &["abcdef123456".to_string()], name, None)
+        };
+        const CLIP: &str = "2026-11-01_01-30-00-front.mp4";
+        assert_eq!(start(Some(utc(6) + 5000.0), CLIP), Some(utc(6)), "the first pass");
+        assert_eq!(start(Some(utc(7) + 5000.0), CLIP), Some(utc(7)), "the second");
+        assert_eq!(start(None, CLIP), Some(utc(6)), "no data: as before");
+        // any other hour has one time
+        assert_eq!(start(Some(utc(7)), "2026-11-01_03-30-00-front.mp4"), Some(utc(9)));
+        assert_eq!(start(None, "notes.txt"), None);
     }
 }

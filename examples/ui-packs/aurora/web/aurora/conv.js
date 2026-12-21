@@ -2,6 +2,7 @@
 // by whoever listens; full snapshots and progress-only updates merge here.
 
 import { invoke, CLIENT_ID } from './core.js';
+import { errorWords } from '/web/clipFailure.js';
 
 export const ACTIVE = new Set(['discovering', 'waiting', 'staging', 'encoding', 'writing-telemetry', 'verifying', 'copying', 'replacing', 'paused', 'paused_network']);
 export const PAUSED = new Set(['paused', 'paused_network']);
@@ -22,6 +23,7 @@ export const GROUPS = [['RecentClips', 'Recent drives'], ['SavedClips', 'Saved c
 const ERRORS = {
   REPLACEMENT_CONFIRMATION_REQUIRED: 'Confirm that the originals may be replaced.',
   REPLACEMENT_UNAVAILABLE: 'This storage can’t replace originals safely. Use a separate folder.',
+  SOURCE_READ_ONLY: 'This vehicle’s folder is read-only for this server, so its originals can’t be replaced. Give the server write access to it, or use a separate folder.',
   PATH_NOT_ALLOWED: 'That folder is outside the vehicle shares and output folders.',
   PATH_OVERLAP: 'The output folder can’t be inside the footage folder.',
   PATH_UNAVAILABLE: 'That folder can’t be reached right now.',
@@ -43,7 +45,7 @@ const ERRORS = {
 export function explain(err) {
   if (err?.code === 'CONVERTER_FAILED') return `The Encoder couldn't start: ${err.message?.replace(/\.$/, '') || 'Check the server log for details'}. Fix the problem, then restart the container.`;
   if (err?.code === 'DEVICE_UNSUPPORTED' && err.details?.device) return `${err.details.device} can’t encode ${CODEC[err.details.codec] || err.details.codec}. Set it to 0 or pick another codec.`;
-  return ERRORS[err?.code] || (typeof err?.code === 'string' && /\s/.test(err.code) ? err.code : err?.code ? `The converter said: ${String(err.code).toLowerCase().replace(/_/g, ' ')}.` : 'Something went wrong.');
+  return ERRORS[err?.code] || errorWords(err?.code);
 }
 
 /** Counts of a snapshot, whether its item list is complete or trimmed. */
@@ -84,16 +86,20 @@ export class Pace {
 }
 
 // ---------- the shared stream ----------
-const live = { known: false, es: null, snap: null, listeners: new Set(), bench: new Set(), subscribed: false, retry: 1000 };
+// why what converts cannot be shown ('' when it can): never drawn as "nothing converts"
+export const NOT_SHOWN = 'Only an admin can see the Encoder, and from outside only when the rules in Settings → Security allow it.';
+const refused = (err) => /only watch|home network/i.test(String(err?.code || ''));
+const live = { known: false, problem: '', es: null, snap: null, listeners: new Set(), bench: new Set(), subscribed: false, retry: 1000 };
 
 function deliver() {
   for (const fn of [...live.listeners]) {
-    try { fn(live.snap); } catch (err) { console.warn(err); }
+    try { fn(live.snap, live.problem); } catch (err) { console.warn(err); }
   }
 }
 
 export function apply(next) {
   live.known = true;
+  live.problem = '';
   if (!next) {
     live.snap = null;
   } else if (!next.state) {
@@ -114,6 +120,12 @@ export async function refreshCurrent() {
     // (a newer revision of the same job, or another job, or none)
     if (!r.value) apply(null);
     else apply(r.value);
+  } else if (!live.known) {
+    live.problem = refused(r.error) ? NOT_SHOWN : explain(r.error);
+    deliver();
+    // (a server that was starting or away: asked again; a refusal stays one)
+    clearTimeout(live.again);
+    if (!refused(r.error)) live.again = setTimeout(() => { if (!live.known && live.listeners.size) refreshCurrent(); }, 5000);
   }
   return r;
 }
@@ -154,12 +166,12 @@ function closeIfIdle() {
   live.subscribed = false;
 }
 
-/** fn(snapshot) on every change; returns stop(). */
+/** fn(snapshot, problem) on every change (problem: why there is none to show); returns stop(). */
 export function follow(fn) {
   live.listeners.add(fn);
   open();
-  if (live.known) fn(live.snap);
-  else refreshCurrent().then((r) => { if (!r.ok) fn(null); });
+  if (live.known) fn(live.snap, '');
+  else refreshCurrent();
   return () => {
     live.listeners.delete(fn);
     setTimeout(closeIfIdle, 0);

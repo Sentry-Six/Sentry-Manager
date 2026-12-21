@@ -52,9 +52,11 @@ function hero(v, admin) {
     : '';
   const health = s.healthy === false
     ? `<p class="note bad" style="margin-top:14px">${icon('warn')} ${esc(s.lastError || 'The footage can’t be reached right now.')}${s.hint ? ` ${esc(s.hint)}` : ''}</p>`
-    : s.writable === false ? '<p class="note warn" style="margin-top:14px">Read-only: footage can be watched, not converted or moved.</p>' : '';
+    // (the folder answers, but the footage is not there: its drive is not mounted)
+    : v.scanError ? `<p class="note bad" style="margin-top:14px">${icon('warn')} The footage can’t be read. ${esc(v.scanError)}</p>`
+    : s.writable === false ? s.full ? '<p class="note warn" style="margin-top:14px">The share is full: empty the Recycle Bin or free some space.</p>' : '<p class="note warn" style="margin-top:14px">Read-only: footage can be watched, not converted or moved.</p>' : '';
   const line = inv.recordings !== undefined
-    ? `${plural(inv.recordings, 'recording')} · ${bytes(inv.bytes)} of footage${typeof inv.days === 'number' ? ` · ${plural(inv.days, 'day')}` : ''}${v.saved?.bytes ? ` · ${bytes(v.saved.bytes)} freed by conversions` : ''}${v.scanning ? ' · scanning now' : inv.scannedAt ? ` · checked ${ago(inv.scannedAt)}` : ''}`
+    ? `${plural(inv.recordings, 'recording')} · ${bytes(inv.bytes)} of footage${typeof inv.days === 'number' ? ` · ${plural(inv.days, 'day')}` : ''}${v.saved?.bytes ? ` · ${bytes(v.saved.bytes)} saved by conversions` : ''}${v.scanning ? ' · scanning now' : inv.scannedAt ? ` · checked ${ago(inv.scannedAt)}` : ''}`
     : v.scanning ? 'Looking through the footage for the first time…' : 'Not scanned yet.';
   return `<section class="sky-hero glass">
     <div>
@@ -82,11 +84,11 @@ function hero(v, admin) {
   </section>`;
 }
 
-function attention(stats) {
+function attention(stats, admin) {
   const notes = state.notes.slice(0, 5);
   const alerts = (stats?.alerts || []).filter((a) => !notes.some((n) => n.title === a.message));
   if (!notes.length && !alerts.length) return `<div class="empty" style="padding:16px 0"><div class="empty-orb">${icon('check')}</div><p class="muted">All calm. Nothing needs you.</p></div>`;
-  return `<ul class="list">${notes.map((n) => `<li class="attn ${esc(n.level)}"><span class="dot ${n.level === 'critical' ? 'bad' : n.level === 'info' ? 'ok' : 'warn'}" style="margin-top:7px"></span><div><b>${esc(unitText(n.title))}</b><br><span class="muted small">${esc(unitText(n.message || ''))} · ${esc(ago(n.createdAt))}</span></div><button class="btn ghost icon" type="button" data-dismiss="${esc(n.id)}" aria-label="Dismiss ${esc(n.title)}">${icon('x')}</button></li>`).join('')}
+  return `<ul class="list">${notes.map((n) => `<li class="attn ${esc(n.level)}"><span class="dot ${n.level === 'critical' ? 'bad' : n.level === 'info' ? 'ok' : 'warn'}" style="margin-top:7px"></span><div><b>${esc(unitText(n.title))}</b><br><span class="muted small">${esc(unitText(n.message || ''))} · ${esc(ago(n.createdAt))}</span></div>${admin ? `<button class="btn ghost icon" type="button" data-dismiss="${esc(n.id)}" aria-label="Dismiss ${esc(n.title)}">${icon('x')}</button>` : ''}</li>`).join('')}
     ${alerts.map((a) => `<li class="attn ${esc(a.level)}"><span class="dot ${a.level === 'error' ? 'bad' : 'warn'}" style="margin-top:7px"></span><div>${esc(unitText(a.message))}<br><span class="muted small">from the server monitor</span></div></li>`).join('')}</ul>`;
 }
 
@@ -151,10 +153,11 @@ function serverHtml(s, hist) {
     ${temps.length ? `<details class="more-info"><summary>${icon('temp', 'ico-sm')} Temperatures${hottest ? ` · hottest ${esc(hottest.label)} ${deg(hottest.value)}` : ''}</summary><div class="row" style="margin-top:6px">${temps.map((t) => `<span class="chip${t.value >= 80 ? ' red' : t.value >= 65 ? ' amber' : ''}">${esc(t.label)} ${deg(t.value)}</span>`).join('')}</div></details>` : ''}
     ${(s.processes?.top || []).length ? `<details class="more-info"><summary>Busiest processes (${esc(s.processes.scope || '')})</summary><div class="table-wrap"><table class="tbl stack-sm"><thead><tr><th>Process</th><th>CPU</th><th>Memory</th></tr></thead><tbody>${s.processes.top.slice(0, 8).map((x) => `<tr><td data-label="Process">${esc(x.name)} <span class="muted tiny">${esc(x.pid)}</span></td><td data-label="CPU">${pct(x.cpu, 1)}</td><td data-label="Memory">${bytes(x.memB)}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
     ${(s.unlock || []).length ? `<details class="more-info"><summary>See more of the server</summary><ul class="list small">${s.unlock.map((u) => `<li><div>${esc(u.adds)}: add <code>${esc(u.compose)}</code> to the compose file.</div></li>`).join('')}</ul></details>` : ''}
-    <p class="muted tiny" style="margin-top:12px">${esc(s.host?.hostname || '')} · ${esc(s.host?.os || '')} ${esc(s.host?.kernel || '')} · up ${esc(Math.round((s.host?.uptimeS || 0) / 3600))} h · Sentry Six ${esc(s.host?.version || '')}</p><div class="actions start"><a class="btn sm" href="/api/stats/export.csv?range=24h" download>${icon('download')} Export 24 h (CSV)</a><a class="btn sm" href="/api/stats/export.csv?range=15m" download>Last 15 min</a></div>`;
+    <p class="muted tiny" style="margin-top:12px">${esc(s.host?.hostname || '')} · ${esc(s.host?.os || '')} ${esc(s.host?.kernel || '')} · up ${esc(Math.round((s.host?.uptimeS || 0) / 3600))} h · Sentry Manager ${esc(s.host?.version || '')}</p><div class="actions start"><a class="btn sm" href="/api/stats/export.csv?range=24h" download>${icon('download')} Export 24 h (CSV)</a><a class="btn sm" href="/api/stats/export.csv?range=15m" download>Last 15 min</a></div>`;
 }
 
-function encoderHtml(snap, enc) {
+function encoderHtml(snap, enc, problem) {
+  if (!snap && problem) return `<div><p class="stat-big">Not shown</p><p class="muted small">${esc(problem)}</p></div>`;
   if (!snap) return `<div class="row" style="gap:18px">${ring(0, { size: 92, stroke: 9, label: 'No conversion' })}<div><p class="stat-big">Idle</p><p class="muted small">No conversion running.</p></div></div><div class="actions start"><a class="btn sm" href="#/encoder">${icon('orbit')} Open the Encoder</a></div>`;
   const c = counts(snap);
   const frac = c.total ? c.done / c.total : 0;
@@ -162,7 +165,7 @@ function encoderHtml(snap, enc) {
   return `<div class="row" style="gap:18px;flex-wrap:nowrap">${ring(frac, { size: 92, stroke: 9, cls: 'violet', label: `${pct(frac * 100)} done` })}
     <div style="min-width:0"><p class="stat-big">${pct(frac * 100)}</p><p class="muted small">${esc(STATE_TEXT[snap.state] || snap.state)} · ${c.done}/${c.total} clips · ${esc(CODEC[snap.config?.codec] || '')}</p>
     ${active && enc?.devices?.length ? `<p class="muted tiny">${enc.devices.map((d) => `${esc(d.name || 'CPU')} ×${d.workers}`).join(' · ')}</p>` : ''}
-    ${snap.counters?.savedBytes ? `<p class="small" style="color:#c9ffe9">${bytes(snap.counters.savedBytes)} saved</p>` : ''}</div></div>
+    ${snap.counters?.savedBytes ? `<p class="small" style="color:#c9ffe9">${snap.config?.outputMode === 'separate' ? `copies ${bytes(snap.counters.savedBytes)} smaller` : `${bytes(snap.counters.savedBytes)} saved`}</p>` : ''}</div></div>
     <div class="actions start"><a class="btn sm" href="#/encoder">${icon('orbit')} ${active ? 'Watch it' : 'Open the Encoder'}</a></div>`;
 }
 
@@ -188,11 +191,13 @@ export default {
   topics: ['vehicles', 'inventory', 'notifications', 'bin', 'jobs'],
   async mount(ctx) {
     const { body } = ctx;
-    const admin = (await api('/api/auth/me')).role === 'admin';
+    const me = await api('/api/auth/me');
+    const admin = me.role === 'admin';
     if (!ctx.alive()) return;
     let stats = null;
     let hist = null;
     let snap = null;
+    let convProblem = ''; // why what converts cannot be shown
     let pollTimer = 0;
     let dead = false;
     let days = null;
@@ -216,7 +221,7 @@ export default {
     const drawHero = () => {
       $('#hero', body).innerHTML = hero(current(), admin);
     };
-    const drawAttention = () => { $('#w-attention', body).innerHTML = attention(stats); };
+    const drawAttention = () => { $('#w-attention', body).innerHTML = attention(stats, admin); };
     const drawServer = () => {
       const box = $('#w-server', body);
       const open = $$('details', box).map((d) => d.open);
@@ -225,7 +230,7 @@ export default {
         : serverHtml(stats, hist) + (statsErr ? `<p class="muted tiny">The last update didn’t come through (${esc(statsErr)}); trying again.</p>` : '');
       $$('details', box).forEach((d, i) => { if (open[i]) d.open = true; });
     };
-    const drawEncoder = () => { $('#w-encoder', body).innerHTML = encoderHtml(snap, stats?.encoder); };
+    const drawEncoder = () => { $('#w-encoder', body).innerHTML = encoderHtml(snap, stats?.encoder, convProblem); };
     const drawKeep = () => {
       const v = current();
       const el = $('#w-keep-body', body);
@@ -237,7 +242,7 @@ export default {
       const savedN = state.vehicles.reduce((n, x) => n + (x.saved?.clips || 0), 0);
       el.innerHTML = `<div class="stat-grid">
         <div class="stat"><span class="stat-label">Recycle Bin</span><span class="stat-val">${bytes(v.binBytes)}</span><span class="muted tiny">${plural(v.binItems || 0, 'item')}</span></div>
-        <div class="stat"><span class="stat-label">Freed by conversions</span><span class="stat-val">${savedB ? bytes(savedB) : 'None yet'}</span><span class="muted tiny">${savedB ? `${plural(savedN, 'clip')} replaced${state.vehicles.length > 1 ? ' · all cars' : ''}` : 'counted as clips are replaced'}</span></div>
+        <div class="stat"><span class="stat-label">Saved by conversions</span><span class="stat-val">${savedB ? bytes(savedB) : 'None yet'}</span><span class="muted tiny">${savedB ? `${plural(savedN, 'clip')} replaced${state.vehicles.length > 1 ? ' · all cars' : ''}` : 'counted as clips are replaced'}</span></div>
         <div class="stat"><span class="stat-label">Days of footage</span><span class="stat-val">${typeof state.footageDays === 'number' ? state.footageDays.toLocaleString() : '—'}</span><span class="muted tiny">${state.vehicles.length > 1 ? 'any car' : v.inventory?.firstDay ? `since ${esc(dayTitle(v.inventory.firstDay))}` : 'recorded'}</span></div>
         ${(() => { const f = fullIn(v.storage); return `<div class="stat${f?.tone === 'bad' ? ' bad' : f?.tone === 'warn' ? ' warn' : ''}"><span class="stat-label">Full in</span><span class="stat-val">${esc(f ? f.short : '—')}</span><span class="muted tiny">${f ? (v.storage.capped ? 'policies delete old footage' : `at ${bytes(v.storage.perDay)} a day`) : 'not known yet'}</span></div>`; })()}
         <div class="stat"><span class="stat-label">Policy</span><span class="stat-val">${p?.enabled ? 'On' : 'Off'}</span><span class="muted tiny">${p?.enabled ? (keeps.length ? keeps.map(([c, d]) => `${esc(c)} ${d} d`).join(' · ') : 'keeps everything') : 'nothing is moved by itself'}</span></div></div>
@@ -341,7 +346,7 @@ export default {
     api('/api/stats/history?range=15m', { timeoutMs: 15000 }).then((h) => { hist = h.series || {}; if (!dead) liveDraw($('#w-server', body), drawServer); }).catch(() => { hist = {}; });
     poll();
     if (admin) setTimeout(loadLogs, 50);
-    const stopConv = admin && follow((s) => { snap = s; if (!dead) liveDraw($('#w-encoder', body), drawEncoder); });
+    const stopConv = admin && follow((s, problem) => { snap = s; convProblem = problem; if (!dead) liveDraw($('#w-encoder', body), drawEncoder); });
 
     body.addEventListener('click', async (e) => {
       const car = e.target.closest('[data-car]');

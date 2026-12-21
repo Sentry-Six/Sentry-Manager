@@ -188,6 +188,11 @@ function dayText(at) {
   return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' });
 }
 
+/** Which events the counts and suggestions are from: 90 days, or a busy car's newest ones only. */
+export function spanText({ cut = 0, since = '' } = {}, day = (d) => d) {
+  return cut ? `of the last 90 days (the newest ${cut.toLocaleString('en-US')} of a car with more, so only those since ${day(since)} are all counted)` : 'of the last 90 days';
+}
+
 export function createPlacesSettings(el, { cls = {}, toast = () => {}, confirm = async () => window.confirm('Remove this place?'), dark, scope } = {}) {
   if (!document.getElementById('sentry-pl-css')) {
     const style = document.createElement('style');
@@ -202,7 +207,7 @@ export function createPlacesSettings(el, { cls = {}, toast = () => {}, confirm =
     <div class="pl-cols"><div class="pl-col">
     <section><h3>Saved places</h3><ul data-places><li class="pl-dim">Loading…</li></ul></section>
     <section><h3>Where the car parks most</h3>
-      <p class="${c.muted} pl-note">From where the car was in its Sentry and Saved events of the last 90 days. Spots a saved place covers already are left out.</p>
+      <p class="${c.muted} pl-note">From where the car was in its Sentry and Saved events <span data-span>of the last 90 days</span>. Spots a saved place covers already are left out.</p>
       <ul data-sugg><li class="pl-dim">Looking through the events…</li></ul></section>
     </div><div class="pl-col">
     <section data-mapsec><h3>On the map</h3>
@@ -381,6 +386,7 @@ export function createPlacesSettings(el, { cls = {}, toast = () => {}, confirm =
     const box = $('[data-sugg]');
     if (suggErr) { box.innerHTML = `<li class="pl-err">${esc(suggErr)}</li>`; return; }
     if (!sugg) return;
+    $('[data-span]').textContent = spanText(sugg, (d) => dayText(`${d}T12:00:00`));
     const list = sugg.suggestions || [];
     box.innerHTML = list.map((s, i) => {
       const where = [s.street, s.city].filter(Boolean).join(', ') || 'A spot without a street name';

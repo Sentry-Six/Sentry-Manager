@@ -264,6 +264,32 @@ pub fn usable_cpus(read: &dyn Fn(&str) -> String) -> usize {
     }
 }
 
+/// libavcodec's own decoder thread count when left to choose (threads auto): one more than
+/// the CPUs in this process's affinity, at most 16 (MAX_AUTO_THREADS). It does not see a
+/// cgroup CPU limit (compose `cpus:`), so in a container limited to 2 of 16 CPUs it starts 16
+/// frame threads, each holding frames of its own, that can never run at once.
+const FFMPEG_MAX_AUTO_THREADS: usize = 16;
+
+/// The `-threads` for a CPU decode: Some(the CPU limit rounded up, plus one, as ffmpeg's own
+/// rule counts) only when a cgroup CPU limit is below what ffmpeg would count from the
+/// affinity; None (ffmpeg's own choice, unchanged) otherwise. A decoder's frames are the same
+/// at any thread count; past the limit the extra threads only wait, holding memory.
+pub fn decode_threads_within_limit(read: &dyn Fn(&str) -> String) -> Option<usize> {
+    let allowed = allowed_cpus(&read("/proc/self/status"));
+    let limit = cgroup_cpu_limit(read)?;
+    if allowed == 0 || !limit.is_finite() || limit <= 0.0 {
+        return None;
+    }
+    let ffmpeg_own = (allowed + 1).min(FFMPEG_MAX_AUTO_THREADS);
+    let within = ((limit.ceil() as usize).max(1) + 1).min(FFMPEG_MAX_AUTO_THREADS);
+    (within < ffmpeg_own).then_some(within)
+}
+
+/// decode_threads_within_limit for this process
+pub fn decode_threads_here() -> Option<usize> {
+    decode_threads_within_limit(&read_trimmed)
+}
+
 fn read_trimmed(p: &str) -> String {
     std::fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()
 }
@@ -302,6 +328,9 @@ pub struct EncodeArgs<'a> {
     pub keep_order: bool,
     /// libx265's thread pool size (None: this machine's, default_x265_pools)
     pub x265_pools: Option<usize>,
+    /// pictures left out, as the decoder shows them (lead_in::filtered_frames:
+    /// the original's zero-length frames), in order
+    pub drop_frames: &'a [usize],
 }
 
 /// buildEncodeArgs (cpuPreset defaults to CPU_ENCODER_PRESET, as in Node)
@@ -331,7 +360,21 @@ pub fn build_encode_args(a: &EncodeArgs) -> Result<Vec<String>, String> {
     if a.hold_frames > 0 && a.hw_frames {
         return Err("Held lead-in frames need system-memory frames".into());
     }
-    let hold: Vec<String> = if a.hold_frames > 0 { vec![format!("tpad=start={}:start_mode=clone", a.hold_frames)] } else { vec![] };
+    if !a.drop_frames.is_empty() && a.hw_frames {
+        return Err("Frames left out need system-memory frames".into());
+    }
+    if a.drop_frames.len() > super::frame_num::MAX_ZERO_LENGTH_FRAMES || a.drop_frames.windows(2).any(|w| w[1] <= w[0]) {
+        return Err("dropFrames must be at most 600 increasing frame numbers".into());
+    }
+    // the pictures left out first (counted as decoded), then the held lead-in
+    let mut hold: Vec<String> = vec![];
+    if !a.drop_frames.is_empty() {
+        let each: Vec<String> = a.drop_frames.iter().map(|n| format!("eq(n\\,{n})")).collect();
+        hold.push(format!("select=not({})", each.join("+")));
+    }
+    if a.hold_frames > 0 {
+        hold.push(format!("tpad=start={}:start_mode=clone", a.hold_frames));
+    }
     let mut args: Vec<String> = Vec::new();
     let enc = a.encoder;
     if enc.ends_with("_vaapi") && !a.hw_frames {
@@ -421,6 +464,21 @@ pub fn build_encode_args(a: &EncodeArgs) -> Result<Vec<String>, String> {
         args.extend(v(&["-movflags", "+negative_cts_offsets"]));
     }
     Ok(args)
+}
+
+/// The original's decoder threads when the CPU decodes it for a CPU encoder (input
+/// options, before its -i). ffmpeg's own choice is a frame thread per CPU and one more,
+/// each holding frames of its own: on 4 CPUs about 55 MB more than two threads for a
+/// 2896x1876 HW4 front camera's encode (995 MB against 941 MB with ffmpeg 8), about
+/// 13 MB for a 1448x938 one. The decoder gives the same frames on any number of
+/// threads, so the encode's bytes are the same; the encoder's own threads, after -i,
+/// are not changed. Two threads decode a front camera over ten times faster than
+/// libx265 or SVT-AV1 encode it, with the same CPU time in all, so the encode is not
+/// held back. (GPU encoders, many times quicker, keep ffmpeg's own.)
+pub const CPU_DECODE_THREADS: &str = "2";
+
+pub fn cpu_decode_args() -> [String; 2] {
+    ["-threads".into(), CPU_DECODE_THREADS.into()]
 }
 
 /// decodeAccelArgs(encoder, { platform, vaapiDevice, zeroCopy, device })
@@ -697,7 +755,7 @@ impl<R: Runner> Planner<R> {
             return Ok(Some(Selected { family: family.into(), codec: cpu.codec, hardware: false, remote: false, timed_out: true, device: Some(chosen) }));
         }
         if self.cpu_warned.lock().unwrap().insert(key.clone()) {
-            eprintln!("[CONVERTER] {} cannot encode {}; its conversions use the CPU encoder.", d.name.clone().unwrap_or(d.id.clone()), if family == "h265" { "H.265" } else { "AV1" });
+            super::say::warn(format!("[CONVERTER] {} cannot encode {}; its conversions use the CPU encoder.", d.name.clone().unwrap_or(d.id.clone()), if family == "h265" { "H.265" } else { "AV1" }));
         }
         let s = Selected { family: family.into(), codec: cpu.codec, hardware: false, remote: false, timed_out: false, device: Some(chosen) };
         self.selections.lock().unwrap().insert(key, s.clone());
@@ -772,6 +830,36 @@ mod tests {
     }
 
     #[test]
+    fn the_cpu_decode_of_an_encode_has_a_set_number_of_decoder_threads() {
+        // (a set number, not ffmpeg's own 0: one per CPU and one more)
+        let [opt, n] = cpu_decode_args();
+        assert_eq!(opt, "-threads");
+        assert!(n.parse::<u32>().is_ok_and(|n| n >= 1), "{n}");
+        // (only input options: nothing of the encoder's own)
+        assert!(!build_encode_args(&EncodeArgs { codec: "h265", encoder: "libx265", bitrate: Some(1e6), ..Default::default() }).unwrap().iter().any(|a| a == "-threads"));
+    }
+
+    #[test]
+    fn a_cpu_decode_is_given_threads_only_past_a_cgroup_cpu_limit() {
+        let files = |allowed: &str, max: &str| {
+            let (a, m) = (format!("Name:\tx\nCpus_allowed_list:\t{allowed}\n"), max.to_string());
+            move |p: &str| match p {
+                "/proc/self/status" => a.clone(),
+                "/proc/self/cgroup" => "0::/\n".to_string(),
+                "/sys/fs/cgroup/cpu.max" => m.clone(),
+                _ => String::new(),
+            }
+        };
+        let t = |allowed: &str, max: &str| decode_threads_within_limit(&files(allowed, max));
+        // no limit, or one ffmpeg's own count already keeps to: ffmpeg's choice
+        assert_eq!((t("0-3", "max 100000"), t("0-3", ""), t("0-3", "400000 100000"), t("0-3", "350000 100000")), (None, None, None, None));
+        // 2 of 16 CPUs: 3, not 16; 2.5 rounds up; 1 of 4: 2; 20 of 64: 16 (ffmpeg's cap) is already ffmpeg's own
+        assert_eq!((t("0-15", "200000 100000"), t("0-15", "250000 100000"), t("0-3", "100000 100000"), t("0-63", "2000000 100000")), (Some(3), Some(4), Some(2), None));
+        // 14 of 64: 15; an affinity it cannot read: ffmpeg's choice
+        assert_eq!((t("0-63", "1400000 100000"), t("", "200000 100000")), (Some(15), None));
+    }
+
+    #[test]
     fn libx265_gets_a_thread_pool_of_the_usable_cpus_on_linux() {
         assert_eq!((default_x265_pools("linux", 12), default_x265_pools("macos", 12), default_x265_pools("windows", 8), default_x265_pools("linux", 0)), (12, 0, 0, 0));
         let args = |enc: &str, pools: Option<usize>| build_encode_args(&EncodeArgs { codec: if enc.starts_with("lib") && enc != "libx265" { "av1" } else { "h265" }, encoder: enc, bitrate: Some(1e6), x265_pools: pools, ..Default::default() }).unwrap();
@@ -783,6 +871,28 @@ mod tests {
         assert!(!args("libsvtav1", Some(8)).iter().any(|a| a == "-x265-params"));
         let here = default_x265_pools(std::env::consts::OS, usable_cpus(&read_trimmed));
         assert_eq!(args("libx265", None).iter().any(|a| a == &format!("pools={here}")), here > 0);
+    }
+
+    #[test]
+    fn frames_left_out_are_one_select_before_the_held_lead_in() {
+        let base = EncodeArgs { codec: "h265", encoder: "libx265", bitrate: Some(1e6), x265_pools: Some(1), ..Default::default() };
+        let vf = |a: &[String]| a.windows(2).find(|w| w[0] == "-vf").map(|w| w[1].clone());
+        assert_eq!(vf(&build_encode_args(&base).unwrap()), None);
+        let one = build_encode_args(&EncodeArgs { drop_frames: &[10], ..base.clone() }).unwrap();
+        assert_eq!(vf(&one).as_deref(), Some("select=not(eq(n\\,10))"));
+        let both = build_encode_args(&EncodeArgs { drop_frames: &[3, 9], hold_frames: 5, ..base.clone() }).unwrap();
+        assert_eq!(vf(&both).as_deref(), Some("select=not(eq(n\\,3)+eq(n\\,9)),tpad=start=5:start_mode=clone"));
+        // the rest of the arguments as without
+        let without: Vec<String> = build_encode_args(&EncodeArgs { hold_frames: 5, ..base.clone() }).unwrap();
+        let swapped: Vec<String> = without.iter().map(|a| if a.starts_with("tpad=") { vf(&both).unwrap() } else { a.clone() }).collect();
+        assert_eq!(both, swapped);
+        let vaapi = build_encode_args(&EncodeArgs { encoder: "hevc_vaapi", drop_frames: &[2], ..base.clone() }).unwrap();
+        assert_eq!(vf(&vaapi).as_deref(), Some("select=not(eq(n\\,2)),format=nv12,hwupload"));
+        assert!(build_encode_args(&EncodeArgs { encoder: "hevc_nvenc", hw_frames: true, drop_frames: &[2], ..base.clone() }).unwrap_err().contains("system-memory"));
+        assert!(build_encode_args(&EncodeArgs { drop_frames: &[4, 4], ..base.clone() }).is_err());
+        assert!(build_encode_args(&EncodeArgs { drop_frames: &[5, 2], ..base.clone() }).is_err());
+        let many: Vec<usize> = (0..601).collect();
+        assert!(build_encode_args(&EncodeArgs { drop_frames: &many, ..base }).is_err());
     }
 
     #[test]
@@ -865,6 +975,9 @@ mod tests {
         let node: Vec<Value> = serde_json::from_value(crate::reference::json("planner-args.json")["answers"].clone()).unwrap();
         let encs = [("h265", vec!["libx265", "hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_vaapi", "hevc_videotoolbox"]), ("av1", vec!["libsvtav1", "libaom-av1", "av1_nvenc", "av1_qsv", "av1_amf", "av1_vaapi", "av1_videotoolbox"])];
         let dev = Device { node: Some("/dev/dri/renderD129".into()), index: Some(1), ..Default::default() };
+        // Node recorded these cases on four usable CPUs. Test the same
+        // inputs here. The default pool on this host is checked separately.
+        let recorded_pools = Some(4);
         let mut mine: Vec<Value> = vec![];
         for (codec, list) in &encs {
             for enc in list {
@@ -873,7 +986,7 @@ mod tests {
                         for hw in [false, true] {
                             for hold in [0, 5] {
                                 for preset in ["", "fast", "faster"] {
-                                    let r = build_encode_args(&EncodeArgs { codec, encoder: enc, bitrate: Some(1_234_567.5), quality: q, device: d, hw_frames: hw, hold_frames: hold, cpu_preset: Some(preset), vaapi_device: None, smallest: None, keep_order: false, x265_pools: None });
+                                    let r = build_encode_args(&EncodeArgs { codec, encoder: enc, bitrate: Some(1_234_567.5), quality: q, device: d, hw_frames: hw, hold_frames: hold, cpu_preset: Some(preset), vaapi_device: None, smallest: None, keep_order: false, x265_pools: recorded_pools, drop_frames: &[] });
                                     mine.push(r.map(|a| json!(a)).unwrap_or(json!("error")));
                                 }
                             }
@@ -899,7 +1012,7 @@ mod tests {
                     for keep_order in [false, true] {
                         for hold in [0, 5] {
                             for preset in ["", "faster"] {
-                                let r = build_encode_args(&EncodeArgs { codec, encoder: enc, bitrate, quality: q, hold_frames: hold, cpu_preset: Some(preset), smallest: Some(Smallest { maxrate }), keep_order, ..Default::default() });
+                                let r = build_encode_args(&EncodeArgs { codec, encoder: enc, bitrate, quality: q, hold_frames: hold, cpu_preset: Some(preset), smallest: Some(Smallest { maxrate }), keep_order, x265_pools: recorded_pools, ..Default::default() });
                                 mine.push(r.map(|a| json!(a)).unwrap_or(json!("error")));
                             }
                         }

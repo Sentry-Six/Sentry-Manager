@@ -176,11 +176,11 @@ test('bench: the archive must be mounted read-only, and nothing of it writable e
 });
 
 test('bench: images must be pinned unless forced', () => {
-  const digest = 'ghcr.io/skittles-fivem/sentry-manager@sha256:b366c96f5caac430d2ca83e7abc284c0a9cd5695b794d93279e602bf0124800b';
+  const digest = 'ghcr.io/sentry-six/sentry-manager@sha256:b366c96f5caac430d2ca83e7abc284c0a9cd5695b794d93279e602bf0124800b';
   assert.deepEqual(lib.checkImageRef(digest), { ok: true, pinned: true });
-  assert.equal(lib.checkImageRef('ghcr.io/skittles-fivem/sentry-manager:latest').ok, false);
-  assert.equal(lib.checkImageRef('ghcr.io/skittles-fivem/sentry-manager').ok, false, 'no tag means latest');
-  assert.equal(lib.checkImageRef('ghcr.io/skittles-fivem/sentry-manager:latest', { forceLatest: true }).ok, true);
+  assert.equal(lib.checkImageRef('ghcr.io/sentry-six/sentry-manager:latest').ok, false);
+  assert.equal(lib.checkImageRef('ghcr.io/sentry-six/sentry-manager').ok, false, 'no tag means latest');
+  assert.equal(lib.checkImageRef('ghcr.io/sentry-six/sentry-manager:latest', { forceLatest: true }).ok, true);
   assert.deepEqual(lib.checkImageRef('localhost:5000/sentry-manager:bench-new'), { ok: true, pinned: false });
   assert.equal(lib.checkImageRef('ghcr.io/x/y@sha256:abc').ok, false);
   assert.equal(lib.checkImageRef('').ok, false);
@@ -296,15 +296,18 @@ test('bench: run.sh refuses unsafe runs before touching Docker (dry run)', (t) =
   const dir = tmp(t);
   const archive = path.join(dir, 'archive');
   fs.mkdirSync(path.join(archive, 'TeslaCam'), { recursive: true });
-  const digest = 'ghcr.io/skittles-fivem/sentry-manager@sha256:b366c96f5caac430d2ca83e7abc284c0a9cd5695b794d93279e602bf0124800b';
-  const run = (...extra) => spawnSync('bash', [path.join(BENCH, 'run.sh'), 'run', '--archive', archive, '--out', path.join(dir, 'runs'), '--dry-run', '--port', '39911', '--device-port', '39912', ...extra], { encoding: 'utf8' });
+  const digest = 'ghcr.io/sentry-six/sentry-manager@sha256:b366c96f5caac430d2ca83e7abc284c0a9cd5695b794d93279e602bf0124800b';
+  // run.sh compares canonical Bash paths, including in its dry run.
+  const shellPath = arg => process.platform === 'win32' && path.isAbsolute(arg)
+    ? arg.replaceAll('\\', '/').replace(/^([a-z]):/i, (_, drive) => '/' + drive.toLowerCase()) : arg;
+  const run = (...extra) => spawnSync('bash', [path.join(BENCH, 'run.sh'), 'run', '--archive', archive, '--out', path.join(dir, 'runs'), '--dry-run', '--port', '39911', '--device-port', '39912', ...extra].map(shellPath), { encoding: 'utf8' });
   const ok = run('--name', 'constrained-1g', '--image', digest, '--data', path.join(dir, 'data'), '--cache', 'warm');
   assert.equal(ok.status, 0, ok.stderr);
-  assert.match(ok.stdout, new RegExp(`-v ${archive.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:/footage/car:ro`));
+  assert.match(ok.stdout, new RegExp(`-v ${shellPath(archive).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:/footage/car:ro`));
   assert.match(ok.stdout, /--memory=1g/);
   assert.doesNotMatch(ok.stdout, /--cpus/);
   assert.equal(fs.existsSync(path.join(dir, 'data')), false, 'a dry run makes nothing');
-  assert.match(run('--name', 'baseline', '--image', 'ghcr.io/skittles-fivem/sentry-manager:latest', '--data', path.join(dir, 'data'), '--cache', 'warm').stderr, /latest/);
+  assert.match(run('--name', 'baseline', '--image', 'ghcr.io/sentry-six/sentry-manager:latest', '--data', path.join(dir, 'data'), '--cache', 'warm').stderr, /latest/);
   assert.match(run('--name', 'baseline', '--image', digest, '--data', path.join(archive, 'data'), '--cache', 'warm').stderr, /inside the archive/);
   fs.mkdirSync(path.join(dir, 'used'));
   fs.writeFileSync(path.join(dir, 'used', 'db.sqlite'), '');

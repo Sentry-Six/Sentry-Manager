@@ -8,9 +8,12 @@ use crate::footage::{self, Kind};
 use crate::scanner::{FileEntry, FileList};
 use std::sync::Arc;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const SESSION_GAP_S: i64 = 90;
+
+/// The first day a clip's name can be its date (see named_before_tesla).
+pub const FIRST_DAY: &str = "2018-10-01";
 
 /// Each file's codec as the catalog knows it, two bytes a file of the scan's list:
 /// 0 not read yet, 1 read without a codec, 2.. a codec name.
@@ -128,6 +131,24 @@ impl Recording {
         self.clip_at.iter().map(|&i| self.list[i as usize].rel.as_str())
     }
 
+    /// When its newest clip reached the share (ms): its birth time, else ctime, else mtime.
+    pub fn arrived_ms(&self) -> f64 {
+        self.clip_at
+            .iter()
+            .map(|&i| {
+                let f = &self.list[i as usize];
+                [f.birthtime_ms, f.ctime_ms, f.mtime_ms].into_iter().find(|t| *t > 0.0).unwrap_or(0.0)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Tesla's dashcam came in October 2018: a recording named for an earlier day was made before
+    /// the car had set its clock, so its name is not its date.
+    pub fn named_before_tesla(&self) -> bool {
+        let day = if self.last_day.is_empty() { &self.day } else { &self.last_day };
+        !day.is_empty() && day.as_str() < FIRST_DAY
+    }
+
     /// the first file, sorted by rel, named event.json (any case)
     pub fn event_json(&self) -> Option<&str> {
         self.event_json_at.map(|i| self.list[i as usize].rel.as_str())
@@ -184,7 +205,7 @@ fn finish(out: &mut Vec<Recording>, files: &Arc<FileList>, vehicle: &str, key: S
     let thumb = list.iter().find(|f| f.rel.to_lowercase().ends_with("/thumb.png"));
     let first = stamps.first().copied().or(start_key);
     let event_id = list[0].event_id.as_deref().map(String::from);
-    let typ = list[0].typ;
+    let typ = list[0].typ.as_str();
     let day = first.map(|s| s[0..10].to_string()).filter(|d| !d.is_empty()).unwrap_or_else(|| list[0].day.to_string());
     let last_day = stamps.last().map(|s| s[0..10].to_string()).filter(|d| *d > day).unwrap_or_else(|| day.clone());
     out.push(Recording {
@@ -226,7 +247,9 @@ pub fn build_recordings(files: &Arc<FileList>, vehicle: &str) -> Vec<Recording> 
     for (n, f) in files.iter().enumerate() {
         let n = n as u32;
         let dir = dirname(&f.rel);
-        if f.event_id.is_some() && (f.typ == "SentryClips" || f.typ == "SavedClips") {
+        // (a light scan keeps what an older version made of a renamed event folder's clips: no
+        // event; they belong to the folder's event all the same)
+        if (f.typ == "SentryClips" || f.typ == "SavedClips") && (f.event_id.is_some() || footage::event_stamp(basename(dir), true).is_some()) {
             let i = *ev_at.entry(dir).or_insert_with(|| {
                 events.push((dir, Vec::new()));
                 events.len() - 1
@@ -241,7 +264,11 @@ pub fn build_recordings(files: &Arc<FileList>, vehicle: &str) -> Vec<Recording> 
         }
     }
     let mut out = Vec::new();
-    for (dir, list) in &events {
+    for (dir, list) in &mut events {
+        // (the event's id is read from the first file: one that has it goes first)
+        if let Some(i) = list.iter().position(|&n| files[n as usize].event_id.is_some()).filter(|&i| i > 0) {
+            list[..=i].rotate_right(1);
+        }
         finish(&mut out, files, vehicle, format!("event:{dir}"), dir, list, footage::ts_from(basename(dir)));
     }
     for (dir, entries) in &mut loose {
@@ -296,6 +323,114 @@ pub fn encoded_of(rec: &Recording, codecs: &Codecs) -> Encoded {
     e
 }
 
+/// One clock hour of a day with footage: what the Footage page's "By hour" rows show.
+pub struct Hour<'a> {
+    pub hour: usize,
+    /// its 60 minutes, '1' where there is footage
+    pub map: String,
+    pub minutes: usize,
+    /// every copy of its clips (a minute kept in Recent and in an event counts twice)
+    pub bytes: u64,
+    pub clips: usize,
+    pub cameras: Vec<&'a str>,
+    pub encoded: Encoded,
+    /// the recordings with clips in it, each with how many of its moments are
+    pub recs: Vec<(&'a Recording, usize)>,
+    /// the clocks went back: the car recorded this hour twice
+    pub repeated: bool,
+}
+
+const DAY_S: usize = 86_400;
+
+/// The second of its day a clip's name says, when it is of `day` and a time of day.
+fn second_of(stamp: &str, day: &str) -> Option<usize> {
+    let n = |a: usize| stamp[a..a + 2].parse::<usize>().ok();
+    let (h, m, s) = (n(11)?, n(14)?, n(17)?);
+    (stamp[..10] == *day && h < 24 && m < 60 && s < 60).then_some(h * 3600 + m * 60 + s)
+}
+
+/// A day by the clock: its hours with footage, earliest first, from the clips named for that day
+/// alone (of a drive past midnight, that day's part). `later`: the clips from after the clocks went
+/// back (viewer/clock_back.rs). A clip is in the hour it starts in, as the Viewer plays it.
+pub fn day_hours<'a>(recs: &[&'a Recording], codecs: &Codecs, day: &str, later: &HashSet<String>) -> Vec<Hour<'a>> {
+    #[derive(Default)]
+    struct Row<'a> {
+        bytes: u64,
+        clips: usize,
+        encoded: usize,
+        unknown: usize,
+        codecs: BTreeSet<String>,
+        cameras: BTreeSet<&'a str>,
+        recs: Vec<(&'a Recording, usize)>,
+        // a clip from before the clocks went back, one from after
+        passes: (bool, bool),
+    }
+    let mut rows: Vec<Option<Row<'a>>> = (0..24).map(|_| None).collect();
+    let mut covered = vec![false; DAY_S];
+    let mut starts: BTreeSet<usize> = BTreeSet::new();
+    for &rec in recs {
+        let same = Arc::ptr_eq(&rec.list, &codecs.list);
+        let mut moments: Vec<BTreeSet<&str>> = vec![BTreeSet::new(); 24];
+        for &i in rec.clip_at.iter() {
+            let f = &rec.list[i as usize];
+            let Some(stamp) = footage::ts_from(basename(&f.rel)) else { continue };
+            let Some(at) = second_of(stamp, day) else { continue };
+            starts.insert(at);
+            moments[at / 3600].insert(stamp);
+            let row = rows[at / 3600].get_or_insert_with(Row::default);
+            row.bytes += f.size;
+            row.clips += 1;
+            if let Some(c) = f.camera.as_deref() {
+                row.cameras.insert(c);
+            }
+            match if same { codecs.at(i as usize) } else { codecs.get(&f.rel) } {
+                None => row.unknown += 1,
+                Some(Some(c)) if c == "h265" || c == "av1" => {
+                    row.encoded += 1;
+                    row.codecs.insert(c.to_string());
+                }
+                _ => {}
+            }
+            if later.contains(f.rel.as_str()) { row.passes.1 = true } else { row.passes.0 = true }
+        }
+        for (row, m) in rows.iter_mut().zip(&moments) {
+            if let Some(row) = row.as_mut().filter(|_| !m.is_empty()) {
+                row.recs.push((rec, m.len()));
+            }
+        }
+    }
+    // a clip is about a minute from its name's time, seldom on the minute: one counts where more
+    // than half of it is covered, so clips a second over a minute apart leave no gap
+    for &at in &starts {
+        covered[at..(at + 60).min(DAY_S)].fill(true);
+    }
+    let mut minutes: Vec<bool> = covered.chunks(60).map(|m| m.iter().filter(|c| **c).count() > 30).collect();
+    for m in starts.iter().map(|at| at / 60) {
+        // (a clip alone, from half past the minute)
+        if !minutes[m] && (m % 60 == 59 || !minutes[m + 1]) {
+            minutes[m] = true;
+        }
+    }
+    rows.into_iter()
+        .enumerate()
+        .filter_map(|(hour, row)| {
+            let row = row?;
+            let of = &minutes[hour * 60..hour * 60 + 60];
+            Some(Hour {
+                hour,
+                map: of.iter().map(|m| if *m { '1' } else { '0' }).collect(),
+                minutes: of.iter().filter(|m| **m).count(),
+                bytes: row.bytes,
+                clips: row.clips,
+                cameras: row.cameras.into_iter().collect(),
+                encoded: Encoded { clips: row.clips, encoded: row.encoded, unknown: row.unknown, codecs: row.codecs.into_iter().collect() },
+                recs: row.recs,
+                repeated: row.passes == (true, true),
+            })
+        })
+        .collect()
+}
+
 impl Encoded {
     pub fn json(&self) -> Value {
         json!({ "clips": self.clips, "encoded": self.encoded, "unknown": self.unknown, "codecs": self.codecs })
@@ -312,10 +447,15 @@ pub fn public(rec: &Recording, codecs: &Codecs) -> Map<String, Value> {
         "frontRel": rec.front_rel, "protected": rec.protected, "mtimeMs": num(rec.mtime_ms),
         "encoded": encoded_of(rec, codecs).json()
     });
-    match v {
+    let mut out = match v {
         Value::Object(m) => m,
         _ => unreachable!(),
+    };
+    // (its name is no date: when it came, for "Delete through this date")
+    if rec.named_before_tesla() {
+        out.insert("arrivedMs".into(), num(rec.arrived_ms().trunc()));
     }
+    out
 }
 
 /// One card per day, newest first (inventory.js summarizeDays).
@@ -382,9 +522,9 @@ pub fn summarize_days(recs: &[&Recording], codecs: &Codecs) -> Vec<Map<String, V
         .collect()
 }
 
-/// The days with any recording, oldest first.
+/// The days with any footage, oldest first (one that runs past midnight counts for both its days).
 pub fn footage_days(recs: &[Recording]) -> Vec<String> {
-    recs.iter().map(|r| r.day.clone()).filter(|d| !d.is_empty()).collect::<BTreeSet<_>>().into_iter().collect()
+    recs.iter().flat_map(|r| [r.day.clone(), r.last_day.clone()]).filter(|d| !d.is_empty()).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 /// inventory.js totals
@@ -444,6 +584,54 @@ pub fn mark_protected(recs: &mut [Recording], protected: &std::collections::Hash
     }
 }
 
+/// The protected paths that no longer name a file, each with the files that are it now:
+/// - the same path but for the case of its letters;
+/// - the same name in an event folder of the same stamp beside the old one (renamed with words
+///   after its stamp, or back), once nothing is left in the old folder;
+/// - the same path with folders added or taken off the front (the vehicle's folder was set a level
+///   up or down, here or in what is mounted there). Only when nothing is left in the first folder
+///   of the old path: a clip that merely went has others around it.
+pub fn moved_protection(protected: &HashSet<String>, files: &FileList) -> Vec<(String, Vec<String>)> {
+    fn top(rel: &str) -> &str {
+        rel.split_once('/').map_or("", |(t, _)| t)
+    }
+    /// The folder an event folder is in, and its stamp.
+    fn event(dir: &str) -> Option<(&str, &str)> {
+        let (above, name) = dir.rsplit_once('/').unwrap_or(("", dir));
+        footage::event_stamp(name, true).map(|stamp| (above, stamp))
+    }
+    let gone: Vec<&String> = protected.iter().filter(|r| !files.contains_key(r)).collect();
+    if gone.is_empty() || files.is_empty() {
+        return Vec::new();
+    }
+    let names: HashSet<&str> = gone.iter().map(|r| basename(r)).collect();
+    let dirs: HashSet<&str> = gone.iter().map(|r| dirname(r)).collect();
+    let mut by: HashMap<&str, Vec<&str>> = HashMap::new();
+    // (the first folders there are, and the old folders that still have files)
+    let (mut tops, mut left): (HashSet<&str>, HashSet<&str>) = Default::default();
+    for f in files.iter() {
+        let rel = f.rel.as_str();
+        tops.insert(top(rel));
+        if dirs.contains(dirname(rel)) {
+            left.insert(dirname(rel));
+        }
+        if names.contains(basename(rel)) {
+            by.entry(basename(rel)).or_default().push(rel);
+        }
+    }
+    gone.into_iter()
+        .filter_map(|old| {
+            let renamed = event(dirname(old)).filter(|_| !left.contains(dirname(old)));
+            let level = !tops.contains(top(old));
+            let (after, before) = (format!("/{old}"), |n: &str| old.strip_suffix(n).is_some_and(|front| front.ends_with('/')));
+            let lower = old.to_lowercase();
+            let is_it = |n: &str| n.to_lowercase() == lower || (renamed.is_some() && event(dirname(n)) == renamed) || (level && (n.ends_with(&after) || before(n)));
+            let now: Vec<String> = by.get(basename(old))?.iter().filter(|n| is_it(n)).map(|n| n.to_string()).collect();
+            (!now.is_empty()).then(|| (old.clone(), now))
+        })
+        .collect()
+}
+
 /// inventory.js arrivedClips: the clips that reached the share since `since_ms` (their birth
 /// time, else ctime): (sentry, dashcam).
 pub fn arrived_clips(files: &[FileEntry], since_ms: f64) -> (usize, usize) {
@@ -465,7 +653,38 @@ mod codec_tests {
     use std::sync::Arc;
 
     fn list(rels: &[&str]) -> Arc<FileList> {
-        Arc::new(rels.iter().map(|r| FileEntry { identity: None, rel: (*r).into(), size: 1, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: Kind::Clip, typ: "RecentClips", day: "2026-11-16".into(), camera: None, event_id: None }).collect::<Vec<_>>().into())
+        Arc::new(rels.iter().map(|r| FileEntry { identity: None, rel: (*r).into(), size: 1, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: Kind::Clip, typ: footage::Typ::RecentClips, day: "2026-11-16".into(), camera: None, event_id: None }).collect::<Vec<_>>().into())
+    }
+
+    #[test]
+    fn protection_follows_a_folder_set_a_level_up_or_down() {
+        let kept = |rels: &[&str]| rels.iter().map(|r| r.to_string()).collect::<HashSet<String>>();
+        let (deep, flat) = ("TeslaCam/SavedClips/e/a.mp4", "SavedClips/e/a.mp4");
+        assert_eq!(moved_protection(&kept(&[deep]), &list(&[flat, "RecentClips/b.mp4"])), [(deep.to_string(), vec![flat.to_string()])]);
+        assert_eq!(moved_protection(&kept(&[flat]), &list(&[deep, "TeslaCam/RecentClips/b.mp4"])), [(flat.to_string(), vec![deep.to_string()])]);
+        assert!(moved_protection(&kept(&[deep]), &list(&[deep])).is_empty(), "where it was");
+        assert!(moved_protection(&kept(&[deep]), &list(&["backup/TeslaCam/SavedClips/e/a.mp4", "TeslaCam/RecentClips/b.mp4"])).is_empty(), "gone, its folder not");
+        assert!(moved_protection(&kept(&[deep]), &list(&["SavedClips/other/a.mp4"])).is_empty(), "another clip of that name");
+        assert!(moved_protection(&kept(&[deep]), &list(&[])).is_empty());
+        // only the case of a folder's letters changed
+        assert_eq!(moved_protection(&kept(&[deep]), &list(&["teslacam/SavedClips/e/a.mp4", "TeslaCam/b.mp4"])), [(deep.to_string(), vec!["teslacam/SavedClips/e/a.mp4".to_string()])]);
+        let (umlaut, lower) = ("\u{dc}ber/SavedClips/e/a.mp4", "\u{fc}ber/savedclips/e/a.mp4");
+        assert_eq!(moved_protection(&kept(&[lower]), &list(&[umlaut])), [(lower.to_string(), vec![umlaut.to_string()])]);
+    }
+
+    #[test]
+    fn protection_follows_an_event_folder_renamed_after_its_stamp() {
+        let kept = |rels: &[&str]| rels.iter().map(|r| r.to_string()).collect::<HashSet<String>>();
+        let (plain, named) = ("SavedClips/2026-11-03_10-12-40/a-front.mp4", "SavedClips/2026-11-03_10-12-40 parking lot hit/a-front.mp4");
+        let other = "SavedClips/2026-11-05_10-12-40/a-front.mp4";
+        for (old, new) in [(plain, named), (named, plain)] {
+            assert_eq!(moved_protection(&kept(&[old]), &list(&[new, other])), [(old.to_string(), vec![new.to_string()])]);
+        }
+        assert!(moved_protection(&kept(&[plain]), &list(&[named, other, "SavedClips/2026-11-03_10-12-40/b-front.mp4"])).is_empty(), "its folder still has files");
+        assert!(moved_protection(&kept(&[plain]), &list(&[other, "SentryClips/2026-11-03_10-12-40 x/a-front.mp4"])).is_empty(), "another event, another folder");
+        // (copied under two names: either may be the one to keep)
+        let second = "SavedClips/2026-11-03_10-12-40 copy/a-front.mp4";
+        assert_eq!(moved_protection(&kept(&[plain]), &list(&[named, second, other]))[0].1.len(), 2);
     }
 
     #[test]
@@ -482,6 +701,92 @@ mod codec_tests {
         let moved = c.remap(list(&["d.mp4", "x.mp4", "a.mp4"]));
         assert_eq!((moved.get("a.mp4"), moved.get("d.mp4"), moved.get("x.mp4"), moved.get("b.mp4")), (Some(Some("h265")), Some(Some("h265")), None, None));
         assert_eq!(Codecs::default().get("a.mp4"), None);
+    }
+
+    fn clips(rels: &[&str]) -> Arc<FileList> {
+        let files: Vec<FileEntry> = rels
+            .iter()
+            .map(|rel| {
+                let c = crate::footage::classify(rel).unwrap();
+                FileEntry { identity: None, rel: (*rel).into(), size: 10, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: c.day.unwrap_or_default(), camera: c.camera, event_id: c.event_id }
+            })
+            .collect();
+        Arc::new(files.into())
+    }
+
+    #[test]
+    fn a_day_by_the_hour_counts_a_minute_once_and_its_copies_bytes() {
+        let recent = |t: &str, cam: &str| format!("TeslaCam/RecentClips/2026-11-10_{t}-{cam}.mp4");
+        let saved = |t: &str| format!("TeslaCam/SavedClips/2026-11-10_08-02-30/2026-11-10_{t}-front.mp4");
+        let rels = [recent("08-00-40", "front"), recent("08-00-40", "back"), recent("08-01-41", "front"), recent("08-02-42", "front"), saved("08-01-41"), saved("08-02-42"), recent("15-59-50", "front"), "TeslaCam/RecentClips/2026-11-11_00-00-50-front.mp4".into()];
+        let list = clips(&rels.iter().map(String::as_str).collect::<Vec<_>>());
+        let codecs = Codecs::new(list.clone(), [(rels[0].clone(), Some("h265".to_string())), (rels[1].clone(), Some("h264".into()))]);
+        let recs = build_recordings(&list, "v1");
+        let refs: Vec<&Recording> = recs.iter().collect();
+        let hours = day_hours(&refs, &codecs, "2026-11-10", &HashSet::new());
+        assert_eq!(hours.iter().map(|h| h.hour).collect::<Vec<_>>(), [8, 15]);
+        let h = &hours[0];
+        // (08:00:40 to 08:03:42 without a gap: the minutes more than half covered)
+        assert_eq!((h.map.as_str(), h.minutes), (format!("0111{}", "0".repeat(56)).as_str(), 3));
+        assert_eq!((h.bytes, h.clips, h.cameras.clone()), (60, 6, vec!["back", "front"]));
+        assert_eq!((h.encoded.encoded, h.encoded.unknown, h.encoded.codecs.clone()), (1, 4, vec!["h265".to_string()]));
+        let mut of: Vec<(&str, usize)> = h.recs.iter().map(|(r, n)| (r.category, *n)).collect();
+        of.sort();
+        assert_eq!(of, [("Recent", 3), ("Saved", 2)]);
+        // a clip on the hour's last seconds is in that hour, and shows there
+        assert_eq!((hours[1].minutes, &hours[1].map[59..]), (1, "1"));
+        assert!(!hours[0].repeated);
+    }
+
+    #[test]
+    fn a_drive_past_midnight_gives_each_day_its_own_minutes() {
+        let list = clips(&["TeslaCam/RecentClips/2026-11-10_23-58-00-front.mp4", "TeslaCam/RecentClips/2026-11-10_23-59-00-front.mp4", "TeslaCam/RecentClips/2026-11-11_00-00-00-front.mp4", "TeslaCam/RecentClips/2026-11-11_00-01-00-front.mp4", "TeslaCam/RecentClips/2026-11-11_00-02-00-front.mp4"]);
+        let recs = build_recordings(&list, "v1");
+        assert_eq!(recs.len(), 1);
+        let of = |day: &str| day_hours(&recs.iter().collect::<Vec<_>>(), &Codecs::default(), day, &HashSet::new()).into_iter().map(|h| (h.hour, h.minutes, h.bytes)).collect::<Vec<_>>();
+        assert_eq!(of("2026-11-10"), [(23, 2, 20)]);
+        assert_eq!(of("2026-11-11"), [(0, 3, 30)]);
+        assert!(of("2026-11-12").is_empty());
+    }
+
+    #[test]
+    fn the_hour_the_clocks_go_back_over_is_one_row() {
+        let list = clips(&["TeslaCam/RecentClips/2026-11-01_01-10-00-front.mp4", "TeslaCam/RecentClips/2026-11-01_01-10-30-front.mp4", "TeslaCam/RecentClips/2026-11-01_02-00-00-front.mp4"]);
+        let recs = build_recordings(&list, "v1");
+        let later: HashSet<String> = ["01-10-30", "02-00-00"].iter().map(|t| format!("TeslaCam/RecentClips/2026-11-01_{t}-front.mp4")).collect();
+        let hours = day_hours(&recs.iter().collect::<Vec<_>>(), &Codecs::default(), "2026-11-01", &later);
+        assert_eq!(hours.iter().map(|h| (h.hour, h.repeated, h.clips)).collect::<Vec<_>>(), [(1, true, 2), (2, false, 1)]);
+    }
+
+    #[test]
+    fn a_renamed_event_folder_is_one_event_with_all_its_files() {
+        let dir = "TeslaCam/SavedClips/2026-11-03_10-12-40 parking lot hit";
+        // (a gap of minutes between its clips)
+        let rels = [format!("{dir}/2026-11-03_10-02-40-front.mp4"), format!("{dir}/2026-11-03_10-11-40-front.mp4"), format!("{dir}/event.json"), format!("{dir}/thumb.png")];
+        // (kept: the clips as an older version's scan had them, with no event)
+        for kept in [false, true] {
+            let files: Vec<FileEntry> = rels
+                .iter()
+                .map(|rel| {
+                    let c = crate::footage::classify(rel).unwrap();
+                    let event_id = if kept && c.kind == Kind::Clip { None } else { c.event_id };
+                    FileEntry { identity: None, rel: rel.into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-03".into(), camera: c.camera, event_id }
+                })
+                .collect();
+            let recs = build_recordings(&Arc::new(FileList::from(files)), "v1");
+            assert_eq!(recs.len(), 1, "kept {kept}");
+            let r = &recs[0];
+            assert_eq!((r.category, r.event_id.as_deref(), r.event_at.as_deref()), ("Saved", Some("2026-11-03_10-12-40"), Some("2026-11-03 10:12:40")));
+            assert_eq!((r.files().len(), r.clip_count, r.folder.as_str()), (4, 2, dir));
+            assert_eq!(r.front_rel.as_deref(), Some(rels[0].as_str()));
+            assert!(r.event_json().is_some() && r.thumb_rel.is_some());
+        }
+        // a normal event folder's id is what it always was
+        let normal = "TeslaCam/SavedClips/2026-11-03_10-12-40";
+        let rel = format!("{normal}/2026-11-03_10-11-40-front.mp4");
+        let c = crate::footage::classify(&rel).unwrap();
+        let f = FileEntry { identity: None, rel: (&rel).into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-03".into(), camera: c.camera, event_id: c.event_id };
+        assert_eq!(build_recordings(&Arc::new(FileList::from(vec![f])), "v1")[0].id, hash_id(&format!("v1|event:{normal}")));
     }
 
     #[test]

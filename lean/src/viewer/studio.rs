@@ -273,9 +273,48 @@ pub fn confined(guard: &Guard, body: &Value) -> Result<PathBuf, (u16, String)> {
     }
 }
 
+/// Whether a folder was not read because its share or drive does not answer (not because it is
+/// gone, or not allowed).
+fn no_answer(e: &std::io::Error) -> bool {
+    !matches!(e.raw_os_error(), None | Some(libc::ENOENT) | Some(libc::ENOTDIR) | Some(libc::EACCES) | Some(libc::EPERM) | Some(libc::ELOOP) | Some(libc::ENAMETOOLONG))
+}
+
+/// The clips of a folder recorded after the clocks went back on their day say so (clockBack), so
+/// the Viewer plays the second pass of the repeated hour after the first. No other day has any.
+fn mark_clock_back(ctx: &dyn Ctx, dir: &Path, list: &mut [Value]) {
+    for v in ctx.vehicles() {
+        let Some(later) = ctx.files(&v.id).map(|f| super::clock_back::later(&f, &v.timezone)).filter(|l| !l.is_empty()) else { continue };
+        let root = std::fs::canonicalize(&v.root).unwrap_or(v.root);
+        let Ok(below) = dir.strip_prefix(&root) else { continue };
+        for e in list.iter_mut() {
+            if e["isFile"] == json!(true) && later.contains(&*below.join(e["name"].as_str().unwrap_or("")).to_string_lossy()) {
+                e["clockBack"] = json!(true);
+            }
+        }
+    }
+}
+
 pub fn read_dir_route(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String)> {
-    let real = confined(&readable(ctx), body)?;
-    Ok(Value::Array(read_dir(&real).unwrap_or_default()))
+    let away = || (503, "The folder could not be read: its share does not answer right now.".to_string());
+    // (a vehicle's folder while its share is down: never told as empty, or as outside the shares)
+    let down = || {
+        let abs = resolve_abs(&path_of(body));
+        ctx.vehicles().iter().any(|v| inside(&abs, &resolve_abs(&v.root.to_string_lossy())) && (!ctx.share_healthy(&v.id) || std::fs::canonicalize(&abs).is_err_and(|e| no_answer(&e))))
+    };
+    let real = match confined(&readable(ctx), body) {
+        Ok(r) => r,
+        Err(_) if down() => return Err(away()),
+        Err(e) => return Err(e),
+    };
+    match read_dir(&real) {
+        Ok(mut list) if !list.is_empty() => {
+            mark_clock_back(ctx, &real, &mut list);
+            Ok(Value::Array(list))
+        }
+        Err(e) if no_answer(&e) => Err(away()),
+        _ if down() => Err(away()),
+        _ => Ok(json!([])),
+    }
 }
 
 pub fn read_file_route(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String)> {
@@ -386,6 +425,18 @@ fn run(cmd: &str, args: &[String], limit: Duration) -> (i32, String) {
     (code, reader.join().unwrap_or_default())
 }
 
+/// A strip's whole ffmpeg arguments: `args` (inputs, filters, the one frame) between the common
+/// head and the JPEG to `to`.
+fn strip_args(args: Vec<String>, to: &str) -> Vec<String> {
+    // (one filter thread and one encoding thread for this one small picture, not one of each
+    // per CPU with their own buffers: the same bytes, a few MB less a run on a machine with
+    // many CPUs; the inputs keep their own -threads 1)
+    let mut all: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1", "-filter_complex_threads", "1"].map(String::from).to_vec();
+    all.extend(args);
+    all.extend(["-threads", "1", "-q:v", "5", "-y", to].map(String::from));
+    all
+}
+
 impl ClipStrips {
     pub fn new(dir: PathBuf, ffmpeg: String, ffprobe: String, slots: Arc<crate::thumbnails::Slots>) -> Arc<ClipStrips> {
         Arc::new(ClipStrips { dir, ffmpeg, ffprobe, q: Mutex::new(StripQueue::default()), slots, oldest_first_after: OLDEST_FIRST_AFTER, strip_wait: STRIP_WAIT, written: Default::default() })
@@ -424,10 +475,10 @@ impl ClipStrips {
         }
         let tmp = PathBuf::from(format!("{}.{}.{}.tmp.jpg", target.display(), std::process::id(), rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()));
         let t = tmp.to_string_lossy().into_owned();
+        // (each time: the folder may be deleted while the server runs)
+        let _ = std::fs::create_dir_all(&self.dir);
         let made = |args: Vec<String>| -> bool {
-            let mut all: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error"].map(String::from).to_vec();
-            all.extend(args);
-            all.extend(["-q:v", "5", "-y", &t].map(String::from));
+            let all = strip_args(args, &t);
             run(&self.ffmpeg, &all, Duration::from_secs(30)).0 == 0 && std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)
         };
         let mut seek = Vec::new();
@@ -535,6 +586,15 @@ mod tests {
     use crate::viewer::testkit::Car;
 
     #[test]
+    fn a_strip_scales_and_encodes_on_one_thread_with_its_inputs_and_frame_as_given() {
+        let given = ["-threads", "1", "-i", "/c/a.mp4", "-filter_complex", "x", "-map", "[strip]", "-frames:v", "1"].map(String::from).to_vec();
+        assert_eq!(
+            strip_args(given, "/t/s.jpg").join(" "),
+            "-nostdin -hide_banner -loglevel error -filter_threads 1 -filter_complex_threads 1 -threads 1 -i /c/a.mp4 -filter_complex x -map [strip] -frames:v 1 -threads 1 -q:v 5 -y /t/s.jpg"
+        );
+    }
+
+    #[test]
     fn recording_thumbnails_and_strips_share_one_count() {
         use crate::thumbnails::{fake, Slots, Thumbnails};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -585,6 +645,22 @@ mod tests {
         assert!(began.elapsed() < Duration::from_millis(250));
         std::thread::sleep(Duration::from_millis(800));
         assert!(strips.get(&clip).is_some(), "made meanwhile");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_strips_folder_deleted_while_the_server_runs_is_made_again() {
+        use crate::thumbnails::{fake, Slots};
+        let dir = std::env::temp_dir().join(format!("lean-strips-deleted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let strips = ClipStrips::new(dir.join("strips"), fake::ffmpeg(&dir, &dir.join("runs.log")), fake::ffprobe(&dir), Slots::new(|| 1));
+        for name in ["a.mp4", "b.mp4"] {
+            let clip = dir.join(name);
+            std::fs::write(&clip, name).unwrap();
+            assert!(strips.get(&clip).is_some(), "{name}");
+            std::fs::remove_dir_all(dir.join("strips")).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -680,6 +756,45 @@ mod tests {
         assert_eq!(read_file_route(&*car.ctx, &json!({ "path": a })).unwrap(), json!({ "text": "x" }));
         assert_eq!(stat_route(&*car.ctx, &json!({ "path": a }))["size"], json!(1));
         assert_eq!(stat_route(&*car.ctx, &json!({ "path": "/etc/passwd" })), Value::Null);
+    }
+
+    #[test]
+    fn a_folder_of_a_share_that_is_down_is_not_told_as_empty() {
+        let car = Car::new("readdir-down");
+        std::fs::create_dir_all(car.root.join("empty")).unwrap();
+        let read = |p: &str| read_dir_route(&*car.ctx, &json!({ "path": p })).map_err(|e| e.0);
+        let at = |rel: &str| car.root.join(rel).to_string_lossy().into_owned();
+        assert_eq!((read(&at("empty")), read(&at("gone")), read("/etc")), (Ok(json!([])), Err(403), Err(403)));
+        car.ctx.share_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((read(&at("empty")), read(&at("gone")), read("/etc")), (Err(503), Err(503), Err(403)));
+    }
+
+    #[test]
+    fn the_clips_after_the_clocks_went_back_say_so_in_their_folder() {
+        use crate::viewer::clock_back::{tests::{SUMMER, WINTER}, HOUR};
+        let mut car = Car::new("readdir-clock-back");
+        Arc::get_mut(&mut car.ctx).unwrap().vehicles[0].timezone = "America/New_York".into();
+        let dir = car.root.join("TeslaCam/RecentClips");
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |stamp: &str, lag: f64| {
+            let f = std::fs::File::create(dir.join(format!("{stamp}-front.mp4"))).unwrap();
+            std::io::Write::write_all(&mut &f, b"x").unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs_f64(js::stamp_seconds(stamp) + lag)).unwrap();
+        };
+        put("2026-11-01_01-10-00", SUMMER);
+        put("2026-11-01_01-10-30", WINTER);
+        put("2026-11-01_01-11-00", SUMMER);
+        let marks = || -> Vec<bool> {
+            let list = read_dir_route(&*car.ctx, &json!({ "path": dir.to_string_lossy() })).unwrap();
+            list.as_array().unwrap().iter().map(|e| e.get("clockBack") == Some(&json!(true))).collect()
+        };
+        assert_eq!(marks(), [false, false, false], "not scanned yet");
+        car.scan();
+        assert_eq!(marks(), [false, true, false]);
+        // its time is not that of the pass it would be in: all stay as their names say
+        put("2026-11-01_01-10-30", WINTER + HOUR);
+        car.scan();
+        assert_eq!(marks(), [false, false, false]);
     }
 
     #[test]

@@ -1,163 +1,97 @@
-// Shared by Settings in the Manager shells and by the Studio Viewer's About button.
-const symbols = new Map([['feature','✦'], ['improvement','↑'], ['fix','✓']]);
-const english = {
-  title: 'Changelog', whatsNew: "What's new", view: 'View changelog', close: 'Close',
-  build: n => 'Build ' + n, feature: 'Feature', improvement: 'Improvement', fix: 'Fix', other: 'Change'
-};
-const positive = n => Number.isSafeInteger(n) && n > 0;
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
+// What's new, the same in every interface: the data and the "once per
+// account" rule; each interface draws the window in its own look.
+//
+// GET /api/changelog (any signed-in account) answers
+//   { current, seen, unseen: [N...], builds: [{ build, date, title, changes: [{ type, text }] }] }
+// newest first. `unseen` are the builds this account has not been shown yet
+// (kept on the server in the account's record, so a phone and a PC agree):
+// the ones newer than the last it saw, or this build's alone before the first.
+// POST /api/changelog/seen { build } records that it has seen up to `build`.
+//
+//   import { whatsNewOnce, loadChangelog, markSeen, TYPE_LABELS, buildHeading } from '/web/changelog.js';
+//   whatsNewOnce((builds) => openMyDialog(builds));          // after sign-in: at most once per update
+//   const { builds } = await loadChangelog(); openMyDialog(builds, { all: true });   // the Changelog link
+//
+// Text is plain: the caller escapes it (escapeHtml below) or sets textContent.
 
-export function history(local, newer) {
-  const byBuild = new Map();
-  for (const e of [...(Array.isArray(newer) ? newer : []), ...(Array.isArray(local) ? local : [])]) {
-    if (positive(e?.build) && typeof e.title === 'string' && Array.isArray(e.changes) && e.changes.length) byBuild.set(e.build, e);
-  }
-  return [...byBuild.values()].sort((a,b) => b.build - a.build);
+const HEADERS = { 'X-Requested-With': 'sentry-six-manager' };
+
+/** How each kind of change is named, and a one-character mark for it. */
+export const TYPE_LABELS = { new: 'New', improved: 'Improved', fixed: 'Fixed', security: 'Security' };
+export const TYPE_MARKS = { new: '✦', improved: '↑', fixed: '✓', security: '🔒' };
+export const TYPES = Object.keys(TYPE_LABELS);
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** "Nov 28, 2026" from "2026-11-28", or ''. */
+export function changelogDate(day) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(day || ''));
+  return m && Number(m[2]) >= 1 && Number(m[2]) <= 12 ? `${MONTHS[Number(m[2]) - 1]} ${Number(m[3])}, ${m[1]}` : '';
 }
 
-export function between(entries, after, through) {
-  return entries.filter(e => e.build > after && e.build <= through);
+/** "Build 172" (or "Coming next" for the waiting entry of a copy built from source). */
+export function buildHeading(b) {
+  return Number.isSafeInteger(b?.build) ? `Build ${b.build}` : 'Coming next';
 }
 
-export function recordVisit(storage, build, installed) {
-  if (!positive(build)) return [];
-  const key = 'manager.changelog.seenBuild';
+/** The changes of one build, by kind in a fixed order: [{ type, label, items: [text] }]. */
+export function groupChanges(b) {
+  return TYPES.map((t) => ({ type: t, label: TYPE_LABELS[t], mark: TYPE_MARKS[t], items: (b?.changes || []).filter((c) => c.type === t).map((c) => String(c.text || '')) })).filter((g) => g.items.length);
+}
+
+export function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+/** The changelog; throws on a failed read (the caller says so). */
+export async function loadChangelog({ signal } = {}) {
+  const res = await fetch('/api/changelog', { credentials: 'same-origin', headers: HEADERS, signal });
+  if (!res.ok) throw new Error(res.status === 401 ? 'Sign in again to see what is new.' : 'The changelog could not be read.');
+  const v = await res.json();
+  return { current: v.current ?? null, seen: v.seen ?? null, unseen: Array.isArray(v.unseen) ? v.unseen : [], builds: Array.isArray(v.builds) ? v.builds : [] };
+}
+
+/** Records that this account has seen the changes up to `build`. Never throws. */
+export async function markSeen(build) {
+  if (!Number.isSafeInteger(build) || build < 1) return false;
   try {
-    const last = Number(storage.getItem(key));
-    if (positive(last) && last >= build) return [];
-    storage.setItem(key, String(build));
-    return positive(last) ? between(installed, last, build) : [];
+    const res = await fetch('/api/changelog/seen', { method: 'POST', credentials: 'same-origin', headers: { ...HEADERS, 'Content-Type': 'application/json' }, body: JSON.stringify({ build }) });
+    return res.ok;
   } catch {
-    return []; // With storage disabled, a reload cannot be distinguished from a first visit.
+    return false;
   }
 }
 
-export async function readChangelog(get = fetch) {
+let asked = false;
+
+/**
+ * After sign-in: when this account has builds it has not been shown, calls
+ * `show(builds)` once (newest first) and records them as seen, so the window
+ * comes up once per update, on whichever device signs in first. Not inside a
+ * page shown within another (the Encoder tab). Resolves to whether it showed.
+ */
+export async function whatsNewOnce(show) {
   try {
-    const r = await get('/api/changelog', {credentials:'same-origin', cache:'no-store'});
-    if (r.ok) {
-      const data = await r.json();
-      if (Array.isArray(data?.versions)) return data;
-    }
-  } catch { /* Older servers and disconnected browsers have no notes. */ }
-  return null;
-}
-
-export function renderEntries(entries, labels = english, locale = 'en') {
-  const dates = new Intl.DateTimeFormat(locale, {dateStyle:'medium', timeZone:'UTC'});
-  return entries.map(e => {
-    const date = new Date(e.date + 'T00:00:00Z');
-    const day = Number.isFinite(date.getTime()) ? dates.format(date) : e.date;
-    const rows = e.changes.map(c => {
-      const type = symbols.has(c?.type) ? c.type : 'other';
-      return `<li><span class="release-badge release-${type}" role="img" aria-label="${esc(labels[type])}" title="${esc(labels[type])}">${symbols.get(type) || '•'}</span><span>${esc(c?.description)}</span></li>`;
-    }).join('');
-    return `<article class="release-entry"><div class="release-meta"><span class="release-version">${esc(labels.build(e.build))}</span><time datetime="${esc(e.date)}">${esc(day)}</time></div><h3>${esc(e.title)}</h3><ul>${rows}</ul></article>`;
-  }).join('');
-}
-
-// Native modal, like Sentry Six's sheet: Escape, backdrop, focus return and an
-// independently scrollable body. Sentry Six supplies its own sheet factory.
-function basicSheet(content, {anchor}) {
-  const dlg = document.createElement('dialog');
-  const close = document.createElement('button');
-  close.type = 'button';
-  close.onclick = () => dlg.close();
-  dlg.append(close, content);
-  document.body.append(dlg);
-  dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });
-  dlg.addEventListener('close', () => { dlg.remove(); anchor?.focus(); }, {once:true});
-  dlg.showModal();
-}
-
-export function startChangelog({sheet = basicSheet, labels = () => english, button} = {}) {
-  let pending;
-  const read = () => pending ||= readChangelog().finally(() => { pending = null; });
-  const locale = () => document.documentElement.lang || 'en';
-  function style() {
-    if (document.querySelector('link[data-release-style]')) return;
-    const link = document.createElement('link');
-    link.rel = 'stylesheet';
-    link.href = new URL('changelog.css', import.meta.url).href;
-    link.dataset.releaseStyle = '';
-    document.head.append(link);
+    if (window.top !== window.self) return false;
+  } catch {
+    return false;
   }
-  function show(title, entries, anchor) {
-    if (document.querySelector('dialog.release-sheet[open]')) return;
-    const content = document.createElement('div');
-    content.className = 'release-scroll';
-    content.tabIndex = 0;
-    content.innerHTML = renderEntries(entries, labels(), locale());
-    sheet(content, {anchor});
-    const dlg = content.parentElement;
-    dlg.classList.add('release-sheet');
-    dlg.setAttribute('aria-label', title);
-    const header = document.createElement('header');
-    const heading = document.createElement('h2');
-    heading.textContent = title;
-    const close = dlg.querySelector('button');
-    close.classList.add('btn');
-    close.textContent = labels().close;
-    header.append(heading, close);
-    dlg.prepend(header);
-    close.focus({preventScroll:true});
-    const leave = () => dlg.close();
-    window.addEventListener('hashchange', leave, {once:true});
-    dlg.addEventListener('close', () => window.removeEventListener('hashchange', leave), {once:true});
+  if (asked) return false;
+  asked = true;
+  let data;
+  try {
+    data = await loadChangelog();
+  } catch {
+    return false;
   }
-  function connect(host, data) {
-    if (!host.isConnected) return;
-    const all = history(data?.versions, data?.newer);
-    if (!all.length) return;
-    style();
-    const text = labels();
-    const link = button || document.createElement('button');
-    link.type = 'button';
-    if (!button) {
-      link.className = 'btn';
-      link.textContent = text.view;
-      if (host.hasAttribute('details')) {
-        const current = all.filter(e => e.build === data.build);
-        const newer = all.filter(e => positive(data.build) && e.build > data.build);
-        host.className = 'card release-summary';
-        host.innerHTML = `<h2>${esc(text.whatsNew)}</h2>`
-          + (current.length ? '<h3 class="release-group">Installed</h3>' + renderEntries(current, text, locale()) : '')
-          + (newer.length ? '<h3 class="release-group">Available updates</h3>' + renderEntries(newer, text, locale()) : '');
-      }
-      host.append(link);
-    }
-    link.hidden = false;
-    link.onclick = () => show(labels().title, all, link);
+  const want = new Set(data.unseen);
+  const builds = data.builds.filter((b) => want.has(b.build));
+  if (!builds.length) return false;
+  try {
+    show(builds, data);
+  } finally {
+    // seen once it is shown: closing it, reloading or another device never brings it back
+    await markSeen(Math.max(...builds.map((b) => b.build)));
   }
-
-  if (button) read().then(data => connect(button, data));
-  else if (!customElements.get('sentry-changelog')) {
-    customElements.define('sentry-changelog', class extends HTMLElement {
-      connectedCallback() {
-        read().then(data => {
-          if (this.isConnected) {
-            this.replaceChildren();
-            connect(this, data);
-          }
-        });
-      }
-    });
-  }
-  if (window.top === window) {
-    read().then(data => {
-      if (!data || !positive(data.build)) return;
-      const visit = () => {
-        let storage;
-        try { storage = window.localStorage; } catch { return; }
-        const unseen = recordVisit(storage, data.build, history(data.versions));
-        if (unseen.length) {
-          style();
-          show(labels().whatsNew, unseen);
-        }
-      };
-      // Serialize a simultaneous reload in two tabs when Web Locks are available.
-      if (navigator.locks) navigator.locks.request('manager.changelog.visit', visit).catch(() => {});
-      else visit();
-    });
-  }
+  return true;
 }

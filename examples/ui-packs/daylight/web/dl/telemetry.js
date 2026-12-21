@@ -69,16 +69,17 @@ export function decodeTelemetry(json) {
   return out.sort((a, b) => a.t - b.t);
 }
 
-/** The record shown at time ms (the last one at or before it). */
+// A parked car records nothing: a record further away than this is not of this picture.
+const STALE_MS = 3000;
+/** The record shown at time ms (the last one at or before it); null where the car recorded none. */
 export function at(records, ms) {
   if (!records.length) return null;
   let lo = 0;
   let hi = records.length - 1;
-  if (ms <= records[0].t) return records[0];
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
     if (records[mid].t <= ms) lo = mid;
     else hi = mid - 1;
   }
-  return records[lo];
+  return Math.abs(records[lo].t - ms) > STALE_MS ? null : records[lo];
 }

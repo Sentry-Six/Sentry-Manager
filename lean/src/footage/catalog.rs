@@ -98,7 +98,7 @@ impl Catalog {
 
     fn put_files(&self, vehicle: &str, files: &[&FileEntry]) -> rusqlite::Result<()> {
         self.each(files, UPSERT_FILE, |st, f| {
-            st.execute(params![vehicle, f.rel.as_str(), f.size as i64, f.mtime_ms, f.ctime_ms, f.birthtime_ms, f.kind.as_str(), f.typ, f.day.as_str(), f.camera.as_deref(), f.event_id.as_deref(), f.identity.as_ref().map(|p| serde_json::to_string(p).unwrap())]).map(|_| ())
+            st.execute(params![vehicle, f.rel.as_str(), f.size as i64, f.mtime_ms, f.ctime_ms, f.birthtime_ms, f.kind.as_str(), f.typ.as_str(), f.day.as_str(), f.camera.as_deref(), f.event_id.as_deref(), f.identity.as_deref().map(|p| serde_json::to_string(p).unwrap())]).map(|_| ())
         })
     }
 
@@ -145,6 +145,38 @@ impl Catalog {
         Ok(self.last_scan(vehicle)?.is_some_and(|l| l.root == root && l.files > 0))
     }
 
+    /// A removed vehicle's rows, BATCH at a time (the scan's row first: without it a scan never
+    /// resumes from what is left of them).
+    pub fn forget(&self, vehicle: &str) -> rusqlite::Result<()> {
+        self.invalidate(vehicle)?;
+        for table in ["catalog_files", "catalog_dirs", "clip_codecs"] {
+            let sql = format!("DELETE FROM {table} WHERE vehicle_id = ?1 AND rel IN (SELECT rel FROM {table} WHERE vehicle_id = ?1 LIMIT {BATCH})");
+            loop {
+                let gone = self.conn().execute(&sql, [vehicle])?;
+                if gone < BATCH {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every vehicle that has rows (each found by the index, not by reading all rows).
+    pub fn vehicle_ids(&self) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+        let mut ids = std::collections::BTreeSet::new();
+        for table in ["catalog_scans", "catalog_files", "catalog_dirs", "clip_codecs"] {
+            let sql = format!("SELECT MIN(vehicle_id) FROM {table} WHERE vehicle_id > ?1");
+            let mut last = String::new();
+            loop {
+                let next: Option<String> = self.conn().query_row(&sql, [&last], |r| r.get(0))?;
+                let Some(id) = next else { break };
+                ids.insert(id.clone());
+                last = id;
+            }
+        }
+        Ok(ids)
+    }
+
     fn last_scan(&self, vehicle: &str) -> rusqlite::Result<Option<LastScan>> {
         self.conn()
             .query_row("SELECT format, root, started_ms, scanned_at, files, bytes FROM catalog_scans WHERE vehicle_id = ?1", [vehicle], |r| {
@@ -160,13 +192,13 @@ impl Catalog {
         let mut q = c.prepare("SELECT rel, size, mtime_ms, ctime_ms, kind, type, day, camera, event_id, birthtime_ms, bin_identity FROM catalog_files WHERE vehicle_id = ?1")?;
         let rows = q.query_map([vehicle], |r| {
             Ok(FileEntry {
-                identity: r.get::<_,Option<String>>(10)?.and_then(|value| serde_json::from_str(&value).ok()), rel: r.get::<_, String>(0)?.into(),
+                identity: r.get::<_,Option<String>>(10)?.and_then(|value| serde_json::from_str(&value).ok()).map(std::sync::Arc::new), rel: r.get::<_, String>(0)?.into(),
                 size: r.get::<_, i64>(1)? as u64,
                 mtime_ms: r.get(2)?,
                 ctime_ms: r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
                 birthtime_ms: r.get::<_, Option<f64>>(9)?.unwrap_or(0.0),
                 kind: if r.get::<_, String>(4)? == "clip" { Kind::Clip } else { Kind::Asset },
-                typ: type_of(&r.get::<_, Option<String>>(5)?.unwrap_or_default()),
+                typ: type_of(&r.get::<_, Option<String>>(5)?.unwrap_or_default()).into(),
                 day: r.get::<_, Option<String>>(6)?.unwrap_or_default().into(),
                 camera: r.get::<_, Option<String>>(7)?.map(Into::into),
                 event_id: r.get::<_, Option<String>>(8)?.map(Into::into),
@@ -253,7 +285,7 @@ impl Catalog {
             let mut i = first;
             while i != NONE {
                 let f = &files[i];
-                same[i] = f.identity == identity && f.size == size
+                same[i] = f.identity.as_deref() == identity.as_ref() && f.size == size
                     && f.mtime_ms == mtime_ms
                     && f.ctime_ms == ctime_ms
                     && f.birthtime_ms == birthtime_ms

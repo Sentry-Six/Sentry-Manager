@@ -33,16 +33,35 @@ test('no tabs and consistent two-space indentation (a stray space breaks the who
   }
 });
 
-// truenas/sentry-six-manager.yaml is pasted into TrueNAS's "Install via
+// A copy-and-paste `docker run` of the app in the docs needs what docker-compose.yml gives it, or
+// every SMB vehicle says "not allowed to mount".
+test('every docker run of the app in the docs carries the mount options', () => {
+  const root = path.join(__dirname, '..', '..');
+  const files = ['README.md', ...fs.readdirSync(path.join(root, 'docs')).filter((f) => f.endsWith('.md')).map((f) => `docs/${f}`)];
+  let seen = 0;
+  for (const file of files) {
+    // (a command may go on over lines that end in a backslash)
+    const text = fs.readFileSync(path.join(root, file), 'utf8').replace(/\\\r?\n/g, ' ');
+    for (const line of text.split('\n').filter((l) => /\bdocker run\b.*ghcr\.io\/\S*sentry-manager/.test(l))) {
+      seen += 1;
+      for (const option of ['--cap-add SYS_ADMIN', '--cap-add DAC_READ_SEARCH', '--security-opt apparmor:unconfined']) {
+        assert.ok(line.includes(option), `${file}: ${option} is missing in ${line}`);
+      }
+    }
+  }
+  assert.ok(seen > 0, 'the one in docs/security.md is found');
+});
+
+// truenas/sentry-manager.yaml is pasted into TrueNAS's "Install via
 // YAML": no .env file there (relative paths mean nothing), TrueNAS's apps
 // user, and the same capabilities and indentation rules as above.
-const truenas = fs.readFileSync(path.join(__dirname, '..', '..', 'truenas', 'sentry-six-manager.yaml'), 'utf8');
+const truenas = fs.readFileSync(path.join(__dirname, '..', '..', 'truenas', 'sentry-manager.yaml'), 'utf8');
 const truenasActive = truenas.split('\n').filter((line) => !/^\s*#/.test(line) && line.trim() !== '');
 
 test('TrueNAS: datasets by absolute path, no .env, apps user, only /data mounted by default', () => {
   assert.equal(truenasActive.some((line) => /env_file|\$\{|\.\/data/.test(line)), false);
   const mounts = truenasActive.filter((line) => /^\s+- [^"]*:\//.test(line)).map((line) => line.trim());
-  assert.deepEqual(mounts, ['- /mnt/tank/apps/sentry-six-manager:/data']);
+  assert.deepEqual(mounts, ['- /mnt/tank/apps/sentry-manager:/data']);
   assert.ok(truenasActive.some((line) => line.trim() === 'PUID: "568"'));
   assert.ok(truenasActive.some((line) => line.trim() === 'PGID: "568"'));
   assert.ok(truenas.includes('\n#      - /mnt/tank/TeslaCam:/footage/my-car\n'));
@@ -63,7 +82,7 @@ test('TrueNAS: same capabilities, image and clean indentation as docker-compose.
 
 // Optional lines carry their # in the first column and are already lined up:
 // deleting that one character turns the line on, with nothing to re-indent.
-for (const [name, text] of [['docker-compose.yml', compose], ['truenas/sentry-six-manager.yaml', truenas]]) {
+for (const [name, text] of [['docker-compose.yml', compose], ['truenas/sentry-manager.yaml', truenas]]) {
   test(`${name}: every optional line turns on by deleting its # alone`, () => {
     const body = text.slice(text.indexOf('\nservices:'));
     const optional = body.split('\n').filter((line) => line.startsWith('#'));

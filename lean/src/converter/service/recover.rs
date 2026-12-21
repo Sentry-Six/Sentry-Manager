@@ -55,6 +55,11 @@ impl Service {
     /// file now; the recovery itself runs on the job's thread (after
     /// continue_recovery when deferred). Returns the reconciled job.
     pub fn recover(&self, id: &str, defer: bool) -> SResult<Value> {
+        self.recover_snap(id, defer).map(|s| s.to_value())
+    }
+
+    /// recover, its answer a [`Snap`] (no copy of every clip)
+    pub fn recover_snap(&self, id: &str, defer: bool) -> SResult<Snap> {
         self.mutate(|| {
             if self.0.shutting_down.load(Ordering::SeqCst) {
                 return Err(service_error("SERVICE_SHUTDOWN"));
@@ -63,7 +68,7 @@ impl Service {
             {
                 let s = rt.lock();
                 if defer && s.release_recovery == Some(false) {
-                    return Ok(public_snapshot(&s.manifest));
+                    return Ok(Snap::of(&s.manifest));
                 }
                 if s.running {
                     return Err(service_error("JOB_ACTIVE"));
@@ -90,15 +95,20 @@ impl Service {
                     && recovered.get("recovery").is_none() && recovered.str("activeItemId").is_none()
                     && recovered.replacement_phase().is_none() && recovered.get("publicationArtifact").is_none()
                     && !owns(recovered.get("ownedPaths"))
-                    && recovered.items.iter().all(|i| i.state() != ItemState::Processing && !owns(i.get("ownedPaths")) && i.get("publicationArtifact").is_none()) {
+                    && recovered.items.iter().all(|i| i.state() != ItemState::Processing && !owns(i.get("ownedPaths").as_ref()) && i.get("publicationArtifact").is_none()) {
                     drop(s);
                     self.refresh_recovered_folder_pause(&rt, &recovered)?;
-                    return Ok(public_snapshot(&rt.manifest()));
+                    return Ok(Snap::of(&rt.manifest()));
                 }
                 s.running = true;
                 s.run_kind = Some("recovery");
                 s.startup_recovering = true;
                 s.release_recovery = if defer { Some(false) } else { None };
+            }
+            // (one at rest as it was left has nothing to put right)
+            let interrupted = recovered.get("recovery").is_some_and(truthy);
+            if interrupted {
+                self.0.rests.hold(id, recovered.config());
             }
             let me = self.clone();
             let rt2 = rt.clone();
@@ -117,6 +127,9 @@ impl Service {
                 } else {
                     me.perform_recovery(&rt2, &id2, recovered)
                 };
+                if interrupted {
+                    me.say_recovered(&rt2, r.as_ref().err());
+                }
                 if let Err(e) = r {
                     let stopped = rt2.lock().stopped();
                     if stopped {
@@ -140,9 +153,68 @@ impl Service {
                 }
                 rt2.cv.notify_all();
                 me.queue_snapshot(&rt2, true);
+                me.run_if_resumed_in_recovery(&rt2);
             });
-            Ok(rt.snapshot().to_value())
+            Ok(Snap::of(&rt.manifest()))
         })
+    }
+
+    /// What the log says of an interrupted job once its recovery has ended.
+    fn say_recovered(&self, rt: &Runtime, failed: Option<&Fail>) {
+        let (m, stopped) = {
+            let s = rt.lock();
+            (s.manifest.clone(), s.stopped())
+        };
+        let (id, rests) = (m.id(), &self.0.rests);
+        match failed {
+            _ if stopped || rt.aborted() => rests.recovered(id, None),
+            Some(e) => rests.not_recovered(id, &stable_failure(e, "operation-failed")),
+            None if m.state().is_paused() => {
+                rests.recovered(id, None);
+                if let Some(r) = m.get("recovery").filter(|r| truthy(r)) {
+                    let why = if r["action"] == "manual-intervention" { "interrupted" } else { "recovering" };
+                    rests.stays(id, m.config(), &json!({ "why": why, "since": m.get("updatedAt") }));
+                }
+            }
+            None => rests.recovered(id, Some("restart")),
+        }
+    }
+
+    /// The job file's revision without the saves of only its lanes or its number at once (those
+    /// leave its recovery as it is), and the job's state.
+    fn recovery_revision(&self, rt: &Runtime, id: &str) -> Result<Option<(i64, JobState)>, CError> {
+        // (no save between the file and its count)
+        let _chain = rt.persist.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(m) = self.0.o.store.load(id)? else { return Ok(None) };
+        let saves = rt.lock().config_saves;
+        Ok(Some((m.revision() - saves, m.state())))
+    }
+
+    /// A new try to recover an interrupted job in the background (retry_recoveries), in place of an
+    /// earlier one: the revision it takes the job on at, and its number.
+    pub fn next_recovery_try(&self, id: &str) -> SResult<(i64, u64)> {
+        let rt = self.ensure_runtime(id)?;
+        let (revision, _) = self.recovery_revision(&rt, id).map_err(Fail::from)?.ok_or_else(|| service_error("JOB_NOT_FOUND"))?;
+        let mut s = rt.lock();
+        s.recovery_try += 1;
+        Ok((revision, s.recovery_try))
+    }
+
+    /// Whether the job is still as this try took it on; None when its file cannot be read now.
+    pub fn recovery_still_due(&self, id: &str, (revision, number): (i64, u64)) -> Option<bool> {
+        let rt = match self.ensure_runtime(id) {
+            Ok(rt) => rt,
+            Err(e) => return if e.is("JOB_NOT_FOUND") { Some(false) } else { None },
+        };
+        let newest = rt.lock().recovery_try;
+        if newest != number {
+            return Some(false);
+        }
+        match self.recovery_revision(&rt, id) {
+            Ok(Some((now, state))) => Some(now == revision && super::super::runtime::ACTIVE_RECOVERY_STATES.contains(&state.as_str())),
+            Ok(None) => Some(false),
+            Err(_) => None,
+        }
     }
 
     /// continueRecovery(id)
@@ -161,11 +233,11 @@ impl Service {
         Ok(())
     }
 
-    /// Startup serializes recovery workers. An ordinary job independently
-    /// resumed after recovery has released this runtime is outside that queue.
+    /// Serialize storage reconciliation, including the decision to park.
+    /// The same worker may then spend hours encoding ordinary clips.
     pub(crate) fn wait_for_recovery(&self, id: &str) -> SResult<()> {
         let rt = self.ensure_runtime(id)?;
-        drop(rt.cv.wait_while(rt.lock(), |s| s.run_kind == Some("recovery")).unwrap_or_else(|p| p.into_inner()));
+        drop(rt.cv.wait_while(rt.lock(), |s| s.startup_recovering).unwrap_or_else(|p| p.into_inner()));
         Ok(())
     }
 
@@ -208,7 +280,7 @@ impl Service {
         if rec.get("action") != Some(&json!("manual-intervention")) || recorded_from(&m) == Some(JobState::Replacing) || m.get("replacementPhase").is_some() || (running && kind != Some("recovery")) {
             return Ok(false);
         }
-        let interrupted: Vec<Value> = m.items.iter().filter(|i| i.state() == ItemState::Processing).map(|i| i.value().clone()).collect();
+        let interrupted: Vec<Value> = m.items.iter().filter(|i| i.state() == ItemState::Processing).map(|i| i.value()).collect();
         for item in &interrupted {
             let Some(backup) = item.get("ownedPaths").and_then(|o| o.get("replacementBackup")).and_then(Value::as_str) else { continue };
             if item["ownedArtifacts"]["replacementBackup"]["state"].as_str().map(ArtifactState::parse) != Some(ArtifactState::Intent) {
@@ -236,9 +308,9 @@ impl Service {
                     return ItemIn::Trusted(e.clone());
                 }
                 ItemIn::Raw(if pending.contains(e.id()) {
-                    merge(e.value(), &vec![("state", Some(ItemState::Failed.into())), ("resultCode", Some(json!("cleanup-pending"))), ("failure", Some(json!({ "code": "interrupted", "retryable": false })))])
+                    merge(&e.value(), &vec![("state", Some(ItemState::Failed.into())), ("resultCode", Some(json!("cleanup-pending"))), ("failure", Some(json!({ "code": "interrupted", "retryable": false })))])
                 } else {
-                    merge(e.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None), ("resultCode", None)])
+                    merge(&e.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None), ("resultCode", None)])
                 })
             }).collect();
             Some(Patch::new().state(if resume { JobState::Waiting } else { JobState::Paused }).set("activeItemId", Value::Null).set("recovery", Value::Null).set("replacementPhase", Value::Null).set("ownedPaths", json!({})).set("ownedArtifacts", json!({})).set("publicationArtifact", Value::Null).set("failure", Value::Null).items(items))
@@ -258,9 +330,10 @@ impl Service {
         if self.0.o.store.cleanup_held.load(Ordering::Acquire) { return Ok(()); }
         let private = ["stagedSource", "encodedCandidate", "publicationSnapshot"];
         let finished: Vec<Value> = rt.manifest().items.iter().filter(|e| {
-            let p = obj(e.get("ownedPaths"));
+            if !e.owns_paths() { return false; }
+            let p = obj(e.get("ownedPaths").as_ref());
             e.state().is_terminal() && !p.is_empty() && if terminal.is_some() {
-                matches!(e.str("resultCode"), Some("cleanup-pending" | "completed-cleanup-pending"))
+                matches!(e.str("resultCode").as_deref(), Some("cleanup-pending" | "completed-cleanup-pending"))
             } else { p.keys().all(|k| private.contains(&k.as_str())) }
         }).map(|e| e.value().clone()).collect();
         for item in finished {
@@ -286,7 +359,7 @@ impl Service {
                 self.update(rt, |s| {
                     let patch = Patch::new().items(with_item(&s.manifest, id, |i| merge(i, &changes)));
                     Some(if terminal.is_some() {
-                        let before = s.manifest.item(id).map(|i| ownership_of(i.value())).unwrap_or_default();
+                        let before = s.manifest.item(id).map(|i| ownership_of(&i.value())).unwrap_or_default();
                         patch_terminal_ownership(patch, &s.manifest, &before, &Own::default())
                     } else { patch })
                 })?;
@@ -298,7 +371,7 @@ impl Service {
 
     /// releaseInterruptedItems(runtime, keepItemId)
     fn release_interrupted_items(&self, rt: &Arc<Runtime>, keep: Option<&str>) -> SResult<bool> {
-        let interrupted: Vec<Value> = rt.manifest().items.iter().filter(|e| e.state() == ItemState::Processing && Some(e.id()) != keep).map(|e| e.value().clone()).collect();
+        let interrupted: Vec<Value> = rt.manifest().items.iter().filter(|e| e.state() == ItemState::Processing && Some(e.id()) != keep).map(|e| e.value()).collect();
         // a clip whose files could not all be removed (the share timed out, a file changed under it)
         // keeps them and fails as cleanup-pending, as releaseInterruptedSave does: it does not hold up
         // the recovery of the clip that was being finished
@@ -314,7 +387,7 @@ impl Service {
                 let holds_backup = rt.lock().item(iid).is_some_and(|i| i.get("ownedPaths").and_then(|o| o.get("replacementBackup")).is_some());
                 if holds_backup {
                     let rel = item["relativePath"].as_str().unwrap_or("");
-                    super::log_line(format!("[CONVERTER] Recovery stopped: clip {rel:?} ({} {iid}) still holds a backup of its original", rt.manifest().id()));
+                    super::super::say::warn(format!("[CONVERTER] Recovery stopped: clip {rel:?} ({} {iid}) still holds a backup of its original", rt.manifest().id()));
                     return Err(service_error("RECOVERY_REQUIRED"));
                 }
                 pending.insert(iid.to_string());
@@ -327,9 +400,9 @@ impl Service {
         self.update(rt, |s| {
             let items = s.manifest.items.iter().map(|e| if ids.contains(e.id()) && e.state() == ItemState::Processing {
                 ItemIn::Raw(if pending.contains(e.id()) {
-                    merge(e.value(), &vec![("state", Some(ItemState::Failed.into())), ("resultCode", Some(json!("cleanup-pending"))), ("failure", Some(json!({ "code": "interrupted", "retryable": false })))])
+                    merge(&e.value(), &vec![("state", Some(ItemState::Failed.into())), ("resultCode", Some(json!("cleanup-pending"))), ("failure", Some(json!({ "code": "interrupted", "retryable": false })))])
                 } else {
-                    merge(e.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None), ("resultCode", None)])
+                    merge(&e.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None), ("resultCode", None)])
                 })
             } else {
                 ItemIn::Trusted(e.clone())
@@ -380,7 +453,7 @@ impl Service {
 
     fn back_to_queue(&self, rt: &Arc<Runtime>) -> SResult<()> {
         self.update(rt, |s| {
-            let items = s.manifest.items.iter().map(|e| if e.state() == ItemState::Processing { ItemIn::Raw(merge(e.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)])) } else { ItemIn::Trusted(e.clone()) }).collect();
+            let items = s.manifest.items.iter().map(|e| if e.state() == ItemState::Processing { ItemIn::Raw(merge(&e.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)])) } else { ItemIn::Trusted(e.clone()) }).collect();
             Some(Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("recovery", Value::Null).items(items))
         })?;
         Ok(())
@@ -397,7 +470,7 @@ impl Service {
         }
         self.sweep_finished_leftovers(rt, None)?;
         if action_of(&rec).as_deref() == Some("resume-network") {
-            let interrupted = recovered.active_item().map(|i| i.value().clone());
+            let interrupted = recovered.active_item().map(|i| i.value());
             let role = rec.get("pathRole").and_then(Value::as_str).unwrap_or("discovery").to_string();
             let target = match (&interrupted, role.as_str()) {
                 (Some(_), "destination") => recovered.config()["destinationRoot"].as_str().unwrap_or("").to_string(),
@@ -440,7 +513,7 @@ impl Service {
             self.emit(rt, "recovered", vec![]);
             return Ok(());
         }
-        let item = rt.manifest().item(recovered.str("activeItemId").unwrap_or("")).map(|i| i.value().clone());
+        let item = rt.manifest().item(recovered.str("activeItemId").unwrap_or("")).map(|i| i.value());
         if item.as_ref().is_some_and(|i| item_state(i) == ItemState::Completed) {
             let i = item.unwrap();
             self.update(rt, |_| Some(Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("recovery", Value::Null).set("ownedPaths", i.get("ownedPaths").cloned().unwrap_or(json!({}))).set("ownedArtifacts", i.get("ownedArtifacts").cloned().unwrap_or(json!({}))).set("publicationArtifact", i.get("publicationArtifact").cloned().unwrap_or(Value::Null)).set("replacementPhase", Value::Null)))?;
@@ -694,7 +767,7 @@ impl Service {
                             return Err(Fail::from(e));
                         }
                     };
-                    let has_expected = m.active_item().is_some_and(|i| i.get("expectedSource").is_some_and(truthy));
+                    let has_expected = m.active_item().is_some_and(|i| i.get("expectedSource").as_ref().is_some_and(truthy));
                     action = recovery::replacement_action(m.replacement_phase().as_ref(), Some(&facts), has_expected).to_string();
                 }
                 result = Some(r);

@@ -1,4 +1,4 @@
-//! nodeWorker.js: another Sentry Six Manager (the main) sends this one clips
+//! nodeWorker.js: another Sentry Manager (the main) sends this one clips
 //! to encode and takes the encoded files back. Only the encode runs here;
 //! the main reads the share, writes the telemetry, verifies and saves.
 //!

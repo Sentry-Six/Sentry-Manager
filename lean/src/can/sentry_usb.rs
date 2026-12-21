@@ -12,12 +12,51 @@ use super::util::{self, mtime_ms};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
 
 pub const DIR: &str = ".sentryusb";
 pub const FILE: &str = "archive-status.json";
 pub const MAX_BYTES: u64 = 256 * 1024;
 const ARRIVED_MS: f64 = 1000.0;
+/// How far back the measured speed of a transfer looks, how long it must span, and how long
+/// without a new byte before it is no longer trusted.
+const RATE_WINDOW_MS: f64 = 10.0 * 60_000.0;
+const RATE_MIN_SPAN_MS: f64 = 60_000.0;
+const RATE_STALL_MS: f64 = 2.0 * 60_000.0;
+
+/// The bytes a second clips reached the share at, over the counts kept (oldest first): None
+/// before a minute of counts, or when nothing new arrived in the last two minutes.
+pub fn speed_of(samples: &[(f64, u64)]) -> Option<f64> {
+    let (&(t0, b0), &(t1, b1)) = (samples.first()?, samples.last()?);
+    if t1 - t0 < RATE_MIN_SPAN_MS || b1 <= b0 {
+        return None;
+    }
+    // (stalled: the bytes now were already there two minutes ago)
+    if samples.iter().any(|&(t, b)| t1 - t >= RATE_STALL_MS && b >= b1) {
+        return None;
+    }
+    Some((b1 - b0) as f64 / ((t1 - t0) / 1000.0))
+}
+/// The bytes a second of a transfer since it started: `bytes` are those of the clips that reached
+/// the share since then. It needs no page open and survives a restart.
+/// None in the first minute, before a clip has arrived, or when the newest one arrived more than
+/// RATE_WINDOW_MS ago (the car left: the average would put the finish later and later).
+pub fn average_speed(started_ms: f64, newest_ms: f64, now_ms: f64, bytes: u64) -> Option<f64> {
+    let span = now_ms - started_ms;
+    (span >= RATE_MIN_SPAN_MS && bytes > 0 && now_ms - newest_ms <= RATE_WINDOW_MS).then(|| bytes as f64 / (span / 1000.0))
+}
+
+/// A clip of a transfer as last looked at: its size, and when it reached the share (its status
+/// change: a copy keeps the car's modification time).
+#[derive(Clone, Copy)]
+struct Clip {
+    size: u64,
+    at: f64,
+    looked: f64,
+}
+/// A clip this new when it was looked at may still be growing: it is looked at again.
+const CLIP_SETTLED_MS: f64 = 60_000.0;
 const IDLE_LOOK_MS: f64 = 5000.0;
 pub const DEFAULT_INTERVAL_S: i64 = 3480;
 const SNAP_MARGIN_S: i64 = 7 * 60;
@@ -243,16 +282,13 @@ pub fn interpret(status: Option<&Status>, now_ms: f64) -> Now {
     let Some(s) = status else { return Now::default() };
     let transferring = s.state == "transferring";
     let t = s.transfer.as_ref();
-    let give_up = t.and_then(|t| t.give_up_unix);
+    let give_up = t.and_then(|t| t.give_up_unix.or_else(|| t.started_unix.or(s.written_unix).map(|x| x + crate::arrival::holds::GIVE_UP_S as i64)));
     let overdue = transferring && give_up.is_some_and(|g| now_ms / 1000.0 > g as f64);
     let mut range = None;
     if transferring {
         if let Some(t) = t {
-            let first = clip_name(&t.first_clip);
-            let last = clip_name(&t.last_clip).or(first.clone());
-            if let (Some(f), Some(l)) = (first, last) {
-                range = Some(if f <= l { (f, l) } else { (l, f) });
-            }
+            // (the same range the converter holds back)
+            range = crate::arrival::holds::range_of(t.first_clip.as_deref(), t.last_clip.as_deref());
         }
     }
     Now { transferring, overdue, range }
@@ -321,7 +357,15 @@ pub fn describe(s: &Status, now_ms: f64, zone: &str) -> (String, Option<String>,
         );
     } else if now.transferring {
         tone = "info";
-        let range = now.range.as_ref().map(|(f, l)| format!(" ({}–{})", clip_clock(f, zone, now_ms).unwrap_or_else(|| "null".into()), clip_clock(l, zone, now_ms).unwrap_or_else(|| "null".into()))).unwrap_or_default();
+        let range = now
+            .range
+            .as_ref()
+            .and_then(|(f, l)| {
+                let from = clip_clock(f, zone, now_ms)?;
+                // (an event's file last: no clip to name as the end)
+                Some(clip_clock(l, zone, now_ms).map_or_else(|| format!(" (from {from})"), |to| format!(" ({from}–{to})")))
+            })
+            .unwrap_or_default();
         let tt = t.clone().unwrap_or_default();
         summary = format!(
             "Sentry USB is copying {}{}{}{}. Those clips are not converted or reported missing until they are in.",
@@ -428,6 +472,19 @@ pub fn archived_since(s: Option<&Status>) -> Option<i64> {
         Some("failed") if a.files_not_archived == Some(0) => a.started_unix,
         _ => None,
     }
+}
+
+/// The Pi still holds footage it has not copied: an archive is running, was cut off, or failed
+/// with files left.
+pub fn archive_unfinished(s: Option<&Status>) -> bool {
+    s.is_some_and(|s| {
+        s.state == "transferring"
+            || match s.archive.result.as_deref() {
+                Some("in_progress") => true,
+                Some("failed") => s.archive.files_not_archived != Some(0),
+                _ => false,
+            }
+    })
 }
 
 // ---- the info file (sentryUsbDevice.js, sentryUsbCar.js)
@@ -724,13 +781,15 @@ pub struct SentryUsb {
     cache: Mutex<HashMap<String, Read>>,
     devices: Mutex<HashMap<String, Option<Device>>>,
     car_files: Mutex<HashMap<String, Option<CarFilesRead>>>,
-    arrived: Mutex<HashMap<String, (String, f64, Option<Value>, HashMap<PathBuf, u64>)>>,
+    arrived: Mutex<HashMap<String, (String, f64, Option<Value>, HashMap<PathBuf, Clip>)>>,
+    /// per car: (transfer key, (when, bytes on the share) counts of the last RATE_WINDOW_MS)
+    speeds: Mutex<HashMap<String, (String, std::collections::VecDeque<(f64, u64)>)>>,
     pub on_change: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl SentryUsb {
     pub fn new(ctx: Arc<dyn CanCtx>) -> SentryUsb {
-        SentryUsb { ctx, now: Box::new(util::now_ms), cache: Mutex::new(HashMap::new()), devices: Mutex::new(HashMap::new()), car_files: Mutex::new(HashMap::new()), arrived: Mutex::new(HashMap::new()), on_change: Box::new(|_| {}) }
+        SentryUsb { ctx, now: Box::new(util::now_ms), cache: Mutex::new(HashMap::new()), devices: Mutex::new(HashMap::new()), car_files: Mutex::new(HashMap::new()), arrived: Mutex::new(HashMap::new()), speeds: Mutex::new(HashMap::new()), on_change: Box::new(|_| {}) }
     }
 
     fn files_of(v: &Car) -> Vec<PathBuf> {
@@ -771,6 +830,8 @@ impl SentryUsb {
                             error = Some("not a schema 1 info file".into());
                         }
                     }
+                    // (there, but the share did not give it: what was read last stays)
+                    Err(_) if before.is_some() => return before,
                     Err(_) => error = Some("unreadable".into()),
                 }
             }
@@ -795,6 +856,7 @@ impl SentryUsb {
             match std::fs::read(&file) {
                 Ok(b) if b.len() as u64 > CAR_FILES_MAX => error = Some("too large".into()),
                 Ok(b) => list = Some(Arc::new(parse_car_files(&String::from_utf8_lossy(&b)))),
+                Err(_) if before.is_some() => return before.cloned(),
                 Err(_) => error = Some("unreadable".into()),
             }
         }
@@ -808,22 +870,39 @@ impl SentryUsb {
             return None;
         };
         let before = self.cache.lock().unwrap().get(vid).cloned();
+        let now = (self.now)();
         let mut found: Option<(PathBuf, std::fs::Metadata)> = None;
+        let away = before.is_some() && !self.ctx.share_healthy(vid);
+        let mut no_answer = false;
         for f in Self::files_of(&v) {
-            if let Ok(st) = std::fs::metadata(&f) {
-                if st.is_file() {
+            if away {
+                break;
+            }
+            match std::fs::metadata(&f) {
+                Ok(st) if st.is_file() => {
                     found = Some((f, st));
                     break;
                 }
+                Ok(_) => {}
+                // (no answer is not the same as no file)
+                Err(e) => no_answer |= !matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR) | Some(libc::EACCES)),
             }
         }
-        let now = (self.now)();
+        let down = away || (no_answer && found.is_none());
+        // (the share is down: what was read last stays, the car files and the info file too)
+        if let Some(b) = before.as_ref().filter(|_| down) {
+            if let Some(c) = self.cache.lock().unwrap().get_mut(vid) {
+                c.read_at = now;
+            }
+            return b.status.clone();
+        }
         let next = match &found {
             None => Read { file: None, size: None, mtime: None, status: None, error: None, read_at: now },
             Some((f, st)) => match before.as_ref().filter(|b| b.file.as_ref() == Some(f) && b.size == Some(st.len()) && b.mtime == Some(mtime_ms(st))) {
                 Some(b) => Read { read_at: now, ..b.clone() },
                 None => {
                     let (mut status, mut error) = (None, None);
+                    let mut last = None;
                     if st.len() > MAX_BYTES {
                         error = Some("too large".into());
                     } else {
@@ -834,10 +913,15 @@ impl SentryUsb {
                                     error = Some("not a schema 1 status file".into());
                                 }
                             }
-                            Err(_) => error = Some("unreadable".into()),
+                            // (there, but the share did not give it: what was read last stays, and
+                            // it is read again at the next look)
+                            Err(_) => match before.as_ref().filter(|b| b.status.is_some()) {
+                                Some(b) => last = Some(Read { read_at: now, ..b.clone() }),
+                                None => error = Some("unreadable".into()),
+                            },
                         }
                     }
-                    Read { file: Some(f.clone()), size: Some(st.len()), mtime: Some(mtime_ms(st)), status, error, read_at: now }
+                    last.unwrap_or(Read { file: Some(f.clone()), size: Some(st.len()), mtime: Some(mtime_ms(st)), status, error, read_at: now })
                 }
             },
         };
@@ -917,6 +1001,7 @@ impl SentryUsb {
         let (Some(range), Some(file)) = (nw.range.clone().filter(|_| nw.transferring), c.as_ref().and_then(|c| c.file.clone())) else { return Value::Null };
         let root = file.parent().and_then(|p| p.parent()).unwrap().to_path_buf();
         let key = format!("{}|{}|{}", root.display(), range.0, range.1);
+        let healthy = self.ctx.share_healthy(vid);
         let mut all = self.arrived.lock().unwrap();
         let a = all.entry(vid.to_string()).or_insert_with(|| (key.clone(), 0.0, None, HashMap::new()));
         if a.0 != key {
@@ -924,6 +1009,10 @@ impl SentryUsb {
         }
         if a.2.is_some() && (self.now)() - a.1 < ARRIVED_MS {
             return a.2.clone().unwrap();
+        }
+        // (the share is down: the last count, never none arrived)
+        if !healthy {
+            return a.2.clone().unwrap_or(Value::Null);
         }
         let stamp = |s: &str| s.chars().take(19).collect::<String>();
         let (first, last) = (stamp(&range.0), stamp(&range.1));
@@ -945,7 +1034,9 @@ impl SentryUsb {
                 }
             }
         }
-        let (mut files, mut bytes) = (0u64, 0u64);
+        let started = c.as_ref().and_then(|c| c.status.as_ref()).and_then(|s| s.transfer.as_ref()).and_then(|t| t.started_unix).map(|s| s as f64 * 1000.0);
+        let looked = (self.now)();
+        let (mut files, mut bytes, mut since, mut newest) = (0u64, 0u64, 0u64, 0f64);
         let mut seen = HashSet::new();
         for dir in dirs {
             for name in util::names(&dir).unwrap_or_default() {
@@ -957,23 +1048,41 @@ impl SentryUsb {
                     continue;
                 }
                 let f = dir.join(&name);
-                let size = match a.3.get(&f) {
-                    Some(s) => *s,
-                    None => match std::fs::metadata(&f) {
+                let clip = match a.3.get(&f) {
+                    Some(c) if c.looked - c.at >= CLIP_SETTLED_MS => *c,
+                    _ => match std::fs::metadata(&f) {
                         Ok(st) if st.is_file() => {
-                            a.3.insert(f.clone(), st.len());
-                            st.len()
+                            let c = Clip { size: st.len(), at: crate::scanner::ms_of(st.ctime(), st.ctime_nsec()), looked };
+                            a.3.insert(f.clone(), c);
+                            c
                         }
                         _ => continue,
                     },
                 };
                 seen.insert(f);
                 files += 1;
-                bytes += size;
+                bytes += clip.size;
+                if started.is_some_and(|s| clip.at >= s) {
+                    since += clip.size;
+                    newest = newest.max(clip.at);
+                }
             }
         }
         a.3.retain(|k, _| seen.contains(k));
-        let r = json!({ "files": files, "bytes": bytes, "countedAt": n((self.now)()) });
+        let now = (self.now)();
+        let speed = {
+            let mut sp = self.speeds.lock().unwrap();
+            let s = sp.entry(vid.to_string()).or_insert_with(|| (key.clone(), Default::default()));
+            if s.0 != key {
+                *s = (key.clone(), Default::default());
+            }
+            s.1.push_back((now, bytes));
+            while s.1.front().is_some_and(|(t, _)| now - t > RATE_WINDOW_MS) {
+                s.1.pop_front();
+            }
+            started.and_then(|s| average_speed(s, newest, now, since)).or_else(|| speed_of(s.1.make_contiguous()))
+        };
+        let r = json!({ "files": files, "bytes": bytes, "countedAt": n(now), "bytesPerSecond": speed.map_or(Value::Null, n) });
         a.1 = (self.now)();
         a.2 = Some(r.clone());
         r
@@ -992,6 +1101,7 @@ impl SentryUsb {
     }
 
     pub fn forget(&self, vid: &str) {
+        self.speeds.lock().unwrap().remove(vid);
         self.cache.lock().unwrap().remove(vid);
         self.arrived.lock().unwrap().remove(vid);
         self.car_files.lock().unwrap().remove(vid);
@@ -1004,9 +1114,9 @@ mod poll_tests {
     use super::*;
     use std::path::Path;
 
-    struct OneCar {
-        root: PathBuf,
-        healthy: std::sync::atomic::AtomicBool,
+    pub(super) struct OneCar {
+        pub root: PathBuf,
+        pub healthy: std::sync::atomic::AtomicBool,
     }
     impl CanCtx for OneCar {
         fn data_dir(&self) -> PathBuf {
@@ -1034,11 +1144,55 @@ mod poll_tests {
         fn audit(&self, _: &str, _: &str) {}
     }
 
-    fn write_state(root: &Path, state: &str) {
+    pub(super) fn write_state(root: &Path, state: &str) {
         std::fs::create_dir_all(root.join(DIR)).unwrap();
         // a different length each time, so the change is seen whatever the clock's resolution
         let pad = if state == "idle" { "" } else { "     " };
         std::fs::write(root.join(DIR).join(FILE), format!("{{\"schema\":1,\"state\":\"{state}\"{pad}}}")).unwrap();
+    }
+
+    // the first look at a transfer that has run for ten minutes has a speed already, made only of
+    // the clips that arrived since it started
+    #[test]
+    fn the_first_look_at_a_running_transfer_has_its_average_speed() {
+        let root = std::env::temp_dir().join(format!("sentry-usb-average-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let clips = root.join("RecentClips");
+        std::fs::create_dir_all(&clips).unwrap();
+        std::fs::create_dir_all(root.join(DIR)).unwrap();
+        std::fs::write(clips.join("2026-12-13_10-53-00-front.mp4"), vec![0u8; 9000]).unwrap();
+        let before = util::now_ms();
+        // (the start is a whole second: the clips of the transfer come after one)
+        let start = (before / 1000.0).floor() as i64 + 1;
+        while util::now_ms() < start as f64 * 1000.0 + 50.0 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::write(clips.join("2026-12-13_10-54-00-front.mp4"), vec![0u8; 6000]).unwrap();
+        std::fs::write(
+            root.join(DIR).join(FILE),
+            json!({ "schema": 1, "state": "transferring", "written_unix": start, "archive": { "result": "in_progress", "started_unix": start },
+                "transfer": { "started_unix": start, "files": 4, "bytes": 30000, "first_clip": "RecentClips/2026-12-13_10-53-00-front.mp4",
+                    "last_clip": "RecentClips/2026-12-13_10-56-00-front.mp4", "expected_finish_unix": start + 9000, "give_up_unix": start + 20000 } }).to_string(),
+        )
+        .unwrap();
+        let mut usb = SentryUsb::new(Arc::new(OneCar { root: root.clone(), healthy: std::sync::atomic::AtomicBool::new(true) }));
+        let now = start as f64 * 1000.0 + 600_000.0;
+        usb.now = Box::new(move || now);
+        usb.fresh("car1");
+        let a = usb.arrived("car1");
+        assert_eq!((a["files"].as_f64(), a["bytes"].as_f64()), (Some(2.0), Some(15000.0)), "{a}");
+        assert_eq!(a["bytesPerSecond"].as_f64(), Some(10.0), "{a}");
+        // a clip that was still growing when first seen is counted at its full size, however long
+        // until the next look
+        let seen = util::now_ms();
+        let mut usb = SentryUsb::new(Arc::new(OneCar { root: root.clone(), healthy: std::sync::atomic::AtomicBool::new(true) }));
+        usb.now = Box::new(move || seen);
+        usb.fresh("car1");
+        assert_eq!(usb.arrived("car1")["bytes"].as_f64(), Some(15000.0));
+        std::fs::write(clips.join("2026-12-13_10-54-00-front.mp4"), vec![0u8; 8000]).unwrap();
+        usb.now = Box::new(move || seen + 120_000.0);
+        assert_eq!(usb.arrived("car1")["bytes"].as_f64(), Some(17000.0));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1059,5 +1213,86 @@ mod poll_tests {
         usb.poll();
         assert_eq!(usb.get("car1").map(|s| s.state), Some("transferring"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod down_tests {
+    use super::poll_tests::{write_state, OneCar};
+    use super::*;
+
+    #[test]
+    fn what_was_read_last_stays_when_the_files_are_there_but_cannot_be_read() {
+        let root = std::env::temp_dir().join(format!("sentry-usb-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        write_state(&root, "idle");
+        let usb = SentryUsb::new(Arc::new(OneCar { root: root.clone(), healthy: true.into() }));
+        usb.refresh("car1");
+        // (not text: the read of it fails, as one the share breaks off does)
+        std::fs::write(root.join(DIR).join(FILE), [0xff, 0xfe, 0xfd]).unwrap();
+        assert_eq!(usb.refresh("car1").map(|s| s.state), Some("idle"));
+        assert_eq!(usb.api("car1")["present"], true);
+        write_state(&root, "transferring");
+        assert_eq!(usb.refresh("car1").map(|s| s.state), Some("transferring"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_was_read_last_stays_while_the_share_is_down() {
+        let root = std::env::temp_dir().join(format!("sentry-usb-down-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        write_state(&root, "idle");
+        std::fs::write(root.join(DIR).join(DEVICE_FILE), "{}").unwrap();
+        std::fs::write(root.join(DIR).join(CAR_FILES), "# first_seen_unix\tpath\tsize\tmtime_unix\n").unwrap();
+        let ctx = Arc::new(OneCar { root: root.clone(), healthy: true.into() });
+        let usb = SentryUsb::new(ctx.clone());
+        usb.refresh("car1");
+        let there = || (usb.get("car1").is_some(), usb.device("car1").is_some(), usb.car_files("car1").is_some());
+        assert_eq!(there(), (true, true, true));
+        // unmounted: an empty folder is there instead
+        std::fs::remove_dir_all(root.join(DIR)).unwrap();
+        ctx.healthy.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(usb.refresh("car1").is_some());
+        assert_eq!(there(), (true, true, true));
+        // back, and the files are really gone
+        ctx.healthy.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(usb.refresh("car1").is_none());
+        assert_eq!(there(), (false, false, false));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::{average_speed, speed_of};
+
+    #[test]
+    fn the_average_speed_counts_from_the_start_of_the_transfer() {
+        let start = 1_000_000.0;
+        // the first minute, and a transfer nothing has arrived of yet: none
+        assert_eq!(average_speed(start, start + 58_000.0, start + 59_000.0, 5_000_000), None);
+        assert_eq!(average_speed(start, 0.0, start + 120_000.0, 0), None);
+        // a start in the future (the Pi's clock is ahead): none
+        assert_eq!(average_speed(start, start, start - 60_000.0, 5_000_000), None);
+        // nothing new for over ten minutes: none; a shorter pause only slows the average
+        assert_eq!(average_speed(start, start + 100_000.0, start + 701_000.0, 5_000_000), None);
+        assert_eq!(average_speed(start, start + 100_000.0, start + 500_000.0, 5_000_000), Some(10_000.0));
+        assert_eq!(average_speed(start, start + 99_000.0, start + 100_000.0, 500_000_000), Some(5_000_000.0));
+    }
+
+    #[test]
+    fn the_speed_is_measured_over_the_counts_kept_and_dropped_when_it_stalls() {
+        let mb = 1_000_000u64;
+        // under a minute of counts: no speed yet (the Pi's guess stands)
+        assert_eq!(speed_of(&[(0.0, 0), (30_000.0, 10 * mb)]), None);
+        // 120 MB in two minutes: 1 MB a second
+        let s = speed_of(&[(0.0, 0), (60_000.0, 60 * mb), (120_000.0, 120 * mb)]).unwrap();
+        assert!((s - 1_000_000.0).abs() < 1.0, "{s}");
+        // clips already there before the transfer do not count: only what arrived since
+        let s = speed_of(&[(0.0, 900 * mb), (60_000.0, 930 * mb)]).unwrap();
+        assert!((s - 500_000.0).abs() < 1.0, "{s}");
+        // nothing new for two minutes: stalled, no speed
+        assert_eq!(speed_of(&[(0.0, 0), (60_000.0, 60 * mb), (180_000.0, 60 * mb)]), None);
+        assert_eq!(speed_of(&[(0.0, 5 * mb), (90_000.0, 5 * mb)]), None);
     }
 }

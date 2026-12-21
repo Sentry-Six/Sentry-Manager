@@ -1,8 +1,8 @@
 // Flux shell: router, sidebar, command palette, keyboard shortcuts, live updates.
 import { $, $$, esc, icon, api, state, store, bus, current, setVehicle, loadVehicles, loadNotes, toast, infoDialog, invoke, clockPref, signedOut } from './core.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
+import { whatsNewAfterSignIn, openChangelog } from './whatsnew.js';
 
-import('/web/changelog.js').then(m => m.startChangelog()).catch(() => {});
 
 // each page's code is fetched the first time it is opened (the first page needs only its own)
 const PAGES = [
@@ -161,7 +161,7 @@ async function render() {
     if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
   $('#crumb-page').textContent = p.label.toLowerCase();
-  document.title = `${p.label} · Flux · Sentry Six Manager`;
+  document.title = `${p.label} · Flux · Sentry Manager`;
   document.body.dataset.route = route;
   page.className = `page page-${route}`;
   page.innerHTML = '<div class="loading"><i></i><i></i><i></i></div>';
@@ -203,6 +203,9 @@ new MutationObserver(() => {
 bus.on('vehicle', () => {
   // pages showing one vehicle redraw for the new one
   if (mounted?.onVehicle) mounted.onVehicle();
+  // the Viewer still opening the other vehicle's footage: start again with this one
+  // (its day or recording means nothing here)
+  else if (!mounted && mountedId === 'viewer') go('#/viewer');
   else if (['footage', 'policies', 'jobs', 'bin', 'overview', 'drives'].includes(mountedId)) render();
 });
 
@@ -286,6 +289,7 @@ function baseCommands() {
     { group: 'Action', label: 'Settings: Electricity price', icon: 'bolt', run: () => go('#/settings/power') },
     { group: 'Action', label: 'Toggle sidebar', hint: '[', icon: 'sidebar', run: toggleSidebar },
     { group: 'Action', label: 'Keyboard shortcuts', hint: '?', icon: 'keyboard', run: showShortcuts },
+    { group: 'Action', label: 'What’s new (changelog)', icon: 'bolt', run: openChangelog },
     { group: 'Action', label: 'Sign out', icon: 'logout', run: signOut }
   );
   return cmds;
@@ -416,13 +420,15 @@ async function signOut() {
   await Promise.all([account, settings, loadVehicles().catch(() => {}), loadNotes().catch(() => {})]);
   drawVehiclePicker();
   drawNoteBadge();
-  render();
+  const first = render();
   connect();
   refreshJobBadges();
+  // once the page is up, what changed since this account last looked: once per update (web/changelog.js)
+  first.finally(whatsNewAfterSignIn);
 })();
 
-// Footage thumbnails flip through their recording under the mouse (web/scrub.js)
-import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.thumbc')).catch(() => {});
+// Footage thumbnails flip through their recording, or their hour, under the mouse (web/scrub.js)
+import('/web/scrub.js').then((m) => m.hoverFrames(document.body, '.thumbc, .dh-pic')).catch(() => {});
 // saved by converting, month by month, wherever a page puts a placeholder (web/savingsChart.js)
 import('/web/savingsChart.js').then((m) => m.watchSavingsCharts(document.body)).catch(() => {});
 // the hidden Nerd settings: tap Version seven times on the Settings page (web/nerd.js)

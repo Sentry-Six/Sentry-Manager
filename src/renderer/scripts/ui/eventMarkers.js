@@ -5,6 +5,7 @@
 
 import { getEffectiveSlots } from '../features/cameraRearrange.js';
 import { t } from '../lib/i18n.js';
+import { segmentAtTime } from '../../../shared/dashcamCollections.mjs';
 
 // DOM helper
 const $ = id => document.getElementById(id);
@@ -76,9 +77,18 @@ export function updateEventTimelineMarker() {
     const endEpochMs = lastStart + 60_000;
     const durationMs = Math.max(1, endEpochMs - startEpochMs);
     
-    // Calculate percentage position
-    const eventOffsetMs = eventEpoch - startEpochMs;
-    const pct = Math.max(0, Math.min(100, (eventOffsetMs / durationMs) * 100));
+    // Where the event is on the timeline, which is the clips' lengths one after
+    // another (minutes missing between clips take no place on it)
+    const eventSec = () => {
+        const video = getNativeVideo?.();
+        const starts = video?.cumulativeStarts;
+        if (!starts || starts.length !== groups.length + 1) return null;
+        const at = segmentAtTime(groups, eventEpoch, video.segmentDurations);
+        return at ? { sec: starts[at.segIdx] + at.localSec, total: starts[groups.length] || 1 } : null;
+    };
+    const placed = eventSec();
+    const share = placed ? placed.sec / placed.total : (eventEpoch - startEpochMs) / durationMs;
+    const pct = Math.max(0, Math.min(100, share * 100));
     
     // Create marker element
     const marker = document.createElement('div');
@@ -100,7 +110,7 @@ export function updateEventTimelineMarker() {
         const nativeVideo = getNativeVideo?.();
         if (state?.ui?.nativeVideoMode && state?.collection?.active) {
             const totalSec = nativeVideo?.cumulativeStarts?.[nativeVideo.cumulativeStarts.length - 1] || 60;
-            const targetSec = (pct / 100) * totalSec;
+            const targetSec = eventSec()?.sec ?? (pct / 100) * totalSec;
             seekNativeDayCollectionBySec?.(targetSec);
         }
     });

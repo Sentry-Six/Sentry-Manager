@@ -111,16 +111,17 @@ pub fn inject(encoded: &[u8], mapped: &[MappedSample]) -> CResult<Vec<u8>> {
         record(&PICTURE_MARKER, &mut records)?;
     }
     let telemetry = mp4w::make_box(b"mdat", &records)?;
-    let shifted = mp4w::rewrite_chunk_offsets(&tree, telemetry.len() as i128)?;
-    let st = mp4w::parse(&shifted)?;
-    let Some(&first) = st.top().iter().find(|&&c| &st.typ(c) == b"mdat") else {
-        return Err(CError::new("INVALID_MP4", "AV1 MP4 has no real media mdat"));
+    // (the telemetry box goes in where it belongs in the shifted file itself, which has
+    // room for it: no second copy of the whole file)
+    let mut out = mp4w::rewrite_chunk_offsets_with_room(&tree, telemetry.len() as i128, telemetry.len())?;
+    let at = {
+        let st = mp4w::parse(&out)?;
+        let Some(&first) = st.top().iter().find(|&&c| &st.typ(c) == b"mdat") else {
+            return Err(CError::new("INVALID_MP4", "AV1 MP4 has no real media mdat"));
+        };
+        safe(st.node(first).start, "First real mdat offset")?
     };
-    let at = safe(st.node(first).start, "First real mdat offset")?;
-    let mut out = Vec::with_capacity(shifted.len() + telemetry.len());
-    out.extend_from_slice(&shifted[..at]);
-    out.extend_from_slice(&telemetry);
-    out.extend_from_slice(&shifted[at..]);
+    out.splice(at..at, telemetry);
     Ok(out)
 }
 

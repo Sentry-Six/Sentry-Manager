@@ -16,6 +16,8 @@ export default {
       <div class="toolbar">${seg('nshow', [['open', 'Open'], ['unread', 'Unread'], ['all', 'All, incl. resolved']], show, 'Show')}</div>
       <ul class="notes" id="nt-list"></ul>`;
     const $ = (s) => el.querySelector(s);
+    // (dismissed for everyone, so by an admin only)
+    const admin = await api('/api/auth/me').then((me) => me.role === 'admin', () => true);
     function draw() {
       const all = state.notes;
       const list = all.filter((n) => (show === 'all' ? true : show === 'unread' ? !n.readAt && !n.resolvedAt : !n.resolvedAt));
@@ -27,7 +29,7 @@ export default {
         <div class="note-body"><div class="note-top"><b>${esc(unitText(n.title))}</b>${chip(n.level, TONE[n.level] || '')}${n.kind ? `<span class="faint small mono">${esc(n.kind)}</span>` : ''}${n.readAt ? '' : '<span class="dotnew" title="unread"></span>'}</div>
           <p class="small muted">${esc(unitText(n.message || ''))}</p>
           <p class="faint small num">${esc(isoish(n.createdAt))} · ${esc(ago(n.updatedAt || n.createdAt))}${n.resolvedAt ? ` · resolved ${esc(ago(n.resolvedAt))}` : ''}</p></div>
-        <div class="note-acts">${n.readAt ? '' : '<button class="btn sm" type="button" data-read>Mark read</button>'}${n.resolvedAt ? '' : '<button class="btn sm" type="button" data-dismiss>Dismiss</button>'}</div></li>`).join('') || `<li>${empty(show === 'open' ? 'No open notifications. All clear.' : 'Nothing here.')}</li>`;
+        <div class="note-acts">${n.readAt ? '' : '<button class="btn sm" type="button" data-read>Mark read</button>'}${n.resolvedAt || !admin ? '' : '<button class="btn sm" type="button" data-dismiss>Dismiss</button>'}</div></li>`).join('') || `<li>${empty(show === 'open' ? 'No open notifications. All clear.' : 'Nothing here.')}</li>`;
     }
     $('#nt-list').addEventListener('click', async (e) => {
       const li = e.target.closest('[data-id]');

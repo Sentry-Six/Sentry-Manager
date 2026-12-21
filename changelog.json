@@ -1,811 +1,721 @@
 {
-  "versions": [
+  "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
+  "builds": [
     {
-      "version": "2026.12-power-cut-safe-saves",
       "build": "next",
-      "date": "2026-12-19",
-      "title": "Encoder settings and Pauses survive a power cut",
+      "title": "Encoder saves, plus changes from skittles' builds 174–191",
       "changes": [
-        {
-          "type": "fix",
-          "description": "The Encoder's saved settings, Pauses and speed notes are written safely to disk, so a power cut right after a save can no longer leave an empty file that stops the Encoder from starting. Thanks to chufleco."
-        }
+        { "type": "fixed", "text": "The Encoder's saved settings, Pauses and speed notes are written safely to disk, so a power cut right after a save can no longer leave an empty file that stops the Encoder from starting. Thanks to chufleco." },
+        { "type": "new", "text": "Logs: a line each time a conversion pauses or goes on, with the reason, such as its hours, someone pressing Pause, or a share that does not answer. Tick \"Everything\" to see them, where the page has that choice." },
+        { "type": "new", "text": "Logs: after a restart, each unfinished conversion that stays paused is listed with its reason and since when." },
+        { "type": "improved", "text": "Logs: the converter's own messages now show here too, such as an interrupted conversion that could not be put right or a graphics card that cannot be used. Before, they were only in the container's log. Messages that repeat for every clip are limited." },
+        { "type": "improved", "text": "CAN Bridge lines no longer fill up the Logs page. They are now in the Nerd panel under \"CAN log\", and have their own space, so they cannot push out other lines. Download on the Logs page still holds everything." },
+        { "type": "security", "text": "Problem reports: folder names you chose are also removed from the converter's lines." },
+        { "type": "new", "text": "Footage: a day now opens hour by hour, in every interface. Each hour has a bar that shows which minutes have footage and where the Sentry and Saved events are, with its own picture, Play and Export. \"By recording\" brings the recording cards back, for protecting and deleting." },
+        { "type": "new", "text": "Viewer: a row of hour buttons plays only that hour, so the timeline is easy to use on a day with many hours of footage. \"Whole day\" goes back, and the moment you are watching stays on screen." },
+        { "type": "improved", "text": "Export: the start and the end can be typed as a time of day. A time without footage goes to the nearest clip and says so." },
+        { "type": "new", "text": "Export on an hour opens the Viewer on that hour with the start and the end already set." },
+        { "type": "fixed", "text": "The preview above the Viewer's timeline is no longer an empty black box: it shows a nearby picture or says that it is loading, that there is none, or that it is too dark to see. Pictures are only made where the pointer stops, so they come sooner." },
+        { "type": "fixed", "text": "A recording whose picture came out black gets one from another moment, also for recordings already on the server. Footage from a dark night still looks dark." },
+        { "type": "fixed", "text": "Horizon: the large camera is in the middle of its space again in a wide, low window." },
+        { "type": "fixed", "text": "An automatic conversion that paused without a reason can resume within its hours. Pauses you saved stay in place." },
+        { "type": "improved", "text": "Encoder: a paused conversion says why it is paused and since when, in every interface, and whether you need to press Resume." },
+        { "type": "new", "text": "You get an alert when an automatic conversion has been paused for a day and not by you or for its hours, with the reason and what to do." },
+        { "type": "fixed", "text": "A conversion resumed while it was still being recovered after a restart no longer stays at \"waiting\" with nothing running." },
+        { "type": "fixed", "text": "A conversion interrupted by a power cut while its share was away now goes on by itself once the share is back, also when its devices or its number at once were changed meanwhile." },
+        { "type": "fixed", "text": "The CAN tag now also shows on recordings from the hour that repeats when the clocks go back, when the CAN data is from either pass of that hour." },
+        { "type": "fixed", "text": "Deleting a day can now also take that day's minutes of a drive that runs past midnight: the question shows how many there are, you choose, and the evening before is never touched." },
+        { "type": "fixed", "text": "Selecting a whole day no longer takes a drive that runs on into the next day; you are told, and can still select it yourself." },
+        { "type": "fixed", "text": "Every interface has a Protected filter that also filters the list of days, and can show only protected recordings without a star, so leftovers of a lost star are easy to find and release." },
+        { "type": "fixed", "text": "Adding a share again under another name or the address of the same NAS brings back the protection of the recordings that were protected before. Shares already added that way are put right at the next start." },
+        { "type": "fixed", "text": "The number of days of footage counts both days of a drive that runs past midnight." },
+        { "type": "fixed", "text": "A Recycle Bin item whose files are in an earlier folder or share can be removed from the list. No file is deleted." },
+        { "type": "fixed", "text": "Recycle Bin items moved while the server's clock was wrong no longer show a wrong date, and the days until they are emptied count from when a cleanup first met them." },
+        { "type": "fixed", "text": "Horizon and Flux show the exact size of all days, also when not every day is loaded." },
+        { "type": "fixed", "text": "The built-in interface and Aurora say when days or recordings could not be loaded, with a Try again button, instead of showing nothing." },
+        { "type": "fixed", "text": "The button that says a drive is gone for good is now in every interface." },
+        { "type": "fixed", "text": "A conversion you paused now stays paused until you resume it, also when it was already waiting for the conversion hours or for its devices, and after a restart." },
+        { "type": "fixed", "text": "A pause for the conversion hours or for busy devices is no longer lost in a power cut: it is asked again when the server starts." },
+        { "type": "fixed", "text": "Automatic conversion no longer starts or resumes jobs while a node is being benchmarked, so the results are not disturbed." },
+        { "type": "fixed", "text": "Daylight: changing one automatic conversion setting keeps the vehicle's other settings, such as quality level, check, folder and devices. Custom bitrate and Smallest are now shown by their own name." },
+        { "type": "fixed", "text": "The Encoder pages of every interface now explain in plain words why a clip could not be converted, instead of showing a code." },
+        { "type": "fixed", "text": "Newer Encoder and Viewer messages, such as why a clip failed and the question before deleting a day, are now shown in your language." },
+        { "type": "fixed", "text": "Two Sentry Managers at one address on different ports no longer sign each other out. Nobody is signed out by this update." },
+        { "type": "fixed", "text": "Restoring a database snapshot no longer brings back CAN Bridge tokens, paired main servers, the Stream Deck link or the metrics token you revoked since. If the old database cannot tell, the log says which ones work again." },
+        { "type": "fixed", "text": "A server time zone written in other letters, such as america/chicago, now works for logs and schedules." },
+        { "type": "fixed", "text": "The Sentry USB page keeps the last good status when its files cannot be read for a moment." },
+        { "type": "fixed", "text": "Car data for clips from the hour that repeats when the clocks go back is now taken from the right hour where the CAN data can tell." },
+        { "type": "fixed", "text": "The support bundle now also hides the old names of renamed or removed vehicles in other log lines." },
+        { "type": "fixed", "text": "A helper server that is off stays in the energy totals after this server restarts." },
+        { "type": "fixed", "text": "Saving the check results of CAN logs is lighter on servers with many logs, and trusting a new CAN Bridge key is faster." },
+        { "type": "fixed", "text": "On the night the clocks go back, the hour that is recorded twice is no longer mixed up: in the Viewers, exports and drives worked out from your clips, its second pass comes after the first whenever the files' own times show which is which and the vehicle's time zone is set." },
+        { "type": "fixed", "text": "The accelerator pedal is shown correctly in Studio exports, and accelerator presses are counted correctly, for cars that record the pedal as 0 to 100." },
+        { "type": "fixed", "text": "When the front camera's file of a minute is damaged, the Viewer takes the speed, map and driving data from another camera's file of that minute if it has them." },
+        { "type": "fixed", "text": "In the built-in Viewer, the single-camera view switches to another camera when that minute's file is damaged, and tells you which one it shows." },
+        { "type": "fixed", "text": "Horizon and Flux go on by themselves at the same second after the connection was lost in the middle of a clip, and no longer get stuck on a file that is damaged partway." },
+        { "type": "fixed", "text": "When the footage share is away, the Viewers now say so and wait for it, instead of calling the clips damaged." },
+        { "type": "fixed", "text": "Find moments and search by place in the interfaces' Viewers now open the right minute when it exists only in a Sentry or Saved event." },
+        { "type": "fixed", "text": "The Activity page of the Sentry interface has the download links of finished exports." },
+        { "type": "fixed", "text": "The Account page asks before two-step sign-in is turned off." },
+        { "type": "fixed", "text": "A cleanup policy that is on but has not run yet now says when its first run is." },
+        { "type": "fixed", "text": "The Flux overview and the Horizon dashboard no longer call a running conversion's smaller copies in a separate folder saved space: they say how much smaller the converted clips are." },
+        { "type": "fixed", "text": "The Original, Aurora, Flux and Horizon overviews now say when a vehicle's footage cannot be read, for example because its drive is not mounted, instead of showing it as connected." },
+        { "type": "fixed", "text": "Settings > Updates now says when the last check for updates failed, also when a newest build is already known." },
+        { "type": "fixed", "text": "The Aurora, Flux and Horizon sign-in pages no longer lose a sign-in that was sent before the server had answered." },
+        { "type": "fixed", "text": "Sentry: an interrupted job no longer shows a time it took, and Run now no longer says 0 recordings will move when it only empties old items from the Recycle Bin." },
+        { "type": "fixed", "text": "After a node benchmark, \"Use N at once\" now stays: every vehicle that uses that node, the conversions already running and all later ones keep that number, also after a restart, until you change it yourself. If you pressed it before this update, press it once more." },
+        { "type": "fixed", "text": "The Encoder in every interface and browser now shows the number you chose for a node, instead of an older one it remembered or the last job's. A row you turn Off stays Off." },
+        { "type": "fixed", "text": "Changing only the automatic conversion schedule (how often, which hours) is now saved in every interface. Aurora was refused, and the others could change a vehicle's own conversion settings along with it." },
+        { "type": "fixed", "text": "The same network share can no longer be added for two vehicles under two names of one NAS, such as //nas/cam and //192.168.1.5/cam. Two vehicles that already share one that way are left as they are: the log names them, and what is protected in one is kept in both." },
+        { "type": "fixed", "text": "Driving and the day's numbers in Moments no longer count a minute twice when it is also in a Saved or Sentry event." },
+        { "type": "fixed", "text": "Moments and the place search on the map list each minute once, not once per copy." },
+        { "type": "fixed", "text": "The place search now looks through every car's footage, and deleted clips no longer push out clips that are still there." },
+        { "type": "fixed", "text": "Moments and place results from a drive past midnight now open the right recording." },
+        { "type": "fixed", "text": "Driving now includes the part of a drive after midnight when that day has no other footage." },
+        { "type": "fixed", "text": "Drives whose clips have no driving data now say so, instead of \"distance not read yet\" for ever." },
+        { "type": "fixed", "text": "Drives now also shows trips newer than Sentry USB's drive data, taken from your clips." },
+        { "type": "fixed", "text": "Daylight: playing a whole day now plays each minute once, instead of jumping back to repeat the minutes saved with an event." },
+        { "type": "fixed", "text": "Daylight: tapping a moment, a drive or a saved place now opens the recording that has it, at that moment, instead of an event from earlier that day." },
+        { "type": "fixed", "text": "Daylight: when only the front camera's file is damaged, the minute now plays with the other cameras instead of being skipped." },
+        { "type": "fixed", "text": "Playing or exporting a whole day in Horizon, Flux and Aurora no longer repeats a minute when its saved copy is named a second or two apart from the Recent one." },
+        { "type": "fixed", "text": "Footage in Flux, Horizon and Aurora no longer shows recordings of another day or filter when you switch while a list is still loading, so Select all only takes the day you see." },
+        { "type": "fixed", "text": "A slow Footage page in the built-in interface no longer appears over the page or vehicle you opened after it." },
+        { "type": "fixed", "text": "One damaged camera file no longer skips the whole minute in Horizon and Flux, or leaves the other cameras looking frozen in Aurora: the working cameras play on." },
+        { "type": "fixed", "text": "Viewer: the trash icon on one day's Recent Clips now deletes only that day, not every day in a RecentClips folder without date folders; a drive that runs past midnight is kept." },
+        { "type": "fixed", "text": "Viewer: Play day, and switching days quickly, now always shows the day you picked last." },
+        { "type": "fixed", "text": "Viewer: a Sentry or Saved event just after midnight now keeps its minutes from before midnight." },
+        { "type": "fixed", "text": "Viewer: events now open 15 seconds before the event, and their marker sits in the right place, even when minutes are missing or clips are short." },
+        { "type": "fixed", "text": "Viewer: a damaged or empty front clip no longer loses the whole minute; the other cameras play on." },
+        { "type": "fixed", "text": "Viewer: a day no longer plays a minute twice when an event's copy is stamped a second before the Recent clip." },
+        { "type": "fixed", "text": "A finished export can be downloaded from the Export panel and from Jobs after you leave the Viewer, open another day or reload the page." },
+        { "type": "fixed", "text": "Finished exports stay downloadable for their day after the server restarts or updates, including ones made before this update." },
+        { "type": "fixed", "text": "In the built-in Viewer, the start and end of an export no longer carry over to another day or event." },
+        { "type": "fixed", "text": "An export of all cameras no longer loses a clip when one camera's file ends before the chosen start: that camera is black and the others are shown." },
+        { "type": "fixed", "text": "Exports with a separate file for each camera stay in step when one camera's clip is shorter than the others." },
+        { "type": "fixed", "text": "A camera file that was deleted while the day was open no longer stops the whole export: it is left out with a note." },
+        { "type": "fixed", "text": "Cancelling an export just as it finishes shows the finished video instead of 'Cancelled'." },
+        { "type": "fixed", "text": "\"Delete this day\" and \"Delete through this date\" no longer move a recording that runs past midnight into the next day; it stays until you delete through the day it ends on." },
+        { "type": "fixed", "text": "CAN logs recorded in the hour that repeats when the clocks go back are no longer deleted as \"not linked to footage\"." },
+        { "type": "fixed", "text": "Changing a vehicle's NAS share or password now always switches to the new one, even while a clip is playing; the old NAS could stay connected and be used as if it were the new one." },
+        { "type": "fixed", "text": "A completely full disk or NAS no longer stops you, or the cleanup, from emptying the Recycle Bin." },
+        { "type": "fixed", "text": "If a drive inside a vehicle's footage folder is gone for good, you can now say so on the Footage page and new clips show up again." },
+        { "type": "fixed", "text": "Testing an SMB connection can no longer make later scans wait for the test share." },
+        { "type": "fixed", "text": "A removed vehicle's cleanup rule no longer comes back on a new vehicle with the same name." },
+        { "type": "fixed", "text": "Adding the same footage again under another vehicle name keeps its protected recordings and its Recycle Bin." },
+        { "type": "fixed", "text": "Days until full now counts every car that records to the same disk." },
+        { "type": "fixed", "text": "Recordings you restore are protected when a cleanup policy would otherwise move them straight back to the Recycle Bin." },
+        { "type": "fixed", "text": "Turning a cleanup policy off or changing it while it runs now sticks, and the run stops." },
+        { "type": "fixed", "text": "A Recycle Bin folder that cannot be read for a moment is never removed." },
+        { "type": "fixed", "text": "Protect now says so when the recordings on the page have changed, instead of claiming they are protected." },
+        { "type": "fixed", "text": "A cleanup policy you turn on or change now first runs at its set time, not within a minute." },
+        { "type": "fixed", "text": "A clip that was still being copied when the Encoder found it is now converted using its real size." },
+        { "type": "fixed", "text": "When a vehicle's share drops during a conversion, the job pauses and carries on when the share is back, instead of failing the clips in the queue." },
+        { "type": "fixed", "text": "Converting to a separate folder a second time skips the clips that are already there instead of encoding them again and failing." },
+        { "type": "fixed", "text": "Converting to a separate folder now also copies clips that are already H.265 or AV1, so none are missing from it." },
+        { "type": "fixed", "text": "After a restart, every vehicle's interrupted conversion carries on at once instead of one waiting for another to finish." },
+        { "type": "fixed", "text": "Retry failed no longer runs the next part of a large conversion a second time." },
+        { "type": "fixed", "text": "When only nodes convert and a node cannot be reached, clips wait for it instead of all failing." },
+        { "type": "fixed", "text": "A node that was offline when a conversion started or the server restarted is used again once it is back." },
+        { "type": "fixed", "text": "A node can no longer be benchmarked while it is converting clips for this server, and the page says why." },
+        { "type": "fixed", "text": "The live speed keeps showing while the first clip is being checked or saved." },
+        { "type": "fixed", "text": "A conversion can no longer be started, resumed or retried while an Encoder benchmark is running." },
+        { "type": "fixed", "text": "A conversion you started that was paused outside the chosen hours now resumes when the hours start again, however long its last clips took to finish." },
+        { "type": "fixed", "text": "An automatic conversion you paused by hand no longer starts again by itself when devices move between vehicles or a helper server comes back." },
+        { "type": "fixed", "text": "After a power cut just as the hours end, an automatic conversion no longer runs on outside its hours, and one you resume yourself outside the hours keeps running." },
+        { "type": "fixed", "text": "Moving footage to the Recycle Bin or deleting it no longer marks the day as only partly archived." },
+        { "type": "fixed", "text": "Minutes that have all their cameras in either Recent clips or a Saved or Sentry event are no longer reported as missing a camera." },
+        { "type": "fixed", "text": "Signing in works again on the Sentry interface when the post-quantum certificate is turned on." },
+        { "type": "fixed", "text": "A wrong name in TLS_HOSTNAMES, or your own certificate file that cannot be read, no longer keeps the server restarting: it starts with the built-in certificate and says why in the logs." },
+        { "type": "fixed", "text": "Turning off two-step sign-in away from home is now refused when the security rules would sign you out at once." },
+        { "type": "fixed", "text": "Saving security rules that would put your own connection outside the home network and lock you out is now refused with an explanation." },
+        { "type": "fixed", "text": "User names can be typed with a capital first letter or a stray space, as phone keyboards do, and still sign in." },
+        { "type": "fixed", "text": "\"Make one now\" keeps a separate database copy instead of replacing today's automatic one." },
+        { "type": "fixed", "text": "Pressing Unban no longer discards security settings you have not saved yet." },
+        { "type": "fixed", "text": "The Automatic conversion switch in Home Assistant now really turns automatic conversion off, and on again for the same vehicles." },
+        { "type": "fixed", "text": "Dismissed alerts about an offline, read-only or nearly full share no longer come back every 30 seconds; they return only when the problem gets worse or happens again." },
+        { "type": "fixed", "text": "The startup health alert and the amber bar clear by themselves once the problem is gone, for example when the NAS comes back after a power cut." },
+        { "type": "fixed", "text": "A warning you already read shows as unread again when it turns critical, and Home Assistant is told about it." },
+        { "type": "fixed", "text": "A newer update shows as unread again even if you had read the notice about the one before." },
+        { "type": "fixed", "text": "Alerts raised while Home Assistant's MQTT broker was unreachable are sent once it is back." },
+        { "type": "fixed", "text": "Car sensors in Home Assistant no longer disappear when a value is missing for a few minutes." },
+        { "type": "fixed", "text": "Server alerts such as a hot CPU clear by themselves after a conversion, without the Server page open." },
+        { "type": "fixed", "text": "Removing a vehicle also removes its open alerts, and alerts left by vehicles removed earlier are cleaned up." },
+        { "type": "fixed", "text": "The Recycle Bin page now says when your cleanup policy deletes items for good, instead of always saying nothing is deleted by itself." },
+        { "type": "fixed", "text": "Run now on the Policies page tells you when it will also delete old Recycle Bin items for good, and it now runs even when that is all there is to do." },
+        { "type": "fixed", "text": "Recycle Bin: after switching vehicle, Empty can no longer show one car's list and delete the other car's." },
+        { "type": "fixed", "text": "Switching vehicle while a page is still loading is no longer ignored in Horizon, Flux and Aurora." },
+        { "type": "fixed", "text": "Original interface: a slow page no longer draws itself over the page you moved on to." },
+        { "type": "fixed", "text": "Aurora Footage: an older day stays selected after a reload or a live update, instead of jumping to the newest day." },
+        { "type": "fixed", "text": "Aurora Footage: pressing Older days twice no longer repeats days or skips the next ones." },
+        { "type": "fixed", "text": "Horizon and Flux Footage: an Older days button now reaches days past the newest 100." },
+        { "type": "fixed", "text": "CAN logs of a trip into another time zone are no longer deleted as \"not linked to footage\"." },
+        { "type": "fixed", "text": "CAN logs sent while the car is away are kept until the trip's footage has had time to arrive, and while the Sentry USB still has footage to copy." },
+        { "type": "fixed", "text": "A power cut right after a CAN log arrives no longer leaves an empty log that cannot be sent again; logs already damaged this way can be sent again." },
+        { "type": "fixed", "text": "A CAN log that could not be read in because the disk was full or the folder was not writable is tried again later, and most logs skipped this way before are read in again after the update." },
+        { "type": "fixed", "text": "Minutes of car data left blank by a power cut are filled in again from the stored CAN log." },
+        { "type": "fixed", "text": "A CAN log with a date in the future no longer freezes the car values on the Stream Deck and in Home Assistant." },
+        { "type": "fixed", "text": "Cleaning up many CAN logs writes far less to the disk." },
+        { "type": "fixed", "text": "The same network share, or a folder inside it, can no longer be added as two vehicles; if you already have it twice, what you protected in one is now kept in both." },
+        { "type": "fixed", "text": "Protected and starred recordings stay protected when you point a vehicle one folder higher or lower." },
+        { "type": "fixed", "text": "After you restore a database snapshot, cleanup policies stay off until you check them and turn them on again." },
+        { "type": "fixed", "text": "A wrong date on the server no longer makes cleanup empty the Recycle Bin too early." },
+        { "type": "fixed", "text": "Recordings the car made before its clock was set (named 1970, for example) are cleaned up by the day they arrived, not first as the oldest." },
+        { "type": "fixed", "text": "Pressing Run now and then Cancel on the Policies page no longer saves the rule." },
+        { "type": "fixed", "text": "Cleanup no longer says nothing would be moved when the footage has not been read yet." },
+        { "type": "fixed", "text": "A read-only folder vehicle now tells you which folder's owner to change, and the guide's permission steps cover the top folder." },
+        { "type": "fixed", "text": "A new folder the server is not allowed to read is now named in an error instead of being left out silently." },
+        { "type": "fixed", "text": "Removing a vehicle also clears its file list and other leftovers from the data folder, so the database and its snapshots stop carrying them." },
+        { "type": "fixed", "text": "'Full in' no longer gives a false alarm on the first days after the car has been parked for a while." },
+        { "type": "fixed", "text": "Recycle Bin items whose files were already deleted or restored no longer stay stuck in the list: they go at the next start, or when you delete them or empty the bin." },
+        { "type": "fixed", "text": "Removing the last star of a recording now unprotects it, whichever star you remove first." },
+        { "type": "fixed", "text": "Two stars saved, changed or removed at the same time no longer overwrite each other." },
+        { "type": "fixed", "text": "A Sentry or Saved event folder you renamed by adding words after its date keeps its event details and picture, and moving it to the Recycle Bin takes all its files." },
+        { "type": "fixed", "text": "Card pictures left empty by a power cut are made again by themselves." },
+        { "type": "fixed", "text": "A recording with an empty thumb.png or a bad first clip now gets its picture from another of its clips." },
+        { "type": "fixed", "text": "The support bundle now lists every clip the footage check found that will not play." },
+        { "type": "fixed", "text": "The footage check no longer ends at one slow read: it tries that file again at the end, and a check the share stopped goes on by itself later." },
+        { "type": "fixed", "text": "A folder the server may not open, such as lost+found, no longer stops automatic conversion or the Encoder benchmark for that vehicle." },
+        { "type": "fixed", "text": "The Encoder no longer converts deleted clips in a NAS recycle bin or clips inside NAS snapshots." },
+        { "type": "fixed", "text": "Replacing originals on a read-only vehicle is now refused at the start with the reason, instead of converting every clip and failing at the save." },
+        { "type": "fixed", "text": "Automatic conversion tries clips again that it had given up on while their folder could not be written." },
+        { "type": "fixed", "text": "Converting to a separate folder now says in Jobs how much smaller the copies are, instead of calling it space saved." },
+        { "type": "fixed", "text": "When a vehicle gets a new footage folder, its encoding settings and automatic conversion now go with it." },
+        { "type": "fixed", "text": "Encoding per vehicle now lists settings left behind by a folder no vehicle uses, with a Remove button." },
+        { "type": "fixed", "text": "Records of finished conversions older than 90 days are now cleaned up; the newest 50, and any with failed clips or files still to settle, are kept." },
+        { "type": "fixed", "text": "Clips whose file time is ahead of the server's clock now get their checksum line and timeline previews like any other clip." },
+        { "type": "fixed", "text": "The Map page says when a car has more than 1,000 events, and Show older loads the rest." },
+        { "type": "fixed", "text": "One clip dated in the future no longer turns off the \"footage stopped arriving\" alert and the missing-drive check." },
+        { "type": "fixed", "text": "Finding clips at a saved place now searches that place's own radius instead of always 150 m." },
+        { "type": "fixed", "text": "Drives made in another time zone keep the start and end place the cameras recorded." },
+        { "type": "fixed", "text": "Settings > Places counts each car's events on its own, so a busy car no longer hides the others, and it says when not all 90 days are counted." },
+        { "type": "fixed", "text": "An empty clip the car left behind is no longer reported as footage the Sentry USB didn't keep or upload." },
+        { "type": "fixed", "text": "Timeline previews and clip filmstrips work again at once after their cache folder is deleted, without a restart." },
+        { "type": "fixed", "text": "A NAS that goes offline no longer causes false \"looks only partly archived\" warnings." },
+        { "type": "fixed", "text": "Removing a car while its share is not answering no longer breaks the Drives page for the other cars." },
+        { "type": "fixed", "text": "The map now draws the route of the whole day in Horizon, Flux and Aurora, not only about 40 minutes of it." },
+        { "type": "fixed", "text": "A camera whose file is shorter than the others now holds its last picture instead of jumping back to the start of the minute." },
+        { "type": "fixed", "text": "Driving data is no longer shown for moments when the car was parked and recorded none." },
+        { "type": "fixed", "text": "When reading a clip's driving data fails, the Viewer asks again the next time you open the clip; Horizon, Flux and Daylight also say it could not be read." },
+        { "type": "fixed", "text": "Pressing the left arrow quickly, or holding it, now goes back 5 seconds per press, also across the start of a clip." },
+        { "type": "fixed", "text": "Frame by frame now goes on into the next and the previous clip in Horizon, Flux and Daylight." },
+        { "type": "fixed", "text": "When the connection is lost as a clip opens, the Viewer says so, waits on that clip and opens it again by itself, instead of calling good footage damaged." },
+        { "type": "fixed", "text": "Daylight keeps full screen and the enlarged camera when the day's next recording starts." },
+        { "type": "fixed", "text": "In every Viewer, the accelerator no longer jumps to nearly 100% at a light touch on cars that record it as 0 to 100." },
+        { "type": "fixed", "text": "Play on an older drive in Footage opens that drive, not the newest day, also when RecentClips is one flat folder (Sentry and Original interfaces)." },
+        { "type": "fixed", "text": "Star this moment saves the moment you pressed the star, not where the video is when you press Save." },
+        { "type": "fixed", "text": "Dragging a zoomed still with the mouse no longer also clicks the camera, so the zoom stays." },
+        { "type": "fixed", "text": "The offer to pick up where you left off also comes when the Viewer is slow to load, and the saved spot is no longer overwritten before you answer it." },
+        { "type": "fixed", "text": "The built-in Viewer tries again when a folder could not be read, and says so when footage may be missing instead of saying everything loaded." },
+        { "type": "fixed", "text": "Turning the phone while a paused picture is zoomed in no longer leaves the camera black." },
+        { "type": "fixed", "text": "When the connection or the sign-in is lost while a day plays, the built-in Viewer says so, waits at that clip and plays on once it is back, instead of racing to the end of the day." },
+        { "type": "fixed", "text": "Export lengths are no longer written as '1 h 60 min' or '59 min 60 s'." },
+        { "type": "fixed", "text": "Viewer dashboards made on another device or tab are no longer erased by a page that was left open." },
+        { "type": "fixed", "text": "A new account with a removed person's name no longer opens with that person's Viewer dashboards." },
+        { "type": "fixed", "text": "The cleanup policy page says why the last cleanup did not run, and says so when the footage has not been read yet." },
+        { "type": "fixed", "text": "What you typed in a cleanup policy no longer disappears when the page refreshes." },
+        { "type": "fixed", "text": "Space and Enter on a focused button or tick box no longer pause a conversion or act on another row in Flux and Horizon." },
+        { "type": "fixed", "text": "Select all in Flux's Recycle Bin selects only the items shown." },
+        { "type": "fixed", "text": "A failed update check is shown as failed, not as up to date." },
+        { "type": "fixed", "text": "Emptying the Recycle Bin in the Sentry interface finishes even if you leave the page, and the page follows changes made elsewhere." },
+        { "type": "fixed", "text": "Where the Encoder may not be seen, the pages say so instead of showing that nothing is converting." },
+        { "type": "fixed", "text": "Changing one notification rule no longer undoes a change made in another window." },
+        { "type": "fixed", "text": "Saving the security rules from an older page no longer undoes another admin's change." },
+        { "type": "fixed", "text": "Database snapshots no longer fill a nearly full disk: old daily ones make room, or the health check says how much space is missing." },
+        { "type": "fixed", "text": "Energy used by a helper server stays in today's and this week's totals while it is asleep or off." },
+        { "type": "fixed", "text": "A data folder copied by root to another disk works again without fixing the file owners by hand." },
+        { "type": "fixed", "text": "The Sentry Overview and Daylight Home say when a vehicle's footage can't be read, for example when its drive is not mounted." },
+        { "type": "fixed", "text": "Protected and starred recordings stay protected when their folder is missing for a while and a copy of them is still there." },
+        { "type": "fixed", "text": "A new account no longer gets the read notifications of a removed account with the same name." },
+        { "type": "fixed", "text": "The Sentry USB page keeps showing the last known status while the share is offline." },
+        { "type": "fixed", "text": "The Viewer says that a folder could not be read when the share is offline, instead of showing it as empty." },
+        { "type": "fixed", "text": "Jobs: Took no longer counts the time a conversion was paused or waiting for a retry, in every interface." },
+        { "type": "fixed", "text": "A watch-only account can no longer dismiss alerts for everyone, and no longer sees the button." },
+        { "type": "fixed", "text": "Footage check: a check that did not finish, or could not read some files, says so and no longer says all fine. With more than 100 broken clips there is a link to the full list." },
+        { "type": "fixed", "text": "Encoder: a read-only footage folder and clips skipped in a system folder are explained in plain words." },
+        { "type": "fixed", "text": "Viewer: the car data bar shows no old values where the car recorded none, and tries again when the data could not be read." },
+        { "type": "fixed", "text": "Older time zone names such as US/Central, Asia/Calcutta or Europe/Kiev now work everywhere: CAN logs are matched to the right drives, and cleanup, conversion and electricity price hours run at the right time." },
+        { "type": "fixed", "text": "Deleting one drive of a trip in another time zone no longer deletes the CAN logs of a different drive whose footage is still there." },
+        { "type": "fixed", "text": "While older footage is still being copied to a share, its CAN logs are kept: logs older than the car's oldest footage are only deleted once that footage has been the oldest for a week and the Sentry USB has nothing left to copy." },
+        { "type": "fixed", "text": "A protected or starred Sentry or Saved event stays protected when you rename its folder on the NAS, as long as the name still begins with its date and time; before, cleanup could take it." },
+        { "type": "fixed", "text": "\"Keep the footage under (GB)\" goes by a recording's newest clip, so a recording that runs over several days up to now is no longer moved before older ones." },
+        { "type": "fixed", "text": "\"Delete through this date\" keeps new footage the car recorded before its clock was set (named 1970) when it arrived after that date." },
+        { "type": "fixed", "text": "A cleanup time late in the evening now runs every night, also when the run ends after midnight, and a run that waits for the NAS is tried on past midnight." },
+        { "type": "fixed", "text": "A vehicle you removed no longer comes back at the next restart because SMB_SHARE or FOOTAGE_PATH is still in .env." },
+        { "type": "fixed", "text": "Automatic conversion to a separate folder now also copies the H.265 and AV1 clips that an earlier version had skipped, so none are missing from it." },
+        { "type": "fixed", "text": "With two helper servers and this server set to Off, a conversion no longer waits for the helper that is switched off while the other one is free." },
+        { "type": "fixed", "text": "A conversion you paused yourself and then resume outside the allowed hours now keeps running instead of being paused again." },
+        { "type": "fixed", "text": "When the footage share is nearly full, clips are no longer encoded only to be thrown away, and automatic conversion tries them again once there is room, including the ones it had given up on." },
+        { "type": "fixed", "text": "A conversion that could not be resumed when its hours began, for example because the data disk was full for a moment, is now resumed as soon as that works." },
+        { "type": "fixed", "text": "Cancelling an automatic conversion now lasts: those clips are left as they are until you press Check now or save the vehicle's settings, and only clips that arrive later convert by themselves." },
+        { "type": "fixed", "text": "A clip that keeps failing in automatic conversion now gives one warning per vehicle instead of up to three, and the warning closes by itself once the clip has converted." },
+        { "type": "fixed", "text": "Turning automatic conversion off for one vehicle while it converts now lets that conversion finish, and the other vehicles then get the GPU or CPU; conversions stuck this way continue after the update." },
+        { "type": "fixed", "text": "Drives: recording while the car is parked no longer joins two trips into one long one." },
+        { "type": "fixed", "text": "Drives: trips from before Sentry USB's drive data began are listed again, from your clips." },
+        { "type": "fixed", "text": "Driving in reverse now adds to a trip's distance instead of taking it off, and a drive that starts by backing out begins there." },
+        { "type": "fixed", "text": "Renaming a Sentry or Saved event folder no longer raises a false 'looks only partly archived' warning." },
+        { "type": "fixed", "text": "An opened day now counts the clips still on the Sentry USB as on their way, and no longer says every clip is here when the app cannot know." },
+        { "type": "fixed", "text": "Index speeds now says how many clips could not be read, and pressing it again tries those clips at once." },
+        { "type": "fixed", "text": "An export now waits when the footage share drops, and fails with the reason if it does not come back, instead of finishing with footage missing." },
+        { "type": "fixed", "text": "An export now names a camera file that is cut off or damaged partway." },
+        { "type": "fixed", "text": "One GPU failure during an export no longer puts every later export on the CPU until a restart." },
+        { "type": "fixed", "text": "Separate files for each camera are no longer joined from two picture sizes when a camera's first clip is empty or damaged." },
+        { "type": "fixed", "text": "An export download that was cut off can be resumed instead of starting again from zero." },
+        { "type": "fixed", "text": "The built-in Viewer and Encoder keep their language per browser, so one person's language no longer changes it for everybody, and watch-only accounts can choose their own. If yours differs from the browser's language, pick it once more." },
+        { "type": "fixed", "text": "A dismissed update notice stays away until a still newer build is out, instead of coming back at every check and every start." },
+        { "type": "fixed", "text": "Dismissed startup-check and 'disk is nearly full' alerts no longer come back after every restart; they return only when the problem went away and happened again." },
+        { "type": "fixed", "text": "Anonymous reports no longer contain the names of removed accounts, and no report contains a name mistyped at sign-in." },
+        { "type": "fixed", "text": "Restoring a database snapshot no longer signs in a device that was signed out since, such as a lost phone." },
+        { "type": "fixed", "text": "The support bundle also hides the shares, share users and names of vehicles that were changed or removed in the last week." },
+        { "type": "fixed", "text": "When two vehicles convert at the same time, each conversion's energy, clips and GB per kWh are counted properly." },
+        { "type": "fixed", "text": "A share that is only full is called full, and Health says to make room instead of changing the NAS permissions." },
+        { "type": "fixed", "text": "A name or typo in TRUSTED_PROXIES no longer keeps the server from starting: the entry is left out, with a warning in the log and in Health." },
+        { "type": "fixed", "text": "A blank or mistyped PUID or PGID now means 1000 instead of running the app as root." },
+        { "type": "fixed", "text": "The built-in Let's Encrypt certificate can be renewed again after its account key was lost or damaged." },
+        { "type": "fixed", "text": "The docker run command in the Security guide now works with SMB shares." },
+        { "type": "fixed", "text": "Horizon, Flux and Aurora: a whole day now plays and exports the complete minute when only Recent drives were converted, instead of an event's copy that ends early." },
+        { "type": "fixed", "text": "Horizon, Flux and Aurora: when a recording of the day fails to load it is tried again, and if it still fails the Viewer says how many are missing instead of leaving them out silently." },
+        { "type": "fixed", "text": "Sentry interface: the Overview, the Footage page and its date picker count days by the car's own time zone, not by the device you look from." },
+        { "type": "fixed", "text": "The Viewer's mph or km/h choice stays in your own browser and no longer changes other people's devices." },
+        { "type": "fixed", "text": "Moments, starred moments and 'Pick up where you left off' follow the 24-hour clock setting." },
+        { "type": "fixed", "text": "Aurora and Flux no longer show a negative speed while the car reverses." },
+        { "type": "fixed", "text": "Sentry interface: the Overview no longer says your footage is safe and up to date when a day is only partly archived, or when a clip with a wrong future date hides that footage stopped arriving." },
+        { "type": "fixed", "text": "Daylight: Home no longer says everything looks good when the share is full or a day is only partly archived." },
+        { "type": "fixed", "text": "The Footage page says every clip the car wrote is here only when Sentry USB's list covers the whole day and nothing is missing or still on its way." },
+        { "type": "fixed", "text": "A helper server that got a new address from the router can be given it with Change address, without pairing it again. It keeps its name, vehicles and settings." },
+        { "type": "fixed", "text": "What's new, the Changelog and the update preview now group changes by the build that introduced them." },
+        { "type": "fixed", "text": "The monthly bars of space saved by converting match the total again. For a vehicle whose total had been started over, they also counted conversions from before that. The numbers already stored are corrected at the first start after updating." },
+        { "type": "improved", "text": "The space won back by converting is called saved instead of freed, in every interface, so it no longer reads like the free space on the drive." },
+        { "type": "fixed", "text": "The time a Sentry USB transfer is expected to finish, on the Footage page, now follows its average speed since it started, so it is right soon after the start and stays close to the Pi's own time. Before, it was the Pi's one guess made at the start, which counted clips already copied. The details show that guess beside it." },
+        { "type": "fixed", "text": "Conversion no longer stops when the car drives off in the middle of a Sentry USB transfer. Clips from that transfer on, sometimes every newer clip, were held back until the next archive. They now convert once the transfer is given up, and clips already held back convert at the next check." },
+        { "type": "improved", "text": "The Encoder page says why automatic conversion isn't starting, also after Check now: clips held back while Sentry USB is copying, its hours, off-peak electricity, another conversion, a speed test or no device free. Before, it said nothing. Event thumbnails alone no longer start an empty conversion." },
+        { "type": "fixed", "text": "An export that runs out of room on the server's disk says so in plain words, with how much is free, instead of No space left on device (os error 28). A long one that can't fit stops early and says about how much it needs. It no longer starts over on the CPU or leaves later exports off the GPU, and separate files per camera need less room while they are made." },
+        { "type": "fixed", "text": "A whole day in Horizon, Flux and Aurora plays each minute once and in order. Minutes the car keeps both in Recent and in a Saved or Sentry event were in the list twice, so in Horizon and Flux the day, and an export of it, jumped back and played them again." },
+        { "type": "new", "text": "Export can make each camera a video of its own: choose Each camera, separate files, and the panel gives one download per camera, each with the date, time and speed, instead of one grid." },
+        { "type": "improved", "text": "Setting up an export is easier: the panel shows the time the player is at, the start and end move by a second or five without jumping over gaps between drives, and it says when a stretch skips one. In Horizon the stretch shows on the timeline, Go to jumps to its start or end, the playback bar shows the time of day, and the clip list follows the playing clip." },
+        { "type": "new", "text": "Home Assistant through MQTT (Settings → Home Assistant): the server and each vehicle show up by themselves, with footage, shares, conversions, alerts as events, the update, Sentry USB and the car's data and location. Controls you allow work from Home Assistant: pause or resume conversions, automatic conversion, clips at once, scan, reconnect, health check." },
+        { "type": "new", "text": "While a newer build is out, Settings → Updates lists what it brings before you install it, read from that build's own changelog." },
+        { "type": "improved", "text": "The app is now called Sentry Manager everywhere, and its main interface is called Sentry. A server that uses the old Sentry Six interface moves to Sentry by itself, with the same look and settings. The example Docker Compose and TrueNAS files now name the container sentry-manager; an existing install keeps its own name and data." },
+        { "type": "security", "text": "A post-quantum (ML-DSA-65) certificate can be turned on in Settings → Security, beside the usual one: browsers that can check it (Chrome 150 and newer) get it, every other device keeps the usual certificate. It is off until you install its certificate authority on your devices." },
+        { "type": "new", "text": "After an update, a What's new window lists what changed since you last looked. Settings → Updates has a Changelog link that opens it any time." },
+        { "type": "improved", "text": "A big conversion job keeps its clip list on disk instead of in memory: a 40,000-clip job peaks at about 108 MB instead of about 300 MB, and the Encoder page refreshes faster." },
+        { "type": "improved", "text": "Update notices and the red critical-update bar no longer show an install command: they say which build is out and link to Settings → Updates, where the instructions are." },
+        { "type": "fixed", "text": "Sentry USB: Checksums recorded now counts the checksums a conversion writes for the originals it replaces, so a car with auto-convert no longer shows 0 clips today. The Last archive line no longer shows a finished time while the archive is still in progress." },
+        { "type": "fixed", "text": "Sentry USB: a transfer's expected finish time now comes from the speed clips are reaching the share (measured over the last 10 minutes), not the Pi's one guess made at the start, which counted clips already copied. The details show the Pi's guess beside it." },
+        { "type": "fixed", "text": "A clip whose car-made file has a frame lasting no time (two frames at the same moment), a frame that repeats the frame number of the one before it, or both, now converts instead of failing as source-invalid: a frame lasting no time is left out, like a frame the car skipped, a frame with a repeated number is kept like any other, and every kept frame keeps its original time." },
+        { "type": "improved", "text": "Converting on the CPU uses about 50 MB less per front camera and 15 MB less per side camera (a 12-clip test job peaked at 963 MB instead of 1,013 MB), with the same output and speed." },
+        { "type": "improved", "text": "Adding Tesla's telemetry to a converted clip no longer holds extra copies of the clip: about half the memory during that step, and a little quicker, with the same file." },
+        { "type": "improved", "text": "A node's picture check uses about 190 MB less memory (782 MB instead of 974 MB for its six decodes) at the same speed. With a container CPU limit, checking a converted clip also uses less memory." },
+        { "type": "improved", "text": "A big job's clip scan peaks at about 92 MB instead of 111 MB, as fast as before." },
+        { "type": "improved", "text": "Recording card pictures and clip strips use less memory (38 pictures: 131 MB instead of 151 MB) and look exactly the same." },
+        { "type": "improved", "text": "Busy Footage and Recordings pages use less memory while they load (about 10 MB instead of 30 MB with 40 requests at once) and answer a little faster." },
+        { "type": "improved", "text": "Footage scans and timeline scrub previews use a little less memory, more so on machines with many cores; previews look exactly the same." },
+        { "type": "fixed", "text": "AV1 on the CPU no longer runs more clips at once than the server's memory holds: each front-camera clip uses about 4.5 GB on a 32-thread CPU, so a server with 15 GB runs 2 of them at once even when set to 5; side-camera clips use less, so more of those run. The Encoder says when fewer run than set, and why. GPU encodes are unchanged." },
+        { "type": "fixed", "text": "A clip whose encode Linux stopped for lack of memory no longer shows as cancelled: it is encoded again (up to 3 times) once there is memory for it, and if it still fails it shows \"out of memory\" and Retry failed runs it again. A Cancel still shows as cancelled." },
+        { "type": "fixed", "text": "Retry failed pressed just as a job finished could run the job where Pause and Cancel did not reach it; it now always runs where they do." },
+        { "type": "security", "text": "HTTPS uses post-quantum key exchange (X25519MLKEM768) with browsers and devices that support it, for the page, nodes, Let's Encrypt and the app's own requests; older devices connect as before." },
+        { "type": "fixed", "text": "Deleting a clip in the Viewer asks once, and the Recent day stays open after the page reloads." }
       ]
     },
     {
-      "version": "2026.12-encoder-startup",
+      "build": 51,
+      "date": "2026-12-20",
+      "title": "Encoder speed notes",
+      "changes": [
+        { "type": "improved", "text": "The Encoder skips writing speed notes when the settings have not changed." }
+      ]
+    },
+    {
       "build": 50,
       "date": "2026-12-19",
       "title": "Encoder startup errors and unfinished recordings",
       "changes": [
-        {
-          "type": "fix",
-          "description": "If the Encoder can't start, the page now tells you why and what to do next."
-        },
-        {
-          "type": "improvement",
-          "description": "The Encoder explains when the car stopped recording before a clip was finished and keeps it as recorded without suggesting a retry."
-        }
+        { "type": "fixed", "text": "If the Encoder can't start, the page now tells you why and what to do next." },
+        { "type": "improved", "text": "The Encoder explains when the car stopped recording before a clip was finished and keeps it as recorded without suggesting a retry." }
       ]
     },
     {
-      "version": "2026.12-community-fixes",
       "build": 48,
       "date": "2026-12-16",
       "title": "Faster setup on network shares, a Pause that stays put, and fixes from chufleco",
       "changes": [
-        {
-          "type": "fix",
-          "description": "The Encoder setup's folder check now takes seconds instead of minutes on a network share. While it runs, the page shows how long it has been going and why the button is waiting."
-        },
-        {
-          "type": "fix",
-          "description": "The Overview Activity card says Running while speed data is being indexed, instead of Idle."
-        },
-        {
-          "type": "fix",
-          "description": "A Pause you press stays paused, also after the app or the server restarts."
-        },
-        {
-          "type": "fix",
-          "description": "The Encoder never replaces a recording you protected in Footage, and never touches folders you did not choose. If it cannot check, it keeps the original and tries again later."
-        },
-        {
-          "type": "improvement",
-          "description": "Replacing originals now always decodes every frame of the smaller copy before the original is swapped. Each clip takes about 10% longer, and a copy with a bad frame can no longer replace a good original."
-        },
-        {
-          "type": "improvement",
-          "description": "The guided Encoder levels use the same names as Expert: Balanced, Smaller and Smallest. The recommended level follows your hardware."
-        },
-        {
-          "type": "improvement",
-          "description": "Plainer words across first-time setup and Settings. The Overview no longer waits for Health to finish."
-        },
-        {
-          "type": "fix",
-          "description": "An empty Recycle Bin shows only its message, and held items explain plainly why they are held."
-        },
-        {
-          "type": "improvement",
-          "description": "The vehicle form asks for car model and year only when Screenmate CAN Bridge uploads are on."
-        },
-        {
-          "type": "fix",
-          "description": "Export reads Tesla telemetry from standard H.265 files too."
-        },
-        {
-          "type": "fix",
-          "description": "Encoder page errors show the real reason, and schedule changes wait for Save and stay with the car you edited."
-        },
-        {
-          "type": "improvement",
-          "description": "Maps use only the Sentry Six map server. A route stays on the map when a hotel or airport Wi-Fi sign-in page gets in the way."
-        },
-        {
-          "type": "fix",
-          "description": "The Updates page checks again after an hour, and the certificate warning explains itself better."
-        }
+        { "type": "fixed", "text": "The Encoder setup's folder check now takes seconds instead of minutes on a network share. While it runs, the page shows how long it has been going and why the button is waiting." },
+        { "type": "fixed", "text": "The Overview Activity card says Running while speed data is being indexed, instead of Idle." },
+        { "type": "fixed", "text": "A Pause you press stays paused, also after the app or the server restarts." },
+        { "type": "fixed", "text": "The Encoder never replaces a recording you protected in Footage, and never touches folders you did not choose. If it cannot check, it keeps the original and tries again later." },
+        { "type": "improved", "text": "Replacing originals now always decodes every frame of the smaller copy before the original is swapped. Each clip takes about 10% longer, and a copy with a bad frame can no longer replace a good original." },
+        { "type": "improved", "text": "The guided Encoder levels use the same names as Expert: Balanced, Smaller and Smallest. The recommended level follows your hardware." },
+        { "type": "improved", "text": "Plainer words across first-time setup and Settings. The Overview no longer waits for Health to finish." },
+        { "type": "fixed", "text": "An empty Recycle Bin shows only its message, and held items explain plainly why they are held." },
+        { "type": "improved", "text": "The vehicle form asks for car model and year only when Screenmate CAN Bridge uploads are on." },
+        { "type": "fixed", "text": "Export reads Tesla telemetry from standard H.265 files too." },
+        { "type": "fixed", "text": "Encoder page errors show the real reason, and schedule changes wait for Save and stay with the car you edited." },
+        { "type": "improved", "text": "Maps use only the Sentry Six map server. A route stays on the map when a hotel or airport Wi-Fi sign-in page gets in the way." },
+        { "type": "fixed", "text": "The Updates page checks again after an hour, and the certificate warning explains itself better." }
       ]
     },
     {
-      "version": "2026.12-keep-window-permissions",
       "build": 45,
       "date": "2026-12-04",
       "title": "Read-only new uploads no longer stop the Encoder",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Keep recent footage now also covers each event's event.json and thumbnail, so the Encoder leaves new events completely alone."
-        },
-        {
-          "type": "fix",
-          "description": "A few clips in read-only folders no longer pause the whole run. It carries on with the rest and tries those clips again once their folder is fixed."
-        },
-        {
-          "type": "fix",
-          "description": "Resume works on a run that was already stuck this way, without fixing the folder first."
-        },
-        {
-          "type": "fix",
-          "description": "Folder warnings only list folders the Encoder would actually work on. Folders inside your keep window are no longer reported."
-        }
+        { "type": "fixed", "text": "Keep recent footage now also covers each event's event.json and thumbnail, so the Encoder leaves new events completely alone." },
+        { "type": "fixed", "text": "A few clips in read-only folders no longer pause the whole run. It carries on with the rest and tries those clips again once their folder is fixed." },
+        { "type": "fixed", "text": "Resume works on a run that was already stuck this way, without fixing the folder first." },
+        { "type": "fixed", "text": "Folder warnings only list folders the Encoder would actually work on. Folders inside your keep window are no longer reported." }
       ]
     },
     {
-      "version": "2026.12-recycle-bin-safety",
       "build": 44,
       "date": "2026-12-03",
       "title": "A safer Recycle Bin on every kind of storage",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Restore never replaces a newer file with the same name. It keeps the old copy in the Recycle Bin and says so."
-        },
-        {
-          "type": "fix",
-          "description": "Moving to the Recycle Bin, restoring and deleting forever keep a record of every file, so a crash or restart mid-way can always be finished or put back. Nothing is deleted that the app has not checked."
-        },
-        {
-          "type": "fix",
-          "description": "A recording that only partly moved stays together in the Recycle Bin, is never deleted automatically, and can be put back in Footage with one click."
-        },
-        {
-          "type": "fix",
-          "description": "On Unraid, a recording can be moved to the Recycle Bin and deleted forever while a clip is open, for example playing in the Viewer. Its space comes back once the clip is closed."
-        },
-        {
-          "type": "fix",
-          "description": "Emptying the Recycle Bin deletes only the items you confirmed, and a cleanup rule that was turned off never deletes anything."
-        },
-        {
-          "type": "fix",
-          "description": "Cleanup rules with a size limit skip recordings in read-only folders and keep going, instead of getting stuck on them."
-        },
-        {
-          "type": "improvement",
-          "description": "Read-only folders are reported in plain words with a link to How to fix."
-        },
-        {
-          "type": "improvement",
-          "description": "The Recycle Bin and the Encoder never work on the same clip at the same time."
-        },
-        {
-          "type": "improvement",
-          "description": "Scans read only file details, never whole files, so NAS shares and Windows folders are not slowed down."
-        },
-        {
-          "type": "improvement",
-          "description": "Every look shows what moved, what was kept and why, and when the Recycle Bin will delete things automatically."
-        }
+        { "type": "fixed", "text": "Restore never replaces a newer file with the same name. It keeps the old copy in the Recycle Bin and says so." },
+        { "type": "fixed", "text": "Moving to the Recycle Bin, restoring and deleting forever keep a record of every file, so a crash or restart mid-way can always be finished or put back. Nothing is deleted that the app has not checked." },
+        { "type": "fixed", "text": "A recording that only partly moved stays together in the Recycle Bin, is never deleted automatically, and can be put back in Footage with one click." },
+        { "type": "fixed", "text": "On Unraid, a recording can be moved to the Recycle Bin and deleted forever while a clip is open, for example playing in the Viewer. Its space comes back once the clip is closed." },
+        { "type": "fixed", "text": "Emptying the Recycle Bin deletes only the items you confirmed, and a cleanup rule that was turned off never deletes anything." },
+        { "type": "fixed", "text": "Cleanup rules with a size limit skip recordings in read-only folders and keep going, instead of getting stuck on them." },
+        { "type": "improved", "text": "Read-only folders are reported in plain words with a link to How to fix." },
+        { "type": "improved", "text": "The Recycle Bin and the Encoder never work on the same clip at the same time." },
+        { "type": "improved", "text": "Scans read only file details, never whole files, so NAS shares and Windows folders are not slowed down." },
+        { "type": "improved", "text": "Every look shows what moved, what was kept and why, and when the Recycle Bin will delete things automatically." }
       ]
     },
     {
-      "version": "2026.12-alpha-safety",
       "build": 43,
       "date": "2026-12-03",
       "title": "Safer converting, ready for testers",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Converting checks each original and its smaller copy by their content before the original is let go, and keeps every file when anything doesn’t match."
-        },
-        {
-          "type": "fix",
-          "description": "On drives that support it, the smaller copy takes the clip’s place in one step, so a clip that arrives at the same moment is never overwritten."
-        },
-        {
-          "type": "fix",
-          "description": "A restart never clears another job’s recovery files, and setting a job aside stops it first."
-        },
-        {
-          "type": "fix",
-          "description": "Clips with sound or other tracks are kept as recorded instead of losing those tracks."
-        },
-        {
-          "type": "fix",
-          "description": "A converted clip keeps its owner and permissions; if it can’t, the original is kept."
-        },
-        {
-          "type": "fix",
-          "description": "Converting pauses when the app’s data folder is almost full."
-        },
-        {
-          "type": "fix",
-          "description": "Windows Docker Desktop: a clip open in another program is retried later instead of stopping the run, and folders the app can’t replace say so plainly."
-        },
-        {
-          "type": "improvement",
-          "description": "A clip that needs attention is shown as a problem with the right actions, in every look."
-        },
-        {
-          "type": "improvement",
-          "description": "Read-only footage can be converted into a separate folder."
-        },
-        {
-          "type": "improvement",
-          "description": "How to fix gives commands that work, Windows folder steps on Docker Desktop, and lists up to 500 folders."
-        },
-        {
-          "type": "fix",
-          "description": "Aurora and Daylight count only videos, no longer show 100% for a run that converted nothing, and Aurora fits on phones."
-        },
-        {
-          "type": "fix",
-          "description": "A full footage drive is reported as full, and no display-only device is listed as a GPU."
-        },
-        {
-          "type": "improvement",
-          "description": "Install files and guides point to the Sentry Six image."
-        },
-        {
-          "type": "improvement",
-          "description": "Error reports are off in this build until our own receiver is set up."
-        }
+        { "type": "fixed", "text": "Converting checks each original and its smaller copy by their content before the original is let go, and keeps every file when anything doesn’t match." },
+        { "type": "fixed", "text": "On drives that support it, the smaller copy takes the clip’s place in one step, so a clip that arrives at the same moment is never overwritten." },
+        { "type": "fixed", "text": "A restart never clears another job’s recovery files, and setting a job aside stops it first." },
+        { "type": "fixed", "text": "Clips with sound or other tracks are kept as recorded instead of losing those tracks." },
+        { "type": "fixed", "text": "A converted clip keeps its owner and permissions; if it can’t, the original is kept." },
+        { "type": "fixed", "text": "Converting pauses when the app’s data folder is almost full." },
+        { "type": "fixed", "text": "Windows Docker Desktop: a clip open in another program is retried later instead of stopping the run, and folders the app can’t replace say so plainly." },
+        { "type": "improved", "text": "A clip that needs attention is shown as a problem with the right actions, in every look." },
+        { "type": "improved", "text": "Read-only footage can be converted into a separate folder." },
+        { "type": "improved", "text": "How to fix gives commands that work, Windows folder steps on Docker Desktop, and lists up to 500 folders." },
+        { "type": "fixed", "text": "Aurora and Daylight count only videos, no longer show 100% for a run that converted nothing, and Aurora fits on phones." },
+        { "type": "fixed", "text": "A full footage drive is reported as full, and no display-only device is listed as a GPU." },
+        { "type": "improved", "text": "Install files and guides point to the Sentry Six image." },
+        { "type": "improved", "text": "Error reports are off in this build until our own receiver is set up." }
       ]
     },
     {
-      "version": "2026.12-folder-card-2",
       "build": 42,
       "date": "2026-12-02",
       "title": "Folder warning fixes",
       "changes": [
-        {
-          "type": "fix",
-          "description": "How to fix stays a normal button next to Check again and See folders, and the steps open underneath instead of stretching across the card."
-        },
-        {
-          "type": "fix",
-          "description": "After an update during a run, the folder warning says the exact steps will appear after the next folder check, instead of showing a general tip with no command."
-        },
-        {
-          "type": "improvement",
-          "description": "The fix command uses the short container ID."
-        }
+        { "type": "fixed", "text": "How to fix stays a normal button next to Check again and See folders, and the steps open underneath instead of stretching across the card." },
+        { "type": "fixed", "text": "After an update during a run, the folder warning says the exact steps will appear after the next folder check, instead of showing a general tip with no command." },
+        { "type": "improved", "text": "The fix command uses the short container ID." }
       ]
     },
     {
-      "version": "2026.12-folder-card",
       "build": 41,
       "date": "2026-12-02",
       "title": "Clearer folder permission warnings",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "The read-only folders warning is short now: a count for Saved, Sentry and Recent, the newest folder, and buttons to see the folders or how to fix them."
-        },
-        {
-          "type": "improvement",
-          "description": "See folders opens a scrolling list grouped by footage type, with plain dates. Owner and permission details are one tap away."
-        },
-        {
-          "type": "improvement",
-          "description": "How to fix shows steps for the system the Manager runs on, such as Unraid, TrueNAS, Synology, QNAP, Docker Desktop or a network share, with a command you can copy."
-        },
-        {
-          "type": "fix",
-          "description": "Network shares (NFS and SMB) get NAS instructions instead of a command that would not work there."
-        }
+        { "type": "improved", "text": "The read-only folders warning is short now: a count for Saved, Sentry and Recent, the newest folder, and buttons to see the folders or how to fix them." },
+        { "type": "improved", "text": "See folders opens a scrolling list grouped by footage type, with plain dates. Owner and permission details are one tap away." },
+        { "type": "improved", "text": "How to fix shows steps for the system the Manager runs on, such as Unraid, TrueNAS, Synology, QNAP, Docker Desktop or a network share, with a command you can copy." },
+        { "type": "fixed", "text": "Network shares (NFS and SMB) get NAS instructions instead of a command that would not work there." }
       ]
     },
     {
-      "version": "2026.12-ui-polish-2",
       "build": 40,
       "date": "2026-12-02",
       "title": "More interface fixes",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Watch-only accounts see cleanup rules as read-only in every look, without Save or Run now buttons."
-        },
-        {
-          "type": "fix",
-          "description": "Viewer: the settings sections open properly when the Viewer is shown inside the Manager, with no browser security warnings."
-        },
-        {
-          "type": "fix",
-          "description": "Aurora: the Viewer no longer scrolls sideways while the window is resized or a phone is rotated."
-        },
-        {
-          "type": "fix",
-          "description": "Settings: the vehicle Status column stays readable on tablets."
-        }
+        { "type": "fixed", "text": "Watch-only accounts see cleanup rules as read-only in every look, without Save or Run now buttons." },
+        { "type": "fixed", "text": "Viewer: the settings sections open properly when the Viewer is shown inside the Manager, with no browser security warnings." },
+        { "type": "fixed", "text": "Aurora: the Viewer no longer scrolls sideways while the window is resized or a phone is rotated." },
+        { "type": "fixed", "text": "Settings: the vehicle Status column stays readable on tablets." }
       ]
     },
     {
-      "version": "2026.12-ui-polish",
       "build": 39,
       "date": "2026-12-02",
       "title": "Interface polish across every look",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Watch-only accounts no longer see buttons and forms that only administrators can use, such as encoder setup, adding vehicles and logs."
-        },
-        {
-          "type": "fix",
-          "description": "After your session times out, signing in again brings you back to the page you were on."
-        },
-        {
-          "type": "improvement",
-          "description": "Notifications show that they are loading, and offer to try again if they can't load."
-        },
-        {
-          "type": "fix",
-          "description": "Long vehicle names and folder paths wrap neatly instead of pushing the page sideways."
-        },
-        {
-          "type": "improvement",
-          "description": "Status labels are easier to read, and menus and pop-ups work better with a keyboard and screen readers."
-        },
-        {
-          "type": "fix",
-          "description": "Aurora: event markers stay on the timeline."
-        }
+        { "type": "fixed", "text": "Watch-only accounts no longer see buttons and forms that only administrators can use, such as encoder setup, adding vehicles and logs." },
+        { "type": "fixed", "text": "After your session times out, signing in again brings you back to the page you were on." },
+        { "type": "improved", "text": "Notifications show that they are loading, and offer to try again if they can't load." },
+        { "type": "fixed", "text": "Long vehicle names and folder paths wrap neatly instead of pushing the page sideways." },
+        { "type": "improved", "text": "Status labels are easier to read, and menus and pop-ups work better with a keyboard and screen readers." },
+        { "type": "fixed", "text": "Aurora: event markers stay on the timeline." }
       ]
     },
     {
-      "version": "2026.12-network-shares",
       "build": 38,
       "date": "2026-12-01",
       "title": "NAS shares and Docker Desktop",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "Encoder: when your footage is on a network share (NFS or SMB) or a Docker Desktop folder, the app first checks with test files that it can replace clips safely there. If it can't, it tells you before starting and suggests saving shrunk clips to a separate folder."
-        },
-        {
-          "type": "fix",
-          "description": "Encoder: on those shares, a clip another program has open is tried again later instead of failing."
-        }
+        { "type": "improved", "text": "Encoder: when your footage is on a network share (NFS or SMB) or a Docker Desktop folder, the app first checks with test files that it can replace clips safely there. If it can't, it tells you before starting and suggests saving shrunk clips to a separate folder." },
+        { "type": "fixed", "text": "Encoder: on those shares, a clip another program has open is tried again later instead of failing." }
       ]
     },
     {
-      "version": "2026.12-open-files",
       "build": 37,
       "date": "2026-12-01",
       "title": "Clips that another program has open",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Encoder: a clip that another program is reading during the swap, such as a media server or a viewer, no longer fails. Unraid keeps the old file hidden until that program is done with it, and the shrunk copy takes its place."
-        },
-        {
-          "type": "improvement",
-          "description": "Encoder: replacing a clip on an Unraid share now moves the original aside first, which also works when an event folder is spread across disks."
-        }
+        { "type": "fixed", "text": "Encoder: a clip that another program is reading during the swap, such as a media server or a viewer, no longer fails. Unraid keeps the old file hidden until that program is done with it, and the shrunk copy takes its place." },
+        { "type": "improved", "text": "Encoder: replacing a clip on an Unraid share now moves the original aside first, which also works when an event folder is spread across disks." }
       ]
     },
     {
-      "version": "2026.11-retime-proof",
       "build": 36,
       "date": "2026-11-30",
       "title": "More damaged recordings kept as they are",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Encoder: recordings that are missing pictures are now kept as recorded even when the shrunk copy came out with a different number of frames. Before, some of these failed instead."
-        }
+        { "type": "fixed", "text": "Encoder: recordings that are missing pictures are now kept as recorded even when the shrunk copy came out with a different number of frames. Before, some of these failed instead." }
       ]
     },
     {
-      "version": "2026.11-edit-lists",
       "build": 35,
       "date": "2026-11-29",
       "title": "Trimmed recordings and a faster big-job update",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Encoder: recordings that are missing a picture are now kept as recorded even when the car's own play range trims their last frame. Before, these failed instead."
-        },
-        {
-          "type": "improvement",
-          "description": "Encoder: when the converter can't confirm why frames are missing, the log now says which check stopped it."
-        },
-        {
-          "type": "improvement",
-          "description": "From the main Sentry Manager project: big shrinking jobs track their progress with less work, database backups no longer slow the app down, footage scans use less memory, and Flux and Aurora open their pages faster."
-        }
+        { "type": "fixed", "text": "Encoder: recordings that are missing a picture are now kept as recorded even when the car's own play range trims their last frame. Before, these failed instead." },
+        { "type": "improved", "text": "Encoder: when the converter can't confirm why frames are missing, the log now says which check stopped it." },
+        { "type": "improved", "text": "From the main Sentry Manager project: big shrinking jobs track their progress with less work, database backups no longer slow the app down, footage scans use less memory, and Flux and Aurora open their pages faster." }
       ]
     },
     {
-      "version": "2026.11-viewer",
       "build": 34,
       "date": "2026-11-29",
       "title": "Mixed video settings, Viewer playback, What's new",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Encoder: recordings where the car changed its video settings partway through are now kept as recorded instead of failing."
-        },
-        {
-          "type": "feature",
-          "description": "Viewer: the Recent day plays straight through the minutes the car moved into a saved or Sentry event, as SentryUSB does. Thanks to chufleco."
-        },
-        {
-          "type": "improvement",
-          "description": "Viewer: dragging a day's timeline holds every camera still and plays on from where you let go. Thanks to chufleco."
-        },
-        {
-          "type": "feature",
-          "description": "What's new: see what changed in each build, in Settings and once after each update."
-        }
+        { "type": "fixed", "text": "Encoder: recordings where the car changed its video settings partway through are now kept as recorded instead of failing." },
+        { "type": "new", "text": "Viewer: the Recent day plays straight through the minutes the car moved into a saved or Sentry event, as SentryUSB does. Thanks to chufleco." },
+        { "type": "improved", "text": "Viewer: dragging a day's timeline holds every camera still and plays on from where you let go. Thanks to chufleco." },
+        { "type": "new", "text": "What's new: see what changed in each build, in Settings and once after each update." }
       ]
     },
     {
-      "version": "32",
       "build": 32,
       "date": "2026-11-29",
       "title": "Clearer kept clips and the November 28 update",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "Encoder: event files no longer count as skipped. Clips left as they are now say why in plain words, and the list of clips opens in its own scrolling sheet."
-        },
-        {
-          "type": "improvement",
-          "description": "Encoder: each shrunk clip is read in full before its original is replaced."
-        },
-        {
-          "type": "improvement",
-          "description": "From the main Sentry Manager project: the app keeps running if a single request fails, pages load faster, it uses less memory, and failed saves now say so."
-        }
+        { "type": "improved", "text": "Encoder: event files no longer count as skipped. Clips left as they are now say why in plain words, and the list of clips opens in its own scrolling sheet." },
+        { "type": "improved", "text": "Encoder: each shrunk clip is read in full before its original is replaced." },
+        { "type": "improved", "text": "From the main Sentry Manager project: the app keeps running if a single request fails, pages load faster, it uses less memory, and failed saves now say so." }
       ]
     },
     {
-      "version": "31",
       "build": 31,
       "date": "2026-11-28",
       "title": "Read-only folders no longer stop shrinking",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "Encoder: a folder the app can't write to no longer pauses everything. Clips in other folders keep shrinking, a warning names the read-only folders, and their clips are shrunk once the folder is fixed."
-        }
+        { "type": "improved", "text": "Encoder: a folder the app can't write to no longer pauses everything. Clips in other folders keep shrinking, a warning names the read-only folders, and their clips are shrunk once the folder is fixed." }
       ]
     },
     {
-      "version": "30",
       "build": 30,
       "date": "2026-11-28",
       "title": "Unraid mover and missing-frame fixes",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Encoder: a clip whose temporary copy was moved by the Unraid mover no longer stays stuck. The leftover copy is checked byte for byte and cleaned up."
-        },
-        {
-          "type": "fix",
-          "description": "Encoder: recordings with frames that point to a missing picture are kept as recorded instead of failing."
-        },
-        {
-          "type": "fix",
-          "description": "Encoder: Retry no longer looks finished while the retried clip is still being shrunk."
-        }
+        { "type": "fixed", "text": "Encoder: a clip whose temporary copy was moved by the Unraid mover no longer stays stuck. The leftover copy is checked byte for byte and cleaned up." },
+        { "type": "fixed", "text": "Encoder: recordings with frames that point to a missing picture are kept as recorded instead of failing." },
+        { "type": "fixed", "text": "Encoder: Retry no longer looks finished while the retried clip is still being shrunk." }
       ]
     },
     {
-      "version": "28",
       "build": 28,
       "date": "2026-11-27",
       "title": "Clips that can't get smaller",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Encoder: with a size target, a clip that can't get any smaller is kept as recorded instead of failing."
-        }
+        { "type": "fixed", "text": "Encoder: with a size target, a clip that can't get any smaller is kept as recorded instead of failing." }
       ]
     },
     {
-      "version": "27",
       "build": 27,
       "date": "2026-11-27",
       "title": "Encoder crashes",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Encoder: when the encoder crashes on a clip, it is reported as a crash and can be retried, instead of looking cancelled."
-        }
+        { "type": "fixed", "text": "Encoder: when the encoder crashes on a clip, it is reported as a crash and can be retried, instead of looking cancelled." }
       ]
     },
     {
-      "version": "26",
       "build": 26,
       "date": "2026-11-26",
       "title": "Recordings with nothing to play",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Encoder: recordings where the car stopped before any frame could play are kept as recorded instead of failing."
-        }
+        { "type": "fixed", "text": "Encoder: recordings where the car stopped before any frame could play are kept as recorded instead of failing." }
       ]
     },
     {
-      "version": "25",
       "build": 25,
       "date": "2026-11-26",
       "title": "Very short recordings",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Encoder: one-frame recordings left when the car shuts down are kept as recorded instead of failing."
-        }
+        { "type": "fixed", "text": "Encoder: one-frame recordings left when the car shuts down are kept as recorded instead of failing." }
       ]
     },
     {
-      "version": "24",
       "build": 24,
       "date": "2026-11-26",
       "title": "A warning when footage is read-only",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "Encoder: an amber warning shows when the app can't write to your footage. It checks the folders again every five minutes."
-        },
-        {
-          "type": "fix",
-          "description": "Encoder: when a problem is traced to the original recording, the clip stays as recorded."
-        }
+        { "type": "improved", "text": "Encoder: an amber warning shows when the app can't write to your footage. It checks the folders again every five minutes." },
+        { "type": "fixed", "text": "Encoder: when a problem is traced to the original recording, the clip stays as recorded." }
       ]
     },
     {
-      "version": "23",
       "build": 23,
       "date": "2026-11-25",
       "title": "Catching up after a retry",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Encoder: catching up on older clips can carry on after cleanup or a retry."
-        },
-        {
-          "type": "fix",
-          "description": "Encoder: gaps the car left just before a fresh picture starts no longer make an otherwise playable recording fail its check."
-        }
+        { "type": "fixed", "text": "Encoder: catching up on older clips can carry on after cleanup or a retry." },
+        { "type": "fixed", "text": "Encoder: gaps the car left just before a fresh picture starts no longer make an otherwise playable recording fail its check." }
       ]
     },
     {
-      "version": "22",
       "build": 22,
       "date": "2026-11-25",
       "title": "Safer retries and leftover copies",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Encoder: clips waiting for graphics memory are retried. Tiny recordings keep their original timing, and incomplete recordings stay as recorded."
-        },
-        {
-          "type": "improvement",
-          "description": "From the main Sentry Manager project: the next replacement job can tidy temporary and backup files left by an earlier job. An original only goes to the Recycle Bin when a checked copy is beside it."
-        },
-        {
-          "type": "fix",
-          "description": "From the main Sentry Manager project: a car-data log that had no matching video can be requested again if the footage arrives later."
-        }
+        { "type": "fixed", "text": "Encoder: clips waiting for graphics memory are retried. Tiny recordings keep their original timing, and incomplete recordings stay as recorded." },
+        { "type": "improved", "text": "From the main Sentry Manager project: the next replacement job can tidy temporary and backup files left by an earlier job. An original only goes to the Recycle Bin when a checked copy is beside it." },
+        { "type": "fixed", "text": "From the main Sentry Manager project: a car-data log that had no matching video can be requested again if the footage arrives later." }
       ]
     },
     {
-      "version": "21",
       "build": 21,
       "date": "2026-11-25",
       "title": "Speed tests after a restart",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Encoder: you can run a speed test if you paused shrinking before restarting the server."
-        }
+        { "type": "fixed", "text": "Encoder: you can run a speed test if you paused shrinking before restarting the server." }
       ]
     },
     {
-      "version": "20",
       "build": 20,
       "date": "2026-11-25",
       "title": "Encoder speed tests",
       "changes": [
-        {
-          "type": "feature",
-          "description": "Encoder: test how fast your devices can shrink footage and see the results in setup."
-        },
-        {
-          "type": "improvement",
-          "description": "Encoder: shrinking adjusts when graphics memory runs low. Clips kept as recorded have an explanation."
-        }
+        { "type": "new", "text": "Encoder: test how fast your devices can shrink footage and see the results in setup." },
+        { "type": "improved", "text": "Encoder: shrinking adjusts when graphics memory runs low. Clips kept as recorded have an explanation." }
       ]
     },
     {
-      "version": "19",
       "build": 19,
       "date": "2026-11-24",
       "title": "Less memory on long jobs",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "Encoder: memory use stays bounded while a long job works through your clips."
-        },
-        {
-          "type": "improvement",
-          "description": "From the main Sentry Manager project: if a clip changed, or the same file has a second name, the Encoder explains why it left the file alone."
-        }
+        { "type": "improved", "text": "Encoder: memory use stays bounded while a long job works through your clips." },
+        { "type": "improved", "text": "From the main Sentry Manager project: if a clip changed, or the same file has a second name, the Encoder explains why it left the file alone." }
       ]
     },
     {
-      "version": "18",
       "build": 18,
       "date": "2026-11-24",
       "title": "Accurate timing and preview progress",
       "changes": [
-        {
-          "type": "fix",
-          "description": "Encoder: previews and shrunk recordings preserve the timing the car recorded, including when its frame rate varied."
-        },
-        {
-          "type": "improvement",
-          "description": "Encoder setup shows progress while your previews are made and tells you when a video tool failed. Primary buttons are easier to read."
-        },
-        {
-          "type": "improvement",
-          "description": "From the main Sentry Manager project: the Encoder names the safety check that stopped a clip and wraps long file paths so you can read them."
-        }
+        { "type": "fixed", "text": "Encoder: previews and shrunk recordings preserve the timing the car recorded, including when its frame rate varied." },
+        { "type": "improved", "text": "Encoder setup shows progress while your previews are made and tells you when a video tool failed. Primary buttons are easier to read." },
+        { "type": "improved", "text": "From the main Sentry Manager project: the Encoder names the safety check that stopped a clip and wraps long file paths so you can read them." }
       ]
     },
     {
-      "version": "16",
       "build": 16,
       "date": "2026-11-24",
       "title": "Guided setup for shrinking footage",
       "changes": [
-        {
-          "type": "feature",
-          "description": "Choose how many days to keep as recorded, then compare shrinking levels on short samples from your own Saved and Sentry clips. Expert settings are still available."
-        },
-        {
-          "type": "feature",
-          "description": "Choose daily, weekly or monthly checks and catch up on older footage after time away. Review the plan before saving it for your car."
-        },
-        {
-          "type": "improvement",
-          "description": "From the main Sentry Manager project: car-data uploads can recover after a failed transfer, and logs you deleted for good stay deleted."
-        }
+        { "type": "new", "text": "Choose how many days to keep as recorded, then compare shrinking levels on short samples from your own Saved and Sentry clips. Expert settings are still available." },
+        { "type": "new", "text": "Choose daily, weekly or monthly checks and catch up on older footage after time away. Review the plan before saving it for your car." },
+        { "type": "improved", "text": "From the main Sentry Manager project: car-data uploads can recover after a failed transfer, and logs you deleted for good stay deleted." }
       ]
     },
     {
-      "version": "14",
       "build": 14,
       "date": "2026-11-21",
       "title": "Smoother playback while the server works",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "From the main Sentry Manager project: the footage you're watching takes priority over background checks and thumbnail creation. A scan keeps the last known footage when a folder can't be read."
-        },
-        {
-          "type": "fix",
-          "description": "The Viewer's street map loads again. Collapsing the clip list leaves just its arrow, giving the cameras more room."
-        },
-        {
-          "type": "fix",
-          "description": "If the server can't save a change, it tells you. A stalled video job also releases the work it started."
-        }
+        { "type": "improved", "text": "From the main Sentry Manager project: the footage you're watching takes priority over background checks and thumbnail creation. A scan keeps the last known footage when a folder can't be read." },
+        { "type": "fixed", "text": "The Viewer's street map loads again. Collapsing the clip list leaves just its arrow, giving the cameras more room." },
+        { "type": "fixed", "text": "If the server can't save a change, it tells you. A stalled video job also releases the work it started." }
       ]
     },
     {
-      "version": "12",
       "build": 12,
       "date": "2026-11-18",
       "title": "A lighter server for large archives",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "From the main Sentry Manager project: the new Rust server scans large archives with less memory. After a restart, it can show the last completed scan while it checks for changes."
-        },
-        {
-          "type": "feature",
-          "description": "Encoder: the Smallest setting can use the CPU to shrink H.265 clips further. Car data stays with the picture it belongs to."
-        },
-        {
-          "type": "improvement",
-          "description": "You can edit notes on starred moments. Background work limits follow the memory and CPUs available to the app."
-        }
+        { "type": "improved", "text": "From the main Sentry Manager project: the new Rust server scans large archives with less memory. After a restart, it can show the last completed scan while it checks for changes." },
+        { "type": "new", "text": "Encoder: the Smallest setting can use the CPU to shrink H.265 clips further. Car data stays with the picture it belongs to." },
+        { "type": "improved", "text": "You can edit notes on starred moments. Background work limits follow the memory and CPUs available to the app." }
       ]
     },
     {
-      "version": "11",
       "build": 11,
       "date": "2026-11-14",
       "title": "Project credits",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "The credits now name Sentry Studio as the foundation of the Viewer and Encoder, and skittles as the creator of the server app."
-        }
+        { "type": "improved", "text": "The credits now name Sentry Studio as the foundation of the Viewer and Encoder, and skittles as the creator of the server app." }
       ]
     },
     {
-      "version": "9",
       "build": 9,
       "date": "2026-11-14",
       "title": "Project license",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "The main Sentry Manager project adopted the PolyForm Noncommercial license used by Sentry USB. You can read it in the repository."
-        }
+        { "type": "improved", "text": "The main Sentry Manager project adopted the PolyForm Noncommercial license used by Sentry USB. You can read it in the repository." }
       ]
     },
     {
-      "version": "8",
       "build": 8,
       "date": "2026-11-13",
       "title": "Easier to use on phones and tablets",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "From the main Sentry Manager project: phone controls are easier to tap, the sidebar fits in landscape, and date pickers work better at high zoom. Long names and messages wrap."
-        },
-        {
-          "type": "fix",
-          "description": "The day strip, Trips and the back link fit better on iPad. Switches and menus look consistent in Safari."
-        },
-        {
-          "type": "improvement",
-          "description": "Helper reports identify older devices, and Sentry USB shows used space only once."
-        }
+        { "type": "improved", "text": "From the main Sentry Manager project: phone controls are easier to tap, the sidebar fits in landscape, and date pickers work better at high zoom. Long names and messages wrap." },
+        { "type": "fixed", "text": "The day strip, Trips and the back link fit better on iPad. Switches and menus look consistent in Safari." },
+        { "type": "improved", "text": "Helper reports identify older devices, and Sentry USB shows used space only once." }
       ]
     },
     {
-      "version": "7",
       "build": 7,
       "date": "2026-11-13",
       "title": "Interface previews and controls",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "Sentry Six has clearer pictures when choosing an interface, along with tidier sliders, menus and heading spacing."
-        }
+        { "type": "improved", "text": "Sentry Six has clearer pictures when choosing an interface, along with tidier sliders, menus and heading spacing." }
       ]
     },
     {
-      "version": "6",
       "build": 6,
       "date": "2026-11-13",
       "title": "Helper servers at a glance",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "From the main Sentry Manager project: Sentry Six shows helper servers on individual cards and centers the action buttons in Footage."
-        }
+        { "type": "improved", "text": "From the main Sentry Manager project: Sentry Six shows helper servers on individual cards and centers the action buttons in Footage." }
       ]
     },
     {
-      "version": "4",
       "build": 4,
       "date": "2026-11-13",
       "title": "Faster speed readings and a steadier Overview",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "The speed index reads as many clips at once as the server can handle. Moving the footage folder setting up or down one level keeps the speeds already read."
-        },
-        {
-          "type": "fix",
-          "description": "A dropped connection no longer takes down the Sentry Six page. The notification bell collects what needs attention."
-        },
-        {
-          "type": "improvement",
-          "description": "From the main Sentry Manager project: Sentry Six is the default interface, and the Sentry USB tab shows information the Pi writes to your share."
-        }
+        { "type": "improved", "text": "The speed index reads as many clips at once as the server can handle. Moving the footage folder setting up or down one level keeps the speeds already read." },
+        { "type": "fixed", "text": "A dropped connection no longer takes down the Sentry Six page. The notification bell collects what needs attention." },
+        { "type": "improved", "text": "From the main Sentry Manager project: Sentry Six is the default interface, and the Sentry USB tab shows information the Pi writes to your share." }
       ]
     },
     {
-      "version": "2",
       "build": 2,
       "date": "2026-11-12",
       "title": "Cleaner phone layouts",
       "changes": [
-        {
-          "type": "improvement",
-          "description": "Sentry Six fits better on phones, with clearer Overview wording and a simpler count of selected recordings."
-        }
+        { "type": "improved", "text": "Sentry Six fits better on phones, with clearer Overview wording and a simpler count of selected recordings." }
       ]
     },
     {
-      "version": "1",
       "build": 1,
       "date": "2026-11-12",
       "title": "The Sentry Six interface",
       "changes": [
-        {
-          "type": "feature",
-          "description": "Browse your footage, watch the cameras and manage shrinking from the new Sentry Six interface. Overview, Activity, Health, Settings and Sentry USB share the same layout."
-        },
-        {
-          "type": "feature",
-          "description": "Find recordings between two dates. Items in the Recycle Bin keep a thumbnail so you can recognize them before restoring or deleting them."
-        },
-        {
-          "type": "fix",
-          "description": "Running a cleanup rule asks for confirmation again if the rule changed after you approved it."
-        }
+        { "type": "new", "text": "Browse your footage, watch the cameras and manage shrinking from the new Sentry Six interface. Overview, Activity, Health, Settings and Sentry USB share the same layout." },
+        { "type": "new", "text": "Find recordings between two dates. Items in the Recycle Bin keep a thumbnail so you can recognize them before restoring or deleting them." },
+        { "type": "fixed", "text": "Running a cleanup rule asks for confirmation again if the rule changed after you approved it." }
       ]
     }
   ]

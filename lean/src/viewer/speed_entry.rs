@@ -231,6 +231,8 @@ impl Entry {
             if x.is_nan() {
                 continue;
             }
+            // (below zero in reverse, as stats_of)
+            let x = x.abs();
             n += 1;
             d += x;
             if x > 0.5 {
@@ -281,9 +283,41 @@ fn truthy(s: &Value) -> bool {
 pub type Entries = indexmap::IndexMap<String, Entry>;
 
 pub fn parse_day(text: &str) -> Option<Entries> {
-    match serde_json::from_str::<Value>(text).ok()? {
-        Value::Object(o) => Some(o.into_iter().map(|(k, v)| (k, Entry::from_value(v))).collect()),
-        _ => None,
+    read_day(text)?
+}
+
+/// A day file: its entries when it is an object, None inside when it is JSON of another kind,
+/// None when it is not JSON. Each clip's entry is made as soon as it is read, so the file is
+/// never held as one tree of values: the entries kept are not left among the freed pieces of
+/// that tree (pages the allocator could not give back).
+pub fn read_day(text: &str) -> Option<Option<Entries>> {
+    let mut de = serde_json::Deserializer::from_str(text);
+    match serde::Deserializer::deserialize_map(&mut de, DayVisitor).and_then(|e| de.end().map(|_| e)) {
+        Ok(e) => Some(Some(e)),
+        // (anything else, as serde_json reads it whole: valid JSON that is not an object, or none)
+        Err(_) => match serde_json::from_str::<Value>(text).ok()? {
+            Value::Object(o) => Some(Some(o.into_iter().map(|(k, v)| (k, Entry::from_value(v))).collect())),
+            _ => Some(None),
+        },
+    }
+}
+
+struct DayVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DayVisitor {
+    type Value = Entries;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a speed-index day")
+    }
+
+    // (as serde_json's map of values: a key given again keeps its first place and takes the last value)
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Entries, A::Error> {
+        let mut out = Entries::new();
+        while let Some((k, v)) = m.next_entry::<String, Value>()? {
+            out.insert(k, Entry::from_value(v));
+        }
+        Ok(out)
     }
 }
 

@@ -10,7 +10,7 @@ export default {
       intro: false, edit: params?.get?.('edit') || null,
       classes: { card: 'panel hud', btn: 'btn', primary: 'btn go', input: 'in', field: 'fld', check: 'chk', muted: 'faint' },
       toast: (text, bad) => toast(text, bad ? 'bad' : 'ok'),
-      confirm: (text) => ask({ title: 'Replace originals?', body: `<p>${h(text)}</p>`, yes: 'Replace originals', danger: true })
+      confirm: (text, { title = 'Replace originals?', ok = 'Replace originals' } = {}) => ask({ title, body: `<p>${h(text)}</p>`, yes: ok, danger: true })
     });
     await view.ready;
     status?.('Saved settings per vehicle');

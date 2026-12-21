@@ -349,7 +349,13 @@ export function groupStoreDataIntoDrives(storeData) {
     }
 
     // Build Drive objects with stats
-    const drives = allGroups.map((group, idx) => buildDrive(idx + 1, group, driveTags));
+    // Some cars record the accelerator as 0-1, others as 0-100, which one light press cannot
+    // tell: a reading over 1.5 anywhere in this car's drives does (as web/pedalScale.js).
+    const pedalPercent = allGroups.some(group => group.some(route => {
+        const accel = route.AccelPositions ?? route.accelPositions;
+        return Array.isArray(accel) && accel.some(v => v > 1.5);
+    }));
+    const drives = allGroups.map((group, idx) => buildDrive(idx + 1, group, driveTags, pedalPercent));
 
     return { drives, driveCount: drives.length, routeCount: routesWithTime.length };
 }
@@ -357,7 +363,7 @@ export function groupStoreDataIntoDrives(storeData) {
 /**
  * Build a single Drive object from a group of routes.
  */
-function buildDrive(id, routes, driveTags) {
+function buildDrive(id, routes, driveTags, pedalPercent) {
     // Single pass over all route points:
     // - Build flatPoints for map display
     // - Compute per-point FSD stats (matching Go backend: any apState != 0 is engaged)
@@ -503,7 +509,7 @@ function buildDrive(id, routes, driveTags) {
                 if (engaged) {
                     const accelIdx = Math.min(i, accelArr.length - 1);
                     let accelPct = accelArr[accelIdx];
-                    if (accelPct <= 1.0) accelPct *= 100;
+                    if (!pedalPercent) accelPct *= 100;
 
                     const timeSinceEngage = pointTimeMs - fsdEngageTimeMs;
 

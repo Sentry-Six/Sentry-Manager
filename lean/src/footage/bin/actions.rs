@@ -28,6 +28,16 @@ fn alternate_name(item: &str, rel: &str) -> String {
         .into_owned()
 }
 
+// Called with the bin lock held, before retiring the last journal entry.
+pub(super) fn protect_restored(app: &App, item: &BinItem, paths: &[String]) -> Res<bool> {
+    let protect = !paths.is_empty() && (item.reason == "policy" ||
+        super::super::policies::get(app, &item.vehicle_id).map_or(true, |p| super::super::policies::moves(&p)));
+    if protect {
+        app.core.db().set_protected(&item.vehicle_id, paths, true)?;
+    }
+    Ok(protect)
+}
+
 pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
     let vid = app.core.db().bin_item(id)?.ok_or_else(not_in_bin)?.vehicle_id;
     let out = with_lock(app, &vid, || -> Res<Value> {
@@ -64,7 +74,8 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
             _ => return Err(Fail::new(409, "The Encoder is using this recording.")),
         };
         let root = &anchor.path;
-        if none_here(&root, &item)?
+        let already_back = gone(app, &v, root, &item) == Some(Gone::Back);
+        if !already_back && none_here(&root, &item)?
             && item
                 .files
                 .iter()
@@ -112,7 +123,9 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
             if j.location == Location::Both || matches!(j.intent, Intent::Restore { .. }) {
                 if let Ok(rebound) = proof.at_moved_name(root, &from) { proof = rebound; }
             }
-            let replay_to = if let Intent::Restore { to } = &j.intent {
+            let replay_to = if already_back {
+                Some(f.rel.clone())
+            } else if let Intent::Restore { to } = &j.intent {
                 Some(to.clone())
             } else {
                 None
@@ -246,9 +259,10 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
             .iter()
             .filter(|f| !matches!(f.location(), Location::Footage | Location::Deleted))
             .count();
+        let protected = protect_restored(app, &item, &paths)?;
         prune_bin(&root, &item.files);
         if remaining == 0 {
-            app.core.db().remove_bin_item(id)?;
+            unlist(app, id)?;
         }
         let lock = app.footage.scan_lock(&vid);
         lock.moved
@@ -262,6 +276,7 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
                 .job_finish(job, if remaining == 0 { "done" } else { "failed" }, &detail, None);
         }
         let mut out = json!({"restored":paths.len(),"paths":paths,"remaining":remaining,"conflicts":conflicts,"missing":missing,"failed":failed,"accessErrors":access_errors,"alternateAvailable":alternate_available,"copies":copies});
+        if protected { out["protected"] = json!(true); }
         if let Some(error) = error {
             out["error"] = json!(error);
         }
@@ -318,11 +333,17 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
     if item.vehicle_id != vid || (expiry && item.held()) {
         return Err(Fail::new(409, "This item is held from expiry."));
     }
-    let (v, _) = root_of(app, vid)?;
+    let (v, _) = root_to_delete(app, vid)?;
     let anchor = check_storage(&v, &item)?;
     let root = &anchor.path;
     if item.files.iter().any(|f| f.pending) {
         return Err(still_moving());
+    }
+    if let Some(why) = gone(app, &v, root, &item) {
+        if why == Gone::Back {
+            protect_restored(app, &item, &item.files.iter().map(|f| f.rel.clone()).collect::<Vec<_>>())?;
+        }
+        return Ok((Removed::default(), unlist(app, id)));
     }
     if none_here(&root, &item)? {
         return Err(not_here(&v.name));
@@ -460,7 +481,7 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
         checkpoint(app, &item)?;
     }
     prune_bin(&root, &item.files);
-    let kept = app.core.db().remove_bin_item(id);
+    let kept = unlist(app, id);
     if let Err(e) = super::super::deleted_clips::add(app.core.db(), vid, &removed, super::super::js::now()) {
         log(app, Level::Warn, &format!("Could not record deleted clips: {e}"));
     }

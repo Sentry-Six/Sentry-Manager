@@ -14,6 +14,8 @@ export default {
         <div class="pacts"><button class="btn" type="button" id="a-read">${ico('check')}Mark all read</button></div></section>
       <section class="panel hud"><div class="row" style="margin-bottom:12px">${segs('as', [['open', 'Open'], ['unread', 'Unread'], ['all', 'All, with resolved']], show, 'Show')}</div><ul class="alerts" id="a-list"></ul></section>`;
     const $ = (s) => el.querySelector(s);
+    // (dismissed for everyone, so by an admin only)
+    const admin = await api('/api/auth/me').then((me) => me.role === 'admin', () => true);
     function draw() {
       const all = app.notes;
       const list = all.filter((n) => (show === 'all' ? true : show === 'unread' ? !n.readAt && !n.resolvedAt : !n.resolvedAt));
@@ -27,7 +29,7 @@ export default {
           <div class="al-main"><div class="row"><b>${h(unitText(n.title))}</b>${pill(n.level, TONE[n.level] || '')}${n.readAt ? '' : pill('new', 'mag')}${n.kind ? `<span class="tiny faint mono">${h(n.kind)}</span>` : ''}</div>
             <p class="small dim">${h(unitText(n.message || ''))}</p>
             <p class="tiny faint num">${h(stampFull(n.createdAt))} · ${h(since(n.updatedAt || n.createdAt))}${n.resolvedAt ? ` · resolved ${h(since(n.resolvedAt))}` : ''}</p></div>
-          <div class="row al-acts">${n.readAt ? '' : '<button class="btn sm" type="button" data-read>Mark read</button>'}${n.resolvedAt ? '' : '<button class="btn sm" type="button" data-dismiss>Dismiss</button>'}</div></li>`).join('') || `<li>${blank(show === 'open' ? 'No open notifications. All lights are off.' : 'Nothing here.')}</li>`);
+          <div class="row al-acts">${n.readAt ? '' : '<button class="btn sm" type="button" data-read>Mark read</button>'}${n.resolvedAt || !admin ? '' : '<button class="btn sm" type="button" data-dismiss>Dismiss</button>'}</div></li>`).join('') || `<li>${blank(show === 'open' ? 'No open notifications. All lights are off.' : 'Nothing here.')}</li>`);
     }
     $('#a-list').addEventListener('click', async (e) => {
       const li = e.target.closest('[data-id]');

@@ -11,7 +11,7 @@ and `server/proc.js`. The Node code is the specification.
   requests. The image runs:
 
   ```dockerfile
-  ENTRYPOINT ["/usr/bin/tini", "--"]
+  ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
   CMD ["/usr/local/bin/sentry-lean-supervisor"]
   HEALTHCHECK CMD ["/usr/local/bin/sentry-lean-supervisor", "healthcheck"]
   ```

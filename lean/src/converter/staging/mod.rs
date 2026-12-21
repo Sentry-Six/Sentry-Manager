@@ -59,6 +59,7 @@ pub fn message_of(code: &str) -> &'static str {
         "CLIP_IN_USE" => "Another program may be using this clip. It will be tried again later.",
         "REPLACEMENT_COLLISION" => "An unrelated replacement artifact already exists.",
         "REPLACEMENT_FAILED" => "The original file could not be replaced safely.",
+        READ_ONLY => "The original's folder is read-only for this server, so its converted copy could not be saved beside it.",
         "CHECKSUM_RECORD_FAILED" => "The original's checksum could not be recorded on the share before replacing it; the original was kept.",
         "JOURNAL_SPACE_LOW" => "The app's data folder is almost full. Free up space and resume shrinking.",
         "JOURNAL_SYNC_FAILED" => "The app could not safely save changes to its data folder. The original was kept.",
@@ -113,6 +114,9 @@ impl TxError {
     }
 }
 
+/// The check that names the first full read of an original (capture_source).
+const CAPTURE_CHECK: &str = "capture-source";
+
 /// The longest refusal detail kept (in bytes, cut at a character boundary).
 pub const MAX_DETAIL: usize = 600;
 
@@ -122,7 +126,7 @@ pub const MAX_DETAIL: usize = 600;
 pub fn unsafe_path(check: &str, target: &str, detail: impl AsRef<str>) -> TxError {
     let d = check_detail(check, detail.as_ref());
     let name = Path::new(target).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    eprintln!("[CONVERTER] UNSAFE_OWNED_PATH refusal on {name:?}: {d}");
+    super::say::warn_each("owned-path", format!("[CONVERTER] UNSAFE_OWNED_PATH refusal on {name:?}: {d}"));
     TxError { detail: Some(d), ..TxError::new("UNSAFE_OWNED_PATH") }
 }
 
@@ -255,6 +259,28 @@ impl std::fmt::Display for TxError {
 }
 
 pub type R<T> = Result<T, TxError>;
+
+/// The code of a save refused because the original's folder cannot be written.
+pub const READ_ONLY: &str = "SOURCE_READ_ONLY";
+/// What a write without permission answers.
+const REFUSED: [&str; 3] = ["EACCES", "EPERM", "EROFS"];
+
+/// Whether this server may not make files in `dir` (asked, nothing is written).
+pub fn refuses_writes(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+    if unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } == 0 {
+        return false;
+    }
+    REFUSED.contains(&errno_code(&io::Error::last_os_error()))
+}
+
+/// Whether a real save's steps, tried on two small files in `dir`, are refused for lack of
+/// permission (a share can refuse what it seems to allow). Any other failure is not that.
+pub fn refuses_a_write_test(dir: &Path) -> bool {
+    let w = crate::footage::share::check_writable(dir);
+    !w.ok && w.error.as_deref().is_some_and(|e| REFUSED.iter().any(|c| e.starts_with(c)))
+}
 
 pub fn txe(code: &str) -> TxError {
     TxError::new(code)
@@ -1238,7 +1264,15 @@ impl Tx {
             }
             Ok(Inspected::Stable(observed))
         })()
-        .map_err(|e| if e.tx { e } else { refuse(code, check, target, format!("io {}", e.code)) })
+        .map_err(|e| {
+            // (a share that drops while the original is first read: the job waits for it, the clip
+            // did not change)
+            if e.tx || (check == CAPTURE_CHECK && crate::converter::service::tools::is_retryable(&e.code)) {
+                e
+            } else {
+                refuse(code, check, target, format!("io {}", e.code))
+            }
+        })
     }
 
     /// copyExclusive(source, target, { expected, signal, collisionCode, failureCode, hooks..., resume })
@@ -1521,7 +1555,7 @@ impl Tx {
     /// is SOURCE_CHANGED. The swap proves the bytes against this hash again
     /// before the original is touched, and still wants one link.
     pub fn capture_source(&self, source: &str, cancel: Option<&AtomicBool>) -> R<SourceAuthority> {
-        const CHECK: &str = "capture-source";
+        const CHECK: &str = CAPTURE_CHECK;
         let src = valid_abs(Some(source))?;
         let o = match self.inspect_once(&src, cancel, "SOURCE_CHANGED", CHECK)? {
             Inspected::Stable(o) => o,
@@ -2133,7 +2167,7 @@ impl Tx {
     }
 
     /// assertReplacementSpace: room beside the original for its replacement and 512 MiB.
-    fn assert_replacement_space(&self, source: &str, bytes: u64) -> R<()> {
+    pub fn assert_replacement_space(&self, source: &str, bytes: u64) -> R<()> {
         let dir = dirname(source);
         let free: Result<u64, ()> = match &self.replacement_free_space {
             Some(f) => f(&dir).map_err(|_| ()),

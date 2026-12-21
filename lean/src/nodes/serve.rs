@@ -38,7 +38,7 @@ pub fn serve(cert_pem: &[u8], key_pem: &[u8], port: u16, handler: Handler) -> io
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem).collect::<Result<_, _>>().map_err(io::Error::other)?;
     let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(io::Error::other)?;
     let served = certs.first().map(|c| c.as_ref().to_vec()).unwrap_or_default();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::core::tls::crypto_provider();
     let mut config = ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12]).map_err(io::Error::other)?
         .with_no_client_auth().with_single_cert(certs, key).map_err(io::Error::other)?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];

@@ -182,3 +182,239 @@ fn verifier_matches_node() {
     let _ = std::fs::remove_dir_all(&snaps);
     eprintln!("verifier parity: {n} verdicts the same as Node's");
 }
+
+// ---- zero-length frames (a car's file with two frames at one time)
+
+/// Each video sample's (pts, duration) in its track's time scale, and the scale.
+fn sample_times(bytes: &[u8]) -> (u32, Vec<(i128, i64)>) {
+    let tree = super::mp4w::parse(bytes).unwrap();
+    let (track, _) = super::mp4w::select_video_track(&tree).unwrap();
+    let ts = super::mp4w::track_timescale(&tree, track, |c, m| super::error::CError::new(c, m)).unwrap();
+    (ts, super::mp4w::build_sample_index(&tree, track).unwrap().iter().map(|s| (s.pts, s.duration)).collect())
+}
+
+/// The original encoded the way the converter encodes it (libx265 at a set
+/// bitrate, the held lead-in and the pictures left out), with its telemetry
+/// written, then verified (Full). The verdict and the converted bytes.
+fn convert_and_verify(dir: &Path, name: &str, source: &[u8]) -> (super::verifier::Verdict, Vec<u8>) {
+    let src = dir.join(format!("{name}.mp4"));
+    std::fs::write(&src, source).unwrap();
+    let t = extract(source).unwrap();
+    let drop = super::lead_in::filtered_frames(Some(&t.lead_in), Some(&t.undecodable));
+    let args = super::planner::build_encode_args(&super::planner::EncodeArgs {
+        codec: "h265",
+        encoder: "libx265",
+        bitrate: Some(250_000.0),
+        hold_frames: hold_frames(Some(&t.lead_in)) as i64,
+        drop_frames: &drop,
+        x265_pools: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let enc = dir.join(format!("{name}.enc.mp4"));
+    let out = Command::new("ffmpeg").args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(&src).args(&args).args(["-an", "-f", "mp4"]).arg(&enc).output().unwrap();
+    assert!(out.status.success(), "{name}: ffmpeg: {}", String::from_utf8_lossy(&out.stderr));
+    let candidate = dir.join(format!("{name}.out.mp4"));
+    match telemetry_bytes(&std::fs::read(&enc).unwrap(), &t, Codec::H265) {
+        Ok(b) => std::fs::write(&candidate, b).unwrap(),
+        // (refused clips are verified as they came out of the encode)
+        Err(_) => std::fs::copy(&enc, &candidate).map(|_| ()).unwrap(),
+    }
+    let runner = super::process::BoundedRunner { timeout_ms: 120_000, max_output_bytes: 4 * 1024 * 1024, ..Default::default() };
+    let snaps = dir.join(format!("{name}-snapshots"));
+    std::fs::create_dir_all(&snaps).unwrap();
+    let registry = super::snapshot::Registry::new(snaps.clone());
+    let o = super::verifier::VerifyOptions {
+        source: src.clone(),
+        candidate: candidate.clone(),
+        codec: Codec::H265,
+        profile_id: "custom".into(),
+        verify_mode: Some("full".into()),
+        keep_off_target: false,
+        allow_larger: false,
+        trusted_snapshot: false,
+        adopt_candidate: false,
+        decode_accel: vec![],
+        source_duration_us: None,
+        source_timeline: Some(&t),
+        ffprobe_path: "ffprobe".into(),
+        ffmpeg_path: "ffmpeg".into(),
+        run_ffprobe: &runner,
+        run_full_decode: &runner,
+        registry: &registry,
+        on_decode_accel_fallback: None,
+        cancel: None,
+    };
+    let v = super::verifier::verify_candidate(&o);
+    let bytes = std::fs::read(&candidate).unwrap();
+    let _ = Command::new("chmod").arg("-R").arg("u+w").arg(&snaps).status();
+    (v, bytes)
+}
+
+/// The original's frames without the zero-length ones before its last (and
+/// without a zero-length last one), each at its own time: what a converted
+/// copy must hold, frame for frame, besides the frames a decoder skips.
+fn kept_times(source: &[u8], skipped: &[usize]) -> (u32, Vec<(i128, i64)>) {
+    let (ts, all) = sample_times(source);
+    let n = all.len();
+    let mut kept: Vec<(i128, i64)> = vec![];
+    for (i, s) in all.into_iter().enumerate() {
+        if i + 1 == n && s.1 == 0 {
+            break;
+        }
+        if s.1 == 0 {
+            continue;
+        }
+        if skipped.contains(&i) {
+            kept.last_mut().unwrap().1 += s.1;
+            continue;
+        }
+        kept.push(s);
+    }
+    (ts, kept)
+}
+
+#[test]
+fn zero_length_frames_convert_as_dropped_frames_every_frame_at_its_time() {
+    if !have("ffmpeg", "-version") || !have("ffprobe", "-version") {
+        eprintln!("skipped: needs ffmpeg and ffprobe");
+        return;
+    }
+    let Some(fx) = fixtures() else { return };
+    let dir = super::testutil::tempdir().unwrap();
+    let job_clip = std::fs::read(crate::reference::dir().join("job-clip.mp4")).unwrap();
+    let leadin = std::fs::read(fx.join("leadin.mp4")).unwrap();
+    let gap = std::fs::read(fx.join("gap.mp4")).unwrap();
+    // (name, original, its zero-length frames, the frames its decoder skips)
+    let cases: Vec<(&str, &[u8], Vec<usize>, Vec<usize>)> = vec![
+        // telemetry on every frame, the zero-length one's too
+        ("one", &job_clip, vec![10], vec![]),
+        ("two-apart", &job_clip, vec![5, 15], vec![]),
+        ("two-together", &job_clip, vec![10, 11], vec![]),
+        ("second-frame", &job_clip, vec![1], vec![]),
+        // frames before the first keyframe (held), and a zero-length last frame
+        ("lead-in", &leadin, vec![20], vec![]),
+        ("lead-in-first-keyframe", &leadin, vec![5], vec![]),
+        // a frame the decoder skips (sample 16), and a zero-length last frame
+        ("skipped", &gap, vec![30], vec![16]),
+        ("skipped-next-to-it", &gap, vec![17], vec![16]),
+        // the frame the decoder skips lasts no time itself (it is left out
+        // once, by the decoder), alone and next to one the encode leaves out
+        ("skipped-and-zero-length", &gap, vec![16], vec![16]),
+        ("skipped-and-zero-length-after-one", &gap, vec![15, 16], vec![16]),
+    ];
+    for (name, original, zero, skipped) in cases {
+        let source = super::testutil::with_zero_length(original, &zero);
+        assert_converts_every_frame_at_its_time(dir.path(), name, &source, &zero, &skipped);
+    }
+}
+
+/// Converts `source` (its zero-length frames before the last `zero`, the
+/// frames its decoder skips `skipped`) the converter's way, verifies it
+/// (Full), and checks the converted copy frame for frame: every kept frame
+/// at its original time, the frame count, each telemetry record in its frame.
+fn assert_converts_every_frame_at_its_time(dir: &Path, name: &str, source: &[u8], zero: &[usize], skipped: &[usize]) {
+    let t = extract(source).unwrap();
+    let left_out: Vec<usize> = zero.iter().copied().filter(|z| !skipped.contains(z)).collect();
+    assert_eq!(t.undecodable.zero_length, left_out, "{name}: left out by the encode");
+    let mut dropped: Vec<usize> = zero.iter().chain(skipped.iter()).copied().collect();
+    dropped.sort_unstable();
+    dropped.dedup();
+    assert_eq!(t.undecodable.samples, dropped, "{name}: dropped");
+    let (v, out) = convert_and_verify(dir, name, source);
+    assert!(v.ok, "{name}: {}", v.to_json());
+    let expected = kept_times(source, skipped);
+    assert_eq!(v.details["outputFrames"], json!(expected.1.len()), "{name}: {}", v.details);
+    // (both only with frames left out: a clip with none is verified as any other)
+    let left = !zero.is_empty() || !skipped.is_empty();
+    assert_eq!(v.details["zeroLengthFrames"], if zero.is_empty() { Value::Null } else { json!(zero.len()) }, "{name}: {}", v.details);
+    assert_eq!(v.details["frameTiming"], if left { json!("exact") } else { Value::Null }, "{name}: {}", v.details);
+    assert_eq!(sample_times(&out), expected, "{name}: every frame at its original time");
+    // the telemetry: every record of the original, each in its frame, a
+    // zero-length frame's in the frame before it
+    let i = super::h265::inspect(&out).unwrap();
+    let records: usize = i.samples.iter().map(|s| s.telemetry_fingerprints.len()).sum();
+    assert_eq!(records, t.events.len(), "{name}: telemetry kept");
+    let mut want: Vec<Vec<String>> = vec![];
+    for (k, s) in t.samples.iter().enumerate() {
+        let fp: Vec<String> = s.sei_nals.iter().map(|r| r.fingerprint.clone()).collect();
+        if k + 1 == t.samples.len() && s.duration_us == 0 {
+            want.last_mut().unwrap().extend(fp);
+        } else if dropped.contains(&k) {
+            want.last_mut().unwrap().extend(fp);
+        } else {
+            want.push(fp);
+        }
+    }
+    let got: Vec<Vec<String>> = i.samples.iter().map(|s| s.telemetry_fingerprints.clone()).collect();
+    assert_eq!(got, want, "{name}: each record in its frame");
+}
+
+#[test]
+fn repeated_frame_nums_convert_every_frame_at_its_time() {
+    // A car's file whose encoder gave a reference picture the frame_num of
+    // the one before it: FFmpeg shows both (frame_num::repeat_is_shown), so
+    // nothing more is dropped. Alone, with a zero-length frame (the car's
+    // 2026-11-28_14-07-22-right_repeater.mp4 has both, about 0.7 s apart:
+    // frames 1377/1378 share a time, 1403/1404 a frame_num), and with a frame the decoder skips.
+    if !have("ffmpeg", "-version") || !have("ffprobe", "-version") {
+        eprintln!("skipped: needs ffmpeg and ffprobe");
+        return;
+    }
+    let Some(fx) = fixtures() else { return };
+    let dir = super::testutil::tempdir().unwrap();
+    let job_clip = std::fs::read(crate::reference::dir().join("job-clip.mp4")).unwrap();
+    let gap = std::fs::read(fx.join("gap.mp4")).unwrap();
+    use super::testutil::{with_repeated_frame_num as repeat, with_zero_length as zero_length};
+    // (name, original, its zero-length frames, the frames its decoder skips)
+    let cases: Vec<(&str, Vec<u8>, Vec<usize>, Vec<usize>)> = vec![
+        // the pictures after it moved down by one, or not (a gap of one after it)
+        ("repeat", repeat(&job_clip, &[5], true), vec![], vec![]),
+        ("repeat-gap-after", repeat(&job_clip, &[5], false), vec![], vec![]),
+        ("repeat-after-keyframe", repeat(&job_clip, &[13], true), vec![], vec![]),
+        ("repeat-three", repeat(&job_clip, &[5, 6], true), vec![], vec![]),
+        // with a zero-length frame: next to the repeat, the zero-length one the
+        // repeat itself, and apart (the car's clip)
+        ("repeat-and-zero-length", zero_length(&repeat(&job_clip, &[6], true), &[5]), vec![5], vec![]),
+        ("repeat-is-zero-length", zero_length(&repeat(&job_clip, &[6], true), &[6]), vec![6], vec![]),
+        ("repeat-and-zero-length-apart", zero_length(&repeat(&job_clip, &[3], true), &[15]), vec![15], vec![]),
+        // with the frame the decoder skips (sample 16) and a zero-length last frame
+        ("repeat-and-skipped", repeat(&gap, &[20], true), vec![], vec![16]),
+        ("repeat-next-to-skipped", repeat(&gap, &[15], false), vec![], vec![16]),
+        ("repeat-zero-length-and-skipped", zero_length(&repeat(&gap, &[21], true), &[20]), vec![20], vec![16]),
+    ];
+    for (name, source, zero, skipped) in cases {
+        assert_converts_every_frame_at_its_time(dir.path(), name, &source, &zero, &skipped);
+    }
+}
+
+#[test]
+fn zero_length_frames_that_cannot_be_left_out_are_refused_with_the_reason() {
+    if !have("ffmpeg", "-version") || !have("ffprobe", "-version") {
+        eprintln!("skipped: needs ffmpeg and ffprobe");
+        return;
+    }
+    let Some(fx) = fixtures() else { return };
+    let dir = super::testutil::tempdir().unwrap();
+    let job_clip = std::fs::read(crate::reference::dir().join("job-clip.mp4")).unwrap();
+    let leadin = std::fs::read(fx.join("leadin.mp4")).unwrap();
+    for (name, original, zero, reason) in [
+        // no frame before it to take its time
+        ("first", &job_clip, vec![0], "zero-length-first"),
+        ("first-and-later", &job_clip, vec![0, 10], "zero-length-first"),
+        // never decoded (the lead-in is held from the first keyframe)
+        ("in-the-lead-in", &leadin, vec![2], "zero-length-lead-in"),
+    ] {
+        let source = super::testutil::with_zero_length(original, &zero);
+        let t = extract(&source).unwrap();
+        assert_eq!(t.undecodable.frames, None, "{name}");
+        assert_eq!(t.undecodable.reason.as_deref(), Some(reason), "{name}");
+        assert!(super::lead_in::filtered_frames(Some(&t.lead_in), Some(&t.undecodable)).is_empty());
+        assert_eq!(super::lead_in::source_timing_for(Some(&t.lead_in), Some(&t.undecodable)), None, "{name}: never retimed with a frame lasting no time");
+        let (v, _) = convert_and_verify(dir.path(), name, &source);
+        assert!(!v.ok, "{name}");
+        assert_eq!(v.reason, Some("source-invalid"), "{name}");
+        assert_eq!(v.details["zeroLength"]["reason"], reason, "{name}: {}", v.details);
+        assert_eq!(v.details["zeroLength"]["sampleIndexes"], json!(zero), "{name}");
+    }
+}

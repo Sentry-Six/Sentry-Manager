@@ -1,15 +1,15 @@
-# Privacy: what Sentry Six Manager collects
+# Privacy: what Sentry Manager collects
 
 [← Back to the README](../README.md)
 
 *Last updated 2 December 2026.*
 
-Sentry Six Manager runs on your own hardware. This build ships without a reporting receiver or public key. It queues and sends no feedback, support, crash, daily or heartbeat reports, including after an upgrade with sharing enabled. Settings → Help & feedback shows “Reporting isn't set up in this build.”
+Sentry Manager runs on your own hardware. This build ships without a reporting receiver or public key. It queues and sends no feedback, support, crash, daily or heartbeat reports, including after an upgrade with sharing enabled. Settings → Help & feedback shows “Reporting isn't set up in this build.”
 
 ## In short
 
 - A server operator can enable the reporting feature by supplying both `REPORTS_URL` and `REPORTS_PUBLIC_KEY` for their receiver. An admin can then opt in to sharing or approve an individual report.
-- **Without opting in**, Sentry Six Manager makes only these outside
+- **Without opting in**, Sentry Manager makes only these outside
   connections: an update check, and the map tiles your browser loads when you
   open a map. Neither one carries your footage, settings or anything about
   your cars.
@@ -25,8 +25,9 @@ These happen with sharing off. None of them send anything to the developers.
 
 | What | Where it goes | What it reveals | How to stop it |
 |---|---|---|---|
-| **Update check**, twice a day | GitHub's container registry (`ghcr.io`) | It asks which image versions exist. Like any web request, it reveals your IP address. The request names the app (`sentry-six-manager`). | Set `UPDATE_CHECK=off` |
-| **Map tiles**, when you open a map in your browser | The Sentry Six map server (`tiles.sentryusb.com`), the same one SentryUSB and Sentry Connect use | Your browser's IP address and the map area you're looking at. Your server sends nothing. | Don't open map views |
+| **Update check**, twice a day | GitHub's container registry (`ghcr.io`); if a newer build lacks stamped notes, also GitHub (`raw.githubusercontent.com`) for that build's changelog | It asks which image versions exist, and what the newer one changes. Like any web request, it reveals your IP address. The request names the app (`sentry-manager`). | Set `UPDATE_CHECK=off` |
+| **Home Assistant**, only once you set it up | Your own MQTT broker, at the address you enter | The server's and each vehicle's figures, alerts, and (unless you untick it) the car's data and location from the CAN Bridge ([Home Assistant](home-assistant.md)) | Turn it off in Settings → Home Assistant |
+| **Map tiles**, when you open a map in your browser | OpenFreeMap (`tiles.openfreemap.org`), and Google for satellite view | Your browser's IP address and the map area you're looking at. Your server sends nothing. | Don't open map views |
 | **HTTPS certificate**, only if you choose automatic HTTPS | Let's Encrypt | Your domain name | Use another TLS mode |
 
 Encoding nodes and Sentry USB talk to your server directly on your own

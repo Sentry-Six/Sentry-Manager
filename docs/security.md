@@ -11,7 +11,7 @@ HTTPS address. Manager sends no HSTS header: with its own certificate it
 would remove the browser's "continue" button on some devices, and force
 HTTPS on every other port of the NAS's address.
 
-Sentry Six Manager makes its own certificate, so browsers don't know it:
+Sentry Manager makes its own certificate, so browsers don't know it:
 
 - **Continue once per device.** The first time, each phone, tablet and
   computer shows a warning; continue past it (Chrome, Edge, Samsung
@@ -20,11 +20,11 @@ Sentry Six Manager makes its own certificate, so browsers don't know it:
   again after a while). The certificate stays the same for over two years,
   so devices are not asked again on every update.
 - **Check it is your server.** The certificate's SHA-256 fingerprint is in
-  `docker logs sentry-six-manager`, on the sign-in page and in
+  `docker logs sentry-manager`, on the sign-in page and in
   **Settings → Security**; compare it with the browser's certificate
   details. If a device that continued before warns again and you changed
   nothing, don't continue.
-- **No warning at all (optional):** install Sentry Six Manager's
+- **No warning at all (optional):** install Sentry Manager's
   certificate authority on a device. Download it in **Settings → Security**
   (or copy `data/tls/ca.crt`), compare its fingerprint with the log, and
   install it (the steps for iPhone, Android, Windows, macOS and Firefox are
@@ -35,16 +35,36 @@ Sentry Six Manager makes its own certificate, so browsers don't know it:
 
 The certificate authority can only vouch for local names (`.local`, `.lan`,
 ...), private IP addresses and names you add, so even a stolen key could not
-be used against other websites. Its key never leaves the root-only folder
-`data/tls`. Behind your own reverse proxy, set `TLS_MODE=off` and
+be used against other websites. It never covers a **public IP address**: one
+in `TLS_HOSTNAMES` is left out (the log says so) and needs your own
+certificate. Its key never leaves the root-only folder `data/tls`. Behind your own reverse proxy, set `TLS_MODE=off` and
 `TRUST_PROXY=true`, or bring your own certificate with `TLS_CERT_FILE` and
 `TLS_KEY_FILE`.
+
+**Post-quantum.** Every HTTPS connection prefers the post-quantum key
+exchange `X25519MLKEM768` (Chrome, Edge, Firefox and Safari on iOS/macOS 26
+all use it), so traffic recorded today can't be read later by a quantum
+computer. Older clients get the classic exchange. New certificate
+authorities and certificates use ECDSA P-384: Chrome and Edge plan to stop
+trusting P-256 certificate authority keys from 15 March 2027.
+
+Beside the classic one there is a post-quantum certificate authority
+(ML-DSA-65, `data/tls/pq-ca.crt`) and certificate. It is off until you turn
+it on in **Settings → Security**. Install that second certificate authority
+on your devices first, the same way as the first one. Once it's on, Chrome
+150 and newer (and Firefox once it ships ML-DSA) get the post-quantum
+certificate, and every other browser and device gets the classic one.
+While it's on, Chrome on a device without the second certificate authority
+shows the certificate warning. It isn't made with your own certificate or
+with Let's Encrypt, which has no post-quantum certificates yet.
 
 **Signing in.** The first account needs the one-time setup code. Repeated
 wrong passwords slow down further attempts, and an address that keeps
 failing is banned for a while (see [Bans](#bans-after-failed-sign-ins)). Cookies are HttpOnly,
 SameSite=Strict, Secure and `__Host-` prefixed, every change must come from
 the page itself, and every page runs under a strict Content-Security-Policy.
+Each server's cookies have a name of their own, so two Sentry Managers at one
+address (on different ports) don't sign each other out.
 
 **Your password again** is needed for changes that could hand someone your
 shares or the server: adding a vehicle or changing its footage source, the
@@ -61,11 +81,16 @@ every capability except the few the supervisor needs. A bug in the web app or
 a malicious video on a share cannot become root or read the certificate
 authority's key.
 
+**Restoring a database snapshot** never signs a device in again: one signed
+out since the snapshot was made (a lost phone) stays signed out. Accounts and
+passwords are those of the snapshot's day, so change a password again that you
+changed since.
+
 **An audit trail.** Sign-ins, password confirmations, vehicle changes,
 certificate names, permanent deletions, Clear jobs and clearing the logs
 are logged with who did them and from which address, never with a password.
 Look for `[audit]` in
-`docker logs sentry-six-manager` or in the Overview's Logs (tick
+`docker logs sentry-manager` or in the Overview's Logs (tick
 *Everything*).
 
 **Logs in the app.** The Overview's **Logs**, the last part of its Server
@@ -76,14 +101,18 @@ helper, newest first, with *Everything* for all activity, *Refresh* and a
 never moves the page or takes away text you are highlighting. They are kept
 in the data folder (`logs/manager.log`, at most about 10 MB with the
 previous file), survive restarts, and anything that looks like a password is
-masked. No shell on the server is needed. (Old links to Settings > Logs,
-`#/settings/logs`, open them there.)
+masked. No shell on the server is needed. The CAN Bridge's own lines are not
+listed there but in the Nerd panel (*CAN log*); *Download* has every line.
+(Old links to Settings > Logs, `#/settings/logs`, open them there.)
+
+Messages of the converter that can come once per clip are listed up to 20
+times in 6 hours for each kind; `docker logs` has every one of them.
 
 **Clear** starts the list afresh without deleting anything: the earlier
 lines move to `logs/archive/` in the data folder, and *Cleared logs* under
 the list downloads them again.
 
-## Opening Sentry Six Manager to the internet
+## Opening Sentry Manager to the internet
 
 The safest way to reach it from away is not to open it at all: a VPN
 (**Tailscale** or **WireGuard**, both run on TrueNAS and on the router of
@@ -97,21 +126,23 @@ is reachable from the internet. If you do open it:
    - Get a domain name that points at your home (a domain of your own, or a
      free dynamic DNS name such as DuckDNS, kept up to date by the router or
      a DDNS client when your home address changes).
-   - **Or let Sentry Six Manager get it itself:** set `TLS_ACME_DOMAIN`
+   - **Or let Sentry Manager get it itself:** set `TLS_ACME_DOMAIN`
      and map ports 80 and 443 to 9000; see
      [Let's Encrypt certificates](#lets-encrypt-certificates-built-in).
    - **A reverse proxy in front (recommended):** Caddy or Nginx Proxy Manager
      (both are TrueNAS apps) gets and renews the certificate by itself. Point
-     it at `http://<nas>:9000` and run Sentry Six Manager with
+     it at `http://<nas>:9000` and run Sentry Manager with
      `TLS_MODE=off` and `TRUST_PROXY=true`. Then forward only port **443** on
      the router to the proxy. Port 9000 stays closed to the internet (with
      `TLS_MODE=off` it speaks plain HTTP: never forward it then).
    - **Or the certificate files themselves:** certbot (or the proxy) writes
      `fullchain.pem` and `privkey.pem`; mount them read-only and set
      `TLS_CERT_FILE` and `TLS_KEY_FILE`. Then forward port 9000 (or 443 to
-     9000) straight to Sentry Six Manager. The files are read again once a
+     9000) straight to Sentry Manager. The files are read again once a
      day, so a renewal is picked up within a day (or at once by restarting
-     the container).
+     the container). Files that can't be used at the start (missing,
+     unreadable, or a key that is not its own) don't stop the server: the
+     built-in certificate is served until they can, and the log says why.
 2. **Turn on the rules in Settings → Security** (they are off until you do;
    see below): two-step sign-in for every account that signs in from
    outside, "Admin changes only from the home network" (or the stricter
@@ -149,6 +180,10 @@ address per request:
   and `X-Forwarded-Host`: believed only from a trusted proxy.
 - A proxy reached over Tailscale (`100.x.y.z`) is not on the local network:
   list it in `TRUSTED_PROXIES`.
+- `TRUSTED_PROXIES` takes addresses and ranges, no names. An entry that is
+  neither is left out, with a warning in the log and in Settings > Health;
+  when none is left, no proxy is trusted. Until it is corrected, visitors who come
+  through a local proxy that is not listed do not count as the home network.
 
 **The home network** is loopback, the private ranges `10.0.0.0/8`,
 `172.16.0.0/12` and `192.168.0.0/16`, link-local `169.254.0.0/16` and
@@ -221,13 +256,20 @@ line with what changed.
 
 ## Let's Encrypt certificates (built in)
 
-For a server at a public domain name, Sentry Six Manager can get and renew a
+For a server at a public domain name, Sentry Manager can get and renew a
 Let's Encrypt certificate by itself, inside its one container (Let's Encrypt
-is the only outside service it talks to). One line:
+is the only outside service it talks to). With `docker-compose.yml`, turn on
+its lines for ports 80 and 443 and set `TLS_ACME_DOMAIN`. Without it, one
+command:
 
 ```sh
-docker run -d --name sentry-manager --restart unless-stopped -p 80:9000 -p 443:9000 -v sentry-manager:/data -e TLS_ACME_DOMAIN=example.com ghcr.io/sentry-six/sentry-manager:latest
+docker run -d --name sentry-manager --cap-add SYS_ADMIN --cap-add DAC_READ_SEARCH --security-opt apparmor:unconfined --restart unless-stopped -p 80:9000 -p 443:9000 -v sentry-manager:/data -e TLS_ACME_DOMAIN=example.com ghcr.io/sentry-six/sentry-manager:latest
 ```
+
+The two `--cap-add` and the `--security-opt` are what mounting SMB shares
+needs (as in `docker-compose.yml`; without them every SMB vehicle says *not
+allowed to mount*). Port 10000 is where a CAN Bridge uploads; leave it out
+without one.
 
 **Before you start:**
 
@@ -323,7 +365,7 @@ This build has no reporting endpoint or public key. It queues and sends no repor
 
 
 **Settings → Help & feedback** (admins only; watch-only accounts don't see it
-and the API refuses them). This is the one place where Sentry Six Manager
+and the API refuses them). This is the one place where Sentry Manager
 sends anything to anyone other than you, and only when you say so:
 
 - **Send feedback** sends one message (with diagnostics attached if you tick

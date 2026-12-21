@@ -367,6 +367,24 @@ fn a_re_upload_gets_a_new_line_the_later_one_wins() {
 }
 
 #[test]
+fn a_clip_with_a_file_time_in_the_future_gets_its_line_once_it_settled() {
+    for (changed_ago, lines) in [(600_000.0, 1), (5_000.0, 0)] {
+        let s = setup(Setup {
+            tune: Some(Box::new(move |o: &mut Options| {
+                o.settle_ms = 60_000.0;
+                o.now = Box::new(start_now);
+                o.ctime_of = Box::new(move |_, _| start_now() - changed_ago);
+            })),
+            ..Default::default()
+        });
+        let abs = s.write(&s.clip_rel(&name(0.0, "front")), &random(1000));
+        set_mtime(&abs, start_now() + 365.0 * DAY);
+        s.run();
+        assert_eq!(s.lines().len(), lines, "changed {changed_ago} ms ago");
+    }
+}
+
+#[test]
 fn clips_sentry_usb_is_still_copying_wait_and_a_busy_clip_waits_too() {
     let s = setup(Setup::default());
     let a = name(0.0, "front");
@@ -416,6 +434,39 @@ fn our_own_in_place_conversion_never_gets_a_line_of_the_converted_bytes() {
     let got: Vec<String> = s.lines().into_iter().filter(|l| l.1 == rel2).map(|l| l.0).collect();
     assert_eq!(got, vec![sha(&orig2), sha(&orig2)], "only the original's hash, ever");
     assert_eq!(s.arrival.hashed_bytes(), 6000, "only the second original was read: never a converted file");
+}
+
+#[test]
+fn a_line_the_converter_wrote_counts_in_checksums_recorded() {
+    let s = setup(Setup::default());
+    let rel = s.clip_rel(&name(0.0, "front"));
+    let abs = s.root.join(&rel);
+    let original = random(6000);
+    s.write(&rel, &original);
+    // the converter's hook: the original's line, then the replace, then onClipConverted
+    let rec = Recorder::new(|_| true);
+    rec.record(&abs.to_string_lossy(), Some(&s.base.to_string_lossy()), &sha(&original)).unwrap();
+    s.arrival.original_recorded(&abs.to_string_lossy());
+    s.write(&rel, &random(2000));
+    s.encoded.lock().unwrap().insert(abs.to_string_lossy().into_owned());
+    s.arrival.converted(&abs.to_string_lossy());
+    s.run();
+    let v = s.view();
+    assert_eq!((n(&v, "today"), n(&v, "lines"), n(&v, "pending")), (1.0, 1.0, 0.0), "the converter's line counts");
+    assert!(n(&v, "lastAt") > start_now() - 60_000.0);
+    assert_eq!(s.arrival.hashed_bytes(), 0, "the converted bytes are never read");
+    // an output whose original got no line from the converter (a copy elsewhere) counts nothing
+    let rel2 = s.clip_rel(&name(60_000.0, "front"));
+    let abs2 = s.root.join(&rel2);
+    s.write(&rel2, &random(2000));
+    s.encoded.lock().unwrap().insert(abs2.to_string_lossy().into_owned());
+    s.arrival.converted(&abs2.to_string_lossy());
+    s.run();
+    assert_eq!(n(&s.view(), "today"), 1.0);
+    // and it survives a restart (the index keeps the kind)
+    let again = s.again(None);
+    again.kick_wait();
+    assert_eq!(n(&again.view("car1").unwrap(), "today"), 1.0);
 }
 
 #[test]

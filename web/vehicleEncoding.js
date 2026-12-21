@@ -34,6 +34,7 @@
     INVALID_CONCURRENCY: 'Clips at once: a number from 1 to 64.',
     INVALID_LANES: 'The saved devices are not valid any more: set them again in the Encoder.',
     INVALID_AUTO_WINDOW: 'The time window needs a start and an end that differ.',
+    SOURCE_READ_ONLY: 'This vehicle’s folder is read-only for this server, so its originals can’t be replaced. Give the server write access to it, or choose a separate folder.',
     SOURCE_UNAVAILABLE: 'The vehicle’s footage can’t be reached right now (is the share connected?).',
     AUTO_UNAVAILABLE: 'The Encoder is still starting. Try again in a moment.',
     CONVERTER_STARTING: 'The Encoder is still starting. Try again in a moment.',
@@ -48,7 +49,7 @@
       const reason = err.message && err.message !== err.code ? err.message.replace(/\.$/, '') : 'Check the server log for details';
       return `${ERRORS.CONVERTER_FAILED}: ${reason}. Fix the problem, then restart the container.`;
     }
-    return ERRORS[err?.code] || err?.message || 'That didn’t work.';
+    return ERRORS[err?.code] || (err?.code && err.message === err.code ? `The server couldn't complete that request. The server log has more.` : err?.message) || 'That didn’t work.';
   }
   const hour = (h) => `${String(h).padStart(2, '0')}:00`;
 
@@ -138,7 +139,30 @@
     const saved = (state?.saved || []).find((c) => c.sourceRoot === folder);
     return saved ? { config: saved, automatic: false } : null;
   }
+  /** Whether two configs convert a vehicle's clips the same way. */
+  function sameSettings(a, b) {
+    const key = (c) => {
+      // (Smallest runs on the CPU only: its devices are kept as their total)
+      const lanes = Array.isArray(c.lanes) ? c.lanes : null;
+      const atOnce = !lanes ? c.concurrency : c.profileId === 'smallest' ? lanes.reduce((n, l) => n + l.concurrency, 0) : lanes.map((l) => `${l.device} ${l.concurrency}`).sort();
+      return JSON.stringify([c.codec, c.profileId, c.bitrateKbps || 0, c.qualityLevel || '', c.keepOffTarget === true, c.keepLarger === true,
+        c.outputMode, c.destinationRoot || '', c.verifyMode || 'quick', [...(c.includedGroups || [])].sort(), c.groupOrder || DEFAULT_ORDER, atOnce]);
+    };
+    return key(a) === key(b);
+  }
+  /** Whether an interface's schedule differs from the saved one. */
+  function scheduleChanged(settings, next) {
+    const key = (s) => JSON.stringify([s.intervalMinutes || 60, s.window?.follow || '', s.window?.startHour ?? '', s.window?.endHour ?? '', Boolean(s.window) && s.holdManual === true, s.keepRunning === true]);
+    return key(settings || {}) !== key(next);
+  }
   const folderOf = (v) => v.studioRoot || v.root;
+  /** Saved settings of folders no vehicle uses: [{ config, automatic }]. */
+  function unusedFolders(state, cars) {
+    // (inside a vehicle's folder it may be its own, found at another depth while its share was away)
+    const inside = (folder) => (cars || []).some((v) => [v.root, v.studioRoot].some((r) => r && (folder === r || folder.startsWith(`${String(r).replace(/\/+$/, '')}/`))));
+    return [...(state?.settings?.configs || []).map((config) => ({ config, automatic: true })), ...(state?.saved || []).map((config) => ({ config, automatic: false }))]
+      .filter((e) => !inside(String(e.config.sourceRoot || '')));
+  }
 
   // ---------- the server ----------
 
@@ -186,6 +210,15 @@
       out = await send('setAuto', { enabled: others > 0, ...shared(state.settings, schedule), removeSource: folder });
     }
     return send('saveVehicle', { config });
+  }
+
+  /** Forget a folder's settings, its automatic conversion turned off first. */
+  async function remove({ state, folder, invoke: send = invoke }) {
+    if (savedFor(state, folder)?.automatic) {
+      const others = (state.settings.configs || []).filter((c) => c.sourceRoot !== folder).length;
+      await send('setAuto', { enabled: others > 0, ...shared(state.settings), removeSource: folder });
+    }
+    return send('forgetVehicle', { forgetSource: folder });
   }
 
   function defaults(folder, replaceOk) {
@@ -246,7 +279,8 @@
   /**
    * Draw the "Encoding per vehicle" view into `el`.
    * opts: classes (the interface's own class names), toast(text, bad),
-   * confirm(text) -> Promise<boolean>, encoderHref, edit (a vehicle id to
+   * confirm(text, { title, ok }?) -> Promise<boolean> (no title and button:
+   * it asks about replacing originals), encoderHref, edit (a vehicle id to
    * open for editing), onLoadEncoder(vehicle) (optional "Open in Encoder").
    */
   function mount(el, opts = {}) {
@@ -256,6 +290,8 @@
     const toast = opts.toast || (() => {});
     const confirmFn = opts.confirm || ((text) => Promise.resolve(window.confirm(text)));
     let state = null; let cars = []; let devices = []; let replaceOk = false;
+    // the devices answer and web/cpuLimits.js: how many CPU encodes run at once here
+    let devicesAnswer = null; let cpuLine = null;
     let editing = opts.edit || null; let dead = false; let draft = null;
     let retry, request = 0;
 
@@ -263,12 +299,14 @@
       clearTimeout(retry);
       const id = ++request;
       try {
-        const [vs, st, caps, devs] = await Promise.all([
-          vehicles(), send('getAuto'), send('getCapabilities').catch(() => ({})), send('devices').catch(() => ({}))
+        const [vs, st, caps, devs, limits] = await Promise.all([
+          vehicles(), send('getAuto'), send('getCapabilities').catch(() => ({})), send('devices').catch(() => ({})), import('/web/cpuLimits.js').catch(() => null)
         ]);
         opts.scope?.check();
         if (dead || id !== request) return;
         cars = vs; state = st; devices = devs?.devices || []; replaceOk = caps?.replacement === 'available';
+      devicesAnswer = devs && typeof devs === 'object' ? devs : null;
+      cpuLine = typeof limits?.cpuLimitLine === 'function' ? limits.cpuLimitLine : null;
         draw();
       } catch (err) {
         if (dead || id !== request) return;
@@ -291,6 +329,13 @@
       return `<section class="${k.card} ve-card" data-ve-car="${esc(v.id)}"><div class="ve-head"><h2>${esc(v.name)}</h2>${tag}</div>${body}</section>`;
     }
 
+    // settings left behind by a folder no vehicle uses (any more)
+    function unusedCard({ config, automatic }) {
+      return `<section class="${k.card} ve-card"><div class="ve-head"><h2>${esc(config.sourceRoot)}</h2><span class="ve-tag${automatic ? ' on' : ''}">${automatic ? 'Automatic on' : 'Saved · automatic off'}</span></div>
+        <p class="ve-empty">No vehicle uses this folder. ${esc(summary(config))}</p>
+        <div class="ve-actions"><button type="button" class="${k.btn}" data-ve-unused="${esc(config.sourceRoot)}">Remove</button></div></section>`;
+    }
+
     function editor(v, entry) {
       const folder = folderOf(v);
       const c = draft || (entry ? { ...entry.config } : defaults(folder, replaceOk));
@@ -300,8 +345,11 @@
       const order = Array.isArray(c.groupOrder) && c.groupOrder.length === 3 ? c.groupOrder : DEFAULT_ORDER;
       const included = new Set(c.includedGroups || []);
       const lanes = Array.isArray(c.lanes) && c.lanes.length;
-      const w = s.window;
-      const winMode = !w ? 'any' : w.follow === 'off-peak' ? 'off-peak' : 'hours';
+      // (what was typed, when the form is drawn again)
+      const sched = draft._schedule;
+      const w = sched || s.window;
+      const interval = (sched || s).intervalMinutes || 60;
+      const winMode = sched ? sched.mode : !w ? 'any' : w.follow === 'off-peak' ? 'off-peak' : 'hours';
       const hours = Array.from({ length: 24 }, (_, h) => h);
       const radio = (name, value, text, checked, extra = '') => `<label class="${k.check}"><input type="radio" name="${name}" value="${esc(value)}"${checked ? ' checked' : ''}${extra}> ${text}</label>`;
       return `<section class="${k.card} ve-card" data-ve-car="${esc(v.id)}"><div class="ve-head"><h2>${esc(v.name)}</h2><span class="ve-tag">Editing</span></div>
@@ -336,11 +384,12 @@
           <fieldset><legend>Devices</legend>
             ${lanes ? `<div data-ve-show="lanes"${sizeValue === 'smallest' ? ' hidden' : ''}><p>${esc(devicesWords(c, devices))}</p><p class="ve-hint">Which GPUs, CPU and nodes convert, and how many clips each converts at once, are set in the Encoder under Parallel conversions. Saving here keeps them.</p></div>` : ''}
             <div data-ve-show="count"${lanes && sizeValue !== 'smallest' ? ' hidden' : ''}><label class="${k.field} ve-field"><span>Clips at once</span><input class="${k.input}" type="number" name="concurrency" min="1" max="64" inputmode="numeric" value="${Number(c.concurrency) || 1}"></label><p class="ve-hint" data-ve-show="notsmallest"${sizeValue === 'smallest' ? ' hidden' : ''}>On this server’s default device. To use several GPUs or nodes, set them in the Encoder under Parallel conversions.</p></div>
+            <p class="ve-hint" data-ve-cpulimit role="status" hidden></p>
           </fieldset>
           <fieldset><legend>Automatic conversion</legend>
             <label class="${k.check}"><input type="checkbox" name="automatic"${draft._automatic ? ' checked' : ''}> Convert new clips of ${esc(v.name)} automatically</label>
             <div data-ve-show="automatic"${draft._automatic ? '' : ' hidden'} class="ve-form">
-              <label class="${k.field} ve-field"><span>How often</span><select class="${k.input}" name="intervalMinutes">${INTERVALS.map(([m, t]) => `<option value="${m}"${(s.intervalMinutes || 60) === m ? ' selected' : ''}>${t[0].toUpperCase()}${t.slice(1)}</option>`).join('')}</select></label>
+              <label class="${k.field} ve-field"><span>How often</span><select class="${k.input}" name="intervalMinutes">${INTERVALS.map(([m, t]) => `<option value="${m}"${interval === m ? ' selected' : ''}>${t[0].toUpperCase()}${t.slice(1)}</option>`).join('')}</select></label>
               <label class="${k.field} ve-field"><span>When</span><select class="${k.input}" name="window"><option value="any"${winMode === 'any' ? ' selected' : ''}>Any time</option><option value="off-peak"${winMode === 'off-peak' ? ' selected' : ''}>Only when electricity is off-peak</option><option value="hours"${winMode === 'hours' ? ' selected' : ''}>Only between set hours</option></select></label>
               <div class="ve-choices" data-ve-show="hours"${winMode === 'hours' ? '' : ' hidden'}>
                 <label class="${k.field} ve-field"><span>From</span><select class="${k.input}" name="startHour">${hours.map((h) => `<option value="${h}"${(w?.startHour ?? 1) === h ? ' selected' : ''}>${hour(h)}</option>`).join('')}</select></label>
@@ -373,6 +422,11 @@
       c._schedule = { intervalMinutes: Number(fd.get('intervalMinutes')) || 60, mode: fd.get('window') || 'any', startHour: Number(fd.get('startHour')), endHour: Number(fd.get('endHour')) };
       return c;
     }
+    // before the form is drawn again: what was typed stays
+    function keepForm(form) {
+      readForm(form);
+      draft.bitrateKbps = Math.round(Number(draft._bitrate || 8) * 1000);
+    }
 
     // the payload the converter validates (exactly its keys)
     function configOf(c, folder) {
@@ -395,7 +449,8 @@
     function draw() {
       if (dead) return;
       const intro = opts.intro === false ? '' : `<p class="${k.muted}" style="margin:0">The settings each car's automatic shrinking uses. In the Encoder, “Load these” copies them into a run you start.${opts.encoderHref ? ` <a href="${esc(opts.encoderHref)}">Open the Encoder</a>` : ''}</p>`;
-      el.innerHTML = `<div class="ve">${intro}${cars.length ? `<div class="ve-cards">${cars.map(card).join('')}</div>` : `<p class="ve-empty">Add a vehicle in Settings first.</p>`}</div>`;
+      const unused = unusedFolders(state, cars);
+      el.innerHTML = `<div class="ve">${intro}${cars.length ? `<div class="ve-cards">${cars.map(card).join('')}</div>` : `<p class="ve-empty">Add a vehicle in Settings first.</p>`}${unused.length ? `<div class="ve-cards">${unused.map(unusedCard).join('')}</div>` : ''}</div>`;
       const form = el.querySelector('[data-ve-form]');
       if (form) {
         sync(form);
@@ -420,6 +475,13 @@
       // Smallest (CPU only) is an x265 setting: H.265 only
       form.querySelectorAll('input[name="codec"][value="av1"]').forEach((x) => { x.disabled = profile === 'smallest'; });
       if (profile === 'smallest') form.querySelectorAll('input[name="codec"][value="h265"]').forEach((x) => { x.checked = true; });
+      // fewer CPU encodes at once here than set, and why
+      const note = form.querySelector('[data-ve-cpulimit]');
+      if (note) {
+        const line = cpuLine ? cpuLine(devicesAnswer, { codec: fd.get('codec') || 'h265', profileId: profile, concurrency: Number(fd.get('concurrency')) || draft?.concurrency, lanes: profile !== 'smallest' && lanes ? draft?.lanes : null }) : '';
+        note.textContent = line;
+        note.hidden = !line;
+      }
       const replace = fd.get('outputMode') === 'replace';
       show('replace', replace);
       show('separate', !replace);
@@ -474,21 +536,32 @@
       if (t.hasAttribute('data-ve-cancel')) { editing = null; draft = null; draw(); return; }
       const move = t.dataset.veUp || t.dataset.veDown;
       if (move && form) {
-        readForm(form);
+        keepForm(form);
         const order = [...(draft.groupOrder?.length === 3 ? draft.groupOrder : DEFAULT_ORDER)];
         const i = order.indexOf(move);
         const j = t.dataset.veUp ? i - 1 : i + 1;
         if (j < 0 || j > 2) return;
         [order[i], order[j]] = [order[j], order[i]];
         draft.groupOrder = order;
-        draft.bitrateKbps = Math.round(Number(draft._bitrate || 8) * 1000);
         draw();
         el.querySelector(`[data-ve-${t.dataset.veUp ? 'up' : 'down'}="${move}"]:not([disabled])`)?.focus();
         return;
       }
+      if (t.dataset.veUnused) {
+        const folder = t.dataset.veUnused;
+        if (!(await confirmFn(`Remove the encoding settings of ${folder}? New clips there are no longer converted. Its footage is not touched.`, { title: 'Remove these settings?', ok: 'Remove' }))) return;
+        t.disabled = true;
+        try {
+          state = await remove({ state, folder, invoke: send });
+          const open = el.querySelector('[data-ve-form]');
+          if (open) keepForm(open);
+          draw();
+        } catch (err) { t.disabled = false; toast(errorText(err), true); }
+        return;
+      }
       if (t.dataset.veForget) {
         const v = cars.find((x) => x.id === t.dataset.veForget);
-        if (!v || !(await confirmFn(`Forget ${v.name}’s saved encoding settings? The Encoder’s own settings are not changed.`))) return;
+        if (!v || !(await confirmFn(`Forget ${v.name}’s saved encoding settings? The Encoder’s own settings are not changed.`, { title: 'Forget these settings?', ok: 'Forget' }))) return;
         try {
           state = await send('forgetVehicle', { forgetSource: folderOf(v) });
           editing = null; draft = null; draw();
@@ -573,7 +646,40 @@
     };
   }
 
-  const api = { formFields, describe, summary, savedFor, save, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
+  /**
+   * The Encoder's remembered rows (device id → clips at once) with the number
+   * the owner set last for a node (Nodes > Benchmark, "Use N at once"; the
+   * devices answer's atOnce), each taken once per interface, so a row set by
+   * hand afterwards stays. A row that is Off stays Off; one never set takes it
+   * only with `missing`. null: nothing to change.
+   */
+  function withNodeCounts(ui, lanes, devices, { missing = false, storage } = {}) {
+    const key = `nodeCountsSeen:${ui}`;
+    const next = { ...(lanes || {}) };
+    let fresh = false;
+    let changed = false;
+    try {
+      const store = storage || globalThis.localStorage;
+      const seen = JSON.parse(store.getItem(key) || '{}') || {};
+      for (const d of devices || []) {
+        const set = d?.atOnce;
+        if (!set || !Number.isSafeInteger(set.count) || seen[d.id] === set.at) continue;
+        seen[d.id] = set.at;
+        fresh = true;
+        // (a whole node's row, saved before nodes listed their GPUs, is its default device's)
+        const node = String(d.id).split('@')[0];
+        const row = d.id in next ? d.id : d.isDefault === true && node in next ? node : null;
+        if (row ? !(next[row] > 0) : !missing || d.isDefault === false) continue;
+        if (row) delete next[row];
+        next[d.id] = set.count;
+        changed = true;
+      }
+      if (fresh) store.setItem(key, JSON.stringify(seen));
+    } catch (_) { return null; }
+    return changed ? next : null;
+  }
+
+  const api = { formFields, withNodeCounts, sizeWords, devicesWords, describe, summary, sameSettings, scheduleChanged, savedFor, unusedFolders, save, remove, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
   root.SentryVehicleEncoding = api;
   if (typeof module === 'object' && module && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

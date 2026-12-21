@@ -111,7 +111,13 @@ struct State {
     /// vehicles removed (forget) while a pass may still hold them: nothing more is noted or saved
     /// for them
     removed: HashSet<String>,
+    /// originals whose line the converter wrote before replacing them in place (resolved
+    /// path -> when): their converted output is noted 'r', a line counted as any other
+    originals: HashMap<String, f64>,
 }
+
+/// How long the converter's line for an original waits for its output to be noted.
+const ORIGINAL_KEPT_MS: f64 = 6.0 * 3_600_000.0;
 
 struct Cand {
     rel: String,
@@ -302,14 +308,25 @@ impl Arrival {
         if rel.is_empty() || rel.starts_with("..") {
             return;
         }
+        // (the converter wrote the original's line just before it replaced it: 'r' counts as a line)
+        let recorded = lock(&inner.st).originals.remove(&js::resolve(output_path)).is_some();
         let Ok(md) = std::fs::metadata(output_path) else { return };
         // (a clip kept as it was, no savings, is still the original: hashed as any other)
         let codec = (inner.o.codec_of)(Path::new(output_path)).ok().flatten();
         if !matches!(codec.as_deref(), Some("h265") | Some("av1")) {
             return;
         }
-        inner.note(&vid, &rel, id_of(&md), "c");
+        inner.note(&vid, &rel, id_of(&md), if recorded { "r" } else { "c" });
         inner.save();
+    }
+
+    /// The converter wrote this original's line on the share before replacing it in place.
+    pub fn original_recorded(&self, source: &str) {
+        let inner = &self.0;
+        let now = inner.now();
+        let mut st = lock(&inner.st);
+        st.originals.retain(|_, at| now - *at < ORIGINAL_KEPT_MS);
+        st.originals.insert(js::resolve(source), now);
     }
 
     /// view(vid): the `record` of GET /api/vehicles/:id/sentry-usb (without canBackfill):
@@ -327,7 +344,7 @@ impl Arrival {
         let (mut lines, mut today_n, mut last_at) = (0u64, 0u64, None::<f64>);
         // (a day starts on a quarter hour in every zone: one look per quarter hour, not per clip)
         let mut quarters: HashMap<i64, bool> = HashMap::new();
-        let ats: Vec<f64> = index(&mut st, &inner.files, vid).files.values().filter(|e| e.kind == "h").map(|e| e.at).collect();
+        let ats: Vec<f64> = index(&mut st, &inner.files, vid).files.values().filter(|e| e.kind == "h" || e.kind == "r").map(|e| e.at).collect();
         for at in ats {
             lines += 1;
             if at >= since {
@@ -664,9 +681,11 @@ impl Inner {
             return Outcome::Busy;
         }
         // (renamed into place just now: ctime; still being written: mtime; in
-        // whole milliseconds, as now(): a file time has a fraction of one)
+        // whole milliseconds, as now(): a file time has a fraction of one; either side of now,
+        // as a car whose clock was ahead leaves file times in the future)
         let ctime = (self.o.ctime_of)(Path::new(&c.abs), &md);
-        if self.now() - id.1.max(ctime).floor() < self.o.settle_ms {
+        let now = self.now();
+        if [id.1, ctime].iter().any(|at| (now - at.floor()).abs() < self.o.settle_ms) {
             return Outcome::Settling;
         }
         // encoded: our own conversion's output is noted by converted(); any other is not the Pi's bytes

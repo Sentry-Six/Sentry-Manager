@@ -31,7 +31,7 @@ export default {
   async mount(ctx) {
     const tab = pickSubTab('sentry-drives-tab', DRIVES_TABS.map(([k]) => k), ctx.params[0]);
     const [, label, mod] = DRIVES_TABS.find(([k]) => k === tab);
-    if (tab !== 'trips') document.title = `${label} · Drives · Sentry Six Manager`;
+    if (tab !== 'trips') document.title = `${label} · Drives · Sentry Manager`;
     ctx.body.innerHTML = `${subTabsHtml(DRIVES_TABS, tab, { href: (k) => `#/drives/${k}`, label: 'Drives sections', cls: 'seg' })}<div data-subbody></div>`;
     const ctl = await mod.mount({ ...ctx, body: ctx.body.querySelector('[data-subbody]'), params: ctx.params.slice(1) });
     return { destroy() { ctl?.destroy?.(); }, refresh: ctl?.refresh ? (t) => ctl.refresh(t) : undefined };

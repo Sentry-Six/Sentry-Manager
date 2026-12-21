@@ -142,17 +142,12 @@ fn run_auto(scenario: &Value, steps_node: &[Value]) -> Value {
         let w = world.clone();
         o.now = Arc::new(move || w.lock().unwrap().now);
         let w = world.clone();
-        o.hour_of = Arc::new(move |_t| {
-            let mut w = w.lock().unwrap();
-            w.ticks += 1;
-            w.hour
-        });
+        o.hour_of = Arc::new(move |_t| w.lock().unwrap().hour);
         let w = world.clone();
-        o.is_cheap_now = Some(Arc::new(move |_t| {
-            let mut w = w.lock().unwrap();
-            w.ticks += 1;
-            w.cheap.as_bool()
-        }));
+        o.is_cheap_now = Some(Arc::new(move |_t| w.lock().unwrap().cheap.as_bool()));
+        let w = world.clone();
+        // (asked once per tick; the clock is also read for the log's lines)
+        o.moved_folders = Some(Arc::new(move |_: &dyn Fn(&str, &str) -> bool| w.lock().unwrap().ticks += 1));
         let w = world.clone();
         o.is_busy = Arc::new(move || w.lock().unwrap().busy);
         let w = world.clone();
@@ -357,17 +352,42 @@ fn auto_scenario(dir: &Path) -> Value {
     })
 }
 
+fn without_blocked(v: &mut Value) -> bool {
+    match v {
+        Value::Object(m) => {
+            let had = m.contains_key("lastNewFiles") && m.shift_remove("blocked").is_some();
+            m.values_mut().fold(had, |a, x| without_blocked(x) || a)
+        }
+        Value::Array(a) => a.iter_mut().fold(false, |h, x| without_blocked(x) || h),
+        _ => false,
+    }
+}
+
 #[test]
 fn automatic_conversion_decides_as_node_decides() {
     let d = tempdir().unwrap();
     let (nd, rd) = (d.path().join("node"), d.path().join("rust"));
     std::fs::create_dir_all(&nd).unwrap();
     std::fs::create_dir_all(&rd).unwrap();
-    let theirs = node("auto", &auto_scenario(&nd), d.path());
+    let mut theirs = node("auto", &auto_scenario(&nd), d.path());
     if let Ok(p) = std::env::var("LEAN_PARITY_DUMP") {
         std::fs::write(p, theirs.to_string()).unwrap();
     }
+    // (a job whose vehicle was turned off goes on here; Node left it paused)
+    let n = theirs["steps"].as_array().unwrap().len();
+    theirs["steps"][n - 2]["calls"] = json!([["resume", "job-5"]]);
+    for i in [n - 2, n - 1] {
+        theirs["steps"][i]["state"]["status"]["active"]["/cars/d"]["pausedForDevices"] = json!(false);
+    }
+    let state = theirs["files"]["state.json"].as_str().unwrap().replacen("[\"job-5\",\"job-6\"]", "[\"job-6\"]", 1);
+    theirs["files"]["state.json"] = json!(state);
     let mut mine = run_auto(&auto_scenario(&rd), theirs["steps"].as_array().unwrap());
+    // (why nothing starts, status.blocked, is told by this server only)
+    let mut told = 0;
+    for s in mine["steps"].as_array_mut().unwrap() {
+        told += usize::from(without_blocked(s));
+    }
+    assert!(told > 0, "the scenario is blocked somewhere");
     // Speed-test provenance is additive and absent from the frozen Node model.
     // Keep comparing every existing field, service call and persisted file.
     for step in mine["steps"].as_array_mut().unwrap() {
@@ -401,6 +421,13 @@ fn automatic_conversion_decides_as_node_decides() {
             panic!("{e}");
         }
     }
+    // (that refused writes are told apart in an index, and H.265 clips copied, is noted by this server only)
+    for (name, text) in mine["files"].as_object_mut().unwrap() {
+        if name.starts_with("index-") {
+            *text = json!(text.as_str().unwrap().replacen("\"refusals\":2,", "", 1).replacen(",\"copies\":1", "", 1));
+        }
+}
+
     // The converter revision intentionally advances so old give-ups retry.
     // Assert the current revision, then compare every other persisted field.
     for (name,raw) in mine["files"].as_object_mut().unwrap() {

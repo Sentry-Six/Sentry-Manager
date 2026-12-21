@@ -45,13 +45,14 @@ export default {
           <div class="row-actions">
             ${n.online && !b ? `<button class="btn sm" type="button" data-bench="${esc(n.id)}" data-codec="h265"${benchRunning ? ' disabled' : ''}>${icon('gauge')}Benchmark</button>${n.encoders?.av1 ? `<button class="btn sm" type="button" data-bench="${esc(n.id)}" data-codec="av1"${benchRunning ? ' disabled' : ''}>Benchmark AV1</button>` : ''}` : ''}
             <button class="btn sm" type="button" data-rename="${esc(n.id)}">Rename</button>
+            <button class="btn sm" type="button" data-address="${esc(n.id)}">Change address</button>
             <button class="btn sm danger" type="button" data-remove="${esc(n.id)}">Remove</button>
           </div></article>`;
       };
       const pairing = worker.pairing;
       const mins = pairing ? Math.max(1, Math.round((pairing.expiresAt - Date.now()) / 60000)) : 0;
       el.innerHTML = `
-        <div class="phead"><div><h1>Nodes</h1><p class="muted small">Other servers running Sentry Six Manager encode clips for this one over pinned HTTPS. Nodes never get share passwords and never touch footage.</p></div></div>
+        <div class="phead"><div><h1>Nodes</h1><p class="muted small">Other servers running Sentry Manager encode clips for this one over pinned HTTPS. Nodes never get share passwords and never touch footage.</p></div></div>
         <div class="node-cols">
           <section aria-label="Nodes this server uses">
             <div class="section-h"><h2>Nodes this server uses</h2><span class="faint small">${plural(nodes.length, 'node')}</span></div>
@@ -137,6 +138,18 @@ export default {
           const name = await promptDialog({ title: 'Rename node', label: 'Name', value: n?.name || '', maxlength: 64, body: '<p class="faint small">Shown here and on the Encoder page. The node keeps its own name.</p>' });
           if (!name || name.trim() === n?.name) return;
           await busy(null, () => api(`/api/nodes/${encodeURIComponent(n.id)}`, { method: 'PUT', body: { name: name.trim() } }));
+          await draw();
+        });
+      });
+      el.querySelectorAll('[data-address]').forEach((b) => {
+        b.onclick = once(async () => {
+          const n = nodes.find((x) => x.id === b.dataset.address);
+          const address = (await promptDialog({ title: 'Change address', label: 'Node address', value: n?.address || '', body: '<p class="faint small">The new address of the same computer, for example after the router gave it another one. It is saved only when the paired node answers there; its name, vehicles and settings stay. This asks for your password.</p>' }))?.trim();
+          if (!address || address === n?.address) return;
+          await busy(null, async () => {
+            await api(`/api/nodes/${encodeURIComponent(n.id)}`, { method: 'PUT', body: { address } });
+            toast('Address changed.');
+          });
           await draw();
         });
       });

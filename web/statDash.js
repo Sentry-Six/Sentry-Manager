@@ -40,6 +40,7 @@
 
 import '/web/carCalc.js';
 import '/web/units.js';
+import { pedalScale } from '/web/pedalScale.js';
 
 // the one unit choice (miles: mph, °F, psi; kilometres: km/h, °C, bar), shared by every page
 const UNITS = globalThis.SentryUnits;
@@ -223,11 +224,16 @@ const fmt = (n, d = 0) => (Number.isFinite(n) ? n.toLocaleString(undefined, { mi
 const SIGNALS = new Map();
 let signalsVersion = 0; // goes up with each change of SIGNALS (the picker's options are built once per version)
 export function registerSignals(list) { for (const s of list) SIGNALS.set(s.id, s); if (list.length) signalsVersion++; }
+/** The accelerator in percent. */
+function pedalOf(r) {
+  if (r.accelerator == null) return null;
+  return r.pedal ? r.pedal(r.accelerator) : r.accelerator * (r.accelerator > 1 ? 1 : 100);
+}
 registerSignals([
   { id: 'dash.speed', label: 'Speed', group: 'Driving', kind: 'number', unit: (c) => (c.metric ? 'km/h' : 'mph'), value: (r, c) => (r.speedMps == null ? null : r.speedMps * (c.metric ? MPS_KMH : MPS_MPH)), digits: 0 },
   { id: 'dash.gear', label: 'Gear', group: 'Driving', kind: 'text', value: (r) => r.gear ?? null },
-  // (0-1 on some cars, 0-100 on others)
-  { id: 'dash.accelerator', label: 'Accelerator', group: 'Driving', kind: 'number', unit: () => '%', value: (r) => (r.accelerator == null ? null : r.accelerator * (r.accelerator > 1 ? 1 : 100)), digits: 0, bar: (r) => (r.accelerator ?? 0) * (r.accelerator > 1 ? 0.01 : 1) },
+  // (0-1 on some cars, 0-100 on others: the clip decides, web/pedalScale.js)
+  { id: 'dash.accelerator', label: 'Accelerator', group: 'Driving', kind: 'number', unit: () => '%', value: pedalOf, digits: 0, bar: (r) => (pedalOf(r) ?? 0) / 100 },
   { id: 'dash.brake', label: 'Brake', group: 'Driving', kind: 'bool', value: (r) => r.brake ?? null, icon: '●' },
   { id: 'dash.steering', label: 'Steering', group: 'Driving', kind: 'number', unit: () => '°', value: (r) => r.steering ?? null, digits: 0 },
   { id: 'dash.blinkLeft', label: 'Left blinker', group: 'Driving', kind: 'bool', value: (r) => r.blinkLeft ?? null, icon: '◀' },
@@ -930,7 +936,7 @@ function decodeRecord(bytes) {
   }
   return { gear: 'P', speedMps: 0, accelerator: 0, steering: 0, blinkLeft: false, blinkRight: false, brake: false, autopilot: '', ...out };
 }
-function decodeFrames(json) {
+function decodeFrames(json, path) {
   const out = [];
   for (const [t, data] of json?.frames || []) {
     try {
@@ -940,27 +946,34 @@ function decodeFrames(json) {
       out.push({ t: Number(t), ...decodeRecord(bytes) });
     } catch { /* a damaged record */ }
   }
+  const pedal = pedalScale(out.map((r) => r.accelerator), path);
+  for (const r of out) r.pedal = pedal;
   return out.sort((a, b) => a.t - b.t);
 }
 const cache = new Map(); // front path -> Promise<records>
+/** A clip's records. Fails when they could not be read: that is not remembered, so the next call asks again. */
 function recordsFor(path) {
   if (!cache.has(path)) {
-    cache.set(path, fetch(`/api/telemetry?path=${encodeURIComponent(path)}`, { credentials: 'same-origin' })
-      .then((r) => (r.ok ? r.json() : null)).then(decodeFrames).catch(() => []));
+    const job = fetch(`/api/telemetry?path=${encodeURIComponent(path)}`, { credentials: 'same-origin' })
+      .then((r) => { if (!r.ok) throw new Error(`telemetry: ${r.status}`); return r.json(); }).then((json) => decodeFrames(json, path));
+    job.catch(() => { if (cache.get(path) === job) cache.delete(path); });
+    cache.set(path, job);
     if (cache.size > 8) cache.delete(cache.keys().next().value);
   }
   return cache.get(path);
 }
+// A parked car records nothing: a record further away than this is not of this picture.
+const STALE_MS = 3000;
+/** The record shown at media time ms; null where the car recorded none. */
 function recordAt(recs, ms) {
   if (!recs?.length) return null;
-  if (ms <= recs[0].t) return recs[0];
   let lo = 0;
   let hi = recs.length - 1;
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
     if (recs[mid].t <= ms) lo = mid; else hi = mid - 1;
   }
-  return recs[lo];
+  return Math.abs(recs[lo].t - ms) > STALE_MS ? null : recs[lo];
 }
 /** The front camera's file for the clip the cameras show (from any camera's address). */
 function frontPathOf(videos) {
@@ -978,21 +991,78 @@ function frontPathOf(videos) {
 
 // ---- saved dashboards (per account, on the server)
 const H = { 'Content-Type': 'application/json', 'X-Requested-With': 'sentry-six-manager' };
-let saved = null; // Promise<{ boards, active }>
+let saved = null; // Promise<{ boards, active }>: the one copy this page shows and saves
+let version = 0; // the server's count of saves that `synced` is of (a page that is behind is refused)
+let synced = new Map(); // board id -> its JSON, as the server has it
+const asText = (boards) => new Map(boards.map((b) => [b.id, JSON.stringify(b)]));
+/** A saved board with only blocks and stats this page knows. */
+const cleanBoard = (x) => ({ ...DEFAULT_BOARD(), ...x, blocks: (x.blocks || []).filter((b) => Object.hasOwn(SLOTS, String(b?.type))).map((b) => ({ ...(b.type === 'list' ? { q: String(b.q || ''), changing: b.changing === true } : {}), type: b.type, signals: [...(b.signals || [])].concat(DEFAULT_SIGNAL[b.type]).slice(0, SLOTS[b.type]).map((id) => (SIGNALS.has(id) || String(id).startsWith('can.') ? id : DEFAULT_SIGNAL[b.type][0])) })) });
+function fromServer(d) {
+  const got = d?.boards?.length ? d : { boards: [DEFAULT_BOARD()], active: 'default' };
+  const state = { boards: got.boards.map(cleanBoard), active: got.active };
+  version = d?.version || 0;
+  synced = asText(state.boards);
+  return state;
+}
+/**
+ * The dashboards after another page saved some: what this page changed, made or deleted since
+ * `was` (its last copy from the server, id -> JSON) stays so, and the rest is as the server has it.
+ */
+export function mergeBoards(was, mine, theirs) {
+  const own = new Map(mine.map((b) => [b.id, b]));
+  const changed = (b) => was.get(b.id) !== JSON.stringify(b);
+  const out = theirs.filter((b) => own.has(b.id) || !was.has(b.id)).map((b) => (own.has(b.id) && changed(own.get(b.id)) ? own.get(b.id) : b));
+  out.push(...mine.filter((b) => changed(b) && !theirs.some((x) => x.id === b.id)));
+  return out.length ? out : theirs;
+}
 /** The dashboards from a /api/dashboards answer the page has already (web/viewerExtras.js asks it first, for carData). */
 export function primeBoards(d) {
-  if (!saved && d) saved = Promise.resolve(d?.boards?.length ? d : { boards: [DEFAULT_BOARD()], active: 'default' });
+  if (!saved && d) saved = Promise.resolve(fromServer(d));
 }
 function loadBoards() {
   saved ||= fetch('/api/dashboards', { credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : null)).catch(() => null)
-    .then((d) => (d?.boards?.length ? d : { boards: [DEFAULT_BOARD()], active: 'default' }));
+    .then(fromServer);
   return saved;
 }
 let saveTimer = 0;
 let saveState = null; // what the waiting save sends
-function sendBoards(state) {
-  // (keepalive: a save as the page closes still reaches the server)
-  fetch('/api/dashboards', { method: 'PUT', credentials: 'same-origin', headers: H, body: JSON.stringify(state), keepalive: true }).catch(() => {});
+// (keepalive: a save as the page closes still reaches the server)
+const put = (body) => fetch('/api/dashboards', { method: 'PUT', credentials: 'same-origin', headers: H, body: JSON.stringify(body), keepalive: true });
+let sending = 0; // saves on their way
+let again = null; // what to save once they are done
+let refused = 0; // saves in a row that were behind another page's
+const onMerged = new Set(); // (told when another page's dashboards came in)
+/** One save at a time; `now`: the page may be closing, so it does not wait for the one before it. */
+async function sendBoards(state, now = false) {
+  if (sending && !now) { again = state; return; }
+  const sent = asText(state.boards);
+  const body = { boards: state.boards, active: state.active, version: version + sending };
+  sending += 1;
+  try {
+    const r = await put(body);
+    const d = await r.json().catch(() => null);
+    if (r.ok) {
+      if ((d?.version || 0) >= version) { version = d?.version || 0; synced = sent; }
+      refused = 0;
+    } else if (r.status === 409 && d && refused < 3) {
+      // another page saved first: its dashboards come in here, this page's changes go on top
+      refused += 1;
+      const theirs = (d.boards || []).map(cleanBoard);
+      if (theirs.length) state.boards = mergeBoards(synced, state.boards, theirs);
+      if (!state.boards.some((b) => b.id === state.active)) state.active = state.boards[0].id;
+      version = d.version || 0;
+      synced = asText(theirs);
+      again = state;
+      for (const fn of [...onMerged]) fn(state);
+    } else refused = 0;
+  } catch { /* not reached: the next change saves it */ }
+  sending -= 1;
+  if (!sending && again) { const next = again; again = null; sendBoards(next); }
+}
+/** Only which dashboard is shown: the list itself is not sent (a save already waiting takes it along). */
+function saveActive(state) {
+  if (saveTimer || sending) saveBoards(state);
+  else put({ active: state.active }).catch(() => {});
 }
 function saveBoards(state) {
   saved = Promise.resolve(state);
@@ -1007,7 +1077,7 @@ function flushBoards() {
   saveTimer = 0;
   const st = saveState;
   saveState = null;
-  if (st) sendBoards(st);
+  if (st) sendBoards(st, true);
 }
 globalThis.addEventListener?.('pagehide', flushBoards);
 globalThis.document?.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'hidden') flushBoards(); });
@@ -1985,7 +2055,9 @@ export function attachStatDash({ stage, videos = () => [], main = () => null, ov
     if (path && path !== recsFor) {
       recsFor = path;
       recs = null;
-      recordsFor(path).then((r) => { if (alive && recsFor === path) { recs = r; tick(true); } });
+      recordsFor(path).then((r) => { if (alive && recsFor === path) { recs = r; tick(true); } },
+        // (not read: asked again a little later while the same clip is shown)
+        () => setTimeout(() => { if (recsFor === path && !recs) recsFor = null; }, 10_000));
     }
     shownPath = path || null;
     if (path) { loadCan(path); rawView.setPath(path); }
@@ -2111,7 +2183,8 @@ export function attachStatDash({ stage, videos = () => [], main = () => null, ov
     if (t.matches('[data-board]')) {
       board = state.boards.find((x) => x.id === t.value) || board;
       state.active = board.id;
-      change();
+      saveActive(state);
+      draw();
     } else if (t.matches('[data-placement]')) {
       if (t.value === 'float' && whereNow() !== 'float') {
         board.barHome = whereNow() === 'over' ? 'over' : 'below';
@@ -2282,13 +2355,24 @@ export function attachStatDash({ stage, videos = () => [], main = () => null, ov
 
   loadBoards().then((d) => {
     if (!alive) return;
-    state = { boards: d.boards.map((x) => ({ ...DEFAULT_BOARD(), ...x, blocks: (x.blocks || []).filter((b) => Object.hasOwn(SLOTS, String(b?.type))).map((b) => ({ ...(b.type === 'list' ? { q: String(b.q || ''), changing: b.changing === true } : {}), type: b.type, signals: [...(b.signals || [])].concat(DEFAULT_SIGNAL[b.type]).slice(0, SLOTS[b.type]).map((id) => (SIGNALS.has(id) || String(id).startsWith('can.') ? id : DEFAULT_SIGNAL[b.type][0])) })) })), active: d.active };
+    state = d;
     board = state.boards.find((x) => x.id === state.active) || state.boards[0];
     // (a board's own mph/km/h from before the one choice: kept when nothing is chosen yet)
     if (typeof board?.metric === 'boolean') UNITS.adopt(board.metric);
     draw();
     raf = requestAnimationFrame(loop);
   });
+  // another page's dashboards came in: the one shown stays, if it is still there
+  const merged = (st) => {
+    if (!alive || st !== state || !board) return;
+    const was = board;
+    board = state.boards.find((x) => x.id === was.id) || state.boards.find((x) => x.id === state.active) || state.boards[0];
+    state.active = board.id;
+    // (not while typing a List filter or moving a box of the same dashboard: the next draw shows them)
+    if (board === was && (held || drag || panel.contains(document.activeElement))) return;
+    draw();
+  };
+  onMerged.add(merged);
   // mph/km/h changed here, on another page's button or in another tab: every value and its unit with it
   const offUnits = UNITS.onChange(() => { if (alive && state) draw(); });
   return {
@@ -2301,6 +2385,7 @@ export function attachStatDash({ stage, videos = () => [], main = () => null, ov
       if (listSave) { clearTimeout(listSave); listSave = null; if (state) saveBoards(state); }
       flushBoards(); // (and any save still waiting: the page is going)
       offUnits();
+      onMerged.delete(merged);
       alive = false; cancelAnimationFrame(raf); cancelAnimationFrame(reflowRaf); pageWatch?.disconnect();
       clearTimeout(canBar.retry); clearTimeout(canAll.retry); globalThis.removeEventListener?.('resize', onResize);
       for (const type of ['transitionend', 'animationend']) document.removeEventListener?.(type, onSettle, true);

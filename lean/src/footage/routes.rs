@@ -8,10 +8,10 @@ use super::bin;
 use super::ctx::{Caller, Fail, Level, Res};
 use super::js;
 use super::mdb::DbResult;
-use super::vehicles::{describe_source, Vehicle, VehicleEvent};
+use super::vehicles::{describe_source, is_inside, real_root_quick, Vehicle, VehicleEvent};
 use crate::app::App;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -35,6 +35,26 @@ fn vehicle_or_404(app: &App, id: &str) -> Res<Vehicle> {
     app.vehicles.try_get(id)?.ok_or_else(|| Fail::new(404, "No such vehicle."))
 }
 
+/// Refused while a conversion has a clip of this vehicle in hand: its folder would be taken away
+/// (or become another share) between two steps of that clip. A paused conversion has none in hand.
+/// (Not while the share is down: nothing can be worked on there, and the conversion waiting for
+/// it may be waiting for just this change.)
+fn not_converting(app: &App, v: &Vehicle) -> Res<()> {
+    if !app.vehicles.share(&v.id).is_some_and(|s| s.is_healthy()) {
+        return Ok(());
+    }
+    let busy = app.core.busy_paths();
+    if busy.is_empty() {
+        return Ok(());
+    }
+    // (a conversion names its clips by the folder's real path)
+    let real = real_root_quick(&v.root, true);
+    if busy.iter().any(|p| is_inside(p, &v.root) || real.as_ref().is_some_and(|r| is_inside(p, r))) {
+        return Err(Fail::new(409, "A conversion is working on this vehicle's footage. Pause it first and wait until it is paused, or cancel it."));
+    }
+    Ok(())
+}
+
 macro_rules! tri {
     ($e:expr) => {
         match $e {
@@ -48,6 +68,9 @@ macro_rules! tri {
 /// 'vehicles' topic; a share that becomes healthy settles its Recycle Bin, then is scanned
 /// (the first scan after a start may resume from the catalog).
 pub fn wire(app: &Arc<App>) {
+    // (what a removed vehicle left behind, in the background)
+    let a = app.clone();
+    std::thread::spawn(move || a.forget_left_overs());
     let weak = Arc::downgrade(app);
     app.vehicles.on_event(move |e| {
         let Some(app) = weak.upgrade() else { return };
@@ -102,40 +125,76 @@ fn day_bytes(vid: &str, list: &Arc<crate::scanner::FileList>) -> Arc<Vec<(String
     days
 }
 
-/// index.js storageOf: days until full, from the free space and the footage a day lately.
+/// The footage a vehicle got a day lately, in bytes.
+fn bytes_a_day(app: &App, vid: &str) -> f64 {
+    let days = app.state_of(vid).map(|inv| day_bytes(vid, &inv.file_list));
+    rate_of(days.as_deref().map(Vec::as_slice).unwrap_or_default(), js::now())
+}
+
+/// The bytes a day of the last 14 days, from each day's (oldest first); of fewer days only when the
+/// archive itself began in them, not when the car stood for a while.
+fn rate_of(days: &[(String, u64)], now: f64) -> f64 {
+    const DAY: f64 = 86_400_000.0;
+    let since = chrono::DateTime::from_timestamp_millis((now - 14.0 * DAY) as i64).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
+    let bytes: u64 = days.iter().filter(|(d, _)| !d.is_empty() && *d >= since).map(|(_, b)| b).sum();
+    let span = match days.iter().map(|(d, _)| d).find(|d| !d.is_empty()) {
+        Some(d) if *d >= since => {
+            let t = js::day_ms(d);
+            ((now - t) / DAY).round().max(1.0).min(14.0)
+        }
+        _ => 14.0,
+    };
+    bytes as f64 / if span.is_nan() { f64::NAN } else { span }
+}
+
+/// Whether two vehicles' footage fills one disk: the same device here, or shares of one server
+/// whose size is the same and free space nearly (each is read at its own check).
+fn same_disk(a: &super::share::Share, b: &super::share::Share) -> bool {
+    let (x, y) = (a.state(), b.state());
+    if !y.healthy {
+        return false;
+    }
+    if x.dev.is_some() && x.dev == y.dev {
+        return true;
+    }
+    let server = |s: &super::share::Share| s.smb.as_ref().and_then(|s| s.get("share")).and_then(Value::as_str).and_then(|s| s.trim_start_matches('/').split('/').next()).map(str::to_lowercase);
+    let near = |p: Option<u64>, q: Option<u64>, total: u64| p.zip(q).is_some_and(|(p, q)| p.abs_diff(q) <= total / 100);
+    server(a).is_some() && server(a) == server(b) && x.total_bytes == y.total_bytes && x.total_bytes.is_some_and(|t| near(x.free_bytes, y.free_bytes, t))
+}
+
+/// index.js storageOf: days until full, from the free space and the footage a day lately, of
+/// every vehicle on the same disk (`sharedPerDay` says their sum, when others add to it).
 fn storage_of(app: &App, v: &Vehicle, policy: &Value) -> Value {
     let Some(share) = app.vehicles.share(&v.id) else { return Value::Null };
     let st = share.state();
     let (Some(free), total) = (st.free_bytes, st.total_bytes) else { return Value::Null };
-    const DAY: f64 = 86_400_000.0;
-    let now = js::now();
-    let since = chrono::DateTime::from_timestamp_millis((now - 14.0 * DAY) as i64).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
-    let mut bytes = 0u64;
-    let mut first: Option<String> = None;
-    if let Some(inv) = app.state_of(&v.id) {
-        // (each day's bytes, oldest first: the files' days from `since` on, the oldest of them first)
-        for (day, b) in day_bytes(&v.id, &inv.file_list).iter().filter(|(d, _)| !d.is_empty() && *d >= since) {
-            bytes += b;
-            if first.is_none() {
-                first = Some(day.clone());
-            }
+    let is_capped = |policy: &Value| {
+        js::truthy(policy.get("enabled"))
+            && policy.get("keepDays").and_then(Value::as_object).is_some_and(|k| k.values().all(|d| d.as_f64().is_some_and(|x| x.is_finite() && x > 0.0)))
+    };
+    let per_day = bytes_a_day(app, &v.id);
+    let mut all = per_day;
+    let mut capped = is_capped(policy);
+    for other in app.vehicles.list().iter().filter(|o| o.id != v.id) {
+        if !app.vehicles.share(&other.id).is_some_and(|s| same_disk(&share, &s)) {
+            continue;
+        }
+        let more = bytes_a_day(app, &other.id);
+        if more > 0.0 {
+            all = if all.is_nan() { more } else { all + more };
+            // (the disk fills when one of them has no limit)
+            capped = capped && super::policies::get(app, &other.id).is_ok_and(|p| is_capped(&p));
         }
     }
-    let span = match &first {
-        Some(d) => {
-            let t = js::day_ms(d);
-            ((now - t) / DAY).round().max(1.0).min(14.0)
-        }
-        None => 14.0,
-    };
-    let per_day = bytes as f64 / if span.is_nan() { f64::NAN } else { span };
-    let capped = js::truthy(policy.get("enabled"))
-        && policy.get("keepDays").and_then(Value::as_object).is_some_and(|k| k.values().all(|d| d.as_f64().is_some_and(|x| x.is_finite() && x > 0.0)));
-    json!({
+    let mut out = json!({
         "free": free, "total": total, "perDay": js::num(per_day.round()),
-        "daysLeft": if per_day > 0.0 { js::num((free as f64 / per_day).floor()) } else { Value::Null },
+        "daysLeft": if all > 0.0 { js::num((free as f64 / all).floor()) } else { Value::Null },
         "capped": capped
-    })
+    });
+    if all > 0.0 && all != per_day {
+        out["sharedPerDay"] = js::num(all.round());
+    }
+    out
 }
 
 /// index.js withCar(vehicleSummary(v)); an error when manager.db could not be read
@@ -146,6 +205,10 @@ pub fn vehicle_summary(app: &App, v: &Vehicle) -> Res<Value> {
     let st = app.state_of(&v.id);
     out.insert("inventory".into(), st.as_ref().filter(|s| s.scanned).map_or(Value::Null, |s| super::inventory::totals(&s.recordings, s.files, s.scanned_at.unwrap_or(0.0))));
     out.insert("scanning".into(), json!(st.as_ref().is_some_and(|s| s.scanning)));
+    // (the folder answers, but the last scan could not see the footage)
+    if let Some(e) = st.as_ref().filter(|s| s.unseen).and_then(|s| s.last_error.as_ref()) {
+        out.insert("scanError".into(), json!(e));
+    }
     let items = app.core.db().bin_items(Some(&v.id))?;
     out.insert("binBytes".into(), json!(items.iter().map(|i| i.bytes).sum::<u64>()));
     out.insert("binItems".into(), json!(items.len()));
@@ -308,6 +371,11 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             let before = tri!(vehicle_or_404(app, id));
             if b.get("source").is_some() {
                 tri!(who.require_confirmed());
+                // (the share is only taken away when its details really change, as update() does)
+                let next = tri!(app.vehicles.normalize(b, Some(&before.raw)));
+                if next["source"].to_string() != before.source.to_string() {
+                    tri!(not_converting(app, &before));
+                }
             }
             let v = tri!(app.vehicles.update(id, b));
             if before.source.to_string() != v.source.to_string() {
@@ -317,6 +385,10 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
                 app.core.audit(Level::Info, &format!("Vehicle \"{}\" ({}) footage source changed: {what}{pw}: {}", v.name, v.id, who.by()));
             } else if before.name != v.name || before.timezone != v.timezone {
                 app.core.audit(Level::Info, &format!("Vehicle {} renamed or time zone changed: {}", v.id, who.by()));
+            }
+            // (the support bundle learns from this line which old name to replace in the logs)
+            if before.name != v.name {
+                app.core.log("vehicles", Level::Info, &format!("Vehicle \"{}\" ({}) has a new name", before.name, v.id));
             }
             let (was, now) = (super::cars::normalize_car(before.raw.get("car")), super::cars::normalize_car(v.raw.get("car")));
             if was != now {
@@ -335,16 +407,31 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
         ("DELETE", ["vehicles", id]) => {
             tri!(who.require_confirmed());
             let v = tri!(vehicle_or_404(app, id));
+            tri!(not_converting(app, &v));
+            let beside = tri!(app.vehicles.sharing(id));
             tri!(app.vehicles.remove(id));
+            // (a vehicle on the same share took over what it protected: marked by a scan)
+            for (other, ..) in beside {
+                app.scan(&other.id, true);
+            }
+            let (name, was) = (v.name.clone(), describe_source(&v.source));
             // (the vehicle is gone either way: what else was kept of it is logged when it stays)
             if let Err(e) = super::deleted_clips::forget(app.core.db(), id) {
                 app.core.log("server", Level::Warn, &format!("Vehicle {id} removed, its list of deleted clips stays: {e}"));
             }
+            // (one left behind goes when a vehicle is added with this id)
+            if let Err(e) = super::vehicles::forget_kept(app.core.db(), id) {
+                app.core.log("server", Level::Warn, &format!("Vehicle {id} removed, its cleanup policy stays: {e}"));
+            }
+            app.footage.policy_retry.lock().unwrap().remove(*id);
             app.core.vehicle_removed(id);
             if let Err(e) = forget_sentry_usb_record(app, id) {
                 app.core.log("server", Level::Warn, &format!("Vehicle {id} removed, its Sentry USB record stays: {e}"));
             }
-            app.core.audit(Level::Info, &format!("Vehicle \"{}\" ({}) removed (its footage is untouched): {}", v.name, v.id, who.by()));
+            // (after a scan of it still running: not waited for here)
+            let a = app.clone();
+            std::thread::spawn(move || a.forget_footage(&v.id));
+            app.core.audit(Level::Info, &format!("Vehicle \"{}\" ({}) removed (its footage is untouched), {was}: {}", name, id, who.by()));
             ok(json!({ "ok": true }))
         }
         ("POST", ["vehicles", id, "reconnect"]) => {
@@ -353,6 +440,12 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
         }
         ("POST", ["vehicles", id, "scan"]) => {
             let v = tri!(vehicle_or_404(app, id));
+            // ("This drive is gone for good": a scan stops waiting for it)
+            if b.get("driveGone") == Some(&Value::Bool(true)) {
+                tri!(who.require_confirmed());
+                tri!(app.forget_gone_drives(&v.id));
+                app.core.audit(Level::Info, &format!("Vehicle \"{}\" ({}): the drive that is not mounted was said to be gone for good: {}", v.name, v.id, who.by()));
+            }
             let job = tri!(app.core.job_start("scan", Some(&v.id), &format!("Refresh inventory of {}", v.name)).map_err(Fail::internal));
             let a = app.clone();
             std::thread::spawn(move || {
@@ -369,9 +462,14 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             let v = tri!(vehicle_or_404(app, id));
             let on = b.get("protected") != Some(&Value::Bool(false));
             let st = app.state_of(&v.id);
+            let asked = b.get("ids").and_then(Value::as_array).map_or(0, Vec::len);
             let recs: Vec<_> = b.get("ids").and_then(Value::as_array).cloned().unwrap_or_default().iter()
                 .filter_map(|x| x.as_str().and_then(|rid| st.as_ref()?.recordings.iter().find(|r| r.id == rid).cloned()))
                 .collect();
+            // (a recording's id changes when its first clip does: never "protected" for none of them)
+            if asked > 0 && recs.is_empty() {
+                return fail(Fail::new(409, "These recordings changed since the page was loaded. Refresh and try again."));
+            }
             let rels: Vec<String> = recs.iter().flat_map(|r| r.files().map(|(f, _)| f.to_string())).collect();
             if on {
                 // (protected by hand now: removing a star no longer unprotects these; noted
@@ -382,7 +480,11 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             tri!(bin::set_protected(app, &v.id, &rels, on));
             app.rebuild(&v.id, None);
             app.core.announce("inventory");
-            ok(json!({ "ok": true, "count": recs.len() }))
+            let mut out = json!({ "ok": true, "count": recs.len() });
+            if asked > recs.len() {
+                out["missing"] = json!(asked - recs.len());
+            }
+            ok(out)
         }
         ("POST", ["vehicles", id, "trash"]) => {
             tri!(vehicle_or_404(app, id));
@@ -447,6 +549,13 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             }
             tri!(who.require_confirmed());
             let label = tri!(app.core.db().bin_item(item)).map(|i| i.label).filter(|l| !l.is_empty()).unwrap_or_else(|| item.to_string());
+            // ("Remove from the list": only a row whose files are not in this Recycle Bin; nothing is deleted)
+            if js::truthy(b.get("listOnly")) {
+                tri!(bin::take_off_list(app, item));
+                app.core.audit(Level::Info, &format!("Taken off the Recycle Bin's list, its files not being there: {label}: {}", who.by()));
+                app.core.announce("bin");
+                return ok(json!({ "bytes": 0 }));
+            }
             let out = tri!(bin::delete_receipt(app, item));
             app.core.audit(Level::Info, &format!("Deleted forever from the Recycle Bin: {label} ({}), {} file(s) verified by metadata, {} by SHA-256: {}", bin::format_bytes(js::number(out.get("bytes"))), out["verification"]["metadata"], out["verification"]["sha256"], who.by()));
             app.core.announce("bin");
@@ -460,6 +569,10 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             let v = tri!(vehicle_or_404(app, id));
             let policy = tri!(super::policies::set(app, who, &v.id, b));
             ok(json!({ "policy": policy, "preview": tri!(super::policies::preview(app, &v.id)) }))
+        }
+        ("POST", ["vehicles", id, "policy", "preview"]) => {
+            let v = tri!(vehicle_or_404(app, id));
+            ok(tri!(super::policies::preview_unsaved(app, &v.id, b)))
         }
         ("POST", ["vehicles", id, "policy", "run"]) => {
             let v = tri!(vehicle_or_404(app, id));
@@ -499,6 +612,14 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
 
 /// "Delete this day" / "Delete through this date": the day's recordings (or that day's and
 /// every older one's) go to the Recycle Bin, protected ones stay; preview only counts them.
+/// A recording that runs past midnight into a day not asked for stays too (cleanup policies age
+/// it by its last day as well): how many is told as `continuing`, when there are any. So does one
+/// "through" takes only by a name from before the car set its clock, when it came after the day
+/// asked for: told as `arrivedLater`.
+/// `crossing` asks about the drives that run past midnight into or out of the days asked for: a
+/// preview then counts their clips of those days, and a move takes those clips too ("only": nothing
+/// else); the rest of such a drive stays, as a drive of its own. Those of `continuing` that are not
+/// among these drives (an event's folder) are its `staying`, when there are any.
 fn trash_days(app: &Arc<App>, who: &Caller, id: &str, b: &Value) -> Option<Res<Reply>> {
     let v = tri!(vehicle_or_404(app, id));
     let day = if js::truthy(b.get("day")) { js::string(&b["day"]) } else { String::new() };
@@ -509,11 +630,39 @@ fn trash_days(app: &Arc<App>, who: &Caller, id: &str, b: &Value) -> Option<Res<R
     let category = b.get("category").filter(|c| js::truthy(Some(c)) && c.as_str() != Some("all"));
     let st = app.state_of(&v.id);
     let list: Vec<_> = st.as_ref().map(|s| s.recordings.iter().filter(|r| category.map_or(true, |c| c.as_str() == Some(r.category))).filter(|r| if through { r.day <= day } else { r.day == day }).cloned().collect()).unwrap_or_default();
-    let movable: Vec<_> = list.iter().filter(|r| !r.protected).cloned().collect();
+    let (movable, continuing): (Vec<_>, Vec<_>) = list.iter().filter(|r| !r.protected).cloned().partition(|r| r.last_day <= day);
+    let by_arrival = through && day.as_str() >= super::inventory::FIRST_DAY;
+    let (later, movable): (Vec<_>, Vec<_>) = movable.into_iter().partition(|r| by_arrival && super::policies::arrived_stamp(r, &v.timezone).is_some_and(|at| at[..10] > *day));
+    let crossing = js::truthy(b.get("crossing"));
+    let only_crossing = b.get("crossing").and_then(Value::as_str) == Some("only");
+    let protected = list.len() - movable.len() - continuing.len() - later.len();
+    let movable = if only_crossing { Vec::new() } else { movable };
+    // (never an event's folder, which is one whole, nor a drive dated before the car set its clock)
+    let parts: HashMap<String, HashSet<String>> = st
+        .as_ref()
+        .filter(|_| crossing)
+        .map(|s| s.recordings.iter())
+        .into_iter()
+        .flatten()
+        .filter(|r| !r.protected && r.event_id.is_none() && category.map_or(true, |c| c.as_str() == Some(r.category)))
+        .filter(|r| r.day != r.last_day && r.day <= day && if through { r.last_day > day } else { r.last_day >= day })
+        .filter(|r| !(by_arrival && r.named_before_tesla()))
+        .filter_map(|r| {
+            let of_day = |f: &str| super::ts_from(super::inventory::basename(f)).is_some_and(|s| if through { s[..10] <= *day } else { s[..10] == *day });
+            let part: HashSet<String> = r.files().map(|(f, _)| f).filter(|f| of_day(f)).map(String::from).collect();
+            (!part.is_empty()).then(|| (r.id.clone(), part))
+        })
+        .collect();
     let mut summary = Map::new();
     summary.insert("recordings".into(), json!(movable.len()));
     summary.insert("bytes".into(), json!(movable.iter().map(|r| r.bytes).sum::<u64>()));
-    summary.insert("protected".into(), json!(list.len() - movable.len()));
+    summary.insert("protected".into(), json!(protected));
+    if !continuing.is_empty() {
+        summary.insert("continuing".into(), json!(continuing.len()));
+    }
+    if !later.is_empty() {
+        summary.insert("arrivedLater".into(), json!(later.len()));
+    }
     summary.insert("days".into(), json!(movable.iter().map(|r| r.day.as_str()).collect::<std::collections::HashSet<_>>().len()));
     summary.insert("oldest".into(), if movable.is_empty() { Value::Null } else { json!(movable.iter().map(|r| r.day.as_str()).fold(day.as_str(), |a, x| if x < a { x } else { a })) });
     let until = through.then(|| {
@@ -521,7 +670,26 @@ fn trash_days(app: &Arc<App>, who: &Caller, id: &str, b: &Value) -> Option<Res<R
         super::tz::zoned_to_utc(n[0] as i32, n[1] as u32, n[2] as u32, 23, 59, 59, &v.timezone) + 1000.0
     });
     let rels: Vec<String> = movable.iter().flat_map(|r| r.files().map(|(f, _)| f.to_string())).collect();
-    if b.get("preview") == Some(&Value::Bool(true)) || movable.is_empty() {
+    if !parts.is_empty() {
+        let stamps: HashSet<&str> = parts.values().flatten().filter_map(|f| super::ts_from(super::inventory::basename(f))).collect();
+        let part_bytes = |r: &super::inventory::Recording| parts.get(&r.id).map_or(0, |part| r.files().filter(|(f, _)| part.contains(*f)).map(|(_, size)| size).sum::<u64>());
+        let bytes: u64 = st.as_ref().map_or(0, |s| s.recordings.iter().map(part_bytes).sum());
+        // (a clip is a minute)
+        let mut c = json!({ "recordings": parts.len(), "minutes": stamps.len(), "bytes": bytes });
+        let staying = continuing.iter().filter(|r| !parts.contains_key(&r.id)).count();
+        if staying > 0 {
+            c["staying"] = json!(staying);
+        }
+        // the CAN logs that would go with everything, these clips included
+        if b.get("preview") == Some(&Value::Bool(true)) {
+            let all: Vec<String> = rels.iter().chain(parts.values().flatten()).cloned().collect();
+            if let Some(can) = tri!(app.core.can_with(&v.id, &all, until)) {
+                c["can"] = can;
+            }
+        }
+        summary.insert("crossing".into(), c);
+    }
+    if b.get("preview") == Some(&Value::Bool(true)) || (movable.is_empty() && parts.is_empty()) {
         let can = if movable.is_empty() { Value::Null } else { tri!(app.core.can_with(&v.id, &rels, until)).unwrap_or(Value::Null) };
         summary.insert("can".into(), can);
         summary.insert("started".into(), json!(false));
@@ -530,8 +698,9 @@ fn trash_days(app: &Arc<App>, who: &Caller, id: &str, b: &Value) -> Option<Res<R
     // (what would refuse the move is answered now: once started, Activity shows the rest)
     tri!(bin::ready(app, &v.id));
     let with_can = b.get("withCan") == Some(&Value::Bool(true));
-    let ids: Vec<String> = list.iter().map(|r| r.id.clone()).collect();
-    let files: HashMap<String, Vec<String>> = movable.iter().map(|r| (r.id.clone(), r.files().map(|(f, _)| f.to_string()).collect())).collect();
+    let ids: Vec<String> = movable.iter().map(|r| r.id.clone()).chain(parts.keys().cloned()).collect();
+    let mut files: HashMap<String, Vec<String>> = movable.iter().map(|r| (r.id.clone(), r.files().map(|(f, _)| f.to_string()).collect())).collect();
+    files.extend(parts.iter().map(|(id, part)| (id.clone(), part.iter().cloned().collect())));
     let a = app.clone();
     let by = who.by();
     let execute = move || -> Res<Value> {
@@ -551,8 +720,15 @@ fn trash_days(app: &Arc<App>, who: &Caller, id: &str, b: &Value) -> Option<Res<R
             can_result = r.clone();
             r
         };
-        let result = bin::trash_then(&a, &v.id, &ids, "manual", after);
+        let result = bin::trash_parts(&a, &v.id, &ids, &parts, "manual", after);
         if can_result.is_some() { a.core.announce("can"); }
+        if let Err(e) = &result {
+                if e.status != 500 {
+                    if let Ok(job) = a.core.job_start("trash", Some(&v.id), &format!("Move {} recording(s) to the Recycle Bin", ids.len())) {
+                        a.core.job_finish(job, "failed", &e.message, None);
+                    }
+                }
+        }
         a.core.announce("inventory");
         a.core.announce("bin");
         let mut out = result?.json();
@@ -566,4 +742,228 @@ fn trash_days(app: &Arc<App>, who: &Caller, id: &str, b: &Value) -> Option<Res<R
     });
     summary.insert("started".into(), json!(true));
     ok(Value::Object(summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::footage::ctx::{Ctx, LocalCore};
+    use crate::footage::mdb::ManagerDb;
+    use crate::footage::vehicles::{Options, Vehicles};
+    use std::sync::Mutex;
+
+    /// The stand-in core with clips a conversion has in hand.
+    struct Converting(LocalCore, Mutex<HashSet<PathBuf>>);
+
+    impl Ctx for Converting {
+        fn db(&self) -> &ManagerDb {
+            self.0.db()
+        }
+        fn data_dir(&self) -> PathBuf {
+            self.0.data_dir()
+        }
+        fn announce(&self, topic: &str) {
+            self.0.announce(topic)
+        }
+        fn audit(&self, level: Level, line: &str) {
+            self.0.audit(level, line)
+        }
+        fn log(&self, scope: &str, level: Level, line: &str) {
+            self.0.log(scope, level, line)
+        }
+        fn job_start(&self, typ: &str, vid: Option<&str>, title: &str) -> Result<i64, String> {
+            self.0.job_start(typ, vid, title)
+        }
+        fn job_finish(&self, id: i64, status: &str, detail: &str, result: Option<Value>) {
+            self.0.job_finish(id, status, detail, result)
+        }
+        fn busy_paths(&self) -> HashSet<PathBuf> {
+            self.1.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn the_daily_rate_is_of_14_days_unless_the_archive_is_newer() {
+        let now = js::day_ms("2026-12-18") + 18.0 * 3_600_000.0;
+        let days = |list: &[(&str, u64)]| list.iter().map(|(d, b)| (d.to_string(), *b)).collect::<Vec<_>>();
+        assert_eq!(rate_of(&days(&[("2026-10-19", 500), ("2026-12-18", 1400)]), now), 100.0, "the car stood for weeks");
+        assert_eq!(rate_of(&days(&[("2026-12-18", 1400)]), now), 1400.0, "a new archive");
+        assert_eq!(rate_of(&days(&[("2026-12-14", 400), ("2026-12-18", 400)]), now), 160.0);
+        assert_eq!(rate_of(&days(&[("2026-10-19", 500)]), now), 0.0);
+        assert_eq!(rate_of(&[], now), 0.0);
+    }
+
+    #[test]
+    fn delete_through_a_date_keeps_what_came_after_it_under_a_name_from_before_the_clock_was_set() {
+        let f = crate::footage::testing::on_core("routes-unset-clock");
+        let clips = f.dir.join("footage/car/TeslaCam/RecentClips");
+        std::fs::create_dir_all(&clips).unwrap();
+        for n in ["1970-01-01_00-03-00", "2020-01-01_08-00-00"] {
+            std::fs::write(clips.join(format!("{n}-front.mp4")), b"clip").unwrap();
+        }
+        // (dated 1970 here too: every look at it goes by when it came)
+        f.app.scan_now("car", false).unwrap();
+        let who = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        let preview = |day: &str, through: bool| match handle(&f.app, &who, "POST", &["vehicles", "car", "trash-days"], &HashMap::new(), Some(&json!({ "day": day, "through": through, "preview": true }))).unwrap().unwrap() {
+            Reply::Json(v) => (v["recordings"].as_u64().unwrap(), v["oldest"].clone(), v["protected"].clone(), v.get("arrivedLater").cloned()),
+            _ => panic!("not JSON"),
+        };
+        assert_eq!(preview("2021-01-01", true), (1, json!("2020-01-01"), json!(0), Some(json!(1))));
+        assert_eq!(preview("2099-01-01", true), (2, json!("1970-01-01"), json!(0), None));
+        assert_eq!(preview("1970-01-01", false), (1, json!("1970-01-01"), json!(0), None), "asked for by its name");
+        assert_eq!(preview("1970-01-02", true).0, 1);
+    }
+
+    #[test]
+    fn the_minutes_of_a_day_in_a_drive_past_midnight_go_only_when_asked_for() {
+        let f = crate::footage::testing::on_core("routes-midnight");
+        let clips = f.dir.join("footage/car/TeslaCam/RecentClips");
+        std::fs::create_dir_all(&clips).unwrap();
+        let at = |n: &str| clips.join(format!("{n}-front.mp4"));
+        // a drive from the evening of the 1st into the 2nd, and one later on the 2nd
+        let all = ["2026-06-01_23-58-00", "2026-06-01_23-59-00", "2026-06-02_00-00-00", "2026-06-02_00-01-00", "2026-06-02_00-02-00", "2026-06-02_08-00-00"];
+        for n in all {
+            std::fs::write(at(n), b"clip").unwrap();
+        }
+        f.app.scan_now("car", false).unwrap();
+        assert_eq!(crate::footage::inventory::footage_days(&f.app.state_of("car").unwrap().recordings), ["2026-06-01", "2026-06-02"]);
+        let who = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        let ask = |body: Value| match handle(&f.app, &who, "POST", &["vehicles", "car", "trash-days"], &HashMap::new(), Some(&body)).unwrap().unwrap() {
+            Reply::Json(v) => v,
+            _ => panic!("not JSON"),
+        };
+        let wait = |gone: &str| {
+            for _ in 0..400 {
+                if !at(gone).exists() && f.app.state_of("car").unwrap().recordings.iter().all(|r| r.files().all(|(x, _)| !x.contains(gone))) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            panic!("{gone} did not move");
+        };
+        // not told of unless asked
+        assert_eq!(ask(json!({ "day": "2026-06-02", "preview": true })).get("crossing"), None);
+        let p = ask(json!({ "day": "2026-06-02", "preview": true, "crossing": true }));
+        assert_eq!((&p["recordings"], &p["crossing"]), (&json!(1), &json!({ "recordings": 1, "minutes": 3, "bytes": 12 })));
+        // deleted through the 1st: its evening only
+        assert_eq!(ask(json!({ "day": "2026-06-01", "through": true, "preview": true, "crossing": true }))["crossing"]["minutes"], 2);
+        // protected: not a minute of it
+        let drive = f.app.state_of("car").unwrap().recordings.iter().find(|r| r.day == "2026-06-01").unwrap().clone();
+        let rels: Vec<String> = drive.files().map(|(x, _)| x.to_string()).collect();
+        bin::set_protected(&f.app, "car", &rels, true).unwrap();
+        f.app.rebuild("car", None);
+        assert_eq!(ask(json!({ "day": "2026-06-02", "preview": true, "crossing": true })).get("crossing"), None);
+        bin::set_protected(&f.app, "car", &rels, false).unwrap();
+        f.app.rebuild("car", None);
+        // asked for those minutes only: the day's other drive is left, and not called protected
+        let p = ask(json!({ "day": "2026-06-02", "preview": true, "crossing": "only" }));
+        assert_eq!((&p["recordings"], &p["protected"]), (&json!(0), &json!(0)));
+        // without the owner's word the drive stays whole
+        assert_eq!(ask(json!({ "day": "2026-06-02" }))["started"], true);
+        wait("2026-06-02_08-00-00");
+        assert!(all[..5].iter().all(|n| at(n).exists()));
+        // with it, only the minutes of that day go
+        let out = ask(json!({ "day": "2026-06-02", "crossing": "only" }));
+        assert_eq!((&out["started"], &out["recordings"]), (&json!(true), &json!(0)));
+        for n in &all[2..5] {
+            wait(n);
+        }
+        assert!(at(all[0]).exists() && at(all[1]).exists(), "never the evening before");
+        let left = f.app.state_of("car").unwrap().recordings.clone();
+        assert_eq!(left.iter().map(|r| (r.day.as_str(), r.last_day.as_str(), r.clip_count)).collect::<Vec<_>>(), [("2026-06-01", "2026-06-01", 2)]);
+        let item = f.app.core.db().bin_items(Some("car")).unwrap().into_iter().find(|i| i.files.len() == 3).unwrap();
+        assert_eq!(item.start_at.as_deref(), Some("2026-06-02 00:00:00"));
+        bin::restore(&f.app, &item.id).unwrap();
+        assert!(all[..5].iter().all(|n| at(n).exists()));
+    }
+
+    #[test]
+    fn an_event_past_midnight_is_told_to_stay_beside_the_minutes_of_a_drive() {
+        let f = crate::footage::testing::on_core("routes-midnight-event");
+        let cam = f.dir.join("footage/car/TeslaCam");
+        for rel in [
+            "RecentClips/2026-06-01_23-59-00-front.mp4",
+            "RecentClips/2026-06-02_00-00-00-front.mp4",
+            "SentryClips/2026-06-02_00-04-00/2026-06-01_23-55-00-front.mp4",
+            "SentryClips/2026-06-02_00-04-00/2026-06-02_00-04-00-front.mp4",
+        ] {
+            std::fs::create_dir_all(cam.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(cam.join(rel), b"clip").unwrap();
+        }
+        f.app.scan_now("car", false).unwrap();
+        let who = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        let p = match handle(&f.app, &who, "POST", &["vehicles", "car", "trash-days"], &HashMap::new(), Some(&json!({ "day": "2026-06-01", "preview": true, "crossing": true }))).unwrap().unwrap() {
+            Reply::Json(v) => v,
+            _ => panic!("not JSON"),
+        };
+        assert_eq!((&p["continuing"], &p["crossing"]), (&json!(2), &json!({ "recordings": 1, "minutes": 1, "bytes": 4, "staying": 1 })));
+    }
+
+    #[test]
+    fn the_log_names_what_a_renamed_and_a_removed_vehicle_was_for_the_support_bundle() {
+        let f = crate::footage::testing::on_core("routes-former");
+        let who = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        let call = |method: &str, body: Value| handle(&f.app, &who, method, &["vehicles", "car"], &HashMap::new(), Some(&body)).unwrap().map(|_| ()).unwrap();
+        call("PUT", json!({ "name": "Van" }));
+        assert_eq!(f.logged("Vehicle \"Car\" (car) has a new name"), 1);
+        call("DELETE", json!(null));
+        assert_eq!(f.logged("Vehicle \"Van\" (car) removed (its footage is untouched), folder /"), 1);
+    }
+
+    #[test]
+    fn a_policy_is_previewed_without_being_saved() {
+        let f = crate::footage::testing::on_core("routes-preview");
+        let who = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: false };
+        let call = |id: &str, body: Value| handle(&f.app, &who, "POST", &["vehicles", id, "policy", "preview"], &HashMap::new(), Some(&body)).unwrap().map(|r| match r {
+            Reply::Json(v) => v,
+            _ => panic!("not JSON"),
+        });
+        let out = call("car", json!({ "enabled": true, "keepDays": { "Recent": "10" } })).unwrap();
+        assert_eq!((&out["policy"]["keepDays"]["Recent"], &out["preview"]["known"]), (&json!(10), &json!(false)));
+        assert_eq!(f.kept("policy:car"), None);
+        assert_eq!(call("nope", json!({})).map(|_| ()).unwrap_err().status, 404);
+    }
+
+    #[test]
+    fn a_vehicle_a_conversion_works_on_keeps_its_source_until_it_is_paused() {
+        let dir = std::env::temp_dir().join(format!("lean-routes-busy-{}-{}", std::process::id(), crate::footage::random_hex(3)));
+        let (footage, data) = (dir.join("footage"), dir.join("data"));
+        for d in [footage.join("car"), footage.join("other"), data.clone()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(dir.join("mountinfo"), "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+        let core = Arc::new(Converting(LocalCore::memory(), Mutex::new(HashSet::new())));
+        let vehicles = Vehicles::new(core.clone(), Options { footage_root: footage.clone(), folder_roots: vec![footage.clone()], protected_dirs: vec![data.clone()], mountinfo: dir.join("mountinfo"), default_tz: None });
+        let catalog = crate::catalog::Catalog::open(&data.join("lean-catalog.sqlite")).unwrap();
+        let app = App::new(vehicles, core.clone(), catalog, dir.clone(), crate::thumbnails::Thumbnails::new(data.join("thumbnails"), "ffmpeg".into(), 1));
+        let source = |name: &str| json!({ "type": "path", "path": footage.join(name).to_string_lossy() });
+        app.vehicles.add(&json!({ "id": "car", "name": "Car", "source": source("car") })).unwrap();
+        let healthy = || {
+            for _ in 0..200 {
+                if app.vehicles.share("car").is_some_and(|s| s.is_healthy()) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            panic!("not healthy");
+        };
+        healthy();
+        let who = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        let call = |method: &str, body: Value| handle(&app, &who, method, &["vehicles", "car"], &HashMap::new(), Some(&body)).unwrap().map(|_| ()).map_err(|e| e.status);
+        core.1.lock().unwrap().insert(footage.join("car/TeslaCam/RecentClips/2020-01-01_08-00-00-front.mp4"));
+        assert_eq!(call("PUT", json!({ "source": source("other") })), Err(409));
+        assert_eq!(call("DELETE", json!(null)), Err(409));
+        assert_eq!(app.vehicles.get("car").unwrap().root, footage.join("car"), "nothing changed");
+        // its name, or the same source sent again, changes nothing the conversion needs
+        assert_eq!(call("PUT", json!({ "name": "Car 2", "source": source("car") })), Ok(()));
+        // paused: no clip in hand
+        core.1.lock().unwrap().clear();
+        assert_eq!(call("PUT", json!({ "source": source("other") })), Ok(()));
+        healthy();
+        // a clip in hand on another vehicle's footage
+        core.1.lock().unwrap().insert(footage.join("car/TeslaCam/RecentClips/2020-01-01_08-00-00-front.mp4"));
+        assert_eq!(call("DELETE", json!(null)), Ok(()));
+        app.vehicles.stop_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

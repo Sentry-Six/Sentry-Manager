@@ -68,6 +68,17 @@ export function parseClipFilename(name) {
     return parseDashcamFilename(name);
 }
 
+/**
+ * The order clips were recorded in. The night the clocks go back an hour's names come twice:
+ * the clips from after the change (clockBack, told by the server from the files' own times)
+ * follow all of that day's from before it.
+ */
+export function inRecordedOrder(a, b) {
+    const [x, y] = [a, b].map(g => g.timestampKey || '');
+    if (Boolean(a.clockBack) !== Boolean(b.clockBack) && x.slice(0, 10) === y.slice(0, 10)) return a.clockBack ? 1 : -1;
+    return x.localeCompare(y);
+}
+
 export function normalizeCamera(cameraRaw) {
     const c = (cameraRaw || '').toLowerCase();
     if (c === 'front') return 'front';
@@ -147,7 +158,7 @@ export async function buildTeslaCamIndex(files, directoryName = null, onProgress
             eventId = rest[0];
         }
 
-        const groupId = `${tag}/${eventId ? eventId + '/' : ''}${parsed.timestampKey}`;
+        const groupId = `${tag}/${eventId ? eventId + '/' : ''}${parsed.timestampKey}${file.clockBack ? '~2' : ''}`;
         if (!groups.has(groupId)) {
             groups.set(groupId, {
                 id: groupId,
@@ -155,6 +166,7 @@ export async function buildTeslaCamIndex(files, directoryName = null, onProgress
                 tag,
                 eventId,
                 timestampKey: parsed.timestampKey,
+                ...(file.clockBack ? { clockBack: true } : {}),
                 filesByCamera: new Map(),
                 bestRelPathHint: relPath,
                 eventMeta: null,
@@ -201,7 +213,7 @@ export async function buildTeslaCamIndex(files, directoryName = null, onProgress
     }
 
     const arr = Array.from(groups.values());
-    arr.sort((a, b) => (b.timestampKey || '').localeCompare(a.timestampKey || ''));
+    arr.sort((a, b) => inRecordedOrder(b, a));
     return {
         groups: arr,
         inferredRoot,

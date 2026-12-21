@@ -121,7 +121,13 @@ impl AppState {
         let audit = logger.scope("audit");
         // (unreadable security settings stop the start: the defaults would lift bans and rules)
         let access = Access::new(db.clone(), Some(audit.clone()))?;
-        let proxy = Proxy { trust_proxy: config.trust_proxy, trusted: proxy_matcher(config.trusted_proxies.as_deref())? };
+        let (trusted, left_out) = proxy_matcher(config.trusted_proxies.as_deref());
+        let proxy = Proxy { trust_proxy: config.trust_proxy, trusted, left_out: !left_out.is_empty() };
+        if config.trust_proxy {
+            for line in left_out {
+                log.warn(line);
+            }
+        }
         // the support chat is gone; its ticket is not kept
         match db.get("supportTicket") {
             Ok(Some(v)) if !v.is_null() => {
@@ -137,7 +143,10 @@ impl AppState {
         } else if config.supervised && config.sentry_tls_dir.is_some() {
             Some(TlsSource::Supervised(super::tls::Supervised::new(config.sentry_tls_dir.clone().unwrap())))
         } else {
-            let hostnames = super::tls::parse_hostnames(&config.tls_hostnames).map_err(|e| e.message)?;
+            let (hostnames, left_out) = super::tls::usable_hostnames(&config.tls_hostnames, config.tls_cert_file.is_some() && config.tls_key_file.is_some());
+            for line in left_out {
+                logger.scope("tls").warn(line);
+            }
             let acme = match super::acme::config_from_env(&config.env) {
                 Ok(a) => a,
                 Err(e) => {

@@ -9,6 +9,22 @@ Each vehicle has one footage source:
 - a **folder** you mount into the container yourself, below `/footage` (for
   example `- /volume1/TeslaCam:/footage/car`).
 
+Two vehicles can't use the same folder or share, or one inside the other: each
+would count the other's footage and clean it up by its own policy. If two of
+yours already do (older versions let you add a share twice), what is protected
+in one is kept in both. Remove one of them: its footage is not touched, and
+what it protected stays protected in the other.
+
+Add a share again after you removed its vehicle, also under another name or the
+address of the same NAS, and the recordings protected before are protected
+again.
+
+You can point a vehicle one folder higher or lower (for example from
+`//nas/cam` to `//nas/cam/TeslaCam`): its protected recordings stay protected.
+So does a protected Sentry or Saved event whose folder you rename on the NAS,
+as long as the name still begins with its date and time
+(`2026-11-03_10-12-40 parking lot hit`).
+
 Shares are protected against anyone on your network, with no settings that
 can weaken it:
 
@@ -49,7 +65,7 @@ real car (only a Model Y so far), are in
 
 ## Footage on the same machine
 
-If the footage is on the server that runs Sentry Six Manager, no SMB share
+If the footage is on the server that runs Sentry Manager, no SMB share
 is needed: mount the folder into the container and add it as a **folder**
 vehicle. The Viewer, Footage, the Encoder (replacing originals included),
 the Recycle Bin and policies work the same as with a share.

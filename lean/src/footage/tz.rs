@@ -63,11 +63,27 @@ pub fn parts(ms: f64, z: Zone) -> (i32, u32, u32, u32, u32, u32) {
     }
 }
 
+/// Seconds east of UTC at a moment in the zone.
+pub fn offset_secs(ms: i64, z: Zone) -> i64 {
+    let t = Utc.timestamp_millis_opt(ms).single().unwrap_or_default();
+    match z {
+        Zone::Named(tz) => t.with_timezone(&tz).offset().fix().local_minus_utc() as i64,
+        Zone::Fixed(o) => o.local_minus_utc() as i64,
+    }
+}
+
 /// policies.js dayInZone: "YYYY-MM-DD" of `ms` in the zone (UTC for an unknown one).
 pub fn day_in_zone(ms: f64, name: &str) -> String {
     let z = zone(name).unwrap_or(Zone::Fixed(Utc.fix()));
     let (y, m, d, ..) = parts(ms, z);
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// "YYYY-MM-DD_HH-MM-SS" of `ms` in the zone, as a clip is named (UTC for an unknown one).
+pub fn stamp_in_zone(ms: f64, name: &str) -> String {
+    let z = zone(name).unwrap_or(Zone::Fixed(Utc.fix()));
+    let (y, m, d, h, mi, s) = parts(ms, z);
+    format!("{y:04}-{m:02}-{d:02}_{h:02}-{mi:02}-{s:02}")
 }
 
 fn utc_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> f64 {
@@ -93,6 +109,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn offsets_of_old_names_and_fixed_ones() {
+        let at = |m| utc_ms(2026, m, 15, 12, 0, 0) as i64;
+        let off = |name, m| offset_secs(at(m), zone(name).unwrap());
+        assert_eq!((off("US/Central", 1), off("US/Central", 7)), (-6 * 3600, -5 * 3600));
+        assert_eq!((off("Asia/Calcutta", 1), off("+05:30", 7)), (19_800, 19_800));
+        assert_eq!(off("Europe/Kiev", 7), 3 * 3600);
+    }
+
+    #[test]
     fn zones_as_intl_reads_them() {
         for ok in ["utc", "europe/berlin", "+01:00", "GMT", "EST", "Etc/GMT+1", "UTC", "-0530", "+02"] {
             assert!(valid(ok), "{ok}");
@@ -104,6 +129,7 @@ mod tests {
         let ms = utc_ms(2025, 3, 1, 23, 30, 0);
         assert_eq!(day_in_zone(ms, "Europe/Berlin"), "2025-03-02");
         assert_eq!(day_in_zone(ms, "UTC"), "2025-03-01");
+        assert_eq!(stamp_in_zone(ms, "Europe/Berlin"), "2025-03-02_00-30-00");
         // the end of 2025-07-01 in Berlin (summer time, +2)
         assert_eq!(zoned_to_utc(2025, 7, 1, 23, 59, 59, "Europe/Berlin"), utc_ms(2025, 7, 1, 21, 59, 59));
     }

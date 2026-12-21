@@ -255,6 +255,32 @@ kbd { font-family: var(--mono); font-size: 13px; padding: 2px 7px; border-radius
 .dlg-body { color: var(--ink-2); display: grid; gap: 10px; }
 .dlg-field { margin-top: 16px; }
 .dlg-actions { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; margin-top: 22px; }
+/* What's new: a glass window whose list scrolls under a fixed title and Done */
+.dlg[data-kind="whatsnew"] { width: min(660px, calc(100vw - 24px)); max-height: min(820px, calc(100dvh - 48px)); overflow: hidden; }
+.dlg[data-kind="whatsnew"][open] { display: flex; flex-direction: column; }
+.dlg[data-kind="whatsnew"] form { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; padding: 24px 24px 20px; }
+.wn-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.wn-head .win-kicker { margin-bottom: 4px; }
+.wn-head h2 { margin: 0; font-size: 30px; font-weight: 250; letter-spacing: -0.02em; outline: none; }
+.wn-close { flex: none; width: 44px; min-height: 44px; border-radius: 50%; }
+.wn-body { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 6px 4px 4px 0; color: var(--ink-2); }
+.wn-builds { list-style: none; margin: 0; padding: 0; }
+.wn-build { padding: 16px 0 18px; }
+.wn-build + .wn-build { border-top: 1px solid var(--line); }
+.wn-build h3 { font-size: 19px; font-weight: 500; color: var(--ink); margin: 0; }
+.wn-date { color: var(--ink-3); font-weight: 400; font-size: 15px; }
+.wn-title { margin: 4px 0 0; color: var(--ink-2); }
+.wn-kind { margin: 14px 0 6px; font-size: inherit; font-weight: inherit; }
+.wn-list { margin: 0; padding-left: 20px; display: grid; gap: 6px; line-height: 1.45; }
+.wn-list li::marker { color: var(--ink-3); }
+.wn-error { display: grid; gap: 12px; justify-items: start; padding: 18px 0; }
+.dlg[data-kind="whatsnew"] .dlg-actions { margin-top: 0; padding-top: 14px; border-top: 1px solid var(--line); }
+@media (max-width: 699px) {
+  .dlg[data-kind="whatsnew"] { width: calc(100vw - 16px); max-width: none; height: calc(100dvh - 16px - var(--safe-t) - var(--safe-b)); max-height: none; border-radius: 22px; }
+  .dlg[data-kind="whatsnew"] form { padding: 18px 16px calc(14px + var(--safe-b)); }
+  .wn-head h2 { font-size: 26px; }
+  .dlg[data-kind="whatsnew"] .dlg-actions .btn { flex: 1; min-height: 48px; }
+}
 .lightbox { padding: 0; border: 0; background: transparent; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); }
 .lightbox::backdrop { background: rgba(0, 0, 0, .8); }
 .lightbox img { max-width: calc(100vw - 32px); max-height: calc(100dvh - 120px); border-radius: 14px; margin: 0 auto; }
@@ -408,6 +434,21 @@ details.more-info summary { cursor: pointer; min-height: 44px; display: flex; al
 .day-head { display: flex; justify-content: space-between; gap: 14px; flex-wrap: wrap; align-items: flex-end; margin: 8px 0 18px; }
 .day-head h2 { font-size: clamp(24px, 3vw, 32px); font-weight: 300; }
 .selbar { position: sticky; top: calc(76px + var(--safe-t)); z-index: 5; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; padding: 10px 12px; border-radius: 20px; margin-bottom: 16px; background: rgba(12, 20, 44, .92); border: 1px solid rgba(94, 242, 184, .35); }
+/* the day by the hour and the Viewer's hour buttons (web/dayHours.js) in Aurora's glass */
+:root {
+  --dh-fg: var(--ink); --dh-muted: var(--ink-3); --dh-line: var(--line-2); --dh-field: rgba(255, 255, 255, .05); --dh-radius: 22px; --dh-font: var(--font);
+  --dh-have: #1f8c9c; --dh-gap: rgba(255, 255, 255, .12); --dh-accent: var(--accent); --dh-accent-fg: var(--accent-ink);
+  --dh-sentry: var(--au-magenta); --dh-saved: var(--au-green); --dh-can: #7dff8a; --dh-encoded: var(--violet);
+}
+.dh-h { font-size: 19px; font-weight: 400; }
+.dh-pic { background: linear-gradient(135deg, #0d2a4a, #23164a); }
+.dh-tags .chip { padding: 1px 8px; font-size: 12px; }
+.dh-go.btn, .dh-b.btn[aria-pressed="true"], .dh-b.btn[aria-pressed="true"]:hover { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+.dh-go.btn:hover { filter: brightness(1.06); }
+.day-view { display: flex; gap: 10px 16px; flex-wrap: wrap; align-items: center; margin: 14px 0; }
+.day-view p { margin: 0; flex: 1 1 280px; }
+.day-key { white-space: nowrap; margin-right: 6px; }
+.day-key i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
 .recs { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
 .rec { border-radius: 22px; overflow: hidden; background: rgba(255, 255, 255, .05); border: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; transition: border-color .2s; }
 .rec.sel { border-color: rgba(94, 242, 184, .7); box-shadow: 0 0 0 1px rgba(94, 242, 184, .45); }
@@ -442,6 +483,7 @@ body[data-route="viewer"] .win-head { display: none; }
 body[data-route="viewer"] .win { padding: 16px 20px 24px; }
 body[data-route="viewer"] .win-body { display: flex; flex-direction: column; }
 .vw-top { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.vw-hours { margin-bottom: 10px; min-width: 0; }
 .vw-title { font-size: 18px; font-weight: 400; display: flex; gap: 8px 10px; align-items: center; flex-wrap: wrap; min-width: 0; }
 /* The previous pixel fit can outlive its viewport by one animation frame.
    Contain that camera projection inside the stage while fit() measures again. */
@@ -532,7 +574,7 @@ body[data-route="viewer"] .win-body { display: flex; flex-direction: column; }
 .cockpit.tiny .hud-speed span { font-size: 10px; }
 /* while it plays sideways the picture is all there is: the date, event and
    recordings rows come back on pause (or scroll down to them) */
-:root.vw-theatre.vw-playing body[data-route="viewer"] :is(.vw-top, .vw-meta, .vw-side, .vw-mappanel) { display: none; }
+:root.vw-theatre.vw-playing body[data-route="viewer"] :is(.vw-top, .vw-hours, .vw-meta, .vw-side, .vw-mappanel) { display: none; }
 :root.vw-theatre body[data-route="viewer"] .stage { padding-top: calc(4px + var(--safe-t)); padding-bottom: calc(10px + var(--safe-b)); }
 :root.vw-theatre body[data-route="viewer"] .win { padding-top: 4px; }
 .vw-idle .cockpit { cursor: none; }
@@ -879,6 +921,7 @@ body > .sentry-sd.float, body > .sentry-sd.sd-listpanel.float { z-index: 25; }
   body[data-route="viewer"] .stage { padding-top: calc(8px + var(--safe-t)); }
   body[data-route="viewer"] .win { padding: 10px 12px 16px; }
   .vw-top { order: 2; margin: 12px 0 0; }
+  .vw-hours { order: 2; margin: 10px 0 0; }
   .vw-side { order: 3; }
   .vw-mappanel { order: 3; }
   .vw-map { height: 240px; }

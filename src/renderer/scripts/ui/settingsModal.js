@@ -4,6 +4,7 @@
  */
 
 import { initKeybindSettings } from '../lib/keybinds.js';
+import { escapeHtml } from '../lib/utils.js';
 import { getCurrentLanguage, setLanguage, getAvailableLanguages, onLanguageChange, t } from '../lib/i18n.js';
 import { initFeatureBadges, FEATURE_BADGE_KEYS } from '../features/exportVideo.js';
 import { setMapLabels, getMapLabelsEnabled } from './mapStyles.js';
@@ -1298,15 +1299,6 @@ export function initChangelogModal() {
         });
     }
 
-    if (window.__SENTRY_WEB__ && viewChangelogBtn) {
-        const labels = () => ({
-            title: t('ui.changelog.title'), whatsNew: t('ui.changelog.whatsNew'), close: t('ui.changelog.close'),
-            build: number => t('ui.changelog.build', {number}), feature: t('ui.changelog.feature'),
-            improvement: t('ui.changelog.improvement'), fix: t('ui.changelog.fix'), other: t('ui.changelog.other')
-        });
-        import('/web/changelog.js').then(m => m.startChangelog({button: viewChangelogBtn, labels})).catch(() => {});
-        return;
-    }
     if (viewChangelogBtn) viewChangelogBtn.hidden = false;
 
     function closeChangelog() {
@@ -1333,9 +1325,17 @@ export function initChangelogModal() {
                     fullChangelogContent.innerHTML = '<div class="changelog-loading">Loading changelog...</div>';
 
                     // Load changelog
-                    if (window.electronAPI?.getChangelog) {
+                    if (window.__SENTRY_WEB__) {
+                        try {
+                            const { loadChangelog } = await import('/web/changelog.js');
+                            const { builds } = await loadChangelog();
+                            fullChangelogContent.innerHTML = renderFullChangelog(managerVersions(builds));
+                        } catch (err) {
+                            fullChangelogContent.textContent = err.message || 'Unable to load changelog';
+                        }
+                    } else if (window.electronAPI?.getChangelog) {
                         const changelog = await window.electronAPI.getChangelog();
-                        fullChangelogContent.innerHTML = renderFullChangelog(changelog.versions || []);
+                        fullChangelogContent.innerHTML = renderFullChangelog(changelog?.versions || []);
                     } else {
                         fullChangelogContent.innerHTML = '<div class="changelog-loading">Unable to load changelog</div>';
                     }
@@ -1344,6 +1344,18 @@ export function initChangelogModal() {
             viewChangelogBtn.blur();
         };
     }
+}
+
+// The embedded Viewer shares the account's installed Manager history.
+// Opening it here is read-only. The parent interface owns the update notice.
+function managerVersions(builds) {
+    const kinds = { new: 'feature', improved: 'improvement', fixed: 'fix', security: 'security' };
+    return builds.map(entry => ({
+        label: entry.next ? t('ui.changelog.whatsNew') : t('ui.changelog.build', { number: entry.build }),
+        title: entry.title,
+        date: entry.date,
+        changes: entry.changes.map(c => ({ type: kinds[c.type] || 'other', description: c.text }))
+    }));
 }
 
 /**
@@ -1357,13 +1369,15 @@ function renderFullChangelog(versions) {
     const typeIcons = {
         feature: '✦',
         improvement: '↑',
-        fix: '✓'
+        fix: '✓',
+        security: '🔒'
     };
 
     const formatDate = (dateStr) => {
+        if (!dateStr) return '';
         try {
             const date = new Date(dateStr);
-            return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+            return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
         } catch {
             return dateStr;
         }
@@ -1372,15 +1386,15 @@ function renderFullChangelog(versions) {
     return versions.map(entry => `
         <div class="changelog-version">
             <div class="changelog-version-header">
-                <span class="changelog-version-tag">v${entry.version}</span>
-                <span class="changelog-version-date">${formatDate(entry.date)}</span>
+                <span class="changelog-version-tag">${escapeHtml(entry.label || `v${entry.version}`)}</span>
+                <span class="changelog-version-date">${escapeHtml(formatDate(entry.date))}</span>
             </div>
-            <div class="changelog-version-title">${entry.title}</div>
+            <div class="changelog-version-title">${escapeHtml(entry.title)}</div>
             <div class="changelog-changes">
                 ${entry.changes.map(change => `
                     <div class="changelog-item">
-                        <span class="changelog-item-type ${change.type}">${typeIcons[change.type] || '•'}</span>
-                        <span>${change.description}</span>
+                        <span class="changelog-item-type ${escapeHtml(change.type)}">${typeIcons[change.type] || '•'}</span>
+                        <span>${escapeHtml(change.description)}</span>
                     </div>
                 `).join('')}
             </div>

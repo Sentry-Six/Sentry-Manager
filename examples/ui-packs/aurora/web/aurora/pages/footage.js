@@ -1,13 +1,17 @@
 import { showMove } from '/web/binResults.js';
 // Footage: a filmstrip of days (thumbnails, newest first, scroll sideways),
-// and under it the recordings of the chosen day as glass cards: play, protect,
+// and under it the chosen day by the hour (web/dayHours.js: a bar of each
+// hour's minutes, Play, Export) or its recordings as glass cards: play, protect,
 // move to the Recycle Bin (one, several, the day, or "through this date"),
 // and the files of each with their codecs and downloads.
 
 import {
-  $, $$, esc, icon, api, current, vehiclePicker, bytes, plural, dayParts, dayTitle, timeOf, humanize, toast, confirmDialog, empty, loadVehicles, footMinutes, hourOpts
+  $, $$, esc, icon, api, current, vehiclePicker, bytes, plural, dayParts, dayTitle, timeOf, humanize, toast, confirmDialog, empty, loadVehicles, footMinutes, hourOpts, clockPref
 } from '../core.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
+import { addHoursCss, dayView, viewSwitchHtml, hoursHtml, wireHours } from '/web/dayHours.js';
+import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
+import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
 
 // "Also delete its CAN data" in a footage delete confirmation: shown only when a CAN Bridge key is
 // mapped to the car (can: the server's count, null otherwise), unticked; those logs go for good, now
@@ -30,7 +34,7 @@ async function followIndex(b, start) {
       await new Promise((r) => setTimeout(r, 3000));
       s = await api('/api/speeds/status');
     }
-    if (b.isConnected && (start || was)) toast(s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : 'Every clip is indexed already.');
+    if (b.isConnected && (start || was)) toast(`${s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : s.failed ? '' : 'Every clip is indexed already.'}${s.failed ? ` ${s.failed.toLocaleString()} clip${s.failed === 1 ? '' : 's'} could not be read.` : ''}`.trim());
   } catch (err) {
     if (start) toast(err.message);
   } finally {
@@ -78,8 +82,11 @@ function carFilesNote(c) {
   if (!c) return '';
   const counts = [c.piMissed ? `Pi missed ${c.piMissed} min` : '', c.carMissed ? `${CAR_LABEL} ${c.carMissed} min` : '', c.unknown ? `Unknown ${c.unknown} min` : '', c.waiting ? `On its way ${c.waiting} min` : '', c.deleted ? `Deleted in Manager ${c.deleted} min` : ''].filter(Boolean);
   const cover = c.coverage === 'none' ? ' Sentry USB\'s list doesn\'t cover this day, so it can\'t tell what the car wrote.' : c.coverage === 'partial' ? ' The list covers only part of this day.' : '';
+  const kept = c.notArchived ? ` ${c.notArchived.toLocaleString()} file${c.notArchived === 1 ? '' : 's'} the car wrote ${c.notArchived === 1 ? 'is' : 'are'} of a kind this share doesn't get.` : '';
+  // (all here is said only of a day the list covers whole)
+  const sum = counts.length ? `${counts.join(' · ')}.` : c.coverage === 'full' && !c.notArchived ? 'Every clip the car wrote is here.' : '';
   return `<div class="gap-note cf-note"><dl class="cf-counts"><dt>The car wrote</dt><dd>${esc(c.carText)}</dd><dt>On the share</dt><dd>${esc(c.shareText)}</dd></dl>
-    <p class="cf-sum">${esc(counts.length ? `${counts.join(' · ')}.` : 'Every clip the car wrote is here.')}${esc(cover)}</p>
+    <p class="cf-sum">${esc(`${sum}${kept}${cover}`.trim())}</p>
     ${(c.runs || []).map((r) => `<p class="cf-run"><span class="chip ${CF_KIND[r.kind]?.[1] || ''}">${esc(CF_KIND[r.kind]?.[0] || r.kind)}</span> <b>${esc(r.when)}</b> ${esc(r.why)}</p>`).join('')}</div>`;
 }
 
@@ -103,6 +110,10 @@ function encodedChip(r) {
   const names = (e.codecs || []).map((c) => CODEC[c] || c).join(' + ');
   return `<span class="chip violet">${e.encoded === e.clips ? `${esc(names)}` : `${e.encoded}/${e.clips} encoded`}</span>`;
 }
+
+// an hour's tags in this pack's chips (web/dayHours.js)
+const HOUR_CHIP = { sentry: 'magenta', saved: 'green', can: 'can', encoded: 'violet', protected: 'green' };
+const hourTag = (t) => `<span class="chip ${HOUR_CHIP[t.kind] || ''}"${t.kind === 'can' ? ` title="${esc(CAN_TITLE)}"` : ''}>${t.kind === 'protected' ? icon('lock') : ''}${esc(t.text)}</span>`;
 
 function card(v, r, selected, open) {
   const range = r.end && r.end !== r.start ? `${timeOf(r.start)}–${timeOf(r.end)}` : timeOf(r.start);
@@ -146,6 +157,10 @@ export default {
     let dates = [];
     let chosen = ctx.params[0] || null;
     let recs = [];
+    let view = dayView(); // 'hours' or 'recordings', remembered in this browser
+    let shown = ''; // the view whose answer is here
+    let byHour = []; // the day's hours with footage
+    addHoursCss();
     const selected = new Set();
     const open = new Set();
     let dead = false;
@@ -155,10 +170,11 @@ export default {
 
     body.innerHTML = `<div class="foot-bar">
         <div class="field"><span>Show</span><div class="seg" role="group" aria-label="Category">${CATS.map(([k, label]) => `<button type="button" data-cat="${k}" aria-pressed="${keep.category === k}">${label}</button>`).join('')}</div></div>
-        <label class="check" style="align-self:flex-end"><input type="checkbox" id="prot"${keep.protectedOnly ? ' checked' : ''}> Protected only</label>
+        <label class="field" title="${esc(PROTECTED_HELP)}">Protected<select class="input" id="prot">${protectedOptions(keep.protectedOnly)}</select></label>
         <label class="field" style="margin-left:auto">Jump to a date<input class="input" type="date" id="jump"></label>
       </div>
       <p class="muted small" id="foot-sum"></p>
+      <div class="note warn" id="foot-gone" hidden></div>
       <div id="foot-usb" hidden></div>
       <div class="filmstrip-wrap">
         <button class="btn icon strip-nav l glass" type="button" data-strip="-1" aria-label="Scroll to newer days">${icon('left')}</button>
@@ -170,15 +186,63 @@ export default {
     const dayBox = $('#day', body);
     const usb = mountSentryUsb($('#foot-usb', body), v, { tagClass: (tone) => USB_TAG[tone], h24: () => hourOpts().hour12 === false });
 
-    const q = (extra = {}) => new URLSearchParams({ category: keep.category, ...extra });
+    const q = (extra = {}) => new URLSearchParams({ category: keep.category, ...(keep.protectedOnly ? { protected: keep.protectedOnly } : {}), ...extra });
+    // the strip of days could not be read: said, with a retry (the days read before stay)
+    const reload = async () => {
+      try {
+        await loadDays();
+      } catch (err) {
+        if (dead) return;
+        if (days.length) toast(err.message, 'bad');
+        else dayBox.innerHTML = `<div class="note bad"><p>${esc(err.message)}</p><button class="btn sm" type="button" data-strip-retry>Try again</button></div>`;
+        return;
+      }
+      await loadDay();
+    };
 
+    // One read of older days at a time (a second press shares it), and never across a full
+    // read: both would start from the same place and list the same days twice.
+    let daySeq = 0;
+    let full = null;
+    let adding = null;
     async function loadDays(append = false) {
-      const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/days?${q({ offset: String(append ? days.length : 0), limit: String(append ? PAGE : Math.max(PAGE, days.length)) })}`);
-      if (dead) return;
+      if (append) {
+        adding ||= (async () => {
+          try {
+            do { await full?.catch(() => {}); } while (full);
+            await readDays(true);
+          } finally { adding = null; }
+        })();
+        return adding;
+      }
+      const run = readDays(false);
+      full = run;
+      try { await run; } finally { if (full === run) full = null; }
+    }
+    async function readDays(append) {
+      const mine = ++daySeq;
+      const want = append ? days.length + PAGE : Math.max(PAGE, days.length);
+      let list = append ? days : [];
+      let out;
+      for (;;) {
+        // (the server gives at most 100 days at a time)
+        const limit = list.length < want ? Math.min(100, want - list.length) : 100;
+        out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/days?${q({ offset: String(list.length), limit: String(limit) })}`);
+        if (dead || mine !== daySeq) return; // a newer read is under way
+        const have = new Set(list.map((d) => d.day));
+        const more = out.days.filter((d) => !have.has(d.day));
+        // footage came or went meanwhile, so the places moved: read them again from the newest
+        if (append && !more.length && list.length < out.total) { await readDays(false); return; }
+        list = [...list, ...more];
+        if (!more.length || list.length >= out.total) break;
+        // the chosen day may be further back (an old day's address, opened again)
+        const further = !append && chosen && (out.dates || []).includes(chosen) && list[list.length - 1].day > chosen;
+        if (list.length >= want && !further) break;
+      }
       meta = out;
       total = out.total;
       dates = out.dates || [];
-      days = append ? [...days, ...out.days] : out.days;
+      days = list;
       if (!chosen || (!days.some((d) => d.day === chosen) && !append)) chosen = days[0]?.day || null;
       drawStrip();
     }
@@ -187,6 +251,10 @@ export default {
       $('#foot-sum', body).textContent = `${plural(total, 'day')} · ${plural(meta?.recordings || 0, 'recording')}${meta?.scanning ? ' · scanning…' : ''} · times in the vehicle’s time zone (${v.timezone || 'UTC'})`;
       const jump = $('#jump', body);
       if (dates.length) { jump.min = dates[dates.length - 1]; jump.max = dates[0]; }
+      // scans wait for a drive the footage was on: someone can say it is not coming back
+      const gone = $('#foot-gone', body);
+      gone.hidden = !driveGone(meta?.error);
+      gone.innerHTML = gone.hidden ? '' : `<p>${esc(meta.error)}</p><button class="btn sm" type="button" data-drive-gone>${DRIVE_GONE.button}</button>`;
       if (!days.length) {
         strip.innerHTML = '';
         dayBox.innerHTML = empty(meta?.error ? 'The footage can’t be read' : meta?.scanning ? 'Scanning…' : 'No footage here', meta?.error ? esc(meta.error) : keep.category !== 'all' || keep.protectedOnly ? 'Try another filter.' : 'Recordings show up here once the vehicle has some.');
@@ -205,42 +273,61 @@ export default {
     async function loadDay() {
       if (!chosen) return;
       const day = chosen;
+      // an answer counts only while the page still asks for the same day and filters
+      const { category, protectedOnly } = keep;
+      const asked = view;
+      const late = () => dead || day !== chosen || asked !== view || category !== keep.category || protectedOnly !== keep.protectedOnly;
       if (!dayBox.querySelector('.day-head') || dayBox.dataset.day !== day) { dayBox.innerHTML = '<p class="loading">Loading the recordings…</p>'; dayHtml = ''; }
       dayBox.dataset.day = day;
       try {
-        const extra = { date: day, limit: '500' };
-        if (keep.protectedOnly) extra.protected = '1';
-        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?${q(extra)}`);
-        if (dead || day !== chosen) return;
-        recs = out.recordings.sort((a, b) => String(a.start).localeCompare(String(b.start)));
+        if (asked === 'hours') {
+          const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/hours?${q({ date: day })}`);
+          if (late()) return;
+          byHour = out.hours;
+        } else {
+          const extra = { date: day, limit: '500' };
+          const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?${q(extra)}`);
+          if (late()) return;
+          recs = out.recordings.sort((a, b) => String(a.start).localeCompare(String(b.start)));
+        }
+        shown = asked;
       } catch (err) {
-        if (dead || day !== chosen) return;
-        dayBox.innerHTML = `<div class="note bad"><p>${esc(err.message)}</p><button class="btn sm" type="button" data-day-retry>Try again</button></div>`;
+        if (late()) return;
+        dayBox.innerHTML = `<div class="note bad"><p>${esc(err.message)}</p><button class="btn sm" type="button" data-day-retry>Try again</button></div><div class="day-view">${viewSwitchHtml(view, { button: 'btn sm' })}</div>`;
         return;
       }
       drawDay();
     }
 
+    // the day by the hour, earliest first as its recordings are
+    function hoursPart() {
+      if (!byHour.length) return empty('Nothing that day', keep.protectedOnly || keep.category !== 'all' ? 'No footage matches this filter.' : 'No footage that day.');
+      const open = (h) => `#/viewer/${encodeURIComponent(v.id)}/day/${encodeURIComponent(chosen)}?hour=${String(h).padStart(2, '0')}`;
+      return hoursHtml(byHour, { latestFirst: false, vehicleId: v.id, h24: clockPref.h24, bytes, play: open, export: (h) => `${open(h)}&export=1`, link: 'btn sm', tag: hourTag });
+    }
+
     function drawDay() {
+      const hourly = shown === 'hours';
       const d = days.find((x) => x.day === chosen);
       const sel = recs.filter((r) => selected.has(r.id));
       const html = `<div class="day-head"><div><p class="muted small">${d ? `${plural(d.recordings, 'recording')} · ${footMinutes(d.minutes)} · ${esc(bytes(d.bytes))}` : ''}</p><h2>${esc(dayTitle(chosen))}</h2></div>
         <div class="row"><a class="btn primary" href="#/viewer/${encodeURIComponent(v.id)}/day/${encodeURIComponent(chosen)}">${icon('play')} Play day</a>
-          <button class="btn" type="button" data-select-all>${icon('select')} Select all</button>
+          ${hourly ? '' : `<button class="btn" type="button" data-select-all>${icon('select')} Select all</button>`}
           <button class="btn" type="button" data-trash-day="day">${icon('trash')} Delete this day</button>
           <button class="btn" type="button" data-trash-day="through">Delete through this date</button></div></div>
         ${d?.archive ? `<p class="gap-note${d.archive.state === 'partial' ? ' amber' : d.archive.state === 'waiting' || d.archive.state === 'car' ? ' slate' : ''}">${esc(d.archive.summary)}${d.archive.state === 'partial' ? ` ${esc(d.archive.advice || ADVICE)}` : ''}</p>` : ''}
         ${carFilesNote(d?.carFiles)}
-        ${selected.size ? `<div class="selbar" role="region" aria-label="Selection"><b>${selected.size} selected</b><span class="spacer"></span>
+        <div class="day-view">${viewSwitchHtml(view, { button: 'btn sm' })}${hourly ? `<p class="muted small">The bar is the hour's 60 minutes, filled where there is footage. <span class="day-key"><i class="cat-Sentry"></i>Sentry</span> <span class="day-key"><i class="cat-Saved"></i>Saved</span> To protect, delete or download one recording, use By recording.</p>` : ''}</div>
+        ${selected.size && !hourly ? `<div class="selbar" role="region" aria-label="Selection"><b>${selected.size} selected</b><span class="spacer"></span>
           <button class="btn sm" type="button" data-bulk="protect">${icon('lock')} Protect</button>
           <button class="btn sm" type="button" data-bulk="unprotect"${sel.some((r) => r.protected) ? '' : ' disabled'}>${icon('unlock')} Unprotect</button>
           <button class="btn sm danger" type="button" data-bulk="trash">${icon('trash')} Move to Bin</button>
           <button class="btn sm ghost" type="button" data-bulk="clear">Clear</button></div>` : ''}
-        ${recs.length ? `<div class="recs">${recs.map((r) => card(v, r, selected.has(r.id), open.has(r.id))).join('')}</div>` : empty('Nothing that day', keep.protectedOnly ? 'No protected recordings that day.' : 'No recordings match this filter.')}`;
+        ${hourly ? hoursPart() : recs.length ? `<div class="recs">${recs.map((r) => card(v, r, selected.has(r.id), open.has(r.id))).join('')}</div>` : empty('Nothing that day', keep.protectedOnly ? 'No protected recordings that day.' : 'No recordings match this filter.')}`;
       if (html === dayHtml && dayBox.querySelector('.day-head')) return;
       dayHtml = html;
       dayBox.innerHTML = html;
-      for (const id of open) loadFiles(id);
+      if (!hourly) for (const id of open) loadFiles(id);
     }
 
     async function loadFiles(id) {
@@ -257,8 +344,8 @@ export default {
 
     async function protect(ids, on) {
       try {
-        await api(`/api/vehicles/${encodeURIComponent(v.id)}/protect`, { body: { ids, protected: on } });
-        toast(on ? 'Protected: policies and the Bin leave it alone.' : 'Protection removed.');
+        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/protect`, { body: { ids, protected: on } });
+        toast(`${on ? 'Protected: policies and the Bin leave it alone.' : 'Protection removed.'}${missingText(out.missing)}`, out.missing ? 'bad' : 'ok');
       } catch (err) { toast(err.message, 'bad'); }
       await loadDay();
     }
@@ -284,30 +371,45 @@ export default {
     }
 
     async function trashDays(through) {
-      const req = { day: chosen, through, category: keep.category };
+      // the day and filter asked about are the ones moved, whatever the page shows by then
+      const day = chosen;
+      const { category } = keep;
+      const req = { day, through, category };
       let pre;
       try {
-        pre = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { ...req, preview: true } });
+        pre = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { ...req, preview: true, crossing: true } });
       } catch (err) { toast(err.message, 'bad'); return; }
-      if (!pre.recordings) {
-        toast(pre.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.');
+      if (!pre.recordings && !pre.crossing) {
+        toast(pre.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : pre.arrivedLater ? CAME_LATER : pre.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.');
         return;
       }
-      const what = through ? `${esc(dayTitle(chosen))} and every older day` : esc(dayTitle(chosen));
+      const what = `${through ? `${esc(dayTitle(day))} and every older day` : esc(dayTitle(day))} of ${esc(v.name)}`;
       if (!(await confirmDialog({
         title: through ? 'Delete through this date?' : 'Delete this day?',
-        body: `<p>${plural(pre.recordings, 'recording')} from ${what}${keep.category === 'all' ? '' : ` (${esc(keep.category)} only)`}, ${esc(bytes(pre.bytes))}${through && pre.days > 1 ? ` over ${plural(pre.days, 'day')}` : ''}, move to the Recycle Bin.</p>
-          <p class="muted">Cleanup can permanently delete eligible items after the configured time.${pre.protected ? ` ${plural(pre.protected, 'protected recording')} stay${pre.protected === 1 ? 's' : ''}.` : ''}</p>${canWithHtml(pre.can, through)}`,
+        body: `${pre.recordings ? `<p>${plural(pre.recordings, 'recording')} from ${what}${category === 'all' ? '' : ` (${esc(category)} only)`}, ${esc(bytes(pre.bytes))}${through && pre.days > 1 ? ` over ${plural(pre.days, 'day')}` : ''}, move to the Recycle Bin.</p>` : ''}${crossingHtml(pre, through, bytes)}
+          <p class="muted">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${pre.protected ? ` ${plural(pre.protected, 'protected recording')} stay${pre.protected === 1 ? 's' : ''}.` : ''}${runsOnText(pre)}${laterText(pre.arrivedLater)}</p>${canWithHtml(pre.can || (!pre.recordings && pre.crossing?.can), through)}`,
         ok: through ? 'Delete through this date' : 'Delete this day',
         danger: true
       }))) return;
       const withCan = withCanChecked();
+      const crossing = crossingChecked();
+      if (!pre.recordings && !crossing) { toast('Nothing was moved.'); return; }
       try {
-        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { waitForResult: true, ...req, ...(withCan ? { withCan: true } : {}) } });
+        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { waitForResult: true, ...req, ...(withCan ? { withCan: true } : {}), ...(crossing ? { crossing: true } : {}) } });
         toast(showMove(out) + (out.can?.skip ? ` CAN data: ${out.can.skip}.` : ''));
         selected.clear();
       } catch (err) { toast(err.message, 'bad'); }
     }
+
+    const offHours = wireHours(dayBox, {
+      async onView(to) {
+        view = to;
+        selected.clear();
+        await loadDay();
+        // (drawn again: the keyboard stays on the switch)
+        if (!dead && document.activeElement === document.body) $(`[data-dh-view="${view}"]`, dayBox)?.focus({ preventScroll: true });
+      }
+    });
 
     const choose = (day, scroll = true) => {
       if (!day || day === chosen) return;
@@ -326,21 +428,37 @@ export default {
     body.addEventListener('click', async (e) => {
       const t = e.target;
       if (t.closest('[data-day-retry]')) { dayBox.innerHTML = ''; loadDay(); return; }
+      if (t.closest('[data-strip-retry]')) { dayBox.innerHTML = '<p class="loading">Loading…</p>'; reload(); return; }
+      if (t.closest('[data-drive-gone]')) {
+        sayDriveGone(v.id, api, confirmDialog).then((said) => said && toast('Looking through the footage again…'), (err) => toast(err.message, 'bad'));
+        return;
+      }
       const cat = t.closest('[data-cat]');
       if (cat) {
         keep.category = cat.dataset.cat;
         $$('[data-cat]', body).forEach((b) => b.setAttribute('aria-pressed', String(b === cat)));
         selected.clear();
-        await loadDays();
-        await loadDay();
+        await reload();
         return;
       }
       const fr = t.closest('.frame[data-day]');
       if (fr) { choose(fr.dataset.day, false); return; }
-      if (t.closest('#older')) { await loadDays(true); return; }
+      const older = t.closest('#older');
+      if (older) {
+        older.disabled = true;
+        try { await loadDays(true); } catch (err) { toast(err.message, 'bad'); } finally { older.disabled = false; }
+        return;
+      }
       const nav = t.closest('[data-strip]');
       if (nav) { strip.scrollBy({ left: Number(nav.dataset.strip) * strip.clientWidth * 0.8, behavior: 'smooth' }); return; }
-      if (t.closest('[data-select-all]')) { recs.forEach((r) => selected.add(r.id)); drawDay(); return; }
+      if (t.closest('[data-select-all]')) {
+        // (never clips of the next day with it)
+        const { list, left } = ofOneDay(recs);
+        list.forEach((r) => selected.add(r.id));
+        if (left) toast(leftText(left));
+        drawDay();
+        return;
+      }
       const td = t.closest('[data-trash-day]');
       if (td) { trashDays(td.dataset.trashDay === 'through'); return; }
       const bulk = t.closest('[data-bulk]');
@@ -365,12 +483,12 @@ export default {
     });
     body.addEventListener('change', async (e) => {
       const t = e.target;
-      if (t.id === 'prot') { keep.protectedOnly = t.checked; await loadDay(); return; }
+      if (t.id === 'prot') { keep.protectedOnly = t.value; selected.clear(); await reload(); return; }
       if (t.id === 'jump' && t.value) {
         const want = t.value;
         const has = dates.includes(want) ? want : dates.find((d) => d <= want) || dates[dates.length - 1];
         if (!has) return;
-        while (!days.some((d) => d.day === has) && days.length < total) await loadDays(true);
+        while (!dead && !days.some((d) => d.day === has) && days.length < total) await loadDays(true);
         choose(has);
         return;
       }
@@ -400,19 +518,14 @@ export default {
       } catch (err) { toast(err.message, 'bad'); }
     });
 
-    await loadDays();
-    if (chosen) {
-      const f = $(`.frame[data-day="${CSS.escape(chosen)}"]`, strip);
-      f?.scrollIntoView({ block: 'nearest', inline: 'center' });
-      await loadDay();
-    }
+    await reload();
+    if (chosen) $(`.frame[data-day="${CSS.escape(chosen)}"]`, strip)?.scrollIntoView({ block: 'nearest', inline: 'center' });
     return {
       async refresh() {
         usb.refresh();
-        await loadDays();
-        await loadDay();
+        await reload();
       },
-      destroy() { dead = true; usb.destroy(); }
+      destroy() { dead = true; offHours(); usb.destroy(); }
     };
   }
 };

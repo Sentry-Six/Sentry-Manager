@@ -4,7 +4,7 @@
 // All cameras play in sync from /api/media (any subset), clip after clip;
 // the driving data from /api/telemetry shows as a heads-up display.
 
-import { $, $$, esc, icon, api, state, current, setVehicle, vehiclePicker, plural, clock, wall, dayTitle, dayParts, timeOf, humanize, store, empty, toast, fin, footMinutes } from '../core.js';
+import { $, $$, esc, icon, api, state, current, setVehicle, vehiclePicker, plural, clock, wall, dayTitle, dayParts, timeOf, humanize, store, empty, toast, fin, footMinutes, clockPref } from '../core.js';
 import * as tele from '../telemetry.js';
 import { createViewerMap } from '/web/viewerMap.js';
 import { createExportPanel } from '/web/exportPanel.js';
@@ -12,7 +12,9 @@ import { createScrubber, attachTimelineTip, timeAfter } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, readyTogether, clipAhead } from '/web/camSync.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack } from '/web/camSync.js';
+import { inOrder, clipOrder, indexOfKey, wholeDay, missingText } from '/web/playlist.js';
+import { addHoursCss, hourLabel, readHour, hourOf, clipsOfHour, hoursIn, sameMoment, recordingsOf, hourButtonsHtml, wireHours } from '/web/dayHours.js';
 import '/web/units.js';
 
 // mph or km/h: the one choice of every page (web/units.js); the car data under the
@@ -41,24 +43,14 @@ function clipsOf(detail) {
     const m = FILE.exec(f.rel || f.path || '');
     if (!m) continue;
     const key = m[1];
-    if (!by.has(key)) by.set(key, { key, at: stampMs(key), cams: {}, codecs: {}, rec: detail });
+    if (!by.has(key)) by.set(key, { key, at: stampMs(key), cams: {}, codecs: {}, bytes: {}, rec: detail, eventAt: stampMs(detail.eventAt) });
     const c = by.get(key);
     c.cams[m[2].toLowerCase()] = f.path;
+    c.bytes[m[2].toLowerCase()] = f.size;
     c.codecs[m[2].toLowerCase()] = f.codec || null;
+    if (f.clockBack) c.clockBack = true;
   }
-  return [...by.values()].sort((a, b) => a.at - b.at);
-}
-
-async function pool(items, n, fn) {
-  const out = new Array(items.length);
-  let i = 0;
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
-    while (i < items.length) {
-      const k = i++;
-      out[k] = await fn(items[k]).catch(() => null);
-    }
-  }));
-  return out;
+  return [...by.values()].sort(clipOrder);
 }
 
 export default {
@@ -96,12 +88,16 @@ export default {
     let day = null;
     let dayRecs = [];
     let recId = null;
+    let hour = null; // the hour of the day that is loaded, null for all of it
+    let hours = null; // the day by the hour (GET …/hours), null when it could not be read
+    addHoursCss();
     let events = []; // [{ clip, offset }]
     let master = null;
 
     const q = (sel) => body.querySelector(sel) || document.querySelector(`.ctrl[data-owner="viewer"] ${sel}`);
     body.innerHTML = `<div class="vw-top"><div class="vw-title" id="vw-title"><span class="muted">Loading…</span></div>
         <div class="row vw-days"><button class="btn sm" type="button" id="day-prev" aria-label="Previous day">${icon('left')}<span class="lbl">Day</span></button><button class="btn sm" type="button" id="day-next" aria-label="Next day"><span class="lbl">Day</span>${icon('right')}</button></div></div>
+      <div class="vw-hours" id="vw-hours" hidden></div>
       <div class="vw-stage" id="vw-stage">
         <div class="cockpit" id="cockpit">
           ${CAMS.map((c) => `<div class="cam${c === 'back' && opts.mirror ? ' mirror' : ''}" data-cam="${c}" role="button" tabindex="0" aria-label="${NAMES[c]} camera: focus">
@@ -150,10 +146,12 @@ export default {
       clock: (hms) => wall(hms),
       speedUnit: () => (opts.unit === 'mph' ? 'mph' : 'kmh'),
       onPick: (m) => {
-        const i = clips.findIndex((c) => c.key === m.clip);
+        const i = indexOfKey(clips, m.clip);
         if (i >= 0) loadClip(i, Math.max(0, m.second - 3), playing);
+        // (the list is the whole day's: a moment of another hour opens that hour, one past midnight the whole day)
+        else if (hour !== null) showHour(hourOf(m.clip)?.day === day ? hourOf(m.clip).hour : null, { clip: m.clip, second: Math.max(0, m.second - 3) });
       },
-      now: () => { const c = clips[index]; const m = vids[camsHere()[0]]; return c && m ? { clip: c.key, second: m.currentTime } : null; },
+      now: () => { const c = clips[index]; const m = vids[master || camsHere()[0]]; return c && m ? { clip: c.key, second: m.currentTime } : null; },
       openAt: (x) => go(`#/viewer/${encodeURIComponent(x.vehicle)}/day/${encodeURIComponent(x.day)}?at=${encodeURIComponent(`${x.clip}~${x.second}`)}`)
     });
     // pop out, resume, zoom a still, frame by frame on phones (web/viewerExtras.js)
@@ -161,6 +159,7 @@ export default {
       stage: q('#vw-stage'), videos: () => camsHere().map((k) => vids[k]), main: () => vids[focus || master || 'front'], buttons: q('#c-full').parentElement, step,
       where: () => { const c = clips[index]; const m = vids[master || camsHere()[0]]; return c && m ? { vehicle: v.id, day: c.key.slice(0, 10), clip: c.key, second: m.currentTime } : null; },
       resumeTo: (pos) => go(`#/viewer/${encodeURIComponent(pos.vehicle)}/day/${encodeURIComponent(pos.day)}?at=${encodeURIComponent(`${pos.clip}~${pos.second}`)}`),
+      clock: (hms) => wall(hms),
       offerResume: !query?.get('at') && !params[0]
     });
     // three saved camera layouts (web/layouts.js)
@@ -174,7 +173,7 @@ export default {
     const ahead = clipAhead();
     const xp = createExportPanel({
       vehicleId: () => v.id,
-      clips: () => clips.map((c, k) => ({ key: c.key, files: c.cams, len: durations[k], cat: c.rec?.category })),
+      clips: () => clips.map((c, k) => ({ key: c.key, files: c.cams, len: durations[k], cat: c.rec?.category, clockBack: c.clockBack })),
       position: () => ({ index, t: now() }),
       units: () => (opts.unit === 'mph' ? 'mph' : 'kmh'),
       toast
@@ -301,6 +300,7 @@ export default {
     sizes.observe(ctrlEl);
     sizes.observe(stageEl);
     sizes.observe(q('.vw-top'));
+    sizes.observe(q('#vw-hours'));
     // (the car data's bar comes, goes and changes size: the cameras fit again)
     let dataSeen = null;
     const dataWatch = new MutationObserver(() => {
@@ -380,10 +380,16 @@ export default {
     async function detail(id) {
       return api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings/${encodeURIComponent(id)}`);
     }
+    let partOf = ''; // "2 of 3 recordings" when the rest of the day could not be loaded
+    async function listDay(d) {
+      const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?date=${encodeURIComponent(d)}&limit=500`);
+      out.recordings.sort((a, b) => String(a.start).localeCompare(String(b.start)));
+      return out;
+    }
     async function loadDayList(d) {
       try {
-        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?date=${encodeURIComponent(d)}&limit=500`);
-        dayRecs = out.recordings.sort((a, b) => String(a.start).localeCompare(String(b.start)));
+        const out = await listDay(d);
+        dayRecs = out.recordings;
         state.viewerDates = out.dates || [];
       } catch {
         dayRecs = [];
@@ -394,12 +400,122 @@ export default {
       q('#vw-list').innerHTML = dayRecs.length ? dayRecs.map((r) => `<button class="vw-item${r.id === recId ? ' on' : ''}" type="button" data-rec="${esc(r.id)}" aria-pressed="${r.id === recId}">
         <img class="thumb-img" loading="lazy" alt="" src="/api/vehicles/${encodeURIComponent(v.id)}/recordings/${encodeURIComponent(r.id)}/thumbnail">
         <span>${esc(timeOf(r.start))}${r.end !== r.start ? `–${esc(timeOf(r.end))}` : ''}<small>${esc(r.category)} · ${footMinutes(r.minutes)}${r.protected ? ' · protected' : ''}</small></span></button>`).join('')
-        + `<a class="vw-item${recId ? '' : ' on'}" href="#/viewer/${encodeURIComponent(v.id)}/day/${encodeURIComponent(day || '')}">${icon('film')}<span>The whole day<small>every recording in order</small></span></a>` : '<p class="muted">No recordings.</p>';
+        + `<a class="vw-item${recId || hour !== null ? '' : ' on'}" href="#/viewer/${encodeURIComponent(v.id)}/day/${encodeURIComponent(day || '')}">${icon('film')}<span>The whole day<small>every recording in order</small></span></a>` : '<p class="muted">No recordings.</p>';
       const dates = state.viewerDates || [];
       const i = dates.indexOf(day);
       q('#day-prev').disabled = i < 0 || i >= dates.length - 1;
       q('#day-next').disabled = i <= 0;
     }
+
+    // ---------- the hours of the day ----------
+    const hoursUrl = () => `/api/vehicles/${encodeURIComponent(v.id)}/hours?date=${encodeURIComponent(day)}`;
+    async function loadHours() { hours = await api(hoursUrl()).catch(() => null); }
+    const details = new Map(); // recording -> its detail, so going between hours asks once
+    /** What there is to play of the day: one hour of it, or all of it (h null). */
+    async function readClips(h) {
+      // (the hours know the drive that began the day before, which the day's list does not)
+      const rows = () => (hours ? recordingsOf(hours, h) : dayRecs);
+      const got = await wholeDay(rows(), async (r) => {
+        if (!details.has(r.id)) details.set(r.id, await detail(r.id));
+        return details.get(r.id);
+      }, async () => {
+        await Promise.all([hours && api(hoursUrl()).then((x) => { hours = x; }), listDay(day).then((x) => { dayRecs = x.recordings; })]);
+        return rows();
+      }, { atOnce: 6 });
+      const { recs } = got;
+      if (got.missing && !dead) toast(missingText(got.missing, got.of), 'bad');
+      const all = inOrder(recs.flatMap(clipsOf));
+      // (the whole day: without the evening before of a drive that ran into it)
+      return { recs, all, list: h === null ? all.filter((c) => c.key.slice(0, 10) >= day) : clipsOfHour(all, day, h), part: got.missing ? `${recs.length} of ${got.of} recordings` : '' };
+    }
+    /** Put a playlist in place: list is what plays, of all the clips of recs. */
+    function usePlaylist({ recs, all, list, part = '' }) {
+      clips = list;
+      partOf = part;
+      // (where the clocks went back between two clips an hour passed that their names do not show)
+      const turned = (a, b) => (b.clockBack && !a.clockBack ? 3600 : 0);
+      durations = clips.map((c, k) => (clips[k + 1] ? Math.min(60, Math.max(1, (clips[k + 1].at - c.at) / 1000 + turned(c, clips[k + 1]))) : 60));
+      events = [];
+      // (every recording's: a minute two of them hold is in the playlist once)
+      for (const rec of recs) {
+        const at = stampMs(rec.eventAt);
+        // (an event whose clips are gone has no place here)
+        const own = clipsOf(rec);
+        if (!fin(at) || !own.length) continue;
+        const again = own[own.length - 1].clockBack;
+        let of = null;
+        for (const c of all) if (c.at <= at && (again || !c.clockBack)) of = c;
+        // (an event of another hour is not in this one)
+        const ci = of ? clips.indexOf(of) : -1;
+        if (ci >= 0) events.push({ clip: ci, offset: Math.min(durations[ci], (at - clips[ci].at) / 1000), why: rec.event?.reason || '' });
+      }
+    }
+    function drawHours() {
+      const box = q('#vw-hours');
+      const html = hourButtonsHtml(hours ? hours.hours : recId ? [] : hoursIn(clips, day), recId ? -1 : hour, clockPref.h24, { button: 'btn sm' });
+      box.hidden = !html;
+      box.innerHTML = html;
+      // (the chosen one in sight, on a phone too)
+      const on = $('[aria-pressed="true"]', box);
+      if (on) on.parentElement.scrollLeft = on.offsetLeft - on.parentElement.offsetLeft - 60;
+    }
+    /** Which button is down, without drawing them again (the keyboard stays where it is). */
+    function pressHour(h) {
+      for (const b of $$('[data-dh-hour]', q('#vw-hours'))) b.setAttribute('aria-pressed', String(b.dataset.dhHour === String(h ?? '')));
+    }
+    const dayAddress = () => history.replaceState(null, '', `#/viewer/${encodeURIComponent(v.id)}/day/${encodeURIComponent(day)}${hour === null ? '' : `?hour=${String(hour).padStart(2, '0')}`}`);
+    // HW3 or HW4 from the footage itself, as the built-in Viewer does: only
+    // HW4 cars record the pillar cameras, so without them the cockpit has no
+    // pillar windows and the repeaters stand beside the front camera
+    const fitPillars = () => cockpit.classList.toggle('hw3', !clips.some((c) => c.cams.left_pillar || c.cams.right_pillar));
+    let hourSeq = 0;
+    /** Another hour of the day, or all of it (null): what is on screen stays when it is in there. to: { clip, second } to go to. */
+    async function showHour(h, to = null) {
+      const mine = ++hourSeq;
+      const back = () => pressHour(recId ? -1 : hour);
+      pressHour(h);
+      let got;
+      try {
+        got = await readClips(h);
+      } catch (err) {
+        if (!dead && mine === hourSeq) { back(); toast(err.message, 'bad'); }
+        return;
+      }
+      if (dead || mine !== hourSeq) return;
+      if (!got.list.length) { back(); toast('There is no footage there any more.', 'bad'); return; }
+      const was = clips[index];
+      const t = now();
+      const len = durations[index];
+      const run = playing || wanted === pauses;
+      recId = null;
+      hour = h;
+      usePlaylist(got);
+      scrubPos = null;
+      let at = null;
+      if (to) {
+        const i = indexOfKey(clips, to.clip);
+        if (i >= 0) at = { index: i, t: to.second };
+      } else at = sameMoment(clips, was, t);
+      routed.clear();
+      map.clearRoute();
+      // the same videos: they just go on
+      if (at && !to && !waitBack && CAMS.every((k) => clips[at.index].cams[k] === was.cams[k])) {
+        index = at.index;
+        durations[index] = len;
+        if (telem) { routed.add(clips[index]); map.addRoute(clips[index].key, telem.rec); }
+        title();
+        paint();
+      } else loadClip(at?.index ?? 0, at?.t ?? 0, run);
+      // (marks set in an open panel follow their clips)
+      if (!xp.isOpen()) xp.reset();
+      dayAddress();
+      drawList();
+      fitPillars();
+      fit();
+      loadLengths();
+      loadRoute();
+    }
+    const offHours = wireHours(q('#vw-hours'), { onHour: (h) => showHour(h) });
 
     async function setup() {
       let target = params[1] || null;
@@ -407,9 +523,14 @@ export default {
       if (target === 'day') {
         day = params[2];
         recId = null;
-        await loadDayList(day);
-        const details = await pool(dayRecs, 6, (r) => detail(r.id));
-        clips = details.filter(Boolean).flatMap(clipsOf).sort((a, b) => a.at - b.at);
+        hour = readHour(query?.get('hour'));
+        await Promise.all([loadDayList(day), loadHours()]);
+        if (hour !== null && hours?.hours.length && !hours.hours.some((h) => h.hour === hour)) {
+          if (!dead) toast(`There is no footage from ${hourLabel(hour, clockPref.h24)} that day. This is the whole day.`);
+          hour = null;
+          if (!dead) dayAddress();
+        }
+        usePlaylist(await readClips(hour));
       } else {
         if (!target) {
           // the newest recording
@@ -420,18 +541,11 @@ export default {
         const d = await detail(target);
         recId = d.id;
         day = d.day;
-        clips = clipsOf(d);
-        await loadDayList(day);
+        details.set(d.id, d);
+        const own = clipsOf(d);
+        usePlaylist({ recs: [d], all: own, list: own });
+        await Promise.all([loadDayList(day), loadHours()]);
       }
-      events = [];
-      for (const rec of new Set(clips.map((c) => c.rec))) {
-        const at = stampMs(rec.eventAt);
-        if (!fin(at)) continue;
-        let ci = -1;
-        clips.forEach((c, k) => { if (c.rec === rec && c.at <= at) ci = k; });
-        if (ci >= 0) events.push({ clip: ci, offset: (at - clips[ci].at) / 1000, why: rec.event?.reason || '' });
-      }
-      durations = clips.map((c, k) => (clips[k + 1] ? Math.min(60, Math.max(1, (clips[k + 1].at - c.at) / 1000)) : 60));
       return clips.length > 0;
     }
 
@@ -440,8 +554,10 @@ export default {
     function title() {
       const c = clips[index];
       const rec = c?.rec;
+      const shown = recId ? rec?.day : day; // (a drive can have begun the day before)
+      const part = recId ? timeOf(rec?.start) : `${hour !== null ? hourLabel(hour, clockPref.h24) : `${rec?.day === day ? `${timeOf(rec.start)} · ` : ''}whole day`}${partOf ? `, ${partOf}` : ''}`;
       q('#vw-title').innerHTML = rec
-        ? `<span class="chip ${rec.category === 'Sentry' ? 'magenta' : rec.category === 'Saved' ? 'green' : 'teal'}">${esc(rec.category)}</span><span class="vw-date"><span class="d-long">${esc(dayTitle(rec.day))}</span><span class="d-short">${esc(shortDay(rec.day))}</span></span><span class="muted">${esc(timeOf(rec.start))}${recId ? '' : ' · whole day'}</span>`
+        ? `<span class="chip ${rec.category === 'Sentry' ? 'magenta' : rec.category === 'Saved' ? 'green' : 'teal'}">${esc(rec.category)}</span><span class="vw-date"><span class="d-long">${esc(dayTitle(shown))}</span><span class="d-short">${esc(shortDay(shown))}</span></span><span class="muted">${esc(part)}</span>`
         : '';
       q('#vw-why').innerHTML = rec ? `${rec.event?.reason ? `<span class="chip">${esc(humanize(rec.event.reason))}</span>` : ''}${rec.event?.city ? `<span class="muted small">${icon('pin', 'ico-sm')} ${esc([rec.event.street, rec.event.city].filter(Boolean).join(', '))}</span>` : ''}` : '';
     }
@@ -468,10 +584,18 @@ export default {
       return true;
     }
     let clipSeq = 0;
+    let masterFailed = null; // what loadClip does when the master's file is damaged
     let pauses = 0; // a pause while a clip change waits for its cameras keeps it paused
+    let pendingAt = null; // the second asked for while a clip loads (its videos still say 0)
+    let waitBack = null; // waiting for a clip the server could not send
+    let wanted = -1; // `pauses` when a clip was opened to play (the same still: it is to play)
     function loadClip(i, at = 0, autoplay = playing, eventOffset = null) {
       const mine = ++clipSeq;
       const pausedBefore = pauses; // (a pause from here on keeps it paused)
+      waitBack?.();
+      waitBack = null;
+      pendingAt = Math.max(0, at);
+      wanted = autoplay ? pauses : -1;
       index = Math.max(0, Math.min(clips.length - 1, i));
       const c = clips[index];
       for (const k of CAMS) {
@@ -495,8 +619,18 @@ export default {
       scrubber.warm([c, clips[index + 1], clips[index - 1]].flatMap((x) => (x ? Object.values(x.cams) : [])));
       // a picture at once: the preview of this second until the videos show theirs
       scrubber.show(CAMS.map((k) => ({ video: vids[k], src: c.cams[k] })), at);
+      masterFailed = null;
+      if (!master) pendingAt = null;
       if (!master && autoplay && skip('it has no video.')) return;
+      let started = false;
       const start = () => {
+        if (started || mine !== clipSeq || dead) return;
+        started = true;
+        const len = vids[master]?.duration;
+        if (fin(len) && len > 0) durations[index] = len;
+        at = now(); // (moved on while it loaded: there)
+        pendingAt = null;
+        if (autoplay) skipped = 0;
         // (a camera already there is not sent a seek: even one to where it is
         // throws its decoded frames away, about half a second for six)
         // A shortened recording can end before the event in its metadata.
@@ -506,8 +640,8 @@ export default {
         }
         scrubber.release(CAMS.map((k) => vids[k]));
         // the next clip loads in this one's last seconds (camSync.clipAhead)
-        const next = clips[index + 1];
-        ahead.follow(vids[master], () => (next ? CAMS.map((k) => next.cams[k] && media(next.cams[k])) : []));
+        // (the next one then: the playlist can have become another hour's)
+        ahead.follow(vids[master], () => { const next = clips[index + 1]; return next ? CAMS.map((k) => next.cams[k] && media(next.cams[k])) : []; });
         // every camera ready first, so they start as one
         const ready = readyTogether(camsHere().map((k) => vids[k]));
         if (!autoplay) {
@@ -521,8 +655,19 @@ export default {
           play();
         });
       };
-      if (master && vids[master].readyState >= 1) start();
-      else if (master) vids[master].addEventListener('loadedmetadata', start, { once: true });
+      // the master starts the clip; when its file is damaged the next camera
+      // does, or the previews would stay over the others
+      const whenOpen = () => {
+        if (!master) return;
+        if (vids[master].readyState >= 1) start();
+        else vids[master].addEventListener('loadedmetadata', start, { once: true });
+      };
+      masterFailed = () => {
+        pickMaster();
+        if (!started) whenOpen();
+        else if (master && playing) play();
+      };
+      whenOpen();
       title();
       loadTelemetry();
       paint();
@@ -530,11 +675,14 @@ export default {
 
     function play() {
       if (!clips.length) return;
+      // (no camera could be opened: loaded again, the connection may be back)
+      if (!master && camsHere().length) { loadClip(index, now(), true); return; }
       playing = true;
       sky?.hold('video', true);
       for (const k of camsHere()) {
         if (vids[k].dataset.bad) continue;
         vids[k].playbackRate = opts.speed;
+        if (master && pastEnd(vids[master], vids[k])) continue;
         vids[k].play().catch(() => {});
       }
       sync();
@@ -563,7 +711,8 @@ export default {
           const el = vids[k];
           if (k === master || el.dataset.bad || el.readyState < 1) continue;
           if (!el.seeking) { try { syncTo(m, el, opts.speed); } catch { /* later */ } }
-          if (el.paused && !m.paused) el.play().catch(() => {});
+          // (an ended one would start again from its first picture)
+          if (el.paused && !m.paused && !el.ended) el.play().catch(() => {});
         }
       }
       syncTimer = setTimeout(sync, 150);
@@ -571,7 +720,7 @@ export default {
 
     const offsetOf = (i) => durations.slice(0, i).reduce((a, b) => a + b, 0);
     const totalDur = () => durations.reduce((a, b) => a + b, 0);
-    function now() { return master ? vids[master].currentTime || 0 : 0; }
+    function now() { return pendingAt ?? (master ? vids[master].currentTime || 0 : 0); }
 
     function seekGlobal(t) {
       const tot = totalDur();
@@ -580,6 +729,7 @@ export default {
       while (i < clips.length - 1 && t >= offsetOf(i + 1)) i++;
       const local = t - offsetOf(i);
       if (i !== index) loadClip(i, local, playing);
+      else if (pendingAt !== null) pendingAt = local; // (still loading: it opens there)
       else for (const k of camsHere()) { try { vids[k].currentTime = local; } catch { /* not ready */ } }
       paint();
     }
@@ -635,12 +785,13 @@ export default {
       telemFor = path;
       paintHud();
       if (!path) return;
-      const t = await tele.load(path);
+      const t = await tele.load(path).catch(() => undefined); // (undefined: it could not be read)
       if (dead || telemFor !== path) return;
-      telem = t;
-      map.addRoute(c.key, t?.rec);
+      telem = t || null;
+      if (t !== undefined) { routed.add(c); map.addRoute(c.key, t?.rec); }
       paintHud();
     }
+    const routed = new Set(); // the clips whose route the map has
     // every clip's length from the server's speed index (one reading a
     // second): the last clip of a drive is often well under a minute
     async function loadLengths() {
@@ -656,14 +807,30 @@ export default {
       }
       paint();
     }
-    // the rest of the playlist's route, a few clips at a time, nearest first
+    // the rest of the playlist's route, a few clips at a time, nearest to what plays first
     async function loadRoute() {
-      const order = clips.map((c, k) => [Math.abs(k - index), c]).sort((a, b) => a[0] - b[0]).map(([, c]) => c).slice(0, 40);
-      for (let k = 0; k < order.length && !dead; k += 4) {
-        await Promise.all(order.slice(k, k + 4).map(async (c) => {
-          const t = await tele.load(c.cams.front || Object.values(c.cams)[0]);
-          if (!dead && t) map.addRoute(c.key, t.rec);
+      const list = clips; // (another hour chosen: that one's own run goes on)
+      const left = list.map((_, k) => k);
+      const tries = new Map();
+      while (left.length && !dead && clips === list) {
+        left.sort((a, b) => Math.abs(a - index) - Math.abs(b - index));
+        let failed = false;
+        await Promise.all(left.splice(0, 4).map(async (k) => {
+          const c = list[k];
+          if (routed.has(c)) return;
+          try {
+            const t = await tele.load(c.cams.front || Object.values(c.cams)[0]);
+            if (dead || clips !== list || routed.has(c)) return;
+            routed.add(c);
+            // (a whole day: a few points a second draw the same line)
+            if (t) map.addRoute(c.key, t.rec.filter((_, n) => n % 8 === 0 || n === t.rec.length - 1));
+          } catch {
+            failed = true;
+            tries.set(k, (tries.get(k) || 0) + 1);
+            if (tries.get(k) < 3) left.push(k);
+          }
         }));
+        if (failed) await new Promise((res) => { setTimeout(res, 5000); });
       }
     }
     function paintHud() {
@@ -676,11 +843,12 @@ export default {
       const r = tele.at(telem, now() * 1000);
       if (!r) { hud.hidden = true; return; }
       hud.hidden = false;
-      const sp = fin(r.speed) ? (opts.unit === 'mph' ? r.speed * 2.23694 : r.speed * 3.6) : null;
+      // (negative in reverse)
+      const sp = fin(r.speed) ? Math.abs(r.speed) * (opts.unit === 'mph' ? 2.23694 : 3.6) : null;
       hud.innerHTML = `<div class="hud-speed"><b>${sp === null ? '—' : Math.round(sp)}</b><span>${opts.unit === 'mph' ? 'mph' : 'km/h'}</span></div>
         <div class="hud-row"><span class="hud-tag on">${esc(r.gear)}</span><span class="hud-tag${r.pilot !== 'Off' ? ' on' : ''}">${esc(r.pilot === 'Off' ? 'Manual' : r.pilot)}</span></div>
         <div class="hud-row"><span class="hud-tag blink${r.left ? ' on' : ''}" aria-label="Left blinker">◀</span><span class="hud-tag"><svg class="ico hud-wheel" style="transform:rotate(${fin(r.steer) ? Math.max(-540, Math.min(540, r.steer)).toFixed(0) : 0}deg)" aria-hidden="true"><use href="#i-wheel"/></svg>${fin(r.steer) ? `${Math.round(r.steer)}°` : ''}</span><span class="hud-tag blink${r.right ? ' on' : ''}" aria-label="Right blinker">▶</span></div>
-        <div class="hud-row"><span class="hud-tag${r.brake ? ' brake' : ''}">${r.brake ? 'Brake' : 'No brake'}</span><span class="hud-tag">Pedal ${fin(r.accel) ? Math.round(r.accel * (r.accel <= 1 ? 100 : 1)) : 0}%</span></div>
+        <div class="hud-row"><span class="hud-tag${r.brake ? ' brake' : ''}">${r.brake ? 'Brake' : 'No brake'}</span><span class="hud-tag">Pedal ${fin(r.accel) ? Math.round(telem.pedal(r.accel)) : 0}%</span></div>
         ${fin(r.lat) && fin(r.lon) && (r.lat || r.lon) ? `<div class="hud-row"><span class="hud-tag">${icon('pin')}${r.lat.toFixed(5)}, ${r.lon.toFixed(5)}${fin(r.heading) ? ` · ${Math.round(r.heading)}°` : ''}</span></div>` : ''}`;
     }
 
@@ -698,17 +866,34 @@ export default {
     // ---------- video events ----------
     for (const k of CAMS) {
       const el = vids[k];
-      el.addEventListener('error', () => {
-        if (!el.getAttribute('src')) return;
+      el.addEventListener('error', async () => {
+        const src = el.getAttribute('src');
+        if (!src) return;
+        const mine = clipSeq;
+        const stoppedAt = pendingAt ?? (el.currentTime || 0);
         el.dataset.bad = '1';
+        if (k === master) masterFailed?.();
+        // a lost connection is not a damaged file
+        const readable = await fileAnswers(src);
+        if (dead || mine !== clipSeq || el.getAttribute('src') !== src) return;
+        if (!readable) {
+          const away = shareAway(src);
+          note(k, away ? '<b>The footage share is away</b><span>The server cannot reach it right now.</span>' : '<b>The connection was lost</b><span>The server could not send this video.</span>');
+          if (waitBack || !camsHere().every((c) => vids[c].dataset.bad)) return;
+          // every camera: the clip waits here and opens again by itself
+          const resume = playing || wanted === pauses;
+          pause();
+          const paused = pauses;
+          pendingAt = stoppedAt;
+          waitBack = whenBack(src, () => { if (!dead && mine === clipSeq) loadClip(index, now(), resume && pauses === paused); });
+          q('#clipline').textContent = away ? 'The footage share is away: the server cannot reach it right now. This clip opens by itself when the share is back.'
+            : 'The connection was lost: the server could not send this clip. It opens by itself when the connection is back.';
+          return;
+        }
         const codec = clips[index]?.codecs[k];
         note(k, `<b>This browser can’t play this video</b><span>${codec ? `${esc(CODEC[codec] || codec)} isn’t supported here.` : 'The format isn’t supported here.'} Try another browser, or convert it in the Encoder.</span><a class="btn sm" href="${esc(el.getAttribute('src'))}" download>${icon('download')} Download</a>`);
-        if (k === master) {
-          const was = master;
-          pickMaster();
-          if (master && master !== was && playing) play();
-        }
-        if (camsHere().every((c) => vids[c].dataset.bad)) {
+        if (!waitBack && camsHere().every((c) => vids[c].dataset.bad)) {
+          pendingAt = null;
           if (playing && skip('the files are damaged or this browser cannot play them.')) return;
           pause();
           q('#clipline').textContent = 'This clip can’t be played: the files may be damaged, or this browser can’t play the format.';
@@ -908,12 +1093,10 @@ export default {
     } catch (err) {
       q('#vw-title').innerHTML = `<span class="note bad">${esc(err.message)}</span>`;
     }
-    if (dead) { tip.destroy(); moments.destroy(); extras.destroy(); slots.destroy(); map.destroy(); xp.destroy(); return {}; }
+    if (dead) { offHours(); tip.destroy(); moments.destroy(); extras.destroy(); slots.destroy(); map.destroy(); xp.destroy(); return {}; }
     drawList();
-    // HW3 or HW4 from the footage itself, as the built-in Viewer does: only
-    // HW4 cars record the pillar cameras, so without them the cockpit has no
-    // pillar windows and the repeaters stand beside the front camera
-    cockpit.classList.toggle('hw3', !clips.some((c) => c.cams.left_pillar || c.cams.right_pillar));
+    if (ok) drawHours();
+    fitPillars();
     fit();
     if (!ok) {
       ctrlEl.remove();
@@ -928,7 +1111,7 @@ export default {
       const ev = events[0];
       // a link to a moment (search by place): ?at=<clip>~<second>; a drive (Drives) plays at once: &autoplay=1
       const [atClip, atSec] = String(query?.get('at') || '').split('~');
-      const atIdx = atClip ? clips.findIndex((c) => c.key === atClip) : -1;
+      const atIdx = atClip ? indexOfKey(clips, atClip) : -1;
       if (atIdx >= 0) loadClip(atIdx, Math.max(0, (Number(atSec) || 0) - 3), query?.get('autoplay') === '1');
       else if (ev && recId) loadClip(ev.clip, Math.max(0, ev.offset - 8), false, ev.offset);
       else loadClip(0, 0, false);
@@ -937,6 +1120,8 @@ export default {
       fit();
       loadLengths();
       loadRoute();
+      // Export on the Footage page: the panel, from the start of what is loaded to its end
+      if (query?.get('export') === '1') xp.openWith();
     }
 
     function setUnit(u) {
@@ -953,7 +1138,9 @@ export default {
     return {
       destroy() {
         dead = true;
+        waitBack?.();
         offUnits();
+        offHours();
         tip.destroy();
         moments.destroy();
         extras.destroy();

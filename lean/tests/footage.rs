@@ -556,7 +556,8 @@ fn rb51_scheduled_expiry_stops_between_items_when_the_rule_is_disabled() {
     let recordings = ids(&f.app).into_iter().map(|(id,_)| id).collect::<Vec<_>>();
     bin::trash(&f.app,"car",&recordings,"manual").unwrap();
     call(&f,"PUT","vehicles/car/policy",json!({"binDays":1,"enabled":true,"runAt":"00:00"})).unwrap();
-    manager_db(&f,"UPDATE bin_items SET trashed_at=1;
+    manager_db(&f,"UPDATE bin_items SET trashed_at=strftime('%s','now','-3 days')*1000;
+        UPDATE settings SET value=json_remove(value,'$.armedAt') WHERE key='policy:car';
         CREATE TRIGGER pause AFTER DELETE ON bin_items BEGIN
         UPDATE settings SET value=json_set(value,'$.enabled',json('false')) WHERE key='policy:car'; END;");
     assert!(policies::tick(&f.app,chrono::Local::now()));
@@ -678,7 +679,10 @@ fn only_the_clip_a_conversion_has_in_hand_is_refused() {
 fn protected_recordings_stay_and_protect_counts() {
     let f = fixture("protect", &[(A, b"clip"), (B, b"clip")]);
     let (a, b) = (id_at(&f.app, "2020-01-01 08:00:00"), id_at(&f.app, "2020-01-01 09:00:00"));
-    assert_eq!(call(&f, "POST", "vehicles/car/protect", json!({ "ids": [a, "nope"] })).unwrap(), json!({ "ok": true, "count": 1 }));
+    assert_eq!(call(&f, "POST", "vehicles/car/protect", json!({ "ids": [a, "nope"] })).unwrap(), json!({ "ok": true, "count": 1, "missing": 1 }));
+    // none of them is there any more: said, not "protected"
+    assert_eq!(call(&f, "POST", "vehicles/car/protect", json!({ "ids": ["nope"] })).unwrap_err().0, 409);
+    assert_eq!(call(&f, "POST", "vehicles/car/protect", json!({ "ids": [] })).unwrap(), json!({ "ok": true, "count": 0 }));
     assert!(f.app.state_of("car").unwrap().recordings.iter().find(|r| r.id == a).unwrap().protected);
     assert_eq!(call(&f, "POST", "vehicles/car/trash-preview", json!({ "ids": [a, b] })).unwrap(), json!({ "recordings": 1, "can": null }));
     let out = call(&f, "POST", "vehicles/car/trash", json!({ "ids": [a, b] })).unwrap();
@@ -736,6 +740,7 @@ fn an_interrupted_move_is_settled_and_unlisted_folders_recovered() {
     let orphan = format!("{BIN_DIR}/mvh7bbbb-deadbeef/{EV}.binned");
     write(&f.root, &orphan, b"clip");
     write(&f.root, &format!("{BIN_DIR}/mvh7cccc-00000000/x.txt"), b"not binned");
+    std::fs::create_dir_all(f.root.join(format!("{BIN_DIR}/mvh7dddd-00000000/TeslaCam/RecentClips"))).unwrap();
     // a restore of a pending item is refused
     assert_eq!(bin::restore(&f.app, id).unwrap_err().status, 409);
     assert_eq!(bin::reconcile(&f.app,"car").unwrap(),(0,2));
@@ -743,11 +748,79 @@ fn an_interrupted_move_is_settled_and_unlisted_folders_recovered() {
     assert_eq!(legacy.files,files);
     assert!(legacy.held() && bin::restore(&f.app,id).unwrap_err().status == 409);
     let recovered = f.core.db().bin_item("mvh7bbbb-deadbeef").unwrap().unwrap();
-    assert_eq!((recovered.category.as_str(),recovered.files[0].rel.as_str()),("Sentry",EV));
-    assert!(f.root.join(format!("{BIN_DIR}/mvh7cccc-00000000/x.txt")).is_file());
+    assert_eq!((recovered.category.as_str(), recovered.label.as_str(), recovered.files[0].rel.as_str()), ("Sentry", "Sentry (recovered after a restart)", EV));
+    assert!(f.root.join(format!("{BIN_DIR}/mvh7cccc-00000000/x.txt")).exists(), "a file it does not know is never deleted");
+    assert!(!f.root.join(format!("{BIN_DIR}/mvh7dddd-00000000")).exists(), "an empty item folder goes");
     bin::restore(&f.app,"mvh7bbbb-deadbeef").unwrap();
     assert!(f.root.join(&files[0].bin_rel).exists() && f.root.join(A2).exists() && f.root.join(EV).exists());
     assert_eq!(f.core.db().bin_items(None).unwrap().len(),2);
+}
+
+#[test]
+fn an_unlisted_bin_folder_that_cannot_be_read_is_kept_and_listed_once_it_can() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    let f = fixture("reconcile-unread", &[(A, b"clip")]);
+    let (one, two) = ("mvh7aaaa-0badf00d", "mvh7bbbb-deadbeef");
+    let clip = format!("{BIN_DIR}/{one}/{EV}.binned");
+    write(&f.root, &clip, b"clip");
+    write(&f.root, &format!("{BIN_DIR}/{two}/{B}.binned"), b"clip");
+    let inner = f.root.join(&clip).parent().unwrap().to_path_buf();
+    mode(&inner, 0o000);
+    if std::fs::read_dir(&inner).is_ok() {
+        // (permissions do not stop root)
+        mode(&inner, 0o755);
+        return;
+    }
+    let settled = bin::reconcile(&f.app, "car");
+    mode(&inner, 0o755);
+    assert_eq!(settled.unwrap(), (0, 1), "the other one is listed");
+    assert!(f.root.join(&clip).exists());
+    assert!(f.core.db().bin_item(one).unwrap().is_none());
+    assert_eq!(bin::reconcile(&f.app, "car").unwrap(), (0, 1));
+    assert_eq!(f.core.db().bin_item(one).unwrap().unwrap().files[0].rel, EV);
+}
+
+#[test]
+fn a_removed_vehicle_takes_its_cleanup_rule_with_it() {
+    let f = fixture("remove-rule", &[(A, b"clip")]);
+    call(&f, "PUT", "vehicles/car/policy", json!({ "enabled": true, "keepDays": { "Recent": 7 }, "binDays": 7 })).unwrap();
+    f.app.footage.policy_retry.lock().unwrap().insert("car".into(), f64::MAX);
+    call(&f, "DELETE", "vehicles/car", json!(null)).unwrap();
+    assert_eq!(f.core.db().get("policy:car").unwrap(), None);
+    assert_eq!(f.core.db().get("footageMount:car").unwrap(), None);
+    assert!(f.app.footage.policy_retry.lock().unwrap().is_empty());
+}
+
+#[test]
+fn days_until_full_counts_every_vehicle_on_the_disk() {
+    let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let rel = |h: u32| format!("TeslaCam/RecentClips/{day}_{h:02}-00-00-front.mp4");
+    let gb = vec![0u8; 1 << 20];
+    let f = fixture("shared-disk", &[(&rel(1), &gb)]);
+    let storage = |id: &str| {
+        let list = call(&f, "GET", "vehicles", json!(null)).unwrap();
+        list["vehicles"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap()["storage"].clone()
+    };
+    let keep = json!({ "enabled": true, "keepDays": { "Recent": 30, "Sentry": 30, "Saved": 30, "Other": 30 } });
+    call(&f, "PUT", "vehicles/car/policy", keep.clone()).unwrap();
+    let alone = storage("car");
+    assert!(alone.get("sharedPerDay").is_none() && alone["capped"] == true, "{alone}");
+    // a second car on the same disk, with as much a day and no limit
+    let van = f.dir.join("footage/van");
+    write(&van, &rel(2), &gb);
+    f.app.vehicles.add(&json!({ "id": "van", "name": "Van", "source": { "type": "path", "path": van.to_string_lossy() } })).unwrap();
+    wait(|| f.app.vehicles.share("van").is_some_and(|s| s.is_writable()));
+    f.app.scan_now("van", false).unwrap();
+    for id in ["car", "van"] {
+        let s = storage(id);
+        assert_eq!(s["perDay"], alone["perDay"], "its own footage");
+        assert_eq!(s["sharedPerDay"].as_f64().unwrap(), 2.0 * alone["perDay"].as_f64().unwrap());
+        assert_eq!(s["daysLeft"].as_f64().unwrap(), (s["free"].as_f64().unwrap() / s["sharedPerDay"].as_f64().unwrap()).floor());
+        assert_eq!(s["capped"], false, "the other one fills it");
+    }
+    call(&f, "PUT", "vehicles/van/policy", keep).unwrap();
+    assert_eq!(storage("car")["capped"], true);
 }
 
 #[test]
@@ -782,7 +855,7 @@ fn policies_preview_run_and_empty_the_bin_after_days() {
     f.app.scan_now("car",false).unwrap();
     bin::trash(&f.app,"car",&[id_at(&f.app,"2019-01-01 08:00:00")],"manual").unwrap();
     let old = f.core.db().bin_items(None).unwrap().remove(0);
-    manager_db(&f,"UPDATE bin_items SET trashed_at=1");
+    manager_db(&f,"UPDATE bin_items SET trashed_at=strftime('%s','now','-12 days')*1000");
     let out = call(&f, "POST", "vehicles/car/policy/run", json!({ "expect": { "keepDays": { "Recent": 30, "Sentry": null }, "binDays": 10 } })).unwrap();
     assert_eq!(out["moved"].as_array().unwrap().len(), 2);
     assert!(!f.root.join(A).exists() && f.root.join(EV).exists());
@@ -824,6 +897,34 @@ fn trash_days_counts_and_moves_a_day() {
     assert_eq!(started["started"], true);
     wait(|| !f.root.join(B).exists());
     assert!(f.root.join(A).exists(), "the protected one stays");
+}
+
+#[test]
+fn trash_days_leaves_a_recording_that_runs_into_the_next_day() {
+    const LATE: &str = "TeslaCam/RecentClips/2020-01-01_23-59-00-front.mp4";
+    const PAST: &str = "TeslaCam/RecentClips/2020-01-02_00-00-00-front.mp4";
+    let f = fixture("dayspast", &[(A, b"clip"), (LATE, b"clip"), (PAST, b"clip")]);
+    for through in [false, true] {
+        let preview = call(&f, "POST", "vehicles/car/trash-days", json!({ "day": "2020-01-01", "through": through, "preview": true })).unwrap();
+        assert_eq!(preview, json!({ "recordings": 1, "bytes": 4, "protected": 0, "continuing": 1, "days": 1, "oldest": "2020-01-01", "can": null, "started": false }));
+    }
+    let started = call(&f, "POST", "vehicles/car/trash-days", json!({ "day": "2020-01-01", "through": true })).unwrap();
+    assert_eq!((&started["started"], &started["recordings"]), (&json!(true), &json!(1)));
+    wait(|| !f.root.join(A).exists() && f.core.jobs.lock().unwrap().iter().any(|j| j.0 == "done"));
+    assert!(f.root.join(LATE).exists() && f.root.join(PAST).exists(), "the drive past midnight stays whole");
+    // only it left: nothing to move, and why
+    let left = call(&f, "POST", "vehicles/car/trash-days", json!({ "day": "2020-01-01", "through": true })).unwrap();
+    assert_eq!((&left["started"], &left["recordings"], &left["continuing"]), (&json!(false), &json!(0), &json!(1)));
+    // protected, it counts as that alone
+    let late = id_at(&f.app, "2020-01-01 23:59:00");
+    call(&f, "POST", "vehicles/car/protect", json!({ "ids": [late] })).unwrap();
+    let kept = call(&f, "POST", "vehicles/car/trash-days", json!({ "day": "2020-01-01", "preview": true })).unwrap();
+    assert_eq!((&kept["protected"], kept.get("continuing")), (&json!(1), None));
+    call(&f, "POST", "vehicles/car/protect", json!({ "ids": [late], "protected": false })).unwrap();
+    // through the day it ends on: it goes
+    let started = call(&f, "POST", "vehicles/car/trash-days", json!({ "day": "2020-01-02", "through": true })).unwrap();
+    assert_eq!((&started["started"], started.get("continuing")), (&json!(true), None));
+    wait(|| !f.root.join(LATE).exists() && !f.root.join(PAST).exists());
 }
 
 #[test]
@@ -1141,6 +1242,59 @@ fn a_drive_mounted_below_the_footage_folder_that_is_gone_changes_nothing_until_i
     mounts(&f, &[(&recent, "ext4 /dev/sdb1", 17), (&sentry, "ext4 /dev/sdc1", 33)]);
     let st = f.app.scan_now("car", false).unwrap();
     assert!(st.kept == 0 && st.last_error.is_none() && st.file_list.len() == 3, "{:?}", st.last_error);
+}
+
+#[test]
+fn a_drive_said_to_be_gone_for_good_is_not_waited_for_any_more() {
+    let r = "TeslaCam/RecentClips/2026-11-10_06-00-00-front.mp4";
+    let s = "TeslaCam/SentryClips/2026-11-10_07-00-00/2026-11-10_06-59-00-front.mp4";
+    let f = fixture("drive-retired", &[(r, b"x"), (s, b"x")]);
+    let old = f.root.join("TeslaCam/SentryClips");
+    mounts(&f, &[(&old, "ext4 /dev/sdc1", 33)]);
+    f.app.scan_now("car", false).unwrap();
+    std::fs::remove_dir_all(&old).unwrap();
+    let r2 = "TeslaCam/RecentClips/2026-11-10_06-01-00-front.mp4";
+    write(&f.root, r2, b"x");
+    mounts(&f, &[]);
+    assert_eq!(f.app.scan_now("car", false).err().map(|e| e.status), Some(503));
+    // it needs the password again; without it nothing changes
+    let unsure = Caller { confirmed: false, ..admin() };
+    let refused = routes::handle(&f.app, &unsure, "POST", &["vehicles", "car", "scan"], &HashMap::new(), Some(&json!({ "driveGone": true }))).unwrap();
+    assert!(matches!(refused, Err(e) if e.status == 403));
+    assert_eq!(f.app.scan_now("car", false).err().map(|e| e.status), Some(503));
+    call(&f, "POST", "vehicles/car/scan", json!({ "driveGone": true })).unwrap();
+    wait(|| f.app.state_of("car").is_some_and(|st| st.last_error.is_none() && st.file_list.contains_key(r2)));
+    let st = f.app.state_of("car").unwrap();
+    assert!(st.file_list.contains_key(r) && !st.file_list.contains_key(s));
+    // the whole footage folder's drive, never noted (a server from before the notes)
+    // (a scan waits for the one in the background, which notes the mounts last)
+    f.app.scan_now("car", false).unwrap();
+    std::fs::remove_dir_all(f.root.join("TeslaCam")).unwrap();
+    f.core.db().del("footageMount:car").unwrap();
+    assert_eq!(f.app.scan_now("car", false).err().map(|e| e.status), Some(503));
+    f.app.forget_gone_drives("car").unwrap();
+    assert!(f.app.scan_now("car", false).unwrap().file_list.is_empty());
+}
+
+#[test]
+fn a_connection_test_s_mount_is_no_footage_of_a_vehicle_around_it() {
+    let f = fixture("smb-test-mount", &[(A, b"clip")]);
+    f.app.vehicles.remove("car").unwrap();
+    let footage = f.dir.join("footage");
+    f.app.vehicles.add(&json!({ "id": "all", "name": "All", "source": { "type": "path", "path": footage.to_string_lossy() } })).unwrap();
+    wait(|| f.app.vehicles.share("all").is_some_and(|s| s.is_writable()));
+    let test = footage.join("x-smb-test");
+    write(&test, B, b"another NAS");
+    mounts(&f, &[(&test, "cifs //nas/cam", 52)]);
+    let st = f.app.scan_now("all", false).unwrap();
+    assert_eq!(st.file_list.len(), 1, "only the vehicle's own");
+    // one an older server noted is not waited for either
+    let mut note = f.core.db().get("footageMount:all").unwrap().unwrap();
+    note["mounts"].as_array_mut().unwrap().push(json!({ "at": "x-smb-test", "mount": "cifs //nas/cam /" }));
+    f.core.db().set("footageMount:all", &note).unwrap();
+    std::fs::remove_dir_all(&test).unwrap();
+    mounts(&f, &[]);
+    assert!(f.app.scan_now("all", false).is_ok());
 }
 
 #[test]
@@ -1571,7 +1725,8 @@ fn a_cleanup_that_meets_footage_it_cannot_read_is_tried_again_soon_not_tomorrow(
     let a = "TeslaCam/RecentClips/2026-11-10_06-00-00-front.mp4";
     let b = "TeslaCam/SentryClips/2026-11-10_07-00-00/2026-11-10_06-59-00-front.mp4";
     let f = fixture("policy-retry", &[(a, b"x"), (b, b"x")]);
-    policies::set(&f.app, &admin(), "car", &json!({ "enabled": true, "runAt": "00:00" })).unwrap();
+    // (as one turned on before today: one turned on now first runs tomorrow)
+    f.core.db().set("policy:car", &json!({ "enabled": true, "runAt": "00:00" })).unwrap();
     let event = f.root.join("TeslaCam/SentryClips/2026-11-10_07-00-00");
     mode(&event, 0o000);
     if std::fs::read_dir(&event).is_ok() {
@@ -1965,4 +2120,38 @@ fn a_recycle_bin_run_whose_vehicle_cannot_be_read_again_moves_nothing_and_is_an_
     mend_in_db(&f, "settings");
     assert!(f.root.join(B).exists(), "nothing moved");
     assert!(f.core.db().bin_items(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_page_of_recordings_is_written_as_the_whole_answer_made_at_once_would_be() {
+    let f = fixture("slice-written", &[(A, b"clip"), (A2, b"clips"), (B, b"c"), (EV, b"event"), (EVT, b"png"), ("TeslaCam/SavedClips/2020-01-03_07-00-00/2020-01-03_06-59-00-left_repeater.mp4", b"x")]);
+    let body = |q: &[(&str, &str)]| {
+        let q: HashMap<String, String> = q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let res = sentry_lean::api::slice_route(&f.app, &axum::http::Method::GET, "/api/vehicles/car/recordings", &q, &axum::http::HeaderMap::new()).unwrap();
+        assert_eq!(res.status().as_u16(), 200);
+        let b = futures_util::FutureExt::now_or_never(http_body_util::BodyExt::collect(res.into_body())).unwrap().unwrap().to_bytes();
+        String::from_utf8(b.to_vec()).unwrap()
+    };
+    let st = f.app.state_of("car").unwrap();
+    let public = |n: usize| Value::Object(sentry_lean::footage::inventory::public(&st.recordings[n], &st.codecs));
+    let dates: Vec<String> = st.recordings.iter().map(|r| r.day.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().rev().collect();
+    let made = |total: usize, offset: f64, limit: f64, page: Vec<Value>| {
+        // (as the answer was made before: one object, "recordings" last)
+        let mut out = serde_json::Map::new();
+        out.insert("total".into(), json!(total));
+        out.insert("offset".into(), sentry_lean::footage::inventory::num(offset));
+        out.insert("limit".into(), sentry_lean::footage::inventory::num(limit));
+        out.insert("scannedAt".into(), sentry_lean::footage::inventory::num(st.scanned_at.unwrap()));
+        out.insert("scanning".into(), json!(false));
+        out.insert("error".into(), Value::Null);
+        out.insert("dates".into(), json!(dates));
+        out.insert("recordings".into(), Value::Array(page));
+        Value::Object(out).to_string()
+    };
+    let n = st.recordings.len();
+    assert_eq!(n, 4);
+    assert_eq!(body(&[]), made(n, 0.0, 100.0, (0..n).map(public).collect()));
+    assert_eq!(body(&[("offset", "1"), ("limit", "2")]), made(n, 1.0, 2.0, vec![public(1), public(2)]));
+    assert_eq!(body(&[("offset", "9")]), made(n, 9.0, 100.0, vec![]), "an empty page");
+    assert_eq!(body(&[("date", "1999-01-01")]), made(0, 0.0, 100.0, vec![]));
 }

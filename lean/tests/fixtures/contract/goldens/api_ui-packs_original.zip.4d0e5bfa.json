@@ -8,7 +8,7 @@
     "status": 200,
     "headers": {
       "content-type": "application/zip",
-      "content-disposition": "attachment; filename=\"sentry-six-manager-interface.zip\"",
+      "content-disposition": "attachment; filename=\"sentry-manager-interface.zip\"",
       "cache-control": "no-store",
       "x-content-type-options": "nosniff"
     },

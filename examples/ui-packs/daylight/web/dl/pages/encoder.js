@@ -5,6 +5,9 @@
 import '/web/vehicleEncoding.js';
 import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
 import { clipFailureWhy, UNFINISHED_FILE, withKeptOriginals } from '/web/clipFailure.js';
+import { resultText } from '/web/clipFailure.js';
+import { cpuLimitLine } from '/web/cpuLimits.js';
+import { autoWhy, checkedNow, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { api, esc, enc, icon, bytes, plural, pct, duration, meter, chip, emptyState, details, kv, confirmDialog, modal, toast, fail, busy, invoke, store, ago, fin, liveDraw, hourOpts, clockPref } from '../core.js';
 import { state, vehicle, setVehicle, vehiclePicker, vehicleById } from '../state.js';
@@ -26,12 +29,15 @@ const FAIL_WORDS = {
   'decode-failed': 'The original couldn’t be read',
   'probe-failed': 'The original couldn’t be read',
   'picture-mismatch': 'The picture check failed',
-  'encode-failed': 'The encoder stopped'
+  'encoder-failed': 'The encoder stopped',
+  'source-read-only': 'This server can’t write to its folder',
+  'out-of-memory': 'The server ran out of memory (tried again 3 times)',
+  'encoder-killed': 'The encode was stopped from outside the app (tried again 3 times)'
 };
 const QUALITY_WORD = { high: 'Best picture', balanced: 'Balanced', small: 'Smallest files' };
 
 // shared between visits: the converter's abilities, devices and folders
-const info = { caps: null, devices: null, context: null };
+const info = { caps: null, devices: null, context: null, answer: null };
 async function loadInfo(ctx) {
   // Devices, unlike the cached capabilities, are read on every visit.
   const devices = await readAfterStartup(() => invoke('devices'), ctx.alive, () => {
@@ -45,6 +51,7 @@ async function loadInfo(ctx) {
     info.caps || invoke('getCapabilities').catch(() => null),
     info.context || api('/api/studio/context').catch(() => null)
   ]);
+  info.answer = devices && typeof devices === 'object' ? devices : null;
   // several GPUs, or a helper server (node: each of its graphics cards and
   // its processor is a device of its own, grouped under the helper)
   const list = Array.isArray(devices?.devices) ? devices.devices : [];
@@ -52,6 +59,9 @@ async function loadInfo(ctx) {
   info.devices = gpus.length >= 2 || gpus.some((d) => d.kind === 'node')
     ? { lanes: [...gpus, list.find((d) => d.id === 'cpu') || { id: 'cpu', kind: 'cpu', name: 'CPU (software encoder)' }], defaults: devices.defaultDevices || {}, defaultDevice: devices.defaultDevice }
     : null;
+  // (a node's number set under Nodes, also from another interface or browser)
+  const set = window.SentryVehicleEncoding.withNodeCounts?.('daylight', store.get('lanes', null), list);
+  if (set) store.set('lanes', set);
 }
 const canReplace = () => info.caps?.replacement === 'available';
 
@@ -75,6 +85,12 @@ function parallelConfig() {
   const total = lanes.reduce((n, l) => n + l.concurrency, 0);
   if (!total) return { concurrency: defaultConcurrency() };
   return { concurrency: total, lanes };
+}
+// under "Clips at once": fewer CPU encodes run at once here than set, and why (a
+// line for each format it applies to: the format is chosen when a run starts)
+function cpuLimitHtml(run) {
+  const lines = (run.codec ? [run.codec] : ['h265', 'av1']).map((codec) => cpuLimitLine(info.answer, { ...run, codec })).filter(Boolean);
+  return lines.map((l) => `<p class="muted small cpu-limit" role="status">${esc(l)}</p>`).join('');
 }
 const deviceName = (d) => (d.kind === 'cpu' || d.id === 'cpu' ? 'Processor (CPU)' : d.kind === 'node' ? `Helper server: ${d.name || d.id}` : d.name || d.id);
 // a helper's own device, under its helper's name
@@ -147,6 +163,7 @@ async function overview(ctx) {
   const pace = new Pace();
   let snap;
   let nodeWaiting = null;
+  let convProblem = ''; // why what converts cannot be shown
   let auto = null;
   let autoOpen = false;
   let drawn = false;
@@ -154,6 +171,7 @@ async function overview(ctx) {
 
   const jobCard = () => {
     if (snap === undefined) return '<div class="card"><div class="loading"><span class="spin"></span><span>Checking…</span></div></div>';
+    if (!snap && convProblem) return `<div class="card"><h2>What converts can’t be shown here</h2><p class="muted">${esc(convProblem)}</p></div>`;
     const active = snap && ACTIVE.has(snap.state);
     // a stopped job can't be put away on the server: this browser hides it
     const finished = snap && !active && !snap.summaryDismissed && !store.get('hiddenJobs', []).includes(snap.id);
@@ -170,6 +188,7 @@ async function overview(ctx) {
     const v = vehicleForRoot(snap.config?.sourceRoot);
     const frac = c.fraction;
     const paused = PAUSED.has(snap.state);
+    const since = pausedLine(snap, clockPref.h24);
     const scanning = active && snap.discoveryComplete === false;
     const saved = Number(snap.counters?.savedBytes) || 0;
     const waiting = nodeWaiting && nodeWaiting.jobId === snap.id ? nodeWaiting.count : 0;
@@ -178,7 +197,7 @@ async function overview(ctx) {
     const summary = snap.summary;
     return `<div class="card enc-hero" id="job">
       <div class="row-between"><div><p class="eyebrow">${esc(v?.name || 'Footage')} · ${esc(CODEC_WORD[snap.config?.codec] || '')} · ${snap.config?.outputMode === 'replace' ? 'replacing originals' : 'keeping originals'}</p>
-        <h2 aria-live="polite">${esc(title)}</h2></div>
+        <h2 aria-live="polite">${esc(title)}</h2>${since ? `<p class="small" data-paused style="margin-top:6px;color:var(--warn)">${esc(since)}</p>` : ''}</div>
         ${active ? (paused ? chip('Paused', 'warn') : chip('Working', 'teal', 'bolt')) : snap.state === 'completed' ? (c.failed ? chip('Finished with problems', 'warn') : chip('Finished', 'good', 'check')) : chip(snap.state === 'cancelled' ? 'Stopped' : 'Problem', snap.state === 'cancelled' ? 'grey' : 'bad')}</div>
       <div><div class="big-progress"><b>${pct(frac * 100)}</b><span class="muted">${c.done.toLocaleString()} of ${c.total.toLocaleString()}${scanning ? '+' : ''} clips</span></div>
         <div style="margin-top:12px">${meter(frac, active && !paused ? 'big live' : paused ? 'big warn' : 'big')}</div>
@@ -187,7 +206,7 @@ async function overview(ctx) {
         <div class="stat"><span>Speed</span><b>${p.perMinute ? `${p.perMinute.toFixed(p.perMinute < 10 ? 1 : 0)}/min` : '—'}</b></div>
         <div class="stat"><span>Time left</span><b>${p.leftMs ? `${scanning ? '≥ ' : ''}${duration(p.leftMs)}` : active ? '—' : 'none'}</b></div>
         <div class="stat"><span>Working for</span><b>${duration(workingMs(snap))}</b></div>
-        <div class="stat"><span>Space saved</span><b>${bytes(summary?.savedBytes ?? saved)}</b></div>
+        <div class="stat"><span>${snap.config?.outputMode === 'separate' ? 'Copies smaller by' : 'Space saved'}</span><b>${bytes(summary?.savedBytes ?? saved)}</b></div>
         ${active ? `<div class="stat"><span>Converting now</span><b>${encodingNow}</b></div>` : ''}
         ${active && power?.jobId === snap.id && fin(power.run?.wh) ? `<div class="stat"><span>Energy so far${power.run.nodeWh > 0 ? ' (with helpers)' : ''}</span><b>${power.run.wh < 1000 ? `${power.run.wh.toFixed(power.run.wh < 100 ? 1 : 0)} Wh` : `${(power.run.wh / 1000).toFixed(1)} kWh`}</b></div>` : ''}
         ${active && power?.all ? `<div class="stat" title="${esc(power.split)}"><span>Power, all servers</span><b>${fin(power.all.totalW) ? `${Math.round(power.all.totalW)} W` : '—'}</b><small class="muted">${esc(power.split)}</small></div>` : ''}
@@ -215,7 +234,7 @@ async function overview(ctx) {
         ['New size', summary ? bytes(summary.outputVideoBytes) : bytes(snap.counters?.outputVideoBytes)],
         ['Live encoder', snap.progress?.fps ? `${snap.progress.fps} frames/s` : ''],
         ['Job', `<span class="mono">${esc(snap.id)}</span>`]
-      ])}${c.failedItems.length ? `<h4 style="margin:14px 0 6px">Clips that couldn’t be converted</h4><ul class="files">${c.failedItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(FAIL_WORDS[i.failure?.code] || String(i.failure?.code || 'failed').replace(/[-_]/g, ' '))}</span>${((why) => why ? `<span class="clip-why">${esc(why.plain)}${why.detail ? `<code>${esc(why.detail)}</code>` : ''}</span>` : '')(clipFailureWhy(i))}</li>`).join('')}</ul><p class="muted small">The originals of these clips were kept exactly as they were.</p>` : ''}${c.keptItems?.length ? `<h4 style="margin:14px 0 6px">Kept, though they didn’t shrink as much as chosen</h4><ul class="files">${c.keptItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(`${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`)}</span></li>`).join('')}</ul>` : ''}`)}
+      ])}${c.failedItems.length ? `<h4 style="margin:14px 0 6px">Clips that couldn’t be converted</h4><ul class="files">${c.failedItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(FAIL_WORDS[i.failure?.code] || resultText(i.failure?.code || 'operation-failed'))}</span>${((why) => why ? `<span class="clip-why">${esc(why.plain)}${why.detail ? `<code>${esc(why.detail)}</code>` : ''}</span>` : '')(clipFailureWhy(i))}</li>`).join('')}</ul><p class="muted small">The originals of these clips were kept exactly as they were.</p>` : ''}${c.keptItems?.length ? `<h4 style="margin:14px 0 6px">Kept, though they didn’t shrink as much as chosen</h4><ul class="files">${c.keptItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(`${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`)}</span></li>`).join('')}</ul>` : ''}`)}
     </div>`;
   };
 
@@ -223,11 +242,11 @@ async function overview(ctx) {
     if (info.devices) {
       const running = jobLanes(info.devices.lanes, s.config?.lanes);
       return `<div><h3 style="margin-bottom:4px">Clips at once</h3><p class="muted small">Changes apply right away. Clips already converting finish first.</p>
-        ${laneRows((d) => running.get(d.id) ?? 0, 'live')}</div>`;
+        ${laneRows((d) => running.get(d.id) ?? 0, 'live')}${cpuLimitHtml({ codec: s.config?.codec, profileId: s.config?.profileId, concurrency: s.config?.concurrency, lanes: s.config?.lanes })}</div>`;
     }
     const n = Number(s.config?.concurrency) || 1;
     return `<div class="row-between"><div><h3>Clips at once</h3><p class="muted small">More is faster if the server has room. Changes apply right away.</p></div>
-      ${stepper('live-conc', n)}</div>`;
+      ${stepper('live-conc', n)}</div>${cpuLimitHtml({ codec: s.config?.codec, profileId: s.config?.profileId, concurrency: n })}`;
   };
   const stepper = (id, n, label = 'clips at once') => `<div class="stepper" role="group" aria-label="${esc(label)}">
     <button type="button" data-step="${id}" data-d="-1" aria-label="Fewer"${n <= 1 ? ' disabled' : ''}>${icon('minus')}</button>
@@ -256,10 +275,11 @@ async function overview(ctx) {
     if (info.devices) {
       const counts2 = laneCounts();
       return `<div class="card"><h2>Clips at once</h2><p class="muted" style="margin:6px 0 10px">How many clips each device converts at the same time, for the next conversion. A speed test finds the best number.</p>
-        ${laneRows((d) => counts2.get(d.id) || 0, 'next')}
+        ${laneRows((d) => counts2.get(d.id) || 0, 'next')}${cpuLimitHtml(parallelConfig())}
         <div class="actions"><a class="btn btn-soft btn-sm" href="#/encoder/speed-test">${icon('speed')} Find the best numbers</a></div></div>`;
     }
     return `<div class="card"><div class="row-between"><div><h2>Clips at once</h2><p class="muted" style="margin-top:6px">For the next conversion. More is faster when the server has room to spare.</p></div>${stepper('next-conc', defaultConcurrency())}</div>
+      ${cpuLimitHtml({ concurrency: defaultConcurrency() })}
       <div class="actions"><a class="btn btn-soft btn-sm" href="#/encoder/speed-test">${icon('speed')} Find the best number</a></div></div>`;
   };
 
@@ -271,7 +291,11 @@ async function overview(ctx) {
     const mine = v ? s.configs.find((c) => c.sourceRoot === footageOf(v) || vehicleForRoot(c.sourceRoot)?.id === v.id) : null;
     const on = Boolean(s.enabled && mine);
     const others = s.configs.filter((c) => c !== mine).map((c) => vehicleForRoot(c.sourceRoot)?.name || c.sourceRoot);
-    const ch = mine ? { codec: mine.codec, profile: mine.profileId, quality: mine.qualityLevel || 'balanced', keepOffTarget: mine.keepOffTarget === true, keepLarger: mine.keepLarger === true, groups: mine.includedGroups, mode: mine.outputMode, verify: mine.verifyMode || 'quick' } : { ...lastChoices(), mode: canReplace() ? lastChoices().mode : 'separate' };
+    const ch = mine ? { codec: mine.codec, profile: mine.profileId, quality: mine.qualityLevel || 'balanced', keepOffTarget: mine.keepOffTarget === true, keepLarger: mine.keepLarger === true, groups: mine.includedGroups, mode: mine.outputMode, verify: mine.verifyMode || 'full' } : { ...lastChoices(), mode: canReplace() ? lastChoices().mode : 'separate' };
+    // (a size this form does not offer, set under Encoding per vehicle, is shown and kept)
+    const profiles = ['conservative', 'balanced', 'aggressive', 'quality', ...(['custom', 'smallest'].includes(mine?.profileId) ? [mine.profileId] : [])];
+    const profileWord = (p) => (p === 'custom' ? `Custom bitrate (${Number(mine.bitrateKbps) / 1000} Mbps)` : PROFILE_WORD[p]);
+    const verifies = [['quick', 'Quick (length, frames and driving data)'], ['full', 'Full (also plays every frame, slower)'], ...(ch.verify === 'off' ? [['off', 'Off (no checks)']] : [])];
     const win = s.window?.follow === 'off-peak' ? 'offpeak' : s.window ? 'hours' : 'any';
     const hours = Array.from({ length: 24 }, (_, h) => h);
     const hourName = (h) => new Date(2000, 0, 1, h).toLocaleTimeString([], hourOpts(clockPref.h24 ? { minute: '2-digit' } : {}));
@@ -285,6 +309,7 @@ async function overview(ctx) {
     return `<div class="card" id="auto"><div class="row-between"><div><h2>Automatic conversion</h2><p class="muted" style="margin-top:6px">New footage is converted by itself, a little at a time.</p></div>
         <label class="switch"><input type="checkbox" id="auto-on"${on ? ' checked' : ''}${v ? '' : ' disabled'}><span>${v ? `For ${esc(v.name)}` : 'Add a vehicle first'}</span></label></div>
       <p class="small" style="margin-top:12px">${chip(s.enabled ? 'On' : 'Off', s.enabled ? 'good' : 'grey')} <span class="muted">${esc(statusLine)}</span></p>
+      ${on && autoWhy(auto, mine.sourceRoot, (r) => vehicleForRoot(r)?.name || '') ? `<p class="small" style="margin-top:6px">${esc(autoWhy(auto, mine.sourceRoot, (r) => vehicleForRoot(r)?.name || ''))}.</p>` : ''}
       ${others.length ? `<p class="muted small" style="margin-top:6px">Also converting automatically: ${esc(others.join(', '))}.</p>` : ''}
       ${st.error ? `<div class="note note-warn" style="margin-top:10px">${icon('alert')}<span>The last check didn’t work: ${esc(describe({ code: st.error }))}</span></div>` : ''}
       <details class="more"${autoOpen ? ' open' : ''} id="auto-more"><summary>Options</summary><div class="more-body"><form id="auto-form" class="form-grid">
@@ -294,11 +319,14 @@ async function overview(ctx) {
         <label class="field" data-hours${win === 'hours' ? '' : ' hidden'}><span>Until</span><select class="input" name="end">${hours.map((h) => `<option value="${h}"${(s.window?.endHour ?? 6) === h ? ' selected' : ''}>${hourName(h)}</option>`).join('')}</select></label>
         <label class="check full" data-window${win === 'any' ? ' hidden' : ''}><input type="checkbox" name="hold"${s.holdManual ? ' checked' : ''}> <span>Pause conversions I start myself outside these times too</span></label>
         <label class="field"><span>Format</span><select class="input" name="codec"><option value="h265"${ch.codec === 'h265' ? ' selected' : ''}>H.265 (plays everywhere)</option><option value="av1"${ch.codec === 'av1' ? ' selected' : ''}>AV1 (smallest, slower)</option></select></label>
-        <label class="field"><span>How much smaller</span><select class="input" name="profile">${['conservative', 'balanced', 'aggressive', 'quality'].map((p) => `<option value="${p}"${ch.profile === p ? ' selected' : ''}>${esc(PROFILE_WORD[p])}</option>`).join('')}</select></label>
+        <label class="field"><span>How much smaller</span><select class="input" name="profile">${profiles.map((p) => `<option value="${p}"${ch.profile === p ? ' selected' : ''}>${esc(profileWord(p))}</option>`).join('')}</select></label>
+        <label class="field" data-quality${ch.profile === 'quality' ? '' : ' hidden'}><span>Quality level</span><select class="input" name="quality">${Object.entries(QUALITY_WORD).map(([q, t]) => `<option value="${q}"${ch.quality === q ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
+        <label class="field"><span>Check each copy</span><select class="input" name="verify">${verifies.map(([k, t]) => `<option value="${k}"${ch.verify === k ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
         <label class="check full"><input type="checkbox" name="offtarget"${ch.keepOffTarget ? ' checked' : ''}> <span>Keep clips that can’t shrink quite that much, as long as they’re still smaller than the original and pass every check</span></label>
         <label class="check full"><input type="checkbox" name="keeplarger"${ch.keepLarger ? ' checked' : ''}> <span>With constant quality: always convert, even a clip that comes out a little larger</span></label>
         <label class="field"><span>Originals</span><select class="input" name="mode"><option value="replace"${ch.mode === 'replace' ? ' selected' : ''}${canReplace() ? '' : ' disabled'}>Replace them once each copy checks out</option><option value="separate"${ch.mode === 'separate' ? ' selected' : ''}>Keep them; put copies in the converted folder</option></select></label>
         <fieldset class="full" style="border:0;padding:0;margin:0"><legend class="field" style="margin-bottom:6px">Which footage</legend><div class="row">${GROUPS.map((g) => `<label class="check"><input type="checkbox" name="group" value="${g}"${ch.groups.includes(g) ? ' checked' : ''}> ${GROUP_WORD[g]}</label>`).join('')}</div></fieldset>
+        ${mine ? `<p class="full muted small">${mine.outputMode === 'separate' && mine.destinationRoot ? `Copies go to ${esc(mine.destinationRoot)}. ` : ''}Devices: ${esc(window.SentryVehicleEncoding.devicesWords(mine, info.answer?.devices || info.devices?.lanes))}. These stay as they are when you save here; change them under <a href="#/policies/per-car">Encoding per vehicle</a>.</p>` : ''}
         <div class="full row"><button class="btn btn-primary" type="submit">Save options</button><button class="btn" type="button" id="auto-check"${s.enabled ? '' : ' disabled'}>${icon('refresh')} Check now</button></div>
       </form></div></details></div>`;
   };
@@ -409,10 +437,11 @@ async function overview(ctx) {
         form.querySelectorAll('[data-hours]').forEach((x) => { x.hidden = form.window.value !== 'hours'; });
         form.querySelector('[data-window]').hidden = form.window.value === 'any';
       };
+      form.profile.onchange = () => { form.querySelector('[data-quality]').hidden = form.profile.value !== 'quality'; };
       form.onsubmit = (e) => { e.preventDefault(); saveAuto(view.querySelector('#auto-on').checked, e.submitter); };
       view.querySelector('#auto-on').onchange = (e) => saveAuto(e.target.checked, e.target);
       view.querySelector('#auto-check').onclick = (e) => busy(e.currentTarget, async () => {
-        try { auto = await invoke('checkAutoNow'); toast('Checking for new clips now.'); draw(); } catch (err) { toast(describe(err), { kind: 'bad' }); }
+        try { auto = await invoke('checkAutoNow'); toast(checkedNow(auto, auto.settings.configs.find((c) => vehicleForRoot(c.sourceRoot)?.id === vehicle()?.id)?.sourceRoot || footageOf(vehicle() || {}), (r) => vehicleForRoot(r)?.name || '')); draw(); } catch (err) { toast(describe(err), { kind: 'bad' }); }
       });
     }
   };
@@ -435,25 +464,57 @@ async function overview(ctx) {
     };
     const groups = f.getAll('group');
     if (!groups.length) return toast('Pick at least one kind of footage.', { kind: 'bad' });
-    const ch = { mode: f.get('mode') === 'replace' && canReplace() ? 'replace' : 'separate', codec: f.get('codec'), profile: f.get('profile'), quality: 'balanced', keepOffTarget: f.get('offtarget') === 'on', keepLarger: f.get('keeplarger') === 'on', groups, verify: 'quick', destination: '' };
     const mine = auto.settings.configs.find((c) => c.sourceRoot === footageOf(v) || vehicleForRoot(c.sourceRoot)?.id === v.id);
-    const others = auto.settings.configs.filter((c) => c !== mine);
+    const ch = { mode: f.get('mode') === 'replace' && canReplace() ? 'replace' : 'separate', codec: f.get('codec'), profile: f.get('profile'), quality: f.get('quality') || mine?.qualityLevel || 'balanced', keepOffTarget: f.get('offtarget') === 'on', keepLarger: f.get('keeplarger') === 'on', groups, verify: f.get('verify') || (mine ? mine.verifyMode || 'full' : 'quick'), destination: '' };
+    if (ch.profile === 'smallest' && ch.codec !== 'h265') return toast('Smallest (CPU only) makes H.265 only. Pick H.265 or another size.', { kind: 'bad' });
+    // what the form does not show of a vehicle's own settings (folder, devices, order, bitrate) stays as it is
+    const changed = () => {
+      const { nodesOff, profileId, bitrateKbps, qualityLevel, keepOffTarget, keepLarger, ...own } = mine;
+      const target = ['conservative', 'balanced', 'aggressive'].includes(ch.profile);
+      return {
+        ...own,
+        // (Smallest has no devices of its own to go on with)
+        ...(profileId === 'smallest' && ch.profile !== 'smallest' ? parallelConfig() : {}),
+        destinationRoot: ch.mode === 'replace' ? null : (mine.destinationRoot || defaultDestination(v)),
+        codec: ch.codec,
+        profileId: ch.profile,
+        ...(ch.profile === 'custom' ? { bitrateKbps } : {}),
+        ...(ch.profile === 'quality' ? { qualityLevel: ch.quality } : {}),
+        ...(ch.keepOffTarget && target ? { keepOffTarget: true } : {}),
+        ...(ch.keepLarger && !target ? { keepLarger: true } : {}),
+        outputMode: ch.mode,
+        includedGroups: GROUPS.filter((g) => groups.includes(g)),
+        replacementConfirmed: ch.mode === 'replace',
+        verifyMode: ch.verify
+      };
+    };
+    // the form still as it was drawn from the vehicle's settings: only the schedule is saved
+    const unchanged = mine && ch.codec === mine.codec && ch.profile === mine.profileId
+      && (ch.profile !== 'quality' || ch.quality === (mine.qualityLevel || 'balanced')) && ch.verify === (mine.verifyMode || 'full')
+      && ch.keepOffTarget === (mine.keepOffTarget === true) && ch.keepLarger === (mine.keepLarger === true)
+      && ch.mode === (mine.outputMode === 'replace' && canReplace() ? 'replace' : 'separate') && GROUPS.every((g) => groups.includes(g) === mine.includedGroups.includes(g));
     return busy(btn, async () => {
       try {
         if (turnOn) {
-          if (ch.mode === 'replace' && !mine && !(await confirmDialog({ title: 'Replace originals automatically?', body: `<p>New clips of ${esc(v.name)} will be converted and each original replaced once its smaller copy has been checked (picture, length, frames and driving data).</p>`, ok: 'Turn it on' }))) {
+          if (ch.mode === 'replace' && mine?.outputMode !== 'replace' && !(await confirmDialog({ title: 'Replace originals automatically?', body: `<p>New clips of ${esc(v.name)} will be converted and each original replaced once its smaller copy has been checked (picture, length, frames and driving data).</p>`, ok: 'Turn it on' }))) {
             draw();
             return;
           }
-          auto = await invoke('setAuto', { enabled: true, ...common, config: configFrom(ch, v) });
-          toast(`Automatic conversion is on for ${v.name}.`, { kind: 'good' });
+          let config = unchanged ? null : mine ? changed() : configFrom(ch, v);
+          // (other numbers under Clips at once than the vehicle converts with: the owner says whether they count here too)
+          if (mine && info.devices && ch.profile !== 'smallest') {
+            const { nodesOff, lanes, ...own } = config || mine;
+            const above = { ...own, ...parallelConfig() };
+            if (!window.SentryVehicleEncoding.sameSettings(config || mine, above) && await confirmDialog({ title: `Use these clips at once for ${v.name} too?`, body: `<p>The numbers under Clips at once differ from the ones ${esc(v.name)} is converted with automatically.</p>`, ok: 'Use the new numbers', cancel: 'Keep its numbers' })) config = above;
+          }
+          auto = await invoke('setAuto', { enabled: true, ...common, ...(config ? { config } : {}) });
+          toast(unchanged ? 'Options saved.' : `Automatic conversion is on for ${v.name}.`, { kind: 'good' });
         } else if (mine) {
+          // (the other vehicles keep converting)
           auto = await invoke('setAuto', { enabled: false, ...common, removeSource: mine.sourceRoot });
-          // the other vehicles keep converting
-          if (others.length) auto = await invoke('setAuto', { enabled: true, ...common, config: others[0] });
           toast(`Automatic conversion is off for ${v.name}.`);
         } else {
-          auto = await invoke('setAuto', { enabled: auto.settings.enabled && others.length > 0, ...common, ...(auto.settings.enabled && others.length ? { config: others[0] } : {}) });
+          auto = await invoke('setAuto', { enabled: auto.settings.enabled, ...common });
           toast('Options saved.');
         }
       } catch (err) {
@@ -467,11 +528,12 @@ async function overview(ctx) {
   draw();
   invoke('getAuto').then((a) => { auto = a; draw(); }, () => { auto = false; draw(); });
   let lastState;
-  const stop = follow((s, nw) => {
+  const stop = follow((s, nw, problem) => {
     snap = withKeptOriginals(s);
     nodeWaiting = nw;
+    convProblem = problem;
     const slot = view.querySelector('#job-slot');
-    const phase = !s ? 'none' : ACTIVE.has(s.state) ? 'active' : `${s.id}:${s.state}:${s.summaryDismissed ? 'd' : ''}`;
+    const phase = !s ? (problem ? 'problem' : 'none') : ACTIVE.has(s.state) ? 'active' : `${s.id}:${s.state}:${s.summaryDismissed ? 'd' : ''}`;
     const stateChanged = phase !== lastState;
     lastState = phase;
     if (!slot) return;
@@ -510,7 +572,7 @@ async function overview(ctx) {
     // the times (working for, time left) move on between updates
     const slot = view.querySelector('#job-slot');
     if (slot && snap && ACTIVE.has(snap.state) && !slot.contains(document.activeElement)) liveDraw(slot, () => { const o = openDetails(slot); slot.innerHTML = jobCard(); reopenDetails(slot, o); wireJob(); }, 'dl:job-slot');
-    if (auto && auto.settings?.enabled) { const a = await invoke('getAuto').catch(() => null); if (a && JSON.stringify(a.status) !== JSON.stringify(auto.status)) { auto = a; const card = view.querySelector('#auto'); if (card && !card.contains(document.activeElement)) liveDraw(view.firstElementChild || view, () => ctx.alive() && draw(), 'dl:encoder'); } }
+    if (auto && (auto.settings?.enabled || PAUSED.has(snap?.state))) { const a = await invoke('getAuto').catch(() => null); if (freshPause(snap, a)) liveDraw(view.querySelector('#job-slot'), updateSlot, 'dl:job-slot'); if (a && JSON.stringify(a.status) !== JSON.stringify(auto.status)) { auto = a; const card = view.querySelector('#auto'); if (card && !card.contains(document.activeElement)) liveDraw(view.firstElementChild || view, () => ctx.alive() && draw(), 'dl:encoder'); } }
   });
   ctx.on('vehicle', draw);
   ctx.on('vehicles', () => { if (!view.contains(document.activeElement)) liveDraw(view.firstElementChild || view, () => ctx.alive() && draw(), 'dl:encoder'); });

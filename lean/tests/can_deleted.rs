@@ -265,6 +265,8 @@ struct FootCtx {
     logs: Mutex<Vec<String>>,
     /// no vehicles at all
     no_cars: std::sync::atomic::AtomicBool,
+    /// car1's time zone (none: UTC)
+    zone: Mutex<String>,
 }
 impl CanCtx for FootCtx {
     fn data_dir(&self) -> PathBuf {
@@ -282,7 +284,7 @@ impl CanCtx for FootCtx {
             return Vec::new();
         }
         vec![
-            Car { id: "car1".into(), name: "Car".into(), timezone: String::new(), root: None, studio_root: None, car: None },
+            Car { id: "car1".into(), name: "Car".into(), timezone: self.zone.lock().unwrap().clone(), root: None, studio_root: None, car: None },
             Car { id: "car2".into(), name: "Other".into(), timezone: String::new(), root: None, studio_root: None, car: None },
         ]
     }
@@ -310,9 +312,18 @@ fn clip(h: u32, m: u32) -> String {
 
 fn area(tag: &str, clips: &[String]) -> (Arc<Can>, Arc<FootCtx>, PathBuf) {
     let data = tmp(tag);
-    let ctx = Arc::new(FootCtx { data: data.clone(), settings: Mutex::new(HashMap::new()), clips: Mutex::new(clips.to_vec()), logs: Mutex::new(Vec::new()), no_cars: Default::default() });
+    let ctx = Arc::new(FootCtx { data: data.clone(), settings: Mutex::new(HashMap::new()), clips: Mutex::new(clips.to_vec()), logs: Mutex::new(Vec::new()), no_cars: Default::default(), zone: Default::default() });
     ctx.settings.lock().unwrap().insert("can-vehicles".into(), json!({ KEY: "car1" }));
     (Can::new(ctx.clone()), ctx, data.join("can"))
+}
+
+/// A clip of days later: the footage has come past the logs of 2026-11-08 ("not linked" is only
+/// said of logs the footage is past).
+const LATER: &str = "2026-11-20_12-07-00-front.mp4";
+
+/// The car's oldest clip has been this one for long (rule "old" waits for that).
+fn settled(ctx: &FootCtx, oldest: f64) {
+    ctx.settings.lock().unwrap().insert("can-prune:car1".into(), json!({ "oldest": [[oldest, 0]] }));
 }
 
 /// Logs 0..n from one bridge, uploaded and judged.
@@ -326,6 +337,29 @@ fn uploaded(can: &Can, src: &Path, b: &mut Bridge, range: std::ops::Range<usize>
         out.push((l, s));
     }
     out
+}
+
+#[test]
+fn a_log_cut_short_by_a_power_cut_after_it_was_judged_is_taken_again() {
+    let src = tmp("cut-bridge");
+    let dir = tmp("cut");
+    let mut b = Bridge::new(80);
+    let (l, s) = b.log(&src, &nm(0), b"a log the bridge was told is safe");
+    let (logs, t, _) = checked(&dir);
+    send(&logs, &nm(0), &l).unwrap();
+    send(&logs, &side(&nm(0)), &s).unwrap();
+    assert_eq!(t.check(KEY, &nm(0))["status"], "verified");
+    // the power fails before its bytes are on the disk: an empty file under its name
+    std::fs::write(dir.join(KEY).join(nm(0)), b"").unwrap();
+    let (logs, t, _) = checked(&dir);
+    assert_eq!(t.pending(), [(KEY.to_string(), nm(0))]);
+    t.check(KEY, &nm(0));
+    let f = ask(&logs, &[nm(0)]);
+    assert_eq!((f[&nm(0)]["check"].as_str(), f[&nm(0)]["check_reason"].as_str()), (Some("failed"), Some("mismatch")), "{f}");
+    assert!(t.pending().is_empty());
+    assert_eq!(send(&logs, &nm(0), &l).unwrap()["replaced"], true);
+    assert_eq!(t.check(KEY, &nm(0))["status"], "verified");
+    assert_eq!(std::fs::read(dir.join(KEY).join(nm(0))).unwrap(), l);
 }
 
 #[test]
@@ -350,7 +384,9 @@ fn every_deletion_path_leaves_tombstones() {
     let (can, ctx, dir) = area("paths", &[clip(16, 0), clip(16, 1)]);
     let mut b = Bridge::new(44);
     uploaded(&can, &src, &mut b, 0..3);
-    // "Keeping logs": older than the car's oldest footage
+    // "Keeping logs": older than the car's oldest footage, once that has been so for a week
+    assert_eq!(can.prune.check("car1").unwrap()["old"], 0);
+    settled(&ctx, at(120));
     let out = can.prune.check("car1").unwrap();
     assert_eq!(out["old"], 3, "{out}");
     for i in 0..3 {
@@ -737,7 +773,8 @@ fn set_mtime(dir: &Path, t: std::time::SystemTime) {
 fn a_rule_that_finds_its_log_already_gone_leaves_no_tombstone() {
     // footage from 16:00: the logs of 14:00-14:01 are more than an hour older (rule "old")
     let src = tmp("gone-bridge");
-    let (can, _, dir) = area("gone", &[clip(16, 0)]);
+    let (can, ctx, dir) = area("gone", &[clip(16, 0)]);
+    settled(&ctx, at(120));
     let mut b = Bridge::new(53);
     uploaded(&can, &src, &mut b, 0..2);
     // log 0 vanishes (a lost disk) while the catalogue still lists it
@@ -839,11 +876,43 @@ fn a_derived_tombstones_sidecar_stays_missing_without_a_recorded_size() {
 }
 
 #[test]
+fn the_hour_that_comes_twice_when_the_clocks_go_back_keeps_the_logs_of_both() {
+    // (the clip, the hours of 30 past in UTC its name stands for, and one it does not)
+    for (tag, zone, rel, day, hours, none) in [
+        ("back-us", "America/Chicago", "2026-11-01_01-30-00-front.mp4", (2026, 11, 1), [6, 7], 9),
+        ("back-eu", "Europe/Berlin", "2026-10-25_02-30-00-front.mp4", (2026, 10, 25), [0, 1], 4),
+    ] {
+        let src = tmp(&format!("{tag}-bridge"));
+        let (can, ctx, dir) = area(tag, &[rel.to_string()]);
+        *ctx.zone.lock().unwrap() = zone.into();
+        ctx.settings.lock().unwrap().insert("can-keep".into(), json!({ "withFootage": false, "deleteUnlinked": true, "unlinkedDays": 0 }));
+        let starts: Vec<f64> = hours.iter().map(|&h| tz::utc_ms(day.0, day.1, day.2, h, 30, 0) as f64).collect();
+        assert_eq!(can.kept_starts(KEY).as_deref(), Some(&starts), "{zone}");
+        ctx.clips.lock().unwrap().push(LATER.into());
+        let mut b = Bridge::new(62);
+        let name = |h: i64| format!("{KEY}_{}{:02}{:02}T{h:02}3000Z_{}.log.xz", day.0, day.1, day.2, h + 1);
+        for h in [hours[0], hours[1], none] {
+            let (l, s) = b.log(&src, &name(h), format!("the log of {h}:30").as_bytes());
+            send(&can.logs, &name(h), &l).unwrap();
+            send(&can.logs, &side(&name(h)), &s).unwrap();
+            can.trust.check(KEY, &name(h));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let out = can.prune.check("car1").unwrap();
+        assert_eq!(out["unlinked"], 1, "{zone}: {out}");
+        for h in hours {
+            assert!(dir.join(KEY).join(name(h)).exists(), "{zone}: the log of {h}:30 UTC stays");
+        }
+        assert!(!dir.join(KEY).join(name(none)).exists(), "{zone}: no clip covers it");
+    }
+}
+
+#[test]
 fn a_log_deleted_as_unlinked_is_asked_for_again_once_a_clip_covers_any_minute_of_its_span() {
     // log 0 (14:00) runs to the next log (14:09); a clip of 14:05 turns up after the rule
     // deleted both as linked to nothing
     let src = tmp("span-bridge");
-    let (can, ctx, dir) = area("span", &[clip(13, 0)]);
+    let (can, ctx, dir) = area("span", &[clip(13, 13), LATER.into()]);
     ctx.settings.lock().unwrap().insert("can-keep".into(), json!({ "withFootage": false, "deleteUnlinked": true, "unlinkedDays": 0 }));
     let mut b = Bridge::new(61);
     let f0 = uploaded(&can, &src, &mut b, 0..1).pop().unwrap();
@@ -878,7 +947,7 @@ fn a_log_deleted_as_unlinked_is_asked_for_again_once_a_clip_covers_any_minute_of
 fn rc2_the_newest_log_whose_own_sidecar_says_a_kept_clip_covers_it_is_not_answered_delivered() {
     // one log, 14:00 to 14:09 by its own sidecar, the newest of its key; a clip of 14:05 is kept
     let src = tmp("rc2-last-bridge");
-    let (can, _ctx, dir) = area("rc2-last", &[clip(13, 0), clip(14, 5)]);
+    let (can, _ctx, dir) = area("rc2-last", &[clip(13, 0), clip(14, 5), LATER.into()]);
     _ctx.settings.lock().unwrap().insert("can-keep".into(), json!({ "withFootage": false, "deleteUnlinked": true, "unlinkedDays": 0 }));
     let mut b = Bridge::new(71);
     b.end = Some(at(9) - 1_000.0);

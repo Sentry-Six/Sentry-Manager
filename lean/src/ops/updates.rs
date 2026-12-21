@@ -3,6 +3,9 @@
 //! which image the tag points to now and compares its build number with
 //! ours; an image from before build numbers is compared by revision and
 //! build time. Nothing is downloaded or installed and no token is stored.
+//! Settings uses the newer image's stamped changelog. When unavailable,
+//! it reads changelog.json anonymously at that revision from the GitHub
+//! repository named by the image's source label.
 //! UPDATE_CHECK=off turns it off; images built locally have no tag to check.
 
 use super::build::clean_build;
@@ -19,6 +22,7 @@ pub const STARTUP_CHECK_MS: i64 = 10 * 60 * 1000;
 const VERSION_LABEL: &str = "org.opencontainers.image.version";
 const CRITICAL_LABEL: &str = "io.sentry-six.critical";
 const CRITICAL_LEVEL_LABEL: &str = "io.sentry-six.critical-level";
+const SOURCE_LABEL: &str = "org.opencontainers.image.source";
 const MAX_LEVEL: u64 = 999_999;
 const CRITICAL_MAX: usize = 300;
 const MIN_CHECK_GAP_MS: i64 = 60 * 1000;
@@ -186,7 +190,19 @@ impl ImageUpdates {
                 (fresh_state(), false)
             }
         };
-        ImageUpdates { ctx, notes, transport, registry, repo, tag, current, enabled, state: Mutex::new(state), read: read.into(), last_check: Mutex::new(0), started_at: now_ms(), own_level }
+        let updates = ImageUpdates { ctx, notes, transport, registry, repo, tag, current, enabled, state: Mutex::new(state), read: read.into(), last_check: Mutex::new(0), started_at: now_ms(), own_level };
+        updates.scope_history(&mut updates.state.lock().unwrap());
+        updates
+    }
+
+    // Build numbers and critical levels belong to one image. Older images did
+    // not record their repository, so recheck an unbound higher build first.
+    fn scope_history(&self, state: &mut Value) {
+        let other = match state["changelog"]["image"].as_str() {
+            Some(image) => Some(image) != self.image_tag().as_deref(),
+            None => matches!((clean_build(&state["latest"]["build"]), clean_build(&self.current["build"])), (Some(n), Some(m)) if n > m),
+        };
+        if other { *state = fresh_state(); }
     }
 
     /// The kept state, read again while it could not be read before; an error while it cannot be.
@@ -201,6 +217,7 @@ impl ImageUpdates {
             return Ok(());
         }
         *st = store::get_or(&self.ctx.read_db(), "image-updates", fresh_state())?;
+        self.scope_history(&mut st);
         self.read.store(true, SeqCst);
         Ok(())
     }
@@ -361,10 +378,13 @@ impl ImageUpdates {
     fn notify(&self) -> super::store::DbResult<()> {
         let Some(notes) = &self.notes else { return Ok(()) };
         let critical = self.critical();
+        let l = self.state.lock().unwrap()["latest"].clone();
+        let build = clean_build(&l["build"]).map(|b| format!(" (Build {b})")).unwrap_or_default();
         if truthy(&critical) {
+            let reason = critical["reason"].as_str().unwrap_or("").trim();
+            let why = if reason.is_empty() { String::new() } else { format!(" {reason}") };
             notes.raise(&Note::new("update", "critical", "Critical update: install now").key("image-update-critical").message(format!(
-                "{} To install it, run \"docker compose pull && docker compose up -d\" where you set up Sentry Six Manager (TrueNAS: see Updates in the README).",
-                critical["reason"].as_str().unwrap_or("")
+                "A newer build{build} is out and it is critical.{why} Open Settings → Updates to install it."
             )))?;
         } else {
             notes.resolve("image-update-critical")?;
@@ -372,11 +392,10 @@ impl ImageUpdates {
         if !self.update_available() {
             return notes.resolve("image-update");
         }
-        let l = self.state.lock().unwrap()["latest"].clone();
-        let build = clean_build(&l["build"]).map(|b| format!(" (Build {b})")).unwrap_or_default();
         let on = l["created"].as_str().filter(|s| !s.is_empty()).map(|c| format!(" on {}", c.chars().take(10).collect::<String>())).unwrap_or_default();
-        notes.raise(&Note::new("update", "info", "An update is available").key("image-update").message(format!(
-            "A newer {} image{build} was published{on}. To install it, run \"docker compose pull && docker compose up -d\" where you set up Sentry Six Manager.",
+        // (a still newer build is news: unread again)
+        notes.raise_anew(&Note::new("update", "info", "An update is available").key("image-update").message(format!(
+            "A newer {} image{build} was published{on}. Open Settings → Updates to install it.",
             self.tag.as_deref().unwrap_or("")
         )))?;
         Ok(())
@@ -479,15 +498,72 @@ impl ImageUpdates {
         let level = if reason.is_some() { clean_level(&labels[CRITICAL_LEVEL_LABEL]) } else { 0 };
         let changelog = labels["io.sentry-six.changelog"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok())
             .and_then(|mut doc| doc.as_object_mut()?.remove("versions")).filter(Value::is_array).unwrap_or(Value::Null);
+        // what it brings: only for a newer numbered build whose source is a GitHub repository
+        // The image receipt has the published build numbers, even when
+        // closing the entry on main failed. Older images may lack it.
+        let mine = clean_build(&self.current["build"]);
+        let notes = match build.filter(|b| mine.is_none_or(|m| *b > m)) {
+            Some(b) => {
+                let stamped = labels["io.sentry-six.changelog"].as_str()
+                    .map(|s| crate::core::changelog::coming(s, mine, b, created.as_str()))
+                    .filter(|entries| !entries.is_empty());
+                match (stamped, revision, github_repo(&labels[SOURCE_LABEL])) {
+                    (Some(entries), _, _) => Value::Array(entries),
+                    (None, Some(rev), Some(gh)) => self.fetch_notes(&gh, rev, b, created.as_str()),
+                    _ => Value::Null,
+                }
+            }
+            None => Value::Null,
+        };
         Ok((json!({
             "digest": digest.filter(|d| digest_ok(d)).unwrap_or(config_digest),
             "revision": revision,
             "build": build,
             "created": created,
             "criticalLevel": level,
-            "critical": if level > 0 { json!(reason) } else { Value::Null }
+            "critical": if level > 0 { json!(reason) } else { Value::Null },
+            "notes": notes
         }), changelog))
     }
+
+    /// The newer build's changes (its changelog.json at its own commit, read anonymously from
+    /// GitHub): its entries newer than this build, newest first; null when they cannot be read,
+    /// which never fails the check.
+    fn fetch_notes(&self, gh: &str, revision: &str, latest: u64, created: Option<&str>) -> Value {
+        let url = format!("https://raw.githubusercontent.com/{gh}/{revision}/changelog.json");
+        let got = self.transport.request(&HttpReq {
+            method: "GET".into(),
+            url,
+            headers: vec![("User-Agent".to_string(), "sentry-manager".to_string())],
+            body: None,
+            timeout_ms: 20_000,
+            follow_redirects: true,
+            max_body: MAX_BODY,
+            too_much: "the changelog is too large".into(),
+        });
+        let text = match got {
+            Ok(r) if r.status == 200 => String::from_utf8_lossy(&r.body).into_owned(),
+            Ok(r) => return self.no_notes(&format!("GitHub answered {}", r.status)),
+            Err(e) => return self.no_notes(&e),
+        };
+        let mine = clean_build(&self.current["build"]);
+        Value::Array(crate::core::changelog::coming(&text, mine, latest, created))
+    }
+
+    fn no_notes(&self, why: &str) -> Value {
+        self.ctx.log("updates", Level::Info, &format!("The newer build's changes could not be read: {why}"));
+        Value::Null
+    }
+}
+
+/// "owner/repo" from the image's source label when it is a GitHub repository; None otherwise.
+fn github_repo(v: &Value) -> Option<String> {
+    let s = v.as_str()?.trim().trim_end_matches('/');
+    let s = s.strip_suffix(".git").unwrap_or(s);
+    let rest = s.strip_prefix("https://github.com/")?;
+    let (owner, repo) = rest.split_once('/')?;
+    let part = |p: &str| !p.is_empty() && p.len() <= 100 && !p.starts_with('.') && p.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
+    (part(owner) && part(repo)).then(|| format!("{owner}/{repo}"))
 }
 
 /// The critical level this image was built with (APP_ROOT/CRITICAL_UPDATE.txt).
@@ -519,9 +595,11 @@ mod tests {
         version: Option<String>,
         critical: Option<String>,
         level: Option<String>,
-        changelog: Option<String>,
+        label_notes: Option<String>,
         token_status: Option<u16>,
         realm: Option<String>,
+        source: Option<String>,
+        changelog: Option<(u16, String)>,
     }
 
     struct Registry {
@@ -536,6 +614,14 @@ mod tests {
     impl Transport for Registry {
         fn request(&self, q: &HttpReq) -> Result<HttpRes, String> {
             self.calls.lock().unwrap().push(q.url.clone());
+            if let Some(p) = q.url.strip_prefix("https://raw.githubusercontent.com/") {
+                assert!(!q.headers.iter().any(|(k, _)| k == "Authorization"), "GitHub is asked anonymously");
+                let want = format!("owner/repo/{}/changelog.json", self.r.revision.clone().unwrap_or_else(|| "c".repeat(40)));
+                return Ok(match (&self.r.changelog, p == want) {
+                    (Some((s, body)), true) => HttpRes { status: *s, headers: Vec::new(), body: body.clone().into_bytes() },
+                    _ => res(404, json!({}), vec![]),
+                });
+            }
             let realm = self.r.realm.clone().unwrap_or_else(|| "https://ghcr.io/token".into());
             let authed = q.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer t0k3n");
             let path_only = q.url.split('?').next().unwrap();
@@ -564,7 +650,8 @@ mod tests {
                 if let Some(v) = &self.r.version { labels[VERSION_LABEL] = json!(v); }
                 if let Some(v) = &self.r.critical { labels[CRITICAL_LABEL] = json!(v); }
                 if let Some(v) = &self.r.level { labels[CRITICAL_LEVEL_LABEL] = json!(v); }
-                if let Some(v) = &self.r.changelog { labels["io.sentry-six.changelog"] = json!(v); }
+                if let Some(v) = &self.r.label_notes { labels["io.sentry-six.changelog"] = json!(v); }
+                if let Some(v) = &self.r.source { labels[SOURCE_LABEL] = json!(v); }
                 return Ok(res(200, json!({ "created": created, "config": { "Labels": labels } }), vec![]));
             }
             Ok(res(404, json!({}), vec![]))
@@ -588,6 +675,21 @@ mod tests {
     }
 
     #[test]
+    fn switching_images_rechecks_a_cached_higher_build_without_offering_a_downgrade() {
+        let ctx = FakeCtx::new();
+        store::set(&ctx.db(), "image-updates", &json!({
+            "latest": {"build": 191}, "critical": {"level": 5}, "checkedAt": now_ms()
+        })).unwrap();
+        let r = reg(Release { version: Some("build-52".into()), ..Default::default() });
+        let u = ImageUpdates::new(ctx, None, r, &build(json!({"build": 52})), true, 0);
+        let cached = u.status().unwrap();
+        assert_eq!(cached["updateAvailable"], false);
+        assert!(cached["critical"].is_null() && cached["latest"].is_null());
+        assert_eq!(u.check().unwrap()["updateAvailable"], false);
+        assert_eq!(u.builds_behind(), Some(0));
+    }
+
+    #[test]
     fn a_newer_commit_is_an_update_and_the_notice_says_how_to_install() {
         let ctx = FakeCtx::new();
         let notes = Notes::new(ctx.clone());
@@ -599,7 +701,9 @@ mod tests {
         assert_eq!(st["latest"]["revision"], "c".repeat(40));
         assert_eq!(st["latest"]["digest"], digest(if arch() == "amd64" { '1' } else { '2' }));
         let n = store::list(&ctx.db(), true, 200, None).unwrap();
-        assert!(n[0]["message"].as_str().unwrap().contains("docker compose pull && docker compose up -d"));
+        let msg = n[0]["message"].as_str().unwrap();
+        assert!(msg.ends_with("Open Settings → Updates to install it."), "{msg}");
+        assert!(!msg.contains("compose"), "{msg}");
     }
 
     #[test]
@@ -634,7 +738,7 @@ mod tests {
         let data = json!({ "versions": [{"build": 8}, {"build": 6}, {"build": 4}, {"build": 3}, {"build": "next"}] });
         for (label, expected) in [(Some(data.to_string()), json!([{"build": 6}])), (Some("invalid".into()), json!([])), (None, json!([]))] {
             let ctx = FakeCtx::new();
-            let registry = reg(Release { version: Some("build-7".into()), changelog: label, ..Default::default() });
+            let registry = reg(Release { version: Some("build-7".into()), label_notes: label, ..Default::default() });
             let info = build(json!({"build": 4}));
             let u = ImageUpdates::new(ctx.clone(), None, registry.clone(), &info, true, 0);
             let status = u.check().unwrap();
@@ -706,6 +810,52 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_build_brings_its_changes_from_its_own_changelog() {
+        const LOG: &str = r#"{ "builds": [
+            { "build": "next", "title": "Waiting", "changes": [{ "type": "new", "text": "A" }] },
+            { "build": 130, "date": "2026-10-19", "title": "Thirty", "changes": [{ "type": "fixed", "text": "B" }] },
+            { "build": 128, "date": "2026-10-13", "title": "Mine", "changes": [{ "type": "fixed", "text": "C" }] }
+        ] }"#;
+        let rel = |source: &str, log: Option<(u16, &str)>| Release {
+            version: Some("build-131".into()),
+            source: Some(source.into()),
+            changelog: log.map(|(s, t)| (s, t.to_string())),
+            ..Default::default()
+        };
+        let check = |r: Release, mine: Value| {
+            let reg = reg(r);
+            let st = ImageUpdates::new(FakeCtx::new(), None, reg.clone(), &build(json!({ "build": mine })), true, 0).check().unwrap();
+            let asked = reg.calls.lock().unwrap().iter().filter(|u| u.contains("githubusercontent")).count();
+            (st, asked)
+        };
+        let (st, asked) = check(rel("https://github.com/owner/repo", Some((200, LOG))), json!(128));
+        assert_eq!(asked, 1);
+        let notes = st["latest"]["notes"].as_array().unwrap();
+        assert_eq!(notes.iter().map(|b| b["build"].as_u64().unwrap()).collect::<Vec<_>>(), vec![131, 130], "newer than mine, newest first");
+        assert_eq!(notes[0], json!({ "build": 131, "date": "2026-10-20", "title": "Waiting", "changes": [{ "type": "new", "text": "A" }] }));
+        let stamped = Release {
+            label_notes: Some(LOG.replace("\"next\"", "131")),
+            ..rel("https://github.com/owner/repo", Some((500, "")))
+        };
+        let (st, asked) = check(stamped, json!(128));
+        assert_eq!(asked, 0, "the published image has its own notes");
+        assert_eq!(st["latest"]["notes"][0]["build"], 131);
+        assert_eq!(st["latest"]["notes"][1]["build"], 130);
+        let (st, _) = check(rel("https://github.com/owner/repo.git", Some((200, LOG))), Value::Null);
+        assert_eq!(st["latest"]["notes"].as_array().unwrap().len(), 1, "build unknown: the newest build's own");
+        let (st, _) = check(rel("https://github.com/owner/repo", Some((500, ""))), json!(128));
+        assert_eq!(st["latest"]["notes"], Value::Null, "not read: no notes");
+        assert_eq!(st["error"], Value::Null, "and the check still succeeds");
+        assert_eq!(st["updateAvailable"], true);
+        for source in ["https://example.com/owner/repo", "https://github.com/owner/../x", "https://github.com/owner", "http://github.com/owner/repo"] {
+            let (st, asked) = check(rel(source, Some((200, LOG))), json!(128));
+            assert_eq!((asked, &st["latest"]["notes"]), (0, &Value::Null), "{source}");
+        }
+        let (_, asked) = check(rel("https://github.com/owner/repo", Some((200, LOG))), json!(131));
+        assert_eq!(asked, 0, "nothing newer: nothing read");
+    }
+
+    #[test]
     fn challenges_and_critical_text() {
         let ch = parse_challenge("Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\",scope=\"repository:a/b:pull\"").unwrap();
         assert_eq!(ch, vec![("realm".into(), "https://ghcr.io/token".into()), ("service".into(), "ghcr.io".into()), ("scope".into(), "repository:a/b:pull".into())]);
@@ -757,6 +907,26 @@ mod tests {
         // (5) a second critical release is critical again
         let st = at(&mut after, &c);
         assert_eq!(st["critical"], json!({ "level": 2, "reason": "Closes a sign-in hole", "created": "2026-10-25T04:00:00Z" }));
+    }
+
+    #[test]
+    fn a_still_newer_build_makes_the_notice_unread_again() {
+        let ctx = FakeCtx::new();
+        let notes = Notes::new(ctx.clone());
+        let open = || store::list(&ctx.db(), true, 200, None).unwrap();
+        let newest = |v: &str| {
+            let u = ImageUpdates::new(ctx.clone(), Some(notes.clone()), reg(Release { version: Some(v.into()), ..Default::default() }), &build(json!({ "build": 128 })), true, 0);
+            u.forget_last_check();
+            u.check().unwrap();
+        };
+        newest("build-131");
+        let first = open()[0]["id"].as_i64().unwrap();
+        notes.mark_read(&[first as f64]).unwrap();
+        newest("build-131");
+        assert!(open()[0]["id"] == first && open()[0]["readAt"].is_i64(), "the same build is no news");
+        newest("build-132");
+        let now = open();
+        assert!(now.len() == 1 && now[0]["id"].as_i64().unwrap() > first && now[0]["readAt"].is_null());
     }
 
     #[test]

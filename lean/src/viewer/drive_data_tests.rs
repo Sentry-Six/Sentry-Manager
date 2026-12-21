@@ -187,7 +187,7 @@ fn autopilot_shares_distance_top_speed_route_and_tags() {
     assert_eq!(tags_of(Some(&tags), &dr), json!(["Work"]));
     assert_eq!(tags_of(Some(&tags), &drives_of(&[route(&key_at(d, 9, 0), R::default())], DEFAULT_GAP_S)[0]), json!(["Gym"]));
     let key = key_at(d, 7, 0);
-    let clip = super::super::drives::Clip { key: &key, t: js::utc_seconds(2026, 10, 3, 7, 0, 0), day: d, rel: "", front: true, rec_id: "r1", rec_day: d };
+    let clip = super::super::drives::Clip { key: &key, t: js::utc_seconds(2026, 10, 3, 7, 0, 0), run: js::utc_seconds(2026, 10, 3, 7, 0, 0), day: d, rel: "", front: true, rec_id: "r1", rec_day: d };
     let ck = clip.key.clone();
     let none = |_: f64, _: f64| (Value::Null, Value::Null);
     let api = describe_drive(&dr, Some(&tags), &|k| (k == ck).then(|| clip.clone()), &|_| Some(super::super::speed_index::Stats { n: 1, d: 0.0, m: 0, v: 0.0, f: -1, l: -1, a: None, z: None, b: 1, t: 0 }), &none);
@@ -221,6 +221,72 @@ fn a_car_forgotten_while_its_drive_data_is_read_gets_neither_its_state_nor_its_c
     assert!(!car.data.join("drive-data/v1.json").exists(), "nor its cache");
 }
 
+/// Two cars, the first one's share answering only once the test lets it.
+struct SlowShare {
+    car: Arc<super::super::testkit::TestCtx>,
+    asked: Mutex<std::sync::mpsc::Sender<()>>,
+    answer: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Ctx for SlowShare {
+    fn data_dir(&self) -> PathBuf {
+        self.car.data_dir()
+    }
+    fn app_root(&self) -> PathBuf {
+        self.car.app_root()
+    }
+    fn vehicles(&self) -> Vec<super::super::ctx::VehicleRef> {
+        let a = self.car.vehicles()[0].clone();
+        let b = super::super::ctx::VehicleRef { id: "v2".into(), ..a.clone() };
+        vec![a, b]
+    }
+    fn studio_root(&self, id: &str) -> Option<PathBuf> {
+        if id == "v1" {
+            self.asked.lock().unwrap().send(()).unwrap();
+            self.answer.lock().unwrap().recv().unwrap();
+        }
+        None
+    }
+    fn files(&self, _id: &str) -> Option<super::super::ctx::Files> {
+        None
+    }
+    fn recordings(&self, _id: &str) -> Option<Arc<Vec<crate::inventory::Recording>>> {
+        None
+    }
+    fn scanning(&self, _id: &str) -> bool {
+        false
+    }
+    fn scan_stamp(&self, _id: &str) -> Option<f64> {
+        None
+    }
+    fn setting(&self, _key: &str) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
+    fn set_setting(&self, _key: &str, _value: Value) -> Result<(), String> {
+        Ok(())
+    }
+    fn announce(&self, _topic: &str) {}
+    fn audit(&self, _line: &str) {}
+}
+
+#[test]
+fn a_car_removed_while_its_share_is_looked_at_leaves_the_others_drives_working() {
+    let car = super::super::testkit::Car::new("dd-removed");
+    let (asked, was_asked) = std::sync::mpsc::channel();
+    let (go, answer) = std::sync::mpsc::channel();
+    let dd = DriveData::new(car.data.join("drive-data"), Arc::new(SlowShare { car: car.ctx.clone(), asked: Mutex::new(asked), answer: Mutex::new(answer) }));
+    let me = dd.clone();
+    let look = std::thread::spawn(move || me.check("v1", true));
+    was_asked.recv().unwrap();
+    dd.forget("v1");
+    go.send(()).unwrap();
+    look.join().expect("no panic");
+    dd.check("v2", true);
+    assert!(!dd.view("v2").reading);
+    let cars = dd.cars.lock().unwrap();
+    assert!(cars.contains_key("v2") && !cars.contains_key("v1"), "the removed car is not made again");
+}
+
 #[test]
 fn read_in_the_background_cached_and_read_again_only_when_it_changes() {
     let car = super::super::testkit::Car::new("dd-read");
@@ -245,6 +311,7 @@ fn read_in_the_background_cached_and_read_again_only_when_it_changes() {
     assert_eq!(cache["tags"], json!({ "2026-09-01T06:00:00.000": ["Commute"] }));
     // a restart reads the cache, not the file
     let again = DriveData::new(car.data.join("drive-data"), car.ctx.clone());
+    again.cars.lock().unwrap().entry("v1".into()).or_default();
     again.load_cache("v1");
     assert_eq!(again.drives("v1", DEFAULT_GAP_S).len(), 2);
     // a broken file keeps the last good read

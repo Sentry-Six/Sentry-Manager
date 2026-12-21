@@ -177,6 +177,23 @@ test('daylight saving changes do not move the gaps', async () => {
   assert.deepEqual(recentKeys(forward, '2025-03-09'), ['RecentClips:03-00-00', 'RecentClips:03-20-00']);
 });
 
+test('the night the clocks go back: the hour recorded twice plays one pass after the other', async () => {
+  const { buildDashcamCollections } = await load();
+  const again = (key) => ({ ...recent(key), id: `again-${key}`, clockBack: true });
+  const d = '2025-11-02';
+  const night = buildDashcamCollections([
+    again(`${d}_02-05-00`), recent(`${d}_01-50-00`), again(`${d}_01-10-00`), recent(`${d}_01-10-00`), again(`${d}_01-50-00`)
+  ]).collections.get(`recent:${d}`);
+  assert.deepEqual(night.groups.map(g => `${g.timestampKey.slice(11)}${g.clockBack ? ' again' : ''}`),
+    ['01-10-00', '01-50-00', '01-10-00 again', '01-50-00 again', '02-05-00 again']);
+  // the true minutes, also in a browser whose zone has the same change
+  assert.deepEqual(night.segmentStartsMs.map(ms => ms / 60000), [0, 40, 60, 100, 115]);
+  assert.equal(night.durationMs / 60000, 116);
+  // only clips from after the change: nothing to add
+  const late = buildDashcamCollections([again(`${d}_01-10-00`), again(`${d}_02-05-00`)]).collections.get(`recent:${d}`);
+  assert.deepEqual(late.segmentStartsMs.map(ms => ms / 60000), [0, 55]);
+});
+
 test('collectionUsesFolder: files inside the folder, whatever the separators', async () => {
   const { collectionUsesFolder } = await load();
   const group = (...paths) => ({ filesByCamera: new Map(paths.map((p, i) => [`cam${i}`, { file: { path: p } }])) });
@@ -214,4 +231,81 @@ test('impossible stamps are no clip times: they neither make nor fill a hole', a
   ]);
   assert.deepEqual(recentKeys(feb, '2025-02-28'), ['RecentClips:23-50-00', 'SavedClips:23-54-00', 'RecentClips:23-58-00']);
   assert.equal(feb.collections.get('recent:2025-02-30'), undefined);
+});
+
+test('an event just after midnight stays whole, under the date of its folder', async () => {
+  const { buildDashcamCollections } = await load();
+  const e = '2026-11-11_00-05-00';
+  const before = ['23-55-00', '23-56-00', '23-57-00', '23-58-00', '23-59-00'].map(t => `2026-11-10_${t}`);
+  const after = ['00-00-00', '00-01-00', '00-02-00', '00-03-00', '00-04-00'].map(t => `2026-11-11_${t}`);
+  const all = [...before, ...after];
+  for (const [make, kind] of [[sentry, 'sentry'], [saved, 'saved']]) {
+    const result = buildDashcamCollections([...all].reverse().map(k => make(e, k)));
+    assert.deepEqual([...result.collections.keys()], [`${kind}:2026-11-11:${e}`]);
+    const coll = result.collections.get(`${kind}:2026-11-11:${e}`);
+    assert.equal(coll.day, '2026-11-11');
+    assert.deepEqual(coll.groups.map(g => g.timestampKey), all);
+    assert.equal(coll.durationMs, 10 * 60_000);
+    assert.deepEqual(result.allDates, ['2026-11-11']);
+    assert.deepEqual([...result.dayData.keys()], ['2026-11-11']);
+  }
+  // every clip before midnight: still on the day its folder is listed under
+  const early = buildDashcamCollections([sentry('2026-11-11_00-00-30', '2026-11-10_23-59-00')]);
+  assert.deepEqual(early.allDates, ['2026-11-11']);
+  // RecentClips split by their own date; an event folder without a real date by its clips
+  const other = buildDashcamCollections([recent('2026-11-10_23-59-00'), recent('2026-11-11_00-00-00'), saved('mine', '2026-11-10_12-00-00')]);
+  assert.deepEqual([...other.collections.keys()].sort(), ['recent:2026-11-10', 'recent:2026-11-11', 'saved:2026-11-10:mine']);
+});
+
+test('an event copy stamped just before the next Recent clip is that clip', async () => {
+  const { buildDashcamCollections } = await load();
+  const e = '2025-03-14_10-30-00';
+  const result = buildDashcamCollections([
+    ...day('10-00-00', '10-01-00', '10-05-00', '10-09-00').map(recent),
+    saved(e, '2025-03-14_10-02-00'),
+    saved(e, '2025-03-14_10-04-59'), // 1 s before: the same minute
+    saved(e, '2025-03-14_10-08-58') // 2 s before
+  ]);
+  assert.deepEqual(recentKeys(result), [
+    'RecentClips:10-00-00', 'RecentClips:10-01-00', 'SavedClips:10-02-00', 'RecentClips:10-05-00', 'RecentClips:10-09-00'
+  ]);
+});
+
+test('segmentAtTime: a moment in clips with minutes missing between them', async () => {
+  const { segmentAtTime } = await load();
+  const groups = day('10-00-00', '10-01-00', '10-05-00', '10-06-00').map(recent);
+  const at = (h, m, s) => new Date(2025, 2, 14, h, m, s).getTime();
+  assert.deepEqual(segmentAtTime(groups, at(10, 6, 15)), { segIdx: 3, localSec: 15 });
+  assert.deepEqual(segmentAtTime(groups, at(10, 1, 20), [60, 60, 60, 60]), { segIdx: 1, localSec: 20 });
+  // in the gap: where the footage goes on (a video at its very end would start over)
+  assert.deepEqual(segmentAtTime(groups, at(10, 3, 0)), { segIdx: 2, localSec: 0 });
+  // short clips: still the right clip
+  assert.deepEqual(segmentAtTime(groups, at(10, 6, 15), [30, 30, 30, 30]), { segIdx: 3, localSec: 15 });
+  assert.deepEqual(segmentAtTime(groups, at(10, 0, 45), [30, 30, 30, 30]), { segIdx: 1, localSec: 0 });
+  // outside the footage
+  assert.deepEqual(segmentAtTime(groups, at(9, 0, 0)), { segIdx: 0, localSec: 0 });
+  assert.deepEqual(segmentAtTime(groups, at(11, 0, 0)), { segIdx: 3, localSec: 59 });
+  assert.equal(segmentAtTime(groups, NaN), null);
+  assert.equal(segmentAtTime([], at(10, 0, 0)), null);
+  assert.equal(segmentAtTime([{ timestampKey: 'x' }], at(10, 0, 0)), null);
+});
+
+test('segmentAtTime: an event on the night the clocks go back', async () => {
+  const { segmentAtTime } = await load();
+  const at = (time) => Date.parse(`2025-11-02T${time}`);
+  const first = (time) => recent(`2025-11-02_${time}`);
+  const again = (time) => ({ ...first(time), clockBack: true });
+  // 01:57 to 01:59, then 01:00 to 01:02 in the second pass
+  const groups = [...['01-57-00', '01-58-00', '01-59-00'].map(first), ...['01-00-00', '01-01-00', '01-02-00'].map(again)];
+  assert.deepEqual(segmentAtTime(groups, at('01:01:45')), { segIdx: 4, localSec: 45 });
+  // just before the second pass began, by its own clock: the end of the first
+  assert.deepEqual(segmentAtTime(groups, at('01:00:05') - 15000), { segIdx: 2, localSec: 50 });
+  // an event of the first pass
+  assert.deepEqual(segmentAtTime(groups, at('01:58:10')), { segIdx: 1, localSec: 10 });
+  // the second pass running on past 02:00
+  const on = [...['00-59-00', '01-00-00'].map(first), ...['01-58-00', '01-59-00', '02-00-00', '02-01-00'].map(again)];
+  assert.deepEqual(segmentAtTime(on, at('02:01:20')), { segIdx: 5, localSec: 20 });
+  assert.deepEqual(segmentAtTime(on, at('02:00:05') - 15000), { segIdx: 3, localSec: 50 });
+  // only clips from after the change
+  assert.deepEqual(segmentAtTime(['02-05-00', '02-06-00'].map(again), at('02:06:30')), { segIdx: 1, localSec: 30 });
 });

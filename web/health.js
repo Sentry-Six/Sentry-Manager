@@ -47,11 +47,24 @@ const day = (d) => { try { return new Date(`${d}T12:00:00`).toLocaleDateString(u
 // a day on this device's calendar (the server reads From and To as local days too)
 const iso = (t) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 
+/** What a vehicle's footage check came to. Only a finished one that read every file says "all fine". */
+export function footageCheckText(r) {
+  const bad = (r.problems?.length || 0) + (r.more || 0);
+  if (!r.checked && !r.stopped && !r.unreadable) return 'Not checked yet.';
+  const left = r.stopped ? ' (not finished: the share stopped answering; it goes on by itself after a later scan)'
+    : r.unreadable ? ` (${r.unreadable} could not be read: check again)`
+      : r.checked < r.files ? ' (not finished, or new files since: check again)' : '';
+  return `${r.checked} of ${r.files} files checked${left}: ${bad ? `${bad} will not play` : left ? 'nothing wrong found so far' : 'all fine'}`;
+}
+
 export function createHealthPage(el, { h24 = null } = {}) {
   let clock24 = false;
-  if (typeof h24 !== 'function') api('/api/settings').then((st) => { clock24 = Boolean(st?.appearance?.clock24); if (alive && lastChecks) drawChecks(lastChecks); }).catch(() => {});
+  if (typeof h24 !== 'function') api('/api/settings').then((st) => { clock24 = Boolean(st?.appearance?.clock24); if (alive && lastChecks) drawChecks(lastChecks); if (alive && lastSnaps && $('[data-confirm]')?.hidden) drawSnaps(lastSnaps); }).catch(() => {});
   const stamp = (t) => new Date(t).toLocaleString(undefined, { hour12: !(typeof h24 === 'function' ? h24() : clock24) });
   let lastChecks = null;
+  let lastSnaps = null;
+  // when a copy was made: two of one day are told apart by their time (its day when that is not known)
+  const madeAt = (x) => (Number.isFinite(x.at) ? new Date(x.at).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: !(typeof h24 === 'function' ? h24() : clock24) }) : day(x.day));
   if (!document.getElementById('sentry-health-css')) {
     const style = document.createElement('style');
     style.id = 'sentry-health-css';
@@ -74,7 +87,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
       <p class="sh-muted" style="margin:0">For Prometheus, Grafana or Home Assistant on your network: free space, footage size, shares up or down, conversions, open alerts. <b>Off unless you turn it on</b>; then <code>/metrics</code> on this same address answers only with the token made here (read-only numbers, no paths or names). No new port is opened.</p>
       <div data-metrics></div></section>
     <section aria-labelledby="sh-s" data-admin-only><div class="sh-row"><h2 id="sh-s">Database snapshots</h2><button type="button" class="sh-btn" data-snap>Make one now</button></div>
-      <p class="sh-muted" style="margin:0">A copy of the accounts, vehicles, settings, policies and starred moments, made every day; the newest 7 are kept in data/snapshots. Restoring one restarts the app; footage is not touched.</p>
+      <p class="sh-muted" style="margin:0">A copy of the accounts, vehicles, settings, policies and starred moments, made every day; the newest 7 are kept in data/snapshots. Restoring one restarts the app and turns the cleanup policies off until you turn them on again; footage is not touched.</p>
       <div data-snaps></div></section>
     <section aria-labelledby="sh-l" data-admin-only><h2 id="sh-l">Logs</h2>
       <form class="sh-row" data-logform>
@@ -113,7 +126,8 @@ export function createHealthPage(el, { h24 = null } = {}) {
 
   function drawSnaps(list) {
     if (!alive) return;
-    $('[data-snaps]').innerHTML = list.length ? `<table>${list.map((x) => `<tr><td>${esc(day(x.day))}</td><td class="sh-muted">${esc(size(x.bytes))}</td>
+    lastSnaps = list;
+    $('[data-snaps]').innerHTML = list.length ? `<table>${list.map((x) => `<tr><td>${esc(madeAt(x))}</td><td class="sh-muted">${esc(size(x.bytes))}</td>
       <td style="text-align:right"><button type="button" class="sh-btn" data-restore="${esc(x.name)}">Restore…</button></td></tr>`).join('')}</table>
       <form class="sh-row" data-confirm hidden><span data-what></span><input type="password" name="password" autocomplete="current-password" placeholder="Your password" aria-label="Your password" required>
         <button type="submit" class="sh-btn">Restore and restart</button><button type="button" class="sh-btn" data-cancel>Cancel</button></form>`
@@ -149,7 +163,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
       const form = $('[data-confirm]');
       form.hidden = false;
       form.dataset.name = r.dataset.restore;
-      form.querySelector('[data-what]').textContent = `Restore ${r.dataset.restore.slice(8, 18)}? Changes since then (accounts, settings, stars) are lost.`;
+      form.querySelector('[data-what]').textContent = `Restore ${r.closest('tr').cells[0].textContent}? Changes since then (accounts, settings, stars) are lost, and passwords are those of that day. Devices signed out since then stay signed out; one that signed in since then signs in again. Cleanup policies are turned off: check them afterwards, then turn them on again.`;
       form.querySelector('input').focus();
       return;
     }
@@ -188,8 +202,8 @@ export function createHealthPage(el, { h24 = null } = {}) {
     $('[data-integrity]').innerHTML = rows.map(({ v, r }) => {
       const busy = r?.running;
       const state = !r ? 'Could not be read.' : busy ? `Checking: ${r.done} of ${r.total} files…`
-        : r.checked ? `${r.checked} of ${r.files} files checked${r.checked < r.files ? ' (new files since: check again)' : ''}: ${r.problems.length + (r.more || 0) ? `<b>${r.problems.length + (r.more || 0)} will not play</b>` : 'all fine'}` : 'Not checked yet.';
-      const list = r?.problems?.length ? `<table>${r.problems.slice(0, 100).map((p) => `<tr><td>${esc(p.day || '')}</td><td>${esc(p.rel.split('/').pop())}</td><td class="sh-muted">${esc(p.problem)}</td></tr>`).join('')}</table>${r.problems.length > 100 || r.more ? '<p class="sh-muted">… and more: download the logs or the support bundle for the full list.</p>' : ''}` : '';
+        : r.problems?.length ? `<b>${esc(footageCheckText(r))}</b>` : esc(footageCheckText(r));
+      const list = r?.problems?.length ? `<table>${r.problems.slice(0, 100).map((p) => `<tr><td>${esc(p.day || '')}</td><td>${esc(p.rel.split('/').pop())}</td><td class="sh-muted">${esc(p.problem)}</td></tr>`).join('')}</table>${r.problems.length + (r.more || 0) > 100 ? '<p class="sh-muted">… and more: <a href="/api/support-bundle" download>download a support bundle</a> for the full list (broken-clips.txt).</p>' : ''}` : '';
       if (busy && !polls.has(v.id)) polls.set(v.id, setTimeout(() => { polls.delete(v.id); drawIntegrity(); }, 2000));
       return `<div class="sh-group">${esc(v.name)}</div><div class="sh-row"><span>${state}</span><button type="button" class="sh-btn" data-admin-only data-check="${esc(v.id)}"${busy ? ' disabled' : ''}>${r?.checked ? 'Check again' : 'Check now'}</button></div>${list}`;
     }).join('') || '<p class="sh-muted">No vehicles yet.</p>';
@@ -204,7 +218,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
   api('/api/vehicles').then((d) => { vehicles = d.vehicles || []; drawIntegrity(); }).catch(() => { $('[data-integrity]').innerHTML = '<p class="sh-muted">Could not load the vehicles.</p>'; });
 
   // ---- notification rules
-  const RULES = { share: 'Footage share offline or read-only', storage: 'Share running out of space', server: 'Server hardware (temperatures, disks, memory)', health: 'Startup check failures', conversion: 'Conversions that fail', update: 'New versions', archive: 'Footage the car recorded that has not reached the share (Sentry USB archive gaps)' };
+  const RULES = { share: 'Footage share offline or read-only', storage: 'Share running out of space', server: 'Server hardware (temperatures, disks, memory)', health: 'Startup check failures', conversion: 'Conversions that fail, or stay paused for a day', update: 'New versions', archive: 'Footage the car recorded that has not reached the share (Sentry USB archive gaps)' };
   async function drawRules() {
     let d;
     try { d = await api('/api/notification-rules'); } catch (err) { $('[data-rules]').textContent = err.message; return; }
@@ -213,8 +227,15 @@ export function createHealthPage(el, { h24 = null } = {}) {
   }
   el.addEventListener('change', async (e) => {
     if (!e.target.matches('[data-rule]')) return;
-    const rules = Object.fromEntries([...el.querySelectorAll('[data-rule]')].map((x) => [x.dataset.rule, x.checked]));
-    try { await api('/api/notification-rules', { method: 'PUT', body: JSON.stringify({ rules }) }); } catch (err) { alert(err.message); drawRules(); }
+    // only the one changed: this page may be older than another one's changes
+    const rules = { [e.target.dataset.rule]: e.target.checked };
+    try {
+      const now = await api('/api/notification-rules', { method: 'PUT', body: JSON.stringify({ rules }) });
+      for (const r of now.rules || []) {
+        const tick = el.querySelector(`[data-rule="${r.kind}"]`);
+        if (tick) tick.checked = r.on;
+      }
+    } catch (err) { alert(err.message); drawRules(); }
   });
 
   // ---- metrics (opt-in)
@@ -225,7 +246,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
     const url = `${location.origin}/metrics`;
     $('[data-metrics]').innerHTML = d.enabled
       ? `<p><b>On.</b> ${token ? `Your token (shown once; keep it like a password):<br><code style="user-select:all">${esc(token)}</code></p>
-          <p class="sh-muted">Prometheus:</p><pre class="sh-log" style="max-height:none">- job_name: sentry-six-manager\n  scheme: ${esc(location.protocol.replace(':', ''))}\n  static_configs: [{ targets: ['${esc(location.host)}'] }]\n  authorization: { credentials: '${esc(token)}' }${location.protocol === 'https:' ? '\n  tls_config: { insecure_skip_verify: true }  # or the CA from Settings → Security' : ''}</pre>`
+          <p class="sh-muted">Prometheus:</p><pre class="sh-log" style="max-height:none">- job_name: sentry-manager\n  scheme: ${esc(location.protocol.replace(':', ''))}\n  static_configs: [{ targets: ['${esc(location.host)}'] }]\n  authorization: { credentials: '${esc(token)}' }${location.protocol === 'https:' ? '\n  tls_config: { insecure_skip_verify: true }  # or the CA from Settings → Security' : ''}</pre>`
         : `Scraped at <code>${esc(url)}</code> with the token made when it was turned on.</p>`}
         <div class="sh-row"><button type="button" class="sh-btn" data-metrics-on>New token</button><button type="button" class="sh-btn" data-metrics-off>Turn off</button></div>`
       : '<p class="sh-muted">Off.</p><div class="sh-row"><button type="button" class="sh-btn" data-metrics-on>Turn on…</button></div>';

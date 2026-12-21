@@ -90,6 +90,11 @@ impl NodesCtx for CoreNodes {
     fn ffprobe_path(&self) -> String {
         self.state.config.ffprobe.clone()
     }
+    fn node_count_set(&self, lanes: &[String], n: i64) -> Result<(), String> {
+        let srv = self.srv.upgrade();
+        let Some(conv) = srv.as_ref().and_then(|s| s.converter()) else { return Err("the Encoder is still starting".into()) };
+        conv.runtime.set_node_count(lanes, n)
+    }
     fn runtime(&self) -> Option<Arc<dyn WorkerRuntime>> {
         // the converter itself (None while it starts: the worker answers "The converter is starting.")
         let rt: Arc<dyn WorkerRuntime> = self.srv.upgrade()?.converter()?.runtime.clone();

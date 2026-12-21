@@ -9,10 +9,10 @@
 //!   <DATA>/can-index/<key>/signals.json                 every signal seen
 //!   <DATA>/can-index/<key>/ids-<yyyyMMdd>.json          every id of a day
 //!   <DATA>/can-index/<key>/car.json                     the car's VIN
-//!   <DATA>/can-index/done.json, packed.json
+//!   <DATA>/can-index/done.json, packed.json, checked.json
 
 use super::dbc::{self, decode_frame, Dbc, Message, DEFAULT_PROFILE};
-use super::format::{self, write_atomic, Minute, Raw, RawMinute, Signals};
+use super::format::{self, write_atomic, write_synced, Minute, Raw, RawMinute, Signals};
 use super::json::{self, n};
 use super::logs::parse_name;
 use super::models::{decode_vin, Vin, VinCollector};
@@ -83,6 +83,35 @@ pub fn minute_of_file(f: &str) -> Option<f64> {
 fn raw_minute_of_file(f: &str) -> Option<&str> {
     let b = f.as_bytes();
     (b.len() == 25 && &f[13..] == ".raw.json.gz" && b[8] == b'T' && b[..8].iter().chain(&b[9..13]).all(|c| c.is_ascii_digit())).then(|| &f[..13])
+}
+
+/// The time of a minute file, signals or raw.
+fn time_of_file(f: &str) -> Option<f64> {
+    minute_of_file(f).or_else(|| minute_of_file(&format!("{}.json.gz", raw_minute_of_file(f)?)))
+}
+
+/// An index file that could not be written (a full disk, a folder of another owner): not the
+/// log's fault, so the log is tried again on a later pass.
+fn not_written(e: std::io::Error) -> LogError {
+    LogError { message: format!("the CAN index could not be written: {}", e), retry: true, busy: false, refused: false }
+}
+/// A car key's logs are left for a later pass after this many in a row had to be.
+const MAX_FAILED: u32 = 3;
+
+/// The version of the look for logs marked done that the index holds nothing of (`checked.json`).
+const CHECKED_V: f64 = 1.0;
+/// That look, under way: an older version marked a log done though its minutes could not be
+/// written.
+struct Unwritten {
+    /// done.json as it was at the start
+    marked: Map<String, Value>,
+    /// the minute files still to read: (car key, file)
+    left: Vec<(String, String)>,
+    /// the logs the files read so far name, "<key>/<name>", and those with a raw file missing
+    named: HashSet<String>,
+    short: HashSet<String>,
+    /// the files that cannot be read
+    broken: Vec<(String, String)>,
 }
 
 fn trust_rank(t: &str) -> i32 {
@@ -296,6 +325,9 @@ pub struct CanIndex {
     running: Mutex<bool>,
     running_cv: Condvar,
     again: AtomicBool,
+    /// the index files were looked over since the start (`look_over`)
+    looked: AtomicBool,
+    unwritten: Mutex<Option<Unwritten>>,
 }
 
 impl CanIndex {
@@ -324,6 +356,8 @@ impl CanIndex {
             running: Mutex::new(false),
             running_cv: Condvar::new(),
             again: AtomicBool::new(false),
+            looked: AtomicBool::new(false),
+            unwritten: Mutex::new(None),
         }
     }
 
@@ -377,10 +411,127 @@ impl CanIndex {
         }
         f(d.as_mut().unwrap())
     }
-    fn save_done(&self) {
+    /// Whether it was written.
+    fn save_done(&self) -> bool {
         let text = self.with_done(|d| json::stringify(&Value::Object(d.clone())));
         let _ = std::fs::create_dir_all(&self.dir);
-        let _ = write_atomic(&self.dir.join("done.json"), text.as_bytes());
+        write_atomic(&self.dir.join("done.json"), text.as_bytes()).is_ok()
+    }
+
+    /// Once per start: the minute files a power cut left empty are dropped and the logs of their
+    /// time decoded again; and, once ever, the look for logs marked done without their minutes
+    /// is set up (`find_unwritten` does it, after the new logs).
+    fn look_over(&self) {
+        if self.looked.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut minutes: Vec<(String, String)> = Vec::new();
+        let mut all_read = true;
+        for key in util::subdirs(&self.dir) {
+            let Some(names) = util::names(&self.dir.join(&key)) else {
+                all_read = false;
+                continue;
+            };
+            let files: Vec<String> = names.into_iter().filter(|f| time_of_file(f).is_some()).collect();
+            let empty: Vec<String> = files.iter().filter(|f| std::fs::metadata(self.dir.join(&key).join(f)).is_ok_and(|m| m.is_file() && m.len() == 0)).cloned().collect();
+            self.redo_minutes(&key, &empty);
+            minutes.extend(files.into_iter().filter(|f| minute_of_file(f).is_some()).map(|f| (key.clone(), f)));
+        }
+        let checked = util::read_json(&self.dir.join("checked.json")).and_then(|v| v.get("v").and_then(|v| v.as_f64())).is_some_and(|v| v >= CHECKED_V);
+        let marked = self.with_done(|d| d.clone());
+        if !checked && all_read && !marked.is_empty() {
+            *self.unwritten.lock().unwrap() = Some(Unwritten { marked, left: minutes, named: HashSet::new(), short: HashSet::new(), broken: Vec::new() });
+        }
+    }
+
+    /// Minute files of a car key that cannot be read are dropped, and the logs that may have
+    /// written them are no longer marked done (marked first: cut off between, it is done again).
+    fn redo_minutes(&self, key: &str, files: &[String]) {
+        if files.is_empty() {
+            return;
+        }
+        let nos: HashSet<i64> = files.iter().filter_map(|f| time_of_file(f)).map(|t| (t / 60000.0) as i64).collect();
+        let head = format!("{}/", key);
+        self.with_done(|d| {
+            d.retain(|k, _| {
+                let Some(nm) = k.strip_prefix(&head).and_then(parse_name) else { return true };
+                let (lo, hi) = log_window(nm.started_at);
+                !(lo as i64..=hi as i64).any(|m| nos.contains(&m))
+            })
+        });
+        if !self.save_done() {
+            return;
+        }
+        for f in files {
+            let path = self.dir.join(key).join(f);
+            let lock = self.lock_of(key);
+            let _g = lock.lock().unwrap();
+            let raw = raw_minute_of_file(f).is_some();
+            // (read, and of no use; one that cannot be read now at all stays)
+            let broken = std::fs::read(&path).is_ok() && if raw { format::read_raw_file(&path).is_none() } else { format::read_minute_file(&path).is_none() };
+            if !broken {
+                continue;
+            }
+            let _ = std::fs::remove_file(&path);
+            if raw {
+                self.raw_drop(key, &f[..13]);
+                self.generation.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.day_changed(key, &f[..13]);
+                self.changed(key, &f[..13]);
+            }
+        }
+        (self.log)("warn", &format!("CAN index: {} damaged file(s) of {} dropped; the logs of those minutes are decoded again", files.len(), key));
+    }
+
+    /// The logs an older version marked done though none of their minutes could be written (a full
+    /// disk, a folder of another owner) are decoded again, once: whether there are any. Goes on
+    /// later from where it was when `should_stop`.
+    fn find_unwritten(&self, should_stop: &dyn Fn() -> bool) -> bool {
+        let mut g = self.unwritten.lock().unwrap();
+        let Some(u) = g.as_mut() else { return false };
+        while let Some((key, file)) = u.left.pop() {
+            if should_stop() {
+                u.left.push((key, file));
+                return false;
+            }
+            let path = self.dir.join(&key).join(&file);
+            match format::read_head(&path) {
+                Some(h) => {
+                    let whole = self.raw_file(&key, &file[..13]).is_file();
+                    for name in h.get("logs").and_then(|l| l.as_object()).into_iter().flat_map(|l| l.keys()) {
+                        let k = format!("{}/{}", key, name);
+                        if whole { u.named.insert(k) } else { u.short.insert(k) };
+                    }
+                }
+                None if path.is_file() => u.broken.push((key, file)),
+                None => {}
+            }
+        }
+        let u = g.take().unwrap();
+        drop(g);
+        let mut by_key: HashMap<String, Vec<String>> = HashMap::new();
+        for (key, file) in u.broken {
+            by_key.entry(key).or_default().push(file);
+        }
+        for (key, files) in &by_key {
+            self.redo_minutes(key, files);
+        }
+        let mut count = 0;
+        self.with_done(|d| {
+            d.retain(|k, v| {
+                let redo = (!u.named.contains(k) || u.short.contains(k)) && u.marked.get(k) == Some(&*v);
+                count += redo as usize;
+                !redo
+            })
+        });
+        if count > 0 {
+            (self.log)("info", &format!("CAN index: {} log(s) marked as read without all of their minutes are decoded again", count));
+        }
+        if count == 0 || self.save_done() {
+            let _ = write_atomic(&self.dir.join("checked.json"), json::stringify(&json!({ "v": n(CHECKED_V) })).as_bytes());
+        }
+        count > 0 || !by_key.is_empty()
     }
 
     fn lock_of(&self, key: &str) -> Arc<Mutex<()>> {
@@ -500,7 +651,7 @@ impl CanIndex {
         let body = format::gzip(&Minute::encode(&Value::String(minute.into()), trust.as_deref(), &logs, &signals, &ids));
         std::fs::create_dir_all(self.dir.join(key))?;
         self.day_changed(key, minute);
-        write_atomic(&self.minute_file(key, minute), &body)?;
+        write_synced(&self.minute_file(key, minute), &body)?;
         self.changed(key, minute);
         Ok(())
     }
@@ -535,7 +686,7 @@ impl CanIndex {
             data.logs = Some(logs);
         }
         std::fs::create_dir_all(self.dir.join(key))?;
-        write_atomic(&self.raw_file(key, minute), &format::gzip(&data.encode()))?;
+        write_synced(&self.raw_file(key, minute), &format::gzip(&data.encode()))?;
         self.raw_drop(key, minute);
         self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -560,7 +711,7 @@ impl CanIndex {
             all.insert(name.clone(), meta.clone());
         }
         std::fs::create_dir_all(self.dir.join(key))?;
-        write_atomic(&file, json::stringify(&Value::Object(all)).as_bytes())
+        write_synced(&file, json::stringify(&Value::Object(all)).as_bytes())
     }
 
     /// indexLog: decode every frame of one log and write its minutes.
@@ -604,7 +755,7 @@ impl CanIndex {
             return Err(LogError { message: "Invalid time value".into(), retry: false, busy: false, refused: false });
         }
         if let Some(e) = write_err {
-            return Err(LogError { message: e.to_string(), retry: false, busy: false, refused: false });
+            return Err(not_written(e));
         }
         if jumpy {
             // (what it wrote before stays until the log is taken out: all of it is in its window)
@@ -617,10 +768,10 @@ impl CanIndex {
             }
         }
         for w in std::mem::take(&mut b.writes) {
-            self.write_out(key, name, raw_only, w).map_err(|e| LogError { message: e.to_string(), retry: false, busy: false, refused: false })?;
+            self.write_out(key, name, raw_only, w).map_err(not_written)?;
         }
         if !raw_only {
-            self.merge_signals(key, &b.seen, &profile).map_err(|e| LogError { message: e.to_string(), retry: false, busy: false, refused: false })?;
+            self.merge_signals(key, &b.seen, &profile).map_err(not_written)?;
         }
         let side_vin = side.get("vin").and_then(|v| v.as_str()).or_else(|| side.get("car").and_then(|c| c.get("vin")).and_then(|v| v.as_str()));
         let from_side = side_vin.and_then(decode_vin).map(|mut d| {
@@ -708,8 +859,11 @@ impl CanIndex {
     fn run_pass(&self) {
         let before = self.status().indexed;
         self.status.lock().unwrap().running = true;
+        self.look_over();
         loop {
             self.again.store(false, Ordering::SeqCst);
+            // logs in a row of each car key that could not be written or read now
+            let mut failed: HashMap<String, u32> = HashMap::new();
             // the newest logs first, and those without waiting for the converter: they are the car
             // now (the Stream Deck's live stats, the Nerd panel's live view), and one is a minute's
             // work; the older ones (a catch-up) wait for an idle moment, oldest first
@@ -723,6 +877,11 @@ impl CanIndex {
                 self.progress();
             }
             for job in todo {
+                // (a full disk: the rest would be unpacked for nothing; they stay to be done)
+                if failed.get(&job.key).is_some_and(|c| *c >= MAX_FAILED) {
+                    self.status.lock().unwrap().pending -= 1;
+                    continue;
+                }
                 while !fresh(&job) && !(self.idle)() {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                 }
@@ -730,6 +889,7 @@ impl CanIndex {
                 self.progress();
                 match self.index_log(&job.key, &job.name, job.raw_only, job.trust.as_deref(), Some(&job.profile)) {
                     Ok(r) => {
+                        failed.remove(&job.key);
                         if r.car_changed && self.profile_for(&job.key) != job.profile {
                             self.again.store(true, Ordering::SeqCst);
                         }
@@ -741,6 +901,8 @@ impl CanIndex {
                             self.status.lock().unwrap().pending -= 1;
                             continue;
                         }
+                        // (its minutes' names on the disk before it counts as done)
+                        util::sync_dir(&self.dir.join(&job.key));
                         self.with_done(|d| d.insert(format!("{}/{}", job.key, job.name), Value::String(job.stamp.clone())));
                         self.save_done();
                         self.status.lock().unwrap().indexed += 1;
@@ -759,13 +921,19 @@ impl CanIndex {
                         let e = format!("{}: {}", job.name, err.message);
                         (self.log)("warn", &format!("CAN index: {}", e));
                         self.status.lock().unwrap().last_error = Some(e);
-                        if !err.retry {
+                        if err.retry {
+                            *failed.entry(job.key.clone()).or_insert(0) += 1;
+                        } else {
+                            failed.remove(&job.key);
                             self.with_done(|d| d.insert(format!("{}/{}", job.key, job.name), Value::String(job.stamp.clone())));
                             self.save_done();
                         }
                     }
                 }
                 self.status.lock().unwrap().pending -= 1;
+            }
+            if !self.again.load(Ordering::SeqCst) && self.find_unwritten(&|| self.again.load(Ordering::SeqCst)) {
+                self.again.store(true, Ordering::SeqCst);
             }
             if !self.again.load(Ordering::SeqCst) && self.auto_repack {
                 self.repack(&|| self.again.load(Ordering::SeqCst));
@@ -998,7 +1166,7 @@ impl CanIndex {
                     for p in logs.values() {
                         trust = worse_trust(trust, p.get("trust").and_then(|t| t.as_str()).map(String::from));
                     }
-                    let _ = write_atomic(&file, &format::gzip(&Minute::encode(&had.minute.clone().unwrap_or(Value::Null), trust.as_deref(), &logs, &signals, &ids)));
+                    let _ = write_synced(&file, &format::gzip(&Minute::encode(&had.minute.clone().unwrap_or(Value::Null), trust.as_deref(), &logs, &signals, &ids)));
                 }
                 self.changed(key, minute);
                 removed = true;
@@ -1015,7 +1183,7 @@ impl CanIndex {
                     let _ = std::fs::remove_file(&file);
                 } else {
                     let r = RawMinute { minute: raw.minute.clone(), raw: rest, logs: Some(logs), rest: raw.rest.clone() };
-                    let _ = write_atomic(&file, &format::gzip(&r.encode()));
+                    let _ = write_synced(&file, &format::gzip(&r.encode()));
                 }
                 self.raw_drop(key, minute);
                 self.generation.fetch_add(1, Ordering::SeqCst);
@@ -1819,6 +1987,66 @@ mod window_tests {
         assert_eq!(ix.minute_times(KEY, f64::NEG_INFINITY, f64::INFINITY).len(), 2);
         ix.remove_log(KEY, NAME);
         assert_eq!(ix.minute_times(KEY, f64::NEG_INFINITY, f64::INFINITY), Vec::<f64>::new(), "nothing of the log is left in the index");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn minutes(ix: &CanIndex) -> Vec<f64> {
+        ix.minute_times(KEY, f64::NEG_INFINITY, f64::INFINITY)
+    }
+
+    #[test]
+    fn a_minute_file_left_empty_by_a_power_cut_is_decoded_again_once() {
+        let (ix, root) = area("empty", &[at(1_000), at(61_000)]);
+        ix.run_pass();
+        let first = minute_key(minutes(&ix)[0]);
+        let again = || CanIndex::new(root.join("can"), root.join("can-index"));
+        for file in [format!("{first}.json.gz"), format!("{first}.raw.json.gz")] {
+            std::fs::write(root.join("can-index").join(KEY).join(&file), b"").unwrap();
+            let ix = again();
+            assert!(ix.pending_logs().is_empty(), "still marked done");
+            ix.run_pass();
+            assert!(ix.read_minute(KEY, &first, false).is_some() && ix.raw_now(KEY, &first).is_some(), "{file}");
+            assert!(ix.pending_logs().is_empty());
+            let ix = again();
+            ix.run_pass();
+            assert_eq!(ix.status().indexed, 0, "not again");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_log_that_could_not_be_written_is_tried_again_and_never_marked_done() {
+        let (ix, root) = area("unwritable", &[at(1_000), at(61_000)]);
+        // the car's folder cannot be made
+        std::fs::create_dir_all(root.join("can-index")).unwrap();
+        std::fs::write(root.join("can-index").join(KEY), b"in the way").unwrap();
+        ix.run_pass();
+        assert!(ix.status().last_error.unwrap().contains("could not be written"));
+        assert_eq!(ix.pending_logs().len(), 1);
+        assert!(ix.with_done(|d| d.is_empty()));
+        std::fs::remove_file(root.join("can-index").join(KEY)).unwrap();
+        ix.run_pass();
+        assert_eq!(minutes(&ix).len(), 2);
+        assert!(ix.pending_logs().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_log_an_older_version_marked_done_without_its_minutes_is_decoded_once_more() {
+        let (ix, root) = area("marked", &[at(1_000), at(61_000)]);
+        ix.run_pass();
+        let gone = || std::fs::remove_dir_all(root.join("can-index").join(KEY)).unwrap();
+        let again = || CanIndex::new(root.join("can"), root.join("can-index"));
+        gone();
+        let ix = again();
+        assert!(ix.pending_logs().is_empty(), "marked done");
+        ix.run_pass();
+        assert_eq!((minutes(&ix).len(), ix.pending_logs().len()), (2, 0));
+        // looked for once only
+        gone();
+        let ix = again();
+        ix.run_pass();
+        assert_eq!((ix.status().indexed, minutes(&ix).len()), (0, 0));
         let _ = std::fs::remove_dir_all(&root);
     }
 

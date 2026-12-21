@@ -301,6 +301,10 @@ impl ManagerDb {
         Ok(c.query_row("SELECT * FROM bin_items WHERE id = ?", [id], bin_row).optional()?)
     }
 
+    pub(super) fn reassign_bin_item(&self, id: &str, old: &str, new: &str) -> DbResult<bool> {
+        Ok(self.lock().execute("UPDATE bin_items SET vehicle_id = ? WHERE id = ? AND vehicle_id = ?", params![new, id, old])? == 1)
+    }
+
     pub fn remove_bin_item(&self, id: &str) -> DbResult<()> {
         let c = self.lock();
         c.execute("DELETE FROM bin_items WHERE id = ?", [id])?;

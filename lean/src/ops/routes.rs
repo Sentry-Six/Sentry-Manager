@@ -24,7 +24,7 @@ pub enum Access {
 }
 
 /// (method, pattern, access): the routes this area answers.
-pub const ROUTES: [(&str, &str, Access); 29] = [
+pub const ROUTES: [(&str, &str, Access); 28] = [
     ("GET", "/api/notification-rules", Access::Signed),
     ("PUT", "/api/notification-rules", Access::Admin),
     ("GET", "/api/notifications", Access::Signed),
@@ -51,7 +51,6 @@ pub const ROUTES: [(&str, &str, Access); 29] = [
     ("POST", "/api/reports/send", Access::AdminConfirmed),
     ("PUT", "/api/settings/power", Access::Admin),
     ("GET", "/api/vehicles/:id/savings-by-month", Access::Signed),
-    ("GET", "/api/changelog", Access::Signed),
     ("GET", "/api/updates", Access::Signed),
     ("POST", "/api/updates/check", Access::Admin),
 ];
@@ -144,6 +143,13 @@ fn db_failed(ctx: &dyn OpsCtx, r: &Request, e: store::DbError) -> Reply {
     Reply::error(500, "Internal error", None)
 }
 
+/// The account's name when a watch-only one asks.
+fn watcher<'a>(ctx: &dyn OpsCtx, r: &Request<'a>) -> store::DbResult<Option<&'a str>> {
+    let caller: &'a Caller = r.caller;
+    let Some(user) = caller.user.as_deref() else { return Ok(None) };
+    Ok(store::watch_only(&ctx.read_db(), user)?.then_some(user))
+}
+
 fn rss_bytes() -> Option<f64> {
     let s = std::fs::read_to_string("/proc/self/statm").ok()?;
     let pages: f64 = s.split_whitespace().nth(1)?.parse().ok()?;
@@ -174,20 +180,40 @@ impl Ops {
         if route("GET", "/api/notifications").is_some() {
             let open = r.query.get("open").is_some_and(|v| v == "1");
             let vehicle = r.query.get("vehicle").filter(|v| !v.is_empty()).map(String::as_str);
-            return checked(self.notes.list(open, vehicle).map(|n| json!({ "notifications": n })));
+            let list = watcher(ctx, r).and_then(|w| match w {
+                Some(user) => self.notes.list_for(user, open, vehicle),
+                None => self.notes.list(open, vehicle),
+            });
+            return checked(list.map(|n| json!({ "notifications": n })));
         }
         if let Some(params) = route("POST", "/api/notifications/:id/dismiss") {
-            return checked(self.notes.dismiss(super::js::number_str(&params["id"])).map(|_| json!({ "ok": true })));
+            // (dismissed for everyone, so by an admin)
+            match watcher(ctx, r) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Some(Reply::error(403, "This account can only watch footage. An admin account can do this.", None)),
+                Err(e) => return Some(db_failed(ctx, r, e)),
+            }
+            let id = super::js::number_str(&params["id"]);
+            let title = store::open_title(&ctx.read_db(), id);
+            let done = title.and_then(|t| self.notes.dismiss(id).map(|_| t));
+            if let Ok(Some(title)) = &done {
+                ctx.audit(Level::Info, &format!("Notification dismissed: {title}: {by}"));
+            }
+            return checked(done.map(|_| json!({ "ok": true })));
         }
         if route("POST", "/api/notifications/read").is_some() {
             let ids: Vec<f64> = r.body["ids"].as_array().map(|a| a.iter().map(super::js::number).filter(|x| x.is_finite()).collect()).unwrap_or_default();
-            return checked(self.notes.mark_read(&ids).map(|_| json!({ "ok": true })));
+            let done = watcher(ctx, r).and_then(|w| match w {
+                Some(user) => self.notes.mark_read_for(user, &ids),
+                None => self.notes.mark_read(&ids),
+            });
+            return checked(done.map(|_| json!({ "ok": true })));
         }
         if route("GET", "/api/health").is_some() {
-            return Some(Reply::ok(self.health.last().unwrap_or_else(|| self.health.run(ctx, Some(&self.snapshots), false))));
+            return Some(Reply::ok(self.health.last().unwrap_or_else(|| self.run_health())));
         }
         if route("POST", "/api/health/run").is_some() {
-            return Some(Reply::ok(self.health.run(ctx, Some(&self.snapshots), false)));
+            return Some(Reply::ok(self.run_health()));
         }
         if route("GET", "/api/health/banner").is_some() {
             return Some(Reply::ok(self.health.banner()));
@@ -349,12 +375,6 @@ impl Ops {
             }
             return checked(power::savings_by_month(&ctx.read_db(), id, r.query.get("months").map(String::as_str)));
         }
-        if route("GET", "/api/changelog").is_some() {
-            return Some(match &self.changelog {
-                Some(versions) => Reply::ok(json!({ "build": self.build_info["build"], "versions": versions, "newer": self.updates.newer_changelog() })),
-                None => Reply::error(404, "Release notes unavailable.", None),
-            });
-        }
         if route("GET", "/api/updates").is_some() {
             return checked(self.updates.status());
         }
@@ -376,7 +396,7 @@ impl Ops {
             "nativeHelper": conv.native_helper,
             "gpu": ctx.detect_gpus(),
             "dataFree": super::sys::disk_space(&ctx.data_dir()).map(|s| num(s.free)),
-            "timezone": std::env::var("TZ").ok().filter(|s| !s.is_empty()).unwrap_or_else(local_zone),
+            "timezone": std::env::var("TZ").ok().filter(|s| !s.is_empty() && tz_in_use(s)).unwrap_or_else(local_zone),
             "security": { "https": caller.https, "tlsMode": ctx.tls_mode(), "supervised": ctx.supervised(), "runningAsRoot": uid == 0, "uid": uid },
             "smbVersions": smb,
             "smbDefaultVersion": smb_default
@@ -447,6 +467,22 @@ impl Ops {
         Reply::raw(200, &[("Content-Type", "text/plain; version=0.0.4; charset=utf-8"), ("Cache-Control", "no-store")], text.into_bytes())
     }
 
+    /// The support bundle's list of every clip that will not play, per vehicle (a page shows only
+    /// the first of them).
+    fn broken_clips(&self) -> String {
+        let dir = self.ctx.data_dir();
+        let mut out = String::new();
+        for (i, v) in self.ctx.vehicles().iter().enumerate() {
+            let list = crate::footage::integrity::kept_problems(&dir, &v.id);
+            out.push_str(&format!("<vehicle-{}>: {} clip(s) that will not play\n", i + 1, list.len()));
+            for (rel, size, problem) in list {
+                out.push_str(&format!("{}\t{size} bytes\t{problem}\n", bundle_clip(&rel)));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     /// GET /api/support-bundle: what someone helping needs, without passwords,
     /// footage paths, share names, IP addresses or e-mails.
     fn support_bundle(&self) -> Reply {
@@ -470,28 +506,112 @@ impl Ops {
             }
         }
         swaps.push((ctx.data_dir().to_string_lossy().into_owned(), "<data>".into(), false));
+        let lines = ctx.log_search(now_ms() - 7 * 86_400_000, Level::Info, 50_000);
+        // (after today's: a name that is still in use keeps its own placeholder)
+        swaps.extend(former_names(lines.iter().map(|l| l.message.as_str())));
         let swap = bundle_swaps(swaps);
         let scrub = |text: &str| -> String { bundle_patterns(&swap(text)) };
-        let lines = ctx.log_search(now_ms() - 7 * 86_400_000, Level::Info, 50_000);
-        let results = self.health.last().unwrap_or_else(|| self.health.run(ctx, Some(&self.snapshots), false));
+        let results = self.health.last().unwrap_or_else(|| self.run_health());
         let system = ctx.system_summary(true);
         let pretty = |v: &Value| super::js_pretty(v);
         let logs = lines.iter().map(|l| format!("{} {:<5} [{}] {}", super::js::iso(l.at), l.level.name().to_uppercase(), l.scope, l.message)).collect::<Vec<_>>().join("\n");
         let files: Vec<(&str, Vec<u8>)> = vec![
-            ("README.txt", b"Sentry Six Manager support bundle.\nsystem.json: version, GPUs, converter, shares (no paths or names).\nhealth.json: Settings > Health checks.\nlogs.txt: the last 7 days of logs.\nPasswords are masked in logs; footage paths, share names, vehicle names, IP addresses and e-mail addresses are replaced with <placeholders>.\n".to_vec()),
+            ("README.txt", b"Sentry Manager support bundle.\nsystem.json: version, GPUs, converter, shares (no paths or names).\nhealth.json: Settings > Health checks.\nlogs.txt: the last 7 days of logs.\nbroken-clips.txt: every clip the footage check found that will not play.\nPasswords are masked in logs; footage paths, share names, vehicle names, IP addresses and e-mail addresses are replaced with <placeholders>.\n".to_vec()),
             ("system.json", scrub(&pretty(&system)).into_bytes()),
             ("health.json", scrub(&pretty(&results)).into_bytes()),
-            ("logs.txt", scrub(&logs).into_bytes()),
+            ("logs.txt", scrub(&logs).split('\n').map(super::reports::scrub::converter_folders).collect::<Vec<_>>().join("\n").into_bytes()),
+            ("broken-clips.txt", scrub(&self.broken_clips()).into_bytes()),
         ];
         let zip = super::zip::write_zip(&files);
-        let disp = format!("attachment; filename=\"sentry-six-manager-support-{}.zip\"", &super::js::iso(now_ms())[..10]);
+        let disp = format!("attachment; filename=\"sentry-manager-support-{}.zip\"", &super::js::iso(now_ms())[..10]);
         let len = zip.len().to_string();
         Reply::raw(200, &[("Content-Type", "application/zip"), ("Content-Length", &len), ("Cache-Control", "no-store"), ("Content-Disposition", &disp)], zip)
     }
 }
 
+/// A clip's path for the support bundle: the car's own folder names, days and event stamps stay,
+/// a folder someone named is "<folder>".
+pub(super) fn bundle_clip(rel: &str) -> String {
+    use crate::footage::{event_stamp, folder_type, is_day_shape};
+    let (dirs, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let mut out: Vec<&str> = dirs
+        .split('/')
+        .filter(|d| !d.is_empty())
+        .map(|d| if folder_type(&[d]) != "Other" || d.eq_ignore_ascii_case("teslacam") || is_day_shape(d) { d } else { event_stamp(d, true).unwrap_or("<folder>") })
+        .collect();
+    out.push(name);
+    out.join("/")
+}
+
 /// (text, placeholder, whole words only)
 type Swap = (String, String, bool);
+
+/// The shares, share users, folders and vehicle names the log lines themselves give: those of a
+/// vehicle changed or removed since, or of a share only tested, are in no list any more.
+fn former_names<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Swap> {
+    use super::stats::util::re;
+    let mut out: Vec<Swap> = Vec::new();
+    let mut add = |kind: &str, what: Option<String>, whole: bool| {
+        let Some(w) = what.filter(|w| w.chars().count() > 1 && w != "undefined" && w != "(guest)") else { return };
+        if out.len() < 200 && !out.iter().any(|s| s.0 == w) {
+            let n = out.len() + 1;
+            out.push((w, format!("<former-{kind}-{n}>"), whole));
+        }
+    };
+    for line in lines {
+        if let Some(c) = line.starts_with("Mounting ").then(|| re!(r"^Mounting (.+) at /.* \(SMB [^()]*, user (.*)\)$").caps(line)).flatten() {
+            add("share", c[1].clone(), false);
+            add("share-user", c[2].clone(), true);
+        }
+        if line.starts_with("SMB ") {
+            if let Some(c) = re!(r"^SMB test of (.+?) as (.+?): (?:connected|failed)").caps(line) {
+                add("share", c[1].clone(), false);
+                add("share-user", c[2].clone(), true);
+            }
+            add("share", re!(r"^SMB connection test of (.+?): (?:connected|failed)").group(line, 1), false);
+        }
+        if line.starts_with("Vehicle \"") {
+            add("vehicle", re!(r#"^Vehicle "(.+?)" \("#).group(line, 1), true);
+            // (its source, or "old -> new")
+            for part in line.split(" -> ") {
+                if let Some(c) = re!(r"SMB ([/\\]{2}.+?) as (.*?) \(SMB ").caps(part) {
+                    add("share", c[1].clone(), false);
+                    add("share-user", c[2].clone(), true);
+                }
+                add("folder", re!(r"(?:^|changed: |added, |untouched\), )folder (/.+?)(?:, new password: |: |$)").group(part, 1), false);
+            }
+        }
+        // the other lines that name a vehicle: one renamed or removed may be in these alone
+        if line.contains(" recording") {
+            add("vehicle", re!(r"^(.+?): [0-9]+ recording(?:s, |\(s\) )").group(line, 1), true);
+        }
+        if line.contains(" of \"") {
+            add("vehicle", re!(r#"^(?:Space saved|Checksum record|The checksum record setting) of "(.+?)"(?: reset|: older| was not)"#).group(line, 1), true);
+        }
+        if line.starts_with("Policy for ") {
+            add("vehicle", re!(r"^Policy for (.+?)(?:: | could not be read| did not run)").group(line, 1), true);
+        }
+        if line.starts_with("CAN ") || line.starts_with("Moving ") {
+            add("vehicle", re!(r"^CAN logs of (.+?)(?:: | not deleted )").group(line, 1), true);
+            add("vehicle", re!(r"^CAN logs.* \(car (.+?)\)(?:$|: [0-9])").group(line, 1), true);
+            add("vehicle", re!(r"^(?:CAN data with|Moving) (.+?)'s footage").group(line, 1), true);
+        }
+        if line.contains(" read the same SMB share") {
+            if let Some(c) = re!(r"^(.+?) and (.+?) read the same SMB share").caps(line) {
+                add("vehicle", c[1].clone(), true);
+                add("vehicle", c[2].clone(), true);
+            }
+        }
+    }
+    let hosts: Vec<String> = out.iter().filter_map(|s| re!(r"^[/\\]{2}([^/\\]{3,})[/\\]").group(&s.0, 1)).collect();
+    for h in hosts {
+        if !out.iter().any(|s| s.0 == h) {
+            let n = out.len() + 1;
+            out.push((h, format!("<share-host-{n}>"), true));
+        }
+    }
+    out
+}
 
 /// The support bundle's first pass: each footage path, share, user and vehicle
 /// name with its placeholder, in one pass (a placeholder is never rewritten
@@ -528,27 +648,71 @@ fn bundle_swaps(mut swaps: Vec<Swap>) -> impl Fn(&str) -> String {
     }
 }
 
-/// The support bundle's last pass: IPv4, e-mail and IPv6 addresses. Line by
+/// The support bundle's last pass: shares by their form, IPv4, e-mail and IPv6 addresses. Line by
 /// line (none spans a line), so the regex's backtracking limit is never reached
 /// on a week of logs; a line it still cannot check is left out, not shown as is.
 fn bundle_patterns(t: &str) -> String {
     use fancy_regex::Regex;
     use std::sync::OnceLock;
-    static R: OnceLock<[Regex; 3]> = OnceLock::new();
+    static R: OnceLock<[Regex; 4]> = OnceLock::new();
     let b = r"(?:(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))";
     let r = R.get_or_init(|| {
         [
             Regex::new(&format!(r"{b}[0-9]{{1,3}}(?:\.[0-9]{{1,3}}){{3}}{b}")).unwrap(),
             Regex::new(&format!(r"{b}[A-Za-z0-9_.+-]+@[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+{b}")).unwrap(),
             Regex::new(&format!(r"(?i){b}(?:[0-9a-f]{{1,4}}:){{2,7}}[0-9a-f]{{1,4}}{b}")).unwrap(),
+            // (//host/share and \\host\share, not the // of an address or inside a path)
+            Regex::new(r#"(?<![A-Za-z0-9_/\\:.-])(?://|\\\\)[A-Za-z0-9._-]+[/\\][^\s"'<>,;)]*"#).unwrap(),
         ]
     });
     let line = |l: &str| -> Option<String> {
-        let l = r[0].try_replacen(l, 0, "<ip>").ok()?;
+        let l = r[3].try_replacen(l, 0, "<share>").ok()?;
+        let l = r[0].try_replacen(&l, 0, "<ip>").ok()?;
         let l = r[1].try_replacen(&l, 0, "<email>").ok()?;
         Some(r[2].try_replacen(&l, 0, "<ip6>").ok()?.into_owned())
     };
     t.split('\n').map(|l| line(l).unwrap_or_else(|| "<line not shown: too long to check>".into())).collect::<Vec<_>>().join("\n")
+}
+
+/// Whether the server's clock goes by this TZ. It needs the zone's file, under this very name:
+/// without one it falls back to the system's zone, mostly UTC.
+fn tz_in_use(tz: &str) -> bool {
+    use crate::footage::tz as zones;
+    use chrono::{Local, Offset, TimeZone};
+    let Some(z) = zones::zone(tz) else {
+        // (no zone's name: a file, or a rule such as CET-1CEST,M3.5.0,M10.5.0)
+        return tz == "localtime" || tz.starts_with([':', '/']) || tz.bytes().any(|b| b.is_ascii_digit());
+    };
+    // (the file says it: its rules may be newer than the ones built in here)
+    if ["/usr/share/zoneinfo", "/etc/zoneinfo"].iter().any(|d| std::path::Path::new(d).join(tz).is_file()) {
+        return true;
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    // (now and in half a year: summer and winter)
+    [now, now + 182 * 86_400_000].into_iter().all(|ms| Local.timestamp_millis_opt(ms).single().is_some_and(|t| t.offset().fix().local_minus_utc() as i64 == zones::offset_secs(ms, z)))
+}
+
+/// A zone's name with its own capital letters, when `tz` is one written in others (america/chicago)
+/// and has no file here: the clock finds a zone by its file's name.
+fn tz_name(tz: &str) -> Option<&'static str> {
+    match crate::footage::tz::zone(tz)? {
+        crate::footage::tz::Zone::Named(z) if z.name() != tz && !std::path::Path::new("/usr/share/zoneinfo").join(tz).is_file() => Some(z.name()),
+        _ => None,
+    }
+}
+
+/// TZ in the wrong letter case is put right. Only at the very start: nothing else may read or
+/// change the environment meanwhile.
+pub fn mend_tz() {
+    if let Some(name) = std::env::var("TZ").ok().and_then(|tz| tz_name(&tz)) {
+        std::env::set_var("TZ", name);
+    }
+}
+
+/// The line logged at start when TZ names a zone the server's clock does not go by.
+pub fn tz_warning() -> Option<String> {
+    let tz = std::env::var("TZ").ok().filter(|s| !s.is_empty() && !tz_in_use(s))?;
+    Some(format!("TZ \"{tz}\" is not a time zone this server can use: its schedules run in {} time. Set a name such as America/Chicago.", local_zone()))
 }
 
 /// Intl.DateTimeFormat().resolvedOptions().timeZone without TZ: /etc/timezone or the zoneinfo link.
@@ -596,6 +760,15 @@ mod tests {
     }
 
     #[test]
+    fn a_tz_in_other_letters_gets_its_own_name() {
+        assert_eq!(tz_name("america/chicago"), Some("America/Chicago"));
+        assert_eq!(tz_name("EUROPE/BERLIN"), Some("Europe/Berlin"));
+        for as_it_is in ["America/Chicago", "UTC", "+05:30", "CET-1CEST,M3.5.0,M10.5.0", "Foo/Bar", "localtime", ""] {
+            assert_eq!(tz_name(as_it_is), None, "{as_it_is}");
+        }
+    }
+
+    #[test]
     fn every_route_has_its_access_and_others_are_not_ours() {
         assert_eq!(access("GET", "/api/notifications"), Some(Access::Signed));
         assert_eq!(access("POST", "/api/notifications/12/dismiss"), Some(Access::Signed));
@@ -624,17 +797,22 @@ mod tests {
     }
 
     #[test]
-    fn changelog_route_serves_installed_notes_offline_to_signed_in_viewers() {
-        let (_, o) = ops();
-        assert_eq!(access("GET", "/api/changelog"), Some(Access::Signed));
-        let response = call(&o, "GET", "/api/changelog", &[], Value::Null, false);
-        assert_eq!(response.status, 200);
-        let body = response.body_json();
-        assert_eq!(body.get("build"), Some(&o.build_info["build"]));
-        let entries = body["versions"].as_array().unwrap();
-        assert!(entries.iter().any(|e| e["build"] == 1));
-        assert!(entries.iter().all(|e| e["build"].is_u64()));
-        assert_eq!(body["newer"], json!([]));
+    fn a_watch_only_account_never_hides_an_alert_from_the_admins() {
+        let (ctx, o) = ops();
+        store::set(&ctx.db(), "account:kid", &json!({ "role": "viewer" })).unwrap();
+        o.notes.raise(&store::Note::new("conversion", "critical", "A conversion failed").key("k1")).unwrap();
+        let q = HashMap::new();
+        let kid = Caller { user: Some("kid".into()), client: "10.0.0.2".into(), confirmed: true, https: true };
+        let as_kid = |m: &str, p: &str, body: Value| o.handle(&Request { method: m, path: p, query: &q, body: &body, caller: &kid, authorization: None }).unwrap();
+        let first = |r: Reply| r.body_json()["notifications"][0].clone();
+        let id = first(as_kid("GET", "/api/notifications", Value::Null))["id"].as_i64().unwrap();
+        assert_eq!(as_kid("POST", "/api/notifications/read", json!({ "ids": [id, 999] })).body_json(), json!({ "ok": true }));
+        assert!(first(as_kid("GET", "/api/notifications", Value::Null))["readAt"].is_i64(), "read for this account");
+        assert!(first(call(&o, "GET", "/api/notifications", &[], Value::Null, false))["readAt"].is_null(), "still new for an admin");
+        assert_eq!(as_kid("POST", &format!("/api/notifications/{id}/dismiss"), Value::Null).status, 403);
+        assert!(first(call(&o, "GET", "/api/notifications", &[], Value::Null, false))["resolvedAt"].is_null());
+        assert_eq!(call(&o, "POST", &format!("/api/notifications/{id}/dismiss"), &[], Value::Null, false).status, 200);
+        assert_eq!(ctx.audit_lines(), ["Notification dismissed: A conversion failed: admin from 127.0.0.1"]);
     }
 
     #[test]
@@ -686,7 +864,7 @@ mod tests {
         assert_eq!(call(&o, "GET", "/api/vehicles/none/savings-by-month", &[], Value::Null, false).status, 404);
         assert_eq!(call(&o, "GET", "/api/vehicles/car/savings-by-month", &[("months", "6")], Value::Null, false).body_json()["months"].as_array().unwrap().len(), 6);
         let csv = call(&o, "GET", "/api/stats/export.csv", &[("range", "15m")], Value::Null, false);
-        assert!(csv.headers.iter().any(|(k, v)| k == "Content-Disposition" && v == "attachment; filename=\"sentry-six-manager-stats-15m.csv\""));
+        assert!(csv.headers.iter().any(|(k, v)| k == "Content-Disposition" && v == "attachment; filename=\"sentry-manager-stats-15m.csv\""));
         assert!(String::from_utf8(csv.body).unwrap().starts_with("time,cpu,memory,"));
         let h = call(&o, "GET", "/api/stats/history", &[("range", "24h")], Value::Null, false).body_json();
         assert_eq!(h["step"], 60000);
@@ -716,6 +894,72 @@ mod tests {
         assert_eq!(out.matches("<share-user-1>").count(), 30_000);
         assert!(out.ends_with("seen at <ip>") && out.contains("timeout memory"));
         assert_eq!(bundle_patterns("from 10.0.0.2 by a@b.co at fe80::1:2 and 2001:db8:0:0:1:2:3:4"), "from <ip> by <email> at fe80::1:2 and <ip6>");
+    }
+
+    #[test]
+    fn the_support_bundle_hides_shares_and_names_that_are_only_in_the_log() {
+        let logs = [
+            "Mounting //homenas/kevin-cam at /mnt/x (SMB 3.1.1, encrypted, user kevin)",
+            "Vehicle \"Kevins Tesla\" (v1) footage source changed: SMB //homenas/My Cam as kevin (SMB 3.1.1, encrypted) -> folder /footage/garage, new password: admin from 10.0.0.2",
+            "SMB test of //othernas/cam as kev2: failed (mount error)",
+            "SMB connection test of //othernas/cam: failed (connect): admin from 10.0.0.2",
+            "Vehicle \"Kevins Tesla\" (v1) removed (its footage is untouched): admin from 10.0.0.2",
+            "Vehicle \"Old\" (v2) removed (its footage is untouched), folder /footage/shed: admin from 10.0.0.2",
+            "Kevins Tesla: homenas did not answer; kevin asked for /footage/garage/TeslaCam and \\\\thirdnas\\cam",
+            "Checked https://github.com/a/b and /data//cache/x",
+        ];
+        let swap = bundle_swaps(former_names(logs.iter().copied()));
+        let out = bundle_patterns(&swap(&logs.join("\n")));
+        for gone in ["homenas", "kevin", "Kevins Tesla", "My Cam", "othernas", "kev2", "thirdnas", "/footage/garage", "/footage/shed", "10.0.0.2"] {
+            assert!(!out.contains(gone), "{gone}: {out}");
+        }
+        for kept in ["Mounting <former-share-1> at /mnt/x (SMB 3.1.1, encrypted, user <former-share-user-2>)", "SMB connection test of <former-share-", "https://github.com/a/b and /data//cache/x", "/TeslaCam and <share>"] {
+            assert!(out.contains(kept), "{kept}: {out}");
+        }
+    }
+
+    #[test]
+    fn the_support_bundle_hides_a_former_vehicle_name_whatever_line_it_is_in() {
+        let logs = [
+            "Anna Car: 12 recordings, 72 files (0.4s)",
+            "Berta: 3 recording(s) moved to the Recycle Bin (by hand)",
+            "Space saved of \"Cecilia\" reset (was 1 GB, 2 clips): admin from 10.0.0.2",
+            "Checksum record of \"Dora X\": older clips on: admin from 10.0.0.2",
+            "Policy for Emma: changed while it ran, so the run stopped",
+            "CAN logs of Frida: not looked at now: the share is off",
+            "CAN logs: removed 2 (2 old) (car Greta)",
+            "CAN logs deleted (car Hanna): 2 (2 old), a.log.xz: automatic (Nerd settings, Keeping logs)",
+            "Moving Ida's footage to the Recycle Bin failed: no room",
+            "Jana and Karla read the same SMB share, so its footage is counted twice",
+            "Anna Car, Berta, Cecilia, Dora X, Emma, Frida, Greta, Hanna, Ida, Jana, Karla",
+            "Encoding: 3 clips left",
+        ];
+        let out = bundle_swaps(former_names(logs.iter().copied()))(&logs.join("\n"));
+        for gone in ["Anna", "Berta", "Cecilia", "Dora", "Emma", "Frida", "Greta", "Hanna", "Ida", "Jana", "Karla"] {
+            assert!(!out.contains(gone), "{gone}: {out}");
+        }
+        for kept in ["Encoding: 3 clips left", "Policy for <former-vehicle-", "12 recordings, 72 files", "CAN logs: removed 2 (2 old)"] {
+            assert!(out.contains(kept), "{kept}: {out}");
+        }
+    }
+
+    #[test]
+    fn the_support_bundle_lists_every_clip_that_will_not_play() {
+        let (ctx, o) = ops();
+        let mut kept = serde_json::Map::new();
+        for i in 0..600 {
+            let rel = format!("TeslaCam/RecentClips/2025-03-01_{:02}-{:02}-00-front.mp4", i / 60, i % 60);
+            kept.insert(rel, json!([10, 1, "empty file"]));
+        }
+        kept.insert("TeslaCam/RecentClips/2025-03-02_08-00-00-front.mp4".into(), json!([10, 1, null]));
+        std::fs::create_dir_all(ctx.data.join("integrity")).unwrap();
+        std::fs::write(ctx.data.join("integrity/car.json"), Value::Object(kept).to_string()).unwrap();
+        let text = o.broken_clips();
+        assert!(text.starts_with("<vehicle-1>: 600 clip(s) that will not play\nTeslaCam/RecentClips/2025-03-01_09-59-00-front.mp4\t10 bytes\tempty file\n"), "{}", &text[..200]);
+        assert_eq!(text.matches("\tempty file\n").count(), 600);
+        assert!(!text.contains("2025-03-02"), "a good clip is not in it");
+        assert_eq!(bundle_clip("TeslaCam/SavedClips/2025-03-04_12-30-00 at home/2025-03-04_12-29-00-front.mp4"), "TeslaCam/SavedClips/2025-03-04_12-30-00/2025-03-04_12-29-00-front.mp4");
+        assert_eq!(bundle_clip("My trip/2025-03-04_12-29-00-front.mp4"), "<folder>/2025-03-04_12-29-00-front.mp4");
     }
 
     #[test]

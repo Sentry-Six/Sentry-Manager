@@ -1,4 +1,4 @@
-# Sentry Six Manager: the Sentry Studio viewer and converter as a web app, plus
+# Sentry Manager: the Sentry Studio viewer and converter as a web app, plus
 # footage management, on port 9000. The server is the Rust port (lean/): two
 # binaries, the root supervisor and the app it runs unprivileged. The pages
 # (web/, the Studio pages, the interface packs) are the same files as before.
@@ -35,7 +35,8 @@ FROM debian:trixie-slim
 #                  4918 AABC 486C A052 358D 778D 4902 3CD0 1DE2 1A7B.
 # cifs-utils       mounting the vehicles' SMB shares (the root supervisor)
 # fonts            for burned-in timestamps / dashboards in exports
-# tini             reaps ffmpeg children and forwards signals
+# tini             reaps ffmpeg children and forwards signals (-s: also when
+#                  it is not PID 1: pid: host, or docker --init)
 # openssl          the local HTTPS certificate authority
 # util-linux       setpriv: the app runs unprivileged (the supervisor)
 COPY jellyfin.gpg /etc/apt/keyrings/jellyfin.gpg
@@ -61,8 +62,10 @@ RUN --mount=type=secret,id=build_ca,required=false \
     apt-get update; \
     # FFmpeg 8 (no fallback to an older one: without it the build fails; CI's
     # own tests use Ubuntu's 6.1.1 for the frozen answers, an image never does)
-    apt-get install -y --no-install-recommends jellyfin-ffmpeg8 cifs-utils tini tzdata \
+    apt-get install -y --no-install-recommends jellyfin-ffmpeg8 cifs-utils tini tzdata tzdata-legacy \
       fontconfig fonts-liberation fonts-dejavu-core openssl util-linux xz-utils; \
+    # the older time zone names (US/Central) are there
+    test -e /usr/share/zoneinfo/US/Central; \
     ln -s /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/lib/jellyfin-ffmpeg/ffprobe /usr/lib/jellyfin-ffmpeg/vainfo /usr/local/bin/; \
     rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/99build-ca /tmp/build-ca.crt; \
     # no setuid/setgid programs: nothing inside can become root again (the
@@ -123,5 +126,5 @@ EXPOSE 10000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s \
   CMD ["/usr/local/bin/sentry-lean-supervisor", "healthcheck"]
 
-ENTRYPOINT ["/usr/bin/tini", "--"]
+ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
 CMD ["/usr/local/bin/sentry-lean-supervisor"]

@@ -7,7 +7,7 @@ const { readFileSync } = require('node:fs');
 
 let binView;
 before(async () => {
-  const source = readFileSync(path.resolve(__dirname, '../../examples/ui-packs/sentry-six/web/s6/binView.js'));
+  const source = readFileSync(path.resolve(__dirname, '../../examples/ui-packs/sentry/web/s6/binView.js'));
   ({ binView } = await import('data:text/javascript;base64,' + source.toString('base64')));
 });
 

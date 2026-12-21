@@ -61,7 +61,7 @@ pub fn parse_cookies(header: &str) -> HashMap<String, String> {
 pub struct UiConfig {
     pub app_root: PathBuf,
     pub data: PathBuf,
-    /// DEFAULT_UI (sentry-six): the interface everyone gets until an admin chooses one; None for Original
+    /// DEFAULT_UI (sentry): the interface everyone gets until an admin chooses one; None for Original
     pub default_ui: Option<String>,
     /// APP_VERSION (named in the original interface's ui.json)
     pub app_version: String,
@@ -77,7 +77,7 @@ impl UiConfig {
     /// From the Node server's environment names.
     pub fn from_env(app_root: PathBuf, data: PathBuf) -> UiConfig {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let ui = env("DEFAULT_UI").unwrap_or_else(|| "sentry-six".into()).trim().to_lowercase();
+        let ui = env("DEFAULT_UI").unwrap_or_else(|| "sentry".into()).trim().to_lowercase();
         let build = std::fs::read_to_string(app_root.join("BUILD_INFO.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
         let sha = build.as_ref().and_then(|b| b.get("sha")).filter(|s| js::truthy(s)).map(js::string);
         UiConfig {
@@ -177,6 +177,61 @@ pub struct Ui {
     prefetch: Arc<Mutex<Prefetch>>,
     prefetch_saved: Arc<Mutex<u64>>,
     original_zip: Mutex<Option<Arc<Vec<u8>>>>,
+}
+
+/// The bytes a Range header asks for of a file this long, first and last: None when the whole
+/// file is the answer (no range, several, or one that is not understood), Err when there is
+/// nothing at that place.
+fn range_of(range: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some((a, z)) = range.and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')) else { return Ok(None) };
+    let num = |s: &str| if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) { s.parse::<u64>().ok() } else { None };
+    let (first, last) = match (num(a), num(z)) {
+        (Some(a), Some(z)) if a <= z => (a, z),
+        (Some(a), None) if z.is_empty() => (a, u64::MAX),
+        (None, Some(n)) if a.is_empty() => {
+            if n == 0 {
+                return Err(());
+            }
+            (size.saturating_sub(n), u64::MAX)
+        }
+        _ => return Ok(None),
+    };
+    if first >= size {
+        return Err(());
+    }
+    Ok(Some((first, last.min(size - 1))))
+}
+
+/// A finished export as a download. One that was cut off goes on where it stopped: the rest is
+/// sent in one answer (footage's own ranges are answered a chunk at a time). None: not readable.
+fn send_export(req: &Req, mut f: std::fs::File, file: &Path, name: &str) -> Option<Res> {
+    use std::io::Seek;
+    let md = f.metadata().ok()?;
+    let size = md.len();
+    // (an export's file is never written again: its name and size tell it apart)
+    let etag = format!("\"{}-{size}\"", file.file_stem()?.to_string_lossy());
+    let modified = chrono::DateTime::<chrono::Utc>::from(md.modified().ok()?).format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let same = req.header("if-range").is_none_or(|v| v == etag || v == modified);
+    let range = if req.head() || !same { Ok(None) } else { range_of(req.header("range"), size) };
+    let b = Response::builder()
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, etag)
+        .header(header::LAST_MODIFIED, modified)
+        .header(header::CACHE_CONTROL, "private, no-cache")
+        .header("X-Content-Type-Options", "nosniff");
+    let (b, from, len) = match range {
+        Err(()) => return b.status(StatusCode::RANGE_NOT_SATISFIABLE).header(header::CONTENT_RANGE, format!("bytes */{size}")).body(Body::empty()).ok(),
+        Ok(Some((a, z))) => (b.status(StatusCode::PARTIAL_CONTENT).header(header::CONTENT_RANGE, format!("bytes {a}-{z}/{size}")), a, z - a + 1),
+        Ok(None) => (b, 0, size),
+    };
+    let b = b.header(header::CONTENT_LENGTH, len).header(header::CONTENT_DISPOSITION, exporter::disposition(name));
+    if req.head() {
+        return b.body(Body::empty()).ok();
+    }
+    f.seek(std::io::SeekFrom::Start(from)).ok()?;
+    let rest = tokio::io::AsyncReadExt::take(tokio::fs::File::from_std(f), len);
+    b.body(Body::from_stream(crate::media::file_stream(rest))).ok()
 }
 
 fn list_of(v: Option<&Value>) -> Vec<String> {
@@ -448,6 +503,50 @@ impl Ui {
         error(&req.headers, StatusCode::BAD_REQUEST, &msg)
     }
 
+    /// PUT /api/dashboards: the account's dashboards, or with { active } alone only which one is
+    /// shown. Each save of the list counts one up (`version`); a page that says which version it
+    /// started from and is behind gets a 409 with the dashboards kept now, and nothing is changed.
+    fn put_dashboards(&self, req: &Req, user: &str, body: Option<&Value>) -> Res {
+        let h = &req.headers;
+        let key = format!("dash:{user}");
+        let _edit = crate::setting_edit();
+        let saved = match self.ctx.setting(&key) {
+            Ok(s) => s,
+            Err(e) => return self.internal(req, &e),
+        };
+        let version = saved.as_ref().and_then(|s| s.get("version")).and_then(Value::as_u64).unwrap_or(0);
+        if let Some(active) = body.filter(|b| b.get("boards").is_none()).and_then(|b| b.get("active")).and_then(Value::as_str) {
+            let Some(Value::Object(mut now)) = saved else { return error(h, StatusCode::BAD_REQUEST, "Send at least one dashboard.") };
+            let there = now.get("boards").and_then(Value::as_array).is_some_and(|l| l.iter().any(|b| b["id"].as_str() == Some(active)));
+            // (one deleted on another page meanwhile: the choice stays as it was)
+            if there {
+                now.insert("active".into(), json!(active));
+                if let Err(e) = self.ctx.set_setting(&key, &Value::Object(now.clone())) {
+                    return self.internal(req, &e);
+                }
+            }
+            return send_json(h, StatusCode::OK, &json!({ "active": now.get("active") }));
+        }
+        let mut clean = match settings::clean_boards(body) {
+            Ok(c) => c,
+            Err(e) => return error(h, StatusCode::BAD_REQUEST, &e),
+        };
+        // (a page from before versions sends none: kept as before)
+        if body.and_then(|b| b.get("version")).and_then(Value::as_u64).is_some_and(|v| v != version) {
+            let mut out = Map::new();
+            out.insert("error".into(), json!("Your dashboards were changed on another page."));
+            if let Some(Value::Object(now)) = settings::upgrade_boards(saved) {
+                out.extend(now);
+            }
+            return send_json(h, StatusCode::CONFLICT, &Value::Object(out));
+        }
+        clean["version"] = json!(version + 1);
+        match self.ctx.set_setting(&key, &clean) {
+            Ok(()) => send_json(h, StatusCode::OK, &clean),
+            Err(e) => self.internal(req, &e),
+        }
+    }
+
     /// The options of one serveFile call, with versionedScript applied.
     fn opts(&self, u: &Unversioned, p: &str, parts: &ServeParts) -> ServeOpts {
         let script_version = u.version.as_ref().filter(|_| is_script(p));
@@ -593,7 +692,7 @@ impl Ui {
                 };
                 Response::builder()
                     .header(header::CONTENT_TYPE, "application/zip")
-                    .header(header::CONTENT_DISPOSITION, "attachment; filename=\"sentry-six-manager-interface.zip\"")
+                    .header(header::CONTENT_DISPOSITION, "attachment; filename=\"sentry-manager-interface.zip\"")
                     .header(header::CONTENT_LENGTH, zip.len())
                     .header(header::CACHE_CONTROL, "no-store")
                     .body(Body::from((*zip).clone()))
@@ -641,22 +740,11 @@ impl Ui {
             },
             ("DELETE", ["exports", _]) => ok(json!({ "ok": self.exporter.cancel(&param(1).unwrap()) })),
             ("GET", ["exports", _, "file"]) => {
-                let Some((file, name)) = self.exporter.file(&param(1).unwrap()) else {
+                let Some((file, name)) = self.exporter.file(&param(1).unwrap(), req.query.get("camera").map(String::as_str).filter(|c| !c.is_empty())) else {
                     return Some(error(h, StatusCode::NOT_FOUND, "This export is not ready, or it was removed after a day."));
                 };
                 let Ok(f) = std::fs::File::open(&file) else { return Some(self.internal(req, "export file")) };
-                let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-                let b = Response::builder()
-                    .header(header::CONTENT_TYPE, "video/mp4")
-                    .header(header::CONTENT_LENGTH, size)
-                    .header(header::CACHE_CONTROL, "no-store")
-                    .header("X-Content-Type-Options", "nosniff")
-                    .header(header::CONTENT_DISPOSITION, exporter::disposition(&name));
-                if req.head() {
-                    b.body(Body::empty()).unwrap()
-                } else {
-                    b.body(Body::from_stream(crate::media::file_stream(tokio::fs::File::from_std(f)))).unwrap()
-                }
+                send_export(req, f, &file, &name).unwrap_or_else(|| self.internal(req, "export file"))
             }
             ("GET", ["settings"]) => match (self.ctx.setting("appearance"), self.ctx.setting("power")) {
                 (Ok(appearance), Ok(power)) => ok(settings::settings(appearance, power)),
@@ -677,13 +765,7 @@ impl Ui {
                 (Ok(boards), Ok(car_data)) => ok(settings::dashboards(boards, car_data)),
                 (Err(e), _) | (_, Err(e)) => self.internal(req, &e),
             },
-            ("PUT", ["dashboards"]) => match settings::clean_boards(body.as_ref()) {
-                Ok(clean) => match self.ctx.set_setting(&format!("dash:{user}"), &clean) {
-                    Ok(()) => ok(clean),
-                    Err(e) => self.internal(req, &e),
-                },
-                Err(e) => bad(&e),
-            },
+            ("PUT", ["dashboards"]) => self.put_dashboards(req, &user, body.as_ref()),
             _ => not_found(h),
         })
     }
@@ -810,6 +892,70 @@ mod tests {
         t.join().unwrap();
         assert_eq!(*saved.lock().unwrap(), 1);
         assert_eq!(ctx.0.lock().unwrap()["prefetch"]["u|v"]["last"], json!(["/api/a"]));
+    }
+
+    #[tokio::test]
+    async fn an_export_download_goes_on_where_it_stopped() {
+        let file = std::env::temp_dir().join(format!("lean-ui-range-{}.mp4", std::process::id()));
+        let video: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, &video).unwrap();
+        let ask = |headers: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in headers {
+                h.insert(header::HeaderName::from_bytes(k.as_bytes()).unwrap(), v.parse().unwrap());
+            }
+            let req = Req { method: Method::GET, raw_path: String::new(), search: String::new(), query: HashMap::new(), headers: h, body: Bytes::new(), peer: None, shown: Default::default() };
+            send_export(&req, std::fs::File::open(&file).unwrap(), &file, "Sentry.mp4").unwrap()
+        };
+        let told = |r: &Res, k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+        let whole = ask(&[]);
+        assert_eq!((whole.status(), told(&whole, "content-length"), told(&whole, "accept-ranges")), (StatusCode::OK, "1000".into(), "bytes".into()));
+        assert!(told(&whole, "content-disposition").contains("Sentry.mp4"));
+        let (etag, modified) = (told(&whole, "etag"), told(&whole, "last-modified"));
+        assert_eq!(axum::body::to_bytes(whole.into_body(), usize::MAX).await.unwrap(), video);
+        for same in [&etag, &modified] {
+            let rest = ask(&[("range", "bytes=100-"), ("if-range", same.as_str())]);
+            assert_eq!((rest.status(), told(&rest, "content-range"), told(&rest, "content-length")), (StatusCode::PARTIAL_CONTENT, "bytes 100-999/1000".into(), "900".into()));
+            assert_eq!(axum::body::to_bytes(rest.into_body(), usize::MAX).await.unwrap(), video[100..]);
+        }
+        assert_eq!(ask(&[("range", "bytes=100-"), ("if-range", "\"another\"")]).status(), StatusCode::OK, "another file: whole");
+        assert_eq!(told(&ask(&[("range", "bytes=10-19")]), "content-range"), "bytes 10-19/1000");
+        assert_eq!(told(&ask(&[("range", "bytes=-5")]), "content-range"), "bytes 995-999/1000");
+        let past = ask(&[("range", "bytes=1000-")]);
+        assert_eq!((past.status(), told(&past, "content-range")), (StatusCode::RANGE_NOT_SATISFIABLE, "bytes */1000".into()));
+        assert_eq!(ask(&[("range", "bytes=0-1,5-6")]).status(), StatusCode::OK, "several ranges: the whole file");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_page_behind_on_the_dashboards_is_refused_and_a_choice_alone_changes_no_board() {
+        let dir = std::env::temp_dir().join(format!("lean-ui-dash-{}", std::process::id()));
+        let cfg = UiConfig { app_root: dir.join("app"), data: dir.join("data"), default_ui: None, app_version: String::new(), ffmpeg: "ffmpeg".into(), ffprobe: None, export_gpu: false, build_sha: None };
+        let ctx = Arc::new(MemCtx::default());
+        let ui = Ui::new(cfg, ctx.clone());
+        let put = |body: Value| {
+            let req = Req { method: Method::PUT, raw_path: "/api/dashboards".into(), search: String::new(), query: HashMap::new(), headers: HeaderMap::new(), body: Bytes::from(body.to_string()), peer: None, shown: Default::default() };
+            ui.api(&req, "/api/dashboards").expect("a route of this area").status().as_u16()
+        };
+        let kept = || ctx.0.lock().unwrap()["dash:admin"].clone();
+        let ids = || kept()["boards"].as_array().unwrap().iter().map(|b| b["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let board = |id: &str| json!({ "id": id, "name": id, "blocks": [] });
+        assert_eq!(put(json!({ "active": "a" })), 400, "none saved yet");
+        // saved before versions: it counts as 0
+        ctx.0.lock().unwrap().insert("dash:admin".into(), json!({ "boards": [board("a"), board("b")], "active": "a", "rev": 2 }));
+        assert_eq!(put(json!({ "boards": [board("a"), board("b"), board("track")], "active": "track", "version": 0 })), 200);
+        assert_eq!(kept()["version"], 1);
+        assert_eq!(put(json!({ "boards": [board("a"), board("b")], "active": "b", "version": 0 })), 409);
+        assert_eq!(ids(), ["a", "b", "track"], "the dashboard made on the other page stays");
+        assert_eq!(put(json!({ "active": "b" })), 200);
+        assert_eq!((kept()["active"].clone(), kept()["version"].clone()), (json!("b"), json!(1)));
+        assert_eq!(ids().len(), 3);
+        assert_eq!(put(json!({ "active": "gone" })), 200);
+        assert_eq!(kept()["active"], "b");
+        // a page from before versions still saves
+        assert_eq!(put(json!({ "boards": [board("a")], "active": "a" })), 200);
+        assert_eq!((ids(), kept()["version"].clone()), (vec!["a".to_string()], json!(2)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

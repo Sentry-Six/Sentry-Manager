@@ -228,7 +228,7 @@ impl Service {
         let persist = self.persistence(rt, item_id, item_scope);
         let m = rt.manifest();
         let mut op = self.op(rt, item_id, &cancel, &persist);
-        op.source = m.item(item_id).and_then(|i| i.str("sourcePath").map(str::to_string));
+        op.source = m.item(item_id).and_then(|i| i.str("sourcePath"));
         op.source_root = m.config()["sourceRoot"].as_str().map(str::to_string);
         op.owned_paths = own.paths_typed();
         op.owned_artifacts = own.arts_typed();
@@ -242,8 +242,8 @@ impl Service {
                     Self::set_ownership(rt, item_id, Some(compose(&base, &json!({}), &keys)));
                 } else {
                     // (a kept file is never silent: say which clip and which of its files)
-                    let rel = m.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string)).unwrap_or_default();
-                    super::log_line(format!("[CONVERTER] Cleanup kept the files of clip {rel:?} ({} {item_id}): {}", m.id(), r.cleanup_pending.join(", ")));
+                    let rel = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
+                    super::super::say::warn_each("cleanup-kept", format!("[CONVERTER] Cleanup kept the files of clip {rel:?} ({} {item_id}): {}", m.id(), r.cleanup_pending.join(", ")));
                     let base = Self::ownership_for(rt, item_id).unwrap_or_default();
                     let mut incoming = result_own.to_value();
                     if !r.clear_owned_keys.is_empty() {
@@ -255,8 +255,8 @@ impl Service {
             }
             Err(e) => {
                 // (the files stay owned and a Retry failed waits for them: say why)
-                let rel = m.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string)).unwrap_or_default();
-                super::log_line(format!("[CONVERTER] Cleanup kept the files of clip {rel:?} ({} {item_id}): {}{}", m.id(), e.code, e.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()));
+                let rel = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
+                super::super::say::warn_each("cleanup-kept", format!("[CONVERTER] Cleanup kept the files of clip {rel:?} ({} {item_id}): {}{}", m.id(), e.code, e.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()));
                 Cleanup { cleaned: false, recovery_required: false, pending: e.cleanup_pending.unwrap_or(keys), own: own.clone() }
             }
         }
@@ -321,7 +321,7 @@ impl Service {
             }
             dir = d.parent().map(Path::to_path_buf);
         }
-        let others: Vec<String> = m.items.iter().filter_map(|i| i.str("sourcePath").map(str::to_string)).filter(|p| super::super::owned::resolve(Path::new(p)) != target_path).collect();
+        let others: Vec<String> = m.items.iter().filter_map(|i| i.str("sourcePath")).filter(|p| super::super::owned::resolve(Path::new(p)) != target_path).collect();
         if others.is_empty() {
             return false;
         }
@@ -335,8 +335,10 @@ impl Service {
 
     /// waitForNetwork(runtime, target, options): true after a real outage
     pub fn wait_for_network(&self, rt: &Arc<Runtime>, target: &str, persist: bool, item_id: Option<&str>, path_role: Option<&str>, resume_state: Option<JobState>, phase_opt: Option<ReplacementPhase>) -> SResult<bool> {
-        let (do_persist, item, observed, phase, owner) = {
+        let (do_persist, item, observed, phase, owner, away_since) = {
             let mut s = rt.lock();
+            // (away before the start already: since when)
+            let away_since = if s.manifest.state() == JobState::PausedNetwork { s.manifest.get("updatedAt").and_then(Value::as_i64).filter(|at| *at > 0) } else { None };
             let do_persist = persist && s.network_pause_owner.is_none() && item_id.map_or(true, |i| s.is_lead(i));
             let pick = item_id.map(str::to_string).or_else(|| s.lead_item_id()).or_else(|| s.manifest.str("activeItemId").map(str::to_string));
             let item = pick.and_then(|i| s.item(&i));
@@ -349,7 +351,7 @@ impl Service {
             } else {
                 None
             };
-            (do_persist, item, observed, phase, owner)
+            (do_persist, item, observed, phase, owner, away_since)
         };
         let resume = if observed == JobState::Discovering && item.is_some() { JobState::Waiting } else { observed.clone() };
         let phase = if resume == JobState::Replacing { phase } else { None };
@@ -398,11 +400,18 @@ impl Service {
                     if self.gone_while_share_answers(rt, target, &role) {
                         available = true;
                     } else {
+                        // (a look that finds the share at once is no pause)
+                        if persisted && !outage {
+                            let m = rt.manifest();
+                            self.0.rests.share_away(m.id(), m.config(), away_since);
+                        }
                         outage = true;
                     }
                 }
                 if available {
                     if persisted {
+                        let id = rt.manifest().id().to_string();
+                        self.0.rests.resuming(&id, Some("share"));
                         let resume2 = resume.clone();
                         let phase2 = phase.clone();
                         self.update(rt, |s| {
@@ -416,6 +425,7 @@ impl Service {
                                 Some(Patch::new())
                             }
                         })?;
+                        self.0.rests.goes_on(&id, "share");
                     }
                     self.emit(rt, "network_reconnected", vec![("status", json!("resuming"))]);
                     return Ok(outage);
@@ -526,8 +536,10 @@ impl Service {
     /// produce(runtime)
     fn produce(&self, rt: &Arc<Runtime>) -> SResult<()> {
         let m = rt.manifest();
-        let identity = |v: &Value| format!("{}\u{0}{}", v["relativePath"].as_str().unwrap_or(""), v["sourcePath"].as_str().unwrap_or(""));
-        let mut known: std::collections::HashSet<String> = m.items.iter().map(|i| identity(i.value())).collect();
+        // each clip known by its relativePath and sourcePath, as a 128-bit hash of the two (not a
+        // copy of both: 43,000 clips held about 8 MB of them while the folder was read)
+        let identity = |v: &Value| clip_identity(v["relativePath"].as_str().unwrap_or(""), v["sourcePath"].as_str().unwrap_or(""));
+        let mut known: std::collections::HashSet<u128> = m.items.iter().map(|i| identity(&i.value())).collect();
         let resume_after = m.config().get("resumeAfter").and_then(Value::as_str).map(str::to_string);
         let order = super::super::scanner::group_order(m.config().get("groupOrder")).unwrap_or_else(|_| super::super::scanner::DEFAULT_GROUP_ORDER.to_vec());
         let config = m.config().clone();
@@ -550,19 +562,20 @@ impl Service {
             }
             let batch = std::mem::take(pending);
             *pending_work = 0;
-            let b2 = batch.clone();
+            // (the ids to queue are taken first, so the clips themselves go to the store without
+            // a copy: a quarter of a big job's clips at a time)
+            let queued: Vec<String> = batch.iter().filter(|it| item_state(it) == ItemState::Queued).map(|it| it["id"].as_str().unwrap().to_string()).collect();
             self.update(rt, move |s| {
-                let mut items: Vec<ItemIn> = s.manifest.items.iter().cloned().map(ItemIn::Trusted).collect();
-                items.extend(b2.into_iter().map(ItemIn::Raw));
+                let mut items: Vec<ItemIn> = Vec::with_capacity(s.manifest.items.len() + batch.len());
+                items.extend(s.manifest.items.iter().cloned().map(ItemIn::Trusted));
+                items.extend(batch.into_iter().map(ItemIn::Raw));
                 Some(Patch::new().items(items))
             })?;
             if self.0.o.discovery_batch_size > 1 {
                 *last_flush = (self.0.o.now)();
             }
-            for it in batch {
-                if item_state(&it) == ItemState::Queued {
-                    Self::push_queue(rt, it["id"].as_str().unwrap().to_string());
-                }
+            for id in queued {
+                Self::push_queue(rt, id);
             }
             Ok(())
         };
@@ -647,13 +660,17 @@ impl Service {
                 return false;
             }
             known.insert(key);
-            let converted = {
+            // (a separate folder gets its converted clips too, copied as they are: those are
+            // queued, and one that is there already from an earlier run is skipped)
+            let done = if !replace {
+                super::already_at_destination(&config, &d.value).then_some(super::ALREADY_IN_DESTINATION_RESULT)
+            } else {
                 let mut found = d.value.clone();
                 found["ino"] = json!(d.ino);
-                self.converted_codec_of(rt, &found)
+                self.converted_codec_of(rt, &found).map(|_| "already-converted")
             };
-            if converted.is_some() {
-                pending.push(Self::create_queue_item(rt, &d.value, vec![("state", ItemState::Skipped.into()), ("eligibleVideo", json!(false)), ("resultCode", json!("already-converted"))]));
+            if let Some(code) = done {
+                pending.push(Self::create_queue_item(rt, &d.value, vec![("state", ItemState::Skipped.into()), ("eligibleVideo", json!(false)), ("resultCode", json!(code))]));
             } else if check_discovered && !folder_checks.allows(&config, &d.value) {
                 // Persist known waits with the discovery batch, rather than one
                 // manifest write per clip before the first writable folder.
@@ -683,7 +700,7 @@ impl Service {
         let outcome = outcome.and_then(|_| {
             if !stopped(rt) {
                 flush(&mut pending, &mut pending_work, &mut last_flush)?;
-                let last = if full { rt.manifest().items.last().and_then(|i| i.str("relativePath").map(str::to_string)) } else { None };
+                let last = if full { rt.manifest().items.last().and_then(|i| i.str("relativePath")) } else { None };
                 self.update(rt, |_| {
                     let p = Patch::new().set("discoveryComplete", json!(true));
                     Some(match &last {
@@ -708,7 +725,9 @@ impl Service {
             } || rt.aborted();
             if !controlled {
                 let code = stable_failure(&e, "discovery-failed");
-                super::log_line(format!("[CONVERTER] Job {} discovery failed: {code}: {}", rt.manifest().id(), e.detail.as_deref().unwrap_or(super::DETAIL_NOT_RECORDED)));
+                if let Some(label) = super::detailed_failure(&code) {
+                    super::super::say::warn(format!("[CONVERTER] {label} job {} failed: {}", rt.manifest().id(), e.detail.as_deref().unwrap_or(super::DETAIL_NOT_RECORDED)));
+                }
                 let retryable = Self::is_retryable_network(&e);
                 self.update(rt, |_| Some(Patch::new().state(JobState::Failed).set("activeItemId", Value::Null).set("summary", Value::Null).set("summaryDismissed", json!(false)).set("failure", json!({ "code": code, "retryable": retryable }))))?;
                 return Err(e);
@@ -954,6 +973,7 @@ impl Service {
             live.saturating_sub(retiring) > s.lane_limit(&lane_id)
         };
         let mut retired = false;
+        let mut standby = self.0.o.backoff_initial_ms.max(1);
         let r = (|| -> SResult<()> {
             loop {
                 {
@@ -977,6 +997,20 @@ impl Service {
                         break;
                     }
                 }
+                // (its node is away and another one takes the clips: none is taken here meanwhile)
+                if lane.as_ref().is_some_and(|l| self.another_node_converts(rt, l)) {
+                    // (the other node's workers may have ended before a clip came back)
+                    self.start_missing_workers(rt);
+                    let s = rt.lock();
+                    if s.queue_closed && s.queue.is_empty() {
+                        break;
+                    }
+                    let goes_on = |s: &mut RtState| !(s.queue_closed && s.queue.is_empty()) && !s.stopped() && !s.recovery_required && !s.pause_requested;
+                    drop(rt.cv.wait_timeout_while(s, Duration::from_millis(standby), goes_on));
+                    standby = (standby * 2).min(self.0.o.backoff_max_ms.min(5_000)).max(1);
+                    continue;
+                }
+                standby = self.0.o.backoff_initial_ms.max(1);
                 // queue.shift()
                 let next = {
                     let mut s = rt.lock();
@@ -1033,7 +1067,11 @@ impl Service {
                 }
                 // A pause may have arrived while the worker was checking its folders.
                 if !Self::begin_item(rt, &item) {rt.lock().queue.push_front(next);continue;}
-                let outcome = if item["kind"] == "asset" {
+                let id = item["id"].as_str().unwrap_or("");
+                let outcome = if super::super::scanner::in_system_folder(item["relativePath"].as_str().unwrap_or("")) && Self::ownership_for(rt, id).is_none_or(|o| o.paths.is_empty()) {
+                    // (queued by an earlier version from a NAS recycle bin or snapshot)
+                    self.skip_as(rt, id, super::SYSTEM_FOLDER_RESULT)
+                } else if item["kind"] == "asset" {
                     self.process_asset(rt, &item, ("asset-retained", "copied"))
                 } else {
                     self.keep_original_when_no_savings(rt, &item, lane.as_ref())
@@ -1166,7 +1204,10 @@ impl Service {
                 self.flush_converted_index();
                 return;
             }
+            // Storage reconciliation is over. Let the next job recover
+            // while this one encodes under the ordinary device limits.
             rt.lock().startup_recovering = false;
+            rt.cv.notify_all();
             self.queue_snapshot(rt, true);
         }
         let me = self.clone();
@@ -1192,7 +1233,9 @@ impl Service {
             };
             if let (Some(e), false, false) = (&rejected, state_failed, controlled) {
                 let code = stable_failure(e, "operation-failed");
-                super::log_line(format!("[CONVERTER] Job {} worker failed: {code}: {}", rt2.manifest().id(), e.detail.as_deref().unwrap_or(super::DETAIL_NOT_RECORDED)));
+                if let Some(label) = super::detailed_failure(&code) {
+                    super::super::say::warn(format!("[CONVERTER] {label} job {} failed: {}", rt2.manifest().id(), e.detail.as_deref().unwrap_or(super::DETAIL_NOT_RECORDED)));
+                }
                 let _ = me.update(&rt2, |_| Some(Patch::new().state(JobState::Failed).set("activeItemId", Value::Null).set("summary", Value::Null).set("summaryDismissed", json!(false)).set("failure", json!({ "code": code, "retryable": false }))));
             } else {
                 let _ = me.finalize(&rt2);
@@ -1215,7 +1258,9 @@ impl Service {
                 s.run_kind = None;
             }
             rt3.cv.notify_all();
-            me.forget_finished(&rt3);
+            // (with the commands: a Retry failed that took this runtime and relaunches it must
+            // not find it dropped from the map meanwhile, running where no command reaches it)
+            me.mutate(|| me.forget_finished(&rt3));
         });
     }
 
@@ -1271,6 +1316,52 @@ impl Service {
         Ok((staged.staged_source.clone(), if own.paths.is_empty() { None } else { Some(own) }, Some(authority)))
     }
 
+    /// A separate-folder run's file that an earlier run put at its destination: nothing to do.
+    fn skip_already_there(&self, rt: &Arc<Runtime>, id: &str) -> SResult<()> {
+        self.skip_as(rt, id, super::ALREADY_IN_DESTINATION_RESULT)
+    }
+
+    fn skip_as(&self, rt: &Arc<Runtime>, id: &str, code: &str) -> SResult<()> {
+        self.item_patch(rt, id, vec![("state", Some(ItemState::Skipped.into())), ("eligibleVideo", Some(json!(false))), ("resultCode", Some(json!(code)))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
+        Ok(())
+    }
+
+    /// The share's error when `source` cannot be opened and read now (None: it can, or it
+    /// fails for another reason). What a program says of it ("cannot read the file") does not
+    /// tell a dropped share from a bad clip.
+    fn source_lost(&self, rt: &Runtime, source: &str) -> Option<Fail> {
+        use std::io::Read;
+        if rt.aborted() {
+            return None;
+        }
+        let e = std::fs::File::open(source).and_then(|mut f| f.read(&mut [0u8; 1])).err()?;
+        lost_source(&e, source)
+    }
+
+    /// `e`, or the share's error when the original cannot be read now: the job then waits for
+    /// the share instead of failing the clip.
+    fn or_source_lost(&self, rt: &Runtime, e: Fail, source: &str) -> Fail {
+        if ["VIDEO_INSPECTION_FAILED", "STAGING_FAILED", "SOURCE_CHANGED"].iter().any(|c| e.is(c)) {
+            if let Some(lost) = self.source_lost(rt, source) {
+                return lost;
+            }
+        }
+        e
+    }
+
+    /// Waits while the share of a file to copy does not answer.
+    fn wait_for_source(&self, rt: &Arc<Runtime>, id: &str, source: &str) -> SResult<()> {
+        while self.source_lost(rt, source).is_some() {
+            if !self.wait_for_network(rt, source, true, Some(id), Some("source"), None, None)? {
+                if !self.path_present(rt, source) {
+                    return Err(service_error("SOURCE_MISSING"));
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// processAsset (also a video kept because converting saves nothing)
     pub fn process_asset(&self, rt: &Arc<Runtime>, item_v: &Value, codes: (&str, &str)) -> SResult<()> {
         let source_name = item_v["sourcePath"].as_str().ok_or_else(|| service_error("SOURCE_MISSING"))?;
@@ -1296,12 +1387,18 @@ impl Service {
             self.item_patch(rt, &id, vec![("state", Some(ItemState::Skipped.into())), ("resultCode", Some(json!(codes.0))), ("eligibleVideo", Some(json!(false)))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
             return Ok(());
         }
+        if super::already_at_destination(m.config(), item_v) {
+            return self.skip_already_there(rt, &id);
+        }
+        // (a share that stops answering is waited for, as a clip's conversion does)
+        self.wait_for_source(rt, &id, &item.s("sourcePath"))?;
         let destination = output_path(m.config(), item_v);
         self.acquire_commit(rt, &id)?;
         self.item_patch(rt, &id, vec![("state", Some(ItemState::Processing.into())), ("eligibleVideo", Some(json!(false)))], vec![("state", JobState::Copying.into()), ("activeItemId", json!(id))])?;
         let config = m.config().clone();
         let result = self.retry_transaction(rt, &id, &destination, config["destinationRoot"].as_str().unwrap_or(""), || {
             super::super::folder_access::check_item(&config, item_v)?;
+            self.wait_for_source(rt, &id, &item.s("sourcePath"))?;
             self.prepare_destination(&config, &destination)?;
             let signal = rt.signal();
             let persist = self.persistence(rt, &id, false);
@@ -1400,16 +1497,41 @@ impl Service {
     fn process_video_once(&self, rt: &Arc<Runtime>, item_v: &Value, lane: Option<&lanes::Lane>) -> SResult<()> {
         let source_name = item_v["sourcePath"].as_str().ok_or_else(|| service_error("SOURCE_MISSING"))?;
         let _source_hold = self.0.o.staging.hold(&[source_name]);
-        let item = Item_ { v: item_v.clone() };
+        let mut item = Item_ { v: item_v.clone() };
         let id = item.s("id");
         let signal = rt.signal();
         let mut timing = Timing::new();
-        let inspected = self.0.o.tools.inspect_video(&item.s("sourcePath"), &signal).map_err(Fail::from)?;
+        let separate = rt.manifest().config()["outputMode"] != "replace";
+        if super::already_at_destination(rt.manifest().config(), &item.v) {
+            return self.skip_already_there(rt, &id);
+        }
+        let source_path = item.s("sourcePath");
+        match std::fs::metadata(&source_path) {
+            // a clip that was still being copied when the scan found it: its size is the one
+            // it has now (bitrates, space and savings are worked out from it)
+            Ok(st) if st.is_file() && st.len() != item.n("sourceBytes") => {
+                let (size, mtime) = (json!(st.len()), super::super::jobstore::normalize::num(super::super::jobstore::mtime_ms(&st)));
+                self.item_patch(rt, &id, vec![("sourceBytes", Some(size.clone())), ("mtimeMs", Some(mtime.clone()))], vec![])?;
+                item.v["sourceBytes"] = size;
+                item.v["mtimeMs"] = mtime;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if let Some(lost) = lost_source(&e, &source_path) {
+                    return Err(lost);
+                }
+            }
+        }
+        let inspected = self.0.o.tools.inspect_video(&source_path, &signal).map_err(|e| self.or_source_lost(rt, Fail::from(e), &source_path))?;
         timing.mark("inspect");
         if inspected.codec == "h265" || inspected.codec == "av1" {
             // its header could not tell: remembered now, the next run skips it
             if let Some(index) = &self.0.o.converted_index {
                 index.add(&item.v, &inspected.codec);
+            }
+            // (copied as it is, or the separate folder would miss it without a word)
+            if separate {
+                return self.process_asset(rt, &item.v, ("already-converted", "copied"));
             }
             self.item_patch(rt, &id, vec![("state", Some(ItemState::Skipped.into())), ("eligibleVideo", Some(json!(false))), ("resultCode", Some(json!("already-converted")))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
             return Ok(());
@@ -1417,15 +1539,35 @@ impl Service {
         if inspected.codec != "h264" {
             return Err(service_error("UNSUPPORTED_CODEC"));
         }
+        // (said before the encode, not after it: the copy could not be saved beside the original)
+        if !separate {
+            if let Some(dir) = Path::new(&source_path).parent() {
+                let probe = rt.lock().writes_refused;
+                if staging::refuses_writes(dir) || (probe && staging::refuses_a_write_test(dir)) {
+                    return Err(service_error(staging::READ_ONLY));
+                }
+            }
+            // (its size is not known yet, only that it is smaller than the original. With less room
+            // a clip could be encoded at every check and thrown away each time)
+            if let Err(e) = self.0.o.staging.assert_replacement_space(&source_path, item.n("sourceBytes")) {
+                if e.code == "INSUFFICIENT_REPLACEMENT_SPACE" {
+                    return Err(Fail::from(e));
+                }
+            }
+        }
         let mode = self.source_mode(rt, &item)?;
         let step = if mode == "staging" { JobState::Staging } else { JobState::Waiting };
         self.item_patch(rt, &id, vec![("state", Some(ItemState::Processing.into())), ("eligibleVideo", Some(json!(true)))], vec![("state", step.into()), ("activeItemId", json!(id))])?;
         let (source, staged_own, expected) = {
             let _read = self.take_read_slot(rt)?;
-            self.video_source(rt, &item, &mode)?
+            self.video_source(rt, &item, &mode).map_err(|e| self.or_source_lost(rt, e, &source_path))?
         };
         timing.mark("source");
-        let r = self.convert(rt, &item, &source, staged_own.as_ref(), expected.as_ref(), &inspected, &mut timing, lane);
+        let taken = item.n("sourceBytes");
+        let r = match expected.as_ref().filter(|a| a.size != taken) {
+            Some(a) => Err(Fail { detail: Some(format!("source-size: {} bytes read != size {taken} (stat): still being copied", a.size)), ..Fail::code("SOURCE_CHANGED") }),
+            None => self.convert(rt, &item, &source, staged_own.as_ref(), expected.as_ref(), &inspected, &mut timing, lane),
+        };
         if let Err(e) = r {
             let check_original = e.is("ENCODER_CRASHED") || e.is("ENCODED_NO_VIDEO_SAMPLES");
             let kept_source = e.code.as_deref().and_then(tools::kept_code).is_some();
@@ -1504,24 +1646,65 @@ impl Service {
             .map_err(|e| Fail::from(tools::original_mdat_error(e, &item.s("sourcePath"))))?;
         let check_missing_reference = || self.check_missing_reference_frames(m.id(), item, timeline.presentation, expected, direct_version, &signal);
         timing.mark("timeline");
-        // Probing and service decode state stay outside the pure clip plan.
-        let codec = config["codec"].as_str().unwrap_or("h265");
-        let cpu_only = config["profileId"].as_str().unwrap_or("") == contracts::SMALLEST_PROFILE_ID;
-        let selected: Selected = match lane {
-            _ if cpu_only => self.0.o.tools.select_cpu_fallback(codec),
-            Some(l) => self.0.o.tools.select_for(codec, &super::super::devices::device_of(&l.device)),
-            None => self.0.o.tools.select(codec),
+        // the original's zero-length frames, left out by the encode
+        let drop_frames = super::super::lead_in::filtered_frames(Some(&timeline.lead_in), Some(&timeline.undecodable));
+        let codec = config["codec"].as_str().unwrap_or("h265").to_string();
+        let profile_id = config["profileId"].as_str().unwrap_or("").to_string();
+        let cpu_only = profile_id == contracts::SMALLEST_PROFILE_ID;
+        let mut lane_now = lane.cloned();
+        let mut node_delay = self.0.o.backoff_initial_ms;
+        if let Some(l) = lane_now.as_mut().filter(|l| !cpu_only && drop_frames.is_empty() && l.id.starts_with("node:")) {
+            let able = |d: &Value| d["encoders"][codec.as_str()].as_str().is_some_and(|e| !e.is_empty());
+            let mut unlisted = 0u32;
+            while !able(&l.device) {
+                match self.0.o.resolve_device.as_ref().and_then(|f| f(&l.id)) {
+                    Some(d) => {
+                        l.device = d;
+                        unlisted = 0;
+                        rt.lock().gone_nodes.remove(&l.id);
+                    }
+                    None => unlisted += 1,
+                }
+                if able(&l.device) || l.device["online"] != json!(false) || !rt.lock().own_lanes_off() {
+                    break;
+                }
+                // (a node that was removed never comes back; the nodes are also not listed for a
+                // moment while manager.db cannot be read)
+                if unlisted > 0 {
+                    let mut s = rt.lock();
+                    if unlisted > NODE_GONE_LOOKS || s.gone_nodes.contains(&l.id) {
+                        s.gone_nodes.insert(l.id.clone());
+                        break;
+                    }
+                }
+                self.wait_for_node(rt, l, &mut node_delay)?;
+            }
+        }
+        let lane = lane_now.as_ref();
+        let mut selected: Selected = match lane {
+            _ if cpu_only => self.0.o.tools.select_cpu_fallback(&codec),
+            Some(l) => self.0.o.tools.select_for(&codec, &super::super::devices::device_of(&l.device)),
+            None => self.0.o.tools.select(&codec),
         }
         .map_err(Fail::from)?;
-        let mut used_cpu_fallback = !selected.hardware;
+        // a node is not told which pictures to leave out: such a clip is encoded here
+        if !drop_frames.is_empty() && selected.remote {
+            selected = self.local_encoder(&codec, cpu_only)?;
+        }
         // set once a node gave the clip back (or its lane landed here because
         // the node has no encoder for the codec): its encodes here wait their turn
         let mut from_node = lane.is_some_and(|l| l.id.starts_with("node:")) && !selected.remote;
         if from_node && rt.lock().own_lanes_off() {
             return Err(service_error("NODE_NO_ENCODER"));
         }
+        if from_node {
+            // (on this server's GPU when it has one, as a clip a node gave back)
+            selected = self.local_encoder(&codec, cpu_only)?;
+        }
+        let mut used_cpu_fallback = !selected.hardware;
+        let mut node_losses = 0u32;
         let mut check: Option<CheckSlot> = None;
-        let zero_copy = super::super::lead_in::hold_frames(Some(&timeline.lead_in)) == 0;
+        let zero_copy = super::super::lead_in::hold_frames(Some(&timeline.lead_in)) == 0 && drop_frames.is_empty();
         let tiers = self.encode_decode_tiers(&selected, zero_copy);
         let InitialPlan { mut selected, mut bitrate, mut quality, smallest, keep_order, hold_frames, decode: mut tiers, codec, profile_id, cpu_only, no_target, target_bytes, duration_us } =
             initial_plan(&config, item.n("sourceBytes"), inspected, &timeline, selected, tiers)?;
@@ -1534,6 +1717,10 @@ impl Service {
         let mut under_source = 0usize;
         let mut attempts = rt.lock().item(&id).and_then(|i| i["attempts"].as_i64()).unwrap_or(0);
         let mut latest: Option<Own> = staged_own.cloned();
+        // (a front camera's encode takes the most memory; the others' are planned smaller)
+        let front = item.s("camera") == "front";
+        // encodes again after an out-of-memory kill (or another SIGKILL): kept here, not an attempt
+        let mut killed_retries = 0u32;
         while !rt.lock().stopped() {
             // a slower decode tier with the same encoder is not a new attempt
             if !tier_retry {
@@ -1555,7 +1742,16 @@ impl Service {
             Self::compose_into(rt, &id, &reserved_own);
             let used_tier = tiers.first().cloned();
             let fallback = if from_node { Some(self.take_fallback_slot(rt)?) } else { None };
-            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, window: None, hold_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()) });
+            // a CPU encoder whose memory grows with the CPUs: at most as many at once as fit
+            // (keyed by the encoder chosen now: a GPU lane's clip can fall back to the CPU)
+            let cpu_class = if selected.hardware || selected.remote { None } else { cpu_gate::CpuClass::of(&selected.codec) };
+            let ticket = match cpu_class {
+                Some(c) => Some(self.take_cpu_slot(rt, c, front)?),
+                None => None,
+            };
+            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, window: None, hold_frames, drop_frames: &drop_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref() });
+            let running_at_end = ticket.as_ref().map_or(0.0, |t| t.running_now());
+            drop(ticket);
             drop(fallback);
             timing.mark("encode");
             let missing = std::fs::symlink_metadata(&reserved.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
@@ -1588,7 +1784,8 @@ impl Service {
                     }
                     checked_empty_failure = true;
                 }
-                match error {
+                let code = match error {
+                    ChildError::Retry(why) => why,
                     ChildError::Crashed(status) => return Err(Fail {
                         detail: Some(format!("{} exited with {status}", selected.codec)),
                         retryable: selected.hardware,
@@ -1605,7 +1802,34 @@ impl Service {
                         }
                         return Err(Fail { retryable: true, ..service_error("gpu-memory-exhausted") });
                     }
-                    ChildError::Failed | ChildError::StartFailed | ChildError::Stalled => {}
+                    ChildError::Failed | ChildError::StartFailed | ChildError::Stalled => "encoder-failed",
+                };
+                // killed for lack of memory (or by another SIGKILL): not this encoder's fault, so
+                // the same encoder and decode run it again once there is memory for it
+                if code == "out-of-memory" || code == "encoder-killed" {
+                    let oom = code == "out-of-memory";
+                    if oom {
+                        self.0.cpu_gate.note_oom(cpu_class, running_at_end);
+                    }
+                    self.after_kill(rt, item, oom, &mut killed_retries, cpu_class)?;
+                    tier_retry = true;
+                    continue;
+                }
+                // the share dropped under the encode: the job waits for it, no encoder is at fault
+                if let Some(lost) = self.source_lost(rt, source) {
+                    return Err(lost);
+                }
+                // only nodes convert this job, and this one cannot be reached: the clip waits
+                // for it, then goes there again (not a new attempt)
+                if let Some(l) = lane.filter(|_| selected.remote && (code == "node-unreachable" || code == "node-lost")) {
+                    if code == "node-lost" {
+                        node_losses += 1;
+                    }
+                    if node_losses <= NODE_LOST_RETRIES && rt.lock().own_lanes_off() {
+                        self.wait_for_node(rt, l, &mut node_delay)?;
+                        tier_retry = true;
+                        continue;
+                    }
                 }
                 // the same GPU encoder with a slower decode before giving up on it
                 if let Some(t) = used_tier {
@@ -1685,11 +1909,14 @@ impl Service {
                 if same["ok"] != true {
                     let here = !rt.lock().own_lanes_off();
                     let shown = selected.device.as_ref().and_then(|d| d.name.clone()).unwrap_or_else(|| "a node".into());
-                    eprintln!("[CONVERTER] The encode from {shown} does not show the original's pictures; {}: {} {}", if here { "encoding it on this server instead" } else { "not encoded here (this server is set to Off)" }, item.s("relativePath"), same.to_string().chars().take(200).collect::<String>());
+                    super::super::say::warn_each("not-its-pictures", format!("[CONVERTER] The encode from {shown} does not show the original's pictures; {}: {:?} {}", if here { "encoding it on this server instead" } else { "not encoded here (this server is set to Off)" }, item.s("relativePath"), same.to_string().chars().take(200).collect::<String>()));
                     let cleanup = self.cleanup_ownership(rt, &id, Some(&adopted_own), None, false);
                     if !cleanup.cleaned {
                         Self::compose_into(rt, &id, &adopted_own);
                         return Err(service_error("OWNED_CLEANUP_FAILED"));
+                    }
+                    if let Some(lost) = self.source_lost(rt, source) {
+                        return Err(lost);
                     }
                     if !here {
                         return Err(service_error("NODE_PICTURE_MISMATCH"));
@@ -1706,6 +1933,7 @@ impl Service {
             let verify_accel = if verify_mode == "full" { self.verify_decode_accel(&selected) } else { None };
             let verified_key = Self::decode_key(&selected);
             let me = self.clone();
+            let oom_before_verify = (self.0.o.oom_kills)();
             let verdict = self.0.o.tools.verify(&tools::VerifyRequest {
                 source,
                 candidate: &adopted.path,
@@ -1725,12 +1953,15 @@ impl Service {
             drop(check.take());
             let details = verdict.details.clone();
             if verdict.ok && details.get("larger") == Some(&json!(true)) {
-                eprintln!("[CONVERTER] Kept although larger (option on): {} {} bytes larger than the original", item.s("relativePath"), details["largerBytes"]);
+                super::super::say::info_each("kept-larger", format!("[CONVERTER] Kept although larger (option on): {:?} {} bytes larger than the original", item.s("relativePath"), details["largerBytes"]));
             }
             if verdict.ok && details.get("offTarget") == Some(&json!(true)) {
-                eprintln!("[CONVERTER] Kept off its size target (option on): {} {}% smaller, target {}%", item.s("relativePath"), details["offTargetSavedPercent"], details["offTargetTargetPercent"]);
+                super::super::say::info_each("off-target", format!("[CONVERTER] Kept off its size target (option on): {:?} {}% smaller, target {}%", item.s("relativePath"), details["offTargetSavedPercent"], details["offTargetTargetPercent"]));
             }
             if !verdict.ok {
+                // a check's ffmpeg or ffprobe ended by a signal (no exit status) while the
+                // OOM-kill counters rose: killed for lack of memory, not a bad encode
+                let verify_oom = details.to_string().contains("invalid-runner-result") && matches!((oom_before_verify, (self.0.o.oom_kills)()), (Some(b), Some(a)) if a > b);
                 let retry = planner::decide_size_retry(size_retry, verdict.reason, &codec, &selected.codec, bitrate.unwrap_or(0.0), verdict.output_bytes.unwrap_or(0) as f64, target_bytes.unwrap_or(0.0)).unwrap_or((false, None));
                 let cleanup = self.cleanup_ownership(rt, &id, Some(&adopted_own), None, false);
                 if !cleanup.cleaned {
@@ -1740,6 +1971,15 @@ impl Service {
                 }
                 if verdict.reason == Some(super::super::verifier::reasons::FRAME_COUNT_MISMATCH) && details["kind"] == "source-output" {
                     check_missing_reference()?;
+                }
+                if let Some(lost) = self.source_lost(rt, source) {
+                    return Err(lost);
+                }
+                if verify_oom && !rt.aborted() && !rt.lock().stopped() {
+                    self.0.cpu_gate.note_oom(None, 0.0);
+                    self.after_kill(rt, item, true, &mut killed_retries, None)?;
+                    tier_retry = true;
+                    continue;
                 }
                 if retry.0 {
                     size_retry += 1;
@@ -1763,14 +2003,14 @@ impl Service {
                 // a node's encode that does not verify: encoded here instead
                 if selected.remote && !rt.lock().own_lanes_off() {
                     let shown = selected.device.as_ref().and_then(|d| d.name.clone()).unwrap_or_else(|| "a node".into());
-                    eprintln!("[CONVERTER] The encode from {shown} did not verify ({}); encoding it on this server instead: {} {}", verdict.reason.unwrap_or("unknown"), item.s("relativePath"), details.to_string().chars().take(300).collect::<String>());
+                    super::super::say::warn_each("node-not-verified", format!("[CONVERTER] The encode from {shown} did not verify ({}); encoding it on this server instead: {:?} {}", verdict.reason.unwrap_or("unknown"), item.s("relativePath"), details.to_string().chars().take(300).collect::<String>()));
                     from_node = true;
                     selected = self.local_encoder(&codec, cpu_only)?;
                     tiers = self.encode_decode_tiers(&selected, zero_copy);
                     used_cpu_fallback = !selected.hardware;
                     continue;
                 }
-                eprintln!("[CONVERTER] Verification failed: {} {} {}", item.s("relativePath"), verdict.reason.unwrap_or("unknown"), details.to_string().chars().take(600).collect::<String>());
+                super::super::say::warn_each("not-verified", format!("[CONVERTER] Verification failed: {:?} {} {}", item.s("relativePath"), verdict.reason.unwrap_or("unknown"), details.to_string().chars().take(600).collect::<String>()));
                 let detail = (verdict.reason == Some(super::super::verifier::reasons::SOURCE_CHANGED)).then(|| verify_source_detail(&details));
                 return Err(Fail { code: Some(verdict.reason.unwrap_or("VERIFICATION_FAILED").into()), retryable: verdict.retryable, detail, ..Default::default() });
             }
@@ -1826,7 +2066,13 @@ impl Service {
                     self.0.o.staging.prepare_publication(&op).map_err(Fail::from)
                 })
             };
-            r.map_err(|e| self.publication_error(rt, e, destination))?
+            r.map_err(|e| {
+                if e.is(staging::READ_ONLY) {
+                    // (from now on each clip's folder is tried before its encode)
+                    rt.lock().writes_refused = true;
+                }
+                self.publication_error(rt, e, destination)
+            })?
         };
         timing.mark("save");
         self.acquire_commit(rt, &id)?;
@@ -1975,13 +2221,13 @@ impl Service {
         // fail too. Encode/save/cancellation errors may have no other log.
         if code != "invalid-h264" && super::detailed_failure(&code).is_none() {
             let m = rt.manifest();
-            let relative = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or("");
+            let relative = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
             super::log_line(format!("[CONVERTER] Clip {relative:?} ({} {item_id}) operation ended: {code}{}", m.id(), e.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()));
         }
         if code == "invalid-h264" {
             if let Some(detail) = &e.detail {
                 let m = rt.manifest();
-                let relative = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or("");
+                let relative = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
                 super::log_line(format!("[CONVERTER] INVALID_H264 clip {relative:?} ({} {item_id}) failed: {detail}", m.id()));
             }
         }
@@ -1989,13 +2235,13 @@ impl Service {
         // with the clip's name, shown as failure.detail in the snapshot (never stored)
         if super::detailed_failure(&code).is_some() {
             let m = rt.manifest();
-            let rel = m.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string)).unwrap_or_default();
+            let rel = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
             super::note_clip_refusal(m.id(), item_id, &rel, e);
         } else {
             super::set_failure_detail(rt.manifest().id(), item_id, None);
         }
         if e.code.is_none() {
-            eprintln!("[CONVERTER] Unexpected clip failure: {e:?}");
+            super::super::say::warn_each("clip-failure", format!("[CONVERTER] Unexpected clip failure: {e:?}"));
         }
         let ownership = Self::ownership_for(rt, item_id);
         if ownership.as_ref().is_some_and(|o| o.paths.contains_key("replacementBackup")) || e.is("ROLLBACK_FAILED") || e.is("MANUAL_INTERVENTION") || e.replacement_record_stale {
@@ -2094,21 +2340,20 @@ impl Service {
         if recovery_required || m.get("recovery").and_then(|r| r.get("action")) == Some(&json!("manual-intervention")) {
             return Ok(());
         }
-        let owns = |i: &Value| obj(i.get("ownedPaths")).len() > 0;
         if cancel {
             if m.state() != JobState::Cancelled || m.items.iter().any(|i| i.state().is_in_flight()) {
                 self.update(rt, |s| {
-                    let items = s.manifest.items.iter().map(|i| if i.state().is_in_flight() { ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Cancelled.into())), ("failure", None)])) } else { ItemIn::Trusted(i.clone()) }).collect();
+                    let items = s.manifest.items.iter().map(|i| if i.state().is_in_flight() { ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Cancelled.into())), ("failure", None)])) } else { ItemIn::Trusted(i.clone()) }).collect();
                     Some(Patch::new().state(JobState::Cancelled).set("activeItemId", Value::Null).set("summary", Value::Null).set("summaryDismissed", json!(false)).set("failure", Value::Null).items(items))
                 })?;
             }
             self.emit(rt, "cancelled", vec![]);
             return Ok(());
         }
-        let owns_in_flight = |i: &Arc<Item>| i.state().is_in_flight() && owns(i.value());
+        let owns_in_flight = |i: &Arc<Item>| i.state().is_in_flight() && i.owns_paths();
         if stop && stop_while_paused && !m.items.iter().any(owns_in_flight) {
             self.update(rt, |s| {
-                let items = s.manifest.items.iter().map(|i| if i.state() == ItemState::Processing { ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)])) } else { ItemIn::Trusted(i.clone()) }).collect();
+                let items = s.manifest.items.iter().map(|i| if i.state() == ItemState::Processing { ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)])) } else { ItemIn::Trusted(i.clone()) }).collect();
                 Some(Patch::new().state(JobState::Paused).set("activeItemId", Value::Null).set("recovery", Value::Null).items(items))
             })?;
             self.emit(rt, "paused", vec![]);
@@ -2117,8 +2362,8 @@ impl Service {
         if stop {
             self.update(rt, |s| {
                 let cur = &s.manifest;
-                let unresolved = cur.items.iter().find(|i| owns(i.value())).map(|i| i.value().clone());
-                let interrupted = cur.items.iter().find(|i| Some(i.id()) == stop_item.as_deref() && i.state() == ItemState::Processing && owns(i.value())).map(|i| i.id().to_string());
+                let unresolved = cur.items.iter().find(|i| i.owns_paths()).map(|i| i.value());
+                let interrupted = cur.items.iter().find(|i| Some(i.id()) == stop_item.as_deref() && i.state() == ItemState::Processing && i.owns_paths()).map(|i| i.id().to_string());
                 let mapped = match &stop_phase {
                     Some(JobState::Copying) => JobState::Copying,
                     Some(JobState::Replacing) => JobState::Replacing,
@@ -2139,9 +2384,9 @@ impl Service {
                 let un = unresolved.unwrap_or(json!({}));
                 let items = cur.items.iter().map(|i| {
                     if Some(i.id()) == interrupted.as_deref() {
-                        ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Processing.into())), ("failure", None)]))
+                        ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Processing.into())), ("failure", None)]))
                     } else if i.state() == ItemState::Processing {
-                        ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)]))
+                        ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)]))
                     } else {
                         ItemIn::Trusted(i.clone())
                     }
@@ -2176,7 +2421,7 @@ impl Service {
             if folder_run.is_some() && s.pause_requested {
                 return Some(Patch::new().state(JobState::Paused).set("activeItemId", Value::Null).set("permissionBlock", Value::Null));
             }
-            let un = s.manifest.items.iter().find(|i| owns(i.value())).map(|i| i.value().clone()).unwrap_or(json!({}));
+            let un = s.manifest.items.iter().find(|i| i.owns_paths()).map(|i| i.value().clone()).unwrap_or(json!({}));
             Some(completion.state(JobState::Completed).set("activeItemId", Value::Null).set("summary", s2.clone()).set("summaryDismissed", json!(false))
                 .set("ownedPaths", un.get("ownedPaths").cloned().unwrap_or(json!({})))
                 .set("ownedArtifacts", un.get("ownedArtifacts").cloned().unwrap_or(json!({})))
@@ -2200,17 +2445,52 @@ impl Service {
                 config["resumeAfter"] = json!(more);
                 config["part"] = json!(part + 1);
                 let me = self.clone();
+                let (job, created) = (m.id().to_string(), m.get("createdAt").and_then(Value::as_i64).unwrap_or(0));
                 std::thread::spawn(move || {
                     // (after this run has ended)
                     std::thread::sleep(Duration::from_millis(50));
-                    if let Err(e) = me.start_part(&config, folder_run.as_deref()) {
-                        eprintln!("[CONVERTER] The next part of the conversion could not start: {e}");
+                    if !me.next_part_started(&config, created) {
+                        if let Err(e) = me.start_part(&config, folder_run.as_deref()) {
+                            super::super::say::warn(format!("[CONVERTER] The next part of the conversion could not start: {e}"));
+                            return;
+                        }
                     }
+                    me.forget_more_after(&job);
                 });
             }
         }
         Ok(())
     }
+
+    /// The part `config` starts has run already (a job that was retried after it: its record
+    /// may be from before forget_more_after).
+    fn next_part_started(&self, config: &Value, since: i64) -> bool {
+        let same = |c: &Value| ["sourceRoot", "destinationRoot", "resumeAfter", "part"].iter().all(|k| c[*k] == config[*k]);
+        self.0.o.store.summaries().is_ok_and(|l| l.iter().any(|s| same(&s["config"]) && s["createdAt"].as_i64().is_some_and(|at| at >= since)))
+    }
+
+    /// The next part runs (or ran): a later Retry failed of this job must not start it again.
+    /// Written without an update for the page, which shows the next part now.
+    fn forget_more_after(&self, id: &str) {
+        self.mutate(|| {
+            let Ok(rt) = self.ensure_runtime(id) else { return };
+            {
+                let _chain = rt.persist.lock().unwrap_or_else(|p| p.into_inner());
+                match self.0.o.store.transition(id, Patch::new().set("moreAfter", Value::Null)) {
+                    Ok(next) => rt.lock().manifest = next,
+                    Err(e) => super::super::say::warn(format!("[CONVERTER] Job {id} still names its next part: {e}")),
+                }
+            }
+            self.forget_finished(&rt);
+        });
+    }
+}
+
+/// The error of a source that cannot be read because its share does not answer, or that is
+/// gone (None: another error, the clip's own).
+fn lost_source(e: &std::io::Error, source: &str) -> Option<Fail> {
+    let code = super::super::owned::code_of(e);
+    tools::is_retryable(code).then(|| Fail { path: Some(source.into()), path_role: Some("source".into()), ..Fail::code(code) })
 }
 
 /// takeReadSlot: originals read in full at once, for the whole service
@@ -2324,12 +2604,95 @@ impl Drop for FallbackSlot {
     }
 }
 
+/// the memory a GPU encode (or a check) killed for lack of memory waits for before it runs again
+const MEMORY_FOR_ANOTHER_ENCODE: u64 = 1 << 30;
+/// at most this long, then it runs again anyway (OOM_RETRIES bounds the tries)
+const MEMORY_WAIT: Duration = Duration::from_secs(10 * 60);
+
 /// NODE_FALLBACK_AT_ONCE: clips a node gave back, encoded here at once
 pub const NODE_FALLBACK_AT_ONCE: usize = 2;
 /// NODE_CHECK_EXTRA: a node's clips checked here beyond its own number at once
 pub const NODE_CHECK_EXTRA: usize = 2;
+/// times a node that answered may be lost with the same clip before the clip fails
+const NODE_LOST_RETRIES: u32 = 3;
+/// look-ups in a row that do not list a node at all before it counts as removed
+const NODE_GONE_LOOKS: u32 = 5;
 
 impl Service {
+    /// Waits for a node that cannot be reached, while every device of this server is set to
+    /// Off: at least `delay` (doubled each time), then until the node is not listed offline.
+    /// A pause, its row set to Off, a device here turned on or another node that can take it gives
+    /// the clip back to the queue (NODE_WITHDRAWN: not a failure, not an attempt); a Cancel or stop
+    /// ends the wait.
+    fn wait_for_node(&self, rt: &Arc<Runtime>, lane: &lanes::Lane, delay: &mut u64) -> SResult<()> {
+        let first = {
+            let mut s = rt.lock();
+            s.node_waits += 1;
+            s.node_waits == 1
+        };
+        if first {
+            super::super::say::warn_each("node-away", format!("[CONVERTER] {} cannot be reached and this server is set to Off: the conversion waits for it", lane.device["name"].as_str().unwrap_or(&lane.id)));
+        }
+        self.note_waiting(rt);
+        let lane_id = Some(lane.id.clone());
+        let given_up = || -> Option<Fail> {
+            let s = rt.lock();
+            if s.stopped() || s.recovery_required || rt.aborted() {
+                Some(service_error("CANCELLED"))
+            } else if s.pause_requested || !s.own_lanes_off() || s.lane_limit(&lane_id) == 0 {
+                Some(service_error("NODE_WITHDRAWN"))
+            } else {
+                None
+            }
+        };
+        let result = 'wait: loop {
+            let until = Instant::now() + Duration::from_millis(*delay);
+            *delay = (*delay * 2).min(self.0.o.backoff_max_ms).max(1);
+            loop {
+                if let Some(e) = given_up() {
+                    break 'wait Err(e);
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(50)));
+            }
+            if self.another_node_converts(rt, lane) {
+                break Err(service_error("NODE_WITHDRAWN"));
+            }
+            let offline = self.0.o.resolve_device.as_ref().and_then(|f| f(&lane.id)).is_some_and(|d| d["online"] == json!(false));
+            if !offline {
+                break Ok(());
+            }
+        };
+        {
+            let mut s = rt.lock();
+            s.node_waits = s.node_waits.saturating_sub(1);
+        }
+        self.note_waiting(rt);
+        result
+    }
+
+    /// With every device of this server set to Off: this lane's node is away (or removed), and
+    /// another node of the job is there and has an encoder for it.
+    fn another_node_converts(&self, rt: &Runtime, lane: &lanes::Lane) -> bool {
+        if !lane.id.starts_with("node:") {
+            return false;
+        }
+        let (others, codec) = {
+            let s = rt.lock();
+            if !s.own_lanes_off() {
+                return false;
+            }
+            let others: Vec<String> = s.lane_plan.iter().flat_map(|p| p.limits.iter()).filter(|(id, n)| **n > 0 && **id != lane.id).map(|(id, _)| id.clone()).collect();
+            (others, s.manifest.config()["codec"].as_str().unwrap_or("h265").to_string())
+        };
+        let Some(find) = self.0.o.resolve_device.as_ref().filter(|_| !others.is_empty()) else { return false };
+        let there = |id: &str| find(id).filter(|d| d["online"] != json!(false));
+        there(&lane.id).is_none() && others.iter().any(|id| there(id).is_some_and(|d| d["encoders"][codec.as_str()].as_str().is_some_and(|e| !e.is_empty())))
+    }
+
     /// localEncoder(codec, cpuOnly): this server's own encoder, never a node
     fn local_encoder(&self, codec: &str, cpu_only: bool) -> SResult<Selected> {
         if cpu_only {
@@ -2358,6 +2721,77 @@ impl Service {
         *n += 1;
         drop(n);
         Ok(FallbackSlot(slots.clone()))
+    }
+
+    /// A place at the CPU gate (cpu_gate.rs) for a CPU encode of `class`: waits while as many
+    /// run as fit the memory and CPUs, or there is no room for one more yet. A Cancel or
+    /// Stop ends the wait.
+    fn take_cpu_slot(&self, rt: &Arc<Runtime>, class: cpu_gate::CpuClass, front: bool) -> SResult<cpu_gate::Ticket> {
+        let gate = self.0.cpu_gate.clone();
+        let mut waiting = false;
+        let result = loop {
+            if rt.aborted() || rt.lock().stopped() {
+                break Err(service_error("CANCELLED"));
+            }
+            let host = (self.0.o.read_host)();
+            match gate.try_take(class, front, &host) {
+                Ok(t) => break Ok(t),
+                Err(why) => {
+                    let memory = why == cpu_gate::Wait::Memory;
+                    if memory != waiting {
+                        waiting = memory;
+                        self.note_memory_wait(rt, memory);
+                    }
+                    gate.wait(Duration::from_millis(250));
+                }
+            }
+        };
+        if waiting {
+            self.note_memory_wait(rt, false);
+        }
+        result
+    }
+
+    /// waitingForMemory in the job's live progress: one more clip waits (or one fewer)
+    fn note_memory_wait(&self, rt: &Arc<Runtime>, on: bool) {
+        {
+            let mut s = rt.lock();
+            s.memory_waits = if on { s.memory_waits + 1 } else { s.memory_waits.saturating_sub(1) };
+        }
+        self.note_waiting(rt);
+    }
+
+    /// After an encode (or a check) was killed for lack of memory or by another SIGKILL: up to
+    /// OOM_RETRIES more times, after a pause that doubles each time and, for an encode outside
+    /// the CPU gate, until the memory it needs is free (at most MEMORY_WAIT); then the clip fails
+    /// with out-of-memory (or encoder-killed), which Retry failed runs again.
+    fn after_kill(&self, rt: &Arc<Runtime>, item: &Item_, oom: bool, retries: &mut u32, class: Option<cpu_gate::CpuClass>) -> SResult<()> {
+        let code = if oom { "OUT_OF_MEMORY" } else { "ENCODER_KILLED" };
+        *retries += 1;
+        if *retries > cpu_gate::OOM_RETRIES {
+            super::super::say::warn_each("killed", format!("[CONVERTER] Not converted: {:?} was {} {} times; Retry failed runs it again", item.s("relativePath"), if oom { "stopped for lack of memory" } else { "killed" }, *retries));
+            return Err(Fail { code: Some(code.into()), retryable: true, ..Default::default() });
+        }
+        super::super::say::warn_each("out-of-memory", format!("[CONVERTER] Encoding {:?} again once there is memory for it (retry {} of {})", item.s("relativePath"), *retries, cpu_gate::OOM_RETRIES));
+        let pause = Duration::from_millis(self.0.o.backoff_initial_ms.saturating_mul(1 << (*retries - 1)).min(self.0.o.backoff_max_ms.max(self.0.o.backoff_initial_ms)));
+        self.note_memory_wait(rt, true);
+        let started = std::time::Instant::now();
+        let result = loop {
+            if rt.aborted() || rt.lock().stopped() {
+                break Err(service_error("CANCELLED"));
+            }
+            if started.elapsed() >= pause {
+                // (a CPU encode's room is checked at the gate itself)
+                let host = (self.0.o.read_host)();
+                let need = if class.is_some() { 0 } else { MEMORY_FOR_ANOTHER_ENCODE };
+                if host.available == 0 || host.available >= need || started.elapsed() >= pause + MEMORY_WAIT {
+                    break Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        self.note_memory_wait(rt, false);
+        result
     }
 
     /// takeCheckSlot(runtime, lane, signal): per node, its own number plus NODE_CHECK_EXTRA
@@ -2475,7 +2909,7 @@ mod manifest_discovery_tests {
         let first=rt.manifest();
         assert_eq!(first.items.len(),40_000);
         assert_eq!(first.get("discoveryComplete"),Some(&json!(true)));
-        assert_eq!(first.str("moreAfter"),first.items.last().unwrap().str("relativePath"));
+        assert_eq!(first.str("moreAfter"),first.items.last().unwrap().str("relativePath").as_deref());
         assert_eq!(first.str("moreAfter"),Some("RecentClips/2026-01-01_11-06-39-front.mp4"));
         let mut next=c; next["resumeAfter"]=json!(first.str("moreAfter").unwrap());
         let m2=h.service().store().create(json!({"state":"discovering","config":next,"discoveryComplete":false}).as_object().unwrap()).unwrap();
@@ -2484,7 +2918,7 @@ mod manifest_discovery_tests {
         let second=rt2.manifest();
         assert_eq!(second.items.len(),10_001);
         assert!(second.get("moreAfter").is_none());
-        assert_eq!(second.items[0].str("relativePath"),Some("RecentClips/2026-01-01_11-06-40-front.mp4"));
+        assert_eq!(second.items[0].str("relativePath").as_deref(),Some("RecentClips/2026-01-01_11-06-40-front.mp4"));
         assert_eq!(std::fs::read_dir(folder).unwrap().count(),50_001,"discovery keeps every source");
     }
 }
@@ -2531,4 +2965,15 @@ mod tests {
         assert_eq!(plan.hold_frames, 0);
         assert!(plan.decode.is_empty());
     }
+}
+
+/// A clip's relativePath and sourcePath as one 128-bit key (SHA-256 of both, cut to 128 bits):
+/// clips with a different pair share a key by chance only (about once in 2^128).
+fn clip_identity(relative: &str, source: &str) -> u128 {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update((relative.len() as u64).to_le_bytes());
+    h.update(relative.as_bytes());
+    h.update(source.as_bytes());
+    u128::from_le_bytes(h.finalize()[..16].try_into().unwrap())
 }

@@ -67,7 +67,7 @@ function collectSei(frames) {
 }
 
 /**
- * Web version (Sentry Six Manager): the server reads the clip from the share
+ * Web version (Sentry Manager): the server reads the clip from the share
  * and sends each frame's timestamp and raw telemetry record, so the browser
  * does not download the whole file a second time next to the video. The
  * records are decoded here exactly as extractSeiFromBuffer decodes them.
@@ -79,7 +79,7 @@ async function extractSeiFromServer(filePath, signal) {
     const response = await fetch(`/api/telemetry?path=${encodeURIComponent(filePath)}`, { credentials: 'same-origin', signal });
     if (!response.ok) throw new Error(`telemetry request failed (${response.status})`);
     const { frames } = await response.json();
-    return collectSei((frames || []).map(([timestamp, record]) => {
+    const out = collectSei((frames || []).map(([timestamp, record]) => {
         const bytes = Uint8Array.from(atob(record), (c) => c.charCodeAt(0));
         let sei = null;
         try {
@@ -89,6 +89,23 @@ async function extractSeiFromServer(filePath, signal) {
         }
         return { timestamp, sei };
     }));
+    await onePedalScale(out.seiData, filePath);
+    return out;
+}
+
+/** The accelerator as 0-1 in every record: some cars record 0-100, which one reading cannot tell (web/pedalScale.js). */
+export async function onePedalScale(seiData, filePath) {
+    const keyOf = (sei) => ['acceleratorPedalPosition', 'accelerator_pedal_position'].find((k) => sei?.[k]);
+    try {
+        const { pedalScale } = await import('/web/pedalScale.js');
+        const percent = pedalScale(seiData.map(({ sei }) => Number(sei?.[keyOf(sei)]) || 0), filePath);
+        for (const { sei } of seiData) {
+            const key = keyOf(sei);
+            if (key) sei[key] = percent(sei[key]) / 100;
+        }
+    } catch {
+        // not loaded: the readings stay as recorded
+    }
 }
 
 /**
@@ -98,7 +115,9 @@ async function extractSeiFromServer(filePath, signal) {
  */
 async function extractSeiFromFile(file) {
     const buffer = await file.arrayBuffer();
-    return extractSeiFromBuffer(buffer);
+    const out = await extractSeiFromBuffer(buffer);
+    await onePedalScale(out.seiData, file.webkitRelativePath || file.name);
+    return out;
 }
 
 // Bounded LRU cache of parsed telemetry, keyed by source file identity.
@@ -163,6 +182,7 @@ export async function extractSeiFromEntry(entry, seiType, { signal } = {}) {
             const response = await fetch(fileUrl);
             const buffer = await response.arrayBuffer();
             result = await extractSeiFromBuffer(buffer);
+            await onePedalScale(result.seiData, entry.file.path);
           } catch (err) {
             console.warn('Failed to extract SEI from Electron file:', err);
             return { seiData: [], mapPath: [] }; // don't cache transient read failures

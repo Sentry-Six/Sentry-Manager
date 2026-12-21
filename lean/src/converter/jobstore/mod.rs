@@ -8,13 +8,16 @@
 //! later change that hands one back unchanged (the same `Arc`) is not checked
 //! again (Node: its frozen, trusted items).
 
+pub mod bodies;
 pub mod normalize;
+mod stream;
 pub mod states;
 #[cfg(test)]
 mod tests;
 
 use super::error::CError;
 use super::recovery::{self, Facts};
+use bodies::{Batch, Bodies};
 use normalize::{assert_safe_job_id, is_safe_id, is_sensitive_field, is_windows_reserved, se, Budget, TOP_FIELDS};
 use states::{ItemState, JobState, ReplacementPhase};
 use serde_json::{Map, Value};
@@ -32,13 +35,26 @@ pub const MANIFEST_NAME: &str = "job.json";
 pub const TEMPORARY_MANIFEST_NAME: &str = "job.json.tmp";
 pub const JOURNAL_NAME: &str = "job.journal";
 pub const SUMMARY_NAME: &str = "summary.json";
+/// a finished job's folder on its way out (no job id starts with a dot)
+const REMOVED_PREFIX: &str = ".removed-";
 pub const JOURNAL_LIMIT_RECORDS: u64 = 1000;
 pub const JOURNAL_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 
-/// One clip of a job, normalized by this store.
-#[derive(Debug, PartialEq)]
+/// Where a clip's record is: in a `Bodies` file (once the store keeps it there), or in
+/// memory as the JSON it is written as (a clip the store has not placed yet, or where no
+/// such file could be made: a full or read-only disk).
+#[derive(Clone)]
+enum Body {
+    Mem(Arc<str>),
+    Disk { bodies: Arc<Bodies>, at: u64, len: u32 },
+}
+
+/// One clip of a job, normalized by this store. Its record (the clip as the job file
+/// holds it) is kept on disk (`bodies`), read back when asked for; what the server reads
+/// of every clip (its id, state, tally, whether it owns files, its refusal code) is kept
+/// here, found once when the clip is made.
 pub struct Item {
-    value: Value,
+    body: Mutex<Body>,
     budget: Budget,
     /// value["id"] (the value never changes): looked up once, not on every change of the job
     id: Box<str>,
@@ -47,7 +63,33 @@ pub struct Item {
     id_hash: u64,
     /// what the clip counts as in a job's tally of its videos (`Item::tally`), found once
     tally: Tally,
+    pub(crate) video: bool,
+    pub(crate) gpu_retry: bool,
     pub(crate) disposition: super::service::ClipDisposition,
+    state: ItemState,
+    /// OWNED_PATHS, OWNS, CLEANUP_PENDING
+    facts: u8,
+    /// value["failure"]["code"]
+    failure_code: Option<Box<str>>,
+}
+
+/// its ownedPaths is an object with a field
+const OWNED_PATHS: u8 = 1;
+/// its ownedPaths, ownedArtifacts or publicationArtifact name a file (`own_all` finds one)
+const OWNS: u8 = 2;
+/// its resultCode holds "cleanup-pending"
+const CLEANUP_PENDING: u8 = 4;
+
+impl std::fmt::Debug for Item {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.json())
+    }
+}
+
+impl PartialEq for Item {
+    fn eq(&self, o: &Item) -> bool {
+        self.json() == o.json()
+    }
 }
 
 /// What a clip counts as in a job's tally of its videos: a video converted (completed, not
@@ -117,21 +159,71 @@ impl std::hash::Hasher for IdKeyHasher {
 }
 pub type IdKeySet<'a> = std::collections::HashSet<IdKey<'a>, std::hash::BuildHasherDefault<IdKeyHasher>>;
 
+/// own_all(holder) finds a file it names
+fn owns_any(holder: &Map<String, Value>) -> bool {
+    let mut owned = Map::new();
+    own_all(holder, &mut owned);
+    !owned.is_empty()
+}
+
 impl Item {
+    /// a clip made of `raw` (kept in memory until the store places it)
     fn normalize(raw: &Value) -> R<Arc<Item>> {
+        Ok(Arc::new(Self::made(raw)?))
+    }
+    fn made(raw: &Value) -> R<Item> {
         let scope = format!("items.{}", normalize::field_name(raw.get("id").and_then(Value::as_str).unwrap_or("unknown")));
-        let value = match normalize::normalize_item(raw).map_err(|e| normalize::at(&scope, e))? {
-            // (its fields held at their number: a map filled one field at a time keeps room for
-            // up to half as many again, about 1 KB a clip; the order is kept)
-            Value::Object(m) => Value::Object(m.into_iter().collect()),
-            v => v,
-        };
+        let value = normalize::normalize_item(raw).map_err(|e| normalize::at(&scope, e))?;
         let budget = normalize::preflight(&value).map_err(|e| normalize::at(&scope, e))?;
+        Ok(Item::of_normalized(&value, budget))
+    }
+    /// a clip of a value the store normalized (`value` is dropped by the caller: the clip keeps
+    /// it as its JSON)
+    fn of_normalized(value: &Value, budget: Budget) -> Item {
         let id: Box<str> = value["id"].as_str().unwrap_or("").into();
         let id_hash = std::hash::BuildHasher::hash_one(id_hasher(), &*id);
-        let tally = Tally::of(&value);
-        let disposition = super::service::ClipDisposition::of(&value);
-        Ok(Arc::new(Item { value, budget, id, id_hash, tally, disposition }))
+        let tally = Tally::of(value);
+        let state = ItemState::parse(value["state"].as_str().unwrap_or(""));
+        let mut facts = 0;
+        if value.get("ownedPaths").and_then(Value::as_object).is_some_and(|o| !o.is_empty()) {
+            facts |= OWNED_PATHS;
+        }
+        if value.as_object().is_some_and(owns_any) {
+            facts |= OWNS;
+        }
+        if value.get("resultCode").and_then(Value::as_str).unwrap_or("").contains("cleanup-pending") {
+            facts |= CLEANUP_PENDING;
+        }
+        let failure_code = value.get("failure").and_then(|f| f.get("code")).and_then(Value::as_str).map(Into::into);
+        let json: Arc<str> = serde_json::to_string(value).unwrap().into();
+        Item { video: value["kind"] == "video", gpu_retry: value["resultCode"] == "gpu-memory-retry", disposition: super::service::ClipDisposition::of(value), body: Mutex::new(Body::Mem(json)), budget, id, id_hash, tally, state, facts, failure_code }
+    }
+    fn body(&self) -> Body {
+        self.body.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+    /// The clip's record kept at `at` (`len` bytes) in `bodies` from now on: the same bytes it holds.
+    fn placed(&self, bodies: &Arc<Bodies>, at: u64, len: usize) {
+        *self.body.lock().unwrap_or_else(|p| p.into_inner()) = Body::Disk { bodies: bodies.clone(), at, len: len as u32 };
+    }
+    /// Keeps a clip held in memory in `bodies` instead (one that is there already is left as
+    /// it is). A clip that cannot be written there stays in memory.
+    fn keep_in(&self, bodies: &Arc<Bodies>) {
+        let mut b = self.body.lock().unwrap_or_else(|p| p.into_inner());
+        if let Body::Mem(json) = &*b {
+            if json.len() <= u32::MAX as usize {
+                if let Ok(at) = bodies.append(json.as_bytes()) {
+                    *b = Body::Disk { bodies: bodies.clone(), at, len: json.len() as u32 };
+                }
+            }
+        }
+    }
+    /// the file its record is kept in (None: in memory), for the tests
+    #[cfg(test)]
+    pub(crate) fn kept_in(&self) -> Option<u64> {
+        match self.body() {
+            Body::Mem(_) => None,
+            Body::Disk { bodies, .. } => Some(bodies.id()),
+        }
     }
     /// what it counts as in its job's tally of videos (Tally::of its value)
     pub fn tally(&self) -> Tally {
@@ -140,25 +232,70 @@ impl Item {
     pub fn id_key(&self) -> IdKey<'_> {
         IdKey { hash: self.id_hash, id: &self.id }
     }
-    pub fn value(&self) -> &Value {
-        &self.value
+    /// The clip as the job file holds it (JSON.stringify of its value).
+    pub fn json(&self) -> Arc<str> {
+        match self.body() {
+            Body::Mem(j) => j,
+            Body::Disk { bodies, at, len } => {
+                let bytes = bodies.read(at, len as usize).expect("a clip's record reads back from the job store's folder");
+                String::from_utf8(bytes).expect("a clip's record reads back as it was written").into()
+            }
+        }
     }
-    pub fn get(&self, key: &str) -> Option<&Value> {
-        self.value.get(key)
+    /// how long `json()` is
+    fn json_len(&self) -> usize {
+        match &*self.body.lock().unwrap_or_else(|p| p.into_inner()) {
+            Body::Mem(j) => j.len(),
+            Body::Disk { len, .. } => *len as usize,
+        }
+    }
+    /// The clip's value (a copy, read back from where it is kept).
+    pub fn value(&self) -> Value {
+        serde_json::from_str(&self.json()).expect("a clip's record reads back as it was written")
+    }
+    /// value[key] (a copy)
+    pub fn get(&self, key: &str) -> Option<Value> {
+        match self.value() {
+            Value::Object(mut m) => m.swap_remove(key),
+            _ => None,
+        }
     }
     pub fn id(&self) -> &str {
         &self.id
     }
     /// Its state, as the store validated it.
     pub fn state(&self) -> ItemState {
-        ItemState::parse(self.value["state"].as_str().unwrap_or(""))
+        self.state.clone()
     }
-    pub fn str(&self, key: &str) -> Option<&str> {
-        self.value.get(key).and_then(Value::as_str)
+    /// value["state"]
+    pub fn state_str(&self) -> &str {
+        self.state.as_str()
+    }
+    /// value[key] when it is a string (a copy)
+    pub fn str(&self, key: &str) -> Option<String> {
+        match self.get(key) {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        }
+    }
+    /// its ownedPaths is an object with a field
+    pub fn owns_paths(&self) -> bool {
+        self.facts & OWNED_PATHS != 0
+    }
+    /// its resultCode holds "cleanup-pending"
+    pub fn cleanup_pending(&self) -> bool {
+        self.facts & CLEANUP_PENDING != 0
+    }
+    /// value["failure"]["code"]
+    pub fn failure_code(&self) -> Option<&str> {
+        self.failure_code.as_deref()
     }
     /// A copy to change (and hand back as `ItemIn::Raw`).
     pub fn to_map(&self) -> Map<String, Value> {
-        self.value.as_object().cloned().unwrap_or_default()
+        match self.value() {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        }
     }
 }
 
@@ -167,6 +304,10 @@ impl Item {
 pub enum ItemIn {
     Trusted(Arc<Item>),
     Raw(Value),
+    /// (a clip of a journal record, made from the record's value as it was read: counted in
+    /// the job's size as that value, as Raw is)
+    #[doc(hidden)]
+    Checked(Arc<Item>, Budget),
 }
 
 impl From<Arc<Item>> for ItemIn {
@@ -186,16 +327,24 @@ impl From<Map<String, Value>> for ItemIn {
 }
 
 impl ItemIn {
-    fn id_value(&self) -> Option<&Value> {
+    /// its value["id"] is `id`
+    fn id_is(&self, id: Option<&Value>) -> bool {
         match self {
-            ItemIn::Trusted(i) => i.value.get("id"),
-            ItemIn::Raw(v) => v.get("id"),
+            ItemIn::Raw(v) => v.get("id") == id,
+            ItemIn::Trusted(i) | ItemIn::Checked(i, _) => id.and_then(Value::as_str) == Some(i.id()),
         }
     }
-    fn resolve(&self) -> R<Arc<Item>> {
+    /// The clip, made by the store; one made of new content is kept in `bodies`.
+    fn resolve(&self, bodies: Option<&Arc<Bodies>>) -> R<Arc<Item>> {
         match self {
-            ItemIn::Trusted(i) => Ok(i.clone()),
-            ItemIn::Raw(v) => Item::normalize(v),
+            ItemIn::Trusted(i) | ItemIn::Checked(i, _) => Ok(i.clone()),
+            ItemIn::Raw(v) => {
+                let i = Item::normalize(v)?;
+                if let Some(b) = bodies {
+                    i.keep_in(b);
+                }
+                Ok(i)
+            }
         }
     }
 }
@@ -238,9 +387,11 @@ impl Manifest {
     pub fn active_item(&self) -> Option<&Arc<Item>> {
         self.str("activeItemId").and_then(|a| self.item(a))
     }
-    /// JSON.stringify(manifest)
-    pub fn to_json(&self) -> String {
-        let mut out = String::from("{");
+    /// JSON.stringify(manifest) as the parts around its clips: what comes before the first
+    /// clip (up to and with `"items":[`) and after the last (from `]`).
+    fn json_parts(&self) -> (String, String) {
+        let mut head = String::from("{");
+        let mut tail = String::from("]");
         let mut first = true;
         let mut push = |out: &mut String, k: &str, v: &str| {
             if !std::mem::take(&mut first) {
@@ -255,16 +406,29 @@ impl Manifest {
             if k == "items" {
                 continue;
             }
-            push(&mut out, k, &serde_json::to_string(v).unwrap());
+            push(if items_written { &mut tail } else { &mut head }, k, &serde_json::to_string(v).unwrap());
             if k == "config" {
-                push(&mut out, "items", &items_json(&self.items));
+                push(&mut head, "items", "[");
                 items_written = true;
             }
         }
         if !items_written {
-            push(&mut out, "items", &items_json(&self.items));
+            push(&mut head, "items", "[");
         }
-        out.push('}');
+        tail.push('}');
+        (head, tail)
+    }
+    /// JSON.stringify(manifest)
+    pub fn to_json(&self) -> String {
+        let (head, tail) = self.json_parts();
+        let mut out = head;
+        for (i, it) in self.items.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&it.json());
+        }
+        out.push_str(&tail);
         out
     }
     /// The whole manifest as one value (a copy).
@@ -279,7 +443,7 @@ fn items_json(items: &[Arc<Item>]) -> String {
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&serde_json::to_string(&it.value).unwrap());
+        s.push_str(&it.json());
     }
     s.push(']');
     s
@@ -330,7 +494,7 @@ impl Patch {
                     items
                         .iter()
                         .map(|i| match i {
-                            ItemIn::Trusted(t) => t.value.clone(),
+                            ItemIn::Trusted(t) | ItemIn::Checked(t, _) => t.value(),
                             ItemIn::Raw(v) => v.clone(),
                         })
                         .collect(),
@@ -366,8 +530,9 @@ enum Parts<'a> {
 }
 
 /// normalizeManifest of a merged change: `top` with `items`, where items the
-/// store made are trusted (their measured budget is added, not walked).
-fn normalize_parts(top: &Map<String, Value>, parts: Parts) -> R<Manifest> {
+/// store made are trusted (their measured budget is added, not walked). A clip made of new
+/// content is kept in `bodies`.
+fn normalize_parts(top: &Map<String, Value>, parts: Parts, bodies: Option<&Arc<Bodies>>) -> R<Manifest> {
     let count = match &parts {
         Parts::Given(i, _) => i.len(),
         Parts::Same(m) => m.items.len(),
@@ -402,6 +567,7 @@ fn normalize_parts(top: &Map<String, Value>, parts: Parts) -> R<Manifest> {
             for it in items.iter() {
                 match it {
                     ItemIn::Trusted(t) => b.add(&t.budget)?,
+                    ItemIn::Checked(_, raw) => b.add(raw)?,
                     ItemIn::Raw(v) => {
                         let mut x = Budget::default();
                         x.walk(v, 2)?;
@@ -419,7 +585,7 @@ fn normalize_parts(top: &Map<String, Value>, parts: Parts) -> R<Manifest> {
     let (top, items) = normalize::normalize_top(top, || match parts {
         Parts::Same(m) => Ok((m.items.clone(), true)),
         Parts::Given(items, current) => {
-            let items: Vec<Arc<Item>> = items.iter().map(ItemIn::resolve).collect::<R<_>>()?;
+            let items: Vec<Arc<Item>> = items.iter().map(|i| i.resolve(bodies)).collect::<R<_>>()?;
             // (each clip's id where the job, whose ids are all different, had it: still all different)
             let unique = current.is_some_and(|c| c.items.len() == items.len() && c.items.iter().zip(&items).all(|(a, b)| Arc::ptr_eq(a, b) || a.id() == b.id()));
             Ok((Arc::new(items), unique))
@@ -447,7 +613,7 @@ fn check_moves(current: &Manifest, next: &Manifest) -> R<()> {
         };
         let to = item.state();
         let refusal = match before {
-            Some(b) if b.state()==ItemState::Skipped && matches!(b.str("resultCode"), Some("folder-not-writable" | "clip-in-use")) && to==ItemState::Queued => None,
+            Some(b) if b.state()==ItemState::Skipped && matches!(b.str("resultCode").as_deref(), Some("folder-not-writable" | "clip-in-use")) && to==ItemState::Queued => None,
             Some(b) => b.state().to(to).err(),
             None if to.is_initial() => None,
             None => Some(CError::new(states::INVALID_STATE_TRANSITION, format!("A clip cannot be added as {to}."))),
@@ -595,6 +761,9 @@ pub struct JobStore {
     on_unreadable: Unreadable,
     hooks: Option<Arc<dyn StoreHooks>>,
     last_seen: Mutex<HashMap<String, Manifest>>,
+    /// per job: the file the clips its changes make are kept in (`Bodies`), until the job file
+    /// is next written whole (its clips are then kept in a new one, the old one let go)
+    homes: Mutex<HashMap<String, Arc<Bodies>>>,
 }
 
 impl JobStore {
@@ -610,9 +779,10 @@ impl JobStore {
             last_written: Mutex::new(HashMap::new()),
             quarantine_seq: AtomicU64::new(0),
             summary_cache: Mutex::new(HashMap::new()),
-            on_unreadable: Box::new(|id, e| eprintln!("[CONVERTER] Skipped job {} that could not be read: {}", id, e.code_or(&e.message))),
+            on_unreadable: Box::new(|id, e| super::say::warn_once(format!("[CONVERTER] Skipped job {} that could not be read: {}", id, e.code_or(&e.message)))),
             hooks: None,
             last_seen: Mutex::new(HashMap::new()),
+            homes: Mutex::new(HashMap::new()),
         })
     }
     pub fn with_unreadable(mut self, f: Unreadable) -> JobStore {
@@ -722,12 +892,62 @@ impl JobStore {
         }
     }
 
-    fn atomic_write(paths: &Paths, manifest: &Manifest) -> R<()> {
-        let serialized = format!("{}\n", manifest.to_json());
-        normalize::limit("LIMIT_BYTES (serialized)", serialized.len() as u64, normalize::LIMIT_BYTES)?;
+    /// A new file to keep clips in, in the job store's folder (None where none can be made:
+    /// the clips are then kept in memory).
+    fn new_bodies(&self) -> Option<Arc<Bodies>> {
+        Bodies::create(&self.root).ok()
+    }
+
+    /// The file the clips a change of job `id` makes are kept in.
+    fn home(&self, id: &str) -> Option<Arc<Bodies>> {
+        let mut homes = self.homes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(b) = homes.get(id) {
+            return Some(b.clone());
+        }
+        let b = self.new_bodies()?;
+        homes.insert(id.to_string(), b.clone());
+        Some(b)
+    }
+
+    /// The job file written whole (job.json.tmp, then renamed over job.json), the clips read one
+    /// at a time from where they are kept; they are kept in a new file from then on, which takes
+    /// the place of the job's old one (the old one is let go once no clip is kept in it).
+    fn atomic_write(&self, id: &str, paths: &Paths, manifest: &Manifest) -> R<()> {
+        let (head, tail) = manifest.json_parts();
+        let items = &manifest.items;
+        let size = head.len() + tail.len() + 1 + items.len().saturating_sub(1) + items.iter().map(|i| i.json_len()).sum::<usize>();
+        normalize::limit("LIMIT_BYTES (serialized)", size as u64, normalize::LIMIT_BYTES)?;
+        let mut to = self.new_bodies();
+        let mut batch = Batch::default();
+        let mut in_batch: Vec<u64> = Vec::new();
+        let mut placed: Vec<u64> = Vec::with_capacity(if to.is_some() { items.len() } else { 0 });
+        let flush = |batch: &mut Batch, in_batch: &mut Vec<u64>, placed: &mut Vec<u64>, to: &mut Option<Arc<Bodies>>| {
+            let Some(b) = to.as_ref() else { return };
+            match batch.write(b) {
+                Ok(base) => placed.extend(in_batch.drain(..).map(|at| base + at)),
+                Err(_) => *to = None,
+            }
+        };
         let result = (|| -> io::Result<()> {
-            let mut f = Self::open_temporary(&paths.temporary)?;
-            f.write_all(serialized.as_bytes())?;
+            let f = Self::open_temporary(&paths.temporary)?;
+            let mut w = io::BufWriter::with_capacity(1 << 20, f);
+            w.write_all(head.as_bytes())?;
+            for (n, it) in items.iter().enumerate() {
+                if n > 0 {
+                    w.write_all(b",")?;
+                }
+                let json = it.json();
+                w.write_all(json.as_bytes())?;
+                if to.is_some() {
+                    in_batch.push(batch.push(json.as_bytes()));
+                    if batch.len() >= Batch::FULL {
+                        flush(&mut batch, &mut in_batch, &mut placed, &mut to);
+                    }
+                }
+            }
+            w.write_all(tail.as_bytes())?;
+            w.write_all(b"\n")?;
+            let f = w.into_inner().map_err(|e| e.into_error())?;
             f.sync_all()?;
             drop(f);
             Self::rename_with_retry(&paths.temporary, &paths.manifest)?;
@@ -736,6 +956,19 @@ impl JobStore {
         if result.is_err() {
             let _ = fs::remove_file(&paths.temporary);
             return Err(se("MANIFEST_WRITE_FAILED"));
+        }
+        flush(&mut batch, &mut in_batch, &mut placed, &mut to);
+        let mut homes = self.homes.lock().unwrap_or_else(|p| p.into_inner());
+        match to {
+            Some(b) if placed.len() == items.len() => {
+                for (it, at) in items.iter().zip(placed) {
+                    let len = it.json_len();
+                    it.placed(&b, at, len);
+                }
+                homes.insert(id.to_string(), b);
+            }
+            // (kept where they were: the job's file of clips stays as it is)
+            _ => {}
         }
         Ok(())
     }
@@ -760,8 +993,8 @@ impl JobStore {
         false
     }
 
-    fn write_full(paths: &Paths, manifest: &Manifest) -> R<bool> {
-        Self::atomic_write(paths, manifest)?;
+    fn write_full(&self, id: &str, paths: &Paths, manifest: &Manifest) -> R<bool> {
+        self.atomic_write(id, paths, manifest)?;
         Ok(Self::remove_journal(paths))
     }
 
@@ -799,20 +1032,63 @@ impl JobStore {
         fs::read(&paths.journal).map(Some).map_err(|_| se("MANIFEST_READ_FAILED"))
     }
 
+    /// The journal, to be read as it is replayed (None: there is none, or it is empty).
+    fn open_journal(paths: &Paths) -> R<Option<File>> {
+        let st = match fs::symlink_metadata(&paths.journal) {
+            Ok(s) => s,
+            Err(e) if code_of(&e) == "ENOENT" => return Ok(None),
+            Err(_) => return Err(se("MANIFEST_READ_FAILED")),
+        };
+        if !st.is_file() || st.file_type().is_symlink() || st.len() > normalize::LIMIT_BYTES {
+            return Err(se("MANIFEST_READ_FAILED"));
+        }
+        if st.len() == 0 {
+            return Ok(None);
+        }
+        File::open(&paths.journal).map(Some).map_err(|_| se("MANIFEST_READ_FAILED"))
+    }
+
+    /// A clip of a journal record, made as it is read (kept in `bodies`, not held as the
+    /// record's value until every record is read); one that cannot be made is left as the
+    /// value, refused (or not) as before when the job is put together.
+    fn replayed_clip(raw: Value, bodies: Option<&Arc<Bodies>>) -> ItemIn {
+        let mut budget = Budget::default();
+        if budget.walk(&raw, 2).is_err() {
+            return ItemIn::Raw(raw);
+        }
+        match Item::made(&raw) {
+            Ok(item) => {
+                let item = Arc::new(item);
+                if let Some(b) = bodies {
+                    item.keep_in(b);
+                }
+                ItemIn::Checked(item, budget)
+            }
+            Err(_) => ItemIn::Raw(raw),
+        }
+    }
+
     /// Replay committed journal records on top of the base manifest. Only the
-    /// final line may be incomplete; it is ignored.
-    fn replay_journal(base: &Manifest, bytes: &[u8]) -> R<Manifest> {
-        let text = String::from_utf8_lossy(bytes);
-        let mut lines: Vec<&str> = text.split('\n').collect();
-        lines.pop();
+    /// final line may be incomplete; it is ignored. The journal is read a record at a time.
+    fn replay_journal(base: &Manifest, mut journal: impl io::BufRead, bodies: Option<&Arc<Bodies>>) -> R<Manifest> {
+        let mut line_index = 0;
         let mut top = base.top.clone();
         let mut revision = base.revision();
         let mut items: Vec<ItemIn> = base.items.iter().cloned().map(ItemIn::Trusted).collect();
         let mut replayed = false;
-        for (line_index, line) in lines.into_iter().enumerate() {
-            let bad = |rule| normalize::refused(&format!("journal.line{}", line_index + 1), rule);
-            let record: Value = serde_json::from_str(line).map_err(|_| bad("invalid JSON"))?;
-            let Some(rm) = record.as_object() else { return Err(bad("expected object")) };
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            journal.read_until(b'\n', &mut bytes).map_err(|_| se("MANIFEST_READ_FAILED"))?;
+            // (the end, or a last line not written whole)
+            if bytes.pop() != Some(b'\n') {
+                break;
+            }
+            let line = String::from_utf8_lossy(&bytes);
+            line_index += 1;
+            let bad = |rule| normalize::refused(&format!("journal.line{}", line_index), rule);
+            let mut record: Value = serde_json::from_str(&line).map_err(|_| bad("invalid JSON"))?;
+            let Some(rm) = record.as_object_mut() else { return Err(bad("expected object")) };
             let Some(r) = rm.get("r").and_then(normalize::safe_int_of) else { return Err(bad("r: expected safe integer revision")) };
             let Some(rtop) = rm.get("top").and_then(Value::as_object) else { return Err(bad("top: expected object")) };
             let Some(set) = rm.get("set").and_then(Value::as_array) else { return Err(bad("set: expected array")) };
@@ -825,35 +1101,40 @@ impl JobStore {
             if r != revision + 1 {
                 return Err(bad("r: revisions must be consecutive"));
             }
-            let mut next = items.clone();
+            // (a record that does not replay fails the whole replay: the clips are changed in place)
             for entry in set {
                 let Some(pair) = entry.as_array() else { return Err(bad("set entry: expected array")) };
                 if pair.len() != 2 {
                     return Err(bad("set entry: expected index and item pair"));
                 }
-                let Some(index) = normalize::safe_int_of(&pair[0]).filter(|i| *i >= 0 && (*i as usize) < next.len()) else { return Err(bad("set index: outside item array")) };
-                let index = index as usize;
+                let Some(index) = normalize::safe_int_of(&pair[0]).filter(|i| *i >= 0 && (*i as usize) < items.len()) else { return Err(bad("set index: outside item array")) };
                 let incoming_id = pair[1].as_object().and_then(|o| o.get("id"));
-                if next[index].id_value() != incoming_id || incoming_id.is_none() {
+                if !items[index as usize].id_is(incoming_id) || incoming_id.is_none() {
                     return Err(bad("set item.id must match the item at its index"));
                 }
-                next[index] = ItemIn::Raw(pair[1].clone());
             }
-            if let Some(add) = rm.get("add") {
-                match add.as_array() {
-                    Some(a) if !a.is_empty() => next.extend(a.iter().cloned().map(ItemIn::Raw)),
+            let Some(Value::Object(rtop)) = rm.shift_remove("top") else { return Err(bad("invalid record")) };
+            let Some(Value::Array(set)) = rm.shift_remove("set") else { return Err(bad("invalid record")) };
+            for entry in set {
+                let Value::Array(mut pair) = entry else { return Err(bad("invalid record")) };
+                let raw = pair.pop().unwrap();
+                let index = normalize::safe_int_of(&pair[0]).unwrap() as usize;
+                items[index] = Self::replayed_clip(raw, bodies);
+            }
+            if let Some(add) = rm.shift_remove("add") {
+                match add {
+                    Value::Array(a) if !a.is_empty() => items.extend(a.into_iter().map(|raw| Self::replayed_clip(raw, bodies))),
                     _ => return Err(bad("add: expected nonempty item array")),
                 }
             }
-            items = next;
-            top = rtop.clone();
+            top = rtop;
             revision = r;
             replayed = true;
         }
         if !replayed {
             return Ok(base.clone());
         }
-        normalize_parts(&top, Parts::Given(&items, None))
+        normalize_parts(&top, Parts::Given(&items, None), bodies)
     }
 
     fn bounded_read(path: &Path) -> R<(ReadOutcome, Option<Identity>)> {
@@ -935,36 +1216,57 @@ impl JobStore {
 
     fn read_manifest(&self, id: &str) -> R<Option<Manifest>> {
         let Some(paths) = self.open_existing_job_directory(id)? else { return Ok(None) };
+        // (the clips read are kept in a file of their own: let go with the copy of the job read)
+        let bodies = self.new_bodies();
         for _ in 0..2 {
-            let (read, identity) = Self::bounded_read(&paths.manifest)?;
-            let bytes = match read {
-                ReadOutcome::Missing => return Ok(None),
-                ReadOutcome::Changed => continue,
-                ReadOutcome::Oversized => {
-                    let e = normalize::refused("LIMIT_BYTES (file)", format!("value {} exceeds limit {}", identity.map(|i| i.size).unwrap_or(0), normalize::LIMIT_BYTES));
-                    report_refusal(id, "read", &e);
-                    return Err(se("MANIFEST_READ_FAILED"));
-                }
-                ReadOutcome::Bytes(b) => b,
+            // the job file read a clip at a time, as this store writes it
+            let streamed = match stream::read_job_file(&paths.manifest, bodies.as_ref())? {
+                stream::Streamed::Missing => return Ok(None),
+                stream::Streamed::Changed => continue,
+                stream::Streamed::Read(m) if m.id() == id => Some(m),
+                _ => None,
             };
-            let base = serde_json::from_str::<Value>(&String::from_utf8_lossy(&bytes))
-                .map_err(|e| normalize::refused("manifest", format!("invalid JSON at line {} column {}", e.line(), e.column())))
-                .and_then(|v| normalize_manifest(&v))
-                .and_then(|m| if m.id() == id { Ok(m) } else { Err(normalize::refused("id", "must match job directory")) });
-            if let Ok(base) = diagnosed(id, "read", base) {
-                let journal = Self::read_journal(&paths)?;
-                let Some(journal) = journal.filter(|j| !j.is_empty()) else { return Ok(Some(base)) };
-                let replay = Self::replay_journal(&base, &journal)
-                    .and_then(|m| if m.id() == id { Ok(m) } else { Err(normalize::refused("journal.top.id", "must match job directory")) });
-                if let Ok(m) = diagnosed(id, "replay", replay) {
-                    return Ok(Some(m));
+            let base = match streamed {
+                Some(base) => base,
+                // any other job file (one the stream did not read through: damaged, or not as
+                // this store writes it) read whole, as it always was
+                None => {
+                    let (read, _) = Self::bounded_read(&paths.manifest)?;
+                    let bytes = match read {
+                        ReadOutcome::Missing => return Ok(None),
+                        ReadOutcome::Changed => continue,
+                        ReadOutcome::Oversized => return Err(se("MANIFEST_READ_FAILED")),
+                        ReadOutcome::Bytes(b) => b,
+                    };
+                    let base = serde_json::from_str::<Value>(&String::from_utf8_lossy(&bytes)).ok().and_then(|v| normalize_manifest(&v).ok()).filter(|m| m.id() == id);
+                    match base {
+                        Some(base) => {
+                            if let Some(b) = &bodies {
+                                for it in base.items.iter() {
+                                    it.keep_in(b);
+                                }
+                            }
+                            base
+                        }
+                        None => {
+                            if self.quarantine(&paths, &bytes)? {
+                                return Err(se("CORRUPT_MANIFEST"));
+                            }
+                            continue;
+                        }
+                    }
                 }
-                if self.quarantine(&paths, &journal)? {
-                    return Err(se("CORRUPT_MANIFEST"));
-                }
-                continue;
+            };
+            let Some(journal) = Self::open_journal(&paths)? else { return Ok(Some(base)) };
+            match Self::replay_journal(&base, io::BufReader::with_capacity(1 << 16, journal), bodies.as_ref()) {
+                Ok(m) if m.id() == id => return Ok(Some(m)),
+                // (the journal could not be read: an error, as when it was read whole first)
+                Err(e) if e.code == "MANIFEST_READ_FAILED" => return Err(e),
+                Err(e) => report_refusal(id, "journal replay", &e),
+                Ok(_) => report_refusal(id, "journal replay", &se("INVALID_MANIFEST")),
             }
-            if self.quarantine(&paths, &bytes)? {
+            let journal = Self::read_journal(&paths)?.unwrap_or_default();
+            if self.quarantine(&paths, &journal)? {
                 return Err(se("CORRUPT_MANIFEST"));
             }
         }
@@ -1027,7 +1329,7 @@ impl JobStore {
             Self::sync_directory(&root)?;
             self.assert_contained(&paths.directory, &root)?;
             self.last_written.lock().unwrap().remove(&id);
-            Self::atomic_write(&paths, &safe)?;
+            self.atomic_write(&id, &paths, &safe)?;
             Ok(safe.clone())
         })
     }
@@ -1051,7 +1353,7 @@ impl JobStore {
             }
             let paths = self.ensure_job_directory(&id)?;
             self.last_written.lock().unwrap().remove(&id);
-            Self::write_full(&paths, &safe)?;
+            self.write_full(&id, &paths, &safe)?;
             Ok(safe.clone())
         })
     }
@@ -1281,6 +1583,56 @@ impl JobStore {
         Ok(out)
     }
 
+    /// Whether nothing needs this job's record any more: it ended before `before_ms`, owns no
+    /// file, and has no clip to retry or recover and no next part.
+    fn done_with(m: &Manifest, before_ms: i64) -> bool {
+        let set = |k: &str| m.get(k).is_some_and(|v| !v.is_null());
+        let next_part = set("moreAfter") && m.config().get("autoConvert") != Some(&Value::Bool(true));
+        matches!(m.state(), JobState::Completed | JobState::Cancelled)
+            && m.get("updatedAt").and_then(Value::as_i64).is_some_and(|at| at > 0 && at < before_ms)
+            && !next_part
+            && !["recovery", "replacementPhase", "activeItemId"].iter().any(|k| set(k))
+            && !owns_any(&m.top)
+            && m.items.iter().all(|i| i.state().is_terminal() && i.state() != ItemState::Failed && i.facts & (OWNED_PATHS | OWNS | CLEANUP_PENDING) == 0)
+    }
+
+    /// Delete the folder of a job nothing needs any more (done_with); false: it is kept. A
+    /// folder with anything but the job's own three files (a record set aside or damaged) stays.
+    pub fn remove_finished(&self, id: &str, before_ms: i64) -> R<bool> {
+        self.exclusive(id, || {
+            let Some(paths) = self.open_existing_job_directory(id)? else { return Ok(false) };
+            for e in fs::read_dir(&paths.directory)? {
+                let e = e?;
+                let name = e.file_name();
+                if !e.file_type()?.is_file() || ![MANIFEST_NAME, JOURNAL_NAME, SUMMARY_NAME].iter().any(|n| name == *n) {
+                    return Ok(false);
+                }
+            }
+            if !self.read_manifest(id)?.is_some_and(|m| Self::done_with(&m, before_ms)) {
+                return Ok(false);
+            }
+            // (out of the list in one step: a stop halfway never leaves a job file without its
+            // journal, which would read as an earlier state of the job)
+            let gone = self.root.join(format!("{REMOVED_PREFIX}{id}"));
+            fs::rename(&paths.directory, &gone)?;
+            let _ = Self::sync_directory(&self.root);
+            self.last_written.lock().unwrap().remove(id);
+            self.summary_cache.lock().unwrap().remove(id);
+            self.homes.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+            let _ = fs::remove_dir_all(&gone);
+            Ok(true)
+        })
+    }
+
+    /// The folders remove_finished took off the list and could not delete to the end.
+    pub fn clear_removed(&self) {
+        for e in fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(REMOVED_PREFIX) && e.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+    }
+
     /// discard(id): the job file is set aside (renamed, never deleted).
     pub fn discard(&self, id: &str) -> R<bool> {
         assert_safe_job_id(id)?;
@@ -1290,13 +1642,14 @@ impl JobStore {
                 let unsettled = |owner: &Value| ["ownedPaths", "ownedArtifacts"].into_iter().any(|field|
                     ["replacementBackup", "replacementCandidate"].into_iter().any(|key| !owner[field][key].is_null()));
                 if m.replacement_phase().is_some() || unsettled(&Value::Object(m.top.clone()))
-                    || m.items.iter().any(|i| unsettled(i.value()) || i.str("replacementPhase").is_some() || i.str("replacementDispute").is_some()) {
+                    || m.items.iter().any(|i| unsettled(&i.value()) || i.str("replacementPhase").is_some() || i.str("replacementDispute").is_some()) {
                     return Err(CError::new("RECOVERY_REQUIRED", "Recover this replacement before discarding the job."));
                 }
             } else if !matches!(fs::symlink_metadata(&paths.journal), Err(e) if e.kind() == io::ErrorKind::NotFound) {
                 return Err(se("RECOVERY_REQUIRED"));
             }
             self.last_written.lock().unwrap().remove(id);
+            self.homes.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
             let aside = paths.directory.join(format!("{}.set-aside-{}", MANIFEST_NAME, base36(now_ms())));
             if let Err(e) = fs::rename(&paths.manifest, &aside) {
                 if code_of(&e) != "ENOENT" {
@@ -1364,7 +1717,7 @@ impl JobStore {
                 set.push(',');
             }
             n += 1;
-            set.push_str(&format!("[{},{}]", i, serde_json::to_string(&nx.value).unwrap()));
+            set.push_str(&format!("[{},{}]", i, nx.json()));
         }
         set.push(']');
         let add = &next.items[current.items.len()..];
@@ -1407,10 +1760,13 @@ impl JobStore {
             }
             top.insert("revision".into(), Value::from(current.revision() + 1));
             let next = match &patch.items {
-                Some(i) => normalize_parts(&top, Parts::Given(i, Some(&current)))?,
-                None => normalize_parts(&top, Parts::Same(&current))?,
+                Some(i) => normalize_parts(&top, Parts::Given(i, Some(&current)), self.home(id).as_ref())?,
+                None => normalize_parts(&top, Parts::Same(&current), None)?,
             };
-            check_moves(&current, &next)?;
+            if let Err(e) = check_moves(&current, &next) {
+                super::say::warn_each("refused-change", format!("[CONVERTER] A change of job {} was refused: {}{}", id, e.message, e.path.as_deref().map(|p| format!(" (clip {p:?})")).unwrap_or_default()));
+                return Err(e);
+            }
             let paths = self.ensure_job_directory(id)?;
             let line = journal.filter(|j| j.records < JOURNAL_LIMIT_RECORDS).and_then(|_| Self::journal_record(&current, &next));
             let written = match (&line, journal) {
@@ -1419,7 +1775,7 @@ impl JobStore {
                     Some(JournalState { records: j.records + 1, bytes: j.bytes + l.len() as u64 })
                 }
                 _ => {
-                    if Self::write_full(&paths, &next)? {
+                    if self.write_full(id, &paths, &next)? {
                         Some(JournalState { records: 0, bytes: 0 })
                     } else {
                         None
@@ -1431,6 +1787,10 @@ impl JobStore {
                 _ => {
                     self.last_written.lock().unwrap().remove(id);
                 }
+            }
+            if next.state().is_terminal() {
+                // (its clips stay where they are kept for as long as a copy of the job holds them)
+                self.homes.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
             }
             Ok(next)
         })?;
@@ -1450,7 +1810,7 @@ impl JobStore {
                 }
                 let item = current.active_item();
                 let nonempty = |v: Option<&Value>| v.and_then(Value::as_object).is_some_and(|o| !o.is_empty());
-                let owns = nonempty(current.get("ownedPaths")) || nonempty(item.and_then(|i| i.get("ownedPaths")));
+                let owns = nonempty(current.get("ownedPaths")) || nonempty(item.and_then(|i| i.get("ownedPaths")).as_ref());
                 if facts.candidate_exists || facts.partial_exists || owns { "cleanup-and-restart-encoding" } else { "restart-encoding" }
             }
             Waiting => {
@@ -1472,7 +1832,7 @@ impl JobStore {
                 }
             }
             Replacing => {
-                let has_expected = current.active_item().is_some_and(|i| i.get("expectedSource").is_some_and(normalize::truthy));
+                let has_expected = current.active_item().is_some_and(|i| i.get("expectedSource").as_ref().is_some_and(normalize::truthy));
                 recovery::replacement_action(current.replacement_phase().as_ref(), Some(facts), has_expected)
             }
             Completed | Skipped | Failed | Paused | PausedNetwork | Cancelled | Unknown(_) => "manual-intervention",
@@ -1498,7 +1858,7 @@ impl JobStore {
                 return Ok(stored);
             }
             let nonempty = |v: Option<&Value>| v.and_then(Value::as_object).is_some_and(|o| !o.is_empty());
-            let owns_files = |i: &Arc<Item>| i.state().is_in_flight() && nonempty(i.get("ownedPaths"));
+            let owns_files = |i: &Arc<Item>| i.state().is_in_flight() && i.owns_paths();
             let job_owns = stored.str("activeItemId").is_some() && nonempty(stored.get("ownedPaths"));
             if !reinspect && state == JobState::Paused && !has_recovery && !job_owns && !stored.items.iter().any(owns_files) {
                 return Ok(stored);
@@ -1514,7 +1874,7 @@ impl JobStore {
             let facts = match inspect(&current) {
                 Ok(f) => f,
                 Err(e) => {
-                    eprintln!("[CONVERTER] The interrupted clip's files could not be checked: {} {}", e.code_or("ERROR"), e.message.chars().take(300).collect::<String>());
+                    super::say::warn_once(format!("[CONVERTER] The interrupted clip's files could not be checked: {} {}", e.code_or("ERROR"), e.message.chars().take(300).collect::<String>()));
                     return Err(se("INSPECTION_FAILED"));
                 }
             };
@@ -1532,10 +1892,10 @@ impl JobStore {
             if reinspect {
                 top.insert("replacementPhase".into(), phase.unwrap().into());
             }
-            let recovered = normalize_parts(&top, Parts::Same(&stored))?;
+            let recovered = normalize_parts(&top, Parts::Same(&stored), None)?;
             let paths = self.ensure_job_directory(id)?;
             self.last_written.lock().unwrap().remove(id);
-            Self::write_full(&paths, &recovered)?;
+            self.write_full(id, &paths, &recovered)?;
             Ok(recovered)
         })?;
         if self.hooks.is_some() {
@@ -1579,20 +1939,20 @@ pub fn summarize(m: &Manifest) -> Value {
     own_all(&m.top, &mut owned);
     let (mut converted, mut skipped, mut failed, mut progress) = (0, 0, 0, 0);
     for item in m.items.iter() {
-        if let Some(o) = item.value.as_object() {
-            own_all(o, &mut owned);
+        // (only a clip that names a file it owns is read back)
+        if item.facts & OWNS != 0 {
+            if let Value::Object(o) = item.value() {
+                own_all(&o, &mut owned);
+            }
         }
-        if item.str("kind") != Some("video") {
-            continue;
-        }
-        match item.state() {
-            ItemState::Completed if item.get("eligibleVideo") != Some(&Value::Bool(false)) => {
+        match item.tally() {
+            Tally::Converted => {
                 converted += 1;
                 progress += 1;
             }
-            ItemState::Skipped => skipped += 1,
-            ItemState::Failed => failed += 1,
-            _ => {}
+            Tally::Skipped => skipped += 1,
+            Tally::Failed => failed += 1,
+            Tally::Other => {}
         }
     }
     out.insert("ownedPaths".into(), Value::Object(owned));

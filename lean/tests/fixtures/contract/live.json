@@ -264,7 +264,7 @@
     },
     "body": {
      "secret": "<id>",
-     "uri": "otpauth://totp/Sentry%20Six%20Manager%3Aadmin?secret=<secret>&issuer=Sentry%20Six%20Manager&algorithm=SHA1&digits=6&period=30"
+     "uri": "otpauth://totp/Sentry%20Manager%3Aadmin?secret=<secret>&issuer=Sentry%20Manager&algorithm=SHA1&digits=6&period=30"
     }
    }
   ],

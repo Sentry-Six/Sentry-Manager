@@ -10,7 +10,7 @@ export default {
       intro: false, edit: params?.get?.('edit') || null,
       classes: { card: 'card', btn: 'btn', primary: 'btn primary', input: 'input', field: 'field', check: 'check', muted: 'muted' },
       toast: (text, bad) => toast(text, bad ? 'bad' : 'ok'),
-      confirm: (text) => confirmDialog({ title: 'Replace originals?', body: `<p>${esc(text)}</p>`, ok: 'Replace originals', danger: true })
+      confirm: (text, { title = 'Replace originals?', ok = 'Replace originals' } = {}) => confirmDialog({ title, body: `<p>${esc(text)}</p>`, ok, danger: true })
     });
     await view.ready;
     return {

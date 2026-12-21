@@ -82,6 +82,16 @@ fn ffmpeg_calls(wrapper: &Path, base: &Path) -> Vec<Vec<String>> {
     calls
 }
 
+/// An encode's run without planner::cpu_decode_args right before its -i (other runs as
+/// they are)
+fn without_cpu_decode_args(call: &[String]) -> Vec<String> {
+    let d = super::super::planner::cpu_decode_args();
+    match call.windows(3).position(|w| w[0] == d[0] && w[1] == d[1] && w[2] == "-i") {
+        Some(at) if call.iter().any(|a| a == "-progress") => [&call[..at], &call[at + 2..]].concat(),
+        _ => call.to_vec(),
+    }
+}
+
 fn fixtures() -> &'static Fixtures {
     static F: OnceLock<Fixtures> = OnceLock::new();
     F.get_or_init(|| {
@@ -156,6 +166,8 @@ fn open(base: &Path, ffmpeg: &str, ffprobe: &str, hooks: Option<Arc<dyn StoreHoo
         tune: Some(Box::new(|o| {
             o.backoff_initial_ms = 50;
             o.backoff_max_ms = 200;
+            // (these tests run their clips at once as set, on any machine)
+            o.read_host = Arc::new(super::cpu_gate::roomy_host);
         })),
         hooks,
         ..RuntimeOptions::new(fs::canonicalize(base.join("data")).unwrap(), fs::canonicalize(base.join("temp")).unwrap(), ffmpeg, ffprobe)
@@ -297,6 +309,9 @@ fn conversions_as_node_runs_them() {
             let read = |p: &str| fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default();
             let pools = super::super::planner::default_x265_pools(std::env::consts::OS, super::super::planner::usable_cpus(&read));
             let node_ran = crate::reference::subst(&theirs["ffmpegCalls"], &[("pools=<cpus>".into(), format!("pools={pools}"))]);
+            // (Node left the encode's decoder threads to ffmpeg: the same frames and bytes,
+            // planner::cpu_decode_args, so the runs are compared without them)
+            let ran = ran.iter().map(|c| without_cpu_decode_args(c)).collect::<Vec<_>>();
             assert_eq!(json!(ran), node_ran, "{mode} {network}: ffmpeg as Rust and as Node ran it");
         }
         for (n, name) in names.iter().enumerate() {
@@ -490,6 +505,129 @@ fn network_share_worker_retries_a_busy_clip_once_then_leaves_it_for_the_next_run
         assert!(leftovers(&base).is_empty());
         converter.service.shutdown();
         remove_base(&base);
+    }
+
+}
+
+// ---- a car's file with a zero-length frame -------------------------------------
+
+/// (pts, duration) of each video sample, in the track's time scale, and the scale
+fn sample_ticks(p: &Path) -> (u32, Vec<(i128, i64)>) {
+    let b = fs::read(p).unwrap();
+    let tree = super::super::mp4w::parse(&b).unwrap();
+    let (track, _) = super::super::mp4w::select_video_track(&tree).unwrap();
+    let ts = super::super::mp4w::track_timescale(&tree, track, |c, m| super::super::error::CError::new(c, m)).unwrap();
+    (ts, super::super::mp4w::build_sample_index(&tree, track).unwrap().iter().map(|s| (s.pts, s.duration)).collect())
+}
+
+/// The clip's frame 10 lasts no time (frame 11 starts at its time), as in the
+/// owner's RecentClips clip: it converts in place and to a separate folder,
+/// verified (Full), with one frame fewer and every other frame at its own time.
+#[test]
+fn a_clip_with_a_zero_length_frame_converts_with_every_frame_at_its_time() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265");
+        return;
+    }
+    let original = super::super::testutil::with_zero_length(&fs::read(&fixtures().clip).unwrap(), &[10]);
+    let (ts, all) = {
+        let p = fixtures().dir.join("zero-length.mp4");
+        fs::write(&p, &original).unwrap();
+        sample_ticks(&p)
+    };
+    assert_eq!(all.len(), 24);
+    assert_eq!((all[10].1, all[10].0), (0, all[11].0), "two frames at one time");
+    let kept: Vec<(i128, i64)> = all.iter().enumerate().filter(|(i, _)| *i != 10).map(|(_, s)| *s).collect();
+    for (mode, network) in [("separate", "direct"), ("replace", "direct"), ("replace", "staging")] {
+        let base = make_base(&format!("zero-length-{mode}-{network}"), 1);
+        let name = clip_name(0);
+        fs::write(base.join("footage").join(EVENT).join(&name), &original).unwrap();
+        let (names, before) = names_and_hashes(&base);
+        // (its own copy of the recording ffmpeg: the runs it asked for are this test's)
+        let ffmpeg = base.join("ffmpeg-one-frame-thread");
+        fs::write(&ffmpeg, FFMPEG_ONE_FRAME_THREAD).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+        let c = open(&base, ffmpeg.to_str().unwrap(), "ffprobe", None);
+        c.start().unwrap();
+        let mut cfg = config(&base, mode, network, 1);
+        cfg["lanes"] = json!([{ "device": "cpu", "concurrency": 1 }]);
+        cfg["verifyMode"] = json!("full");
+        let id = c.service.start(&cfg).unwrap();
+        let job = c.service.when_idle(&id).unwrap();
+        c.shutdown();
+        assert_recovered(&base, &job, mode, &names, &before);
+        let out = output_of(&base, mode, &name);
+        assert_eq!(sample_ticks(&out), (ts, kept.clone()), "{mode} {network}: 23 frames, each at its original time");
+        let o = Command::new("ffprobe").args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"]).arg(&out).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "23", "{mode} {network}: 23 frames decode");
+        // the encode left the zero-length frame out itself (no node, no zero-copy)
+        let ran = ffmpeg_calls(&ffmpeg, &base);
+        assert!(ran.iter().any(|c| c.windows(2).any(|w| w[0] == "-vf" && w[1] == "select=not(eq(n\\,10))")), "{ran:?}");
+        fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+/// The clip's picture 6 repeats picture 5's frame_num, as in the owner's
+/// RecentClips clip 2026-11-28_14-07-22-right_repeater.mp4, alone and with
+/// picture 5 lasting no time (the two at one time, as in the car's file):
+/// FFmpeg shows both pictures, so it converts in place and to a separate
+/// folder, verified (Full), every kept frame at its own time, every
+/// telemetry record kept (the zero-length frame's in the frame before it).
+#[test]
+fn a_clip_with_a_repeated_frame_num_converts_with_every_frame_at_its_time() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265");
+        return;
+    }
+    let repeated = super::super::testutil::with_repeated_frame_num(&fs::read(&fixtures().clip).unwrap(), &[6], true);
+    for (case, zero) in [("repeat", vec![]), ("repeat-and-zero-length", vec![5usize])] {
+        let original = super::super::testutil::with_zero_length(&repeated, &zero);
+        let frame_nums = super::super::testutil::frame_nums(&original);
+        assert_eq!(frame_nums[5], frame_nums[6], "{case}: a repeated frame_num");
+        let timeline = super::super::timeline::extract(&original).unwrap();
+        assert_eq!((timeline.undecodable.samples.clone(), timeline.undecodable.zero_length.clone()), (zero.clone(), zero.clone()), "{case}");
+        let (ts, all) = {
+            let p = fixtures().dir.join(format!("{case}.mp4"));
+            fs::write(&p, &original).unwrap();
+            sample_ticks(&p)
+        };
+        assert_eq!(all.len(), 24);
+        let kept: Vec<(i128, i64)> = all.iter().enumerate().filter(|(i, _)| !zero.contains(i)).map(|(_, s)| *s).collect();
+        for (mode, network) in [("separate", "direct"), ("replace", "direct")] {
+            let base = make_base(&format!("{case}-{mode}-{network}"), 1);
+            let name = clip_name(0);
+            fs::write(base.join("footage").join(EVENT).join(&name), &original).unwrap();
+            let (names, before) = names_and_hashes(&base);
+            let ffmpeg = base.join("ffmpeg-one-frame-thread");
+            fs::write(&ffmpeg, FFMPEG_ONE_FRAME_THREAD).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+            let c = open(&base, ffmpeg.to_str().unwrap(), "ffprobe", None);
+            c.start().unwrap();
+            let mut cfg = config(&base, mode, network, 1);
+            cfg["lanes"] = json!([{ "device": "cpu", "concurrency": 1 }]);
+            cfg["verifyMode"] = json!("full");
+            let id = c.service.start(&cfg).unwrap();
+            let job = c.service.when_idle(&id).unwrap();
+            c.shutdown();
+            assert_recovered(&base, &job, mode, &names, &before);
+            let out = output_of(&base, mode, &name);
+            assert_eq!(sample_ticks(&out), (ts, kept.clone()), "{case} {mode}: {} frames, each at its original time", kept.len());
+            let o = Command::new("ffprobe").args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"]).arg(&out).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), kept.len().to_string(), "{case} {mode}: every frame decodes");
+            let inspected = super::super::h265::inspect(&fs::read(&out).unwrap()).unwrap();
+            let records: usize = inspected.samples.iter().map(|s| s.telemetry_fingerprints.len()).sum();
+            assert_eq!(records, timeline.events.len(), "{case} {mode}: every telemetry record kept");
+            if !zero.is_empty() {
+                let fp = |k: usize| timeline.samples[k].sei_nals.iter().map(|r| r.fingerprint.clone()).collect::<Vec<_>>();
+                assert_eq!(inspected.samples[4].telemetry_fingerprints, [fp(4), fp(5)].concat(), "{case} {mode}: the zero-length frame's record in the frame before it");
+            }
+            let ran = ffmpeg_calls(&ffmpeg, &base);
+            let select = ran.iter().any(|c| c.windows(2).any(|w| w[0] == "-vf" && w[1] == "select=not(eq(n\\,5))"));
+            assert_eq!(select, !zero.is_empty(), "{case} {mode}: {ran:?}");
+            fs::remove_dir_all(&base).unwrap();
+        }
     }
 }
 
@@ -873,6 +1011,66 @@ fn a_job_changed_while_its_share_was_unreachable_is_not_recovered_behind_the_use
     assert_eq!(after.revision(), before.revision() + 1);
     c.shutdown();
     remove_base(&base);
+}
+
+/// A Pause and a Resume while the share is still away, its number at once changed before and after
+/// the Resume: the job is recovered once the share is back, and goes on without another Resume.
+#[test]
+fn a_job_paused_and_resumed_while_its_share_was_unreachable_is_recovered_and_goes_on() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("crash-unreachable-resumed", 1);
+    let (names, before) = names_and_hashes(&base);
+    crash(&base, "backup-renamed", "replace", "direct", 1, false);
+    let share = base.join("footage/TeslaCam");
+    let away = base.join("footage/TeslaCam.away");
+    fs::rename(&share, &away).unwrap();
+    fs::write(&share, b"not a folder").unwrap();
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    c.start().unwrap();
+    let id = c.store.list().unwrap()[0].id().to_string();
+    c.service.pause(&id).unwrap();
+    c.service.set_concurrency(&id, &json!(2)).unwrap();
+    // (long enough for the try begun at the start to look at the job again)
+    std::thread::sleep(std::time::Duration::from_millis(1_000));
+    c.service.resume(&id).unwrap();
+    c.service.set_concurrency(&id, &json!(3)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1_000));
+    assert_ne!(c.service.get(&id).unwrap()["state"], "completed");
+    fs::remove_file(&share).unwrap();
+    fs::rename(&away, &share).unwrap();
+    assert!(until(|| c.service.get(&id).unwrap()["state"] == "completed", 120_000), "it goes on once the share is back: {}", c.service.get(&id).unwrap());
+    let job = c.service.when_idle(&id).unwrap();
+    c.shutdown();
+    assert_recovered(&base, &job, "replace", &names, &before);
+    fs::remove_dir_all(&base).unwrap();
+}
+
+/// A job asked to pause whose interrupted replacement is still to be finished: one Resume is enough.
+#[test]
+fn one_resume_finishes_an_interrupted_replacement_that_was_asked_to_pause() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("crash-replacing-paused", 2);
+    let (names, before) = names_and_hashes(&base);
+    crash(&base, "backup-renamed", "replace", "direct", 1, false);
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    let id = c.store.list().unwrap()[0].id().to_string();
+    // (as the restart leaves it when finishing the swap fails: paused, not running)
+    let tools = c.service.0.o.tools.clone();
+    let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    c.store.recover(&id, &mut |m| tools.inspect_recovery(m, &signal), true).unwrap();
+    assert_eq!(c.service.pause(&id).unwrap()["state"], "paused");
+    c.service.resume(&id).unwrap();
+    assert!(until(|| c.service.get(&id).unwrap()["state"] == "completed", 120_000), "one Resume is enough: {}", c.service.get(&id).unwrap());
+    let job = c.service.when_idle(&id).unwrap();
+    c.shutdown();
+    assert_recovered(&base, &job, "replace", &names, &before);
+    fs::remove_dir_all(&base).unwrap();
 }
 
 fn holding_probe(base: &Path) -> String {
@@ -1268,6 +1466,34 @@ fn a_paused_job_stays_paused_through_a_restart_and_resume_finishes_it() {
     remove_base(&base2);
 }
 
+/// Automatic conversion resumes a job left paused at its first tick, while the start's recovery of
+/// that job has not ended: it runs, and does not stand at "waiting" with nothing running it.
+#[test]
+fn a_paused_job_resumed_before_its_recovery_at_the_start_ended_runs() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("resumed-early", 4);
+    let probe = holding_probe(&base);
+    let c = open(&base, "ffmpeg", &probe, None);
+    c.start().unwrap();
+    let id = c.service.start(&config(&base, "replace", "direct", 1)).unwrap();
+    assert!(until(|| base.join("reached").exists(), 60_000));
+    c.service.pause(&id).unwrap();
+    fs::write(base.join("released"), b"").unwrap();
+    assert!(until(|| c.service.get(&id).unwrap()["state"] == "paused", 60_000), "paused");
+    c.shutdown();
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    // (as Converter::start does it, the resume in between)
+    c.service.recover(&id, true).unwrap();
+    c.service.resume(&id).unwrap();
+    c.service.continue_recovery(&id, false).unwrap();
+    assert!(until(|| c.service.get(&id).unwrap()["state"] == "completed", 120_000), "it stands at {}", c.service.get(&id).unwrap()["state"]);
+    c.shutdown();
+    fs::remove_dir_all(&base).unwrap();
+}
+
 // ---- leftover BACKUP- names after a discarded job ------------------------------
 
 /// A Recycle Bin that keeps what it is given in `<base>/bin` (the real one is footage/bin.rs).
@@ -1307,6 +1533,8 @@ fn archive_then_replace_again(point: &str, no_links: bool, bin: bool) -> (PathBu
         tune: Some(Box::new(|o| {
             o.backoff_initial_ms = 50;
             o.backoff_max_ms = 200;
+            // (these tests run their clips at once as set, on any machine)
+            o.read_host = Arc::new(super::cpu_gate::roomy_host);
         })),
         originals_bin: if bin { Some(Arc::new(SinkBin(base.join("bin")))) } else { None },
         ..RuntimeOptions::new(fs::canonicalize(base.join("data")).unwrap(), fs::canonicalize(base.join("temp")).unwrap(), "ffmpeg", "ffprobe")
@@ -1554,7 +1782,7 @@ fn safety49_restart_checks_a_clip_after_its_snapshot_record_was_cleared() {
         } else {
             let m = c.store.load(m.id()).unwrap().unwrap();
             assert_eq!(m.get("recovery").unwrap()["action"], "manual-intervention");
-            assert_eq!(m.items[0].str("state"), Some("processing"));
+            assert_eq!(m.items[0].str("state").as_deref(), Some("processing"));
             let current = c.service.get(m.id()).unwrap();
             assert_eq!(super::super::ipc::sanitize_snapshot(&current).unwrap()["recoveryFiles"]["relativePath"], rel);
             let mut second = m.items[0].value().clone();
@@ -1653,4 +1881,210 @@ fn remove_base(base: &std::path::Path) {
         }
     }
     fs::remove_dir_all(base).unwrap();
+}
+
+// ---- an encode killed for lack of memory ------------------------------------------
+
+fn open_tuned(base: &Path, ffmpeg: &str, tune: impl FnOnce(&mut super::Options) + 'static) -> Converter {
+    Converter::open(RuntimeOptions {
+        tune: Some(Box::new(move |o| {
+            o.backoff_initial_ms = 50;
+            o.backoff_max_ms = 200;
+            o.read_host = Arc::new(super::cpu_gate::roomy_host);
+            tune(o);
+        })),
+        ..RuntimeOptions::new(fs::canonicalize(base.join("data")).unwrap(), fs::canonicalize(base.join("temp")).unwrap(), ffmpeg, "ffprobe")
+    })
+    .unwrap()
+}
+
+/// A fake kernel OOM-kill counter: the number in `file` (0 while it is missing).
+fn counter(file: PathBuf) -> Arc<dyn Fn() -> Option<u64> + Send + Sync> {
+    Arc::new(move || Some(fs::read_to_string(&file).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)))
+}
+
+/// An ffmpeg whose encodes (not its checks) first add a line to "encodes", then, while `kills`
+/// is above 0, count one down, raise the OOM-kill counter by `raise` and SIGKILL themselves,
+/// as Linux's OOM killer ends a process. While a file "slow" is there, an encode first waits 2 s.
+fn killing_ffmpeg(base: &Path, kills: usize, raise: usize) -> String {
+    let b = base.to_string_lossy();
+    fs::write(base.join("kills"), format!("{kills}\n")).unwrap();
+    fs::write(base.join("oom_kill"), "0\n").unwrap();
+    wrapper(
+        base,
+        "ffmpeg",
+        &format!(
+            "case \"$*\" in *\"-f null\"*) ;; *-progress*) echo run >> \"{b}/encodes\"; [ -f \"{b}/slow\" ] && sleep 2; k=$(cat \"{b}/kills\"); if [ \"$k\" -gt 0 ]; then echo $((k - 1)) > \"{b}/kills\"; echo $(( $(cat \"{b}/oom_kill\") + {raise} )) > \"{b}/oom_kill\"; kill -9 $$; fi;; esac"
+        ),
+    )
+}
+
+fn encodes(base: &Path) -> usize {
+    fs::read_to_string(base.join("encodes")).map(|s| s.lines().count()).unwrap_or(0)
+}
+
+/// The owner's report: a clip Linux killed for lack of memory showed as "cancelled" and was
+/// never tried again. Now it is encoded again (with the same encoder, not as a new attempt)
+/// and converts; a replace keeps its backup rules (nothing is left behind).
+#[test]
+fn an_encode_killed_for_lack_of_memory_is_encoded_again_and_converts() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("oom-once", 2);
+    let (names, before) = names_and_hashes(&base);
+    let ffmpeg = killing_ffmpeg(&base, 1, 1);
+    let file = base.join("oom_kill");
+    let c = open_tuned(&base, &ffmpeg, move |o| o.oom_kills = counter(file));
+    c.start().unwrap();
+    let id = c.service.start(&config(&base, "replace", "direct", 1)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let job = c.service.when_idle(&id).unwrap();
+    assert_recovered(&base, &job, "replace", &names, &before);
+    for item in job["items"].as_array().unwrap() {
+        assert_eq!(item["attempts"], 1, "an encode killed for lack of memory is not an attempt: {item}");
+        assert!(item.get("failure").map_or(true, Value::is_null), "{item}");
+    }
+    assert_eq!(encodes(&base), 3, "two clips, one encoded again");
+    // fewer x265 encodes at once from now on (one ran when it was killed: still one)
+    let limits = c.service.cpu_limits();
+    assert_eq!(limits["h265"]["reason"], "after-out-of-memory", "{limits}");
+    assert_eq!(limits["h265"]["atOnce"], 1, "{limits}");
+    c.shutdown();
+    fs::remove_dir_all(&base).unwrap();
+}
+
+/// Killed for lack of memory every time: after OOM_RETRIES more tries the clip fails with
+/// out-of-memory (never cancelled), retryable, its original untouched; Retry failed runs it again.
+/// A SIGKILL the counters did not count is encoder-killed, not cancelled either.
+#[test]
+fn a_clip_that_keeps_running_out_of_memory_fails_with_out_of_memory_not_cancelled() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    for (tag, raise, code) in [("oom-always", 1, "out-of-memory"), ("killed", 0, "encoder-killed")] {
+        let base = make_base(tag, 1);
+        let (names, before) = names_and_hashes(&base);
+        let ffmpeg = killing_ffmpeg(&base, 100, raise);
+        let file = base.join("oom_kill");
+        let c = open_tuned(&base, &ffmpeg, move |o| o.oom_kills = counter(file));
+        c.start().unwrap();
+        let id = c.service.start(&config(&base, "replace", "direct", 1)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let job = c.service.when_idle(&id).unwrap();
+        let item = &job["items"][0];
+        assert_eq!(item["state"], "failed", "{tag}: {item}");
+        assert_eq!(item["resultCode"], code, "{tag}: {item}");
+        assert_eq!(item["failure"], json!({ "code": code, "retryable": true }), "{tag}");
+        assert_eq!(item["attempts"], 1, "{tag}");
+        assert_eq!(encodes(&base), 1 + super::cpu_gate::OOM_RETRIES as usize, "{tag}: encoded again {} times", super::cpu_gate::OOM_RETRIES);
+        assert_eq!(sha(&base.join("footage").join(EVENT).join(&names[0])), before[0], "{tag}: the original is untouched");
+        assert_eq!(leftovers(&base), Vec::<String>::new(), "{tag}: nothing left behind");
+        // memory again: Retry failed converts it
+        fs::write(base.join("kills"), "0\n").unwrap();
+        c.service.retry_failed(&id).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let job = c.service.when_idle(&id).unwrap();
+        assert_eq!(job["items"][0]["state"], "completed", "{tag}: {}", job["items"][0]);
+        c.shutdown();
+        fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+/// Review (a test that failed 1 run in 23 under load): a Retry failed sent just as the run
+/// ended relaunched the job's runtime while the ending run was taking it out of the service's
+/// map, so the job ran where no command (Pause, Cancel, whenIdle) reached it. The end of a run
+/// now leaves the map with the commands' lock held: the Retry waits for it and runs the job
+/// on a runtime the map holds.
+#[test]
+fn a_retry_failed_as_the_run_ends_runs_where_the_commands_reach_it() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("retry-as-it-ends", 1);
+    let ffmpeg = killing_ffmpeg(&base, 100, 1);
+    let file = base.join("oom_kill");
+    let (at_end, ended) = std::sync::mpsc::channel::<()>();
+    let (sent_tx, sent) = std::sync::mpsc::channel::<()>();
+    let hook = std::sync::Mutex::new(Some((at_end, sent)));
+    let c = open_tuned(&base, &ffmpeg, move |o| {
+        o.oom_kills = counter(file);
+        // the first run's end, the runtime about to leave the map: the Retry failed is sent
+        // now, and the end goes on once it was answered (or after 3 s, if it waits for this)
+        o.before_forget = Some(Arc::new(move || {
+            if let Some((tx, sent)) = hook.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = sent.recv_timeout(std::time::Duration::from_secs(3));
+            }
+        }));
+    });
+    c.start().unwrap();
+    let id = c.service.start(&config(&base, "replace", "direct", 1)).unwrap();
+    ended.recv_timeout(std::time::Duration::from_secs(120)).expect("the run ended");
+    fs::write(base.join("kills"), "0\n").unwrap();
+    // (the run again lasts past the checks below)
+    fs::write(base.join("slow"), "").unwrap();
+    c.service.retry_failed(&id).unwrap();
+    let _ = sent_tx.send(());
+    // (the ending run's last step is done by now)
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let live = c.service.live_jobs();
+    assert!(live.iter().any(|j| j["id"] == json!(id)), "the relaunched job is in the service's map: {live:?}");
+    let job = c.service.when_idle(&id).unwrap();
+    assert_eq!(job["items"][0]["state"], "completed", "{}", job["items"][0]);
+    c.shutdown();
+    fs::remove_dir_all(&base).unwrap();
+}
+
+/// Two cars' automatic jobs stopped by a restart: both carry on at once, the second does not wait
+/// for the first to end.
+#[test]
+fn after_a_restart_every_interrupted_job_carries_on_at_once() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("two-cars", 1);
+    let event = EVENT.trim_start_matches("TeslaCam/");
+    let second = base.join("second/TeslaCam");
+    fs::create_dir_all(second.join(event)).unwrap();
+    fs::copy(&fixtures().clip, second.join(event).join(clip_name(0))).unwrap();
+    fs::create_dir_all(base.join("out2")).unwrap();
+    let released = base.join("released");
+    let ffmpeg = wrapper(&base, "ffmpeg", &format!("case \"$*\" in *-progress*) while [ ! -f \"{}\" ]; do sleep 0.05; done;; esac", released.to_string_lossy()));
+    let auto = |root: &Path, out: &Path, device: &str| {
+        let mut c = config(&base, "separate", "direct", 1);
+        c["sourceRoot"] = json!(fs::canonicalize(root).unwrap());
+        c["destinationRoot"] = json!(fs::canonicalize(out).unwrap());
+        c["autoConvert"] = json!(true);
+        c["lanes"] = json!([{ "device": device, "concurrency": 1 }]);
+        c
+    };
+    let c = open(&base, &ffmpeg, "ffprobe", None);
+    c.start().unwrap();
+    let configs = [
+        auto(&base.join("footage/TeslaCam"), &base.join("out"), "pci:0000:08:00.0"),
+        auto(&second, &base.join("out2"), "pci:0000:09:00.0"),
+    ];
+    let ids = configs.each_ref().map(|cfg| c.service.start(cfg).unwrap());
+    let encoding = |c: &Converter| ids.iter().all(|id| c.service.get(id).unwrap()["state"] == "encoding");
+    assert!(until(|| encoding(&c), 60_000), "both encode");
+    c.shutdown();
+    // Both vehicles are still enrolled. Recovery must park a job whose
+    // source is missing from the saved automatic conversion settings.
+    let folder = base.join("data/converter-auto");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("settings.json"), json!({"enabled": true, "configs": configs}).to_string()).unwrap();
+    let c = open(&base, &ffmpeg, "ffprobe", None);
+    c.start().unwrap();
+    assert!(until(|| encoding(&c), 60_000), "both encode again: {:?}", ids.iter().map(|id| c.service.get(id).unwrap()["state"].clone()).collect::<Vec<_>>());
+    fs::write(&released, b"").unwrap();
+    for id in &ids {
+        assert_eq!(c.service.when_idle(id).unwrap()["state"], "completed");
+    }
+    c.shutdown();
+    fs::remove_dir_all(&base).unwrap();
 }

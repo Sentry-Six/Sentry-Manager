@@ -17,6 +17,7 @@ pub mod can;
 pub mod converter;
 pub mod converter_preview;
 pub mod footage;
+pub mod mqtt;
 pub mod nodes;
 pub mod ops;
 pub mod routes;
@@ -63,6 +64,7 @@ pub struct Server {
     converter: OnceLock<Result<Arc<converter::Conv>, String>>,
     arrival: OnceLock<Arc<crate::arrival::Area>>,
     nodes: OnceLock<Arc<crate::nodes::routes::NodesApi>>,
+    mqtt: OnceLock<Arc<crate::mqtt::Mqtt>>,
     planner: OnceLock<crate::converter::planner::Planner<crate::converter::process::BoundedRunner>>,
 }
 
@@ -97,6 +99,9 @@ impl Server {
     }
     pub fn can(&self) -> Option<&Arc<crate::can::routes::Can>> {
         self.can.get()
+    }
+    pub fn mqtt(&self) -> Option<&Arc<crate::mqtt::Mqtt>> {
+        self.mqtt.get()
     }
 }
 
@@ -212,6 +217,7 @@ pub fn build(state: Arc<AppState>, r: &mut Router) -> Arc<Server> {
         converter: OnceLock::new(),
         arrival: OnceLock::new(),
         nodes: OnceLock::new(),
+        mqtt: OnceLock::new(),
         planner: OnceLock::new(),
     });
     // footage first: every other area reads its vehicles and scans
@@ -223,9 +229,18 @@ pub fn build(state: Arc<AppState>, r: &mut Router) -> Arc<Server> {
     // (before the converter: its hook records the original's checksum before a replace)
     let _ = srv.arrival.set(arrival::make(&srv));
     let _ = srv.nodes.set(nodes::make(&srv));
+    let _ = srv.mqtt.set(mqtt::make(&srv));
     hooks(&srv);
     register(&srv, r);
     srv
+}
+
+/// Two vehicles on one share under two names of its server: what one protects shows in both at once.
+fn find_same_servers(app: &App) {
+    for id in app.vehicles.find_same_servers() {
+        app.rebuild(&id, None);
+        app.core.announce("inventory");
+    }
 }
 
 /// Start the areas' background work: shares and scans, policies, the viewer's passes, ops' checks.
@@ -234,6 +249,9 @@ pub fn start(srv: &Arc<Server>) {
     crate::footage::routes::wire(&app);
     app.vehicles.bootstrap_from_env();
     app.vehicles.start_all();
+    // (names are looked up behind the start, never in its way)
+    let a = app.clone();
+    srv.rt.spawn_blocking(move || find_same_servers(&a));
     // a light rescan of every healthy share every SCAN_INTERVAL_MINUTES (inventory.js: every sixth looks at every file)
     let minutes = srv.state.config.scan_interval_minutes;
     let minutes = if minutes.is_finite() && minutes > 0.0 { minutes } else { 15.0 };
@@ -251,6 +269,8 @@ pub fn start(srv: &Arc<Server>) {
                         a.scan(&v.id, true);
                     }
                 }
+                // (names that gave no address yet, and vehicles added since)
+                find_same_servers(&a);
             })
             .await;
         }
@@ -305,6 +325,10 @@ pub fn start(srv: &Arc<Server>) {
     converter::spawn(srv);
     if let Some(a) = srv.arrival() {
         a.start();
+    }
+    // Home Assistant, once the areas it reads are up
+    if let Some(m) = srv.mqtt() {
+        mqtt::start(srv, m);
     }
     // index.js onScanned: after each finished scan, Sentry USB's status read again, then the
     // arrival checksums kicked
@@ -391,6 +415,9 @@ fn hooks(srv: &Arc<Server>) {
         if let Some(a) = s.arrival() {
             a.arrival.stop();
         }
+        if let Some(m) = s.mqtt() {
+            let _ = m.halt();
+        }
         if let Some(n) = s.nodes() {
             n.close();
         }
@@ -407,6 +434,17 @@ fn register(srv: &Arc<Server>, r: &mut Router) {
         let s = srv.clone();
         r.add(method, p, Access::SignedIn, move |c: &mut Ctx| answer(&s, area, c));
     }
+    // Home Assistant (MQTT): admins only (accounts.rs VIEWER_HIDDEN, and a viewer never PUTs)
+    let s = srv.clone();
+    r.add(Method::GET, "/api/mqtt", Access::SignedIn, move |_c: &mut Ctx| match s.mqtt() {
+        Some(m) => mqtt::get(&s, m),
+        None => Err(HttpError::new(503, "Home Assistant is starting.")),
+    });
+    let s = srv.clone();
+    r.add(Method::PUT, "/api/mqtt", Access::SignedIn, move |c: &mut Ctx| match s.mqtt() {
+        Some(m) => mqtt::put(&s, m, c),
+        None => Err(HttpError::new(503, "Home Assistant is starting.")),
+    });
     // index.js answers these by hand, after the sign-in and CSRF checks
     let s = srv.clone();
     r.api_raw("/api/media", move |a: ApiRaw| {
@@ -424,7 +462,11 @@ fn register(srv: &Arc<Server>, r: &mut Router) {
             if c.method != Method::HEAD {
                 c.method = Method::GET;
             }
-            tokio::task::spawn_blocking(move || viewer::scrub(&s, &c)).await.unwrap_or_else(|_| internal())
+            // (this is dropped when the browser closes the request, as it does for a clip the
+            // pointer passed: its grid is then not made in front of the one it stopped at)
+            let gone = crate::viewer::scrub::Gone::default();
+            let _here = gone.held();
+            tokio::task::spawn_blocking(move || crate::viewer::scrub::asked_by(gone, || viewer::scrub(&s, &c))).await.unwrap_or_else(|_| internal())
         })
     });
     let s = srv.clone();

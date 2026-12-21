@@ -1113,7 +1113,9 @@ Done (`src/core/`, see its README for how an area plugs in): config/env
 migrations and queries and catalog.js's tables (opened in place of Node's:
 users, sessions, settings, jobs, bin items, notifications, stars carry over
 both ways; a Node password hash verifies, checked against auth.js);
-accounts, sessions and both cookie names, setup code, sign-in throttle and
+accounts, sessions and both cookie names (each with letters of this server's
+own since, so two servers at one address do not sign each other out; the
+names without them still sign in), setup code, sign-in throttle and
 the two-at-once limiter, the confirm window, roles and `viewerMay`, TOTP
 and recovery codes, pending sign-ins; access.js bans and rules;
 clientAddress.js with TRUST_PROXY/TRUSTED_PROXIES; the CSRF header and
@@ -1176,6 +1178,24 @@ Accepted by the owner (2026-11-22, who asked for `maxParallel`):
   files now, but its frozen answer is the `404 off` one, which is
   unchanged.)
 
+Asked for by the owner (2026-12-05), the app renamed Sentry Manager and its
+main interface pack Sentry:
+
+- the frozen answers that carry the name were updated to the new one, not
+  listed as differences: download file names (`sentry-manager-*.log`,
+  `-ca.crt`, `-stats-*.csv`, `-support-*.zip`, `-interface.zip`) and
+  `/api/ui-packs` (`"active": "sentry"`, the pack `"id": "sentry"`,
+  `"name": "Sentry"`, and each pack's new `bytes`), the Stream Deck
+  plugin's file name (`Sentry_Manager_CAN_Stats.streamDeckPlugin`), the
+  two-step sign-in's `otpauth://` label and issuer (`Sentry Manager`; an
+  authenticator set up before keeps its old label, and its codes still
+  work), and the app's own process in `/api/stats` (`sentry-manager`; the
+  recorded stats scenarios are read with the new name). A choice of `sentry-six` saved before the rename, or
+  set as `DEFAULT_UI`, is read as `sentry`. Names other devices or files
+  depend on stay: the `X-Requested-With: sentry-six-manager` header, node
+  pairing proofs, image labels, the converter's file markers and the Stream
+  Deck plugin's UUID.
+
 Accepted by the owner (2026-11-18), after the run on the real archive
 (1,236 of 1,247 answers the same; these are the only differences left):
 
@@ -1194,6 +1214,11 @@ Accepted by the owner (2026-11-18), after the run on the real archive
   (`catalog_files`) and the codecs (`clip_codecs`) in batches of 1,000 as it
   goes, this server writes the files when the scan finishes and the codecs
   when they have all been read (`src/app.rs`, catalog.rs).
+
+- ops: `POST /api/snapshots` on a day that has a copy already. Node writes
+  it over the day's own; this server keeps it beside that one as
+  `manager-YYYY-MM-DD-HHMMSS.db` (so a copy made after a mistake never
+  replaces the one from before it), and the list can hold two of one day.
 
 Proposed (2026-11-18), needs the owner's OK:
 

@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const model = () => import('../examples/ui-packs/sentry-six/web/s6/bin.js');
+const model = () => import('../examples/ui-packs/sentry/web/s6/bin.js');
 
 test('held recordings never show a permanent deletion date', async () => {
   const { expiresIn } = await model();
@@ -29,7 +29,7 @@ test('footage and bin screens account for expiry in every interface', () => {
   const path = require('node:path');
   const root = path.join(__dirname, '..');
   const pages = ['web/app.js'];
-  for (const [pack,folder] of Object.entries({aurora:'aurora',daylight:'dl',flux:'flux',horizon:'hz','sentry-six':'s6'})) {
+  for (const [pack,folder] of Object.entries({aurora:'aurora',daylight:'dl',flux:'flux',horizon:'hz','sentry':'s6'})) {
     for (const name of ['bin','footage']) pages.push(`examples/ui-packs/${pack}/web/${folder}/pages/${name}.js`);
   }
   for (const page of pages) {

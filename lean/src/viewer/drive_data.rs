@@ -967,7 +967,8 @@ impl DriveData {
 
     fn load_cache(&self, vid: &str) {
         let mut cars = self.cars.lock().unwrap();
-        let s = cars.entry(vid.to_string()).or_default();
+        // (a car forgotten since its check began is not made again)
+        let Some(s) = cars.get_mut(vid) else { return };
         if s.loaded {
             return;
         }
@@ -1030,7 +1031,8 @@ impl DriveData {
         self.load_cache(vid);
         let f = self.locate(vid);
         let mut cars = self.cars.lock().unwrap();
-        let s = cars.get_mut(vid).unwrap();
+        // (the car may be removed while its share was looked at)
+        let Some(s) = cars.get_mut(vid) else { return };
         s.present = f.clone();
         let Some(f) = f else { return };
         let stamp = Self::stamp(&f);

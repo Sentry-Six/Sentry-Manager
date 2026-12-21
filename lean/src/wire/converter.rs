@@ -138,6 +138,9 @@ impl ConverterCtx for CoreConverter {
         let guard = crate::viewer::studio::Guard { roots, deny };
         guard.resolve_with(path, must_exist).map(|p| p.to_string_lossy().into_owned())
     }
+    fn source_read_only(&self, source_root: &str) -> bool {
+        self.srv.upgrade().is_some_and(|s| source_read_only(&s, source_root))
+    }
     fn clip_converted(&self, output_path: &str) {
         // our in-place output is never hashed as an arrival (arrivalChecksums.converted); the
         // viewer's previews and filmstrips of that clip are made again when asked
@@ -232,6 +235,87 @@ fn vehicle_of(srv: &Server, src: &str) -> Option<crate::footage::vehicles::Vehic
     try_vehicle_of(srv, src).ok().flatten()
 }
 
+/// Whether the originals in a vehicle's folder cannot be replaced: its share answers, its write
+/// check was refused (a full disk is not that), and so are its clip folders now.
+fn source_read_only(srv: &Server, src: &str) -> bool {
+    let Some(share) = vehicle_of(srv, src).and_then(|v| srv.app().vehicles.share(&v.id)) else { return false };
+    let st = share.state();
+    st.healthy && st.writable == Some(false) && !st.full && clip_folders_refuse(std::path::Path::new(src))
+}
+
+/// Every clip folder of a source folder (or the folder itself, without any) refuses a write.
+/// Only they count: a share's top folder is often read-only while the clips below it are not.
+fn clip_folders_refuse(src: &std::path::Path) -> bool {
+    let base = crate::footage::vehicles::find_clip_root(src).unwrap_or_else(|| src.to_path_buf());
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && crate::converter::scanner::canonical_group(&e.file_name().to_string_lossy()).is_some())
+        .map(|e| e.path())
+        .collect();
+    if dirs.is_empty() {
+        dirs.push(src.to_path_buf());
+    }
+    dirs.iter().all(|d| crate::converter::staging::refuses_a_write_test(d))
+}
+
+/// The clip folder each vehicle had when last looked at: { <id>: { key, folder } }
+const FOLDERS_KEY: &str = "converterFolders";
+
+/// Hand on the folder of each vehicle that moved since it was last looked at, so its encoding
+/// settings (kept by folder) go with it. A vehicle whose new folder cannot be read yet, or has
+/// no clips yet, is looked at again later.
+fn follow_moved_folders(srv: &Server, go: &dyn Fn(&str, &str) -> bool) {
+    let vehicles = &srv.app().vehicles;
+    let (Ok(list), Ok(had)) = (vehicles.try_list(), srv.state.db.get(FOLDERS_KEY)) else { return };
+    let had = had.filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let now: Vec<FolderNow> = list
+        .iter()
+        .map(|v| {
+            let key = v.source_key();
+            let folder = if had[&v.id]["key"] == key.as_str() || !vehicles.share(&v.id).is_some_and(|s| s.is_healthy()) {
+                None
+            } else {
+                crate::footage::vehicles::find_clip_root(&v.root).and_then(|p| std::fs::canonicalize(p).ok()).map(|p| p.to_string_lossy().into_owned())
+            };
+            FolderNow { id: v.id.clone(), key, root: v.root.clone(), folder }
+        })
+        .collect();
+    let next = moved_folders(&had, &now, go);
+    if next != had {
+        // (not kept: looked at again, and a move made already finds nothing left to move)
+        let _ = srv.state.db.set(FOLDERS_KEY, &next);
+    }
+}
+
+struct FolderNow {
+    id: String,
+    key: String,
+    root: PathBuf,
+    /// its clip folder; None: the same source as before, or not known yet
+    folder: Option<String>,
+}
+
+/// The folders to remember, each moved one handed on to `go` (false: kept as it was, for later).
+fn moved_folders(had: &Value, now: &[FolderNow], go: &dyn Fn(&str, &str) -> bool) -> Value {
+    let mut next = Map::new();
+    for v in now {
+        let was = &had[&v.id];
+        let Some(folder) = &v.folder else {
+            if was.is_object() {
+                next.insert(v.id.clone(), was.clone());
+            }
+            continue;
+        };
+        // (a folder another vehicle uses now keeps its settings for that one)
+        let old = was["folder"].as_str().filter(|o| o != folder && !now.iter().any(|x| x.id != v.id && std::path::Path::new(o).starts_with(&x.root)));
+        let done = old.is_none_or(|o| go(o, folder));
+        next.insert(v.id.clone(), if done { json!({ "key": v.key, "folder": folder }) } else { was.clone() });
+    }
+    Value::Object(next)
+}
+
 /// index.js slimJob: a job as kept, its counts without its clip list
 fn slim(s: &Value) -> Value {
     let Some(m) = s.as_object() else { return s.clone() };
@@ -246,7 +330,7 @@ fn slim(s: &Value) -> Value {
 }
 
 /// slim(snap.to_value()), the clips not copied
-fn slim_snap(snap: &crate::converter::service::Snap) -> Value {
+pub fn slim_snap(snap: &crate::converter::service::Snap) -> Value {
     let mut out = snap.head().clone();
     out.insert("items".into(), json!([]));
     if !snap.is_empty() {
@@ -270,7 +354,8 @@ fn slim_counts(out: &mut Map<String, Value>, counts: ClipCounts) {
 /// for a live snapshot (not a job listed at the start), its Activity line (mirrorConverterJob).
 /// A live snapshot is handed slimmed: what each of these reads of it is the same (slim keeps
 /// the counts of the clips).
-fn on_snapshot(srv: &Server, conv: &Conv, s: &Value, live: bool) {
+/// `clips`: the job's clips as kept (a live snapshot's).
+fn on_snapshot(srv: &Server, conv: &Conv, s: &Value, live: bool, clips: Option<&crate::converter::service::Snap>) {
     let Some(id) = s["id"].as_str() else { return };
     let src = s["config"]["sourceRoot"].as_str().unwrap_or("");
     // (looked up before the job's lock is taken: it may wait on a share for a moment)
@@ -307,7 +392,10 @@ fn on_snapshot(srv: &Server, conv: &Conv, s: &Value, live: bool) {
         });
     }
     if live {
-        mirror(srv, s, id, st, src, v.as_ref());
+        mirror(srv, conv, s, id, st, src, v.as_ref(), clips);
+        conv.snaps.lock().unwrap().insert(id.to_string(), slim(s));
+    } else {
+        conv.snaps.lock().unwrap().entry(id.to_string()).or_insert_with(|| slim(s));
     }
     conv.snaps.lock().unwrap().insert(id.to_string(), slim(s));
 }
@@ -366,7 +454,7 @@ pub fn settle(srv: &Server, conv: &Conv) -> usize {
                     // (its snapshot came since the vehicle was looked up: settled on a later call)
                     continue;
                 }
-                mirror(srv, &s, id, &st, &src, v.as_ref());
+                mirror(srv, conv, &s, id, &st, &src, v.as_ref(), None);
             }
             None => {
                 let detail = format!("{}the converter no longer has this job", row.detail.as_deref().filter(|d| !d.is_empty()).map(|d| format!("{d} · ")).unwrap_or_default());
@@ -430,13 +518,165 @@ fn run_summary_activity_keeps_folder_waits_and_originals_distinct() {
     assert_eq!(activity_result(&older, &result, None), json!({"energy":energy}));
 }
 
+/// The clips an automatic conversion could not convert yet, per vehicle: { vehicle id: [clip] }.
+const FAILED_CLIPS: &str = "conversion-failed-clips";
+
+/// A vehicle's one warning of the clips its automatic conversion could not convert.
+fn auto_failed_key(vehicle: &str) -> String {
+    format!("conversion-failed:auto:{vehicle}")
+}
+
+/// Each clip a job ended with, and whether it failed (None: neither converted, skipped nor failed).
+fn ended_clip(rel: Option<String>, tally: crate::converter::jobstore::Tally) -> Option<(String, bool)> {
+    use crate::converter::jobstore::Tally;
+    match tally {
+        Tally::Failed => Some((rel?, true)),
+        Tally::Converted | Tally::Skipped => Some((rel?, false)),
+        Tally::Other => None,
+    }
+}
+
+/// The clips still not converted after a job: those of the jobs before (`had`) it did not convert
+/// or skip, and its own failed ones.
+fn still_failed(had: Vec<String>, ended: Vec<(String, bool)>) -> Vec<String> {
+    let seen: std::collections::HashSet<&str> = ended.iter().map(|(rel, _)| rel.as_str()).collect();
+    let mut left: Vec<String> = had.into_iter().filter(|rel| !seen.contains(rel.as_str())).collect();
+    left.extend(ended.iter().filter(|(_, failed)| *failed).map(|(rel, _)| rel.clone()));
+    left.truncate(2000);
+    left
+}
+
+/// Keeps which clips of a vehicle its automatic jobs left unconverted, with those of one that
+/// ended. Answers how many are left, and whether the open warning is over: a warning whose clips
+/// are not known stays.
+fn keep_failures(db: &crate::core::db::Db, vehicle: &str, ended: Vec<(String, bool)>) -> Result<(usize, bool), String> {
+    // (two jobs of one vehicle may end at once: an automatic one and a Retry failed)
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+    let open = crate::ops::store::open_level(&db.conn(), &auto_failed_key(vehicle)).map_err(|e| e.to_string())?.is_some();
+    let mut all = db.get(FAILED_CLIPS).map_err(|e| e.to_string())?.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    // (one the owner dismissed is done with: the next warning is about the clips from then on)
+    let had: Vec<String> = all.get(vehicle).filter(|_| open).and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect();
+    let known = !had.is_empty();
+    let left = still_failed(had, ended);
+    let next = (!left.is_empty()).then(|| json!(left));
+    if all.get(vehicle) != next.as_ref() {
+        match next {
+            Some(l) => all.insert(vehicle.to_string(), l),
+            None => all.shift_remove(vehicle),
+        };
+        db.set(FAILED_CLIPS, &Value::Object(all)).map_err(|e| e.to_string())?;
+    }
+    Ok((left.len(), known && left.is_empty()))
+}
+
+fn failed_note(vehicle: Option<String>, clips: u64, key: String) -> NewNotification {
+    NewNotification {
+        kind: "conversion".into(),
+        level: Some("warning".into()),
+        vehicle_id: vehicle,
+        title: format!("{clips} clip(s) could not be converted"),
+        message: Some("The originals were kept. Open the Encoder tab for details and Retry failed.".into()),
+        dedupe_key: Some(key),
+    }
+}
+
+/// The pauses told already: { <job id>: since when it was paused }.
+const PAUSED_TOLD: &str = "conversion-paused-told";
+
+fn paused_key(job: &str) -> String {
+    format!("conversion-paused:{job}")
+}
+
+/// Why an automatic conversion stands still, and what to do (Auto::pause_reason's reasons).
+fn paused_words(why: &str, code: Option<&str>) -> String {
+    match why {
+        "devices" => "None of the devices chosen for it is available. Turn one on, or choose others in the Encoder tab.".into(),
+        "vehicle" => "Another vehicle comes first on its devices. Choose other devices for this one in the Encoder tab, or wait.".into(),
+        "benchmark" => "A speed test is running. It goes on once that has ended.".into(),
+        "resume-failed" => format!("It could not be resumed ({}). It is tried again by itself; check the server's free space and the vehicle's share.", code.unwrap_or("OPERATION_FAILED")),
+        "interrupted" => "It was stopped while a clip was being saved. Press Resume in the Encoder tab.".into(),
+        "recovering" => "It was interrupted and has not been put right yet. Press Resume in the Encoder tab.".into(),
+        "share" => "The vehicle's share does not answer. Check that it is on and connected; the conversion then goes on by itself.".into(),
+        "auto-off" => "Automatic conversion is off for this vehicle. Press Resume in the Encoder tab to finish this one, or Cancel to end it.".into(),
+        _ => "Why is not known: the saved record of its pause was damaged. Press Resume in the Encoder tab, or Cancel to end it.".into(),
+    }
+}
+
+/// The automatic conversions paused for a day, neither by the owner nor for the hours, each told
+/// once per pause, also over a restart. The alert is over once the job runs or ends.
+fn tell_paused(db: &crate::core::db::Db, notes: &crate::core::activity::Notifications, paused: &[Value], vehicle: &dyn Fn(&str) -> Option<(String, String)>) -> Result<(), String> {
+    let had = db.get(PAUSED_TOLD).map_err(|e| e.to_string())?.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let mut told = had.clone();
+    for (id, since) in &had {
+        if !paused.iter().any(|p| p["jobId"] == id.as_str() && p["since"] == *since) {
+            notes.resolve(&paused_key(id)).map_err(|e| e.to_string())?;
+            told.shift_remove(id);
+        }
+    }
+    for p in paused.iter().filter(|p| p["due"] == true) {
+        let Some(id) = p["jobId"].as_str().filter(|id| !told.contains_key(*id)) else { continue };
+        let root = p["sourceRoot"].as_str().unwrap_or("");
+        let v = vehicle(root);
+        let raised = notes
+            .raise(NewNotification {
+                kind: "conversion".into(),
+                level: Some("warning".into()),
+                vehicle_id: v.as_ref().map(|v| v.0.clone()),
+                title: format!("{}: automatic conversion has been paused for a day", v.as_ref().map_or(root, |v| v.1.as_str())),
+                message: Some(paused_words(p["why"].as_str().unwrap_or(""), p["code"].as_str())),
+                dedupe_key: Some(paused_key(id)),
+            })
+            .map_err(|e| e.to_string())?;
+        // (this kind is turned off: told if it is turned on while the pause lasts)
+        if raised.is_some() {
+            told.insert(id.to_string(), p["since"].clone());
+        }
+    }
+    if told != had {
+        db.set(PAUSED_TOLD, &Value::Object(told)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The warnings of an earlier version, one per automatic job, become one per vehicle, without the
+/// clips a later job converted. Once: they are closed by it.
+fn fold_job_warnings(srv: &Server, conv: &Conv, jobs: &[Value]) -> Result<(), String> {
+    let state = &srv.state;
+    let open = crate::ops::store::open_keys(&state.db.conn(), "conversion-failed:").map_err(|e| e.to_string())?;
+    let key = |j: &Value| format!("conversion-failed:{}", j["id"].as_str().unwrap_or(""));
+    let mut jobs: Vec<&Value> = jobs.iter().filter(|j| j["config"]["autoConvert"] == true && !ACTIVE.contains(&j["state"].as_str().unwrap_or(""))).collect();
+    jobs.sort_by_key(|j| j["createdAt"].as_i64().unwrap_or(0));
+    let mut roots: Vec<&str> = jobs.iter().filter(|j| open.contains(&key(j))).filter_map(|j| j["config"]["sourceRoot"].as_str()).collect();
+    roots.sort();
+    roots.dedup();
+    for root in roots {
+        let Some(v) = vehicle_of(srv, root) else { continue };
+        let mine: Vec<&Value> = jobs.iter().copied().filter(|j| j["config"]["sourceRoot"] == root).skip_while(|j| !open.contains(&key(j))).collect();
+        let mut left = vec![];
+        for j in &mine {
+            let full = conv.runtime.service.get(j["id"].as_str().unwrap_or("")).map_err(|e| e.code.unwrap_or_default())?;
+            let ended = full["items"].as_array().into_iter().flatten().filter_map(|it| ended_clip(it["relativePath"].as_str().map(String::from), crate::converter::jobstore::Tally::of(it)));
+            left = still_failed(left, ended.collect());
+        }
+        if !left.is_empty() {
+            state.notes.raise(failed_note(Some(v.id.clone()), left.len() as u64, auto_failed_key(&v.id))).map_err(|e| e.to_string())?;
+            keep_failures(&state.db, &v.id, left.into_iter().map(|rel| (rel, true)).collect())?;
+        }
+        for j in mine.iter().filter(|j| open.contains(&key(j))) {
+            state.notes.resolve(&key(j)).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 /// index.js mirrorConverterJob: the job's line in Activity (jobs), its end, a notification for failed clips.
-fn mirror(srv: &Server, s: &Value, id: &str, st: &str, src: &str, v: Option<&crate::footage::vehicles::Vehicle>) {
+#[allow(clippy::too_many_arguments)]
+fn mirror(srv: &Server, _conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v: Option<&crate::footage::vehicles::Vehicle>, clips: Option<&crate::converter::service::Snap>) {
     let state = &srv.state;
     let external = format!("converter:{id}");
     let (ok, skipped, failed) = counts(s);
-    let saved = s["counters"]["savedBytes"].as_f64().unwrap_or(0.0);
-    let detail = format!("{ok} converted, {skipped} skipped, {failed} failed{}", if saved > 0.0 { format!(" · {} saved", crate::footage::bin::format_bytes(saved)) } else { String::new() });
+    let detail = format!("{ok} converted, {skipped} skipped, {failed} failed{}", saved_words(s));
     let terminal = !ACTIVE.contains(&st);
     // (the Activity row is kept on the next snapshot when the database fails now; never a second row)
     let failed_row = |what: &str, e: crate::core::db::DbError| state.logger.scope("converter").warn(format!("The Activity row of conversion {id} was not {what}: {e}"));
@@ -472,19 +712,35 @@ fn mirror(srv: &Server, s: &Value, id: &str, st: &str, src: &str, v: Option<&cra
     if terminal && job.status == "running" {
         let status = if failed > 0 || st == "failed" { "failed" } else if st == "cancelled" { "cancelled" } else { "done" };
         let energy = srv.ops().map(|o| o.job_energy(id)).filter(|e| !e.is_null());
-        let result = activity_result(s, &job.result, energy);
+        // (kept first: the row is told to the pages once, with its end)
+        if let Err(e) = state.db.set_job_idle(job.id, idle_ms(s, job.started_at, crate::core::db::now_ms())) {
+            return failed_row("finished", e);
+        }
+            let result = activity_result(s, &job.result, energy);
         if let Err(e) = state.jobs.finish(job.id, Some(status), Some(detail), (result != job.result).then_some(result)) {
             return failed_row("finished", e);
         }
+        // (a vehicle's automatic jobs try the same clip again: one warning for them all, over once
+        // its clips converted)
+        let vehicle = v.filter(|_| s["config"]["autoConvert"] == true);
+        let mut told = failed;
+        if let (Some(v), Some(snap)) = (vehicle, clips) {
+            let ended = (0..snap.len()).filter_map(|n| ended_clip(snap.clip(n).str("relativePath"), snap.clip(n).tally())).collect();
+            match keep_failures(&state.db, &v.id, ended) {
+                Ok((left, over)) => {
+                    told = told.max(left as u64);
+                    if over {
+                        if let Err(e) = state.notes.resolve(&auto_failed_key(&v.id)) {
+                            state.logger.scope("converter").warn(format!("The notification of {}'s failed clips was not resolved: {e}", v.name));
+                        }
+                    }
+                }
+                Err(e) => state.logger.scope("converter").warn(format!("The failed clips of conversion {id} were not kept: {e}")),
+            }
+        }
         if failed > 0 {
-            let raised = state.notes.raise(NewNotification {
-                kind: "conversion".into(),
-                level: Some("warning".into()),
-                vehicle_id: v.map(|v| v.id.clone()),
-                title: format!("{failed} clip(s) could not be converted"),
-                message: Some("The originals were kept. Open the Encoder tab for details and Retry failed.".into()),
-                dedupe_key: Some(format!("conversion-failed:{id}")),
-            });
+            let key = vehicle.map_or_else(|| format!("conversion-failed:{id}"), |v| auto_failed_key(&v.id));
+            let raised = state.notes.raise(failed_note(v.map(|v| v.id.clone()), told, key));
             if let Err(e) = raised {
                 state.logger.scope("converter").warn(format!("The notification of conversion {id}'s failed clips was not kept: {e}"));
             }
@@ -515,6 +771,59 @@ fn mirror(srv: &Server, s: &Value, id: &str, st: &str, src: &str, v: Option<&cra
     }
 }
 
+/// " · 1.2 GB saved" of a job's Activity line. Copies in another folder free nothing, so a
+/// separate job says how much smaller they are.
+fn saved_words(s: &Value) -> String {
+    let saved = s["counters"]["savedBytes"].as_f64().unwrap_or(0.0);
+    if saved <= 0.0 {
+        return String::new();
+    }
+    let size = crate::footage::bin::format_bytes(saved);
+    if s["config"]["outputMode"] == "separate" {
+        format!(" · copies {size} smaller")
+    } else {
+        format!(" · {size} saved")
+    }
+}
+
+/// How long a job was paused, or over before a Retry failed (the Encoder's elapsed time leaves
+/// out the same), for a row of this start and end: 0 when that is longer than the row, made
+/// after the idle time (the row before it was cleared).
+fn idle_ms(s: &Value, started: i64, ended: i64) -> i64 {
+    s["pausedMs"].as_i64().filter(|i| (0..ended - started).contains(i)).unwrap_or(0)
+}
+
+/// What a finished conversion's Activity row from an earlier version says wrong, from its job:
+/// (the detail in the words of now, its idle time), each None when it is right.
+fn row_corrections(row: &crate::core::db::Job, s: &Value) -> (Option<String>, Option<i64>) {
+    let saved = format!(" · {} saved", crate::footage::bin::format_bytes(s["counters"]["savedBytes"].as_f64().unwrap_or(0.0)));
+    let detail = row.detail.as_deref().filter(|d| s["config"]["outputMode"] == "separate" && d.contains(&saved)).map(|d| d.replacen(&saved, &saved_words(s), 1));
+    let idle = row.finished_at.map(|end| idle_ms(s, row.started_at, end)).filter(|i| *i != row.idle_ms);
+    (detail, idle)
+}
+
+/// At the start: the finished conversion rows an earlier version wrote, put right.
+fn correct_rows(srv: &Server, conv: &Conv) {
+    let Ok(rows) = srv.state.db.jobs(2000, None) else { return };
+    let mut n = 0;
+    for row in rows.iter().filter(|r| r.kind == "conversion" && r.status != "running") {
+        let Some(id) = row.external_id.as_deref().and_then(|e| e.strip_prefix("converter:")) else { continue };
+        let Some(s) = conv.snaps.lock().unwrap().get(id).filter(|s| !ACTIVE.contains(&s["state"].as_str().unwrap_or(""))).cloned() else { continue };
+        let (detail, idle) = row_corrections(row, &s);
+        if detail.is_none() && idle.is_none() {
+            continue;
+        }
+        let kept = idle.map_or(Ok(()), |i| srv.state.db.set_job_idle(row.id, i)).and_then(|()| match detail {
+            Some(d) => srv.state.db.update_job(row.id, &JobUpdate { detail: Some(d), ..Default::default() }),
+            None => Ok(()),
+        });
+        n += usize::from(kept.is_ok());
+    }
+    if n > 0 {
+        srv.state.announce("jobs");
+    }
+}
+
 /// The benchmark's power meter (index.js powerMeter: ops' account of the energy).
 struct OpsMeter {
     srv: Weak<Server>,
@@ -535,6 +844,15 @@ impl crate::converter::benchmark::PowerMeter for OpsMeter {
         let ops = self.srv.upgrade().and_then(|s| s.ops().cloned()).ok_or("no stats")?;
         let Some(t) = token.as_u64().and_then(|id| self.tokens.lock().unwrap().1.remove(&id)) else { return Ok(None) };
         Ok(ops.meter_stop(t).map(|(wh, avg_w)| json!({ "wh": wh, "avgW": avg_w })))
+    }
+}
+
+/// The converter's own messages (converter/say.rs) to the app's log.
+fn to_logger(log: crate::core::log::Scope) -> impl Fn(crate::converter::say::Level, &str) + Send + Sync + 'static {
+    use crate::converter::say::Level;
+    move |level, line| match level {
+        Level::Info => log.info(line),
+        Level::Warn => log.warn(line),
     }
 }
 
@@ -565,6 +883,7 @@ pub fn spawn(srv: &Arc<Server>) {
 }
 
 fn spawn_with_delay(srv: &Arc<Server>, delay: std::time::Duration) -> std::io::Result<std::thread::JoinHandle<()>> {
+    crate::converter::say::connect(to_logger(srv.state.logger.scope("converter")));
     let s = srv.clone();
     std::thread::Builder::new()
         .name("converter-start".into())
@@ -598,10 +917,37 @@ fn spawn_with_delay(srv: &Arc<Server>, delay: std::time::Duration) -> std::io::R
                         with_clip_gate(srv.app(), path, f);
                     }
                 }));
+                // a helper server being benchmarked: no automatic conversion starts or resumes meanwhile
+                let w = Arc::downgrade(&s);
+                o.node_benchmark = Some(Arc::new(move || w.upgrade().is_some_and(|srv| srv.nodes().is_some_and(|n| n.bench.busy()))));
                 o.power_meter = Some(meter.clone());
                 o.originals_bin = Some(Arc::new(OriginalsBin { srv: Arc::downgrade(&s) }));
                 o.is_cheap_now = Some(cheap_now(st.db.clone(), st.logger.scope("converter")));
                 o.too_hot = Some(Arc::new(CpuHeat::from_env()).hook());
+                let w = Arc::downgrade(&s);
+                o.read_only = Some(Arc::new(move |root: &str| w.upgrade().is_some_and(|srv| source_read_only(&srv, root))));
+                let (w, unkept) = (Arc::downgrade(&s), crate::core::db::LogOnce::default());
+                o.on_paused = Some(Arc::new(move |paused: &[Value]| {
+                    let Some(srv) = w.upgrade() else { return };
+                    let r = tell_paused(&srv.state.db, &srv.state.notes, paused, &|root: &str| vehicle_of(&srv, root).map(|v| (v.id, v.name)));
+                    if let (true, Err(e)) = (unkept.first("paused", r.is_err()), &r) {
+                        srv.state.logger.scope("converter").warn(format!("The notification of a paused automatic conversion was not kept: {e}"));
+                    }
+                }));
+                // (looked at every 5 minutes, not at every tick)
+                let (w, last) = (Arc::downgrade(&s), Mutex::new(None::<std::time::Instant>));
+                o.moved_folders = Some(Arc::new(move |go: &dyn Fn(&str, &str) -> bool| {
+                    {
+                        let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
+                        if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(300)) {
+                            return;
+                        }
+                        *last = Some(std::time::Instant::now());
+                    }
+                    if let Some(srv) = w.upgrade() {
+                        follow_moved_folders(&srv, go);
+                    }
+                }));
                 o.nodes = s.nodes().map(|n| {
                     let remote: Arc<dyn crate::nodes::lanes::RemoteNodes> = Arc::new(n.nodes.clone());
                     Arc::new(crate::converter::service::lanes::FromNodes(remote)) as Arc<dyn crate::converter::service::lanes::NodeLanes>
@@ -663,8 +1009,8 @@ fn spawn_with_delay(srv: &Arc<Server>, delay: std::time::Duration) -> std::io::R
                 }
                 if event["type"] == "snapshot" && event["snapshot"].is_object() {
                     match event.snap() {
-                        Some(snap) => on_snapshot(&srv, &conv, &slim_snap(snap), true),
-                        None => on_snapshot(&srv, &conv, &event["snapshot"], true),
+                        Some(snap) => on_snapshot(&srv, &conv, &slim_snap(snap), true, Some(snap)),
+                        None => on_snapshot(&srv, &conv, &event["snapshot"], true, None),
                     }
                 }
             }));
@@ -672,11 +1018,17 @@ fn spawn_with_delay(srv: &Arc<Server>, delay: std::time::Duration) -> std::io::R
             // jobs from before a restart (a paused one still owns its clips); only a list that
             // loaded settles rows (a failed one would end them all)
             if let Ok(list) = conv.runtime.service.list_summaries() {
-                for job in list {
-                    on_snapshot(&s, &conv, &job, false);
+                for job in &list {
+                    on_snapshot(&s, &conv, job, false, None);
                 }
                 conv.listed.store(true, std::sync::atomic::Ordering::SeqCst);
                 settle(&s, &conv);
+                correct_rows(&s, &conv);
+                if let Err(e) = fold_job_warnings(&s, &conv, &list) {
+                    st.logger.scope("converter").warn(format!("The warnings of earlier automatic conversions stay as they are: {e}"));
+                }
+                // (after they were listed: what they saved is counted, their rows are right)
+                conv.runtime.service.tidy_old_jobs();
             }
         })
 }
@@ -1157,6 +1509,111 @@ mod cheap_now_tests {
         let job = |mode: &str| json!({ "config": { "outputMode": mode }, "progressClips": 3, "counters": { "savedBytes": 900 } });
         assert_eq!(freed(&job("replace")), (3.0, 900.0));
         assert_eq!(freed(&job("separate")), (0.0, 0.0), "the originals stay on the share");
+        assert!(saved_words(&job("replace")).ends_with(" saved"));
+        assert!(saved_words(&job("separate")).starts_with(" · copies ") && !saved_words(&job("separate")).contains("saved"));
+        assert_eq!(saved_words(&json!({ "counters": { "savedBytes": 0 } })), "");
+    }
+
+    #[test]
+    fn a_vehicles_automatic_jobs_share_one_warning_until_their_clips_converted() {
+        let db = crate::core::db::Db::memory().unwrap();
+        let clip = |rel: &str, failed: bool| (rel.to_string(), failed);
+        let open = |key: &str| crate::ops::store::open_level(&db.conn(), key).unwrap().is_some();
+        // the same clip fails in two jobs: one open row
+        for _ in 0..2 {
+            assert_eq!(keep_failures(&db, "car", vec![clip("a", true), clip("b", false)]).unwrap(), (1, false));
+            db.notify(&failed_note(Some("car".into()), 1, auto_failed_key("car"))).unwrap();
+        }
+        assert_eq!(crate::ops::store::open_keys(&db.conn(), "conversion-failed:").unwrap(), vec!["conversion-failed:auto:car"]);
+        // a job without it does not end the warning, one that converts it does
+        assert_eq!(keep_failures(&db, "car", vec![clip("c", false)]).unwrap(), (1, false));
+        assert_eq!(keep_failures(&db, "two", vec![clip("a", false)]).unwrap(), (0, false), "another vehicle's clip");
+        assert_eq!(keep_failures(&db, "car", vec![clip("a", false)]).unwrap(), (0, true));
+        // dismissed by the owner: the next one starts over
+        assert_eq!(keep_failures(&db, "car", vec![clip("d", true)]).unwrap(), (1, false));
+        db.resolve(&auto_failed_key("car")).unwrap();
+        assert!(!open("conversion-failed:auto:car"));
+        assert_eq!(keep_failures(&db, "car", vec![clip("e", true)]).unwrap(), (1, false));
+        assert_eq!(still_failed(vec!["a".into(), "b".into()], vec![clip("b", false), clip("c", true)]), vec!["a", "c"]);
+    }
+
+    #[test]
+    fn a_long_pause_is_told_once_also_over_a_restart_and_is_over_when_the_job_runs() {
+        let db = Arc::new(crate::core::db::Db::memory().unwrap());
+        let make = || crate::core::activity::Notifications::new(db.clone(), crate::core::events::Hub::new(), None);
+        let notes = make();
+        let car = |root: &str| (root == "/cars/a").then(|| ("car".to_string(), "Model 3".to_string()));
+        let at = |since: i64, due: bool| vec![json!({ "jobId": "j", "sourceRoot": "/cars/a", "since": since, "due": due, "why": "devices", "code": null })];
+        let rows = |open: bool| notes.list(open, 200, None).unwrap();
+        tell_paused(&db, &notes, &at(5, false), &car).unwrap();
+        assert!(rows(false).is_empty(), "not a day yet");
+        // the kind turned off: nothing, until it is turned on
+        db.set("notify-muted", &json!(["conversion"])).unwrap();
+        tell_paused(&db, &notes, &at(5, true), &car).unwrap();
+        assert!(rows(false).is_empty());
+        db.set("notify-muted", &json!([])).unwrap();
+        tell_paused(&db, &notes, &at(5, true), &car).unwrap();
+        let one = rows(true);
+        assert_eq!((one.len(), &one[0]["title"], &one[0]["vehicleId"]), (1, &json!("Model 3: automatic conversion has been paused for a day"), &json!("car")));
+        assert!(one[0]["message"].as_str().unwrap().starts_with("None of the devices chosen for it is available."));
+        // dismissed, held for the hours meanwhile, and after a restart: the same pause is not told again
+        notes.dismiss(one[0]["id"].as_i64().unwrap()).unwrap();
+        tell_paused(&db, &make(), &at(5, false), &car).unwrap();
+        tell_paused(&db, &make(), &at(5, true), &car).unwrap();
+        assert_eq!((rows(true).len(), rows(false).len()), (0, 1));
+        // it ran and was paused again: a new one, which is over once it runs
+        tell_paused(&db, &notes, &at(9, true), &car).unwrap();
+        assert_eq!(rows(true).len(), 1);
+        tell_paused(&db, &notes, &[], &car).unwrap();
+        assert!(rows(true).is_empty());
+        assert_eq!(db.get(PAUSED_TOLD).unwrap(), Some(json!({})));
+        assert!(paused_words("resume-failed", Some("ENOSPC")).contains("(ENOSPC)"));
+    }
+
+    #[test]
+    fn a_finished_row_of_an_earlier_version_is_put_right() {
+        let db = crate::core::db::Db::memory().unwrap();
+        let id = db.start_job(&NewJob { kind: "conversion".into(), title: "Convert".into(), external_id: Some("converter:1".into()), ..Default::default() }).unwrap();
+        let mut job = json!({ "config": { "outputMode": "replace" }, "counters": { "savedBytes": 900 }, "pausedMs": 5000 });
+        let was = format!("3 converted, 0 skipped, 0 failed{}", saved_words(&job));
+        db.update_job(id, &JobUpdate { status: Some("done".into()), detail: Some(was), finished: true, ..Default::default() }).unwrap();
+        // (a run of a minute)
+        let row = || {
+            let r = db.job_by_external("converter:1").unwrap().unwrap();
+            crate::core::db::Job { started_at: r.finished_at.unwrap() - 60_000, ..r }
+        };
+        assert_eq!(row_corrections(&row(), &job), (None, Some(5000)), "its words are right");
+        job["config"]["outputMode"] = json!("separate");
+        let (detail, _) = row_corrections(&row(), &job);
+        assert_eq!(detail.clone().unwrap(), format!("3 converted, 0 skipped, 0 failed{}", saved_words(&job)));
+        db.update_job(id, &JobUpdate { detail, ..Default::default() }).unwrap();
+        db.set_job_idle(id, 5000).unwrap();
+        assert_eq!(row_corrections(&row(), &job), (None, None), "once");
+        // a row made for a retry days later: none of the days before it are its own
+        job["pausedMs"] = json!(3 * 86_400_000i64);
+        assert_eq!(row_corrections(&row(), &job), (None, Some(0)));
+    }
+
+    #[test]
+    fn a_vehicles_moved_folder_is_handed_on_once_and_never_one_another_vehicle_uses() {
+        let car = |id: &str, root: &str, folder: Option<&str>| FolderNow { id: id.into(), key: root.into(), root: root.into(), folder: folder.map(String::from) };
+        let said = std::cell::RefCell::new(Vec::new());
+        let go = |a: &str, b: &str| {
+            said.borrow_mut().push(format!("{a} > {b}"));
+            true
+        };
+        let first = moved_folders(&json!({}), &[car("a", "/footage/car", Some("/footage/car/TeslaCam"))], &go);
+        assert_eq!(first, json!({ "a": { "key": "/footage/car", "folder": "/footage/car/TeslaCam" } }));
+        assert!(said.borrow().is_empty(), "nothing is known of an earlier folder");
+        // not readable yet: kept for later
+        assert_eq!(moved_folders(&first, &[car("a", "/footage/tesla", None)], &go), first);
+        let to = car("a", "/footage/tesla", Some("/footage/tesla"));
+        assert_eq!(moved_folders(&first, std::slice::from_ref(&to), &|_: &str, _: &str| false), first, "not dealt with: again later");
+        let next = moved_folders(&first, std::slice::from_ref(&to), &go);
+        assert_eq!(said.borrow().as_slice(), ["/footage/car/TeslaCam > /footage/tesla"]);
+        assert_eq!(next["a"]["folder"], "/footage/tesla");
+        moved_folders(&first, &[to, car("b", "/footage/car", None)], &go);
+        assert_eq!(said.borrow().len(), 1, "the old folder is another vehicle's now");
     }
 
     #[test]
@@ -1173,6 +1630,48 @@ mod cheap_now_tests {
         db.conn().execute_batch("CREATE TABLE gone (x); ALTER TABLE settings RENAME TO settings_kept; CREATE VIEW settings AS SELECT * FROM gone; DROP TABLE gone;").unwrap();
         cheap(90_000);
         assert_eq!(said(), 2, "again after it could be read");
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+    use crate::converter::say;
+    use crate::core::log::Logger;
+
+    #[test]
+    fn the_converters_messages_are_in_the_log_at_their_level() {
+        let logger = Logger::with("info", 100, true, None, 1);
+        let s = say::Say::new();
+        s.connect(to_logger(logger.scope("converter")));
+        let now = std::time::Instant::now();
+        assert!(s.hand_on(say::Level::Warn, say::Kind::Every, "[CONVERTER] a clip failed", now));
+        assert!(s.hand_on(say::Level::Info, say::Kind::Every, "[CONVERTER] tidied", now));
+        let lines: Vec<String> = logger.recent(100.0, "debug").iter().map(|e| format!("{} [{}] {}", e.level, e.scope, e.message)).collect();
+        assert_eq!(lines, ["warn [converter] a clip failed", "info [converter] tidied"]);
+    }
+
+    #[test]
+    fn what_is_said_while_the_converter_opens_and_starts_is_in_the_log_once() {
+        let logger = Logger::with("info", 1000, true, None, 1);
+        say::connect(to_logger(logger.scope("converter")));
+        let d = crate::converter::testutil::tempdir().unwrap();
+        let (data, temp) = (d.path().join("data"), d.path().join("temp"));
+        // a job whose file cannot be read (a folder stands where it is)
+        let id = format!("job-unreadable-{}", std::process::id());
+        std::fs::create_dir_all(data.join("converter-jobs").join(&id).join("job.json")).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let mut o = RuntimeOptions::new(data, temp, "ffmpeg", "ffprobe");
+        o.auto_timer = false;
+        let c = Converter::open(o).unwrap();
+        c.start().unwrap();
+        // (listed more than once by now)
+        let _ = c.service.list_summaries();
+        let said: Vec<_> = logger.recent(1000.0, "debug").into_iter().filter(|e| e.message.contains(&id)).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!((said[0].level.as_str(), said[0].scope.as_str()), ("warn", "converter"));
+        assert!(said[0].message.starts_with("Skipped job "), "{}", said[0].message);
+        c.shutdown();
     }
 }
 
@@ -1262,7 +1761,7 @@ mod slim_tests {
             assert_eq!(serde_json::to_string(&slim(&full)).unwrap(), text, "{n} clips");
             let snap = Snap::of(&m);
             // (each clip's tally, found when it was made, counts as its fields do)
-            assert_eq!(snap.clip_tally(), clip_counts((0..snap.len()).map(|k| snap.stored(k))), "{n} clips");
+            assert_eq!(snap.clip_tally(), clip_counts((0..snap.len()).map(|k| snap.clip(k).value()).collect::<Vec<_>>().iter()), "{n} clips");
             let from_snap = slim_snap(&snap);
             assert_eq!(serde_json::to_string(&from_snap).unwrap(), text, "{n} clips");
             // what on_snapshot reads of a live snapshot is the same slimmed

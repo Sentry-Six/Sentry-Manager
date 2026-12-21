@@ -1,6 +1,6 @@
 name: Image
 
-# Builds the Sentry Six Manager Docker image and publishes it to GitHub's
+# Builds the Sentry Manager Docker image and publishes it to GitHub's
 # registry, ghcr.io/<owner>/<repo>, for amd64 and arm64.
 #   - Every image gets a build number: this workflow's run number, which
 #     only ever goes up (runs that published nothing leave gaps). The app
@@ -240,7 +240,7 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           load: true
-          tags: sentry-six-manager:check
+          tags: sentry-manager:check
           build-args: |
             GIT_SHA=${{ needs.names.outputs.sha }}
             GIT_BRANCH=${{ needs.names.outputs.branch }}
@@ -258,7 +258,7 @@ jobs:
           docker run -d --name check -p 127.0.0.1:9000:9000 --cap-drop ALL \
             --cap-add SYS_ADMIN --cap-add DAC_READ_SEARCH --cap-add DAC_OVERRIDE --cap-add SETUID \
             --cap-add SETGID --cap-add SETPCAP --cap-add CHOWN --cap-add KILL \
-            --security-opt no-new-privileges:true -e UI_PASSWORD=check-the-image sentry-six-manager:check
+            --security-opt no-new-privileges:true -e UI_PASSWORD=check-the-image sentry-manager:check
           for i in $(seq 1 60); do curl -fs http://127.0.0.1:9000/healthz >/dev/null && break; sleep 2; done
           docker logs check 2>&1 | tail -20
           curl -fsk -o /dev/null https://127.0.0.1:9000/login
@@ -279,7 +279,7 @@ jobs:
           grep -Eq '^Uid:\s+1000\s' app.txt && grep -Eq '^CapEff:\s+0+$' app.txt && grep -Eq '^NoNewPrivs:\s+1$' app.txt
           docker exec check cat /app/changelog.json > "$RUNNER_TEMP/baked-notes.json"
           cmp changelog.json "$RUNNER_TEMP/baked-notes.json"
-          test "$(docker inspect -f '{{ index .Config.Labels "io.sentry-six.changelog" }}' sentry-six-manager:check)" = "$RELEASE_CHANGELOG"
+          test "$(docker inspect -f '{{ index .Config.Labels "io.sentry-six.changelog" }}' sentry-manager:check)" = "$RELEASE_CHANGELOG"
           docker rm -f check
 
       - uses: docker/login-action@v4
@@ -297,7 +297,7 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=${{ needs.names.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           labels: |
-            org.opencontainers.image.title=Sentry Six Manager
+            org.opencontainers.image.title=Sentry Manager
             org.opencontainers.image.description=Sentry Studio's viewer and converter as a self-hosted web app, with footage management for a TeslaCam archive
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ needs.names.outputs.sha }}
@@ -363,3 +363,75 @@ jobs:
           if [ "${{ needs.names.outputs.tag }}" = latest ]; then tags+=(-t "$image:build-${{ needs.names.outputs.build }}"); fi
           docker buildx imagetools create "${tags[@]}" $(printf "$image@sha256:%s " *)
           docker buildx imagetools inspect "$image:${{ needs.names.outputs.tag }}"
+
+  # A GitHub Release for each build published from main, tagged build-N at the
+  # commit it was built from. Its notes hold only this build's changes: its
+  # entry in changelog.json (the waiting "next" entry gets this run's number),
+  # else the commit subjects since the previous build-* release
+  # (tools/changelog/changelog.js release N). It runs only after the images are
+  # tagged, so it can never hold back or undo a published image; if it fails,
+  # the run stays green with a warning, and the release can be made by hand
+  # (Actions > Releases > Run workflow).
+  release:
+    needs: [names, publish]
+    if: needs.names.outputs.tag == 'latest'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Release notes (changelog.json, else the commits since the last release)
+        run: |
+          n="${{ needs.names.outputs.build }}"
+          [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "::warning::no build number"; exit 1; }
+          node tools/changelog/changelog.js release "$n" > release.json
+          node -e 'const r = require("./release.json"); require("fs").writeFileSync("notes.md", r.body + "\n"); require("fs").writeFileSync("title.txt", r.title); console.log(`${r.tag}: ${r.title} (from ${r.source})`)'
+
+      - name: Create the release build-${{ needs.names.outputs.build }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: build-${{ needs.names.outputs.build }}
+          SHA: ${{ needs.names.outputs.sha }}
+        run: |
+          title="$(cat title.txt)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$title" --notes-file notes.md --latest
+          else
+            gh release create "$TAG" --target "$SHA" --title "$title" --notes-file notes.md --latest
+          fi
+          echo "::notice::Release $TAG: $title"
+
+      - name: Say so if the release failed (the image is published either way)
+        if: failure()
+        run: echo "::warning::The image was published, but its GitHub Release was not made. Make it with Actions > Releases > Run workflow."
+
+      # What waited at the published commit becomes this build's entry on main, so the next build
+      # lists only its own changes. (A push made with this token starts no workflow.)
+      - name: Close build-${{ needs.names.outputs.build }}'s changelog entry
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ needs.names.outputs.build }}
+          SHA: ${{ needs.names.outputs.sha }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          rm -f release.json notes.md title.txt
+          for try in 1 2 3; do
+            git fetch -q "$remote" main && git checkout -q --force --detach FETCH_HEAD || continue
+            node tools/changelog/changelog.js close "$N" "$SHA" || break
+            git add changelog.json CHANGELOG.md
+            if git diff --cached --quiet; then echo "Nothing to close"; exit 0; fi
+            git commit -q -m "Changelog: build $N is out"
+            if git push -q "$remote" HEAD:main; then exit 0; fi
+            sleep 5
+          done
+          echo "::warning::Build $N's changelog entry was not closed. Run node tools/changelog/changelog.js close $N $SHA on main."

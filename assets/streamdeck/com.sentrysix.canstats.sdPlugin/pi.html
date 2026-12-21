@@ -11,13 +11,13 @@
 </style></head>
 <body>
   <label><span>This key shows</span><select id="stat"></select></label>
-  <h4>Every key (your Sentry Six Manager)</h4>
+  <h4>Every key (your Sentry Manager)</h4>
   <label><span>Paste the link from the CAN Nerd panel → Stream Deck</span><input id="link" placeholder="https://your-server:9000/api/can/now/battery?token=…" spellcheck="false"></label>
   <div class="row">
     <label><span>Units</span><select id="units"><option value="mi">mph · °F · psi</option><option value="km">km/h · °C · bar</option></select></label>
     <label><span>Every (s)</span><input id="every" type="number" min="2" max="300" value="5"></label>
   </div>
-  <label><span>Car (optional: its name in Sentry Six Manager)</span><input id="car" spellcheck="false"></label>
+  <label><span>Car (optional: its name in Sentry Manager)</span><input id="car" spellcheck="false"></label>
   <p id="saved"></p>
   <p>The link carries the server's certificate fingerprint, so its own certificate is trusted without installing it.</p>
   <script src="stats.js"></script><script src="pi.js"></script>

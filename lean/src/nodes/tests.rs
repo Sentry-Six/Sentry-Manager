@@ -601,6 +601,23 @@ fn picture_check_on_a_still_scene_ties_go_to_the_expected_offset() {
 }
 
 #[test]
+fn the_picture_windows_share_the_cpus_and_a_gpu_decode_keeps_its_arguments() {
+    assert_eq!([0, 1, 2, 4, 6, 8, 12, 16, 64].map(super::picture::window_threads), [None, Some(2), Some(2), Some(3), Some(3), Some(4), Some(5), Some(7), Some(16)]);
+    let f = Path::new("/a.mp4");
+    let o = DecodeOptions { width: W, height: H, start: Some(10.0), length: Some(3.0), threads: None };
+    let base = super::picture::decode_args(f, o, &[]);
+    assert!(!base.iter().any(|a| a == "-threads"));
+    let two = super::picture::decode_args(f, DecodeOptions { threads: Some(2), ..o }, &[]);
+    let at = two.iter().position(|a| a == "-threads").unwrap();
+    assert_eq!((two[at + 1].as_str(), at < two.iter().position(|a| a == "-i").unwrap()), ("2", true));
+    let mut without = two.clone();
+    without.drain(at..at + 2);
+    assert_eq!(without, base, "nothing else changes");
+    let hw = ["-hwaccel".to_string(), "vaapi".to_string()];
+    assert_eq!(super::picture::decode_args(f, DecodeOptions { threads: Some(2), ..o }, &hw), super::picture::decode_args(f, o, &hw));
+}
+
+#[test]
 fn the_picture_check_decodes_on_the_gpu_and_on_the_cpu_when_that_fails() {
     let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(vec![]));
     let ok_on_gpu = Arc::new(Mutex::new(true));
@@ -778,8 +795,15 @@ fn nodes_a_change_refused_part_way_saves_none_of_it_a_removed_vehicle_leaves_eve
         assert_eq!(put(body.clone()).status, 400, "{body}");
     }
     assert_eq!(ctx.get("nodes")[0]["name"], json!("garage-pc"));
-    // trusted asks for the password
+    // an address where the node does not answer: refused, and nothing of the request is saved
+    for address in ["a b", "127.0.0.1:2"] {
+        assert!(put(json!({ "name": "Shop PC", "address": address })).status >= 400, "{address}");
+        assert_eq!((&ctx.get("nodes")[0]["name"], &ctx.get("nodes")[0]["port"]), (&json!("garage-pc"), &json!(1)));
+    }
+    // trusted and a new address ask for the password
     let unconfirmed = caller(false);
+    let r = api.handle(&Request { method: "PUT", path: "/api/nodes/abcdefghijkl", body: &json!({ "address": "127.0.0.1:2" }), caller: &unconfirmed }).unwrap();
+    assert_eq!(r.status, 403);
     let r = api.handle(&Request { method: "PUT", path: "/api/nodes/abcdefghijkl", body: &json!({ "trusted": true }), caller: &unconfirmed }).unwrap();
     assert_eq!((r.status, r.body.clone()), (403, json!({ "error": "Enter your password to confirm this change.", "code": "CONFIRM_PASSWORD" })));
     let saved = put(json!({ "name": "Shop PC", "cars": ["daily-driver", "gone-car"] }));
@@ -941,6 +965,46 @@ fn pairing_a_changed_certificate_tokens_and_a_real_remote_encode() {
 }
 
 #[test]
+fn a_node_at_a_new_address_keeps_its_id_and_settings_and_no_other_server_is_taken_for_it() {
+    if !has_tools() {
+        eprintln!("skipped: needs openssl");
+        return;
+    }
+    let dir = tmp("moved");
+    let material = certs(&dir, "worker-tls");
+    let w = start_worker(&dir, &material);
+    let (nodes, ctx) = main_nodes(&dir);
+    let code = w.worker.start_pairing().unwrap()["pairing"]["code"].clone();
+    let id = nodes.add(&json!(format!("127.0.0.1:{}", w.port)), &code).unwrap()["id"].as_str().unwrap().to_string();
+    nodes.set_cars(&id, &json!(["car-a"])).unwrap();
+    nodes.set_trusted(&id, &json!(true)).unwrap();
+    let before = ctx.get("nodes")[0].clone();
+    let old = w.port;
+    w.close();
+    // the same computer at another port, and one with another certificate
+    let wctx = w.ctx.clone();
+    let moved = start_worker_on(&dir, &material, 0, wctx, Arc::new(SoftRuntime), false);
+    let other_dir = dir.join("other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other = start_worker(&other_dir, &certs(&dir, "impostor-tls"));
+    let refused = nodes.set_address(&id, &json!(format!("127.0.0.1:{}", other.port))).unwrap_err();
+    assert!(refused.message.contains("different certificate"), "{}", refused.message);
+    assert_eq!(ctx.get("nodes")[0]["port"], before["port"], "nothing saved");
+    let (was, now) = nodes.set_address(&id, &json!(format!("127.0.0.1:{}", moved.port))).unwrap().unwrap();
+    assert_eq!((was, now), (format!("127.0.0.1:{old}"), format!("127.0.0.1:{}", moved.port)));
+    let after = ctx.get("nodes")[0].clone();
+    for k in ["id", "name", "token", "pin", "cars", "trusted"] {
+        assert_eq!(after[k], before[k], "{k}");
+    }
+    let lanes = nodes.list();
+    assert_eq!((&lanes[0]["id"], &lanes[0]["online"]), (&json!(format!("node:{id}")), &json!(true)));
+    assert!(nodes.set_address("nope", &json!("10.0.0.9")).unwrap().is_none());
+    moved.close();
+    other.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_renewed_certificate_from_the_pinned_authority_is_accepted() {
     if !has_tools() {
         eprintln!("skipped: needs openssl");
@@ -971,7 +1035,7 @@ fn rogue_server(m: &Material) -> u16 {
     use rustls::pki_types::pem::PemObject;
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> = rustls::pki_types::CertificateDer::pem_slice_iter(&m.cert).collect::<Result<_, _>>().unwrap();
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&m.key).unwrap();
-    let cfg = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(certs, key).unwrap());
+    let cfg = Arc::new(rustls::ServerConfig::builder_with_provider(crate::core::tls::crypto_provider()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(certs, key).unwrap());
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -1232,6 +1296,15 @@ fn a_nodes_gpus_and_cpu_a_lane_each_slots_per_device_a_real_encode_on_each() {
     assert_eq!(raw(w.port, Some(&token), "PUT", &format!("/node/v1/jobs/{jid}"), vec![], None), (405, json!({ "error": "Not allowed." })));
     assert_eq!(raw(w.port, Some(&token), "DELETE", &format!("/node/v1/jobs/{jid}"), vec![], None), (200, json!({ "ok": true })));
 
+    // the owner's number (the benchmark's "Use N at once"): the lanes that mean its default
+    // device, and the rows of every browser learn it
+    assert!(nodes.list().iter().all(|l| l.get("atOnce").is_none()), "not before the owner set one");
+    assert_eq!(nodes.use_count(&nid, &json!(1)).unwrap(), vec![gpu_lane.clone(), format!("node:{nid}")]);
+    let rows = nodes.list();
+    assert_eq!((&rows[0]["slots"], &rows[0]["atOnce"]["count"], rows[1].get("atOnce")), (&json!(1), &json!(1), None));
+    assert!(rows[0]["atOnce"]["at"].as_i64().is_some_and(|at| at > 0));
+    assert_eq!(nodes.use_count(&cpu_lane, &json!(1)).unwrap(), vec![cpu_lane.clone()], "another device: only its own lane");
+
     // the node goes away: its lanes stay (offline, no encoders), here and after a restart
     let port = w.port;
     w.close();
@@ -1255,6 +1328,29 @@ fn a_nodes_gpus_and_cpu_a_lane_each_slots_per_device_a_real_encode_on_each() {
     assert_eq!(v[0]["defaultDeviceName"], json!("Intel Arc A380"));
     assert_eq!(v[0]["slots"], json!(2));
     w.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn what_a_node_that_is_off_used_stays_counted_after_a_restart() {
+    let dir = tmp("last-power");
+    let (nodes, ctx) = main_nodes(&dir);
+    // (nothing listens there: the node is off)
+    ctx.set("nodes", json!([{ "id": "n1", "name": "Garage", "host": "127.0.0.1", "port": 1, "token": "t" }]));
+    nodes.note_power("n1", &json!({ "power": { "cpuW": 20, "totalW": 200, "todayWh": 250, "weekWh": 1000 } }));
+    nodes.close();
+    let restarted = Nodes::new(ctx.clone(), Some("main-nas".into()), Some(100));
+    let row = &restarted.power()[0];
+    assert_eq!((&row["online"], &row["power"]["last"], &row["power"]["weekWh"], row["power"].get("totalW")), (&json!(false), &json!(true), &json!(1000), None));
+    // nothing new: nothing written
+    ctx.writes_fail.store(true, Ordering::SeqCst);
+    restarted.close();
+    assert!(ctx.logs.lock().unwrap().iter().all(|l| !l.contains("was not kept")));
+    ctx.writes_fail.store(false, Ordering::SeqCst);
+    // a node removed goes from it too
+    restarted.remove("n1").unwrap();
+    restarted.close();
+    assert_eq!(ctx.get("nodes-last-power"), json!({}));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1284,6 +1380,21 @@ fn an_older_node_is_one_lane_and_gets_the_old_single_number() {
     assert_eq!(encode_code(&nodes, enc(&format!("node:{nid}"), &source, &dir.join("out.mp4"))), Some(0));
     assert_eq!(codec_of(&dir.join("out.mp4")), "hevc");
     w.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A benchmark of a node this server converts on would slow both and suggest too little.
+#[test]
+fn a_node_that_converts_clips_now_is_not_benchmarked() {
+    let dir = tmp("bench-converting");
+    let (nodes, ctx) = main_nodes(&dir);
+    let bench = NodeBenchmark::new(nodes.clone(), ctx, dir.join("bench"), Some(1024), Some(vec![1]));
+    nodes.note_converting("abcdefabcdef", 1);
+    let refused = bench.start("abcdefabcdef", "h265").unwrap_err();
+    assert_eq!(refused.0, 409);
+    assert!(refused.1.contains("converting clips now"), "{}", refused.1);
+    nodes.note_converting("abcdefabcdef", -1);
+    assert!(bench.start("abcdefabcdef", "h265").is_ok());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1357,7 +1468,7 @@ fn call(port: u16, ca: &str, method: &str, path: &str, token: Option<&str>, head
     for c in rustls::pki_types::CertificateDer::pem_slice_iter(ca.as_bytes()) {
         roots.add(c.unwrap()).unwrap();
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(crate::core::tls::crypto_provider()).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
     let name = rustls::pki_types::ServerName::IpAddress(std::net::IpAddr::from([127, 0, 0, 1]).into());
     let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
     let Ok(tcp) = std::net::TcpStream::connect(("127.0.0.1", port)) else { return json!({ "status": 0, "error": "ECONNREFUSED" }) };

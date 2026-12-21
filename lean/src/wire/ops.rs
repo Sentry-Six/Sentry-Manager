@@ -26,13 +26,17 @@ pub fn vehicle_info(srv: &Server, id: &str) -> Option<VehicleInfo> {
     let totals = st.as_ref().filter(|s| s.scanned).map(|s| crate::inventory::totals(&s.recordings, s.files, s.scanned_at.unwrap_or(0.0)));
     let status = app.vehicles.share(&v.id).map(|s| {
         let x = s.state();
+        // (a folder that answers without its footage, e.g. its drive is not mounted, is told like
+        // a share that does not: one alert, gone with the next good scan)
+        let unseen = st.as_ref().filter(|s| s.unseen && x.healthy).and_then(|s| s.last_error.clone());
         ShareStatus {
-            healthy: x.healthy,
+            healthy: x.healthy && unseen.is_none(),
             writable: x.writable,
             read_only: x.read_only,
+            full: x.full,
             free_bytes: x.free_bytes.map(|b| b as f64),
             total_bytes: x.total_bytes.map(|b| b as f64),
-            last_error: x.last_error,
+            last_error: unseen.or(x.last_error),
             hint: x.hint,
             warning: x.warning,
         }
@@ -259,8 +263,10 @@ impl OpsCtx for CoreOps {
     }
     fn job_progress(&self, job: &str) -> Option<(f64, f64)> {
         let conv = self.srv()?.converter()?.clone();
-        let s = conv.runtime.service.get(job).ok()?;
-        Some(super::converter::job_progress(&s))
+        // (the job without copies of its clips: what job_progress reads of them, their counts,
+        // is what slim keeps; a 40,000-clip job was copied whole at every sample)
+        let s = conv.runtime.service.get_snap(job).ok()?;
+        Some(super::converter::job_progress(&super::converter::slim_snap(&s)))
     }
     fn request_rapl(&self) {
         if let Some(link) = self.state.supervisor.get() {
@@ -374,6 +380,10 @@ impl OpsCtx for CoreOps {
     fn trust_proxy(&self) -> bool {
         self.state.config.trust_proxy
     }
+    fn proxies_left_out(&self) -> Vec<String> {
+        let c = &self.state.config;
+        if c.trust_proxy { crate::core::client_addr::proxy_matcher(c.trusted_proxies.as_deref()).1 } else { Vec::new() }
+    }
     fn tls_mode(&self) -> String {
         self.state.config.tls_mode.clone()
     }
@@ -387,7 +397,7 @@ impl OpsCtx for CoreOps {
             "error" => Level::Error,
             _ => Level::Info,
         };
-        let q = crate::core::log::Search { from: Some(from_ms), to: None, text: String::new(), min_level: min_level.name().to_string(), limit };
+        let q = crate::core::log::Search { lines: crate::core::log::Lines::All, from: Some(from_ms), to: None, text: String::new(), min_level: min_level.name().to_string(), limit };
         self.state.logger.search(&q).into_iter().map(|e| LogLine { at: e.at, level: level(&e.level), scope: e.scope.clone(), message: e.message.clone() }).collect()
     }
     fn system_summary(&self, placeholders: bool) -> Value {

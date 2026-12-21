@@ -27,6 +27,16 @@ pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 48 && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
+/// The id a built-in pack has now: "sentry-six" was renamed "sentry", so a choice saved (or a
+/// DEFAULT_UI set) before the rename keeps working.
+pub fn current_id(id: &str) -> &str {
+    if id == "sentry-six" {
+        "sentry"
+    } else {
+        id
+    }
+}
+
 /// cleanText: control characters as one space, trimmed, at most `max` (UTF-16 units).
 pub fn clean_text(v: Option<&Value>, max: usize) -> String {
     let Some(s) = v.and_then(Value::as_str) else { return String::new() };
@@ -169,6 +179,7 @@ pub struct Packs {
 impl Packs {
     pub fn new(dir: PathBuf, db: Arc<dyn UiCtx>, builtin_dir: Option<&Path>, default_id: Option<String>) -> Packs {
         let builtin = builtin_dir.map(read_builtin).unwrap_or_default();
+        let default_id = default_id.map(|id| current_id(&id).to_string());
         Packs { dir, db, builtin, default_id, installing: AtomicBool::new(false), unread: AtomicBool::new(false) }
     }
 
@@ -214,7 +225,7 @@ impl Packs {
         own
     }
 
-    /// The chosen pack's id, or the default (Sentry Six) when none is chosen; None for Original.
+    /// The chosen pack's id, or the default (Sentry) when none is chosen; None for Original.
     /// A choice that cannot be read is logged (once until it reads again) and the default is shown.
     pub fn active(&self) -> Option<String> {
         match self.chosen() {
@@ -234,7 +245,7 @@ impl Packs {
     /// active(), with an error when the choice cannot be read (what the ui-packs routes answer).
     pub(crate) fn chosen(&self) -> Result<Option<String>, String> {
         let saved = self.db.setting("ui-pack")?;
-        Ok(self.pick(saved.as_ref().and_then(Value::as_str).map(str::to_string)))
+        Ok(self.pick(saved.as_ref().and_then(Value::as_str).map(|id| current_id(id).to_string())))
     }
 
     fn pick(&self, saved: Option<String>) -> Option<String> {
@@ -247,6 +258,7 @@ impl Packs {
             self.db.set_setting("ui-pack", &Value::Null).map_err(|e| (500, e))?;
             return Ok(None);
         };
+        let id = current_id(id);
         if !valid_id(id) || self.read_meta(id).is_none() {
             return Err((400, "No such interface.".into()));
         }
@@ -392,7 +404,7 @@ impl Packs {
             return Err((400, "No such interface.".into()));
         }
         if self.builtin.contains_key(id) {
-            return Err((400, "This interface comes with Sentry Six Manager and cannot be deleted.".into()));
+            return Err((400, "This interface comes with Sentry Manager and cannot be deleted.".into()));
         }
         let was_chosen = self.chosen().map_err(|e| (500, e))?.as_deref() == Some(id);
         // (moved out of the packs first, in one step: one that cannot be moved stays installed, and
@@ -493,7 +505,7 @@ fn files_under(folder: &Path, prefix: &str) -> Vec<Entry> {
 /// originalPack: the built-in interface as a pack to start from.
 pub fn original_pack(web: &Path, studio: &Path, version: &str) -> Vec<u8> {
     let readme = [
-        "Sentry Six Manager interface pack",
+        "Sentry Manager interface pack",
         "",
         "This is the built-in interface. Change any file, zip the folder and",
         "upload it under Settings > Interface. Files you delete from the pack",
@@ -769,20 +781,28 @@ pub mod tests {
     }
 
     #[test]
-    fn sentry_six_is_the_main_interface() {
+    fn sentry_is_the_main_interface() {
         let dir = tmp();
         let builtin = repo().join("examples/ui-packs");
-        let packs = Packs::new(dir.clone(), Arc::new(MemCtx::default()), Some(&builtin), Some("sentry-six".into()));
-        assert_eq!(packs.active().as_deref(), Some("sentry-six"));
+        let packs = Packs::new(dir.clone(), Arc::new(MemCtx::default()), Some(&builtin), Some("sentry".into()));
+        assert_eq!(packs.active().as_deref(), Some("sentry"));
         assert!(packs.root("web").is_some());
-        assert_eq!(packs.list()[0]["id"], "sentry-six");
+        assert_eq!(packs.list()[0]["id"], "sentry");
+        assert_eq!(packs.list()[0]["name"], "Sentry");
         let mut ids: Vec<String> = packs.list().iter().filter(|p| p["builtin"] == true).map(|p| p["id"].as_str().unwrap().to_string()).collect();
         ids.sort();
-        assert_eq!(ids, ["aurora", "daylight", "flux", "horizon", "sentry-six"]);
+        assert_eq!(ids, ["aurora", "daylight", "flux", "horizon", "sentry"]);
         packs.set_active(None).unwrap();
-        assert_eq!(packs.active().as_deref(), Some("sentry-six"), "Original saved: Sentry Six all the same");
+        assert_eq!(packs.active().as_deref(), Some("sentry"), "Original saved: Sentry all the same");
         packs.set_active(Some("horizon")).unwrap();
         assert_eq!(packs.active().as_deref(), Some("horizon"));
+        // its old id, saved or set as DEFAULT_UI before the rename, is the same pack
+        let old = MemCtx::default();
+        old.set_setting("ui-pack", &json!("sentry-six")).unwrap();
+        let renamed = Packs::new(dir.clone(), Arc::new(old), Some(&builtin), Some("sentry-six".into()));
+        assert_eq!(renamed.active().as_deref(), Some("sentry"), "a saved sentry-six is Sentry");
+        assert_eq!(renamed.list()[0]["id"], "sentry", "a DEFAULT_UI of sentry-six lists Sentry first");
+        assert_eq!(renamed.set_active(Some("sentry-six")).unwrap().as_deref(), Some("sentry"));
         assert!(packs.remove("flux").unwrap_err().1.contains("comes with"));
         assert_eq!(Packs::new(dir.clone(), Arc::new(MemCtx::default()), Some(&builtin), Some("nope".into())).active(), None);
         assert_eq!(Packs::new(dir.clone(), Arc::new(MemCtx::default()), Some(&builtin), None).active(), None);

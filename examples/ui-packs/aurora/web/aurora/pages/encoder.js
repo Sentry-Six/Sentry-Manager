@@ -5,10 +5,13 @@
 import '/web/vehicleEncoding.js';
 import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
 import { clipFailureWhy, withKeptOriginals } from '/web/clipFailure.js';
+import { resultText } from '/web/clipFailure.js';
+import { cpuLimitLine } from '/web/cpuLimits.js';
+import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import {
   $, $$, esc, icon, api, invoke, state, current, footageRoot, bytes, plural, pct, num, dur, when, ago, fin, ring, meter, toast,
-  confirmDialog, openDialog, store, empty, liveDraw, watts, hourName
+  confirmDialog, openDialog, store, empty, liveDraw, watts, hourName, clockPref
 } from '../core.js';
 import { splitDevices, deviceLabel, laneValue, jobLanes, groupMemory, groupBodyId, wireGroups } from '../nodelanes.js';
 import { follow, onBenchmark, streamReady, counts, Pace, ACTIVE, PAUSED, STATE_TEXT, CODEC, PROFILES, GROUPS, explain, apply, refreshCurrent } from '../conv.js';
@@ -54,8 +57,10 @@ export default {
     // (the Nodes page may have set a lane since this page was last open)
     form.lanes = store.get('enc-form', null)?.lanes || form.lanes;
     let snap = null;
+    let problem = ''; // why what converts cannot be shown
     let caps = null;
     let devices = [];
+    let devAnswer = null; // the devices answer (cpuLimits: CPU encodes at once here)
     let ctxInfo = null;
     let auto = null;
     let enc = null; // /api/stats encoder block
@@ -96,7 +101,7 @@ export default {
       $('#orbit', body).innerHTML = `<div class="orbit-path"></div><div class="orbit-path p2"></div>
         ${ring(frac, { size: 300, stroke: 14, cls: snap?.state === 'failed' ? 'bad' : PAUSED.has(snap?.state) ? 'warn' : '', label: `${pct(frac * 100)} processed` })}
         <div class="lanes${PAUSED.has(snap?.state) ? ' paused-orbit' : ''}">${lanesHtml}</div>
-        <div class="orbit-core"><span class="orbit-pct">${snap ? pct(frac * 100) : '—'}</span><span class="orbit-state">${snap ? esc(STATE_TEXT[snap.state] || snap.state) : 'Ready'}</span>${snap ? `<span class="muted small">${c.done} of ${c.total} clips</span>` : ''}</div>`;
+        <div class="orbit-core"><span class="orbit-pct">${snap ? pct(frac * 100) : '—'}</span><span class="orbit-state">${snap ? esc(STATE_TEXT[snap.state] || snap.state) : problem ? 'Not shown' : 'Ready'}</span>${snap ? `<span class="muted small">${c.done} of ${c.total} clips</span>` : ''}</div>`;
       $('#orbit', body).setAttribute('aria-hidden', 'true');
     }
 
@@ -104,6 +109,11 @@ export default {
     let liveShape = '';
     function drawLive() {
       const el = $('#live', body);
+      if (!snap && problem) {
+        liveShape = '';
+        el.innerHTML = `<h2 style="font-size:30px;font-weight:250">What converts can’t be shown</h2><p class="lead" style="margin-top:8px">${esc(problem)}</p>`;
+        return;
+      }
       if (!snap) {
         liveShape = '';
         el.innerHTML = `<h2 style="font-size:30px;font-weight:250">Nothing converting</h2>
@@ -122,19 +132,21 @@ export default {
       const src = snap.summary?.sourceVideoBytes ?? snap.counters?.sourceVideoBytes ?? 0;
       const lanes = Array.isArray(cfg.lanes) && cfg.lanes.length ? cfg.lanes : null;
       const prog = snap.progress || {};
-      const headHtml = `<p class="muted small">${esc(veh?.name || cfg.sourceRoot || '')} · ${esc(CODEC[cfg.codec] || cfg.codec || '')} · ${esc((PROFILES.find((x) => x[0] === cfg.profileId) || [])[1] || cfg.profileId || '')}${cfg.qualityLevel ? ` (${esc(cfg.qualityLevel)})` : ''} · ${cfg.outputMode === 'replace' ? 'replacing originals' : 'separate folder'} · verify ${esc(cfg.outputMode === 'replace' ? 'full' : cfg.verifyMode || 'full')}${cfg.autoConvert ? ' · automatic' : ''}</p>
-        <h2 style="font-size:30px;font-weight:250;margin:6px 0 16px">${esc(recovery ? (snap.startupRecovering ? 'Recovering the job' : 'A clip needs attention') : STATE_TEXT[snap.state] || snap.state)}</h2>`;
+      const since = pausedLine(snap, clockPref.h24);
+      const headHtml = `<p class="muted small">${esc(veh?.name || cfg.sourceRoot || '')} · ${esc(CODEC[cfg.codec] || cfg.codec || '')} · ${esc((PROFILES.find((x) => x[0] === cfg.profileId) || [])[1] || (cfg.profileId === 'smallest' ? 'Smallest (CPU only)' : cfg.profileId) || '')}${cfg.qualityLevel ? ` (${esc(cfg.qualityLevel)})` : ''} · ${cfg.outputMode === 'replace' ? 'replacing originals' : 'separate folder'} · verify ${esc(cfg.outputMode === 'replace' ? 'full' : cfg.verifyMode || 'full')}${cfg.autoConvert ? ' · automatic' : ''}</p>
+        <h2 style="font-size:30px;font-weight:250;margin:6px 0 ${since ? 6 : 16}px">${esc(recovery ? (snap.startupRecovering ? 'Recovering the job' : 'A clip needs attention') : STATE_TEXT[snap.state] || snap.state)}</h2>${since ? `<p class="small" data-paused style="color:var(--warn);margin:0 0 16px">${esc(since)}</p>` : ''}`;
       const statsHtml = `        <div class="enc-stats">
           <div class="stat"><span class="stat-label">Clips</span><span class="stat-val">${c.done} / ${c.total}</span>${meter(c.fraction * 100)}</div>
           <div class="stat"><span class="stat-label">Speed</span><span class="stat-val">${p.perMin ? `${num(p.perMin, 1)}/min` : '—'}</span><span class="muted tiny">${fin(prog.fps) ? `${num(prog.fps, 1)} fps now` : ''}</span></div>
           <div class="stat"><span class="stat-label">Time left</span><span class="stat-val">${active && !paused ? dur(p.leftMs) : '—'}</span><span class="muted tiny">started ${esc(when(snap.createdAt))}</span></div>
-          <div class="stat"><span class="stat-label">Saved</span><span class="stat-val">${bytes(saved)}</span><span class="muted tiny">${src ? `${pct((saved / src) * 100)} of ${bytes(src)}` : ''}</span></div>
+          <div class="stat"><span class="stat-label">${cfg.outputMode === 'separate' ? 'Copies smaller by' : 'Saved'}</span><span class="stat-val">${bytes(saved)}</span><span class="muted tiny">${src ? `${pct((saved / src) * 100)} of ${bytes(src)}` : ''}</span></div>
           <div class="stat"><span class="stat-label">Working now</span><span class="stat-val">${prog.encodingNow ?? c.working}</span><span class="muted tiny">${prog.waitingOnNode ? `${plural(prog.waitingOnNode, 'clip')} waiting on nodes` : enc?.run?.wh ? `${num(enc.run.wh, 1)} Wh so far${enc.run.nodeWh > 0 ? ` (${num(enc.run.nodeWh, 1)} on nodes)` : ''}` : ''}</span></div>
           ${power?.combined && power.nodes?.length ? `<div class="stat"><span class="stat-label">All servers</span><span class="stat-val">${watts(power.combined.totalW)}</span><span class="muted tiny">${esc([`this ${fin(power.totalW) ? Math.round(power.totalW) : '—'}`, ...power.nodes.map((n) => `${n.name} ${n.online && fin(n.totalW) ? Math.round(n.totalW) : n.online ? '?' : 'off'}`)].join(' · '))}</span></div>` : ''}
           <div class="stat"><span class="stat-label">Problems</span><span class="stat-val" style="${c.failed ? 'color:var(--bad)' : ''}">${c.failed + (snap.recovery?.action === 'manual-intervention' ? 1 : 0)}</span><span class="muted tiny">${c.skipped ? `${c.skipped} skipped` : ''}</span></div>
         </div>`;
       const ctrlHtml = recovery ? `<p class="note warn" role="status">${esc(recovery)}</p>` : `        ${active && !lanes ? `<div class="row" style="margin-top:18px"><span class="small">Conversions at once</span><div class="stepper" role="group" aria-label="Conversions at once"><button class="btn ghost" type="button" data-conc="-1" aria-label="Fewer at once">−</button><output id="conc">${cfg.concurrency || 1}</output><button class="btn ghost" type="button" data-conc="1" aria-label="More at once">+</button></div></div>` : ''}
         ${active && lanes ? `<div class="stack" style="margin-top:18px;gap:8px"><span class="small">Conversions at once, per device</span>${laneSteppers(lanes, true)}</div>` : ''}
+        ${active ? ((line) => (line ? `<p class="muted small cpu-limit" style="margin-top:8px">${esc(line)}</p>` : ''))(cpuLimitLine(devAnswer, { codec: cfg.codec, profileId: cfg.profileId, concurrency: cfg.concurrency, lanes: cfg.lanes })) : ''}
         <div class="actions start">
           ${active && !paused ? `<button class="btn" type="button" data-act="pause">${icon('pause')} Pause</button>` : ''}
           ${paused || (snap.state === 'failed' && snap.error?.code === 'RECOVERY_REQUIRED') ? `<button class="btn primary" type="button" data-act="resume">${icon('play')} Resume</button>` : ''}
@@ -221,9 +233,9 @@ export default {
       };
       const order = { processing: 0, failed: 1, queued: 2, completed: 3, skipped: 4 };
       const shown = [...items].sort((a, b) => (order[a.state] ?? 5) - (order[b.state] ?? 5)).slice(0, 200);
-      box.innerHTML = shown.length ? `<table class="tbl stack-sm"><thead><tr><th>Clip</th><th>State</th><th>Size</th></tr></thead><tbody>${shown.map((i) => `<tr><td data-label="Clip">${esc(i.relativePath || i.id)}</td>
-        <td data-label="State"><span class="chip ${i.state === 'completed' ? 'green' : i.state === 'failed' ? 'red' : i.state === 'processing' ? 'teal' : ''}">${esc(ITEM_TEXT[i.state] || i.state)}</span>${i.resultCode && i.resultCode !== 'source-unfinished-file' && i.state !== 'completed' ? ` <span class="muted tiny">${esc(String(i.resultCode).replace(/[_-]+/g, ' '))}</span>` : ''}${i.state === 'completed' && i.offTarget ? ` <span class="muted tiny">kept: ${esc(i.offTarget.savedPercent)}% smaller (target ${esc(i.offTarget.targetPercent)}%)</span>` : ''}${whyBox(i)}</td>
-        <td data-label="Size" class="mono small">${bytes(i.sourceBytes)}${fin(i.outputBytes) ? ` → ${bytes(i.outputBytes)}` : ''}</td></tr>`).join('')}</tbody></table>${snap.itemsTruncated ? `<p class="muted tiny" style="padding:8px 12px">Showing ${shown.length} of ${c.total} clips.</p>` : ''}` : '<p class="muted" style="padding:12px">Finding clips…</p>';
+      box.innerHTML = shown.length ? `<table class="tbl stack-sm"><thead><tr><th>Clip</th><th>State</th><th>Size</th></tr></thead><tbody>${shown.map((i) => `<tr><td data-label="Clip">${esc(i.relativePath || i.id)}${i.kind === 'asset' ? ' <span class="muted tiny">(event file)</span>' : ''}</td>
+        <td data-label="State"><span class="chip ${i.state === 'completed' ? 'green' : i.state === 'failed' ? 'red' : i.state === 'processing' ? 'teal' : ''}">${esc(i.resultCode === 'source-unfinished-file' ? 'Kept as recorded' : ITEM_TEXT[i.state] || i.state)}</span>${i.state !== 'completed' && (i.failure?.code || i.resultCode) ? ` <span class="muted tiny">${esc(resultText(i.failure?.code || i.resultCode))}</span>` : ''}${i.state === 'completed' && i.offTarget ? ` <span class="muted tiny">kept: ${esc(i.offTarget.savedPercent)}% smaller (target ${esc(i.offTarget.targetPercent)}%)</span>` : ''}${whyBox(i)}</td>
+        <td data-label="Size" class="mono small">${bytes(i.sourceBytes)}${fin(i.outputBytes) ? ` → ${bytes(i.outputBytes)}` : ''}</td></tr>`).join('')}</tbody></table>${snap.itemsTruncated ? `<p class="muted tiny" style="padding:8px 12px">Showing ${shown.length} of ${snap.itemCount} clips.</p>` : ''}` : '<p class="muted" style="padding:12px">Finding clips…</p>';
       box.scrollTop = top;
       const t = snap.timings?.totalMs;
       if (t && snap.timings.files) {
@@ -274,6 +286,16 @@ export default {
       return cfg;
     }
 
+    // under "Conversions at once": fewer CPU encodes run at once here than set, and why
+    function cpuNote() {
+      const n = $('#f-cpulimit', body);
+      if (!n) return;
+      const lanes = multiDevice() ? devices.map((d) => ({ device: d.id, concurrency: Number(laneNext(d)) })) : null;
+      const line = cpuLimitLine(devAnswer, { codec: form.codec, profileId: form.profileId, concurrency: form.concurrency, lanes });
+      n.textContent = line;
+      n.hidden = !line;
+    }
+
     function drawStart() {
       const panel = $('#start-panel', body);
       const v = veh();
@@ -308,6 +330,7 @@ export default {
             ${multiDevice() ? '' : `<div class="field">Conversions at once<div class="stepper" role="group" aria-label="Conversions at once"><button class="btn ghost" type="button" data-fc="-1" aria-label="Fewer">−</button><output id="f-conc">${form.concurrency}</output><button class="btn ghost" type="button" data-fc="1" aria-label="More">+</button></div></div>`}
           </div>
           ${multiDevice() ? `<div class="field">Conversions at once, per device<div class="lane-list">${laneSteppers([], false)}</div></div>` : ''}
+          <p class="muted small cpu-limit" id="f-cpulimit" role="status" hidden></p>
           <div class="field">Clips, in this order<ol class="order">${form.groups.map((g, i) => `<li><label class="check"><input type="checkbox" data-group="${g}"${form.included.includes(g) ? ' checked' : ''}> ${esc(GROUPS.find((x) => x[0] === g)[1])}</label><button class="btn ghost icon" type="button" data-up="${i}" aria-label="Move ${esc(GROUPS.find((x) => x[0] === g)[1])} up"${i ? '' : ' disabled'}>${icon('up')}</button></li>`).join('')}</ol></div>
           <details class="more-info"><summary>Network</summary><div class="seg big" role="group" aria-label="Network mode" style="margin-top:6px">${[['auto', 'Automatic'], ['staging', 'Copy to the server first'], ['direct', 'Read in place']].map(([k, l]) => `<button type="button" data-f="networkMode" data-v="${k}" aria-pressed="${form.networkMode === k}">${l}</button>`).join('')}</div></details>
           <p class="err" id="start-err" role="alert"></p>
@@ -316,6 +339,7 @@ export default {
         </form>`;
       wireGroups(panel, groupMem);
       showSaved(v);
+      cpuNote();
     }
     // the vehicle's saved settings (Encoding per vehicle) in one line;
     // "Load these" fills the form, nothing changes by itself
@@ -340,6 +364,8 @@ export default {
     }
 
     // ---------- automatic conversion ----------
+    const whyNow = () => (auto?.settings?.enabled ? autoWhy(auto, footageRoot(veh()), nameOfRoot) : '');
+    const nameOfRoot = (root) => state.vehicles.find((x) => footageRoot(x) === root || x.root === root)?.name || '';
     function drawAuto() {
       const panel = $('#auto-panel', body);
       if (!auto) {
@@ -352,9 +378,10 @@ export default {
       const winMode = !w ? 'any' : w.follow === 'off-peak' ? 'offpeak' : 'hours';
       const name = (root) => state.vehicles.find((x) => footageRoot(x) === root || x.root === root)?.name || root;
       const hours = Array.from({ length: 24 }, (_, h) => h);
+      const autoNow = whyNow();
       panel.innerHTML = `<div class="panel-head"><h2>Automatic conversion</h2><span class="chip ${s.enabled ? 'green' : ''}">${s.enabled ? 'On' : 'Off'}</span></div>
         <p class="lead">New footage is converted by itself, with the settings above, for the vehicles you turn on here.</p>
-        ${(s.configs || []).length ? `<ul class="list" style="margin-top:14px">${s.configs.map((c) => `<li class="attn"><div><b>${esc(name(c.sourceRoot))}</b><br><span class="muted small">${esc(CODEC[c.codec] || c.codec)} · ${esc(c.profileId)}${c.qualityLevel ? ` (${esc(c.qualityLevel)})` : ''} · ${c.outputMode === 'replace' ? 'replace originals' : 'separate folder'}${st.activeSource === c.sourceRoot ? ' · converting now' : ''}</span></div><button class="btn sm" type="button" data-auto-remove="${esc(c.sourceRoot)}">Remove</button></li>`).join('')}</ul>` : '<p class="muted small" style="margin-top:10px">No vehicle is converted automatically.</p>'}
+        ${(s.configs || []).length ? `<ul class="list" style="margin-top:14px">${s.configs.map((c) => `<li class="attn"><div><b>${esc(name(c.sourceRoot))}</b><br><span class="muted small">${esc(CODEC[c.codec] || c.codec)} · ${esc(window.SentryVehicleEncoding.sizeWords(c, { short: true }))} · ${c.outputMode === 'replace' ? 'replace originals' : 'separate folder'}${st.activeSource === c.sourceRoot ? ' · converting now' : ''}</span></div><button class="btn sm" type="button" data-auto-remove="${esc(c.sourceRoot)}">Remove</button></li>`).join('')}</ul>` : '<p class="muted small" style="margin-top:10px">No vehicle is converted automatically.</p>'}
         <div class="form" style="margin-top:16px">
           <label class="field">How often<select class="input" id="a-int">${INTERVALS.map(([m, l]) => `<option value="${m}"${s.intervalMinutes === m ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
           <label class="field">When<select class="input" id="a-win"><option value="any"${winMode === 'any' ? ' selected' : ''}>Any time</option><option value="offpeak"${winMode === 'offpeak' ? ' selected' : ''}>Off-peak electricity hours</option><option value="hours"${winMode === 'hours' ? ' selected' : ''}>Between set hours</option></select></label>
@@ -362,7 +389,8 @@ export default {
           <label class="check full"><input type="checkbox" id="a-hold"${s.holdManual ? ' checked' : ''}> Also pause conversions I start by hand outside these hours</label>
           <label class="check full"><input type="checkbox" id="a-keep"${s.keepRunning ? ' checked' : ''}> Let a running conversion finish when the hours end</label>
         </div>
-        <p class="muted small">${st.lastCheckAt ? `Last checked ${esc(ago(st.lastCheckAt))}${fin(st.lastNewFiles) ? `, ${plural(st.lastNewFiles, 'new clip')}` : ''}. ` : ''}${s.enabled && st.nextCheckAt ? `Next check ${esc(when(st.nextCheckAt))}.` : ''}${st.pausedForWindow ? ' Paused outside the hours.' : ''}${st.error ? ` <span style="color:var(--bad)">${esc(typeof st.error === 'string' ? st.error : explain(st.error))}</span>` : ''}</p>
+        <p class="muted small">${st.lastCheckAt ? `Last checked ${esc(ago(st.lastCheckAt))}${fin(st.lastNewFiles) ? `, ${plural(st.lastNewFiles, 'new clip')}` : ''}. ` : ''}${s.enabled && st.nextCheckAt ? `Next check ${esc(when(st.nextCheckAt))}.` : ''}${st.pausedForWindow ? ' Paused outside the hours.' : ''}${st.error ? ` <span style="color:var(--bad)">${esc(explain(typeof st.error === 'string' ? { code: st.error } : st.error))}</span>` : ''}</p>
+        <p class="small" data-auto-why${autoNow ? '' : ' hidden'}>${autoNow ? `${esc(autoNow)}.` : ''}</p>
         <div class="actions">
           <button class="btn" type="button" id="a-check"${s.enabled ? '' : ' disabled'}>${icon('refresh')} Check now</button>
           ${s.enabled ? '<button class="btn" type="button" id="a-off">Turn off</button>' : ''}
@@ -434,8 +462,9 @@ export default {
     };
 
     let lastState = null;
-    const stop = follow((s) => {
+    const stop = follow((s, why) => {
       snap = withKeptOriginals(s);
+      problem = why;
       if (dead) return;
       // (each part waits while text in it is highlighted)
       liveDraw(ORBIT(), drawOrbit);
@@ -462,6 +491,10 @@ export default {
     ]);
     caps = capR.ok ? capR.value : null;
     devices = devR.ok ? (devR.value?.devices || []) : [];
+    devAnswer = devR.ok ? devR.value : null;
+    // (a node's number set under Nodes, also from another interface or browser)
+    const setCounts = window.SentryVehicleEncoding.withNodeCounts?.('aurora', form.lanes, devices, { missing: true });
+    if (setCounts) { form.lanes = setCounts; saveForm(); }
     auto = autoR.ok ? autoR.value : null;
     ctxInfo = info;
     if (!capR.ok) toast(explain(capR.error), 'bad');
@@ -469,6 +502,7 @@ export default {
     drawLive();
     drawStart();
     drawAuto();
+    const stopWhy = keepWhy(() => (dead ? null : $('#auto-panel [data-auto-why]', body)), async () => { const r = await invoke('getAuto'); if (r.ok) { auto = r.value; if (freshPause(snap, auto)) liveDraw(ORBIT(), drawLive); } return whyNow(); });
     drawBench();
     pollStats();
 
@@ -518,6 +552,7 @@ export default {
           saveForm();
           lane.parentElement.querySelector('output').textContent = form.lanes[id];
           groupTotals($('#start-panel', body));
+          cpuNote();
         }
         return;
       }
@@ -526,6 +561,7 @@ export default {
         form.concurrency = Math.max(1, Math.min(64, form.concurrency + Number(fc.dataset.fc)));
         saveForm();
         $('#f-conc', body).textContent = form.concurrency;
+        cpuNote();
         return;
       }
       const f = t.closest('[data-f]');
@@ -533,6 +569,7 @@ export default {
         form[f.dataset.f] = f.dataset.v;
         saveForm();
         $$(`[data-f="${f.dataset.f}"]`, body).forEach((b) => b.setAttribute('aria-pressed', String(b === f)));
+        cpuNote();
         return;
       }
       const up = t.closest('[data-up]');
@@ -559,10 +596,23 @@ export default {
         await setAuto(autoPayload({ enabled: true, config }), `${veh().name} is converted automatically.`);
         return;
       }
-      if (t.closest('#a-off')) { await setAuto(autoPayload({ enabled: false }), 'Automatic conversion is off.'); return; }
+      const offBtn = t.closest('#a-off');
+      if (offBtn) {
+        // (off is no vehicle left in it: enabled false alone changes nothing. Their settings stay saved)
+        offBtn.disabled = true;
+        const off = autoPayload({ enabled: false });
+        for (const c of auto.settings.configs || []) {
+          const r = await invoke('setAuto', { ...off, removeSource: c.sourceRoot });
+          if (!r.ok) { toast(explain(r.error), 'bad'); drawAuto(); return; }
+          auto = r.value;
+        }
+        toast('Automatic conversion is off.');
+        drawAuto();
+        return;
+      }
       if (t.closest('#a-check')) {
         const r = await invoke('checkAutoNow');
-        if (r.ok) { auto = r.value; drawAuto(); toast('Checking for new footage…'); } else toast(explain(r.error), 'bad');
+        if (r.ok) { auto = r.value; drawAuto(); toast(checkedNow(auto, footageRoot(veh()), nameOfRoot)); } else toast(explain(r.error), 'bad');
         return;
       }
       if (t.closest('#b-run')) { runBench(); return; }
@@ -592,6 +642,7 @@ export default {
         saveForm();
         return;
       }
+      if (t.id === 'a-win' && auto.settings.enabled) { setAuto(autoPayload(), 'Saved.'); return; }
       if (t.id === 'a-win') { auto.settings.window = t.value === 'any' ? null : t.value === 'offpeak' ? { follow: 'off-peak' } : { startHour: 22, endHour: 6 }; drawAuto(); return; }
       if (['a-int', 'a-from', 'a-to', 'a-hold', 'a-keep'].includes(t.id) && auto.settings.enabled) setAuto(autoPayload(), 'Saved.');
       if (t.id === 'b-h265' || t.id === 'b-av1') store.set(t.id, t.checked);
@@ -681,6 +732,7 @@ export default {
         clearTimeout(statsTimer);
         stop();
         stopBench();
+        stopWhy();
       }
     };
   }

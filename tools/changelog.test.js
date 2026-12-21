@@ -11,19 +11,19 @@ const entry = (version, build) => ({
 const source = (...versions) => ({ versions });
 const published = build => entry(String(build), build);
 const stamp = (...args) => require('./stampChangelog.js').stamp(...args);
-const model = () => import('../web/changelog.js');
+
 
 test('published history includes every successful build and both Viewer credits', () => {
   const data = JSON.parse(fs.readFileSync(path.join(__dirname, '../changelog.json')));
   const historical = [32,31,30,28,27,26,25,24,23,22,21,20,19,18,16,14,12,11,9,8,7,6,4,2,1];
   // Valid after a new release is added too. Failed runs in this historical range stay absent.
-  assert.deepEqual(data.versions.filter(e => Number.isInteger(e.build) && e.build <= 32).map(e => e.build), historical);
-  assert.ok(data.versions.some(e => e.changes.filter(c => /chufleco/i.test(c.description)).length === 2));
-  assert.equal(new Set(data.versions.map(e => e.version)).size, data.versions.length);
-  for (const e of data.versions) {
-    assert.match(e.date, /^\d{4}-\d{2}-\d{2}$/);
-    assert.ok(e.version && e.title && e.changes.length);
-    for (const c of e.changes) assert.ok(['feature','improvement','fix'].includes(c.type) && c.description.trim());
+  assert.deepEqual(data.builds.filter(e => Number.isInteger(e.build) && e.build <= 32).map(e => e.build), historical);
+  assert.ok(data.builds.some(e => e.changes.filter(c => /chufleco/i.test(c.text)).length === 2));
+  assert.equal(new Set(data.builds.map(e => e.build)).size, data.builds.length);
+  for (const e of data.builds) {
+    if (e.build !== 'next') assert.match(e.date, /^\d{4}-\d{2}-\d{2}$/);
+    assert.ok(e.build && e.title && e.changes.length);
+    for (const c of e.changes) assert.ok(['new','improved','fixed','security'].includes(c.type) && c.text.trim());
   }
 });
 
@@ -68,51 +68,23 @@ test('the stamping CLI uses the published OCI config and leaves the file intact 
   assert.deepEqual(JSON.parse(fs.readFileSync(file)), previous);
 });
 
-test('history sorts by numeric build and only includes published, unseen builds through the installed one', async () => {
-  const { history, between } = await model();
-  const local = [published(7), published(12), entry('future','next')];
-  const remote = [published(19), published(14), published(7)];
-  const all = history(local, remote);
-  assert.deepEqual(all.map(e => e.build), [19,14,12,7]);
-  assert.deepEqual(between(all, 7, 14).map(e => e.build), [14,12]);
-  assert.deepEqual(between(all, 14, 14), []);
-  assert.deepEqual(history(local, null).map(e => e.build), [12,7]);
+test('the Image workflow carries Build 51 into the new format and stamps next only once', () => {
+  const doc = { builds: [{build: 'next', title: 'Update', changes: [{type: 'new', text: 'Hourly playback.'}]}] };
+  const release = stamp(doc, source(published(51)), 52, '2026-12-20');
+  assert.deepEqual(release.builds.map(e => e.build), [52,51]);
+  assert.equal(release.builds[1].changes[0].text, 'Play a full day.');
+  assert.deepEqual(stamp(doc, release, 53, '2026-12-21'), release);
+  assert.throws(() => stamp(doc, release, 50, '2026-12-21'));
+  assert.equal(doc.builds[0].build, 'next');
 });
 
-test('first visit, reload, rollback, an empty update and a skipped build share one browser high-water mark', async () => {
-  const { recordVisit } = await model();
-  const bag = new Map();
-  const storage = {getItem: k => bag.get(k) ?? null, setItem: (k,v) => bag.set(k,v)};
-  const entries = [published(19), published(14), published(12), published(7)];
-  const visit = n => recordVisit(storage, n, entries).map(e => e.build);
-  assert.deepEqual(visit(null), []);
-  assert.equal(bag.size, 0);
-  assert.deepEqual(visit(7), []);
-  assert.deepEqual(visit(7), []);
-  assert.deepEqual(visit(10), []);
-  assert.deepEqual(visit(16), [14,12]);
-  assert.deepEqual(visit(7), []);
-  assert.deepEqual(visit(16), []);
-  assert.deepEqual(visit(19), [19]);
-  assert.deepEqual(recordVisit({getItem() {throw Error('storage unavailable');}}, 19, entries), []);
-});
-
-test('badges have a fixed vocabulary and every field from a release is rendered as text', async () => {
-  const { renderEntries } = await model();
-  const hostile = '<img src=x onerror=x>&"';
-  const e = entry(hostile, 7);
-  e.title = hostile;
-  e.changes = ['feature','improvement','fix','constructor',hostile].map(type => ({type, description: hostile}));
-  const html = renderEntries([e]);
-  for (const glyph of ['✦','↑','✓','•']) assert.ok(html.includes(glyph));
-  assert.ok(!html.includes('<img') && !html.includes('class="constructor"'));
-  assert.equal(html.split('&lt;img').length - 1, 6);
-});
-
-test('unavailable or incompatible servers hide the entry without raising a UI error', async () => {
-  const { readChangelog } = await model();
-  for (const get of [async () => {throw Error('offline');}, async () => ({ok:false}), async () => ({ok:true,json: async () => ({})})])
-    assert.equal(await readChangelog(get), null);
-  const data = {build: 7, versions:[published(7)], newer:[]};
-  assert.deepEqual(await readChangelog(async () => ({ok:true,json: async () => data})), data);
+test('Studio displays the installed Manager builds through the existing translated dialog', () => {
+  const script = fs.readFileSync(path.join(__dirname, '../src/renderer/scripts/ui/settingsModal.js'), 'utf8');
+  const body = script.slice(script.indexOf('function managerVersions('), script.indexOf('function renderFullChangelog('));
+  const versions = new Function('t', body + 'return managerVersions;')((key, args) => args ? 'Build ' + args.number : key);
+  const entry = { build: 52, date: '2026-12-21', title: 'Footage', changes: [{ type: 'new', text: 'Play one hour.' }] };
+  assert.deepEqual(versions([entry]), [{ label: 'Build 52', title: entry.title, date: entry.date,
+    changes: [{type: 'feature', description: 'Play one hour.'}] }]);
+  assert.match(script, /renderFullChangelog\(managerVersions\(builds\)\)/);
+  assert.doesNotMatch(script, /startChangelog/);
 });

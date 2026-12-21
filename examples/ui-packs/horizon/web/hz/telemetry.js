@@ -2,6 +2,7 @@
 // returns { frames: [[timestampMs, base64 SeiMetadata], ...] }; this decodes the
 // protobuf records (see dashcam.proto: gear, speed, pedals, blinkers, autopilot,
 // GPS, heading, acceleration).
+import { pedalScale } from '/web/pedalScale.js';
 
 const GEAR = ['P', 'D', 'R', 'N'];
 const PILOT = ['off', 'FSD', 'Autosteer', 'TACC'];
@@ -56,23 +57,27 @@ export function decode(b64) {
 }
 
 const memo = new Map();
-/** { t: [ms], r: [records] } for a clip, or null when it has none. */
+/** { t: [ms], r: [records], pedal } for a clip, or null when it has none (pedal: a pedal reading in percent).
+ * Fails when it could not be read: that is not remembered, so the next call asks again. */
 export function load(path) {
   if (memo.has(path)) return memo.get(path);
   const job = fetch(`/api/telemetry?path=${encodeURIComponent(path)}`, { credentials: 'same-origin' })
-    .then((res) => (res.ok ? res.json() : null))
+    .then((res) => { if (!res.ok) throw new Error(`telemetry: ${res.status}`); return res.json(); })
     .then((data) => {
       const fr = Array.isArray(data?.frames) ? data.frames : [];
       if (!fr.length) return null;
-      return { t: fr.map((x) => Number(x[0])), r: fr.map((x) => decode(x[1])) };
-    })
-    .catch(() => null);
+      const r = fr.map((x) => decode(x[1]));
+      return { t: fr.map((x) => Number(x[0])), r, pedal: pedalScale(r.map((x) => x.pedal), path) };
+    });
+  job.catch(() => { if (memo.get(path) === job) memo.delete(path); });
   memo.set(path, job);
   if (memo.size > 30) memo.delete(memo.keys().next().value);
   return job;
 }
 
-/** The record shown at media time ms. */
+// A parked car records nothing: a record further away than this is not of this picture.
+const STALE_MS = 3000;
+/** The record shown at media time ms; null where the car recorded none. */
 export function at(tel, ms) {
   if (!tel) return null;
   let lo = 0;
@@ -81,7 +86,7 @@ export function at(tel, ms) {
     const mid = (lo + hi + 1) >> 1;
     if (tel.t[mid] <= ms) lo = mid; else hi = mid - 1;
   }
-  return tel.r[lo];
+  return Math.abs(tel.t[lo] - ms) > STALE_MS ? null : tel.r[lo];
 }
 
 /** Frames per second from the record spacing. */

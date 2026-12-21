@@ -2,9 +2,9 @@
 
 [← Back to the README](../README.md)
 
-**Export** in the Viewer turns a stretch of footage into one video file:
-the cameras in a grid (or one camera), with the date, time and speed burned
-in. The server renders it, so it works the same from a phone.
+**Export** in the Viewer turns a stretch of footage into video: the cameras
+in a grid, each camera as a file of its own, or one camera, with the date,
+time and speed burned in. The server renders it, so it works the same from a phone.
 
 Every interface has it: the built-in Viewer (the download button in the
 playback bar), Horizon, Flux, Aurora (under **⋯** on a phone) and Daylight,
@@ -12,9 +12,16 @@ or press **e** in any of them.
 
 ## Making one
 
-1. Play or scrub to where the video should start and open **Export**.
+1. Play or scrub to where the video should start and open **Export**. The
+   panel shows the player's time of day (*Player now at …*): that is what
+   **Set start here** takes.
 2. Press **Set start here**. The end is put 30 seconds later, so you see
-   the clips at once.
+   the clips at once. **−5 s, −1 s, +1 s, +5 s** move the start or the end
+   a little, across clips. Neither the 30 seconds nor a nudge jumps over a
+   gap in the footage (a whole day joins drives hours apart): they stop at
+   the end of the drive. A stretch you set over a gap says so, with the
+   times it skips. In Horizon **Go to** shows that moment in the player,
+   paused, and the stretch is drawn on the timeline.
 3. Play or scrub to the end and press **Set end here**. The panel stays
    open beside the player, so you can keep playing, scrubbing and switching
    clips. On a phone it covers the controls: close it with **✕**, move, and
@@ -23,10 +30,12 @@ or press **e** in any of them.
    type (Recent, Sentry, Saved), how many cameras it has, and which part of
    it is used (`0:40–1:00`, or *whole clip*). It also says how long the
    video will be.
-5. Choose **All cameras (grid)** or one camera, and mph or km/h, then press
-   **Export video**.
+5. Choose **All cameras in one video (grid)**, **Each camera, separate
+   files**, or one camera, and mph or km/h, then press **Export video**.
 6. The bar shows the progress (**Jobs** shows it too). When it is done,
-   press **Download video**.
+   press **Download video** (or, for separate files, the download for each
+   camera). **Jobs** (**Activity** in the Sentry interface) has the same
+   downloads on the finished export, for as long as the server keeps it.
 
 ## What you get
 
@@ -37,10 +46,22 @@ or press **e** in any of them.
   1920 × 960). Cars without pillar cameras get 2 × 2 (1280 × 960). Each tile
   is named.
 - **One camera:** that camera's picture, up to 1920 pixels wide.
+- **Each camera, separate files:** one MP4 per camera the clips have, each
+  like a one-camera export, with its own download (`… Front.mp4`,
+  `… Rear.mp4`). It takes about as long as that many one-camera exports.
 - **Burned in:** the date and time (in the 12- or 24-hour clock chosen in
   Settings) and the speed, from Tesla's telemetry, each second.
 - A camera a clip doesn't have, or whose file is damaged, is a black tile;
   a clip that can't be read at all is left out. The job says which.
+- A camera whose file ends before the others is black from there on, and the
+  clip ends where its longest camera does, so a video can come out a little
+  shorter than the stretch you chose.
+- Footage deleted after the Viewer listed it is black or left out the same
+  way. When none of it is left, the export is refused: reload the Viewer.
+- In **separate files**, a camera a clip doesn't have is black for that
+  clip, so every camera's video is the same length and they line up. The
+  speed comes from the front camera in every file. Separate files can be up
+  to three hours of video in all: 30 minutes with six cameras, 45 with four.
 
 ## Privacy
 
@@ -62,5 +83,15 @@ original clips, and the exported video is made new.
   footage. A GPU that fails on an export renders it again on the CPU, and
   `EXPORT_ENCODER=cpu` always uses the CPU. The job says when the GPU made it.
 - The finished file is kept on the server for **a day** (the 10 newest at
-  most), in `data/exports`, then removed. Download it before then.
+  most), in `data/exports`, then removed. Download it before then. A restart
+  or an update doesn't lose it; an export still waiting or being made stops
+  with the restart, so start it again. A download that was cut off can be resumed.
+- When the footage share goes away, the export waits up to 5 minutes for it and
+  then fails with the reason.
+- A video takes about twice its own size on the disk with the server's data
+  folder while it is made: its clips, then the joined video beside them (a
+  half-hour grid is about 600 MB, so 1.2 GB). Separate files per camera take
+  their own total and one camera more. An export that can't fit stops as
+  early as that is certain, and says how much is free and, once a minute of
+  it is made, about how much it needs. Nothing unfinished is left behind.
 - No sound: Tesla's cameras record none.

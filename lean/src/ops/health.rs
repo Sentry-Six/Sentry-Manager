@@ -6,11 +6,11 @@
 //! A check: { detail, hint, id, group, label, status: ok | warn | bad | skip }
 //! (that key order: health.js spreads the check over { detail: '', hint: '' }).
 
-use super::ctx::{Level, OpsCtx};
+use super::ctx::{Level, OpsCtx, ShareStatus};
 use super::js::to_fixed;
 use super::notes::Notes;
 use super::snapshots::Snapshots;
-use super::store::{now_ms, Note};
+use super::store::{now_ms, DbResult, Note};
 use super::sys;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -46,6 +46,15 @@ fn encoder_failure(message: &str) -> Value {
     failure["code"] = json!("CONVERTER_FAILED");
     failure["message"] = json!(message);
     failure
+}
+
+/// How much of a share is free (0 to 1), when its size is known.
+fn free_ratio(st: &ShareStatus) -> Option<f64> {
+    match (st.total_bytes.filter(|t| *t != 0.0), st.free_bytes) {
+        (Some(t), Some(f)) => Some(f / t),
+        (Some(_), None) => Some(0.0),
+        _ => None,
+    }
 }
 
 /// Every check, in the order health.js runs them.
@@ -100,13 +109,15 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
         let list = s.list();
         let newest = list.first();
         let age = newest.and_then(|n| n["at"].as_f64()).map(|at| (now_ms() as f64 - at) / 86_400_000.0);
+        let old = age.is_some_and(|a| a > 2.0);
+        let hint = if newest.is_none() || old { s.no_room().map(|w| format!("No snapshot can be made: {w}. Free some space on the disk the data folder is on.")) } else { None };
         out.push(check(
             "snapshots",
             "Data folder",
             "Daily database snapshot",
-            if newest.is_none() || age.is_some_and(|a| a > 2.0) { "warn" } else { "ok" },
+            if newest.is_none() || old { "warn" } else { "ok" },
             &newest.map_or("None yet: the first is made a minute after the app starts.".to_string(), |n| format!("Newest: {}", n["day"].as_str().unwrap_or(""))),
-            if newest.is_some() && age.is_some_and(|a| a > 2.0) { "Snapshots are not being made: check that the data folder can be written." } else { "" },
+            hint.as_deref().unwrap_or(if newest.is_some() && old { "Snapshots are not being made: check that the data folder can be written." } else { "" }),
         ));
     }
 
@@ -141,17 +152,16 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
             };
             let hint = if st.read_only {
                 "Conversions, the Recycle Bin and restoring are off. Mount it read-write (no :ro) to use them."
+            } else if st.writable == Some(false) && st.full {
+                // (no matter of permissions)
+                st.hint.as_deref().filter(|h| !h.is_empty()).unwrap_or("Empty the Recycle Bin, or free some space on it.")
             } else if st.writable == Some(false) {
                 "Conversions, the Recycle Bin and restoring need write access: give the share user write permission."
             } else {
                 ""
             };
             out.push(check(&format!("write-{}", v.id), &group, "Footage share can be written", status, &detail, hint));
-            let ratio = match (st.total_bytes.filter(|t| *t != 0.0), st.free_bytes) {
-                (Some(t), Some(f)) => Some(f / t),
-                (Some(_), None) => Some(0.0),
-                _ => None,
-            };
+            let ratio = free_ratio(st);
             out.push(check(
                 &format!("space-{}", v.id),
                 &group,
@@ -192,9 +202,9 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
         Ok(line) => line.find(" Copyright").map_or(line.clone(), |i| line[..i].to_string()),
         Err(e) => e.clone(),
     };
-    out.push(check("ffmpeg", "Video", "ffmpeg runs", if ff.is_ok() { "ok" } else { "bad" }, &ff_detail, if ff.is_ok() { "" } else { "The image is damaged: pull it again (docker compose pull && docker compose up -d)." }));
+    out.push(check("ffmpeg", "Video", "ffmpeg runs", if ff.is_ok() { "ok" } else { "bad" }, &ff_detail, if ff.is_ok() { "" } else { "The image is damaged: install it again (see Settings → Updates)." }));
     let fp = sys::first_line(&ctx.ffprobe_path(), &["-hide_banner", "-version"], ten);
-    out.push(check("ffprobe", "Video", "ffprobe runs", if fp.is_ok() { "ok" } else { "bad" }, fp.as_ref().err().map_or("", |e| e.as_str()), if fp.is_ok() { "" } else { "The image is damaged: pull it again." }));
+    out.push(check("ffprobe", "Video", "ffprobe runs", if fp.is_ok() { "ok" } else { "bad" }, fp.as_ref().err().map_or("", |e| e.as_str()), if fp.is_ok() { "" } else { "The image is damaged: install it again (see Settings → Updates)." }));
     let gpus = ctx.usable_gpus();
     let conv = ctx.converter();
     if let Some(message) = &conv.message {
@@ -236,6 +246,10 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
         };
         out.push(check("https", "Access", "HTTPS", status, t.detail.as_deref().unwrap_or(""), if t.mode == "off" && !t.trust_proxy { "Plain HTTP: only use it behind a reverse proxy that does HTTPS." } else { "" }));
     }
+    let left_out = ctx.proxies_left_out();
+    if !left_out.is_empty() {
+        out.push(check("proxies", "Access", "Trusted proxies", "warn", &left_out.join(" "), "Use the proxy's IP address or its network's range (172.18.0.0/16), not its name, and recreate the container."));
+    }
     out
 }
 
@@ -245,6 +259,9 @@ pub struct Health {
     running: Mutex<bool>,
     done: Condvar,
 }
+
+/// How often what is still broken is checked again by itself.
+const RECHECK_MS: i64 = 30 * 60 * 1000;
 
 /// The longest a caller waits for a run already going before it takes the last result.
 const RUN_WAIT: Duration = Duration::from_secs(120);
@@ -304,6 +321,26 @@ impl Health {
         res
     }
 
+    /// Whether what the last run found broken is worth checking again now: a vehicle's check at
+    /// once when its share is fine again (or the vehicle is gone), anything else every half hour.
+    pub fn recheck_due(&self, ctx: &dyn OpsCtx, now: i64) -> bool {
+        let Some(last) = self.last() else { return false };
+        let bad: Vec<String> = last["checks"].as_array().into_iter().flatten().filter(|c| c["status"] == "bad").filter_map(|c| c["id"].as_str().map(String::from)).collect();
+        if bad.is_empty() {
+            return false;
+        }
+        if now - last["at"].as_i64().unwrap_or(0) >= RECHECK_MS {
+            return true;
+        }
+        let (share, space): (Vec<&str>, Vec<&str>) = (bad.iter().filter_map(|b| b.strip_prefix("share-")).collect(), bad.iter().filter_map(|b| b.strip_prefix("space-")).collect());
+        if share.is_empty() && space.is_empty() {
+            return false;
+        }
+        let vehicles = ctx.vehicles();
+        let of = |id: &str| vehicles.iter().find(|v| v.id == id).map(|v| v.status.clone().unwrap_or_default());
+        share.iter().any(|&id| of(id).is_none_or(|s| s.healthy)) || space.iter().any(|&id| of(id).is_none_or(|s| s.healthy && free_ratio(&s).is_some_and(|r| r >= 0.05)))
+    }
+
     /// GET /api/health/banner: what the last run found broken (a vehicle's check names its vehicle).
     pub fn banner(&self) -> Value {
         let problems: Vec<Value> = self
@@ -330,6 +367,23 @@ impl Health {
     }
 }
 
+/// A run asked for (or made again by itself): what it finds in order clears its old notification.
+pub fn run_and_clear(ctx: &dyn OpsCtx, health: &Health, notes: &Notes, snapshots: Option<&Snapshots>) -> Value {
+    let res = health.run(ctx, snapshots, false);
+    if let Err(e) = clear_passed(&res, notes) {
+        ctx.log("health", Level::Error, &format!("Health check: its notifications were not cleared: {e}"));
+    }
+    res
+}
+
+/// Closes the notifications of every check that is not broken in `res` (one that is no longer
+/// among the checks too, as a cache folder that can be written again).
+fn clear_passed(res: &Value, notes: &Notes) -> DbResult<()> {
+    let Some(checks) = res["checks"].as_array() else { return Ok(()) };
+    let bad: Vec<String> = checks.iter().filter(|c| c["status"] == "bad").map(|c| format!("health:{}", c["id"].as_str().unwrap_or(""))).collect();
+    notes.resolve_others("health:", &bad)
+}
+
 /// The startup self-check (index.js, a minute after the start): what fails is a
 /// critical notification, what passes clears its old one, and one log line.
 pub fn startup_check(ctx: &dyn OpsCtx, health: &Health, notes: &Notes, snapshots: Option<&Snapshots>) {
@@ -339,23 +393,23 @@ pub fn startup_check(ctx: &dyn OpsCtx, health: &Health, notes: &Notes, snapshots
     let mut bad = Vec::new();
     // (the check's result is logged either way; a notification not kept is logged once for the run)
     let mut unkept = None;
+    if let Err(e) = clear_passed(&res, notes) {
+        unkept.get_or_insert(e);
+    }
     for c in &checks {
-        let kept = if c["status"] == "bad" {
+        if c["status"] == "bad" {
             let detail = s(c, "detail");
             let hint = s(c, "hint");
             bad.push(c.clone());
-            notes
+            let kept = notes
                 .raise(
                     &Note::new("health", "critical", format!("Startup check: {}{}", s(c, "label"), if detail.is_empty() { String::new() } else { format!(": {detail}") }))
                         .key(format!("health:{}", s(c, "id")))
                         .message(if hint.is_empty() { "Settings → Health has the details.".to_string() } else { hint }),
-                )
-                .map(|_| ())
-        } else {
-            notes.resolve(&format!("health:{}", s(c, "id")))
-        };
-        if let Err(e) = kept {
-            unkept.get_or_insert(e);
+                );
+            if let Err(e) = kept {
+                unkept.get_or_insert(e);
+            }
         }
     }
     if let Some(e) = unkept {
@@ -438,6 +492,64 @@ mod tests {
     }
 
     #[test]
+    fn a_share_that_comes_back_after_the_start_clears_the_bar_and_its_alert() {
+        let ctx = FakeCtx::new();
+        *ctx.ffmpeg.lock().unwrap() = "true".into();
+        *ctx.encoder.lock().unwrap() = Some(Encoder { codec: "libx265".into(), hardware: false });
+        *ctx.converter.lock().unwrap() = ConverterInfo { ready: true, ..Default::default() };
+        let car = |healthy: bool| vec![VehicleInfo { id: "car".into(), name: "Car".into(), status: Some(ShareStatus { healthy, ..Default::default() }), ..Default::default() }];
+        let open = || store::list(&ctx.db(), true, 200, None).unwrap().iter().map(|n| n["dedupeKey"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let notes = Notes::new(ctx.clone());
+        let h = Health::default();
+        assert!(!h.recheck_due(&*ctx, now_ms()), "nothing to check again before a first run");
+        *ctx.vehicles.lock().unwrap() = car(false);
+        startup_check(&*ctx, &h, &notes, None);
+        // (data-space depends on this machine's disk)
+        assert!(open().contains(&"health:share-car".to_string()));
+        assert!(h.banner()["problems"].as_array().unwrap().iter().any(|p| p["label"] == "Car: Footage can be read"));
+        assert!(!h.recheck_due(&*ctx, now_ms()), "still down: not yet");
+        assert!(h.recheck_due(&*ctx, now_ms() + RECHECK_MS), "but now and then");
+        *ctx.vehicles.lock().unwrap() = car(true);
+        assert!(h.recheck_due(&*ctx, now_ms()), "back: at once");
+        notes.raise(&Note::new("health", "critical", "x").key("health:cache-scrub")).unwrap();
+        run_and_clear(&*ctx, &h, &notes, None);
+        assert!(!open().iter().any(|k| k == "health:share-car" || k == "health:cache-scrub"), "{:?}", open());
+        assert!(!h.banner()["problems"].as_array().unwrap().iter().any(|p| p["label"] == "Car: Footage can be read"));
+        assert!(!h.recheck_due(&*ctx, now_ms()));
+    }
+
+    #[test]
+    fn a_full_share_is_told_to_make_room_not_to_change_permissions() {
+        let ctx = FakeCtx::new();
+        let hint_of = |full: bool| {
+            let st = ShareStatus { healthy: true, writable: Some(false), full, hint: Some("Empty the Recycle Bin.".into()), ..Default::default() };
+            *ctx.vehicles.lock().unwrap() = vec![VehicleInfo { id: "car".into(), name: "Car".into(), status: Some(st), ..Default::default() }];
+            checks(&*ctx, None).into_iter().find(|c| c["id"] == "write-car").unwrap()["hint"].as_str().unwrap().to_string()
+        };
+        assert_eq!(hint_of(true), "Empty the Recycle Bin.");
+        assert!(hint_of(false).contains("write permission"));
+    }
+
+    #[test]
+    fn a_dismissed_startup_alert_stays_away_until_its_check_passes() {
+        let ctx = FakeCtx::new();
+        let h = Health::default();
+        let ffmpeg = |open: bool| store::list(&ctx.db(), open, 200, None).unwrap().into_iter().filter(|n| n["dedupeKey"] == "health:ffmpeg").collect::<Vec<_>>();
+        // (each start has its own Notes)
+        let start = || startup_check(&*ctx, &h, &Notes::new(ctx.clone()), None);
+        start();
+        let id = ffmpeg(true)[0]["id"].as_f64().unwrap();
+        Notes::new(ctx.clone()).dismiss(id).unwrap();
+        start();
+        assert_eq!((ffmpeg(true).len(), ffmpeg(false).len()), (0, 1), "not raised again at the next start");
+        *ctx.ffmpeg.lock().unwrap() = "true".into();
+        start();
+        *ctx.ffmpeg.lock().unwrap() = "/nonexistent/ffmpeg".into();
+        start();
+        assert_eq!(ffmpeg(true).len(), 1, "it passed in between: a new one");
+    }
+
+    #[test]
     fn the_startup_check_raises_and_clears_notifications() {
         let ctx = FakeCtx::new();
         let notes = Notes::new(ctx.clone());
@@ -446,7 +558,7 @@ mod tests {
         let open = store::list(&ctx.db(), true, 200, None).unwrap();
         let titles: Vec<&str> = open.iter().map(|n| n["title"].as_str().unwrap()).collect();
         assert!(titles.contains(&"Startup check: ffmpeg runs: spawn /nonexistent/ffmpeg ENOENT"), "{titles:?}");
-        assert_eq!(open.iter().find(|n| n["dedupeKey"] == "health:ffmpeg").unwrap()["message"], "The image is damaged: pull it again (docker compose pull && docker compose up -d).");
+        assert_eq!(open.iter().find(|n| n["dedupeKey"] == "health:ffmpeg").unwrap()["message"], "The image is damaged: install it again (see Settings → Updates).");
         assert!(ctx.logs.lock().unwrap().iter().any(|(s, l, t)| s == "health" && *l == Level::Error && t.starts_with("Startup check: ffmpeg runs (spawn")));
         // a fixed ffmpeg clears it at the next start
         *ctx.ffmpeg.lock().unwrap() = "true".into();

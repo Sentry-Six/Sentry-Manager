@@ -39,6 +39,22 @@ pub trait Transport: Send + Sync {
     fn request(&self, r: &HttpReq) -> Result<HttpRes, String>;
 }
 
+/// The client side of HTTPS for outgoing requests: the Mozilla roots, and the
+/// post-quantum key exchange first (crate::core::tls::crypto_provider).
+pub fn client_tls() -> std::sync::Arc<rustls::ClientConfig> {
+    static C: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let c = rustls::ClientConfig::builder_with_provider(crate::core::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("TLS 1.2 and 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        std::sync::Arc::new(c)
+    })
+    .clone()
+}
+
 /// The real one: HTTPS with the certificate checks of the Mozilla roots
 /// (webpki), as Node's bundled ones; plain http only where the caller allows it.
 pub struct Https;
@@ -46,7 +62,7 @@ pub struct Https;
 impl Transport for Https {
     fn request(&self, r: &HttpReq) -> Result<HttpRes, String> {
         // (no proxy from the environment: Node's https and fetch use none either)
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(r.timeout_ms)).redirects(if r.follow_redirects { 5 } else { 0 }).build();
+        let agent = ureq::AgentBuilder::new().tls_config(client_tls()).timeout(Duration::from_millis(r.timeout_ms)).redirects(if r.follow_redirects { 5 } else { 0 }).build();
         let mut req = agent.request(&r.method, &r.url);
         for (k, v) in &r.headers {
             req = req.set(k, v);
