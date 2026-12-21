@@ -6,6 +6,14 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): The Viewer's hour buttons follow your clock
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Fixed
+
+- Viewer in Sentry and Original: the hour buttons use the 24-hour clock when you chose it in Settings, as the rest of the page does.
+
 ## Build 52: Changes from skittles' builds 174–192
 
 _December 21, 2026_
