@@ -372,7 +372,7 @@ fn network_share_admission_uses_scratch_files_before_creating_a_job() {
         assert!(fs::read_dir(root).unwrap().all(|e| !e.unwrap().file_name().as_encoded_bytes().starts_with(b".sentry-replace-check-")));
     }
     converter.service.shutdown();
-    fs::remove_dir_all(base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 #[test]
@@ -411,7 +411,7 @@ fn network_share_without_hard_links_uses_proved_no_replace() {
     assert_eq!(codec_of(&clip), "hevc");
     assert!(leftovers(&base).is_empty());
     converter.service.shutdown();
-    fs::remove_dir_all(base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 /// Run on an explicitly supplied, disposable Desktop share. The data, journal
@@ -495,7 +495,7 @@ fn network_share_worker_retries_a_busy_clip_once_then_leaves_it_for_the_next_run
         assert_eq!(codec_of(&source), "hevc");
         assert!(leftovers(&base).is_empty());
         converter.service.shutdown();
-        fs::remove_dir_all(base).unwrap();
+        remove_after_shutdown(&base);
     }
 
 }
@@ -1001,7 +1001,7 @@ fn a_job_changed_while_its_share_was_unreachable_is_not_recovered_behind_the_use
     assert_eq!(after.state(), before.state(), "not recovered by the retry: {}", c.service.get(&id).unwrap());
     assert_eq!(after.revision(), before.revision() + 1);
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 /// A Pause and a Resume while the share is still away, its number at once changed before and after
@@ -1078,6 +1078,16 @@ fn until(mut f: impl FnMut() -> bool, ms: u64) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     false
+}
+
+// A final automatic check can still be writing its state as the test tears down.
+fn remove_after_shutdown(base: &Path) {
+    let removed = until(|| match fs::remove_dir_all(base) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => false,
+        Err(e) => panic!("could not remove {}: {e}", base.display()),
+    }, 5_000);
+    assert!(removed, "converter test folder still busy: {}", base.display());
 }
 
 fn running_job_obeys_changed_auto_rules(group_off: bool, automatic: bool) {
@@ -1195,7 +1205,7 @@ fn stopped_between_two_clips_the_job_carries_on_after_the_restart() {
     assert_eq!(job["state"], "completed", "no Resume or Cancel needed");
     assert_eq!(job["items"].as_array().unwrap().iter().filter(|i| i["state"] == "completed").count(), 4);
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 /// An automatic job interrupted by a restart, whose folder was taken out of automatic
@@ -1255,7 +1265,7 @@ fn an_interrupted_automatic_job_of_a_removed_folder_stays_paused_after_the_resta
     c.service.resume(&id).unwrap();
     assert_eq!(c.service.when_idle(&id).unwrap()["state"], "completed");
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 #[test]
@@ -1334,7 +1344,7 @@ fn a_resume_right_after_the_recovery_parked_a_job_runs_it_on() {
     }
     assert!(until(|| c.service.get(&id).unwrap()["state"] == "completed", 120_000), "runs on to the end: {}", c.service.get(&id).unwrap());
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 /// A Cancel of an automatic job that its startup recovery left paused (its folder was taken
@@ -1364,7 +1374,7 @@ fn a_job_its_recovery_left_paused_can_be_cancelled() {
     assert_eq!(job["state"], "cancelled", "{job}");
     assert_eq!(sha(&last), before, "a clip it never reached keeps its original");
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 /// An ffmpeg that does not end on SIGTERM (stuck on a dropped share) is killed a few seconds after
@@ -1387,7 +1397,7 @@ fn cancel_does_not_wait_for_an_encoder_that_ignores_the_stop() {
     assert!(t.elapsed() < std::time::Duration::from_secs(25), "the cancel took {:?}", t.elapsed());
     assert_eq!(job["state"], "cancelled");
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 #[test]
@@ -1427,7 +1437,7 @@ fn a_paused_job_stays_paused_through_a_restart_and_resume_finishes_it() {
     assert_eq!(states, vec!["completed", "completed", "cancelled", "cancelled"]);
     assert_eq!(leftovers(&base2), Vec::<String>::new());
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_after_shutdown(&base);
     fs::remove_dir_all(&base2).unwrap();
 }
 
@@ -1456,7 +1466,7 @@ fn a_paused_job_resumed_before_its_recovery_at_the_start_ended_runs() {
     c.service.continue_recovery(&id, false).unwrap();
     assert!(until(|| c.service.get(&id).unwrap()["state"] == "completed", 120_000), "it stands at {}", c.service.get(&id).unwrap()["state"]);
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 // ---- leftover BACKUP- names after a discarded job ------------------------------
@@ -1604,7 +1614,7 @@ fn safety49_startup_preserves_snapshots_when_a_job_is_unreadable() {
     c.start().unwrap();
     assert_eq!(fs::read(&saved).ok().as_deref(), Some(b"only recovery evidence".as_slice()));
     c.shutdown();
-    fs::remove_dir_all(base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 #[test]
@@ -1711,7 +1721,7 @@ fn alpha50_discard_requests_stop_and_preserves_records_of_a_blocked_worker() {
     assert!(cancelled && closed, "discard must ask even a blocked worker to stop");
     assert!(c.store.load(m.id()).unwrap().is_some());
     c.shutdown();
-    fs::remove_dir_all(base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 #[test]
@@ -1761,7 +1771,7 @@ fn safety49_restart_checks_a_clip_after_its_snapshot_record_was_cleared() {
             assert!(super::public_snapshot(&ambiguous).get("recoveryFiles").is_none());
         }
         c.shutdown();
-        fs::remove_dir_all(base).unwrap();
+        remove_after_shutdown(&base);
     }
 }
 
@@ -1800,7 +1810,7 @@ fn restart_with_acknowledged_pause(automatic: bool) {
     let state = job.state();
     let untouched = job.items.is_empty() && job.get("recovery").is_none() && sha(&path) == before;
     reopened.shutdown();
-    fs::remove_dir_all(base).unwrap();
+    remove_after_shutdown(&base);
     assert_eq!(state, super::super::jobstore::states::JobState::Paused);
     assert!(untouched, "startup must park before it discovers or replaces another clip");
 }
@@ -1832,7 +1842,7 @@ fn unreadable_pause_state_keeps_recovery_gated_until_the_owner_record_is_read() 
     c.service.wait_for_recovery(id).unwrap();
     assert_eq!(c.service.get(id).unwrap()["state"], "paused");
     c.shutdown();
-    fs::remove_dir_all(base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 // ---- an encode killed for lack of memory ------------------------------------------
@@ -1904,7 +1914,7 @@ fn an_encode_killed_for_lack_of_memory_is_encoded_again_and_converts() {
     assert_eq!(limits["h265"]["reason"], "after-out-of-memory", "{limits}");
     assert_eq!(limits["h265"]["atOnce"], 1, "{limits}");
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 /// Killed for lack of memory every time: after OOM_RETRIES more tries the clip fails with
@@ -1941,7 +1951,7 @@ fn a_clip_that_keeps_running_out_of_memory_fails_with_out_of_memory_not_cancelle
         let job = c.service.when_idle(&id).unwrap();
         assert_eq!(job["items"][0]["state"], "completed", "{tag}: {}", job["items"][0]);
         c.shutdown();
-        fs::remove_dir_all(&base).unwrap();
+        remove_after_shutdown(&base);
     }
 }
 
@@ -1988,7 +1998,7 @@ fn a_retry_failed_as_the_run_ends_runs_where_the_commands_reach_it() {
     let job = c.service.when_idle(&id).unwrap();
     assert_eq!(job["items"][0]["state"], "completed", "{}", job["items"][0]);
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_after_shutdown(&base);
 }
 
 /// Two cars' automatic jobs stopped by a restart: both carry on at once, the second does not wait
@@ -2057,5 +2067,5 @@ fn after_a_restart_every_interrupted_job_carries_on_at_once() {
         assert_eq!(c.service.when_idle(id).unwrap()["state"], "completed");
     }
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_after_shutdown(&base);
 }
