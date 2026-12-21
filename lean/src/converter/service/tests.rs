@@ -2063,11 +2063,30 @@ fn after_a_restart_every_interrupted_job_carries_on_at_once() {
         c["lanes"] = json!([{ "device": device, "concurrency": 1 }]);
         c
     };
-    let c = open(&base, &ffmpeg, "ffprobe", None);
+    // A single car at a time owns local devices. Give these two cars
+    // independent helper lanes, with both encodes run on the test CPU.
+    const HELPERS: [&str; 2] = ["node:000000000008@cpu", "node:000000000009@cpu"];
+    let open_jobs = || {
+        let mut discovery = crate::converter::devices::Discovery::new(None);
+        discovery.fixed = Some(Arc::new(|| HELPERS.iter().map(|id| {
+            json!({ "id": id, "kind": "node", "online": true, "slots": 1 })
+        }).collect()));
+        let mut options = RuntimeOptions::new(base.join("data"), base.join("temp"), &ffmpeg, "ffprobe");
+        options.discovery = Some(discovery);
+        options.tune = Some(Box::new(|o| {
+            o.read_host = Arc::new(super::cpu_gate::roomy_host);
+            // Discovery controls scheduling. Leave the worker without a
+            // device resolver so it uses the local ffmpeg wrapper, as it
+            // would for the original fixture's unavailable PCI devices.
+            o.resolve_device = None;
+        }));
+        Converter::open(options).unwrap()
+    };
+    let c = open_jobs();
     c.start().unwrap();
     let configs = [
-        auto(&base.join("footage/TeslaCam"), &base.join("out"), "pci:0000:08:00.0"),
-        auto(&second, &base.join("out2"), "pci:0000:09:00.0"),
+        auto(&base.join("footage/TeslaCam"), &base.join("out"), HELPERS[0]),
+        auto(&second, &base.join("out2"), HELPERS[1]),
     ];
     let ids = configs.each_ref().map(|cfg| c.service.start(cfg).unwrap());
     let encoding = |c: &Converter| ids.iter().all(|id| c.service.get(id).unwrap()["state"] == "encoding");
@@ -2078,7 +2097,7 @@ fn after_a_restart_every_interrupted_job_carries_on_at_once() {
     let folder = base.join("data/converter-auto");
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("settings.json"), json!({"enabled": true, "configs": configs}).to_string()).unwrap();
-    let c = open(&base, &ffmpeg, "ffprobe", None);
+    let c = open_jobs();
     c.start().unwrap();
     assert!(until(|| encoding(&c), 60_000), "both encode again: {:?}", ids.iter().map(|id| c.service.get(id).unwrap()["state"].clone()).collect::<Vec<_>>());
     fs::write(&released, b"").unwrap();
