@@ -148,26 +148,34 @@ export default {
     // (a late answer is dropped: the page shows another category by then)
     // The server gives at most 100 days at a time; Older days asks for 100 more.
     let dayWant = 100;
+    let dayFilters = {};
     let daySeq = 0;
     async function loadDays(live = false) {
       const { category, prot } = f;
+      if (category !== dayFilters.category || prot !== dayFilters.prot) dayWant = 100;
       const mine = ++daySeq;
       const late = () => !alive || category !== f.category || prot !== f.prot || mine !== daySeq;
+      const have = new Set();
       let out = { days: [], total: 0, recordings: 0 };
       try {
         for (;;) {
           const got = await api(`/api/vehicles/${encodeURIComponent(v.id)}/days?${new URLSearchParams({ category, offset: String(out.days.length), limit: '100', sum: '1', ...(prot ? { protected: prot } : {}) })}`);
           if (late()) return;
-          dayWant = Math.max(dayWant, (got.dates || []).indexOf(f.date) + 1); // (the open day is listed, however old)
-          const have = new Set(out.days.map((d) => d.day));
           const more = got.days.filter((d) => !have.has(d.day));
+          for (const d of more) have.add(d.day);
           out = { ...got, days: out.days.concat(more) };
-          if (!more.length || out.days.length >= Math.min(dayWant, got.total)) break;
+          if (!more.length || out.days.length >= got.total) break;
+          if (out.days.length < dayWant) continue;
+          // The dates cover the whole vehicle. Look for the open day only until the filtered rows pass it.
+          const chosen = f.date;
+          const oldest = more[more.length - 1].day;
+          if (!chosen || have.has(chosen) || oldest <= chosen || !(got.dates || []).includes(chosen)) break;
         }
       } catch (err) {
         out = { ...out, error: err.message }; // (the days read so far stay)
       }
       if (late()) return;
+      dayFilters = { category, prot };
       days = out;
       if (live) liveDraw($('#fo-days'), drawDays); else drawDays();
     }

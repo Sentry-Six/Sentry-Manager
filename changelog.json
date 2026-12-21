@@ -2,6 +2,13 @@
   "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
   "builds": [
     {
+      "build": "next",
+      "title": "Faster day lists in Footage",
+      "changes": [
+        { "type": "fixed", "text": "With a filter on, Footage in Horizon and Flux no longer loads extra pages of days when you open an older day." }
+      ]
+    },
+    {
       "build": 192,
       "date": "2026-12-21",
       "commit": "20b0c72f69c1869a7cf283446905e449ff61559a",

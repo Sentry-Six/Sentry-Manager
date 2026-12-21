@@ -6,6 +6,14 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Faster day lists in Footage
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Fixed
+
+- With a filter on, Footage in Horizon and Flux no longer loads extra pages of days when you open an older day.
+
 ## Build 192: The list of days stays put
 
 _December 21, 2026_
