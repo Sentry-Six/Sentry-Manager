@@ -1780,8 +1780,11 @@ impl Service {
         let finishing = {
             let s = rt.lock();
             // A clean pause can queue Resume before the startup gate opens.
-            // An interrupted write must first complete its recovery transaction.
-            if s.startup_recovering && s.manifest.get("recovery").is_some_and(super::jobstore::normalize::truthy) {
+            // Recovery clears its marker when it puts work back in the queue,
+            // before it records a requested pause. Acknowledging Resume in
+            // that window would let the pending pause overwrite it.
+            let parking = s.pause_requested && s.manifest.state() != JobState::Paused;
+            if s.startup_recovering && (parking || s.manifest.get("recovery").is_some_and(super::jobstore::normalize::truthy)) {
                 return Err(Fail { code: Some("RECOVERY_IN_PROGRESS".into()), retryable: true, ..Default::default() });
             }
             s.running && !s.consuming && s.manifest.state() == JobState::Paused && s.producer_done

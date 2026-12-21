@@ -1248,10 +1248,13 @@ mod tests {
         let file = c.dir.join("footage/car").join(&rel);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"clip").unwrap();
-        c.app.scan_now("car", false).unwrap();
-        let ids: Vec<String> = c.app.state_of("car").unwrap().recordings.iter().map(|r| r.id.clone()).collect();
-        trash(&c.app, "car", &ids, "manual").unwrap();
-        let id = c.app.core.db().bin_items(Some("car")).unwrap().into_iter().find(|i| i.files.iter().any(|f| f.rel == rel)).unwrap().id;
+        // A scan started by the preceding Bin operation can predate this file.
+        let scanned = c.app.scan_fresh("car", false).unwrap();
+        let ids: Vec<String> = scanned.recordings.iter().map(|r| r.id.clone()).collect();
+        let moved = trash(&c.app, "car", &ids, "manual").unwrap();
+        let id = c.app.core.db().bin_items(Some("car")).unwrap().into_iter()
+            .find(|i| i.files.iter().any(|f| f.rel == rel))
+            .unwrap_or_else(|| panic!("Missing {rel} after moving {ids:?}: {}", moved.json())).id;
         (id, rel)
     }
 

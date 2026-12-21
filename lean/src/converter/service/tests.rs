@@ -1330,6 +1330,43 @@ fn an_interrupted_automatic_job_of_a_removed_folder_stays_paused_after_the_resta
     remove_base(&base);
 }
 
+#[test]
+fn resume_during_the_recovery_pause_write_asks_for_a_retry() {
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    struct PauseWrite(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+    impl StoreHooks for PauseWrite {
+        fn before_write(&self, patch: &Patch, current: &Manifest) {
+            if current.to_value()["state"] == "waiting" && patch.to_value()["state"] == "paused" {
+                self.0.send(()).unwrap();
+                self.1.lock().unwrap().recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+        }
+    }
+
+    let base = make_base("resume-during-park", 0);
+    let (writing, reached) = mpsc::channel();
+    let (release, go) = mpsc::channel();
+    let c = open(&base, "ffmpeg", "ffprobe", Some(Arc::new(PauseWrite(writing, Mutex::new(go)))));
+    let m = c.store.create(json!({
+        "config": config(&base, "replace", "direct", 1),
+        "state": "discovering", "discoveryComplete": false
+    }).as_object().unwrap()).unwrap();
+    c.service.recover(m.id(), true).unwrap();
+    c.service.continue_recovery(m.id(), true).unwrap();
+    reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    let response = c.service.resume(m.id());
+    release.send(()).unwrap();
+    c.service.wait_for_recovery(m.id()).unwrap();
+    assert_eq!(c.service.get(m.id()).unwrap()["state"], "paused");
+    c.shutdown();
+    let err = response.unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("RECOVERY_IN_PROGRESS"));
+    assert!(err.retryable);
+    remove_base(&base);
+}
+
 /// A Resume the moment such a job shows Paused, while its recovery run is still ending (a job
 /// still looking for clips: no worker to wait for), is told to try again until that run ends,
 /// then runs the job on; it is never left waiting with nothing running it.
