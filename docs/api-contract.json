@@ -2831,6 +2831,7 @@
       "method": "GET",
       "path": "/api/jobs",
       "area": "Activity (jobs)",
+      "note": "Conversion rows keep the original detail string. Their result may include nonzero itemKeptCounts by reason and itemFolderWaitCount for camera clips waiting for folder access. A running conversion can also report converterState so Activity can show a pause.",
       "auth": "session",
       "access": "signed-in",
       "confirmPassword": false,

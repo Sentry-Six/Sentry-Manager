@@ -12,6 +12,13 @@ Vehicle summaries also expose the policy revision. The snapshot list reports the
 
 Empty requires `confirm: true` and the displayed `ids`. It stops on the first failure and reports logical bytes removed and the remaining selection count. Policy previews include the current eligible permanent-delete count. Run accepts the confirmed rule and revision in `expect`. Its saved result includes blocked recordings, the remaining size deficit and failed permanent deletes.
 
+## Activity and automatic conversion
+
+`GET /api/jobs` may return `converterState` on a conversion that is still
+running. The value `paused` means Activity offers Resume. The detail string
+is unchanged. The result may also include `itemKeptCounts` by reason and
+`itemFolderWaitCount` for camera clips waiting for folder access.
+
 ## Totals
 
 | | |
