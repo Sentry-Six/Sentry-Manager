@@ -15,15 +15,15 @@
       "public": 7,
       "signed-in": 82
     },
-    "uiCallSites": 804,
+    "uiCallSites": 821,
     "uiDistinctCalls": 214,
     "uiCallSitesBySource": {
-      "aurora": 104,
-      "built-in": 247,
-      "daylight": 110,
-      "flux": 113,
-      "horizon": 110,
-      "sentry": 117,
+      "aurora": 107,
+      "built-in": 250,
+      "daylight": 113,
+      "flux": 116,
+      "horizon": 113,
+      "sentry": 119,
       "studio": 3
     },
     "uiMethodUnknown": 52,
@@ -3113,7 +3113,7 @@
       "response": "json",
       "query": [],
       "source": "lean/src/core/changelog.rs:get",
-      "callSites": 1,
+      "callSites": 2,
       "calledFrom": [
         "aurora",
         "built-in",
@@ -3748,7 +3748,7 @@
       "response": "json",
       "query": [],
       "source": "lean/src/wire/mod.rs",
-      "callSites": 1,
+      "callSites": 3,
       "calledFrom": [
         "aurora",
         "built-in",
@@ -3790,7 +3790,7 @@
       "response": "json",
       "query": [],
       "source": "lean/src/footage/routes.rs",
-      "callSites": 1,
+      "callSites": 6,
       "calledFrom": [
         "aurora",
         "built-in",
@@ -3810,10 +3810,12 @@
       "kind": "router",
       "response": "json",
       "query": [
-        "date"
+        "category",
+        "date",
+        "protected"
       ],
-      "source": "lean/src/wire/viewer.rs",
-      "callSites": 1,
+      "source": "lean/src/api.rs:hours",
+      "callSites": 10,
       "calledFrom": [
         "aurora",
         "built-in",
@@ -10623,7 +10625,15 @@
       "method": "GET",
       "path": "/api/changelog",
       "raw": "/api/changelog",
-      "source": "web/changelog.js:readChangelog",
+      "source": "web/changelog.js:48",
+      "how": "fetch",
+      "route": "GET /api/changelog"
+    },
+    {
+      "method": "GET",
+      "path": "/api/changelog",
+      "raw": "/api/changelog",
+      "source": "web/electronApiShim.js:436",
       "how": "fetch",
       "route": "GET /api/changelog"
     },
@@ -10631,41 +10641,169 @@
       "method": "POST",
       "path": "/api/changelog/seen",
       "raw": "/api/changelog/seen",
-      "source": "web/changelog.js",
-      "how": "api",
+      "source": "web/changelog.js:58",
+      "how": "fetch",
       "route": "POST /api/changelog/seen"
     },
     {
       "method": "GET",
       "path": "/api/mqtt",
       "raw": "/api/mqtt",
-      "source": "web/mqttSettings.js",
+      "source": "web/app.js:2441",
       "how": "api",
+      "route": "GET /api/mqtt"
+    },
+    {
+      "method": "GET",
+      "path": "/api/mqtt",
+      "raw": "/api/mqtt",
+      "source": "web/mqttSettings.js:167",
+      "how": "fetch",
+      "route": "GET /api/mqtt"
+    },
+    {
+      "method": "GET",
+      "path": "/api/mqtt",
+      "raw": "/api/mqtt",
+      "source": "web/mqttSettings.js:178",
+      "how": "fetch",
       "route": "GET /api/mqtt"
     },
     {
       "method": "PUT",
       "path": "/api/mqtt",
       "raw": "/api/mqtt",
-      "source": "web/mqttSettings.js",
-      "how": "api",
+      "source": "web/mqttSettings.js:138",
+      "how": "fetch",
       "route": "PUT /api/mqtt"
-    },
-    {
-      "method": "POST",
-      "path": "/api/vehicles/:id/policy/preview",
-      "raw": "/api/vehicles/:id/policy/preview",
-      "source": "web/app.js",
-      "how": "api",
-      "route": "POST /api/vehicles/:id/policy/preview"
     },
     {
       "method": "GET",
       "path": "/api/vehicles/:id/hours",
       "raw": "/api/vehicles/:id/hours",
-      "source": "web/dayHours.js",
+      "source": "web/app.js:1405",
       "how": "api",
       "route": "GET /api/vehicles/:id/hours"
+    },
+    {
+      "method": "GET",
+      "path": "/api/vehicles/:id/hours",
+      "raw": "/api/vehicles/:id/hours",
+      "source": "examples/ui-packs/aurora/web/aurora/pages/footage.js:284",
+      "how": "api",
+      "route": "GET /api/vehicles/:id/hours"
+    },
+    {
+      "method": "GET",
+      "path": "/api/vehicles/:id/hours",
+      "raw": "/api/vehicles/:id/hours",
+      "source": "examples/ui-packs/aurora/web/aurora/pages/viewer.js:411",
+      "how": "api",
+      "route": "GET /api/vehicles/:id/hours"
+    },
+    {
+      "method": "GET",
+      "path": "/api/vehicles/:id/hours",
+      "raw": "/api/vehicles/:id/hours",
+      "source": "examples/ui-packs/daylight/web/dl/pages/footage.js:398",
+      "how": "api",
+      "route": "GET /api/vehicles/:id/hours"
+    },
+    {
+      "method": "GET",
+      "path": "/api/vehicles/:id/hours",
+      "raw": "/api/vehicles/:id/hours",
+      "source": "examples/ui-packs/daylight/web/dl/pages/viewer.js:189",
+      "how": "api",
+      "route": "GET /api/vehicles/:id/hours"
+    },
+    {
+      "method": "GET",
+      "path": "/api/vehicles/:id/hours",
+      "raw": "/api/vehicles/:id/hours",
+      "source": "examples/ui-packs/flux/web/flux/pages/footage.js:235",
+      "how": "api",
+      "route": "GET /api/vehicles/:id/hours"
+    },
+    {
+      "method": "GET",
+      "path": "/api/vehicles/:id/hours",
+      "raw": "/api/vehicles/:id/hours",
+      "source": "examples/ui-packs/flux/web/flux/pages/viewer.js:242",
+      "how": "api",
+      "route": "GET /api/vehicles/:id/hours"
+    },
+    {
+      "method": "GET",
+      "path": "/api/vehicles/:id/hours",
+      "raw": "/api/vehicles/:id/hours",
+      "source": "examples/ui-packs/horizon/web/hz/pages/footage.js:296",
+      "how": "api",
+      "route": "GET /api/vehicles/:id/hours"
+    },
+    {
+      "method": "GET",
+      "path": "/api/vehicles/:id/hours",
+      "raw": "/api/vehicles/:id/hours",
+      "source": "examples/ui-packs/horizon/web/hz/pages/viewer.js:225",
+      "how": "api",
+      "route": "GET /api/vehicles/:id/hours"
+    },
+    {
+      "method": "GET",
+      "path": "/api/vehicles/:id/hours",
+      "raw": "/api/vehicles/:id/hours",
+      "source": "examples/ui-packs/sentry/web/s6/pages/footage.js:161",
+      "how": "api",
+      "route": "GET /api/vehicles/:id/hours"
+    },
+    {
+      "method": "POST",
+      "path": "/api/vehicles/:id/policy/preview",
+      "raw": "/api/vehicles/:id/policy/preview",
+      "source": "web/app.js:1965",
+      "how": "api",
+      "route": "POST /api/vehicles/:id/policy/preview"
+    },
+    {
+      "method": "POST",
+      "path": "/api/vehicles/:id/policy/preview",
+      "raw": "/api/vehicles/:id/policy/preview",
+      "source": "examples/ui-packs/aurora/web/aurora/pages/policies.js:79",
+      "how": "api",
+      "route": "POST /api/vehicles/:id/policy/preview"
+    },
+    {
+      "method": "POST",
+      "path": "/api/vehicles/:id/policy/preview",
+      "raw": "/api/vehicles/:id/policy/preview",
+      "source": "examples/ui-packs/daylight/web/dl/pages/policies.js:92",
+      "how": "api",
+      "route": "POST /api/vehicles/:id/policy/preview"
+    },
+    {
+      "method": "POST",
+      "path": "/api/vehicles/:id/policy/preview",
+      "raw": "/api/vehicles/:id/policy/preview",
+      "source": "examples/ui-packs/flux/web/flux/pages/policies.js:74",
+      "how": "api",
+      "route": "POST /api/vehicles/:id/policy/preview"
+    },
+    {
+      "method": "POST",
+      "path": "/api/vehicles/:id/policy/preview",
+      "raw": "/api/vehicles/:id/policy/preview",
+      "source": "examples/ui-packs/horizon/web/hz/pages/policies.js:75",
+      "how": "api",
+      "route": "POST /api/vehicles/:id/policy/preview"
+    },
+    {
+      "method": "POST",
+      "path": "/api/vehicles/:id/policy/preview",
+      "raw": "/api/vehicles/:id/policy/preview",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings/cleanup.js:66",
+      "how": "api",
+      "route": "POST /api/vehicles/:id/policy/preview"
     }
   ],
   "mismatches": {
