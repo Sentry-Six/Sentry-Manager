@@ -790,7 +790,14 @@ fn crash_and_recover_on(point: &str, mode: &str, network: &str, concurrency: usi
     let base = make_base(&format!("crash-{point}"), concurrency.max(1));
     let (names, before) = names_and_hashes(&base);
     let mut readers = Vec::new();
+    let local_store;
     if mode == "replace" && std::env::var_os("S6_TEST_FUSE_SHARE").is_some_and(|mount| base.starts_with(mount)) {
+        // Keep the journal on Linux across both processes. On the footage mount
+        // libfuse also hides the store's open, unlinked scratch files during teardown.
+        local_store = super::super::testutil::tempdir().unwrap();
+        let data = base.join("data");
+        fs::remove_dir(&data).unwrap();
+        std::os::unix::fs::symlink(local_store.path(), data).unwrap();
         for name in &names { readers.push(fs::File::open(base.join("footage").join(EVENT).join(name)).unwrap()); }
     }
     let died = crash(&base, point, mode, network, concurrency, no_links);
