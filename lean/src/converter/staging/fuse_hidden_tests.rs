@@ -78,20 +78,28 @@ fn final_names(env: &Env, reader_open: bool) {
 #[test]
 #[ignore = "requires a scratch libfuse passthrough mount"]
 fn fuse_hidden_readers_survive_both_swap_orders() {
-    for link_first in [true, false] {
-        let env = fixture("reader", link_first);
+    for method in ["rename-over", "move-aside", "exchange"] {
+        let env = fixture("reader", method == "rename-over");
+        // An exchange-capable mount would otherwise take the same path twice.
+        if method == "exchange" {
+            if !env.tx.checked_mounts.exchange(&env.footage) { continue; }
+        } else {
+            env.tx.checked_mounts.emulate_no_exchange(&env.footage);
+        }
         let mut reader = Reader::open(&env.source);
         let journal = |v: &Value| {
             if v["phase"] == "final-validated" {
                 let backup = Path::new(v["ownedPaths"]["replacementBackup"].as_str().unwrap());
                 let links = fs::symlink_metadata(backup).unwrap().nlink();
-                let expected_hidden = link_first || std::env::var_os("S6_FUSE_FALLBACK").is_some();
+                let expected_hidden = method != "move-aside" || std::env::var_os("S6_FUSE_FALLBACK").is_some();
                 assert_eq!(links, 1 + u64::from(expected_hidden));
                 assert_eq!(hidden(&env).len(), usize::from(expected_hidden));
             }
             env.recorder()(v)
         };
         let saved = env.tx.replace_original(&env.op(&journal)).unwrap();
+        assert_eq!(env.writes.lock().unwrap().iter().rev()
+            .find_map(|s| s["itemFields"]["replacementMethod"].as_str()), Some(method));
         assert!(saved.owned_paths.is_empty());
         final_names(&env, true);
         reader.close(&env.original);
