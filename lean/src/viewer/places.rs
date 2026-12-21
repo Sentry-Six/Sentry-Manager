@@ -575,7 +575,7 @@ mod tests {
                     std::fs::write(car.root.join(&rel), json!({ "est_lat": lat.to_string(), "est_lon": "-74.1" }).to_string()).unwrap();
                 }
                 let c = crate::footage::classify(&rel).unwrap();
-                list.push(crate::scanner::FileEntry { rel: rel.into(), size: 10, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: key[..10].into(), camera: c.camera, event_id: c.event_id });
+                list.push(crate::scanner::FileEntry { identity: None, rel: rel.into(), size: 10, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: key[..10].into(), camera: c.camera, event_id: c.event_id });
             }
         }
         let files = std::sync::Arc::new(crate::scanner::FileList::from(list));

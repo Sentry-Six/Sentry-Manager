@@ -1,10 +1,13 @@
+import { describeRows, deleteVerification, readOnlyBin, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 // Recycle Bin: restore, delete forever or empty, per vehicle or for all of them.
 import { h, ico, api, app, car, size, count, stampFull, toast, ask, act, segs, onSegs, pill, loadCars, debounce, blank, paint, liveDraw } from '../core.js';
 import { readBinNote, KEPT_SAFE } from '/web/cleanupNotes.js';
 import { movedWhen, filesElsewhere, offTheList } from '/web/footageDays.js';
 
 export default {
-  async mount(el, { status }) {
+  async mount(el, { status, alive: isCurrent }) {
+    const admin = (await api('/api/auth/me')).role === 'admin';
+    if (!isCurrent()) return;
     let scope = 'car';
     let items = [];
     let q = '';
@@ -58,6 +61,7 @@ export default {
       $('#b-note').className = `note hud-note ${note?.auto ? 'org' : 'grn'}`;
       $('#b-note').textContent = note?.text || '';
       if (!shown) {
+        if (!admin) readOnlyBin(el);
         $('#b-sub').textContent = failed ? '' : 'Loading…';
         status('');
         $('#b-empty').disabled = true;
@@ -78,31 +82,21 @@ export default {
           <label class="chk"><input type="checkbox" aria-label="Select ${h(i.label)}"${sel.has(i.id) ? ' checked' : ''}></label>
           <div class="bin-main"><b>${h(i.label)}</b><span class="small dim">${count(i.files?.length || 0, 'file')} · ${size(i.bytes)} · moved ${h(movedWhen(i, stampFull))}${scope === 'all' ? ` · ${h(name(i.vehicleId))}` : ''}</span>
             ${(i.files || []).some((f) => f.conflict) ? '<span class="small warm">Some files could not be restored: the name is taken.</span>' : ''}</div>
-          ${pill(i.reason === 'policy' ? 'by policy' : 'by you', i.reason === 'policy' ? 'mag' : '')}
+          ${pill(i.reason === 'encoder-backup' ? 'Encoder original' : i.reason === 'recovered' ? 'recovered' : i.reason === 'policy' ? 'by policy' : 'by you', i.reason === 'policy' ? 'mag' : '')}
           <div class="row bin-acts"><button class="btn sm" type="button" data-restore>${ico('refresh')}Restore</button><button class="btn sm danger" type="button" data-del>${ico('x')}Delete forever</button></div></li>`).join('') || `<li>${blank(items.length ? 'Nothing matches.' : 'The Recycle Bin is empty.')}</li>`);
+      if (!admin) readOnlyBin(el);
+      describeRows(el, items);
     }
     async function restore(ids) {
-      let done = 0;
-      let files = 0;
-      let clash = 0;
-      let missing = 0;
-      let failed = 0;
-      let error = '';
-      let safe = '';
+      const results = [];
       for (const id of ids) {
-        try {
-          const out = await api(`/api/bin/${encodeURIComponent(id)}/restore`, { body: {} });
-          done++;
-          files += out.restored || 0;
-          clash += out.conflicts || 0;
-          missing += out.missing || 0;
-          failed += out.failed || 0;
-          if (out.failed && !error) error = out.error || 'unknown error';
-          if (out.protected) safe = KEPT_SAFE;
-        } catch (err) { toast(err.message, 'bad'); }
+        try { results.push(await restoreItem(api, id, { single: ids.length === 1 })); }
+        catch (err) { toast(err.message, 'bad'); break; }
       }
-      const why = [clash ? `${clash} file(s) could not be (name taken)` : '', missing ? `${missing} file(s) not found in the Recycle Bin` : '', failed ? `${failed} file(s) could not be moved back: ${error}` : ''].filter(Boolean).join('; ');
-      if (done) toast(`${why ? `Restored ${files} file(s); ${why}.` : `Restored ${count(done, 'item')}.`}${safe}`, why ? 'bad' : 'ok');
+      if (results.length) {
+        const outcome = restoreResult(results);
+        toast(outcome.text, outcome.bad ? 'bad' : 'ok');
+      }
       ids.forEach((id) => sel.delete(id));
       await loadCars().catch(() => {});
       await load();
@@ -119,8 +113,8 @@ export default {
         if (!(await ask({ title: 'Delete forever?', body: `<p><b>${h(item.label)}</b> (${size(item.bytes)}) is deleted from the share for good. This cannot be undone.</p>`, yes: 'Delete forever', danger: true }))) return;
         await act(null, async () => {
           try {
-            await api(`/api/bin/${encodeURIComponent(id)}/delete`, { body: { confirm: true } });
-            toast('Deleted.');
+            const result = await api(`/api/bin/${encodeURIComponent(id)}/delete`, { body: { confirm: true } });
+            toast('Deleted.' + deleteVerification([result]));
           } catch (err) {
             if (!filesElsewhere(err)) throw err;
             if (await offTheList(id, h(item.label), api, (x) => ask({ ...x, yes: x.ok }))) toast('Removed from the list.');
@@ -136,10 +130,11 @@ export default {
       if (!shown) return;
       const { id, name } = shown;
       const total = items.reduce((n, i) => n + i.bytes, 0);
+      const ids = items.map(item => item.id);
       if (!(await ask({ title: 'Empty the Recycle Bin?', body: `<p>${count(items.length, 'item')} (<b>${size(total)}</b>) of ${h(id ? name : 'every vehicle')} are deleted for good. This cannot be undone.</p>`, yes: 'Empty Recycle Bin', danger: true }))) return;
       await act($('#b-empty'), async () => {
-        const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: id } });
-        toast(`Deleted ${count(out.deleted, 'item')} (${size(out.bytes)}).`, out.failed ? 'bad' : 'ok');
+        const out = await api('/api/bin/empty', { body: { ids, confirm: true, vehicle: id || null } });
+        toast(emptyResult(out, size), out.failed ? 'bad' : 'ok');
       });
       await loadCars().catch(() => {});
       await load();

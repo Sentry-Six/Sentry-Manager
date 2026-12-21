@@ -1611,8 +1611,8 @@
       return;
     }
     try {
-      const out = await api(`/api/vehicles/${v.id}/trash-days`, { body: { ...body, ...(withCan ? { withCan: true } : {}), ...(crossing ? { crossing: true } : {}) } });
-      toast(`Moving ${footDays.movingText(out, bytes)} to the Recycle Bin${withCan ? ', and deleting its CAN data' : ''}. Jobs shows the progress.`);
+      const out = await api(`/api/vehicles/${v.id}/trash-days`, { body: { waitForResult: true, ...body, ...(withCan ? { withCan: true } : {}), ...(crossing ? { crossing: true } : {}) } });
+      toast((await import('/web/binResults.js')).showMove(out) + (out.can?.skip ? ` CAN data: ${out.can.skip}.` : ''));
       f.selected.clear();
     } catch (err) {
       toast(err.message, true);
@@ -1701,16 +1701,15 @@
     const can = await api(`/api/vehicles/${v.id}/trash-preview`, { body: { ids } }).then((x) => x.can, () => null);
     const ok = await confirmDialog({
       title: `Move ${plural(ids.length, 'recording')} to the Recycle Bin?`,
-      body: `<p>${bytes(total)} moves to the Recycle Bin on the same share. It stays there until you empty it, or until your cleanup policy does if it is set to. You can restore it until then.</p>${recs.some((r) => r.protected) ? '<p>Protected recordings are skipped.</p>' : ''}${canWithHtml(can, false)}`,
+      body: `<p>${bytes(total)} moves to the Recycle Bin on the same share. You can restore it until it is deleted manually or by a cleanup rule.</p>${recs.some((r) => r.protected) ? '<p>Protected recordings are skipped.</p>' : ''}${canWithHtml(can, false)}`,
       ok: 'Move to trash'
     });
     if (!ok) return;
     const withCan = withCanChecked();
     try {
       const out = await api(`/api/vehicles/${v.id}/trash`, { body: { ids, ...(withCan ? { withCan: true } : {}) } });
-      const why = out.skipped.length ? ` ${out.skipped.length} skipped (${[...new Set(out.skipped.map((s) => s.reason))].join(', ')}).` : '';
       const canWhy = !out.can ? '' : out.can.skip ? ` Its CAN data was not deleted: ${out.can.skip}.` : ` ${plural(out.can.removed, 'CAN log')} deleted${out.can.pending ? ` (${out.can.pending} still arriving stay)` : ''}.`;
-      toast(`${plural(out.moved.length, 'recording')} moved to the Recycle Bin (${bytes(out.bytes)}).${why}${canWhy}`, out.skipped.length > 0 && !out.moved.length);
+      toast((await import('/web/binResults.js')).showMove(out) + `${canWhy}`, out.skipped.length > 0 && !out.moved.length);
       ids.forEach((id) => state.footage.selected.delete(id));
     } catch (err) {
       toast(err.message, true);
@@ -1951,7 +1950,8 @@
         if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>The policy is also saved as it is on the page.</p>`, ok: 'Run now', danger: bin > 0 }))) return;
         const { policy: saved } = await api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body });
         const out = await api(`/api/vehicles/${v.id}/policy/run`, { body: { expect: saved } });
-        toast(ranText(out.moved.length, bin, out.binWaits));
+        const { policyResult } = await import('/web/binResults.js');
+        toast(out.lastResult ? policyResult(out.lastResult, bytes) : ranText(out.moved?.length, bin, out.binWaits));
         render();
       } catch (err) {
         toast(err.message, true);
@@ -2023,6 +2023,8 @@
 
   pages.bin = async () => {
     const seq = renderSeq;
+    const admin = (await api('/api/auth/me')).role === 'admin';
+    const { describeRows, deleteVerification, readOnlyBin, restoreItem, restoreResult, emptyResult } = await import('/web/binResults.js');
     const v = current();
     const [{ items }, note, days] = await Promise.all([
       api(`/api/bin${v ? `?vehicle=${encodeURIComponent(v.id)}` : ''}`),
@@ -2039,14 +2041,15 @@
           <td class="mono small">${bytes(i.bytes)}</td><td class="small">${esc(days.movedWhen(i, when))}</td><td class="small">${i.reason === 'policy' ? 'Policy' : 'You'}</td>
           <td class="actions"><button class="btn sm" data-restore>Restore</button><button class="btn sm danger" data-delete>Delete forever</button></td></tr>`).join('')}</tbody></table>`
         : '<p>The Recycle Bin is empty.</p>'}</div>`;
+    describeRows(page, items);
+    if (!admin) readOnlyBin(page);
     page.querySelectorAll('[data-item]').forEach((row) => {
       const id = row.dataset.item;
       const item = items.find((i) => i.id === id);
       row.querySelector('[data-restore]').onclick = async () => {
         try {
-          const out = await api(`/api/bin/${encodeURIComponent(id)}/restore`, { body: {} });
-          const why = [out.conflicts ? `${out.conflicts} could not be (a file with that name exists)` : '', out.missing ? `${out.missing} not found in the Recycle Bin` : '', out.failed ? `${out.failed} could not be moved back: ${out.error || 'unknown error'}` : ''].filter(Boolean).join('; ');
-          toast(`${why ? `Restored ${out.restored} file(s); ${why}.` : 'Restored.'}${out.protected ? ' What came back is protected now, so cleanup leaves it alone.' : ''}`, Boolean(why));
+          const outcome = restoreResult([await restoreItem(api, id)]);
+          toast(outcome.text, outcome.bad);
         } catch (err) {
           toast(err.message, true);
         }
@@ -2056,8 +2059,8 @@
       row.querySelector('[data-delete]').onclick = async () => {
         if (!(await confirmDialog({ title: 'Delete forever?', body: `<p><b>${esc(item.label)}</b> (${bytes(item.bytes)}) will be permanently deleted from the share. This cannot be undone.</p>`, ok: 'Delete forever', danger: true }))) return;
         try {
-          await api(`/api/bin/${encodeURIComponent(id)}/delete`, { body: { confirm: true } });
-          toast('Deleted.');
+          const result = await api(`/api/bin/${encodeURIComponent(id)}/delete`, { body: { confirm: true } });
+          toast('Deleted.' + deleteVerification([result]));
         } catch (err) {
           if (!days.filesElsewhere(err)) toast(err.message, true);
           else await days.offTheList(id, esc(item.label), api, confirmDialog).then((off) => off && toast('Removed from the list.'), (e) => toast(e.message, true));
@@ -2068,10 +2071,11 @@
     });
     if ($('bin-empty')) {
       $('bin-empty').onclick = async () => {
+        const ids = items.map(item => item.id);
         if (!(await confirmDialog({ title: 'Empty the Recycle Bin?', body: `<p>${plural(items.length, 'item')} (${bytes(total)}) of ${esc(v ? v.name : 'all vehicles')} will be permanently deleted. This cannot be undone.</p>`, ok: 'Empty Recycle Bin', danger: true }))) return;
         try {
-          const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: v?.id || null } });
-          toast(`Deleted ${plural(out.deleted, 'item')} (${bytes(out.bytes)}).`, out.failed > 0);
+          const out = await api('/api/bin/empty', { body: { ids, confirm: true, vehicle: v?.id || null } });
+          toast(emptyResult(out, bytes), out.failed > 0);
         } catch (err) {
           toast(err.message, true);
         }

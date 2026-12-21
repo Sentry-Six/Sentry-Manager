@@ -135,7 +135,7 @@ pub(super) mod tests {
         let rel = format!("TeslaCam/{folder}/{stamp}-front.mp4");
         let c = crate::footage::classify(&rel).unwrap();
         let t = (js::stamp_seconds(stamp) + lag) * 1000.0;
-        FileEntry { rel: rel.into(), size: 10, mtime_ms: t, ctime_ms: t, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: stamp[..10].into(), camera: c.camera, event_id: c.event_id }
+        FileEntry { identity: None, rel: rel.into(), size: 10, mtime_ms: t, ctime_ms: t, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: stamp[..10].into(), camera: c.camera, event_id: c.event_id }
     }
 
     /// New York's change of 2026-11-01: 01:00 to 01:59 recorded in summer time (UTC-4), then again (UTC-5)

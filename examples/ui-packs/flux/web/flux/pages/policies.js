@@ -1,3 +1,4 @@
+import { policyResult } from '/web/binResults.js';
 // Policies: per-vehicle retention (keep N days per category), preview and run now.
 // Per car (Encoding per vehicle) is its sub-tab (Policies | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
@@ -78,7 +79,7 @@ const retention = {
           const { policy } = await api(url, { method: 'PUT', body });
           savedNow(id, was);
           const out = await api(`${url}/run`, { body: { expect: policy } });
-          toast(ranText(out.moved?.length, bin, out.binWaits));
+          toast(out.lastResult ? policyResult(out.lastResult, bytes) : ranText(out.moved?.length, bin, out.binWaits));
           await draw();
         });
       });

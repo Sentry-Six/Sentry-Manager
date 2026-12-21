@@ -489,7 +489,7 @@ function showFinalDeleteConfirmModal(folderPath, collectionId, day = null) {
                         onClipDeleted(collectionId, folderPath, false);
                     }
                     // Show success notification
-                    notify(t('ui.clipBrowser.deleteSuccess'), { type: 'success' });
+                    notify(result.summary || t('ui.clipBrowser.deleteSuccess'), { type: 'success' });
                 } else {
                     throw new Error(result.error || 'Unknown error');
                 }

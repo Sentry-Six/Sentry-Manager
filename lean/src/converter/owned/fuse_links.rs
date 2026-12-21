@@ -201,7 +201,7 @@ pub(super) struct Release {
 }
 
 impl Release {
-    pub(super) fn quarantine(kind: ReaderFs, backup: &Path, quarantine: &Path, file: &File, proof: &fs::Metadata, expected: &super::Expected, history: Option<&dyn HiddenHistory>) -> io::Result<Option<Self>> {
+    pub(super) fn quarantine(kind: ReaderFs, backup: &Path, quarantine: &Path, file: &File, proof: &fs::Metadata, expected: Option<&super::Expected>, history: Option<&dyn HiddenHistory>) -> io::Result<Option<Self>> {
         let (before, previous) = sample(|| named_snapshot(kind, backup, proof, 1))?.ok_or_else(stale)?;
         // Some libfuse versions discount the hidden node in getattr. On a
         // raw-count mount an ordinary hard link can have exactly the same
@@ -225,14 +225,14 @@ impl Release {
         }
         match fs::hard_link(backup, quarantine) {
             Ok(()) => {}
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV | libc::EMLINK)) => return Ok(None),
+            Err(e) if expected.is_some() && matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV | libc::EMLINK)) => return Ok(None),
             Err(e) => return Err(e),
         }
         test_hook("noreplace-linked", backup, quarantine)?;
         file.sync_all()?;
         let (_, linked) = sample(|| named_snapshot(kind, quarantine, proof, 2))?.ok_or_else(stale)?;
         if linked.keys().any(|name| !previous.contains_key(name)) { return Err(stale()); }
-        unlink_move_source(backup, quarantine, proof, 2, true, Some(expected))?;
+        unlink_move_source(backup, quarantine, proof, 2, true, expected)?;
         let witness = sample(|| {
             let Some((anchor, hidden)) = named_snapshot(kind, quarantine, proof, 1)? else { return Ok(None) };
             let held = kind.held(file)?;
@@ -272,6 +272,10 @@ impl Release {
     }
 
     pub(super) fn released(&self, dir: &Path, file: &File, proof: &fs::Metadata, history: Option<&dyn HiddenHistory>) -> io::Result<bool> {
+        Ok(self.released_names(dir, file, proof, history)?.is_some())
+    }
+
+    fn released_names(&self, dir: &Path, file: &File, proof: &fs::Metadata, history: Option<&dyn HiddenHistory>) -> io::Result<Option<HiddenLinks>> {
         let observed = sample(|| {
             let before = self.kind.held(file)?;
             let hidden = hidden_links(self.kind, dir, |st| same_file_version(st, proof))?;
@@ -286,13 +290,106 @@ impl Release {
                     discount.is_some_and(|d| alias.nlink().checked_add(d) == Some(actual) && (d != 0 || known(name)))
                 })).then_some(hidden))
         })?;
-        let Some(observed) = observed else { return Ok(false) };
+        let Some(observed) = observed else { return Ok(None) };
         if self.kind == ReaderFs::Nfs {
             if let Some(h) = history {
                 for name in observed.keys() { h.remember(name, Observation::Quarantined { discount: 0, mtime: &mtime_ns(proof) }); }
             }
         }
-        Ok(true)
+        Ok(Some(observed))
+    }
+}
+
+// High-level libfuse keeps the withdrawn open name's kernel node at its
+// hidden alias. Ordinary hard links can report the same backing st_ino, but
+// have separate FUSE nodes. Inotify assigns one watch per kernel inode. Also
+// check a known ordinary link as a control before trusting raw link counts.
+fn hidden_node(source: &File, hidden: &Path, ordinary: &Path) -> io::Result<bool> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if fd < 0 { return Err(io::Error::last_os_error()); }
+    let notify = unsafe { File::from_raw_fd(fd) };
+    let watch = |p: &Path, flags| {
+        let path = cpath(p)?;
+        let wd = unsafe { libc::inotify_add_watch(notify.as_raw_fd(), path.as_ptr(), libc::IN_ATTRIB | flags) };
+        if wd < 0 { Err(io::Error::last_os_error()) } else { Ok(wd) }
+    };
+    let original = watch(&PathBuf::from(format!("/proc/self/fd/{}", source.as_raw_fd())), 0)?;
+    Ok(watch(ordinary, libc::IN_DONT_FOLLOW)? != original && watch(hidden, libc::IN_DONT_FOLLOW)? == original)
+}
+
+/// Finish an exact two-name move. The remaining ordinary name supplies the
+/// undiscounted count, even when its directory differs from the reader's.
+pub(crate) fn shfs_withdraw(from: &Path, to: &Path, source: &File, proof: &fs::Metadata) -> io::Result<bool> {
+    let kind = ReaderFs::Fuse;
+    test_hook("withdrawing-name", from, to)?;
+    for name in [from, to] {
+        let st = kind.stat(name)?;
+        if st.nlink() != 2 || !same_file_version(&st, proof) { return Err(stale()); }
+    }
+    fs::remove_file(from)?;
+    let witnessed = sample(|| {
+        match fs::symlink_metadata(from) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(stale()),
+            Err(e) => return Err(e),
+        }
+        let anchor = kind.stat(to)?;
+        if !same_file_version(&anchor, proof) { return Err(stale()); }
+        if anchor.nlink() == 1 { return Ok(Some(false)); }
+        if anchor.nlink() != 2 { return Ok(None); }
+        let dir = from.parent().ok_or_else(stale)?;
+        let hidden = hidden_links(kind, dir, |st| same_file_version(st, proof))?;
+        if hidden.len() != 1 { return Ok(None); }
+        let (name, st) = hidden.into_iter().next().unwrap();
+        let witnessed = st.nlink() == 1 || (st.nlink() == 2 && match hidden_node(source, &dir.join(name), to) {
+            Ok(same) => same,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        });
+        Ok((witnessed && stable(&anchor, &kind.stat(to)?)).then_some(true))
+    })?;
+    witnessed.ok_or_else(stale)
+}
+
+/// Keep the original open across its private claim to calibrate libfuse's
+/// descriptor and hidden-name link counts, just as for an Encoder original.
+pub(crate) struct ShfsRemoval {
+    original: File,
+    proof: fs::Metadata,
+    release: Release,
+}
+
+impl ShfsRemoval {
+    pub(crate) fn claim(from: &Path, to: &Path, original: File, proof: fs::Metadata) -> io::Result<Self> {
+        if proof.nlink() != 1 || !stable(&proof, &ReaderFs::Fuse.stat(from)?) { return Err(stale()); }
+        let release = Release::quarantine(ReaderFs::Fuse, from, to, &original, &proof, None, None)?
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EOPNOTSUPP))?;
+        Ok(Self { original, proof, release })
+    }
+
+    pub(crate) fn unlink(self, from: &Path, claim: &Path) -> io::Result<bool> {
+        let dir = claim.parent().ok_or_else(stale)?;
+        let absent = |path| matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        let (anchor, hidden) = sample(|| named_snapshot(ReaderFs::Fuse, claim, &self.proof, 1))?.ok_or_else(stale)?;
+        if !absent(from) || hidden.len() != self.release.names.len() { return Err(stale()); }
+        for (name, alias) in hidden {
+            if !self.release.names.contains(&name) || anchor.nlink().checked_sub(alias.nlink()) != self.release.hidden_discount {
+                return Err(stale());
+            }
+            if self.release.hidden_discount == Some(0) && !hidden_node(&self.original, &dir.join(name), claim)? {
+                return Err(stale());
+            }
+        }
+        let st = ReaderFs::Fuse.stat(claim)?;
+        if !stable(&anchor, &st) { return Err(stale()); }
+        fs::remove_file(claim)?;
+        if !absent(claim) || !absent(from) { return Err(stale()); }
+        let observed = self.release.released_names(dir, &self.original, &self.proof, None)?.ok_or_else(stale)?;
+        drop(self.original);
+        let remaining = hidden_links(ReaderFs::Fuse, dir, |st| same_file_version(st, &self.proof))?;
+        if remaining.keys().any(|name| !observed.contains_key(name)) { return Err(stale()); }
+        Ok(!remaining.is_empty())
     }
 }
 

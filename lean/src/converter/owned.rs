@@ -23,6 +23,7 @@ use std::path::{Component, Path, PathBuf};
 const HASH_CHUNK: usize = 4 * 1024 * 1024;
 
 pub(super) mod fuse_links;
+pub(crate) use fuse_links::{shfs_withdraw, ShfsRemoval};
 
 #[derive(Clone, Copy)]
 pub(super) enum MoveLinks<'a> {
@@ -145,10 +146,22 @@ pub(super) fn exchange(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Move a file to `to` only if nothing exists there; falls back to link + unlink.
 pub fn move_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    move_checked(from, to, None, None, MoveLinks::Strict)
+    move_checked(from, to, None, None, MoveLinks::Strict, None)
 }
 
-fn move_checked(from: &Path, to: &Path, verified: Option<&fs::Metadata>, digest: Option<&Expected>, links: MoveLinks) -> io::Result<()> {
+/// A link-based move can invalidate the old name's O_PATH handle on 9p. Keep
+/// the new alias pinned while both names still identify the same held file.
+pub(crate) fn move_noreplace_with_landing(from: &Path, to: &Path, before: &fs::Metadata, landing: &mut Option<File>) -> io::Result<()> {
+    move_checked(from, to, Some(before), None, MoveLinks::Strict, Some(landing))
+}
+
+pub(crate) fn pin_same_file(path: &Path, expected: &fs::Metadata) -> io::Result<File> {
+    let pin = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path)?;
+    if !same_file_version(&pin.metadata()?, expected) { return Err(io::Error::from_raw_os_error(libc::ESTALE)); }
+    Ok(pin)
+}
+
+fn move_checked(from: &Path, to: &Path, verified: Option<&fs::Metadata>, digest: Option<&Expected>, links: MoveLinks, landing: Option<&mut Option<File>>) -> io::Result<()> {
     match rename_noreplace(from, to) {
         Ok(()) => return Ok(()),
         Err(e) => {
@@ -169,6 +182,9 @@ fn move_checked(from: &Path, to: &Path, verified: Option<&fs::Metadata>, digest:
     })?;
     if let MoveLinks::Original { linked: Some(record), .. } = links { record(); }
     test_hook("noreplace-linked", from, to)?;
+    if let Some(landing) = landing {
+        *landing = Some(pin_same_file(to, &before)?);
+    }
     held.sync_all()?;
     let pin = fuse_links::pin_for_move(from, held, &before)?;
     let original = matches!(links, MoveLinks::Original { .. });
@@ -203,7 +219,7 @@ fn remaining_links(file: &File) -> io::Result<u64> {
 
 /// The last syscall of a link-based move, including after restart. A path
 /// substituted since link(2) must never be unlinked as the moved file.
-pub(super) fn unlink_move_source(from: &Path, to: &Path, held: &fs::Metadata, links: u64, original: bool, digest: Option<&Expected>) -> io::Result<()> {
+pub(crate) fn unlink_move_source(from: &Path, to: &Path, held: &fs::Metadata, links: u64, original: bool, digest: Option<&Expected>) -> io::Result<()> {
     test_hook("withdrawing-name", from, to)?;
     if let Some(record) = digest {
         if !matches!(open_verified(to, record, false)?, Opened::Verified(_, _)) {
@@ -469,12 +485,12 @@ pub(super) fn remove_to(target: &Path, expected: &Expected, guard: Option<Guard>
         return Ok(RemoveResult::mismatch(format!("remove victim: nlink {} != 1", victim.1.nlink())));
     }
     let witness = if let Some(kind) = reader_fs {
-        match fuse_links::Release::quarantine(kind, target, quarantine, &victim.0, &victim.1, expected, history) {
+        match fuse_links::Release::quarantine(kind, target, quarantine, &victim.0, &victim.1, Some(expected), history) {
             Err(e) if code_of(&e) == "ESTALE" => return Ok(RemoveResult::mismatch("remove quarantine: could not account for the original's names".into())),
             result => result?,
         }
     } else { None };
-    if witness.is_none() { move_checked(target, quarantine, Some(&victim.1), Some(expected), MoveLinks::Strict)?; }
+    if witness.is_none() { move_checked(target, quarantine, Some(&victim.1), Some(expected), MoveLinks::Strict, None)?; }
     test_hook("quarantined", target, quarantine)?;
     let moved = lstat(quarantine);
     if !moved.as_ref().is_some_and(|m| m.is_file() && m.dev() == victim.1.dev() && m.ino() == victim.1.ino()) {
@@ -607,7 +623,7 @@ pub static TEST_HOOK: std::sync::RwLock<Option<TestHook>> = std::sync::RwLock::n
 pub static TEST_HOOK_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
-pub(super) fn test_hook(event: &str, from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn test_hook(event: &str, from: &Path, to: &Path) -> io::Result<()> {
     let h = TEST_HOOK.read().unwrap().clone();
     match h {
         Some(h) => h(event, from, to),
@@ -617,7 +633,7 @@ pub(super) fn test_hook(event: &str, from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(not(test))]
 #[inline(always)]
-pub(super) fn test_hook(_event: &str, _from: &Path, _to: &Path) -> io::Result<()> {
+pub(crate) fn test_hook(_event: &str, _from: &Path, _to: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -656,7 +672,7 @@ fn promote_inner(from: &Path, to: &Path, expected: Option<&Expected>, remove_sou
         Opened::Verified(f, st) => (f, st),
     };
     let _pin = fuse_links::pin_for_move(from, file, &st)?;
-    move_checked(from, to, Some(&st), Some(e), links)?;
+    move_checked(from, to, Some(&st), Some(e), links, None)?;
     let landed = fs::symlink_metadata(to)?;
     if landed.dev() != st.dev() || landed.ino() != st.ino() {
         let d = format!("promote landed lstat: dev:ino {}:{} != {}:{}", landed.dev(), landed.ino(), st.dev(), st.ino());
@@ -985,6 +1001,32 @@ mod tests {
         assert_eq!(fs::read_to_string(&backup).unwrap(), "original");
         assert!(!cand.exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rb51b_link_fallback_pins_the_landed_file_before_withdrawing_the_source() {
+        let dir = tmp("landing-pin");
+        let source = dir.join("source");
+        let target = dir.join("bin-member");
+        fs::write(&source, b"generated").unwrap();
+        let original = fs::metadata(&source).unwrap();
+        let only = source.clone();
+        let _guard = TEST_HOOK_SERIAL.lock().unwrap();
+        *TEST_HOOK.write().unwrap() = Some(std::sync::Arc::new(move |event, from, _| {
+            if event == "rename-noreplace" && from == only.as_path() { Err(io::Error::from_raw_os_error(libc::EINVAL)) } else { Ok(()) }
+        }));
+        let mut landing = None;
+        let result = move_noreplace_with_landing(&source, &target, &original, &mut landing);
+        *TEST_HOOK.write().unwrap() = None;
+        result.unwrap();
+        let landing = landing.unwrap();
+        assert!(!source.exists());
+        assert!(same_file_version(&landing.metadata().unwrap(), &fs::metadata(&target).unwrap()));
+        fs::rename(&target, dir.join("elsewhere")).unwrap();
+        fs::write(&target, b"generated").unwrap();
+        assert!(same_file_version(&landing.metadata().unwrap(), &original));
+        assert!(!same_file_version(&landing.metadata().unwrap(), &fs::metadata(&target).unwrap()));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

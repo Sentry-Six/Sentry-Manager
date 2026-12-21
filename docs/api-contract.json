@@ -1,5 +1,5 @@
 {
-  "generatedFrom": "Original Node contract, extended by hand for the Rust preview route and converter commands. See tools/contract/README.md.",
+  "generatedFrom": "Original Node contract, extended for previews, converter commands, the Recycle Bin, cleanup and current calls to /api/auth/me. See tools/contract/README.md.",
   "totals": {
     "serverRoutes": 197,
     "serverRouterRoutes": 177,
@@ -15,15 +15,15 @@
       "public": 7,
       "signed-in": 79
     },
-    "uiCallSites": 799,
+    "uiCallSites": 815,
     "uiDistinctCalls": 209,
     "uiCallSitesBySource": {
-      "aurora": 104,
-      "built-in": 241,
-      "daylight": 110,
-      "flux": 113,
-      "horizon": 110,
-      "sentry": 118,
+      "aurora": 107,
+      "built-in": 244,
+      "daylight": 112,
+      "flux": 116,
+      "horizon": 112,
+      "sentry": 121,
       "studio": 3
     },
     "uiMethodUnknown": 52,
@@ -47,7 +47,7 @@
       "response": "json",
       "query": [],
       "source": "server/index.js:930",
-      "callSites": 25,
+      "callSites": 41,
       "calledFrom": [
         "aurora",
         "built-in",
@@ -890,7 +890,8 @@
       "calledFrom": [
         "built-in",
         "sentry"
-      ]
+      ],
+      "contract": "bytes is the actual size of each database backup, including the footage catalog."
     },
     {
       "method": "POST",
@@ -1052,7 +1053,8 @@
         "flux",
         "horizon",
         "sentry"
-      ]
+      ],
+      "contract": "Each vehicle summary includes its cleanup policy revision."
     },
     {
       "method": "POST",
@@ -1589,7 +1591,8 @@
         "daylight",
         "flux",
         "horizon"
-      ]
+      ],
+      "contract": "waitForResult=true returns completed move counts and details. Omitting the flag preserves the background response."
     },
     {
       "method": "GET",
@@ -2633,7 +2636,8 @@
         "daylight",
         "flux",
         "horizon"
-      ]
+      ],
+      "contract": "Returns moved recording IDs, itemIds, skipped with reasons, partial entries with itemId and locations, stopped and logical bytes. A retry that overlaps an unfinished move returns its existing itemId for restore."
     },
     {
       "method": "POST",
@@ -2692,7 +2696,8 @@
         "flux",
         "horizon",
         "sentry"
-      ]
+      ],
+      "contract": "Each item includes held, locations, binDays and scheduled. File entries expose location, optional conflict, claimRel, restoreTo and copyTo paths, and proofPending while an unstable-inode member awaits its landed SHA-256."
     },
     {
       "method": "POST",
@@ -2713,7 +2718,8 @@
         "flux",
         "horizon",
         "sentry"
-      ]
+      ],
+      "contract": "Restore puts verified bin members back in Footage, including a split or interrupted trash item, using its journal without a prior scan. Optional alternate requests new subfolders for conflicting names. The response reports restored, paths, remaining, conflicts, missing, failed, accessErrors, alternateAvailable and copies. A verified alternate copy can leave its original held."
     },
     {
       "method": "POST",
@@ -2733,7 +2739,8 @@
         "daylight",
         "flux",
         "horizon"
-      ]
+      ],
+      "contract": "Requires confirm=true. bytes counts logical file bytes removed. verification.metadata and verification.sha256 count removed files checked by each method. When present, readerHeld counts removed files whose space returns when the last reader closes. A pending content proof permits a metadata-checked manual deletion. Storage or file identity uncertainty holds the item."
     },
     {
       "method": "POST",
@@ -2753,7 +2760,8 @@
         "daylight",
         "flux",
         "horizon"
-      ]
+      ],
+      "contract": "Requires confirm=true and ids of the displayed items. A changed selection returns 409. Returns deleted, failed, remaining, bytes, verification method counts and error. When present, readerHeld counts removed files still open by a reader. Stops at the first failure."
     },
     {
       "method": "GET",
@@ -2774,7 +2782,8 @@
         "flux",
         "horizon",
         "sentry"
-      ]
+      ],
+      "contract": "The policy includes revision and the separately stored lastResult. Preview includes permanentDeletes, the currently eligible count."
     },
     {
       "method": "PUT",
@@ -2794,7 +2803,8 @@
         "flux",
         "horizon",
         "sentry"
-      ]
+      ],
+      "contract": "Saving increments revision. Changing the rule cannot be undone by a concurrent run saving its result."
     },
     {
       "method": "POST",
@@ -2814,7 +2824,8 @@
         "flux",
         "horizon",
         "sentry"
-      ]
+      ],
+      "contract": "Pass the confirmed policy in expect, including revision. lastResult includes blocked, partial, overLimitBytes, failedDeletes and logical bytes removed when applicable."
     },
     {
       "method": "GET",
@@ -3998,7 +4009,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/aurora/web/aurora/main.js:308",
+      "source": "examples/ui-packs/aurora/web/aurora/main.js:342",
       "how": "fetch",
       "route": "GET /api/auth/me"
     },
@@ -4389,8 +4400,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/aurora/web/aurora/pages/settings.js:18",
-      "how": "fetch",
+      "source": "examples/ui-packs/aurora/web/aurora/pages/alerts.js:75",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -4760,8 +4771,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/aurora/web/login.js:22",
-      "how": "fetch",
+      "source": "examples/ui-packs/aurora/web/aurora/pages/bin.js:14",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -4792,7 +4803,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/daylight/web/dl/app.js:229",
+      "source": "examples/ui-packs/aurora/web/aurora/pages/settings.js:18",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -5339,8 +5350,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/daylight/web/dl/pages/settings.js:18",
-      "how": "fetch",
+      "source": "examples/ui-packs/aurora/web/aurora/pages/sky.js:223",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -5395,8 +5406,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/daylight/web/dl/pages/settings.js:263",
-      "how": "api",
+      "source": "examples/ui-packs/aurora/web/login.js:26",
+      "how": "fetch",
       "route": "GET /api/auth/me"
     },
     {
@@ -5646,8 +5657,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/daylight/web/login.js:45",
-      "how": "fetch",
+      "source": "examples/ui-packs/daylight/web/dl/app.js:243",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -6254,8 +6265,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/flux/web/flux/pages/settings.js:12",
-      "how": "fetch",
+      "source": "examples/ui-packs/daylight/web/dl/pages/bin.js:12",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -6318,7 +6329,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/flux/web/flux/pages/settings.js:163",
+      "source": "examples/ui-packs/daylight/web/dl/pages/notifications.js:18",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -6556,8 +6567,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/flux/web/login.js:17",
-      "how": "fetch",
+      "source": "examples/ui-packs/daylight/web/dl/pages/settings.js:18",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -7135,8 +7146,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/horizon/web/hz/pages/settings.js:14",
-      "how": "fetch",
+      "source": "examples/ui-packs/daylight/web/dl/pages/settings.js:274",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -7199,8 +7210,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/horizon/web/hz/pages/settings.js:163",
-      "how": "api",
+      "source": "examples/ui-packs/daylight/web/login.js:45",
+      "how": "fetch",
       "route": "GET /api/auth/me"
     },
     {
@@ -7445,7 +7456,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/horizon/web/login.js:252",
+      "source": "examples/ui-packs/flux/web/flux/main.js:245",
       "how": "fetch",
       "route": "GET /api/auth/me"
     },
@@ -7536,7 +7547,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/main.js:236",
+      "source": "examples/ui-packs/flux/web/flux/pages/bin.js:10",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7552,7 +7563,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/pages/activity.js:10",
+      "source": "examples/ui-packs/flux/web/flux/pages/notifications.js:20",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7600,7 +7611,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/pages/bin.js:10",
+      "source": "examples/ui-packs/flux/web/flux/pages/settings.js:13",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7640,7 +7651,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/pages/footage.js:32",
+      "source": "examples/ui-packs/flux/web/flux/pages/settings.js:166",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7676,8 +7687,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:9",
-      "how": "api",
+      "source": "examples/ui-packs/flux/web/login.js:21",
+      "how": "fetch",
       "route": "GET /api/auth/me"
     },
     {
@@ -7834,7 +7845,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/pages/server.js:6",
+      "source": "examples/ui-packs/horizon/web/hz/pages/alerts.js:18",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7866,7 +7877,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:41",
+      "source": "examples/ui-packs/horizon/web/hz/pages/bin.js:9",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -8666,7 +8677,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "web/account.js:192",
+      "source": "examples/ui-packs/horizon/web/hz/pages/settings.js:16",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -9538,8 +9549,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "web/eventMap.js:133",
-      "how": "fetch",
+      "source": "examples/ui-packs/horizon/web/hz/pages/settings.js:165",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -9821,7 +9832,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "web/login.js:17",
+      "source": "examples/ui-packs/horizon/web/login.js:256",
       "how": "fetch",
       "route": "GET /api/auth/me"
     },
@@ -10171,8 +10182,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "web/placesSettings.js:236",
-      "how": "fetch",
+      "source": "examples/ui-packs/sentry/web/s6/main.js:150",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -10451,8 +10462,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "web/viewerMap.js:435",
-      "how": "fetch",
+      "source": "examples/ui-packs/sentry/web/s6/main.js:259",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -10494,6 +10505,134 @@
       "source": "examples/ui-packs/sentry/web/s6/pages/encoder.js",
       "how": "img",
       "route": "GET /api/converter/previews/:id/images/:asset"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/main.js:305",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/activity.js:11",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/bin.js:13",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/footage.js:55",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:10",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/notifications.js:12",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/server.js:6",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:42",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/account.js:200",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/app.js:2026",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/app.js:2359",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/app.js:3165",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/eventMap.js:158",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/login.js:17",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/placesSettings.js:241",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/viewerMap.js:435",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
     }
   ],
   "mismatches": {

@@ -94,6 +94,12 @@ impl Ctx for FootageCtx {
             }
         }
     }
+    fn bin_converter(&self) -> Result<Option<Arc<crate::converter::staging::Tx>>,String> {
+        let server = self.srv().ok_or("Encoder ownership is unavailable")?;
+        let conv = server.converter().ok_or("Encoder ownership is unavailable")?;
+        conv.checked_busy_paths()?;
+        Ok(Some(conv.runtime.staging.clone()))
+    }
     fn busy_paths(&self) -> std::collections::HashSet<PathBuf> {
         self.srv().and_then(|s| s.converter().map(|c| c.busy_paths().into_iter().map(PathBuf::from).collect())).unwrap_or_default()
     }

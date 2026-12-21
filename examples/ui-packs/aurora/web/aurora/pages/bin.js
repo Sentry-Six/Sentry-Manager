@@ -1,3 +1,4 @@
+import { describeRows, deleteVerification, readOnlyBin, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 // Recycle Bin: restore, delete forever, empty, per vehicle.
 
 import { $, esc, icon, api, state, bytes, plural, whenFull, toast, confirmDialog, empty, loadVehicles, store } from '../core.js';
@@ -10,6 +11,7 @@ export default {
   icon: 'trash',
   topics: ['bin'],
   async mount(ctx) {
+    const admin = (await api('/api/auth/me')).role === 'admin';
     const { body, actions } = ctx;
     let dead = false;
     let scope = store.get('bin-scope', state.vehicles.length > 1 ? 'all' : (state.vehicles[0]?.id || 'all'));
@@ -37,7 +39,9 @@ export default {
       body.innerHTML = `<p class="note ${note.auto ? 'warn' : 'ok'}" style="margin-bottom:18px">${icon('shield', 'ico-sm')} ${esc(note.text)}</p>
         ${items.length ? items.map((i) => `<div class="bin-item" data-item="${esc(i.id)}"><div><b>${esc(i.label)}</b><br><span class="muted small">${plural(i.files?.length || 0, 'file')} · ${bytes(i.bytes)} · moved ${esc(movedWhen(i, whenFull))} by ${i.reason === 'policy' ? 'a policy' : 'you'}${scope === 'all' && name(i.vehicleId) ? ` · ${esc(name(i.vehicleId))}` : ''}${(i.files || []).some((f) => f.conflict) ? ' · some files could not be restored (name taken)' : ''}</span></div>
           <div class="row"><button class="btn sm" type="button" data-restore>${icon('refresh')} Restore</button><button class="btn sm danger" type="button" data-delete>Delete forever</button></div></div>`).join('')
-          : empty('The Recycle Bin is empty', 'Recordings you move here, or that a policy moves, wait here until you restore or delete them.')}`;
+          : empty('The Recycle Bin is empty', 'Recordings you move here, or that a policy moves, can be restored here. Configured cleanup can permanently delete eligible items.')}`;
+      describeRows(body, items);
+      if (!admin) readOnlyBin(body, actions);
     }
 
     actions.addEventListener('change', (e) => {
@@ -59,10 +63,11 @@ export default {
     });
     $('#b-empty', actions).addEventListener('click', async () => {
       const total = items.reduce((n, i) => n + (i.bytes || 0), 0);
+      const ids = items.map(item => item.id);
       if (!(await confirmDialog({ title: 'Empty the Recycle Bin?', body: `<p>${plural(items.length, 'item')} (${bytes(total)})${scope === 'all' ? '' : ` of ${esc(name(scope))}`} will be deleted for good. This can’t be undone.</p>`, ok: 'Empty the Bin', danger: true }))) return;
       try {
-        const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: scope === 'all' ? null : scope } });
-        toast(`Deleted ${plural(out.deleted, 'item')} (${bytes(out.bytes)}).`, out.failed > 0 ? 'bad' : 'ok');
+        const out = await api('/api/bin/empty', { body: { ids, confirm: true, vehicle: scope === 'all' ? null : scope } });
+        toast(emptyResult(out, bytes), out.failed > 0 ? 'bad' : 'ok');
       } catch (err) { toast(err.message, 'bad'); }
       await loadVehicles().catch(() => {});
       load();
@@ -74,15 +79,14 @@ export default {
       const item = items.find((i) => i.id === row.dataset.item);
       if (e.target.closest('[data-restore]')) {
         try {
-          const out = await api(`/api/bin/${encodeURIComponent(item.id)}/restore`, { body: {} });
-          const why = [out.conflicts ? `${out.conflicts} could not be (a file with that name exists)` : '', out.missing ? `${out.missing} not found in the Recycle Bin` : '', out.failed ? `${out.failed} could not be moved back: ${out.error || 'unknown error'}` : ''].filter(Boolean).join('; ');
-          toast(`${why ? `Restored ${out.restored} file(s); ${why}.` : 'Restored.'}${out.protected ? KEPT_SAFE : ''}`, why ? 'bad' : 'ok');
+          const outcome = restoreResult([await restoreItem(api, item.id)]);
+          toast(outcome.text, outcome.bad ? 'bad' : 'ok');
         } catch (err) { toast(err.message, 'bad'); }
       } else if (e.target.closest('[data-delete]')) {
         if (!(await confirmDialog({ title: 'Delete forever?', body: `<p><b>${esc(item.label)}</b> (${bytes(item.bytes)}) will be deleted from the share. This can’t be undone.</p>`, ok: 'Delete forever', danger: true }))) return;
         try {
-          await api(`/api/bin/${encodeURIComponent(item.id)}/delete`, { body: { confirm: true } });
-          toast('Deleted.');
+          const result = await api(`/api/bin/${encodeURIComponent(item.id)}/delete`, { body: { confirm: true } });
+          toast('Deleted.' + deleteVerification([result]));
         } catch (err) {
           if (!filesElsewhere(err)) toast(err.message, 'bad');
           else await offTheList(item.id, esc(item.label), api, confirmDialog).then((off) => off && toast('Removed from the list.'), (x) => toast(x.message, 'bad'));

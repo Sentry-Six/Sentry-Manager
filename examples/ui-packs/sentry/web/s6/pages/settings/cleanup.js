@@ -1,3 +1,4 @@
+import { policyResult } from '/web/binResults.js';
 import { ownedRender, scope } from '../../core.js';
 import { esc } from '../../core.js';
 import { plural, size as bytes, ago as when } from '../../format.js';
@@ -22,7 +23,7 @@ async function renderPage(page, ctx) {
           <label class="field">Empty the Recycle Bin after (days)<input class="input" type="number" min="1" max="365" name="binDays" value="${esc(policy.binDays ?? '')}" placeholder="never: you empty it"></label>
           <label class="field">Keep the footage under (GB)<input class="input" type="number" min="1" step="any" name="maxGB" value="${esc(policy.maxGB ?? '')}" placeholder="no limit"></label></div>
         <div class="note${preview.recordings ? ' amber' : ''}">${preview.recordings ? `With these settings, the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage could not be read yet, so what would move is not known.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these settings, nothing would be moved right now.'}
-          ${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${when(policy.lastTryAt)}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${Number(policy.lastResult?.moved ?? 0).toLocaleString()} moved, ${Number(policy.lastResult?.skipped ?? 0).toLocaleString()} skipped`}.${policy.lastResult?.binWaits ? BIN_WAITS : ''}` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : firstRunText(policy) ? `<br>${esc(firstRunText(policy))}` : ''}</div>
+          ${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${when(policy.lastTryAt)}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${esc(policyResult(policy.lastResult, bytes))}`}.${policy.lastResult?.binWaits ? BIN_WAITS : ''}` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : firstRunText(policy) ? `<br>${esc(firstRunText(policy))}` : ''}</div>
         <div class="form-actions"><button class="btn" type="button" id="pol-run">Run now</button><button class="btn solid" type="submit">Save policy</button></div>
       </form></div>`;
   page.innerHTML = html;
@@ -77,7 +78,7 @@ async function renderPage(page, ctx) {
         return;
       const { policy: saved } = await flow.api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body });
       const out = await flow.api(`/api/vehicles/${v.id}/policy/run`, { body: { expect: saved } });
-      toast(ranText(out.moved.length, wanted.binDays, out.binWaits));
+      toast(out.lastResult ? policyResult(out.lastResult, bytes) : ranText(out.moved?.length, wanted.binDays, out.binWaits));
       if (ctx.alive()) render();
     } catch (err) {
       if (err.name !== 'AbortError') flow.toast(err.message, true);

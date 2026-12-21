@@ -1,6 +1,16 @@
 # API contract
 
-The original Node contract is extended here with the preview route and the converter commands. The machine-readable copy is [`api-contract.json`](api-contract.json). Recording and comparing a running server against it: [`tools/contract/`](../tools/contract/README.md).
+The original Node contract is extended here with the preview route, converter commands, Recycle Bin and cleanup results. The machine-readable copy is [`api-contract.json`](api-contract.json). Recording and comparing a running server against it: [`tools/contract/`](../tools/contract/README.md).
+
+## Recycle Bin and cleanup
+
+A move returns recording IDs in `moved` and the newly created bin IDs in `itemIds`. Each partial move identifies its bin item and the observed file locations. Day and date-range actions accept `waitForResult: true` to receive the completed operation. Existing background callers can omit it.
+
+Bin items expose whether they are held from expiry, the observed file locations, the configured age limit and whether cleanup is scheduled. Restore reports restored and remaining file counts, conflicts, missing members and access errors. Its optional `alternate` flag restores into new subfolders. When the filesystem requires a copy, `copies` identifies verified copies and the original stays held. A recorded claim or alternate path is visible on the file entry.
+
+Vehicle summaries also expose the policy revision. The snapshot list reports the actual database backup size, including catalogued file identities and the Recycle Bin recording index.
+
+Empty requires `confirm: true` and the displayed `ids`. It stops on the first failure and reports logical bytes removed and the remaining selection count. Policy previews include the current eligible permanent-delete count. Run accepts the confirmed rule and revision in `expect`. Its saved result includes blocked recordings, the remaining size deficit and failed permanent deletes.
 
 ## Totals
 
@@ -9,7 +19,7 @@ The original Node contract is extended here with the preview route and the conve
 | Server routes (method + path) | 197 (177 in the router, 20 answered by hand) |
 | … under /api/ | 188 routes, 163 distinct paths |
 | By access | admin 99, can-now-token 2, can-token 3, metrics-token 1, node-token 6, public 7, signed-in 79 |
-| UI call sites | 799 (aurora 104, built-in 241, daylight 110, flux 113, horizon 110, sentry 118, studio 3); 209 distinct method + path; method not readable at 52 |
+| UI call sites | 815 (aurora 107, built-in 244, daylight 112, flux 116, horizon 112, sentry 121, studio 3); 209 distinct method + path; method not readable at 52 |
 | Live channels | 2 SSE streams, 5 event types |
 | Converter IPC channels | 31, all through `POST /api/converter/invoke/:name` |
 | UI calls with no route | 0 |

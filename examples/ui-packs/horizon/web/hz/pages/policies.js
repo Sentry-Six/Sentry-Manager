@@ -1,3 +1,4 @@
+import { policyResult } from '/web/binResults.js';
 // Policies: each vehicle's service schedule. Recordings older than the days you
 // set move to the Recycle Bin once a day; protected ones are always skipped.
 // Per car (Encoding per vehicle) is its sub-tab (Policies | Per car, web/subTabs.js): #/policies/<tab>,
@@ -79,7 +80,7 @@ const retention = {
           const { policy } = await api(url, { method: 'PUT', body });
           savedNow(id, was);
           const out = await api(`${url}/run`, { body: { expect: policy } });
-          toast(ranText(out.moved?.length, bin, out.binWaits));
+          toast(out.lastResult ? policyResult(out.lastResult, size) : ranText(out.moved?.length, bin, out.binWaits));
           await draw();
         });
       });

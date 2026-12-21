@@ -107,13 +107,17 @@ test('every interface uses those words', () => {
 });
 
 // ---------- Recycle Bin: whose list, whose deletion ----------
-async function binPage(pack) {
+async function binPage(pack, role = 'admin') {
+  globalThis.location ??= { hash: '#/bin' };
   const part = () => ({ on: {}, addEventListener(t, f) { this.on[t] = f; }, innerHTML: '', textContent: '', className: '', disabled: false, hidden: false, checked: false });
   const parts = new Map();
-  const el = { innerHTML: '', querySelector(s) { if (!parts.has(s)) parts.set(s, part()); return parts.get(s); } };
+  const el = { innerHTML: '', querySelectorAll(selector) {
+    return [...parts].filter(([key]) => selector.split(',').includes(key)).map(([, part]) => part);
+  }, querySelector(s) { if (!parts.has(s)) parts.set(s, part()); return parts.get(s); } };
   const cars = [{ id: 'a', name: 'Car A' }, { id: 'b', name: 'Car B' }];
   const t = { cur: cars[0], posts: [], asked: [], answers: {}, el };
   const api = async (url, opts) => {
+    if (url === '/api/auth/me') return { role };
     if (opts?.body) { t.posts.push([url, opts.body]); return { deleted: 1, bytes: 1, failed: 0 }; }
     if (/\/policy$/.test(url)) return { policy: { enabled: true, binDays: 7 } };
     const id = new URLSearchParams(url.split('?')[1]).get('vehicle');
@@ -131,11 +135,11 @@ async function binPage(pack) {
   };
   const ui = { seg: none, wireSeg() {}, empty: (a, b = '') => a + b, chip: none };
   const key = `binPage_${pack}_${Math.random().toString(36).slice(2)}`;
-  globalThis[key] = { '../core.js': core, '../ui.js': ui, '/web/cleanupNotes.js': await notes(), '/web/footageDays.js': await import(pathToFileURL(path.join(ROOT, 'web/footageDays.js')).href) };
+  globalThis[key] = { '/web/binResults.js': await import('../web/binResults.js'), '../core.js': core, '../ui.js': ui, '/web/cleanupNotes.js': await notes(), '/web/footageDays.js': await import(pathToFileURL(path.join(ROOT, 'web/footageDays.js')).href) };
   const file = pack === 'horizon' ? `${PACKS}/horizon/web/hz/pages/bin.js` : `${PACKS}/flux/web/flux/pages/bin.js`;
   const src = read(file).replace(/^import (\{[^}]*\}) from '([^']+)';$/gm, (_, names, from) => `const ${names} = globalThis.${key}['${from}'];`);
   const page = (await import(`data:text/javascript;base64,${Buffer.from(src).toString('base64')}`)).default;
-  t.m = await page.mount(el, { status() {} });
+  t.m = await page.mount(el, { status() {}, alive: () => true, seq: () => true });
   t.pick = (i) => { t.cur = cars[i]; (t.m.onCar || t.m.onVehicle)(); };
   const [list, empty, note] = pack === 'horizon' ? ['#b-list', '#b-empty', '#b-note'] : ['#bin-table', '#bin-empty', '#bin-note'];
   t.list = () => el.querySelector(list).innerHTML;
@@ -145,6 +149,18 @@ async function binPage(pack) {
 }
 
 for (const pack of ['horizon', 'flux']) {
+  test(`${pack}: watch-only accounts see the recordings without Empty`, async () => {
+    const t = await binPage(pack, 'viewer');
+    assert.match(t.list(), /rec-a/);
+    assert.equal(t.empty.hidden, true);
+    assert.equal(t.empty.disabled, true);
+    t.pick(1);
+    await tick();
+    assert.match(t.list(), /rec-b/);
+    assert.equal(t.empty.hidden, true);
+    assert.equal(t.empty.disabled, true);
+    assert.deepEqual(t.posts, []);
+  });
   test(`${pack}: Empty never acts on a vehicle whose list is not shown`, async () => {
     const t = await binPage(pack);
     assert.match(t.list(), /rec-a/);
@@ -169,7 +185,7 @@ for (const pack of ['horizon', 'flux']) {
     assert.match(t.list(), /rec-b/);
     await t.empty.onclick();
     assert.match(t.asked.at(-1), /Car B/);
-    assert.deepEqual(t.posts, [['/api/bin/empty', { confirm: true, vehicle: 'b' }]]);
+    assert.deepEqual(t.posts, [['/api/bin/empty', { confirm: true, vehicle: 'b', ids: ['item-b'] }]]);
   });
 
   test(`${pack}: a late answer never replaces the newer list`, async () => {

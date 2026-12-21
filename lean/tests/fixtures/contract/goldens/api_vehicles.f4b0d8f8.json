@@ -132,6 +132,7 @@
             "lastResult": null,
             "lastRunAt": null,
             "maxGB": null,
+            "revision": 0,
             "runAt": "03:30"
           },
           "root": "{root:contract-car}",

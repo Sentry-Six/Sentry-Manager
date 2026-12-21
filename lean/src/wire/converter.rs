@@ -76,11 +76,13 @@ impl Conv {
         self.jobs.lock().unwrap().iter().filter(|(_, st)| ACTIVE.contains(&st.as_str())).map(|(id, _)| format!("converter:{id}")).collect()
     }
     /// index.js busyPaths: the clips of active jobs in hand (`processing`), as absolute paths
-    pub fn busy_paths(&self) -> Vec<String> {
+    pub fn busy_paths(&self) -> Vec<String> { self.checked_busy_paths().unwrap_or_default() }
+
+    pub fn checked_busy_paths(&self) -> Result<Vec<String>,String> {
         let ids: Vec<String> = self.jobs.lock().unwrap().iter().filter(|(_, st)| ACTIVE.contains(&st.as_str())).map(|(id, _)| id.clone()).collect();
         let mut out = Vec::new();
         for id in ids {
-            let Ok(job) = self.runtime.service.get(&id) else { continue };
+            let job = self.runtime.service.get(&id).map_err(|_| "Encoder ownership could not be read.".to_string())?;
             let root = job["config"]["sourceRoot"].as_str().unwrap_or("").to_string();
             for it in job["items"].as_array().into_iter().flatten() {
                 if it["state"] == "processing" {
@@ -90,7 +92,7 @@ impl Conv {
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -158,12 +160,13 @@ struct OriginalsBin {
 }
 
 impl crate::converter::leftovers::OriginalsBin for OriginalsBin {
-    fn adopt_original(&self, backup: &std::path::Path, original: &std::path::Path, dev: u64, ino: u64) -> Result<String, String> {
+    fn adopt_original(&self, backup: &std::path::Path, original: &std::path::Path, dev: u64, ino: u64, verified_pair: &dyn Fn() -> bool) -> Result<String, String> {
         let s = self.srv.upgrade().ok_or("the server is stopping")?;
-        crate::footage::bin::adopt_original(s.app(), backup, original, dev, ino)
+        crate::footage::bin::adopt_original(s.app(), backup, original, dev, ino, verified_pair)
     }
-    fn holds(&self, original: &std::path::Path) -> bool {
-        self.srv.upgrade().is_some_and(|s| crate::footage::bin::holds_original(s.app(), original))
+    fn holds(&self, original: &std::path::Path) -> Result<bool, String> {
+        let s = self.srv.upgrade().ok_or("the server is stopping")?;
+        crate::footage::bin::holds_original(s.app(), original)
     }
 }
 

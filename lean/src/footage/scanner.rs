@@ -31,6 +31,7 @@ const STAT_BATCH: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct FileEntry {
+    pub identity: Option<Arc<super::bin_journal::Proof>>,
     pub rel: Rel,
     pub size: u64,
     pub mtime_ms: f64,
@@ -265,7 +266,7 @@ enum Task {
     /// a folder to list, and its number in the walk's tree
     Dir(String, u32),
     /// files to stat, each with its place in the tree (`place`)
-    Stat(Vec<(String, Class, u64)>),
+    Stat(Vec<(String, Class, u64)>, bool, Option<u64>),
 }
 
 struct Queue {
@@ -304,7 +305,7 @@ struct Out {
 fn entry(rel: String, md: &std::fs::Metadata, c: Class) -> FileEntry {
     let mtime_ms = ms_of(md.mtime(), md.mtime_nsec());
     let day = c.day.unwrap_or_else(|| footage::local_day(mtime_ms).into());
-    FileEntry { rel: rel.into(), size: md.size(), mtime_ms, ctime_ms: ms_of(md.ctime(), md.ctime_nsec()), birthtime_ms: birth_ms(md), kind: c.kind, typ: c.typ, day, camera: c.camera, event_id: c.event_id }
+    FileEntry { identity: None, rel: rel.into(), size: md.size(), mtime_ms, ctime_ms: ms_of(md.ctime(), md.ctime_nsec()), birthtime_ms: birth_ms(md), kind: c.kind, typ: c.typ, day, camera: c.camera, event_id: c.event_id }
 }
 
 /// Node's birthtimeMs: the statx birth time, 0 without one.
@@ -313,6 +314,10 @@ fn birth_ms(md: &std::fs::Metadata) -> f64 {
 }
 
 pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> ScanResult {
+    scan_with_mounts(root, previous, concurrency, crate::converter::mount_place::Table::read())
+}
+
+pub(super) fn scan_with_mounts(root: &Path, previous: Option<&Previous>, concurrency: usize, mounts: Option<crate::converter::mount_place::Table>) -> ScanResult {
     let started = now_ms();
     // "the last two hours" reach back from when the previous scan started (the first after a restart)
     let recent_from = started.min(previous.and_then(|p| p.started_ms).unwrap_or(started)) - RECENT_MS;
@@ -325,7 +330,10 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
 
     let visit_dir = |rel: String, number: u32, more: &mut Vec<Task>| {
         let abs = root.join(&rel);
-        let mtime = std::fs::metadata(&abs).ok().map(|m| ms_of(m.mtime(), m.mtime_nsec()));
+        let dir_stat = std::fs::metadata(&abs).ok();
+        let mtime = dir_stat.as_ref().map(|m| ms_of(m.mtime(), m.mtime_nsec()));
+        let dev = dir_stat.as_ref().map(MetadataExt::dev);
+        let unstable_mount = std::cell::OnceCell::new();
         let list = match std::fs::read_dir(&abs) {
             Ok(l) => l,
             Err(e) => {
@@ -380,8 +388,9 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
                 continue;
             }
             let Some(class) = footage::classify(&child) else { continue };
+            let unstable = *unstable_mount.get_or_init(|| super::bin_journal::unstable_inodes(mounts.as_ref(), &abs));
             if let Some((p, i)) = unchanged.and_then(|p| Some((p, p.files.position(&child)?))) {
-                if p.files[i].mtime_ms < recent_from {
+                if p.files[i].identity.as_ref().is_some_and(|proof| proof.reusable_on(unstable, dev)) && p.files[i].mtime_ms < recent_from {
                     kept.push((i, place(number, children.len())));
                     children.push(Child::Kept);
                     continue;
@@ -390,11 +399,11 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
             batch.push((child, class, place(number, children.len())));
             children.push(Child::Stat);
             if batch.len() == STAT_BATCH {
-                more.push(Task::Stat(std::mem::take(&mut batch)));
+                more.push(Task::Stat(std::mem::take(&mut batch), unstable, dev));
             }
         }
         if !batch.is_empty() {
-            more.push(Task::Stat(batch));
+            more.push(Task::Stat(batch, *unstable_mount.get().unwrap(), dev));
         }
         let mut o = out.lock().unwrap();
         match broke {
@@ -418,13 +427,22 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
             }
         }
     };
-    let stat_files = |batch: Vec<(String, Class, u64)>| {
+    let stat_files = |batch: Vec<(String, Class, u64)>, dir_unstable: bool, dir_dev: Option<u64>| {
         let mut done = Vec::with_capacity(batch.len());
         let mut errors = Vec::new();
         let mut gone = Vec::new();
         for (rel, class, at) in batch {
-            match std::fs::metadata(root.join(&rel)) {
-                Ok(md) => done.push((entry(rel, &md, class), at)),
+            match std::fs::symlink_metadata(root.join(&rel)) {
+                Ok(md) => {
+                    let unstable = if dir_dev == Some(md.dev()) { dir_unstable } else {
+                        // A single-file bind can be on a different filesystem from its parent.
+                        super::bin_journal::unstable_inodes(mounts.as_ref(), &root.join(&rel))
+                    };
+                    let proof = super::bin_journal::Proof::from_stat(&md, unstable).ok();
+                    let mut f = entry(rel, &md, class);
+                    f.identity = proof.map(Arc::new);
+                    done.push((f, at));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone.push(rel),
                 Err(e) => errors.push((rel, e.to_string())),
             }
@@ -462,7 +480,7 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
                 let mut more = Vec::new();
                 match task {
                     Task::Dir(rel, number) => visit_dir(rel, number, &mut more),
-                    Task::Stat(b) => stat_files(b),
+                    Task::Stat(b, unstable, dev) => stat_files(b, unstable, dev),
                 }
                 let mut q = queue.lock().unwrap();
                 q.tasks.extend(more);
@@ -565,13 +583,13 @@ mod tests {
     use super::*;
 
     fn file(rel: &str, size: u64) -> FileEntry {
-        FileEntry { rel: rel.into(), size, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: footage::Kind::Clip, typ: footage::Typ::RecentClips, day: "2026-11-16".into(), camera: None, event_id: None }
+        FileEntry { identity: None, rel: rel.into(), size, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: footage::Kind::Clip, typ: footage::Typ::RecentClips, day: "2026-11-16".into(), camera: None, event_id: None }
     }
 
     #[test]
-    fn a_file_entry_is_136_bytes() {
+    fn a_file_entry_is_144_bytes_including_the_shared_identity() {
         // (a scan's list holds one a file; two lists are held while a scan replaces one)
-        assert_eq!(std::mem::size_of::<FileEntry>(), 136);
+        assert_eq!(std::mem::size_of::<FileEntry>(), 144);
     }
 
     #[test]

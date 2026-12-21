@@ -1,3 +1,4 @@
+import { showMove } from '/web/binResults.js';
 // Footage: a filmstrip of days (thumbnails, newest first, scroll sideways),
 // and under it the chosen day by the hour (web/dayHours.js: a bar of each
 // hour's minutes, Play, Export) or its recordings as glass cards: play, protect,
@@ -355,14 +356,13 @@ export default {
       const can = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-preview`, { body: { ids } }).then((x) => x.can, () => null);
       if (!(await confirmDialog({
         title: `Move ${plural(ids.length, 'recording')} to the Recycle Bin?`,
-        body: `<p>${esc(bytes(size))} moves to the Recycle Bin on the same share. It stays there until you empty it, or until your cleanup policy does if it is set to. You can restore it until then.</p>${list.some((r) => r.protected) ? '<p>Protected recordings are skipped.</p>' : ''}${canWithHtml(can, false)}`,
+        body: `<p>${esc(bytes(size))} moves to the Recycle Bin on the same share. You can restore it from the bin until manual deletion or configured cleanup removes it.</p>${list.some((r) => r.protected) ? '<p>Protected recordings are skipped.</p>' : ''}${canWithHtml(can, false)}`,
         ok: 'Move to Bin'
       }))) return;
       const withCan = withCanChecked();
       try {
         const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash`, { body: { ids, ...(withCan ? { withCan: true } : {}) } });
-        const why = out.skipped?.length ? ` ${out.skipped.length} skipped (${[...new Set(out.skipped.map((s) => s.reason))].join(', ')}).` : '';
-        toast(`${plural(out.moved?.length || 0, 'recording')} moved to the Bin (${bytes(out.bytes)}).${why}${canToast(out.can)}`, out.skipped?.length && !out.moved?.length ? 'bad' : 'ok');
+        toast(showMove(out) + `${canToast(out.can)}`, out.skipped?.length && !out.moved?.length ? 'bad' : 'ok');
         ids.forEach((id) => selected.delete(id));
       } catch (err) { toast(err.message, 'bad'); }
       await loadVehicles().catch(() => {});
@@ -395,8 +395,8 @@ export default {
       const crossing = crossingChecked();
       if (!pre.recordings && !crossing) { toast('Nothing was moved.'); return; }
       try {
-        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { ...req, ...(withCan ? { withCan: true } : {}), ...(crossing ? { crossing: true } : {}) } });
-        toast(`Moving ${movingText(out, bytes)} to the Bin${withCan ? ', and deleting its CAN data' : ''}. Jobs shows the progress.`);
+        const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { waitForResult: true, ...req, ...(withCan ? { withCan: true } : {}), ...(crossing ? { crossing: true } : {}) } });
+        toast(showMove(out) + (out.can?.skip ? ` CAN data: ${out.can.skip}.` : ''));
         selected.clear();
       } catch (err) { toast(err.message, 'bad'); }
     }

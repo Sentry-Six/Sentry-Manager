@@ -10,12 +10,15 @@ use super::js;
 use crate::app::App;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
+use std::collections::{HashMap,HashSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 pub const CATEGORIES: [&str; 4] = ["Recent", "Sentry", "Saved", "Other"];
 
 pub fn default_policy() -> Value {
     json!({ "enabled": false, "runAt": "03:30", "keepDays": { "Recent": null, "Sentry": null, "Saved": null, "Other": null },
-        "binDays": null, "maxGB": null, "lastRunAt": null, "lastResult": null })
+        "binDays": null, "maxGB": null, "lastRunAt": null, "lastResult": null, "revision": 0 })
 }
 
 /// ruleKey: what decides what a run moves or deletes (equal keys: the same rule).
@@ -151,6 +154,11 @@ fn stored(app: &App, vid: &str) -> Res<Value> {
     if let Some(Value::Object(saved)) = app.core.db().get(&format!("policy:{vid}"))? {
         out.extend(saved);
     }
+    if let Some(Value::Object(run)) = app.core.db().get(&format!("policy-result:{vid}"))? {
+        for key in ["lastRunAt","lastResult","lastTryAt"] {
+            if let Some(value) = run.get(key) { out.insert(key.into(),value.clone()); }
+        }
+    }
     Ok(Value::Object(out))
 }
 
@@ -179,7 +187,7 @@ fn note_run(app: &App, vid: &str, ran_at: Option<f64>, result: Value) -> Res<()>
     if app.vehicles.try_get(vid)?.is_none() {
         return Ok(());
     }
-    let mut p = stored(app, vid)?;
+    let mut p = app.core.db().get(&format!("policy-result:{vid}"))?.unwrap_or_else(|| json!({}));
     if let Some(o) = p.as_object_mut() {
         match ran_at {
             Some(t) => {
@@ -193,7 +201,7 @@ fn note_run(app: &App, vid: &str, ran_at: Option<f64>, result: Value) -> Res<()>
         }
         o.insert("lastResult".into(), result);
     }
-    app.core.db().set(&format!("policy:{vid}"), &p)?;
+    app.core.db().set(&format!("policy-result:{vid}"), &p)?;
     Ok(())
 }
 
@@ -225,9 +233,12 @@ pub fn set(app: &App, who: &Caller, vid: &str, input: &Value) -> Res<Value> {
     if app.vehicles.try_get(vid)?.is_none() {
         return Err(Fail::new(404, "No such vehicle."));
     }
+    let lock = app.footage.bin_lock(vid);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let _saving = saving();
     let prev = stored(app, vid)?;
     let mut next = normalize(input, &prev)?;
+    next["revision"] = json!(prev["revision"].as_u64().unwrap_or(0) + 1);
     if deletes_more(&prev, &next) {
         who.require_confirmed()?;
     }
@@ -239,8 +250,16 @@ pub fn set(app: &App, who: &Caller, vid: &str, input: &Value) -> Res<Value> {
     // (turned on again: why it did not run before, or was turned off, is past)
     if on(&next) && !on(&prev) && next["lastResult"].get("error").is_some() {
         next["lastResult"] = Value::Null;
+        next.as_object_mut().unwrap().remove("lastTryAt");
+        app.core.db().set(&format!("policy-result:{vid}"), &json!({"lastRunAt":prev["lastRunAt"], "lastResult":null}))?;
     }
-    app.core.db().set(&format!("policy:{vid}"), &next)?;
+    let mut settings = next.clone();
+    for field in ["lastRunAt","lastResult","lastTryAt"] { settings.as_object_mut().unwrap().remove(field); }
+    // Migrate old inline statistics before removing them from the editable settings.
+    if !prev["lastRunAt"].is_null() && app.core.db().get(&format!("policy-result:{vid}"))?.is_none() {
+        app.core.db().set(&format!("policy-result:{vid}"), &json!({"lastRunAt":prev["lastRunAt"],"lastResult":prev["lastResult"]}))?;
+    }
+    app.core.db().set(&format!("policy:{vid}"), &settings)?;
     if rule_key(&prev) != rule_key(&next) || js::truthy(prev.get("enabled")) != js::truthy(next.get("enabled")) {
         let show = |p: &Value| json!({ "enabled": js::truthy(p.get("enabled")), "keepDays": p.get("keepDays"), "binDays": p.get("binDays"), "maxGB": p.get("maxGB") }).to_string();
         app.core.audit(Level::Info, &format!("Cleanup policy of {vid} changed: {} -> {}: {}", show(&prev), show(&next), who.by()));
@@ -307,81 +326,82 @@ fn preview_of(app: &App, vid: &str, policy: &Value, now_ms: f64) -> Res<Value> {
         e["recordings"] = json!(e["recordings"].as_u64().unwrap_or(0) + 1);
         e["bytes"] = json!(e["bytes"].as_u64().unwrap_or(0) + r.bytes);
     }
-    Ok(json!({ "recordings": hit.len(), "bytes": hit.iter().map(|r| r.bytes).sum::<u64>(), "byCategory": by, "overLimit": over_limit, "ids": hit.iter().map(|r| r.id.clone()).collect::<Vec<_>>() }))
+    let expiry = policy["binDays"].as_f64().map(|days| now_ms - days * 86_400_000.0);
+    let deletes = if let Some(before) = expiry {
+        app.core.db().bin_items(Some(vid))?.iter().filter(|i| i.trashed_at < before && !i.held()).count()
+    } else { 0 };
+    Ok(json!({ "permanentDeletes":deletes, "recordings": hit.len(), "bytes": hit.iter().map(|r| r.bytes).sum::<u64>(), "byCategory": by, "overLimit": over_limit, "ids": hit.iter().map(|r| r.id.clone()).collect::<Vec<_>>() }))
+}
+
+pub(super) fn confirm_rule(expected: Option<&Value>, current: &Value) -> Res<()> {
+    if expected.is_some_and(|old| rule_key(old) != rule_key(current) || old.get("revision").is_some_and(|r| r != &current["revision"])) {
+        return Err(changed());
+    }
+    Ok(())
 }
 
 fn changed() -> Fail {
     Fail::new(409, "The cleanup rule changed after you confirmed. Check it and run it again.")
 }
 
-/// Run the vehicle's policy now. `expect`: the policy the person confirmed; when the saved
-/// one has changed since, nothing runs. The answer is the Recycle Bin move's.
-pub fn run(app: &Arc<App>, vid: &str, expect: Option<&Value>) -> Res<Value> {
-    run_as(app, vid, expect, false)
+/// A chmod/chown changes ctime even when the directory entries did not change.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct FolderStamp {
+    dev: u64,
+    ino: u64,
+    sec: i64,
+    ns: i64,
+    mode: u32,
 }
 
-/// `run`; `daily`: the day's run, which also stops once the policy is turned off.
-fn run_as(app: &Arc<App>, vid: &str, expect: Option<&Value>, daily: bool) -> Res<Value> {
-    // (a run is of the time it began: one that ends after midnight is not the next day's)
-    let started = js::now();
-    // (without one to expect, the rule as it is when the run starts)
-    let rule = match expect {
-        Some(e) => rule_key(e),
-        None => rule_key(&get(app, vid)?),
-    };
-    let unchanged = || -> Res<bool> {
+fn stamp(path: &Path) -> Option<FolderStamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some(FolderStamp { dev: m.dev(), ino: m.ino(), sec: m.ctime(), ns: m.ctime_nsec(), mode: m.mode() })
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Refusal {
+    folder: String,
+    stamp: Option<FolderStamp>,
+    message: String,
+    retry_at: f64,
+}
+
+pub(super) struct MovePlan {
+    pub required: HashSet<String>,
+    pub deficit: u64,
+    blocked: HashMap<String, Refusal>,
+    saved: Value,
+    scheduled: bool,
+}
+
+impl MovePlan {
+    pub fn current(&self, app: &App, vid: &str) -> Res<bool> {
         let p = get(app, vid)?;
-        Ok(rule_key(&p) == rule && (!daily || js::truthy(p.get("enabled"))))
-    };
-    if !unchanged()? {
-        return Err(changed());
+        Ok(p["revision"] == self.saved["revision"] && rule_key(&p) == rule_key(&self.saved) && (!self.scheduled || p["enabled"] == true))
     }
-    app.scan_now(vid, false)?;
-    // (footage kept as the last scan saw it may be gone: what is there is not known to the limits)
-    if app.state_of(vid).is_some_and(|s| s.kept > 0) {
-        return Err(Fail::new(503, "Part of the footage could not be read, so the cleanup waits until it can."));
+
+    pub fn refusal(&self, root: &Path, r: &Recording) -> Option<String> {
+        let b = self.blocked.get(&r.id)?;
+        (self.scheduled && b.folder == r.folder && b.retry_at > js::now() && b.stamp == stamp(&root.join(&r.folder)))
+            .then(|| b.message.clone())
     }
-    let found = preview(app, vid)?;
-    // (the vehicle was set to other footage just now)
-    if found["known"] == false {
-        return Err(Fail::new(503, "The footage has not been read yet, so the cleanup waits until it has."));
+
+    pub fn tried(&mut self, root: &Path, r: &Recording, why: Option<&str>) {
+        self.blocked.remove(&r.id);
+        if let Some(why) = why.filter(|s| ["EACCES", "EPERM", "EROFS", "EXDEV", "EBUSY"].iter().any(|code| s.contains(code))) {
+            self.blocked.insert(
+                r.id.clone(),
+                Refusal {
+                    folder: r.folder.clone(),
+                    stamp: stamp(&root.join(&r.folder)),
+                    message: why.into(),
+                    retry_at: js::now() + 6.0 * 3_600_000.0,
+                },
+            );
     }
-    let ids: Vec<String> = found["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-    // (checked once what would move is known: that came from the rule as it is now)
-    if !unchanged()? {
-        return Err(changed());
-    }
-    let moved = if ids.is_empty() { Ok(super::bin::Trashed::default()) } else { super::bin::trash(app, vid, &ids, "policy") };
-    // (a full disk refuses the move, not the emptying of the bin below, which is what makes room)
-    if let Err(e) = &moved {
-        if e.status != 503 {
-            return Err(e.clone());
-        }
-    }
-    let policy = get(app, vid)?;
-    // checked again right before anything is deleted for good
-    if !unchanged()? {
-        return Err(changed());
-    }
-    let bin_days = js::number(policy.get("binDays"));
-    let emptied = if js::truthy(policy.get("binDays")) && bin_days.is_finite() { Some(empty_old(app, vid, bin_days, js::now(), &unchanged)?) } else { None };
-    let result = moved?;
-    let mut last = json!({ "moved": result.moved.len(), "skipped": result.skipped.len(), "bytes": result.bytes });
-    let mut answer = result.json();
-    if let Some((deleted, freed, waits)) = emptied {
-        last["emptied"] = json!(deleted);
-        last["freed"] = json!(freed);
-        if waits {
-            last["binWaits"] = json!(true);
-            answer["binWaits"] = json!(true);
-        }
-    }
-    // (the run is done either way; not noted, it would run again at the next minute: in 15)
-    if let Err(e) = note_run(app, vid, Some(started), last) {
-        app.core.log("policies", Level::Warn, &format!("The cleanup of {vid} ran, but its last run was not noted (tried again in 15 minutes): {e}"));
-        app.footage.policy_retry.lock().unwrap().insert(vid.to_string(), js::now() + RETRY_MS);
-    }
-    Ok(answer)
+}
+
 }
 
 const DAY_MS: f64 = 86_400_000.0;
@@ -472,48 +492,154 @@ fn undated(app: &App, vid: &str, items: &[super::mdb::BinItem], now_ms: f64) -> 
     Ok(met)
 }
 
-/// Delete for good what has been in the vehicle's Recycle Bin longer than `days`: (deleted, bytes,
-/// whether old items wait until the server's date can be trusted).
-/// An error when manager.db failed (what is left stays in the bin). `still`: whether the rule is
-/// the one this began with, asked before each item: what is left stays once it is not.
-fn empty_old(app: &App, vid: &str, days: f64, now_ms: f64, still: &dyn Fn() -> Res<bool>) -> Res<(usize, u64, bool)> {
-    let before = now_ms - days * DAY_MS;
-    let mut deleted = 0;
-    let mut bytes = 0;
-    let mut stopped = None;
-    let items = app.core.db().bin_items(Some(vid))?;
-    if !clock_settled(app, now_ms)? {
-        app.core.log("policies", Level::Info, &format!("Recycle Bin of {vid}: the server's date is days ahead of when it was last seen, so nothing is deleted for good until the server has run for a day"));
-        return Ok((0, 0, items.iter().any(|i| i.trashed_at < before)));
+pub fn run(app: &Arc<App>, vid: &str, expect: Option<&Value>) -> Res<Value> {
+    run_policy(app, vid, expect, false)
+}
+
+fn run_policy(app: &Arc<App>, vid: &str, expect: Option<&Value>, scheduled: bool) -> Res<Value> {
+    let policy = get(app, vid)?;
+    confirm_rule(expect,&policy)?;
+    if scheduled && policy["enabled"] != true {
+        return Err(changed());
     }
-    let met = undated(app, vid, &items, now_ms)?;
-    for item in items {
-        if !(met.get(&item.id).and_then(Value::as_f64).unwrap_or(item.trashed_at) < before) {
-            continue;
-        }
-        if !still()? {
-            app.core.log("policies", Level::Info, &format!("Recycle Bin of {vid}: the cleanup rule changed, so the rest stays"));
-            break;
-        }
-        match super::bin::delete_files(app, &item.id) {
-            Ok((b, kept)) => {
-                bytes += b;
-                if let Err(e) = kept {
-                    stopped = Some(e);
-                    break;
-                }
-                deleted += 1;
-            }
-            Err(e) => app.core.log("policies", Level::Warn, &format!("Recycle Bin: could not empty {}: {}", item.label, e.message)),
+    let inv = app.scan_now(vid, false)?;
+    if inv.kept > 0 || inv.error_count > 0 {
+        return Err(Fail::new(503, "Part of the footage could not be read, so the cleanup waits until it can."));
+    }
+    // A full share cannot accept a move, but can still free space
+    // under the current expiry rule. Other write failures block both.
+    if app.vehicles.share(vid).is_some_and(|s| !s.is_writable() && s.can_delete()) {
+        if let Some(days) = policy["binDays"].as_f64() {
+            purge(app, vid, days, js::now(), scheduled, || {
+                let current = get(app, vid)?;
+                Ok(current["revision"] == policy["revision"] && rule_key(&current) == rule_key(&policy)
+                    && (!scheduled || current["enabled"] == true))
+            })?;
         }
     }
-    if deleted > 0 {
-        app.core.log("policies", Level::Info, &format!("Recycle Bin of {vid}: {deleted} item(s) older than {} days deleted", js::num_string(days)));
+    let (vehicle, _, _) = super::bin::ready(app, vid)?;
+    let mut candidates: Vec<_> = inv.recordings.iter().filter(|r| !r.protected).collect();
+    candidates.sort_by(|a, b| a.start_key.cmp(&b.start_key));
+    let total: u64 = inv.recordings.iter().map(|r| r.bytes).sum();
+    let deficit = policy["maxGB"].as_f64().map_or(0, |gb| total.saturating_sub((gb * 1024f64.powi(3)) as u64));
+    let key = format!("policy-blocked:{vid}");
+    let blocked =
+        app.core.db().get(&key)?.map(serde_json::from_value).transpose().map_err(|e| Fail::internal(e.to_string()))?.unwrap_or_default();
+    let mut plan = MovePlan {
+        required: select_expired(&inv.recordings, &policy, js::now(), &vehicle.timezone).iter().map(|r| r.id.clone()).collect(),
+        deficit,
+        blocked,
+        saved: policy.clone(),
+        scheduled,
+    };
+    if !plan.current(app, vid)? {
+        return Err(changed());
     }
-    if let Some(e) = stopped {
+    let ids = candidates.into_iter().filter(|r| deficit > 0 || plan.required.contains(&r.id)).map(|r| r.id.clone()).collect::<Vec<_>>();
+    let result = if ids.is_empty() { super::bin::Trashed::default() } else { super::bin::trash_policy(app, vid, &ids, &mut plan)? };
+    let present: HashSet<_> = inv.recordings.iter().map(|r| r.id.as_str()).collect();
+    plan.blocked.retain(|id, _| present.contains(id.as_str()));
+    app.core.db().set(&key, &json!(plan.blocked))?;
+    let mut last = json!({"moved":result.moved.len(),"skipped":result.skipped.len(),"partial":result.partial.len(),"bytes":result.bytes,
+        "overLimitBytes":deficit.saturating_sub(result.bytes),"blocked":plan.blocked.len()});
+    if !plan.blocked.is_empty() {
+        let mut reasons: Vec<_> = plan.blocked.values().map(|b| b.message.as_str()).collect();
+        reasons.sort_unstable();
+        reasons.dedup();
+        last["blockedReasons"] = json!(reasons);
+    }
+    if let Some(stop) = &result.stopped {
+        last["error"] = json!(stop);
+    }
+    if let Some(days) = policy["binDays"].as_f64().filter(|_| result.stopped.is_none() && result.partial.is_empty()) {
+        let (n, b, error) = purge(app, vid, days, js::now(), scheduled, || plan.current(app, vid))?;
+        last["emptied"] = json!(n);
+        last["freed"] = json!(b);
+        last["failedDeletes"] = json!(usize::from(matches!(&error,Some(PurgeStop::File(_)))));
+        match error {
+            Some(PurgeStop::Clock) => last["binWaits"] = json!(true),
+            Some(PurgeStop::RuleChanged) => last["error"] = json!(changed().message),
+            Some(PurgeStop::File(message)) => last["deleteError"] = json!(message),
+            None => {}
+        }
+    }
+    if let Err(e) = note_run(app, vid, Some(js::now()), last.clone()) {
+        app.core.log(
+            "policies",
+            Level::Warn,
+            &format!("The cleanup of {vid} ran, but its last run was not noted (tried again in 15 minutes): {e}"),
+        );
+        app.footage.policy_retry.lock().unwrap().insert(vid.to_string(), js::now() + RETRY_MS);
         return Err(e.into());
     }
-    Ok((deleted, bytes, false))
+    let mut out = result.json();
+    if last["binWaits"] == true { out["binWaits"] = json!(true); }
+    out["lastResult"] = last;
+    Ok(out)
+}
+
+pub fn empty_old(app: &App, vid: &str, days: f64, now_ms: f64) -> Res<(usize, u64)> {
+    purge(app, vid, days, now_ms, false, || Ok(true)).map(|(n, b, _)| (n, b))
+}
+
+enum PurgeStop {
+    Clock,
+    RuleChanged,
+    File(String),
+}
+
+fn purge(app: &App, vid: &str, days: f64, now: f64, scheduled: bool, current: impl Fn() -> Res<bool>) -> Res<(usize, u64, Option<PurgeStop>)> {
+    let before = now - days * 86_400_000.0;
+    let (mut n, mut bytes, mut error) = (0, 0, None);
+    let key = format!("policy-delete-refusal:{vid}");
+    let prior: Option<Refusal> =
+        app.core.db().get(&key)?.map(serde_json::from_value).transpose().map_err(|e| Fail::internal(e.to_string()))?;
+    let root = app.vehicles.try_get(vid)?.ok_or_else(|| Fail::new(404, "No such vehicle."))?.root;
+    let mut saved = false;
+    let items = app.core.db().bin_items(Some(vid))?;
+    if !clock_settled(app, now)? && !items.is_empty() { return Ok((0, 0, Some(PurgeStop::Clock))); }
+    let met = undated(app, vid, &items, now)?;
+    for item in items {
+        if item.held() || met.get(&item.id).and_then(Value::as_f64).unwrap_or(item.trashed_at) >= before {
+            continue;
+        }
+        let folder =
+            item.files.first().and_then(|f| Path::new(&f.bin_rel).parent()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let directory = root.join(&folder);
+        if let Some(block) = prior.as_ref().filter(|b| scheduled && b.folder == folder && b.retry_at > now && b.stamp == stamp(&directory))
+        {
+            error = Some(PurgeStop::File(block.message.clone()));
+            saved = true;
+            break;
+        }
+        let result = super::bin::with_lock(app, vid, || {
+            if !current()? {
+                return Err(changed());
+            }
+            super::bin::delete_for_policy(app, vid, &item.id)
+        });
+        match result {
+            Ok((b, kept)) => {
+                kept?;
+                n += 1;
+                bytes += b;
+            }
+            Err(e) if e == changed() => { error = Some(PurgeStop::RuleChanged); break; }
+            Err(e) if e.status == 0 => return Err(e),
+            Err(e) => {
+                app.core.log("policies", Level::Warn, &format!("Could not delete {}: {}", item.label, e.message));
+                let block = Refusal { folder, stamp: stamp(&directory), message: e.message.clone(), retry_at: now + 6.0 * 3_600_000.0 };
+                app.core.db().set(&key, &json!(block))?;
+                error = Some(PurgeStop::File(e.message));
+                saved = true;
+                break;
+            }
+        }
+    }
+    if prior.is_some() && !saved {
+        app.core.db().del(&key)?;
+    }
+    Ok((n, bytes, error))
 }
 
 /// A run that met footage that cannot be reached now is tried again after this long.
@@ -572,7 +698,7 @@ pub fn tick(app: &Arc<App>, now: chrono::DateTime<chrono::Local>) -> bool {
         if (due(&p, now) || bin_waited) && !waiting {
             ran = true;
             let started = js::now();
-            if let Err(e) = run_as(app, &v.id, Some(&p), true) {
+            if let Err(e) = run_policy(app, &v.id, Some(&p), true) {
                 if e == changed() {
                     // (someone turned it off or changed it meanwhile: the new rule runs at its own time)
                     app.core.log("policies", Level::Info, &format!("Policy for {}: changed while it ran, so the run stopped", v.name));
@@ -603,7 +729,7 @@ mod tests {
     #[test]
     fn normalize_and_rule_key() {
         let p = normalize(&json!({ "enabled": 1, "runAt": "04:05", "maxGB": "12.34", "binDays": 30, "keepDays": { "Recent": "7", "Saved": "" } }), &default_policy()).unwrap();
-        assert_eq!(p.to_string(), r#"{"enabled":true,"runAt":"04:05","keepDays":{"Recent":7,"Sentry":null,"Saved":null,"Other":null},"binDays":30,"maxGB":12.3,"lastRunAt":null,"lastResult":null}"#);
+        assert_eq!(p.to_string(), r#"{"enabled":true,"runAt":"04:05","keepDays":{"Recent":7,"Sentry":null,"Saved":null,"Other":null},"binDays":30,"maxGB":12.3,"lastRunAt":null,"lastResult":null,"revision":0}"#);
         let err = |i: Value| normalize(&i, &default_policy()).unwrap_err().message;
         assert_eq!(err(json!({ "runAt": "24:00" })), "Run time must be HH:MM.");
         assert_eq!(err(json!({ "keepDays": { "Sentry": 1.5 } })), "Sentry: keep between 1 and 3650 days, or leave empty to keep forever.");
@@ -649,7 +775,7 @@ mod tests {
             .iter()
             .map(|rel| {
                 let c = crate::footage::classify(rel).unwrap();
-                FileEntry { rel: (*rel).into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2025-03-01".into(), camera: c.camera, event_id: c.event_id }
+                FileEntry { identity: None, rel: (*rel).into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2025-03-01".into(), camera: c.camera, event_id: c.event_id }
             })
             .collect();
         let recs = super::super::inventory::build_recordings(&std::sync::Arc::new(FileList::from(files)), "car");
@@ -707,7 +833,7 @@ mod tests {
     fn a_cleanup_whose_run_cannot_be_noted_is_tried_again_in_15_minutes_not_at_every_minute() {
         let f = with_a_clip("policy-noted");
         on_since_long(&f, json!({}));
-        f.db.conn().execute_batch("CREATE TEMP TRIGGER refused BEFORE UPDATE ON settings WHEN NEW.key = 'policy:car' BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;").unwrap();
+        f.db.conn().execute_batch("CREATE TEMP TRIGGER refused BEFORE INSERT ON settings WHEN NEW.key = 'policy-result:car' BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;").unwrap();
         let now = chrono::Local::now();
         assert!(tick(&f.app, now), "the day's run");
         assert_eq!(f.logged("its last run was not noted"), 1);
@@ -723,11 +849,29 @@ mod tests {
 
     const CLIP: &str = "footage/car/TeslaCam/RecentClips/2020-01-01_08-00-00-front.mp4";
 
-    /// An item that has been in the Recycle Bin since 1970.
-    fn old_item(f: &crate::footage::testing::OnCore) {
-        let item = super::super::mdb::BinItem { id: "old-00000000".into(), vehicle_id: "car".into(), label: "old".into(), category: "Recent".into(), start_at: None, bytes: 1, files: vec![], trashed_at: 1.0, reason: "manual".into() };
-        f.app.core.db().add_bin_item(&item).unwrap();
+    // Exercise expiry with the same proof and storage binding as a move.
+    fn dated_item(f: &crate::footage::testing::OnCore, id: &str, at: f64) -> std::path::PathBuf {
+        use super::super::{bin::BIN_DIR, bin_journal::{Intent, Location, Member, Proof, Root}, mdb::{BinFile, BinItem}};
+        let rel = "TeslaCam/RecentClips/2020-01-01_07-00-00-front.mp4";
+        let bin_rel = format!("{BIN_DIR}/{id}/{rel}.binned");
+        let file = f.dir.join("footage/car").join(&bin_rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"clip").unwrap();
+        let root = Root::open(&f.app.vehicle("car").unwrap()).unwrap();
+        let proof = Proof::from_stat(&std::fs::metadata(&file).unwrap(), false).unwrap();
+        let mut j = Member::planned(&root.store, rel, proof);
+        j.location = Location::Bin;
+        j.intent = Intent::Idle;
+        let member = BinFile { journal: Some(j), rel: rel.into(), bin_rel, size: 4, pending: false, conflict: false };
+        f.app.core.db().add_bin_item(&BinItem { id: id.into(), vehicle_id: "car".into(), label: id.into(), category: "Recent".into(),
+            start_at: None, bytes: 4, files: vec![member], trashed_at: at, reason: "manual".into() }).unwrap();
+        file
     }
+
+    fn old_item(f: &crate::footage::testing::OnCore) {
+        dated_item(f, "old-00000000", js::now() - 30.0 * DAY_MS);
+    }
+
 
     #[test]
     fn a_recording_made_before_the_car_set_its_clock_goes_by_when_it_arrived() {
@@ -741,7 +885,7 @@ mod tests {
                 let rel = format!("TeslaCam/RecentClips/{n}-front.mp4");
                 let c = crate::footage::classify(&rel).unwrap();
                 // (all three reached the share today)
-                FileEntry { rel: rel.into(), size: 1 << 30, mtime_ms: 1.0, ctime_ms: now, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-30".into(), camera: c.camera, event_id: c.event_id }
+                FileEntry { identity: None, rel: rel.into(), size: 1 << 30, mtime_ms: 1.0, ctime_ms: now, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-30".into(), camera: c.camera, event_id: c.event_id }
             })
             .collect();
         let list = Arc::new(FileList::from(files));
@@ -760,18 +904,10 @@ mod tests {
 
     #[test]
     fn a_wrong_server_date_never_empties_the_recycle_bin_early() {
-        use super::super::mdb::{BinFile, BinItem};
         let f = with_a_clip("policy-date");
         let now = js::now();
-        let item = |id: &str, at: f64| {
-            let files = vec![BinFile { rel: "a.mp4".into(), bin_rel: format!("{}/{id}/a.mp4.binned", super::super::bin::BIN_DIR), size: 4, pending: false, conflict: false }];
-            let at_bin = f.dir.join("footage/car").join(&files[0].bin_rel);
-            std::fs::create_dir_all(at_bin.parent().unwrap()).unwrap();
-            std::fs::write(&at_bin, b"clip").unwrap();
-            f.app.core.db().add_bin_item(&BinItem { id: id.into(), vehicle_id: "car".into(), label: id.into(), category: "Recent".into(), start_at: None, bytes: 4, files, trashed_at: at, reason: "manual".into() }).unwrap();
-            at_bin
-        };
-        let empty = |at: f64| empty_old(&f.app, "car", 30.0, at, &|| Ok(true)).unwrap().0;
+        let item = |id: &str, at: f64| dated_item(&f, id, at);
+        let empty = |at: f64| empty_old(&f.app, "car", 30.0, at).unwrap().0;
         // moved in 2015 by the server's clock, and one moved today
         let (odd, new) = (item("odd-00000000", js::day_ms("2015-01-01")), item("new-00000000", now));
         assert_eq!(empty(now), 0);
@@ -795,7 +931,7 @@ mod tests {
         use super::super::mdb::{BinFile, BinItem};
         let now = js::day_ms("2026-12-19");
         let item = |clip: &str, at: f64| {
-            let files = vec![BinFile { rel: format!("TeslaCam/RecentClips/{clip}-front.mp4"), bin_rel: "b".into(), size: 4, pending: false, conflict: false }];
+            let files = vec![BinFile { journal: None, rel: format!("TeslaCam/RecentClips/{clip}-front.mp4"), bin_rel: format!("{}/it-00000000/{clip}-front.mp4.binned", super::super::bin::BIN_DIR), size: 4, pending: false, conflict: false }];
             BinItem { id: "it-00000000".into(), vehicle_id: "car".into(), label: "x".into(), category: "Recent".into(), start_at: None, bytes: 4, files, trashed_at: at, reason: "manual".into() }
         };
         let day = |d: &str| js::day_ms(d);
@@ -844,7 +980,7 @@ mod tests {
         assert!(run(&f.app, "car", None).unwrap().get("binWaits").is_none(), "nothing waits in an empty bin");
         old_item(&f);
         assert_eq!(run(&f.app, "car", None).unwrap()["binWaits"], true);
-        assert_eq!(get(&f.app, "car").unwrap()["lastResult"], json!({ "moved": 0, "skipped": 0, "bytes": 0, "emptied": 0, "freed": 0, "binWaits": true }));
+        assert_eq!(get(&f.app, "car").unwrap()["lastResult"], json!({ "moved": 0, "skipped": 0, "partial": 0, "bytes": 0, "emptied": 0, "freed": 0, "binWaits": true, "failedDeletes": 0, "blocked": 0, "overLimitBytes": 0 }));
         assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_some());
         // and the item goes once the server has run for a day, not at a later run that waits again
         let now = chrono::Local::now();
@@ -873,7 +1009,7 @@ mod tests {
             .iter()
             .map(|rel| {
                 let c = crate::footage::classify(rel).unwrap();
-                FileEntry { rel: rel.into(), size: 1 << 20, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2025-12-10".into(), camera: c.camera, event_id: c.event_id }
+                FileEntry { identity: None, rel: rel.into(), size: 1 << 20, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2025-12-10".into(), camera: c.camera, event_id: c.event_id }
             })
             .collect();
         let list = Arc::new(FileList::from(files));
@@ -1023,9 +1159,9 @@ mod tests {
         assert_eq!(f.kept("policy:gone"), None);
         // emptying stops at the next item once the rule changed
         old_item(&f);
-        assert_eq!(empty_old(&f.app, "car", 7.0, js::now(), &|| Ok(false)).unwrap(), (0, 0, false));
+        assert_eq!(purge(&f.app, "car", 7.0, js::now(), false, || Ok(false)).unwrap().0, 0);
         assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_some());
-        assert_eq!(empty_old(&f.app, "car", 7.0, js::now(), &|| Ok(true)).unwrap().0, 1);
+        assert_eq!(empty_old(&f.app, "car", 7.0, js::now()).unwrap().0, 1);
     }
 
     #[test]

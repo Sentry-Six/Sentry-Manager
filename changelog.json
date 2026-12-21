@@ -10,7 +10,10 @@
         { "type": "fixed", "text": "Before replacing a clip, the Encoder checks what the share can do and which file is the original. An interrupted replacement can be picked up again, including on Unraid shares that span disks." },
         { "type": "improved", "text": "The Encoder keeps working on folders it can write to. It groups the ones that need attention, shows how to fix them and checks again." },
         { "type": "fixed", "text": "Clips the car did not finish, clips with missing pictures or a change of video settings and clips that would save no space can stay as recorded. Retry failed leaves those clips alone." },
-        { "type": "fixed", "text": "When the Encoder cannot start, the page gives the reason. A crash while encoding a clip can be told apart from pressing Cancel." }
+        { "type": "fixed", "text": "When the Encoder cannot start, the page gives the reason. A crash while encoding a clip can be told apart from pressing Cancel." },
+        { "type": "fixed", "text": "The Recycle Bin keeps track of every file in a recording, even if a move is interrupted or the files are on different disks. Put back what is missing without overwriting another file." },
+        { "type": "improved", "text": "Before deleting for good, the Bin checks which files are still there. It tells you what was deleted and what needs another look, including on Unraid, FUSE and 9p shares." },
+        { "type": "improved", "text": "Cleanup shows when recordings can be deleted for good and what the last run did. Watch-only accounts can see what is in the Bin without the restore and delete buttons." }
       ]
     },
     {

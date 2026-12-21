@@ -1482,7 +1482,8 @@ fn a_paused_job_resumed_before_its_recovery_at_the_start_ended_runs() {
 struct SinkBin(PathBuf);
 
 impl super::super::leftovers::OriginalsBin for SinkBin {
-    fn adopt_original(&self, backup: &Path, original: &Path, dev: u64, ino: u64) -> Result<String, String> {
+    fn adopt_original(&self, backup: &Path, original: &Path, dev: u64, ino: u64, verified_pair: &dyn Fn() -> bool) -> Result<String, String> {
+        assert!(verified_pair());
         use std::os::unix::fs::MetadataExt;
         let st = fs::symlink_metadata(backup).map_err(|e| e.to_string())?;
         assert_eq!((st.dev(), st.ino()), (dev, ino));
@@ -1490,8 +1491,8 @@ impl super::super::leftovers::OriginalsBin for SinkBin {
         fs::rename(backup, self.0.join(original.file_name().unwrap())).map_err(|e| e.to_string())?;
         Ok("sink-1".into())
     }
-    fn holds(&self, _original: &Path) -> bool {
-        false
+    fn holds(&self, _original: &Path) -> Result<bool, String> {
+        Ok(false)
     }
 }
 

@@ -18,12 +18,15 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 ### Improved
 
 - The Encoder keeps working on folders it can write to. It groups the ones that need attention, shows how to fix them and checks again.
+- Before deleting for good, the Bin checks which files are still there. It tells you what was deleted and what needs another look, including on Unraid, FUSE and 9p shares.
+- Cleanup shows when recordings can be deleted for good and what the last run did. Watch-only accounts can see what is in the Bin without the restore and delete buttons.
 
 ### Fixed
 
 - Before replacing a clip, the Encoder checks what the share can do and which file is the original. An interrupted replacement can be picked up again, including on Unraid shares that span disks.
 - Clips the car did not finish, clips with missing pictures or a change of video settings and clips that would save no space can stay as recorded. Retry failed leaves those clips alone.
 - When the Encoder cannot start, the page gives the reason. A crash while encoding a clip can be told apart from pressing Cancel.
+- The Recycle Bin keeps track of every file in a recording, even if a move is interrupted or the files are on different disks. Put back what is missing without overwriting another file.
 
 ## Build 191: Logs that say why a conversion paused
 

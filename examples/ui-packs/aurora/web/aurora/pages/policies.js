@@ -1,3 +1,4 @@
+import { policyResult } from '/web/binResults.js';
 // Policies: how long each kind of recording stays before the policy moves it
 // to the Recycle Bin (protected ones always stay); the bin can empty itself after some days.
 
@@ -81,7 +82,7 @@ const retention = {
         const saved = await api(url, { method: 'PUT', body: wanted });
         note(saved);
         const out = await api(`${url}/run`, { body: { expect: saved.policy } });
-        toast(ranText(out.moved?.length ?? out.moved, bin, out.binWaits));
+        toast(out.lastResult ? policyResult(out.lastResult, bytes) : ranText(out.moved?.length, bin, out.binWaits));
         await load(false);
       } catch (err) { toast(err.message, 'bad'); }
     });

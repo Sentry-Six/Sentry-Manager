@@ -653,7 +653,7 @@ mod codec_tests {
     use std::sync::Arc;
 
     fn list(rels: &[&str]) -> Arc<FileList> {
-        Arc::new(rels.iter().map(|r| FileEntry { rel: (*r).into(), size: 1, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: Kind::Clip, typ: footage::Typ::RecentClips, day: "2026-11-16".into(), camera: None, event_id: None }).collect::<Vec<_>>().into())
+        Arc::new(rels.iter().map(|r| FileEntry { identity: None, rel: (*r).into(), size: 1, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: Kind::Clip, typ: footage::Typ::RecentClips, day: "2026-11-16".into(), camera: None, event_id: None }).collect::<Vec<_>>().into())
     }
 
     #[test]
@@ -708,7 +708,7 @@ mod codec_tests {
             .iter()
             .map(|rel| {
                 let c = crate::footage::classify(rel).unwrap();
-                FileEntry { rel: (*rel).into(), size: 10, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: c.day.unwrap_or_default(), camera: c.camera, event_id: c.event_id }
+                FileEntry { identity: None, rel: (*rel).into(), size: 10, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: c.day.unwrap_or_default(), camera: c.camera, event_id: c.event_id }
             })
             .collect();
         Arc::new(files.into())
@@ -770,7 +770,7 @@ mod codec_tests {
                 .map(|rel| {
                     let c = crate::footage::classify(rel).unwrap();
                     let event_id = if kept && c.kind == Kind::Clip { None } else { c.event_id };
-                    FileEntry { rel: rel.into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-03".into(), camera: c.camera, event_id }
+                    FileEntry { identity: None, rel: rel.into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-03".into(), camera: c.camera, event_id }
                 })
                 .collect();
             let recs = build_recordings(&Arc::new(FileList::from(files)), "v1");
@@ -785,7 +785,7 @@ mod codec_tests {
         let normal = "TeslaCam/SavedClips/2026-11-03_10-12-40";
         let rel = format!("{normal}/2026-11-03_10-11-40-front.mp4");
         let c = crate::footage::classify(&rel).unwrap();
-        let f = FileEntry { rel: (&rel).into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-03".into(), camera: c.camera, event_id: c.event_id };
+        let f = FileEntry { identity: None, rel: (&rel).into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-03".into(), camera: c.camera, event_id: c.event_id };
         assert_eq!(build_recordings(&Arc::new(FileList::from(vec![f])), "v1")[0].id, hash_id(&format!("v1|event:{normal}")));
     }
 
@@ -797,7 +797,7 @@ mod codec_tests {
             .iter()
             .map(|rel| {
                 let c = crate::footage::classify(rel).unwrap();
-                FileEntry { rel: rel.into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-10".into(), camera: c.camera, event_id: c.event_id }
+                FileEntry { identity: None, rel: rel.into(), size: 1, mtime_ms: 0.0, ctime_ms: 0.0, birthtime_ms: 0.0, kind: c.kind, typ: c.typ, day: "2026-11-10".into(), camera: c.camera, event_id: c.event_id }
             })
             .collect();
         let l = Arc::new(FileList::from(files.clone()));

@@ -1,3 +1,4 @@
+import { policyResult } from '/web/binResults.js';
 // Cleanup rules (retention policies): how long to keep each kind of footage.
 
 // Per car (Encoding per vehicle) is its sub-tab (Cleanup rules | Per car, web/subTabs.js): #/policies/<tab>,
@@ -93,7 +94,7 @@ async function renderRetention(ctx) {
         if (!(await confirmDialog({ title: 'Run the rules now?', body: `${would.preview.recordings ? `<p>${plural(would.preview.recordings, 'recording')} (${bytes(would.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>The rules are also saved as they are on the page.</p>`, ok: 'Run now', danger: bin > 0 }))) return undefined;
         await save(wanted);
         const out = await api(`/api/vehicles/${enc(v.id)}/policy/run`, { body: { expect: policy } });
-        toast(ranText(out.moved?.length, bin, out.binWaits), { kind: 'good' });
+        toast(out.lastResult ? policyResult(out.lastResult, bytes) : ranText(out.moved?.length, bin, out.binWaits), { kind: 'good' });
         ({ policy, preview } = await api(`/api/vehicles/${enc(v.id)}/policy`));
         draw();
       } catch (err) { fail(err); }
