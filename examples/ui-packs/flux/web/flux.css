@@ -295,6 +295,8 @@ a.kpi:hover { border-color: var(--violet); transform: translateY(-1px); }
 .archives summary { cursor: pointer; color: var(--muted); }
 
 /* footage */
+/* (never shorter than the window: a short day, or one still loading, would pull the Days list up) */
+#fo-split { min-height: calc(100dvh - 64px); }
 .days-pane { position: sticky; top: 64px; max-height: calc(100dvh - 80px); display: flex; flex-direction: column; }
 .pane-title { display: flex; justify-content: space-between; align-items: center; padding: 0 2px 8px; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .1em; color: var(--muted); }
 .days { overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 4px; scrollbar-width: thin; min-height: 0; }
@@ -686,6 +688,8 @@ label.sub-block { display: flex; gap: 8px; align-items: flex-start; }
   .split { grid-template-columns: minmax(0, 1fr) !important; gap: 12px; }
   .gutter { display: none; }
   .days-pane { position: static; max-height: 42dvh; }
+  #fo-split { grid-template-rows: auto 1fr; }
+  .recs-pane { min-height: calc(100dvh - 64px); }
   .bulk { top: 52px; }
   .phead h1 { font-size: 19px; }
   .grid2, .grid4 { grid-template-columns: minmax(0, 1fr); }

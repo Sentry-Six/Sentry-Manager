@@ -28,6 +28,15 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 - When the Encoder cannot start, the page gives the reason. A crash while encoding a clip can be told apart from pressing Cancel.
 - The Recycle Bin keeps track of every file in a recording, even if a move is interrupted or the files are on different disks. Put back what is missing without overwriting another file.
 
+## Build 192: The list of days stays put
+
+_December 21, 2026_
+
+### Fixed
+
+- Footage: picking an older day no longer makes the list of days jump. It stays where you scrolled it, also while the day loads or when the day is short, and the new day opens at its start. This was so in Horizon, Flux and Aurora.
+- Footage in Horizon and Flux: opening the page on an older day, such as with Back from the Viewer, shows that day in the list instead of the newest ones.
+
 ## Build 191: Logs that say why a conversion paused
 
 _December 20, 2026_
