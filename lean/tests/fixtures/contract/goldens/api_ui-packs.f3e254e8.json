@@ -57,7 +57,7 @@
         {
           "author": "Flux",
           "builtin": true,
-          "bytes": 454458,
+          "bytes": 454843,
           "description": "A dense, dark control console for people who want every number: live canvas telemetry, a command palette (Ctrl/Cmd+K), keyboard shortcuts everywhere, sortable tables, a six-camera synced viewer with telemetry and a lane-level encoder view.",
           "files": 30,
           "id": "flux",
@@ -70,7 +70,7 @@
         {
           "author": "Sentry Manager examples",
           "builtin": true,
-          "bytes": 459245,
+          "bytes": 459615,
           "description": "Retro-futuristic synthwave cockpit: neon HUD panels over an endless grid that runs toward a setting sun. Dashboard instrument cluster, track-list footage, heads-up Viewer and a dyno-room Encoder.",
           "files": 28,
           "id": "horizon",
