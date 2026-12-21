@@ -131,6 +131,19 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn memory_bound_slow_change_client_does_not_retain_job_history() {
+        let hub = Hub::new();
+        let _slow = hub.subscribe().unwrap();
+        let mut fast = hub.subscribe().unwrap();
+        for _ in 0..128 {
+            hub.announce("inventory");
+            hub.flush();
+            assert_eq!(&fast.rx.try_recv().unwrap()[..], b"event: changed\ndata: {\"topics\":[\"inventory\"]}\n\n");
+        }
+        assert_eq!(hub.clients(), 1, "the slow client must be disconnected; the draining client stays connected");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn batches_within_400ms() {
         let hub = Hub::new();
         let mut a = hub.subscribe().unwrap();

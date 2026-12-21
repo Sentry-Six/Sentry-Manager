@@ -19,11 +19,13 @@ pub mod converted_index;
 pub mod ctx;
 pub mod devices;
 pub mod error;
+pub mod folder_access;
 pub mod frame_num;
 pub mod fs_hook;
 pub mod h265;
 pub mod host;
 pub mod ipc;
+pub mod keep_recent;
 pub mod jobstore;
 pub mod leftovers;
 pub mod lead_in;
@@ -32,13 +34,17 @@ pub mod mp4_header;
 pub mod mp4w;
 pub mod owned;
 pub mod planner;
+pub mod preview;
 pub mod process;
 pub mod recovery;
+mod replacement_storage;
 pub mod rest_log;
 pub mod runtime;
 pub mod say;
 pub mod scanner;
+pub mod schedule;
 pub mod service;
+pub mod gpu_memory;
 pub mod snapshot;
 pub mod staging;
 pub mod stats;
@@ -50,5 +56,9 @@ pub mod verifier;
 mod tests;
 #[cfg(test)]
 mod parity_tests;
+#[cfg(test)]
+mod size_target_tests;
+#[cfg(test)]
+mod missing_reference_tests;
 #[cfg(test)]
 pub mod testutil;

@@ -44,6 +44,8 @@ struct Mount {
     dev: String,
     /// the filesystem type (the field after " - ")
     fstype: String,
+    source: PathBuf,
+    read_only: bool,
     root: PathBuf,
     at: PathBuf,
 }
@@ -67,7 +69,40 @@ pub struct Place {
 /// mount of it with its own device: overlay and other unions, FUSE (mergerfs, shfs, ...)
 /// and network or host shares.
 pub fn opaque_type(t: &str) -> bool {
-    matches!(t, "overlay" | "aufs" | "fuse" | "fuseblk" | "cifs" | "smb3" | "smbfs" | "nfs" | "nfs4" | "9p" | "virtiofs" | "ceph") || t.starts_with("fuse.")
+    matches!(t, "overlay" | "aufs" | "fuse" | "fuseblk" | "cifs" | "smb3" | "smbfs" | "nfs" | "nfs4" | "9p" | "drvfs" | "virtiofs" | "grpcfuse" | "osxfs" | "ceph") || t.starts_with("fuse.")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReplacementFs { Local, Merged, NeedsCheck }
+
+impl ReplacementFs {
+    fn at(_dir: &Path, fs: &str) -> Self {
+        #[cfg(test)]
+        if TEST_SHARES.lock().unwrap().iter().any(|p| _dir.starts_with(p)) { return Self::NeedsCheck; }
+        match fs {
+            "ext2" | "ext3" | "ext4" | "btrfs" | "zfs" | "xfs" | "tmpfs" => Self::Local,
+            "fuse.shfs" | "fuse.mergerfs" => Self::Merged,
+            _ => Self::NeedsCheck,
+        }
+    }
+}
+
+// Limit emulation to one fixture directory across its admission and worker threads.
+#[cfg(test)]
+static TEST_SHARES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) struct TestShare(PathBuf);
+#[cfg(test)]
+impl TestShare {
+    pub(crate) fn new(root: &Path) -> Self {
+        let root = root.canonicalize().unwrap();
+        TEST_SHARES.lock().unwrap().push(root.clone());
+        Self(root)
+    }
+}
+#[cfg(test)]
+impl Drop for TestShare {
+    fn drop(&mut self) { TEST_SHARES.lock().unwrap().retain(|root| root != &self.0); }
 }
 
 /// mountinfo's escapes: a backslash and three octal digits (\040 space, \011 tab, \012
@@ -117,7 +152,9 @@ fn parse_line(line: &[u8]) -> Option<Mount> {
     let sep = 6 + f[6..].iter().position(|x| *x == b"-")?;
     let fstype = std::str::from_utf8(f.get(sep + 1).filter(|t| !t.is_empty())?).ok()?.to_string();
     let at = unescape(f[4]).filter(|p| p.is_absolute())?;
-    Some(Mount { id, parent, dev: dev.to_string(), fstype, root: unescape(f[3])?, at })
+    let read_only = [f[5], *f.get(sep + 3)?].iter()
+        .any(|flags| flags.split(|&c| c == b',').any(|flag| flag == b"ro"));
+    Some(Mount { id, parent, source: unescape(f.get(sep + 2)?)?, read_only, dev: dev.to_string(), fstype, root: unescape(f[3])?, at })
 }
 
 /// The id of the mount a path is on, as the kernel sees it (statx STATX_MNT_ID; the same
@@ -223,6 +260,12 @@ impl Mount {
     fn root_place(&self) -> Place {
         Place { dev: self.dev.clone(), path: self.root.clone(), opaque: opaque_type(&self.fstype), mount: self.id }
     }
+}
+
+fn desktop_mount(mount: &Mount, kernel: &str) -> bool {
+    matches!(mount.fstype.as_str(), "grpcfuse" | "osxfs")
+        || (kernel.contains("microsoft-standard-wsl2") && matches!(mount.fstype.as_str(), "9p" | "drvfs" | "virtiofs"))
+        || matches!(mount.source.to_str(), Some("com.docker.grpcfuse" | "com.docker.osxfs"))
 }
 
 impl Table {
@@ -347,6 +390,47 @@ impl Table {
             }
         }
         Some(out)
+    }
+
+    fn mount_for(&self, place: &Place) -> Option<&Mount> {
+        self.0.iter().find(|m| m.id == place.mount)
+    }
+
+    pub(crate) fn permission_mount(&self, dir: &Path) -> Option<(&str, bool)> {
+        let mount = self.mount_for(&self.place(dir)?)?;
+        Some((&mount.fstype, mount.read_only))
+    }
+
+    pub(super) fn desktop_share(&self, path: &Path, kernel: &str) -> bool {
+        self.place(path).and_then(|p| self.mount_for(&p)).is_some_and(|m| desktop_mount(m, kernel))
+    }
+
+    /// Docker bind-mounts this container's hostname file from its own ID directory.
+    pub(super) fn docker_id(&self) -> Option<&str> {
+        let mount = self.mount_for(&self.place(Path::new("/etc/hostname"))?)?;
+        if mount.at != Path::new("/etc/hostname") || mount.root.file_name()? != "hostname" { return None; }
+        let parent = mount.root.parent()?;
+        if parent.parent()?.file_name()? != "containers" { return None; }
+        let id = parent.file_name()?.to_str()?;
+        (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+    }
+
+    pub(super) fn replacement_mount(&self, real: &Path) -> Option<ReplacementFs> {
+        Some(ReplacementFs::at(real, &self.mount_for(&self.place_of_real(real)?)?.fstype))
+    }
+
+    /// Preserve the existing local and merged-share sequences. Other mounts,
+    /// including unknown desktop sharing drivers, must prove move-aside.
+    pub(super) fn replacement_probe_dirs(&self, real: &Path) -> Option<Vec<PathBuf>> {
+        let mut dirs = Vec::new();
+        for (i, place) in self.places_of_real(real)?.iter().enumerate() {
+            let m = self.mount_for(place)?;
+            let dir = if i == 0 { real } else { &m.at };
+            if ReplacementFs::at(dir, &m.fstype) == ReplacementFs::NeedsCheck {
+                dirs.push(dir.to_owned());
+            }
+        }
+        Some(dirs)
     }
 
     /// A folder's own place.
@@ -477,6 +561,16 @@ mod tests {
     impl Bare for Vec<Place> {
         fn bare(self) -> Vec<Place> {
             self.into_iter().map(Bare::bare).collect()
+        }
+    }
+
+    #[test]
+    fn alpha50_wsl2_shared_mount_is_a_desktop_hint() {
+        for fs in ["9p","drvfs","virtiofs","grpcfuse","osxfs","ext4","nfs"] {
+            let line = format!("7 1 8:1 / /footage rw - {fs} host rw");
+            let mount = parse_line(line.as_bytes()).unwrap();
+            assert_eq!(desktop_mount(&mount, "6.6.0-microsoft-standard-wsl2"), !matches!(fs,"ext4"|"nfs"));
+            assert_eq!(desktop_mount(&mount, "linux"), matches!(fs,"grpcfuse"|"osxfs"));
         }
     }
 

@@ -434,7 +434,7 @@ pub fn dropped_pictures(pictures: &[Picture], max_frame_num: u64, poc_type: u64,
             return Err(gap("Non-reference pictures are not supported"));
         }
         if p.frame_num == pr {
-            if !repeat_is_shown(poc_type, max_ref_frames, marked) {
+            if p.slice_type % 5 != 0 || !repeat_is_shown(poc_type, max_ref_frames, marked) {
                 return Err(gap("Repeated frame_num"));
             }
             // (prev_frame_num stays the same: nothing else changes)
@@ -858,6 +858,32 @@ mod tests {
         assert_eq!(t.undecodable.reason, None);
         let t = super::super::timeline::extract(&clip).unwrap();
         assert_eq!(t.undecodable.frames, Some(0));
+    }
+
+    #[test]
+    fn repeated_reference_pictures_keep_other_gaps_provable_only_for_poc_two() {
+        // A normal wrap, then two reference P pictures numbered 1. Both
+        // display; the later forward gap also displays. Only 15 -> 1 drops.
+        let mut p: Vec<_> = (0..18).map(|n| pic(n == 0, n % 16)).collect();
+        p.extend([pic(false, 1), pic(false, 2), pic(false, 4)]);
+        p.extend((5..16).map(|n| pic(false, n)));
+        p.extend([pic(false, 1), pic(true, 0), pic(false, 1)]);
+        assert_eq!(dropped_pictures(&p, 16, 2, 1).unwrap(), vec![32]);
+        p[18].slice_type = 0; // Both encodings of a P slice (0 and 5).
+        assert_eq!(dropped_pictures(&p, 16, 2, 1).unwrap(), vec![32]);
+        for poc in [0, 1] { assert!(dropped_pictures(&p, 16, poc, 1).is_err()); }
+        for bad in [
+            Picture { ref_idc: 0, ..p[18].clone() },
+            Picture { field: 1, ..p[18].clone() },
+            Picture { resets: true, ..p[18].clone() },
+            Picture { slice_type: 1, ..p[18].clone() },
+        ] {
+            let mut unknown = p.clone();
+            unknown[18] = bad;
+            assert!(dropped_pictures(&unknown, 16, 2, 1).is_err());
+        }
+        p[33] = pic(false, 2);
+        assert!(dropped_pictures(&p, 16, 2, 1).is_err(), "a picture after a wrap gap remains unknown");
     }
 
     #[test]

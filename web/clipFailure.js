@@ -106,13 +106,46 @@ export const errorWords = (code) => {
     return `${words[0].toUpperCase()}${words.slice(1)}${/[.?!]$/.test(words) ? '' : '.'}`;
 };
 
+export const UNFINISHED_FILE = "The car stopped recording before this file was finished, so it can't be played. It was left as is.";
+
+function legacyUnfinished(item) {
+    const failure = item.failure || item;
+    return item.kind !== 'asset' && (item.state == null || item.state === 'failed') && (item.attempts ?? 0) === 0 &&
+        failure.code === 'video-inspection-failed' && (!item.resultCode || item.resultCode === failure.code) &&
+        failure.retryable === false && !failure.detail && !item.detail;
+}
+
+// Only the presentation changes. Keep the original snapshot intact for
+// progress events, and use full-job totals when only a window was sent.
+export function withKeptOriginals(snapshot) {
+    const items = snapshot?.items || [];
+    const old = (snapshot?.itemFailureCounts || items).reduce((n, row) =>
+        n + (legacyUnfinished(row) ? row.count ?? 1 : 0), 0);
+    if (!old) return snapshot;
+    const view = {...snapshot, items:items.map(item => legacyUnfinished(item)
+        ? {...item, state:'skipped', resultCode:'source-unfinished-file', eligibleVideo:false, failure:null} : item)};
+    for (const key of ['itemStateCounts', 'videoStateCounts', 'itemCounts']) {
+        const counts = snapshot[key];
+        if (counts) view[key] = {...counts, failed:Math.max(0, (counts.failed || 0) - old), skipped:(counts.skipped || 0) + old};
+    }
+    if (snapshot.itemFailureCounts) view.itemFailureCounts = snapshot.itemFailureCounts.filter(row => !legacyUnfinished(row));
+    if (snapshot.itemKeptCounts) view.itemKeptCounts = {...snapshot.itemKeptCounts,
+        'source-unfinished-file':(snapshot.itemKeptCounts['source-unfinished-file'] || 0) + old};
+    return view;
+}
+
 /**
- * The plain words for a failed clip, or null when its failure carries no
- * detail (but for out-of-memory, encoder-killed and source-read-only, which need none). `detail` is the check's own words (empty for a reason not known).
+ * Accept a clip or its failure. A whole clip lets us distinguish old
+ * inspection failures from other outcomes carrying the same failure code.
  * @returns {{ plain: string, detail: string } | null}
  */
-export function clipFailureWhy(failure) {
+export function clipFailureWhy(item) {
+    const failure = item?.failure || item;
+    if ((item?.resultCode || failure?.code) === 'source-unfinished-file' || (item && legacyUnfinished(item))) return { plain: UNFINISHED_FILE, detail: '' };
+    if (item?.state && item.state !== 'failed') return null;
+    if (failure?.code === 'footage-drive-full') return { plain: 'The footage drive is full. The original was kept.', detail: '' };
     const detail = typeof failure?.detail === 'string' ? failure.detail.trim() : '';
+    if (failure?.code === 'video-inspection-failed') return detail ? { plain: detail, detail: '' } : null;
     if (!detail) return Object.hasOwn(NO_DETAIL, failure?.code) ? { plain: NO_DETAIL[failure.code], detail: '' } : null;
     const table = TABLES[failure?.code] || UNSAFE_OWNED_PATH;
     const [pattern, plain] = table.find(([p]) => p.test(detail));

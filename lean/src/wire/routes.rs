@@ -1,10 +1,10 @@
-//! Every route of server/index.js's router (docs/api-contract.json, in its order) that
-//! core does not register itself, and the area that answers it. Generated from the
-//! contract.
+//! Routes from docs/api-contract.json, in its order, that core does not register
+//! itself, and the area that answers each. Originally generated from the Node
+//! contract; new Rust routes are maintained here and in the contract together.
 
 use super::Area;
 
-pub const ROUTES: [(&str, &str, Area); 146] = [
+pub const ROUTES: [(&str, &str, Area); 147] = [
     ("GET", "/api/system", Area::Ops),
     ("GET", "/api/ui-packs", Area::Ui),
     ("PUT", "/api/ui-packs/active", Area::Ui),
@@ -142,6 +142,7 @@ pub const ROUTES: [(&str, &str, Area); 146] = [
     ("GET", "/api/updates", Area::Ops),
     ("POST", "/api/updates/check", Area::Ops),
     ("POST", "/api/converter/invoke/:name", Area::Converter),
+    ("GET", "/api/converter/previews/:id/images/:asset", Area::Converter),
     ("POST", "/api/studio/readDir", Area::Viewer),
     ("POST", "/api/studio/readFile", Area::Viewer),
     ("POST", "/api/studio/exists", Area::Viewer),

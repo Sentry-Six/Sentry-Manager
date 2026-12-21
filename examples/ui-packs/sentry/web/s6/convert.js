@@ -39,7 +39,7 @@ export const PROFILE_WORD = {
   aggressive: 'Strong (about 50% smaller)',
   quality: 'Constant quality',
   custom: 'Custom bitrate',
-  smallest: 'Smallest (CPU only)',
+  smallest: 'Smallest (CPU only, about 60% smaller)',
 };
 export const GROUP_WORD = {
   RecentClips: 'Drives',
@@ -74,6 +74,8 @@ export const ERROR_WORDS = {
   CANCELLED: 'Cancelled.',
 };
 export const describe = (err) => {
+  if (err?.code === 'CONVERTER_FAILED')
+    return `The Encoder couldn't start: ${err.message?.replace(/\.$/, '') || 'Check the server log for details'}. Fix the problem, then restart the container.`;
   if (err?.code === 'DEVICE_UNSUPPORTED' && err.details?.device)
     return `${err.details.device} can’t encode ${CODEC_WORD[err.details.codec] || err.details.codec}. Set it to Off or pick another format.`;
   // (an error of core.js has its code as its message)
@@ -263,7 +265,10 @@ function openStream() {
   es.addEventListener('converter:progress', (e) => {
     if (!valid()) return;
     try {
-      applySnapshot(JSON.parse(e.data).snapshot);
+      const event = JSON.parse(e.data);
+      if (event.type === 'preview') {
+        for (const fn of [...previewListeners]) fn(event);
+      } else applySnapshot(event.snapshot);
     } catch {
       /* ignore malformed data */
     }
@@ -318,6 +323,10 @@ export function follow(fn, owner) {
 }
 export function onBenchmark(fn, owner) {
   return subscribe(live.bench, fn, owner);
+}
+const previewListeners = new Set();
+export function onPreview(fn, owner) {
+  return subscribe(previewListeners, fn, owner);
 }
 /** Wait for subscription, without leaving a timer behind on navigation. */
 export function streamReady(owner) {

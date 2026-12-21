@@ -2,12 +2,13 @@
 //! conversion (processVideoOnceChecked with the split save, the server's
 //! staging area always splits), assets, failures and the job's end.
 
-use super::encode::EncodeRequest;
+use super::encode::{ChildError, EncodeRequest};
 use super::*;
 use super::super::jobstore::states::ArtifactState;
 use super::super::jobstore::Item;
 use super::super::planner::{self, Selected};
 use super::super::staging::{Op, SourceAuthority};
+use super::super::timeline::PresentationCounts;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -79,12 +80,75 @@ impl Item_ {
     }
 }
 
+/// First-attempt settings from the whole original clip. Encoder proofs and
+/// decode-tier collection belong to the caller; planning has no job or I/O.
+pub(crate) struct InitialPlan {
+    pub selected: Selected,
+    pub bitrate: Option<f64>,
+    pub quality: Option<String>,
+    pub smallest: Option<planner::Smallest>,
+    pub keep_order: bool,
+    pub hold_frames: i64,
+    /// Decode tier keys and arguments, fastest first; an empty list uses CPU decode.
+    pub decode: Vec<(String, Vec<String>)>,
+    pub codec: String,
+    pub profile_id: String,
+    pub cpu_only: bool,
+    pub no_target: bool,
+    pub target_bytes: Option<f64>,
+    pub duration_us: Option<i64>,
+}
+
+/// Use whole-file bytes and inspected duration, even when encoding a preview
+/// window. `selected` is already proven (CPU-only for Smallest); `tiers` are
+/// the caller's available decode tiers for this encoder and lead-in hold.
+pub(crate) fn initial_plan(
+    config: &Value,
+    source_bytes: u64,
+    inspected: &tools::Inspected,
+    timeline: &super::super::timeline::Timeline,
+    selected: Selected,
+    tiers: Vec<(String, Vec<String>)>,
+) -> SResult<InitialPlan> {
+    let hold_frames = super::super::lead_in::hold_frames(Some(&timeline.lead_in)) as i64;
+    let codec = config["codec"].as_str().unwrap_or("h265").to_string();
+    let profile_id = config["profileId"].as_str().unwrap_or("").to_string();
+    let custom = profile_id == "custom";
+    let quality: Option<String> = if profile_id == "quality" { config["qualityLevel"].as_str().map(str::to_string) } else { None };
+    // Smallest (CPU only): libx265 here, peaks at 60% of this clip's own average
+    // bitrate. A clip given back the original's timing, or one with tiny
+    // intervals that must survive exactly, keeps its frame order.
+    let cpu_only = profile_id == contracts::SMALLEST_PROFILE_ID;
+    let smallest = cpu_only.then(|| planner::Smallest { maxrate: contracts::smallest_maxrate(source_bytes as f64, inspected.duration_seconds) });
+    let keep_order = cpu_only && (super::super::lead_in::source_timing_for(Some(&timeline.lead_in), Some(&timeline.undecodable)).is_some()
+        || timeline.samples.iter().any(|s| s.duration_us > 0 && s.duration_us < 1_000));
+    let no_target = !contracts::has_size_target(&profile_id);
+    let target_bytes = if no_target { None } else { Some(contracts::target_output_bytes(source_bytes, &profile_id)) };
+    let mut bitrate: Option<f64> = if quality.is_some() || cpu_only {
+        None
+    } else if custom {
+        Some(config["bitrateKbps"].as_f64().unwrap_or(0.0) * 1000.0)
+    } else {
+        Some(planner::calculate_initial_bitrate(&codec, target_bytes.unwrap_or(0.0), inspected.duration_seconds, 0.0, 0.0)
+            .map(|b| b as f64).map_err(|_| service_error("INVALID_BITRATE"))?)
+    };
+    if selected.hardware && !no_target {
+        bitrate = bitrate.map(|b| (tools::bitrate_floor(&codec) as f64).max((b * 0.93).floor()));
+    }
+    let duration_us = {
+        let d = contracts::js_round(inspected.duration_seconds * 1_000_000.0) as i64;
+        if d != 0 { Some(d) } else { None }
+    };
+    Ok(InitialPlan { selected, bitrate, quality, smallest, keep_order, hold_frames, decode: tiers, codec, profile_id, cpu_only, no_target, target_bytes, duration_us })
+}
+
 impl Service {
     // ---- the save slot and the lead
 
-    pub fn begin_item(rt: &Runtime, item: &Value) {
+    pub fn begin_item(rt: &Runtime, item: &Value) -> bool {
         let id = item["id"].as_str().unwrap_or("").to_string();
         let mut s = rt.lock();
+        if s.pause_requested {return false;}
         if !s.in_flight.contains(&id) {
             s.in_flight.push(id.clone());
         }
@@ -92,6 +156,7 @@ impl Service {
             s.lead_item_id = Some(id.clone());
         }
         s.ownerships.insert(id, ownership_of(item));
+        true
     }
 
     pub fn finish_item(&self, rt: &Runtime, id: &str) {
@@ -475,6 +540,14 @@ impl Service {
         let resume_after = m.config().get("resumeAfter").and_then(Value::as_str).map(str::to_string);
         let order = super::super::scanner::group_order(m.config().get("groupOrder")).unwrap_or_else(|_| super::super::scanner::DEFAULT_GROUP_ORDER.to_vec());
         let config = m.config().clone();
+        let parts = match m.str("folderWaitRun") {
+            Some(run) => self.folder_parts(&config, Some(run)).inspect_err(|_| {
+                rt.lock().producer_done = true;
+                Self::close_queue(rt);
+            })?,
+            None => vec![],
+        };
+        let reserved = Self::reserved_folder_paths(&parts);
         let mut full = false;
         let mut pending: Vec<Value> = vec![];
         let mut pending_work = 0usize;
@@ -533,7 +606,24 @@ impl Service {
         let replace = config.get("outputMode").and_then(Value::as_str) == Some("replace");
         let tidy = |d: &super::super::scanner::TidyDir| -> bool { !stopped(rt) && !rt.aborted() && self.tidy_backups(rt, d) };
         let tidy_ref: Option<super::super::scanner::Tidy> = if replace { Some(&tidy) } else { None };
-        let scan = super::super::scanner::scan_tidy(&config, Some(&signal), Some(&retry), tidy_ref, &mut |d| {
+        let issues=Mutex::new(super::super::folder_access::Issues::default());
+        let on_issue=|path:&Path,error:&std::io::Error| {
+            super::log_line(format!("[CONVERTER] Job {} discovery skipped {}: {}: {error}",m.id(),path.display(),super::super::owned::errno_code(error)));
+            issues.lock().unwrap().note(path,error);
+        };
+        let visit = |dir: &Path| {
+            if super::super::folder_access::FolderAccess::source(&config).check(dir).is_err_and(|e| super::super::folder_access::denied(&e)) {
+                if let Err(error) = self.refresh_folder_warning(rt, true) {
+                    super::log_line(format!("[CONVERTER] Could not record folder warning: {error}"));
+                }
+            }
+        };
+        let check_discovered = m.get("folderWarning").is_some();
+        let mut folder_checks = super::super::folder_access::FolderChecks::default();
+        // A scoped scan has already assessed its eligible clip folders. A
+        // protected, read-only upload must not trigger another inventory walk.
+        let visit: Option<&dyn Fn(&Path)> = (!super::super::folder_access::scoped(&config)).then_some(&visit);
+        let scan = super::super::scanner::scan_reporting(&config, Some(&signal), Some(&retry), tidy_ref, &on_issue, visit, &mut |d| {
             if stopped(rt) {
                 return false;
             }
@@ -554,7 +644,7 @@ impl Service {
                 }
             }
             let key = identity(&d.value);
-            if known.contains(&key) {
+            if known.contains(&key) || reserved.contains(d.value["relativePath"].as_str().unwrap_or("")) {
                 return passed(&mut pending, &mut pending_work, &mut last_flush);
             }
             if let Some(skip) = &self.0.o.skip_discovered {
@@ -578,6 +668,13 @@ impl Service {
             };
             if let Some(code) = done {
                 pending.push(Self::create_queue_item(rt, &d.value, vec![("state", ItemState::Skipped.into()), ("eligibleVideo", json!(false)), ("resultCode", json!(code))]));
+            } else if check_discovered && !folder_checks.allows(&config, &d.value) {
+                // Persist known waits with the discovery batch, rather than one
+                // manifest write per clip before the first writable folder.
+                pending.push(Self::create_queue_item(rt, &d.value, vec![
+                    ("state", ItemState::Skipped.into()), ("resultCode", json!("folder-not-writable")),
+                    ("failure", json!({"code":"folder-not-writable", "retryable":true})),
+                ]));
             } else {
                 pending.push(Self::create_queue_item(rt, &d.value, vec![]));
                 pending_work += 1;
@@ -590,6 +687,8 @@ impl Service {
             }
             true
         });
+        let issues=issues.into_inner().unwrap();
+        if issues.count>0 {self.update(rt,|_|Some(Patch::new().set("discoveryIssues",json!(issues))))?;}
         let outcome = match (scan, failure) {
             (_, Some(f)) => Err(f),
             (Err(e), None) => Err(Fail::from(e)),
@@ -921,7 +1020,20 @@ impl Service {
                 if item_state(&item) != ItemState::Queued {
                     continue;
                 }
-                Self::begin_item(rt, &item);
+                let config = rt.manifest().config().clone();
+                if config["autoConvert"] == true && self.0.o.skip_discovered.as_ref().is_some_and(|skip| skip(&config, &item)) {
+                    // Recheck after queueing/pausing: a setup edit may now keep
+                    // this original. Never encode, copy or remember a deferral.
+                    self.item_patch(rt, &next, vec![("state", Some(ItemState::Skipped.into())),
+                        ("eligibleVideo", Some(json!(false))), ("resultCode", Some(json!("auto-deferred")))], vec![])?;
+                    continue;
+                }
+                if let Err(e)=self.folder_preflight(rt,&item) {
+                    self.fail_item(rt,&next,&e)?;
+                    continue;
+                }
+                // A pause may have arrived while the worker was checking its folders.
+                if !Self::begin_item(rt, &item) {rt.lock().queue.push_front(next);continue;}
                 let id = item["id"].as_str().unwrap_or("");
                 let outcome = if super::super::scanner::in_system_folder(item["relativePath"].as_str().unwrap_or("")) && Self::ownership_for(rt, id).is_none_or(|o| o.paths.is_empty()) {
                     // (queued by an earlier version from a NAS recycle bin or snapshot)
@@ -966,7 +1078,7 @@ impl Service {
 
     /// consume(runtime): a job with lanes first finds its GPUs (again when
     /// the lanes changed meanwhile)
-    fn consume(&self, rt: &Arc<Runtime>) -> SResult<()> {
+    pub(super) fn consume(&self, rt: &Arc<Runtime>) -> SResult<()> {
         let mut plan = None;
         let mut current = lanes::lanes_of(&rt.manifest());
         while let Some(l) = current {
@@ -1019,6 +1131,7 @@ impl Service {
             if s.running && s.run_kind != Some("recovery") {
                 return;
             }
+            if s.manifest.get("permissionBlock").is_some_and(|v|!v.is_null()){s.pause_requested=true;}
             s.running = true;
             if s.run_kind != Some("recovery") {
                 s.run_kind = Some("job");
@@ -1032,6 +1145,38 @@ impl Service {
             }
         }
         let from_recovery = rt.lock().run_kind == Some("recovery");
+        // Asked to pause before its recovery let it run on (its folder was taken out of automatic
+        // conversion): it stays paused here. Run inside the startup recovery, parked workers would
+        // hold that run, and every other job's recovery behind it, until a Resume.
+        if from_recovery {
+            let park = {
+                let mut s = rt.lock();
+                let park = s.pause_requested && !s.cancel_requested && !s.stop_requested && !s.halted && !s.recovery_required;
+                if park {
+                    s.pause_persisted = true;
+                }
+                park
+            };
+            if park {
+                match self.update(rt, |_| Some(Patch::new().state(JobState::Paused).set("activeItemId", Value::Null).set("recovery", Value::Null))) {
+                    Ok(_) => self.emit(rt, "paused", vec![]),
+                    Err(e) => {
+                        // (still asked to pause: a Resume runs it on, a restart recovers it again)
+                        rt.lock().pause_persisted = false;
+                        super::log_line(format!("[CONVERTER] Job {} could not be recorded as paused after its recovery: {}", rt.manifest().id(), stable_failure(&e, "operation-failed")));
+                    }
+                }
+                // (a clip its recovery finished is kept in the converted index now, not at the next job's end;
+                // still recovering until the recovery run ends: a Resume meanwhile is told to try again)
+                self.flush_converted_index();
+                return;
+            }
+            // Storage reconciliation is over. Let the next job recover
+            // while this one encodes under the ordinary device limits.
+            rt.lock().startup_recovering = false;
+            rt.cv.notify_all();
+            self.queue_snapshot(rt, true);
+        }
         let me = self.clone();
         let rt2 = rt.clone();
         let body = move || {
@@ -1044,7 +1189,10 @@ impl Service {
             };
             let consumed = me.consume(&rt2);
             let produced = producer.map(|h| h.join().unwrap_or_else(|_| Err(service_error("PRODUCER_PANICKED")))).unwrap_or(Ok(()));
-            let rejected = produced.err().or(consumed.err());
+            let mut rejected = produced.err().or(consumed.err());
+            if rejected.is_none() {
+                rejected = me.retry_repaired_at_drain(&rt2).err();
+            }
             let state_failed = rt2.manifest().state() == JobState::Failed;
             let controlled = {
                 let s = rt2.lock();
@@ -1060,6 +1208,7 @@ impl Service {
                 let _ = me.finalize(&rt2);
             }
             me.flush_converted_index();
+            me.0.o.staging.finish_storage_checks(rt2.manifest().id());
         };
         if from_recovery {
             // (inside the recovery run: it waits for this one)
@@ -1185,7 +1334,20 @@ impl Service {
         let item = Item_ { v: item_v.clone() };
         let id = item.s("id");
         let m = rt.manifest();
-        if m.config()["outputMode"] == "replace" {
+        let unfinished = codes.0 == "source-unfinished-file";
+        if unfinished {
+            // A transfer may have started since discovery or while ffprobe
+            // was running. Only skip the same file we inspected.
+            let st = std::fs::symlink_metadata(item.s("sourcePath")).map_err(CError::from)?;
+            if !st.is_file() || item_v["sourceBytes"].as_u64() != Some(st.len())
+                || item_v["mtimeMs"].as_f64() != Some(super::super::jobstore::mtime_ms(&st))
+            {
+                return Err(service_error("SOURCE_CHANGED"));
+            }
+        }
+        // A failed inspection never produced a destination file. Don't start
+        // copying an unplayable original just because it now has a reason.
+        if m.config()["outputMode"] == "replace" || unfinished {
             self.item_patch(rt, &id, vec![("state", Some(ItemState::Skipped.into())), ("resultCode", Some(json!(codes.0))), ("eligibleVideo", Some(json!(false)))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
             return Ok(());
         }
@@ -1199,6 +1361,7 @@ impl Service {
         self.item_patch(rt, &id, vec![("state", Some(ItemState::Processing.into())), ("eligibleVideo", Some(json!(false)))], vec![("state", JobState::Copying.into()), ("activeItemId", json!(id))])?;
         let config = m.config().clone();
         let result = self.retry_transaction(rt, &id, &destination, config["destinationRoot"].as_str().unwrap_or(""), || {
+            super::super::folder_access::check_item(&config, item_v)?;
             self.wait_for_source(rt, &id, &item.s("sourcePath"))?;
             self.prepare_destination(&config, &destination)?;
             let signal = rt.signal();
@@ -1239,6 +1402,12 @@ impl Service {
 
     fn keep_original_when_no_savings(&self, rt: &Arc<Runtime>, item: &Value, lane: Option<&lanes::Lane>) -> SResult<()> {
         match self.process_video(rt, item, lane) {
+            Err(e) if e.code.as_deref().and_then(tools::kept_code).is_some() && Self::ownership_for(rt,item["id"].as_str().unwrap()).is_none_or(|o|o.paths.is_empty()) => {
+                let code=tools::kept_code(e.code.as_deref().unwrap()).unwrap();
+                log_line(format!("[CONVERTER] Job {} kept clip {:?} as recorded: {e}: {}",rt.manifest().id(),item["relativePath"].as_str().unwrap_or(""),e.detail.as_deref().unwrap_or("source defect")));
+                self.process_asset(rt,item,(code,code))
+            }
+            Err(e) if e.is("SOURCE_TOO_SHORT") => self.process_asset(rt, item, ("too-short", "too-short")),
             Err(e) if e.is("KEEP_ORIGINAL") && Self::ownership_for(rt, item["id"].as_str().unwrap()).map_or(true, |o| o.paths.is_empty()) => {
                 let current = rt.lock().item(item["id"].as_str().unwrap()).unwrap_or_else(|| item.clone());
                 self.process_asset(rt, &current, ("no-savings", "no-savings"))
@@ -1362,15 +1531,70 @@ impl Service {
             None => self.convert(rt, &item, &source, staged_own.as_ref(), expected.as_ref(), &inspected, &mut timing, lane),
         };
         if let Err(e) = r {
-            let cleanup = self.cleanup_ownership(rt, &id, staged_own.as_ref(), None, false);
-            if !cleanup.cleaned {
-                if let Some(o) = &staged_own {
-                    Self::compose_into(rt, &id, o);
+            let check_original = e.is("ENCODER_CRASHED") || e.is("ENCODED_NO_VIDEO_SAMPLES");
+            let kept_source = e.code.as_deref().and_then(tools::kept_code).is_some();
+            if check_original || kept_source || e.is("KEEP_ORIGINAL") {
+                // The child or verifier may already have released the candidate.
+                // Reconcile its recorded reservation and staged input before keeping the original.
+                let recorded = rt.lock().item(&id).map(|i| ownership_of(&i));
+                if !self.reconcile_item_ownership(rt, &id, recorded, false)? {
+                    return Err(service_error("OWNED_CLEANUP_FAILED"));
+                }
+                if signal.load(Ordering::SeqCst) { return Err(service_error("CANCELLED")); }
+                if check_original && self.0.o.tools.source_has_no_playable_frames(&item.s("sourcePath"), &signal).map_err(Fail::from)? {
+                    // Keep the initiating encoder diagnostic in the kept clip's log.
+                    return Err(Fail { detail: e.detail, ..Fail::from(tools::no_playable_frames_error()) });
+                }
+            } else if let Some(own) = &staged_own {
+                if !self.cleanup_ownership(rt, &id, Some(own), None, false).cleaned {
+                    Self::compose_into(rt, &id, own);
                 }
             }
             return Err(e);
         }
         Ok(())
+    }
+
+    /// After a source/output frame-count mismatch, only the original's own
+    /// presentation and clean decode can establish a source defect. A proven
+    /// defect returns the keep reason; otherwise the caller handles its mismatch.
+    fn check_missing_reference_frames(
+        &self, job: &str, item: &Item_, presentation: Option<PresentationCounts>,
+        expected: Option<&SourceAuthority>, direct_version: Option<tools::SourceVersion>, signal: &Arc<AtomicBool>,
+    ) -> SResult<()> {
+        let log = |reason: &str| log_line(format!("[CONVERTER] Job {job} clip {:?} missing-reference proof inconclusive: {reason}", item.s("relativePath")));
+        let Some(counts) = presentation else {
+            log("edit list or sample timing does not establish the packet count");
+            return Ok(());
+        };
+        let original = item.s("sourcePath");
+        let decoded = self.0.o.tools.decode_source_frames(&original, Some(counts.packets), signal).map_err(|e| {
+            log(if e.code == "CANCELLED" { "source decode aborted" } else { "source decode unavailable" });
+            Fail::from(e)
+        })?;
+        let frames = match decoded {
+            tools::SourceFrames::Count(n) if n < counts.samples => n,
+            tools::SourceFrames::Count(n) => {
+                log(&format!("decoded {n} frames for {} presented samples", counts.samples));
+                return Ok(());
+            }
+            tools::SourceFrames::Inconclusive(reason) => { log(&reason); return Ok(()); }
+        };
+        // Staging and replace mode captured a content fingerprint. A direct
+        // separate-folder read uses the file version from before its timeline.
+        if let Some(e) = expected {
+            let captured = self.0.o.staging.capture_source(&original, Some(signal));
+            if signal.load(Ordering::SeqCst) { log("source fingerprint check aborted"); return Err(service_error("CANCELLED")); }
+            let Ok(actual) = captured else { log("source fingerprint unavailable"); return Ok(()) };
+            if actual.size != e.size || actual.sha256 != e.sha256 { log("source changed since encoding"); return Ok(()); }
+        } else {
+            let Some(version) = direct_version else { log("source identity unavailable before timing read"); return Ok(()) };
+            if tools::source_version(&original) != Some(version) { log("source changed since timing was read"); return Ok(()); }
+        }
+        Err(Fail {
+            detail: Some(format!("The original decoded {frames} frames from {} presented samples ({} packets read).", counts.samples, counts.packets)),
+            ..service_error("SOURCE_MISSING_REFERENCE_FRAMES")
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1379,32 +1603,16 @@ impl Service {
         let signal = rt.signal();
         let m = rt.manifest();
         let config = m.config().clone();
-        let timeline = self.0.o.tools.read_timeline(source, &signal).map_err(Fail::from)?;
+        let direct_version = if expected.is_none() { tools::source_version(source) } else { None };
+        let timeline = self.0.o.tools.read_timeline(source, &signal)
+            .map_err(|e| Fail::from(tools::original_mdat_error(e, &item.s("sourcePath"))))?;
+        let check_missing_reference = || self.check_missing_reference_frames(m.id(), item, timeline.presentation, expected, direct_version, &signal);
         timing.mark("timeline");
-        let hold_frames = super::super::lead_in::hold_frames(Some(&timeline.lead_in)) as i64;
         // the original's zero-length frames, left out by the encode
         let drop_frames = super::super::lead_in::filtered_frames(Some(&timeline.lead_in), Some(&timeline.undecodable));
         let codec = config["codec"].as_str().unwrap_or("h265").to_string();
         let profile_id = config["profileId"].as_str().unwrap_or("").to_string();
-        let custom = profile_id == "custom";
-        let mut quality: Option<String> = if profile_id == "quality" { config["qualityLevel"].as_str().map(str::to_string) } else { None };
-        // Smallest (CPU only): libx265 here, peaks at 60% of this clip's own average
-        // bitrate. A clip given back the original's timing keeps its frame order.
         let cpu_only = profile_id == contracts::SMALLEST_PROFILE_ID;
-        let smallest = cpu_only.then(|| planner::Smallest { maxrate: contracts::smallest_maxrate(item.n("sourceBytes") as f64, inspected.duration_seconds) });
-        let keep_order = cpu_only && super::super::lead_in::source_timing_for(Some(&timeline.lead_in), Some(&timeline.undecodable)).is_some();
-        let no_target = !contracts::has_size_target(&profile_id);
-        let target_bytes = if no_target { None } else { Some(contracts::target_output_bytes(item.n("sourceBytes"), &profile_id)) };
-        let initial = |target: f64| planner::calculate_initial_bitrate(&codec, target, inspected.duration_seconds, 0.0, 0.0).map(|b| b as f64).map_err(|_| service_error("INVALID_BITRATE"));
-        let mut bitrate: Option<f64> = if quality.is_some() || cpu_only {
-            None
-        } else if custom {
-            Some(config["bitrateKbps"].as_f64().unwrap_or(0.0) * 1000.0)
-        } else {
-            Some(initial(target_bytes.unwrap_or(0.0))?)
-        };
-        // a node that was offline when this worker got its lane has no encoder in it: looked up
-        // again for each clip, so the node is used once it is back
         let mut lane_now = lane.cloned();
         let mut node_delay = self.0.o.backoff_initial_ms;
         if let Some(l) = lane_now.as_mut().filter(|l| !cpu_only && drop_frames.is_empty() && l.id.starts_with("node:")) {
@@ -1458,13 +1666,15 @@ impl Service {
         let mut used_cpu_fallback = !selected.hardware;
         let mut node_losses = 0u32;
         let mut check: Option<CheckSlot> = None;
-        let zero_copy = hold_frames == 0 && drop_frames.is_empty();
-        let mut tiers = self.encode_decode_tiers(&selected, zero_copy);
+        let zero_copy = super::super::lead_in::hold_frames(Some(&timeline.lead_in)) == 0 && drop_frames.is_empty();
+        let tiers = self.encode_decode_tiers(&selected, zero_copy);
+        let InitialPlan { mut selected, mut bitrate, mut quality, smallest, keep_order, hold_frames, decode: mut tiers, codec, profile_id, cpu_only, no_target, target_bytes, duration_us } =
+            initial_plan(&config, item.n("sourceBytes"), inspected, &timeline, selected, tiers)?;
+        // Used only after a no-target encode was measured and was not smaller.
+        let initial = |target: f64| planner::calculate_initial_bitrate(&codec, target, inspected.duration_seconds, 0.0, 0.0).map(|b| b as f64).map_err(|_| service_error("INVALID_BITRATE"));
         let mut failed_tiers: Vec<String> = vec![];
         let mut tier_retry = false;
-        if selected.hardware && !no_target {
-            bitrate = bitrate.map(|b| (tools::bitrate_floor(&codec) as f64).max((b * 0.93).floor()));
-        }
+        let mut checked_empty_failure = false;
         let mut size_retry = 0i64;
         let mut under_source = 0usize;
         let mut attempts = rt.lock().item(&id).and_then(|i| i["attempts"].as_i64()).unwrap_or(0);
@@ -1492,10 +1702,6 @@ impl Service {
             let reserved_own = Own::from_typed(&reserved.owned_paths, &reserved.owned_artifacts);
             latest = Some(reserved_own.clone());
             Self::compose_into(rt, &id, &reserved_own);
-            let duration_us = {
-                let d = contracts::js_round(inspected.duration_seconds * 1_000_000.0) as i64;
-                if d != 0 { Some(d) } else { None }
-            };
             let used_tier = tiers.first().cloned();
             let fallback = if from_node { Some(self.take_fallback_slot(rt)?) } else { None };
             // a CPU encoder whose memory grows with the CPUs: at most as many at once as fit
@@ -1505,34 +1711,61 @@ impl Service {
                 Some(c) => Some(self.take_cpu_slot(rt, c, front)?),
                 None => None,
             };
-            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref() });
+            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, window: None, hold_frames, drop_frames: &drop_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref() });
             let running_at_end = ticket.as_ref().map_or(0.0, |t| t.running_now());
             drop(ticket);
             drop(fallback);
             timing.mark("encode");
-            if let Err(code) = encoded {
-                let settle = if code == "cancelled" { timeout_flag(15_000) } else { rt.signal() };
+            let missing = std::fs::symlink_metadata(&reserved.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if let Err(error) = encoded {
+                let settle = if error == ChildError::Cancelled { timeout_flag(15_000) } else { rt.signal() };
                 let mut failed_own = reserved_own.clone();
                 let mut op = self.op(rt, &id, &settle, &persist);
                 op.owned_paths = reserved.owned_paths.clone();
                 op.owned_artifacts = reserved.owned_artifacts.clone();
-                if let Ok(a) = self.0.o.staging.adopt_encode_output(&op) {
-                    failed_own = Own::from_typed(&a.owned_paths, &a.owned_artifacts);
-                    latest = Some(failed_own.clone());
-                    Self::compose_into(rt, &id, &failed_own);
+                let mut no_output = missing;
+                if !missing {
+                    if let Ok(a) = self.0.o.staging.adopt_encode_output(&op) {
+                        no_output = a.output_bytes == 0;
+                        failed_own = Own::from_typed(&a.owned_paths, &a.owned_artifacts);
+                        latest = Some(failed_own.clone());
+                        Self::compose_into(rt, &id, &failed_own);
+                    }
                 }
                 let cleanup = self.cleanup_ownership(rt, &id, Some(&failed_own), Some(settle.clone()), false);
                 if !cleanup.cleaned {
                     Self::compose_into(rt, &id, &failed_own);
                     return Err(service_error("OWNED_CLEANUP_FAILED"));
                 }
-                if code == "cancelled" {
-                    return Err(service_error("CANCELLED"));
+                // Before a decode-tier, CPU or memory retry, check an actual
+                // encoder failure that wrote nothing. Keep staged reads and
+                // ordinary fallbacks available if the original is playable.
+                if no_output && !checked_empty_failure && matches!(error, ChildError::Failed | ChildError::GpuMemoryExhausted) {
+                    if self.0.o.tools.source_has_no_playable_frames(&item.s("sourcePath"), &signal).map_err(Fail::from)? {
+                        return Err(Fail::from(tools::no_playable_frames_error()));
+                    }
+                    checked_empty_failure = true;
                 }
-                // taken back from a node's queue: queued here again (see failItem)
-                if code == "withdrawn" {
-                    return Err(service_error("NODE_WITHDRAWN"));
-                }
+                let code = match error {
+                    ChildError::Retry(why) => why,
+                    ChildError::Crashed(status) => return Err(Fail {
+                        detail: Some(format!("{} exited with {status}", selected.codec)),
+                        retryable: selected.hardware,
+                        ..service_error("ENCODER_CRASHED")
+                    }),
+                    ChildError::Cancelled => return Err(service_error("CANCELLED")),
+                    ChildError::Withdrawn => return Err(service_error("NODE_WITHDRAWN")),
+                    ChildError::GpuMemoryPaused => return Err(service_error("GPU_MEMORY_PAUSED")),
+                    ChildError::GpuMemoryExhausted | ChildError::GpuMemoryWaitTimeout => {
+                        if attempts < MAX_RECORDED_ATTEMPTS {
+                            self.item_patch(rt,&id,vec![("resultCode",Some(json!("gpu-memory-retry")))],vec![])?;
+                            if rt.lock().pause_requested {return Err(service_error("GPU_MEMORY_PAUSED"));}
+                            continue;
+                        }
+                        return Err(Fail { retryable: true, ..service_error("gpu-memory-exhausted") });
+                    }
+                    ChildError::Failed | ChildError::StartFailed | ChildError::Stalled => "encoder-failed",
+                };
                 // killed for lack of memory (or by another SIGKILL): not this encoder's fault, so
                 // the same encoder and decode run it again once there is memory for it
                 if code == "out-of-memory" || code == "encoder-killed" {
@@ -1585,13 +1818,15 @@ impl Service {
                 }
                 return Err(service_error("ENCODER_FAILED"));
             }
+            if missing {
+                return Err(Fail::from(CError::new("ENCODED_NO_VIDEO_SAMPLES", "Encoder exited successfully without an output file.")));
+            }
             self.mark_broken_tiers(&selected, &mut failed_tiers);
             let mut op = self.op(rt, &id, &signal, &persist);
             op.owned_paths = reserved.owned_paths.clone();
             op.owned_artifacts = reserved.owned_artifacts.clone();
             let adopted = self.0.o.staging.adopt_encode_output(&op).map_err(Fail::from)?;
             let mut adopted_own = Own::from_typed(&adopted.owned_paths, &adopted.owned_artifacts);
-            latest = Some(adopted_own.clone());
             Self::compose_into(rt, &id, &adopted_own);
             self.item_patch(rt, &id, vec![], vec![("state", JobState::WritingTelemetry.into()), ("activeItemId", json!(id))])?;
             if let Err(e) = self.0.o.tools.write_telemetry(&codec, &reserved.path, &timeline, &signal) {
@@ -1602,7 +1837,9 @@ impl Service {
                     adopted_own = Own::from_typed(&a.owned_paths, &a.owned_artifacts);
                     Self::compose_into(rt, &id, &adopted_own);
                 }
-                let _ = latest;
+                if e.code == "FRAME_COUNT_MISMATCH" {
+                    check_missing_reference()?;
+                }
                 return Err(Fail::from(e));
             }
             let mut op = self.op(rt, &id, &signal, &persist);
@@ -1667,7 +1904,8 @@ impl Service {
                 timeline: &timeline,
                 source_duration_us: duration_us.map(|d| d as f64),
                 verify_mode,
-                keep_off_target: config.get("keepOffTarget") == Some(&json!(true)),
+                // An off-target attempt awaiting a retry must discard its snapshot.
+                keep_off_target: config.get("keepOffTarget") == Some(&json!(true)) && size_retry >= planner::size_retry_limit(&selected.codec),
                 allow_larger: no_target && config.get("keepLarger") == Some(&json!(true)) && under_source >= UNDER_SOURCE_SHARES.len(),
                 cancel: signal.clone(),
                 decode_accel: verify_accel.unwrap_or_default(),
@@ -1680,17 +1918,6 @@ impl Service {
                 super::super::say::info_each("kept-larger", format!("[CONVERTER] Kept although larger (option on): {:?} {} bytes larger than the original", item.s("relativePath"), details["largerBytes"]));
             }
             if verdict.ok && details.get("offTarget") == Some(&json!(true)) {
-                let retry = planner::decide_size_retry(size_retry, Some("profile-size"), &codec, &selected.codec, bitrate.unwrap_or(0.0), verdict.output_bytes.unwrap_or(0) as f64, target_bytes.unwrap_or(0.0)).unwrap_or((false, None));
-                if retry.0 {
-                    let cleanup = self.cleanup_ownership(rt, &id, Some(&adopted_own), None, false);
-                    if !cleanup.cleaned {
-                        Self::compose_into(rt, &id, &adopted_own);
-                        return Err(Fail { code: Some("profile-size".into()), retryable: true, ..Default::default() });
-                    }
-                    size_retry += 1;
-                    bitrate = retry.1.map(|b| b as f64);
-                    continue;
-                }
                 super::super::say::info_each("off-target", format!("[CONVERTER] Kept off its size target (option on): {:?} {}% smaller, target {}%", item.s("relativePath"), details["offTargetSavedPercent"], details["offTargetTargetPercent"]));
             }
             if !verdict.ok {
@@ -1703,6 +1930,9 @@ impl Service {
                     Self::compose_into(rt, &id, &adopted_own);
                     let detail = (verdict.reason == Some(super::super::verifier::reasons::SOURCE_CHANGED)).then(|| verify_source_detail(&details));
                     return Err(Fail { code: Some(verdict.reason.unwrap_or("VERIFICATION_FAILED").into()), retryable: verdict.retryable, detail, ..Default::default() });
+                }
+                if verdict.reason == Some(super::super::verifier::reasons::FRAME_COUNT_MISMATCH) && details["kind"] == "source-output" {
+                    check_missing_reference()?;
                 }
                 if let Some(lost) = self.source_lost(rt, source) {
                     return Err(lost);
@@ -1718,8 +1948,8 @@ impl Service {
                     bitrate = retry.1.map(|b| b as f64);
                     continue;
                 }
-                if no_target && verdict.reason == Some("not-smaller") {
-                    if under_source < UNDER_SOURCE_SHARES.len() {
+                if verdict.reason == Some(super::super::verifier::reasons::NOT_SMALLER) {
+                    if no_target && under_source < UNDER_SOURCE_SHARES.len() {
                         let share = UNDER_SOURCE_SHARES[under_source];
                         under_source += 1;
                         quality = None;
@@ -1778,6 +2008,10 @@ impl Service {
         let config = rt.manifest().config().clone();
         let replace = config["outputMode"] == "replace";
         let signal = rt.signal();
+        if let Err(error) = super::super::folder_access::check_item(&config, &item.v) {
+            self.0.o.staging.discard_unpublished(artifact);
+            return Err(error);
+        }
         let outside = self.persistence(rt, &id, true);
         let common = self.persistence(rt, &id, false);
         let prepared = {
@@ -1807,6 +2041,7 @@ impl Service {
         timing.mark("saveWait");
         let slot_started = Instant::now();
         let saved = (|| -> SResult<staging::Saved> {
+            super::super::folder_access::check_item(&config, &item.v)?;
             let op = Op { prepared: Some(&prepared), persist: Some(&common), ..Default::default() };
             if replace {
                 self.0.o.staging.swap_replacement(&op).map_err(Fail::from)
@@ -1882,6 +2117,7 @@ impl Service {
         completed.push(("ownedArtifacts", Some(Value::Object(leftover.arts.clone()))));
         completed.push(("publicationArtifact", leftover.publication.clone()));
         completed.push(("replacementPhase", None));
+        completed.push(("expectedOutput", None));
         completed.push(("failure", None));
         self.update(rt, |s| {
             let finished = merge(&s.item(&id).unwrap_or(Value::Null), &completed);
@@ -1936,8 +2172,22 @@ impl Service {
 
     /// failItem(runtime, itemId, error)
     pub fn fail_item(&self, rt: &Arc<Runtime>, item_id: &str, e: &Fail) -> SResult<()> {
-        let retryable = e.retryable || Self::is_retryable_network(e);
+        let retryable = e.retryable || e.is("CLIP_IN_USE") || e.is("FOLDER_NOT_WRITABLE") || Self::is_retryable_network(e);
         let code = stable_failure(e, "operation-failed");
+        // Log the initiating error before cleanup or its manifest write can
+        // fail too. Encode/save/cancellation errors may have no other log.
+        if code != "invalid-h264" && super::detailed_failure(&code).is_none() {
+            let m = rt.manifest();
+            let relative = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
+            super::log_line(format!("[CONVERTER] Clip {relative:?} ({} {item_id}) operation ended: {code}{}", m.id(), e.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()));
+        }
+        if code == "invalid-h264" {
+            if let Some(detail) = &e.detail {
+                let m = rt.manifest();
+                let relative = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
+                super::log_line(format!("[CONVERTER] INVALID_H264 clip {relative:?} ({} {item_id}) failed: {detail}", m.id()));
+            }
+        }
         // why an unsafe-owned-path or source-changed refusal fired: logged
         // with the clip's name, shown as failure.detail in the snapshot (never stored)
         if super::detailed_failure(&code).is_some() {
@@ -1951,7 +2201,7 @@ impl Service {
             super::super::say::warn_each("clip-failure", format!("[CONVERTER] Unexpected clip failure: {e:?}"));
         }
         let ownership = Self::ownership_for(rt, item_id);
-        if ownership.as_ref().is_some_and(|o| o.paths.contains_key("replacementBackup")) || e.is("ROLLBACK_FAILED") || e.replacement_record_stale {
+        if ownership.as_ref().is_some_and(|o| o.paths.contains_key("replacementBackup")) || e.is("ROLLBACK_FAILED") || e.is("MANUAL_INTERVENTION") || e.replacement_record_stale {
             {
                 let mut s = rt.lock();
                 if !s.recovery_required {
@@ -1983,17 +2233,30 @@ impl Service {
             let s = rt.lock();
             (s.recovery_required && s.recovery_item_id.as_deref() != Some(item_id), s.stop_requested, s.cancel_requested)
         };
-        let withdrawn = e.is("NODE_WITHDRAWN") && !cancel_requested && cleanup.cleaned;
+        let memory_paused=e.is("GPU_MEMORY_PAUSED") && !cancel_requested && cleanup.cleaned;
+        let journal_paused = e.is("JOURNAL_SPACE_LOW") && !cancel_requested && cleanup.cleaned;
+        if journal_paused {
+            rt.lock().pause_requested = true;
+            self.update(rt, |_| Some(Patch::new().set("pauseReason", json!("journal-space-low"))))?;
+            log_line(format!("[CONVERTER] {}", staging::message_of("JOURNAL_SPACE_LOW")));
+        }
+        let withdrawn = (e.is("NODE_WITHDRAWN") || memory_paused || journal_paused) && !cancel_requested && cleanup.cleaned;
         let stopped = (stop_requested || halted_by_recovery || withdrawn) && !cancel_requested;
         let terminally = cancel_requested;
-        let own = ownership.clone().unwrap_or_default();
-        let next = if stopped { ItemState::Queued } else if terminally { ItemState::Cancelled } else { ItemState::Failed };
+        let own = cleanup.own.clone();
+        let folder_blocked = e.is("FOLDER_NOT_WRITABLE") && !cleanup.recovery_required && !stopped && !terminally;
+        if folder_blocked { self.refresh_folder_warning(rt, true)?; }
+        let in_use = e.is("CLIP_IN_USE") && cleanup.cleaned;
+        let next = if stopped { ItemState::Queued } else if terminally { ItemState::Cancelled } else if folder_blocked || in_use {ItemState::Skipped} else { ItemState::Failed };
+        let result = if code == INSPECTION_FAILED && !retryable && next == ItemState::Failed { INSPECTION_INCONCLUSIVE } else { &code };
         let changes: Changes = vec![
             ("state", Some(next.into())),
             ("failure", if stopped || terminally { None } else { Some(json!({ "code": code, "retryable": retryable })) }),
-            ("resultCode", if stopped && cleanup.cleaned { None } else { Some(json!(if !cleanup.cleaned { "cleanup-pending".to_string() } else { code.clone() })) }),
+            ("resultCode", if journal_paused { Some(json!("journal-space-low")) } else if memory_paused {Some(json!("gpu-memory-retry"))} else if stopped && cleanup.cleaned { None } else { Some(json!(if !cleanup.cleaned && !folder_blocked { "cleanup-pending" } else { result })) }),
             ("ownedPaths", if !cleanup.cleaned { Some(Value::Object(own.paths.clone())) } else { None }),
             ("ownedArtifacts", if !cleanup.cleaned { Some(Value::Object(own.arts.clone())) } else { None }),
+            ("publicationArtifact", if !cleanup.cleaned { own.publication.clone() } else { None }),
+            ("replacementPhase", if !cleanup.cleaned { rt.lock().item(item_id).and_then(|i| i.get("replacementPhase").cloned()) } else { None }),
         ];
         let phase = rt.manifest().replacement_phase().map(Value::from).unwrap_or(Value::Null);
         self.item_patch(rt, item_id, changes, vec![
@@ -2006,7 +2269,7 @@ impl Service {
         ])?;
         if withdrawn {
             let attempts = rt.lock().item(item_id).and_then(|i| i["attempts"].as_i64()).unwrap_or(0);
-            if attempts > 0 {
+            if attempts > 0 && !memory_paused {
                 self.item_patch(rt, item_id, vec![("attempts", Some(json!(attempts - 1)))], vec![])?;
             }
             let mut s = rt.lock();
@@ -2097,25 +2360,33 @@ impl Service {
             self.emit(rt, "paused", vec![]);
             return Ok(());
         }
-        if m.state() == JobState::Failed {
-            return Ok(());
-        }
+        if m.state() == JobState::Failed {return Ok(());}
         if m.get("discoveryComplete") == Some(&json!(false)) {
             let from = if m.state() == JobState::Discovering { JobState::Discovering } else { JobState::Waiting };
             self.update(rt, |_| Some(Patch::new().state(JobState::Paused).set("activeItemId", Value::Null).set("summary", Value::Null).set("summaryDismissed", json!(false)).set("failure", Value::Null).set("recovery", json!({ "fromState": from, "action": "resume-discovery" }))))?;
             self.emit(rt, "paused", vec![]);
             return Ok(());
         }
+        let Some(completion) = self.finish_folder_wait(rt, &m)? else { return Ok(()) };
+        let deferring_waits = completion.top.get("folderWaitRun").is_some_and(Value::is_string);
+        let folder_run = m.str("folderWaitRun").or_else(|| deferring_waits.then_some(m.id())).map(str::to_owned);
         let summary = contracts::serialize_summary(m.get("counters").unwrap_or(&Value::Null));
         let s2 = summary.clone();
-        self.update(rt, |s| {
-            let un = s.manifest.items.iter().find(|i| i.owns_paths()).map(|i| i.value()).unwrap_or(json!({}));
-            Some(Patch::new().state(JobState::Completed).set("activeItemId", Value::Null).set("summary", s2.clone()).set("summaryDismissed", json!(false))
+        let done = self.update(rt, |s| {
+            if folder_run.is_some() && s.pause_requested {
+                return Some(Patch::new().state(JobState::Paused).set("activeItemId", Value::Null).set("permissionBlock", Value::Null));
+            }
+            let un = s.manifest.items.iter().find(|i| i.owns_paths()).map(|i| i.value().clone()).unwrap_or(json!({}));
+            Some(completion.state(JobState::Completed).set("activeItemId", Value::Null).set("summary", s2.clone()).set("summaryDismissed", json!(false))
                 .set("ownedPaths", un.get("ownedPaths").cloned().unwrap_or(json!({})))
                 .set("ownedArtifacts", un.get("ownedArtifacts").cloned().unwrap_or(json!({})))
                 .set("publicationArtifact", un.get("publicationArtifact").cloned().unwrap_or(Value::Null))
                 .set("replacementPhase", Value::Null))
         })?;
+        if done.state() == JobState::Paused {
+            self.emit(rt, "paused", vec![]);
+            return Ok(());
+        }
         self.emit(rt, "completed", vec![("summary", summary)]);
         let m = rt.manifest();
         if let Some(more) = m.str("moreAfter") {
@@ -2134,7 +2405,7 @@ impl Service {
                     // (after this run has ended)
                     std::thread::sleep(Duration::from_millis(50));
                     if !me.next_part_started(&config, created) {
-                        if let Err(e) = me.start(&config) {
+                        if let Err(e) = me.start_part(&config, folder_run.as_deref()) {
                             super::super::say::warn(format!("[CONVERTER] The next part of the conversion could not start: {e}"));
                             return;
                         }
@@ -2570,6 +2841,85 @@ fn verify_source_detail(details: &Value) -> String {
 #[cfg(test)]
 pub(super) fn verify_source_detail_for_test(read: u64, stat: u64) -> String {
     verify_source_detail(&json!({ "statBytes": stat, "readBytes": read }))
+}
+
+#[cfg(test)]
+mod manifest_discovery_tests {
+    use super::*;
+    use super::super::lanes_tests::{Harness,HarnessOptions};
+
+    #[test]
+    fn manifest_discovery_chunks_a_source_larger_than_the_manifest_item_limit() {
+        let h=Harness::new(HarnessOptions{clips:0,..Default::default()});
+        let folder=h.dir.path().join("footage/RecentClips");
+        // Header-free placeholders are never encoded; this test runs discovery only.
+        for n in 0..50_001 {
+            let name=format!("2026-01-01_{:02}-{:02}-{:02}-front.mp4",n/3600,(n/60)%60,n%60);
+            std::fs::write(folder.join(name),b"generated").unwrap();
+        }
+        let c=h.config(json!({"autoConvert":true,"outputMode":"replace","destinationRoot":null,"replacementConfirmed":true}));
+        let m=h.service().store().create(json!({"state":"discovering","config":c,"discoveryComplete":false}).as_object().unwrap()).unwrap();
+        let rt=h.service().ensure_runtime(m.id()).unwrap();
+        h.service().produce(&rt).unwrap();
+        let first=rt.manifest();
+        assert_eq!(first.items.len(),40_000);
+        assert_eq!(first.get("discoveryComplete"),Some(&json!(true)));
+        assert_eq!(first.str("moreAfter"),first.items.last().unwrap().str("relativePath").as_deref());
+        assert_eq!(first.str("moreAfter"),Some("RecentClips/2026-01-01_11-06-39-front.mp4"));
+        let mut next=c; next["resumeAfter"]=json!(first.str("moreAfter").unwrap());
+        let m2=h.service().store().create(json!({"state":"discovering","config":next,"discoveryComplete":false}).as_object().unwrap()).unwrap();
+        let rt2=h.service().ensure_runtime(m2.id()).unwrap();
+        h.service().produce(&rt2).unwrap();
+        let second=rt2.manifest();
+        assert_eq!(second.items.len(),10_001);
+        assert!(second.get("moreAfter").is_none());
+        assert_eq!(second.items[0].str("relativePath").as_deref(),Some("RecentClips/2026-01-01_11-06-40-front.mp4"));
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(),50_001,"discovery keeps every source");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::converter::{devices, snapshot::Registry, testutil::tempdir};
+    use std::process::Command;
+
+    #[test]
+    fn initial_plan_matches_job_path() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        let generated = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=2", "-c:v", "libx264", "-crf", "18", "-bf", "0", "-pix_fmt", "yuv420p", "-use_editlist", "0"])
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(generated.status.success(), "{}", String::from_utf8_lossy(&generated.stderr));
+        let tools = tools::RealTools::new("ffmpeg", "ffprobe", Arc::new(Registry::new(dir.path().join("snapshots"))));
+        let signal = Arc::new(AtomicBool::new(false));
+        let inspected = tools.inspect_video(source.to_str().unwrap(), &signal).unwrap();
+        let timeline = tools.read_timeline(source.to_str().unwrap(), &signal).unwrap();
+        let source_bytes = std::fs::metadata(&source).unwrap().len();
+        let config = json!({ "profileId": "aggressive", "codec": "h265" });
+        let selected = tools.select_for("h265", &devices::device_of(&devices::cpu_device())).unwrap();
+        assert!(!selected.hardware);
+        assert_eq!(inspected.codec, "h264");
+        assert_eq!(inspected.duration_seconds, 2.0);
+
+        // The existing job path's target/planner calls, with whole-file bytes
+        // and inspected duration, not a separate bitrate formula.
+        let expected = planner::calculate_initial_bitrate(
+            "h265", contracts::target_output_bytes(source_bytes, "aggressive"), inspected.duration_seconds, 0.0, 0.0,
+        ).unwrap() as f64;
+        assert!(expected > planner::bitrate_floor("h265") as f64, "the fixture must exercise target maths above the floor");
+        let plan = initial_plan(&config, source_bytes, &inspected, &timeline, selected.clone(), vec![]).unwrap();
+        assert_eq!(plan.bitrate, Some(expected));
+        assert_eq!(plan.selected, selected);
+        assert_eq!(plan.quality, None);
+        assert_eq!(plan.smallest, None);
+        assert!(!plan.keep_order);
+        assert_eq!(plan.hold_frames, 0);
+        assert!(plan.decode.is_empty());
+    }
 }
 
 /// A clip's relativePath and sourcePath as one 128-bit key (SHA-256 of both, cut to 128 bits):

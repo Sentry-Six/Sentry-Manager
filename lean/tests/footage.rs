@@ -150,6 +150,16 @@ fn fixture(name: &str, files: &[(&str, &[u8])]) -> Fixture {
     Fixture { dir, root, app, core }
 }
 
+#[test]
+fn alpha50_newly_attached_folder_can_be_refreshed_immediately() {
+    let f = fixture("attaching", &[]);
+    let root = f.root.parent().unwrap().join("new-car");
+    std::fs::create_dir(&root).unwrap();
+    write(&root, A, b"generated inventory entry");
+    f.app.vehicles.add(&json!({"id":"new-car","name":"New car","source":{"type":"path","path":root}})).unwrap();
+    assert_eq!(f.app.scan_now("new-car", false).unwrap().files, 1);
+}
+
 fn wait(mut f: impl FnMut() -> bool) {
     for _ in 0..200 {
         if f() {

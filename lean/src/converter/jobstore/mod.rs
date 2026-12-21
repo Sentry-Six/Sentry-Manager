@@ -39,7 +39,6 @@ pub const SUMMARY_NAME: &str = "summary.json";
 const REMOVED_PREFIX: &str = ".removed-";
 pub const JOURNAL_LIMIT_RECORDS: u64 = 1000;
 pub const JOURNAL_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
-const DIRECTORY_SYNC_UNSUPPORTED: [&str; 6] = ["EISDIR", "EINVAL", "EPERM", "EACCES", "ENOSYS", "ENOTSUP"];
 
 /// Where a clip's record is: in a `Bodies` file (once the store keeps it there), or in
 /// memory as the JSON it is written as (a clip the store has not placed yet, or where no
@@ -64,6 +63,9 @@ pub struct Item {
     id_hash: u64,
     /// what the clip counts as in a job's tally of its videos (`Item::tally`), found once
     tally: Tally,
+    pub(crate) video: bool,
+    pub(crate) gpu_retry: bool,
+    pub(crate) disposition: super::service::ClipDisposition,
     state: ItemState,
     /// OWNED_PATHS, OWNS, CLEANUP_PENDING
     facts: u8,
@@ -170,8 +172,9 @@ impl Item {
         Ok(Arc::new(Self::made(raw)?))
     }
     fn made(raw: &Value) -> R<Item> {
-        let value = normalize::normalize_item(raw)?;
-        let budget = normalize::preflight(&value)?;
+        let scope = format!("items.{}", normalize::field_name(raw.get("id").and_then(Value::as_str).unwrap_or("unknown")));
+        let value = normalize::normalize_item(raw).map_err(|e| normalize::at(&scope, e))?;
+        let budget = normalize::preflight(&value).map_err(|e| normalize::at(&scope, e))?;
         Ok(Item::of_normalized(&value, budget))
     }
     /// a clip of a value the store normalized (`value` is dropped by the caller: the clip keeps
@@ -193,7 +196,7 @@ impl Item {
         }
         let failure_code = value.get("failure").and_then(|f| f.get("code")).and_then(Value::as_str).map(Into::into);
         let json: Arc<str> = serde_json::to_string(value).unwrap().into();
-        Item { body: Mutex::new(Body::Mem(json)), budget, id, id_hash, tally, state, facts, failure_code }
+        Item { video: value["kind"] == "video", gpu_retry: value["resultCode"] == "gpu-memory-retry", disposition: super::service::ClipDisposition::of(value), body: Mutex::new(Body::Mem(json)), budget, id, id_hash, tally, state, facts, failure_code }
     }
     fn body(&self) -> Body {
         self.body.lock().unwrap_or_else(|p| p.into_inner()).clone()
@@ -446,6 +449,16 @@ fn items_json(items: &[Arc<Item>]) -> String {
     s
 }
 
+fn report_refusal(id: &str, operation: &str, e: &CError) {
+    super::service::log_line(format!("[CONVERTER] Job {} manifest {operation} refused: {} at {}: {}",
+        normalize::field_name(id), e.code, e.path.as_deref().unwrap_or("manifest"), e.message));
+}
+
+fn diagnosed<T>(id: &str, operation: &str, result: R<T>) -> R<T> {
+    if let Err(e) = &result { report_refusal(id, operation, e); }
+    result
+}
+
 /// A change of a job (store.transition's patch): top-level fields, and the
 /// whole clip list when it changes. `Value::Null` clears a field where Node's
 /// `null` does.
@@ -496,12 +509,10 @@ impl Patch {
 /// create/save).
 pub fn normalize_manifest(value: &Value) -> R<Manifest> {
     normalize::preflight(value)?;
-    let Some(m) = value.as_object() else { return Err(se("INVALID_MANIFEST")) };
+    let Some(m) = value.as_object() else { return Err(normalize::refused("manifest", "expected object")) };
     let (top, items) = normalize::normalize_top(m, || {
-        let Some(list) = m.get("items").and_then(Value::as_array) else { return Err(se("INVALID_MANIFEST")) };
-        if list.len() > normalize::LIMIT_ITEMS {
-            return Err(se("INVALID_MANIFEST"));
-        }
+        let Some(list) = m.get("items").and_then(Value::as_array) else { return Err(normalize::refused("items", "expected array")) };
+        normalize::limit("LIMIT_ITEMS", list.len() as u64, normalize::LIMIT_ITEMS as u64)?;
         Ok((Arc::new(list.iter().map(Item::normalize).collect::<R<Vec<_>>>()?), false))
     })?;
     Ok(Manifest { top, items })
@@ -549,9 +560,7 @@ fn normalize_parts(top: &Map<String, Value>, parts: Parts, bodies: Option<&Arc<B
         x.walk(v, 1)?;
         b.add(&x)?;
     }
-    if count > normalize::LIMIT_ITEMS {
-        return Err(se("INVALID_MANIFEST"));
-    }
+    normalize::limit("LIMIT_ITEMS", count as u64, normalize::LIMIT_ITEMS as u64)?;
     b.add(&Budget { nodes: 1, string_units: 0, estimated: count as u64 + 2 })?;
     match &parts {
         Parts::Given(items, _) => {
@@ -604,6 +613,7 @@ fn check_moves(current: &Manifest, next: &Manifest) -> R<()> {
         };
         let to = item.state();
         let refusal = match before {
+            Some(b) if b.state()==ItemState::Skipped && matches!(b.str("resultCode").as_deref(), Some("folder-not-writable" | "clip-in-use")) && to==ItemState::Queued => None,
             Some(b) => b.state().to(to).err(),
             None if to.is_initial() => None,
             None => Some(CError::new(states::INVALID_STATE_TRANSITION, format!("A clip cannot be added as {to}."))),
@@ -743,6 +753,7 @@ pub type Unreadable = Box<dyn Fn(&str, &CError) + Send + Sync>;
 
 pub struct JobStore {
     root: PathBuf,
+    pub(super) cleanup_held: std::sync::atomic::AtomicBool,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     last_written: Mutex<HashMap<String, Cached>>,
     quarantine_seq: AtomicU64,
@@ -763,6 +774,7 @@ impl JobStore {
         }
         Ok(JobStore {
             root: super::owned::resolve(root),
+            cleanup_held: Default::default(),
             locks: Mutex::new(HashMap::new()),
             last_written: Mutex::new(HashMap::new()),
             quarantine_seq: AtomicU64::new(0),
@@ -830,6 +842,7 @@ impl JobStore {
                 return Err(e.into());
             }
         }
+        Self::sync_directory(&root)?;
         self.assert_contained(&paths.directory, &root)?;
         Ok(paths)
     }
@@ -845,11 +858,7 @@ impl JobStore {
     }
 
     fn sync_directory(dir: &Path) -> io::Result<()> {
-        let r = File::open(dir).and_then(|f| f.sync_all());
-        match r {
-            Err(e) if !DIRECTORY_SYNC_UNSUPPORTED.contains(&code_of(&e)) => Err(e),
-            _ => Ok(()),
-        }
+        super::replacement_storage::sync_parent(dir)
     }
 
     fn open_temporary(temporary: &Path) -> io::Result<File> {
@@ -907,9 +916,7 @@ impl JobStore {
         let (head, tail) = manifest.json_parts();
         let items = &manifest.items;
         let size = head.len() + tail.len() + 1 + items.len().saturating_sub(1) + items.iter().map(|i| i.json_len()).sum::<usize>();
-        if size as u64 > normalize::LIMIT_BYTES {
-            return Err(se("INVALID_MANIFEST"));
-        }
+        normalize::limit("LIMIT_BYTES (serialized)", size as u64, normalize::LIMIT_BYTES)?;
         let mut to = self.new_bodies();
         let mut batch = Batch::default();
         let mut in_batch: Vec<u64> = Vec::new();
@@ -1064,7 +1071,7 @@ impl JobStore {
     /// Replay committed journal records on top of the base manifest. Only the
     /// final line may be incomplete; it is ignored. The journal is read a record at a time.
     fn replay_journal(base: &Manifest, mut journal: impl io::BufRead, bodies: Option<&Arc<Bodies>>) -> R<Manifest> {
-        let bad = || se("INVALID_MANIFEST");
+        let mut line_index = 0;
         let mut top = base.top.clone();
         let mut revision = base.revision();
         let mut items: Vec<ItemIn> = base.items.iter().cloned().map(ItemIn::Trusted).collect();
@@ -1078,36 +1085,38 @@ impl JobStore {
                 break;
             }
             let line = String::from_utf8_lossy(&bytes);
-            let mut record: Value = serde_json::from_str(&line).map_err(|_| bad())?;
-            let Some(rm) = record.as_object_mut() else { return Err(bad()) };
-            let Some(r) = rm.get("r").and_then(normalize::safe_int_of) else { return Err(bad()) };
-            let Some(rtop) = rm.get("top").and_then(Value::as_object) else { return Err(bad()) };
-            let Some(set) = rm.get("set").and_then(Value::as_array) else { return Err(bad()) };
+            line_index += 1;
+            let bad = |rule| normalize::refused(&format!("journal.line{}", line_index), rule);
+            let mut record: Value = serde_json::from_str(&line).map_err(|_| bad("invalid JSON"))?;
+            let Some(rm) = record.as_object_mut() else { return Err(bad("expected object")) };
+            let Some(r) = rm.get("r").and_then(normalize::safe_int_of) else { return Err(bad("r: expected safe integer revision")) };
+            let Some(rtop) = rm.get("top").and_then(Value::as_object) else { return Err(bad("top: expected object")) };
+            let Some(set) = rm.get("set").and_then(Value::as_array) else { return Err(bad("set: expected array")) };
             if rtop.get("revision").and_then(Value::as_f64) != Some(r as f64) || rtop.contains_key("items") {
-                return Err(bad());
+                return Err(bad("top.revision must equal r; top must not contain items"));
             }
             if r <= revision {
                 continue;
             }
             if r != revision + 1 {
-                return Err(bad());
+                return Err(bad("r: revisions must be consecutive"));
             }
             // (a record that does not replay fails the whole replay: the clips are changed in place)
             for entry in set {
-                let Some(pair) = entry.as_array() else { return Err(bad()) };
+                let Some(pair) = entry.as_array() else { return Err(bad("set entry: expected array")) };
                 if pair.len() != 2 {
-                    return Err(bad());
+                    return Err(bad("set entry: expected index and item pair"));
                 }
-                let Some(index) = normalize::safe_int_of(&pair[0]).filter(|i| *i >= 0 && (*i as usize) < items.len()) else { return Err(bad()) };
+                let Some(index) = normalize::safe_int_of(&pair[0]).filter(|i| *i >= 0 && (*i as usize) < items.len()) else { return Err(bad("set index: outside item array")) };
                 let incoming_id = pair[1].as_object().and_then(|o| o.get("id"));
                 if !items[index as usize].id_is(incoming_id) || incoming_id.is_none() {
-                    return Err(bad());
+                    return Err(bad("set item.id must match the item at its index"));
                 }
             }
-            let Some(Value::Object(rtop)) = rm.shift_remove("top") else { return Err(bad()) };
-            let Some(Value::Array(set)) = rm.shift_remove("set") else { return Err(bad()) };
+            let Some(Value::Object(rtop)) = rm.shift_remove("top") else { return Err(bad("invalid record")) };
+            let Some(Value::Array(set)) = rm.shift_remove("set") else { return Err(bad("invalid record")) };
             for entry in set {
-                let Value::Array(mut pair) = entry else { return Err(bad()) };
+                let Value::Array(mut pair) = entry else { return Err(bad("invalid record")) };
                 let raw = pair.pop().unwrap();
                 let index = normalize::safe_int_of(&pair[0]).unwrap() as usize;
                 items[index] = Self::replayed_clip(raw, bodies);
@@ -1115,7 +1124,7 @@ impl JobStore {
             if let Some(add) = rm.shift_remove("add") {
                 match add {
                     Value::Array(a) if !a.is_empty() => items.extend(a.into_iter().map(|raw| Self::replayed_clip(raw, bodies))),
-                    _ => return Err(bad()),
+                    _ => return Err(bad("add: expected nonempty item array")),
                 }
             }
             top = rtop;
@@ -1253,7 +1262,8 @@ impl JobStore {
                 Ok(m) if m.id() == id => return Ok(Some(m)),
                 // (the journal could not be read: an error, as when it was read whole first)
                 Err(e) if e.code == "MANIFEST_READ_FAILED" => return Err(e),
-                _ => {}
+                Err(e) => report_refusal(id, "journal replay", &e),
+                Ok(_) => report_refusal(id, "journal replay", &se("INVALID_MANIFEST")),
             }
             let journal = Self::read_journal(&paths)?.unwrap_or_default();
             if self.quarantine(&paths, &journal)? {
@@ -1265,10 +1275,15 @@ impl JobStore {
 
     /// create(initial): `initial` holds top-level fields and `items` (raw).
     pub fn create(&self, initial: &Map<String, Value>) -> R<Manifest> {
+        diagnosed(initial.get("id").and_then(Value::as_str).unwrap_or("new"), "create", self.create_inner(initial))
+    }
+
+    fn create_inner(&self, initial: &Map<String, Value>) -> R<Manifest> {
         for k in initial.keys() {
             if !TOP_FIELDS.contains(&k.as_str()) {
                 let mut e = se(if is_sensitive_field(k) { "SENSITIVE_MANIFEST_DATA" } else { "INVALID_MANIFEST" });
                 e.path = Some(normalize::field_name(k));
+                e.message = "field is not allowed".into();
                 return Err(e);
             }
         }
@@ -1311,6 +1326,7 @@ impl JobStore {
                 return Err(e.into());
             }
             let root = fs::canonicalize(&self.root)?;
+            Self::sync_directory(&root)?;
             self.assert_contained(&paths.directory, &root)?;
             self.last_written.lock().unwrap().remove(&id);
             self.atomic_write(&id, &paths, &safe)?;
@@ -1320,6 +1336,10 @@ impl JobStore {
 
     /// save(manifest): a whole job (newer revision only).
     pub fn save(&self, manifest: &Value) -> R<Manifest> {
+        diagnosed(manifest.get("id").and_then(Value::as_str).unwrap_or("unknown"), "save", self.save_inner(manifest))
+    }
+
+    fn save_inner(&self, manifest: &Value) -> R<Manifest> {
         let safe = normalize_manifest(manifest)?;
         let id = safe.id().to_string();
         self.exclusive(&id, || {
@@ -1340,7 +1360,7 @@ impl JobStore {
 
     pub fn load(&self, id: &str) -> R<Option<Manifest>> {
         assert_safe_job_id(id)?;
-        self.exclusive(id, || self.read_manifest(id))
+        diagnosed(id, "load", self.exclusive(id, || self.read_manifest(id)))
     }
 
     fn job_folders(&self) -> R<Vec<String>> {
@@ -1349,7 +1369,7 @@ impl JobStore {
         let mut names = Vec::new();
         for e in entries {
             let e = e.map_err(|_| se("MANIFEST_READ_FAILED"))?;
-            let Ok(t) = e.file_type() else { continue };
+            let t = e.file_type().map_err(|_| se("MANIFEST_READ_FAILED"))?;
             let name = e.file_name().to_string_lossy().to_string();
             names.push((name, t.is_dir() && !t.is_symlink()));
         }
@@ -1470,19 +1490,50 @@ impl JobStore {
         }
     }
 
+    /// Startup cleanup requires a fresh replay of every job, including terminal jobs.
+    /// Cached summaries cannot establish readability or coverage of a damaged journal.
+    pub fn startup_summaries(&self) -> R<(Vec<Arc<Value>>, bool)> {
+        let mut jobs = Vec::new();
+        let mut complete = true;
+        for id in self.job_folders()? {
+            match self.exclusive(&id, || self.read_manifest(&id)) {
+                Ok(Some(m)) => jobs.push(Arc::new(summarize(&m))),
+                Ok(None) => {
+                    let paths = self.job_paths(&id)?;
+                    complete &= [&paths.manifest, &paths.journal, &paths.temporary].iter()
+                        .all(|p| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound));
+                }
+                Err(error) => {
+                    complete = false;
+                    if error.code != "CORRUPT_MANIFEST" { (self.on_unreadable)(&id, &error); }
+                }
+            }
+        }
+        self.cleanup_held.store(!complete, Ordering::Release);
+        Ok((jobs, complete))
+    }
+
     /// summaries(): every job without its clip list, the clip results counted.
     pub fn summaries(&self) -> R<Vec<Arc<Value>>> {
         Ok(self.summaries_but(&|_| false)?.into_iter().filter_map(|s| s.ok()).collect())
     }
 
-    /// summaries(), but a job `held(id)` says the caller holds is not read back from its
-    /// files when its summary is out of date (a running job: its file changes with every clip,
-    /// and reading back a 40,000-clip job took a second and 200 MB): it is listed in its
-    /// place as Err(id), for the caller's own copy.
+    /// List the accepted runtime summaries in place of their manifests on disk.
+    pub fn summaries_with_live(&self, live: &HashMap<String, Value>) -> R<Vec<Arc<Value>>> {
+        let listed = self.summaries_but(&|name| live.contains_key(name))?;
+        Ok(listed.into_iter().map(|row| row.unwrap_or_else(|name| Arc::new(live[&name].clone()))).collect())
+    }
+
+    /// List a job the caller holds as Err(id), in folder order. Its accepted runtime
+    /// supplies the summary without reading or replaying its changing manifest.
     pub fn summaries_but(&self, held: &dyn Fn(&str) -> bool) -> R<Vec<Result<Arc<Value>, String>>> {
         let names = self.job_folders()?;
         let mut out = Vec::new();
         for name in &names {
+            if held(name) {
+                out.push(Err(name.clone()));
+                continue;
+            }
             let mut read_at: Option<String> = None;
             let r = (|| -> R<Option<Result<Arc<Value>, String>>> {
                 let stamp = self.stamp_of(name)?;
@@ -1492,9 +1543,6 @@ impl JobStore {
                         // (null: this job's files, as they are, were found damaged; not read again)
                         return Ok(if v.is_null() { None } else { Some(Ok(v.clone())) });
                     }
-                }
-                if held(name) {
-                    return Ok(Some(Err(name.clone())));
                 }
                 if let Some(saved) = self.saved_summary(name, &stamp) {
                     let v = Arc::new(saved);
@@ -1590,6 +1638,16 @@ impl JobStore {
         assert_safe_job_id(id)?;
         self.exclusive(id, || {
             let Some(paths) = self.open_existing_job_directory(id)? else { return Ok(false) };
+            if let Some(m) = self.read_manifest(id)? {
+                let unsettled = |owner: &Value| ["ownedPaths", "ownedArtifacts"].into_iter().any(|field|
+                    ["replacementBackup", "replacementCandidate"].into_iter().any(|key| !owner[field][key].is_null()));
+                if m.replacement_phase().is_some() || unsettled(&Value::Object(m.top.clone()))
+                    || m.items.iter().any(|i| unsettled(&i.value()) || i.str("replacementPhase").is_some() || i.str("replacementDispute").is_some()) {
+                    return Err(CError::new("RECOVERY_REQUIRED", "Recover this replacement before discarding the job."));
+                }
+            } else if !matches!(fs::symlink_metadata(&paths.journal), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                return Err(se("RECOVERY_REQUIRED"));
+            }
             self.last_written.lock().unwrap().remove(id);
             self.homes.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
             let aside = paths.directory.join(format!("{}.set-aside-{}", MANIFEST_NAME, base36(now_ms())));
@@ -1674,13 +1732,19 @@ impl JobStore {
 
     /// transition(id, patch): the job with these changes, one revision on.
     pub fn transition(&self, id: &str, patch: Patch) -> R<Manifest> {
+        diagnosed(id, "transition", self.transition_inner(id, patch))
+    }
+
+    fn transition_inner(&self, id: &str, patch: Patch) -> R<Manifest> {
         assert_safe_job_id(id)?;
         for k in patch.top.keys() {
             if ["id", "schemaVersion", "revision", "items"].contains(&k.as_str()) {
-                return Err(se("INVALID_MANIFEST"));
+                return Err(normalize::refused(&normalize::field_name(k), "field cannot be changed by a transition"));
             }
             if !TOP_FIELDS.contains(&k.as_str()) {
-                return Err(se(if is_sensitive_field(k) { "SENSITIVE_MANIFEST_DATA" } else { "INVALID_MANIFEST" }));
+                let mut e = normalize::refused(&normalize::field_name(k), "field is not allowed");
+                if is_sensitive_field(k) { e.code = "SENSITIVE_MANIFEST_DATA".into(); }
+                return Err(e);
             }
         }
         let previous = self.hooks.as_ref().and_then(|_| self.last_seen.lock().unwrap().get(id).cloned());
@@ -1757,7 +1821,7 @@ impl JobStore {
                 if facts.candidate_exists || facts.source_exists || facts.backup_exists {
                     return "manual-intervention";
                 }
-                if facts.partial_exists && facts.final_exists && facts.final_valid && facts.partial_final_same_identity {
+                if facts.partial_exists && facts.final_exists && facts.final_valid && facts.partial_final_proven {
                     return "finalize-copy";
                 }
                 match (facts.partial_exists, facts.final_exists, facts.final_valid) {

@@ -47,14 +47,6 @@ pub fn parse_tesla_filename(name: &str) -> Option<(String, String)> {
     Some((format!("{}_{}", &name[0..10], &name[11..19]), camera))
 }
 
-fn starts_ci(name: &str, prefix: &str) -> bool {
-    name.len() >= prefix.len() && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-}
-
-fn is_replacement_artifact(name: &str) -> bool {
-    starts_ci(name, "TEMP-H265-") || starts_ci(name, "TEMP-AV1-") || starts_ci(name, "BACKUP-")
-}
-
 fn classify_event_asset(name: &str, group: Option<&str>, group_rel: &[String]) -> Option<&'static str> {
     if !matches!(group, Some("SavedClips") | Some("SentryClips")) || group_rel.is_empty() {
         return None;
@@ -155,6 +147,28 @@ pub struct TidyDir<'a> {
 }
 pub type Tidy<'a> = &'a dyn Fn(&TidyDir) -> bool;
 
+/// A directory discovery can actually enter, with the same file and group
+/// classification as the worker. Folder inventory only needs capture names.
+pub(super) struct ScanFolder<'a> {
+    pub dir: &'a Path,
+    group: Option<&'static str>,
+    group_rel: &'a [String],
+    entries: &'a [(String, fs::FileType)],
+}
+
+impl ScanFolder<'_> {
+    pub fn needs_access(&self, copies_assets: bool, window: Option<&super::keep_recent::Window<'_>>) -> bool {
+        self.entries.iter().any(|(name, ty)| {
+            if !ty.is_file() || name.starts_with('.') || crate::footage::is_converter_artifact(name) { return false; }
+            if let Some((stamp, _)) = parse_tesla_filename(name) {
+                return !window.is_some_and(|w| w.protects_stamp(Some(&stamp)));
+            }
+            copies_assets && classify_event_asset(name, self.group, self.group_rel).is_some()
+                && !window.is_some_and(|w| w.protects_folder(self.group_rel.first().map(String::as_str)))
+        })
+    }
+}
+
 struct Walk<'a> {
     included: Vec<&'static str>,
     order: Vec<&'static str>,
@@ -166,6 +180,9 @@ struct Walk<'a> {
     cancel: Option<&'a AtomicBool>,
     retry: Option<Retry<'a>>,
     tidy: Option<Tidy<'a>>,
+    issue: &'a dyn Fn(&Path, &std::io::Error),
+    visit: Option<&'a dyn Fn(&Path)>,
+    folders: Option<&'a dyn Fn(ScanFolder<'_>)>,
 }
 
 fn vanished(e: &std::io::Error) -> bool {
@@ -201,7 +218,11 @@ impl<'a> Walk<'a> {
         self.cancel.is_some_and(|c| c.load(AtOrd::SeqCst))
     }
     fn list(&self, dir: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
-        let mut op = || -> std::io::Result<Vec<fs::DirEntry>> { fs::read_dir(dir)?.collect() };
+        let mut op = || -> std::io::Result<Vec<fs::DirEntry>> {
+            let mut entries=vec![];
+            for e in fs::read_dir(dir)? {match e {Ok(e)=>entries.push(e),Err(e)=>(self.issue)(dir,&e)}}
+            Ok(entries)
+        };
         match self.retry {
             Some(r) => r(dir, &mut op),
             None => op(),
@@ -220,16 +241,12 @@ impl<'a> Walk<'a> {
     fn listed(&self, dir: &Path) -> CResult<Option<Vec<(String, fs::FileType)>>> {
         let entries = match self.list(dir) {
             Ok(e) => e,
-            Err(e) if dir != self.source_root && (vanished(&e) || denied(&e, dir)) => return Ok(None),
-            Err(e) => return Err(io_err(e)),
+            Err(e) if dir != self.source_root && !self.aborted() => { denied(&e, dir); (self.issue)(dir,&e); return Ok(None); },
+            Err(e) => return Err(CError::new(super::owned::errno_code(&e),format!("Unreadable source root {}: {e}",dir.display()))),
         };
         let mut named: Vec<(String, fs::FileType)> = Vec::new();
         for e in entries {
-            let t = match e.file_type() {
-                Ok(t) => t,
-                Err(x) if dir != self.source_root && denied(&x, dir) => return Ok(None),
-                Err(x) => return Err(io_err(x)),
-            };
+            let t = match e.file_type() {Ok(t)=>t,Err(err)=>{(self.issue)(&e.path(),&err);continue;}};
             named.push((e.file_name().to_string_lossy().to_string(), t));
         }
         // (Array.prototype.sort is stable; equal group ranks keep the listing's order)
@@ -240,6 +257,7 @@ impl<'a> Walk<'a> {
         if self.aborted() {
             return Err(cancelled());
         }
+        if let Some(visit)=self.visit {visit(dir);}
         let mut named = match self.listed(dir)? {
             Some(n) => n,
             None => return Ok(true),
@@ -265,11 +283,15 @@ impl<'a> Walk<'a> {
                 }
             }
         }
+        if let Some(folders) = self.folders {
+            folders(ScanFolder { dir, group, group_rel, entries: &named });
+        }
         for (name, t) in named {
             if self.aborted() {
                 return Err(cancelled());
             }
-            if t.is_file() && is_replacement_artifact(&name) {
+            if self.folders.is_some() && !t.is_dir() { continue; }
+            if t.is_file() && crate::footage::is_converter_artifact(&name) {
                 continue;
             }
             if name.starts_with('.') {
@@ -292,8 +314,7 @@ impl<'a> Walk<'a> {
                 }
                 let real = match fs::canonicalize(&child) {
                     Ok(r) => r,
-                    Err(e) if vanished(&e) || denied(&e, &child) => continue,
-                    Err(e) => return Err(io_err(e)),
+                    Err(e) => {(self.issue)(&child,&e);continue;},
                 };
                 if !same_or_descendant(&self.source_real, &real) {
                     continue;
@@ -332,8 +353,7 @@ impl<'a> Walk<'a> {
             }) {
                 Ok(Some(st)) => st,
                 Ok(None) => continue,
-                Err(e) if vanished(&e) || (dir != self.source_root && denied(&e, dir)) => continue,
-                Err(e) => return Err(io_err(e)),
+                Err(e) => {(self.issue)(&child,&e);continue;},
             };
             if !st.is_file() {
                 continue;
@@ -400,6 +420,18 @@ pub fn scan(config: &Value, cancel: Option<&AtomicBool>, retry: Option<Retry>, o
 
 /// scan, with `tidy` shown each folder's BACKUP- names first (replace jobs).
 pub fn scan_tidy(config: &Value, cancel: Option<&AtomicBool>, retry: Option<Retry>, tidy: Option<Tidy>, out: &mut dyn FnMut(Discovered) -> bool) -> CResult<()> {
+    scan_reporting(config,cancel,retry,tidy,&|p,e|super::service::log_line(format!("[CONVERTER] Discovery skipped {}: {}: {e}",p.display(),super::owned::errno_code(e))),None,out)
+}
+
+pub fn scan_reporting(config:&Value,cancel:Option<&AtomicBool>,retry:Option<Retry>,tidy:Option<Tidy>,issue:&dyn Fn(&Path,&std::io::Error),visit:Option<&dyn Fn(&Path)>,out:&mut dyn FnMut(Discovered)->bool)->CResult<()> {
+    scan_with(config, cancel, retry, tidy, issue, visit, None, out)
+}
+
+pub(super) fn scan_folders(config: &Value, issue: &dyn Fn(&Path, &std::io::Error), folders: &dyn Fn(ScanFolder<'_>)) -> CResult<()> {
+    scan_with(config, None, None, None, issue, None, Some(folders), &mut |_| true)
+}
+
+fn scan_with(config:&Value,cancel:Option<&AtomicBool>,retry:Option<Retry>,tidy:Option<Tidy>,issue:&dyn Fn(&Path,&std::io::Error),visit:Option<&dyn Fn(&Path)>,folders:Option<&dyn Fn(ScanFolder<'_>)>,out:&mut dyn FnMut(Discovered)->bool)->CResult<()> {
     let Some(root) = config.get("sourceRoot").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return Err(CError::type_error("sourceRoot is required")) };
     let included: Vec<&'static str> = match config.get("includedGroups") {
         None | Some(Value::Null) => GROUPS.to_vec(),
@@ -418,7 +450,7 @@ pub fn scan_tidy(config: &Value, cancel: Option<&AtomicBool>, retry: Option<Retr
     };
     let order = group_order(config.get("groupOrder"))?;
     let source_root = resolve(Path::new(root));
-    let source_real = fs::canonicalize(&source_root).map_err(io_err)?;
+    let source_real = fs::canonicalize(&source_root).map_err(|e|CError::new(super::owned::errno_code(&e),format!("Unreadable source root {}: {e}",source_root.display())))?;
     let destination = match config.get("destinationRoot").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         Some(d) => Some(resolve_destination(d)?),
         None => None,
@@ -434,7 +466,7 @@ pub fn scan_tidy(config: &Value, cancel: Option<&AtomicBool>, retry: Option<Retr
     }
     let dest_abs_inside = destination.as_ref().is_some_and(|(a, _)| same_or_descendant(&source_root, a));
     let dest_real_inside = destination.as_ref().is_some_and(|(_, r)| same_or_descendant(&source_real, r));
-    let w = Walk { included, order, source_root: source_root.clone(), source_real, destination, dest_abs_inside, dest_real_inside, cancel, retry, tidy };
+    let w = Walk { included, order, source_root: source_root.clone(), source_real, destination, dest_abs_inside, dest_real_inside, cancel, retry, tidy, issue, visit, folders };
     w.walk(&source_root, &[], root_group, &[], out)?;
     Ok(())
 }
@@ -577,6 +609,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn recycle_bins_snapshots_and_folders_that_may_not_be_read_are_left_out() {
         use std::os::unix::fs::PermissionsExt;
         let d = crate::converter::testutil::tempdir().unwrap();
@@ -657,5 +690,30 @@ mod tests {
         .unwrap();
         assert_eq!(n, 3);
         fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod readonly_tests {
+    use super::*;
+    #[test]
+    fn readonly_discovery_skips_one_unreadable_subfolder_but_not_the_root() {
+        let d = crate::converter::testutil::tempdir().unwrap();
+        for name in ["bad", "good"] {
+            fs::create_dir_all(d.path().join("SavedClips").join(name)).unwrap();
+            fs::write(d.path().join("SavedClips").join(name).join("2026-01-01_00-00-00-front.mp4"), b"generated").unwrap();
+        }
+        let retry = |p: &Path, op: &mut dyn FnMut() -> std::io::Result<Vec<fs::DirEntry>>| {
+            if p.ends_with("bad") { Err(std::io::Error::from_raw_os_error(libc::EACCES)) } else { op() }
+        };
+        let mut found = vec![];
+        let r = scan(&json!({"sourceRoot":d.path()}), None, Some(&retry), &mut |v| {found.push(v);true});
+        assert!(r.is_ok(), "a child permission error must not kill discovery: {r:?}");
+        assert_eq!(found.len(), 1);
+        let deny = |_: &Path, _: &mut dyn FnMut() -> std::io::Result<Vec<fs::DirEntry>>| Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        let err = scan(&json!({"sourceRoot":d.path()}), None, Some(&deny), &mut |_| true).unwrap_err();
+        assert_eq!(err.code, "EACCES");
+        assert!(err.message.contains("source root"), "{err}");
     }
 }

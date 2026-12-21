@@ -20,6 +20,7 @@
 // machine itself (CPU, memory, disks), which no two servers share.
 
 const SKIP = {
+  'GET /api/converter/previews/:id/images/:asset': 'preview images need a running preview and are checked by the Rust server tests',
   'GET /api/events': 'live stream (Server-Sent Events): see docs/api-contract.md "Live updates"',
   'GET /api/converter/events': 'live stream (Server-Sent Events): see docs/api-contract.md "Live updates"',
   'GET /metrics': 'needs the metrics token (off by default); not called by the recorder',

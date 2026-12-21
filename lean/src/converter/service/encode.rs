@@ -155,6 +155,8 @@ pub struct EncodeRequest<'a> {
     pub bitrate: Option<f64>,
     pub quality: Option<&'a str>,
     pub duration_us: Option<i64>,
+    /// Start and end in source microseconds; None encodes the whole clip.
+    pub window: Option<(i64, i64)>,
     pub hold_frames: i64,
     /// pictures the encode leaves out (lead_in::filtered_frames); only encoded here
     pub drop_frames: &'a [usize],
@@ -169,6 +171,63 @@ pub struct EncodeRequest<'a> {
     pub ticket: Option<&'a super::cpu_gate::Ticket>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChildError {
+    StartFailed,
+    Failed,
+    Crashed(String),
+    Retry(&'static str),
+    Stalled,
+    Cancelled,
+    Withdrawn,
+    GpuMemoryPaused,
+    GpuMemoryWaitTimeout,
+    GpuMemoryExhausted,
+}
+
+impl EncodeRequest<'_> {
+    /// Shared by production and previews; a window never inherits lead-in holds.
+    pub(crate) fn local_args(&self) -> Result<Vec<String>, &'static str> {
+        let r = self;
+        if r.encoder.remote || r.window.is_some_and(|(start, end)| start < 0 || end <= start) {
+            return Err("encoder-start-failed");
+        }
+        let device = if r.encoder.hardware { r.encoder.device.as_ref() } else { None };
+        let encode_args = super::super::planner::build_encode_args(&super::super::planner::EncodeArgs {
+            codec: r.codec,
+            encoder: &r.encoder.codec,
+            bitrate: r.bitrate,
+            quality: r.quality,
+            hw_frames: r.decode.is_some_and(|d| d.iter().any(|a| a == "-hwaccel_output_format")),
+            device,
+            drop_frames: r.drop_frames,
+            hold_frames: if r.window.is_some() { 0 } else { r.hold_frames },
+            smallest: r.smallest,
+            keep_order: r.smallest.is_some() && r.keep_order,
+            ..Default::default()
+        })
+        .map_err(|_| "encoder-start-failed")?;
+        let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-n"].iter().map(|s| s.to_string()).collect();
+        args.extend(r.decode.unwrap_or(&[]).iter().cloned());
+        if !r.encoder.hardware && r.decode.map_or(true, |d| d.is_empty()) {
+            args.extend(super::super::planner::cpu_decode_args());
+        }
+        if let Some((start, _)) = r.window {
+            args.extend(["-ss".into(), format!("{start}us")]);
+        }
+        args.push("-i".into());
+        args.push(r.source.into());
+        args.extend(encode_args);
+        if let Some((start, end)) = r.window {
+            args.extend(["-t".into(), format!("{}us", end - start)]);
+        }
+        for a in ["-an", "-sn", "-dn", "-progress", "pipe:1", "-nostats", "-f", "mp4"] {
+            args.push(a.into());
+        }
+        args.push(r.target.into());
+        Ok(args)
+    }
+}
 
 /// How long ffmpeg has to end by itself after a cancel or stop before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -243,46 +302,43 @@ impl Service {
         self.emit(rt, "progress", vec![("progress", progress)]);
     }
 
-    /// runChild: Ok(()) or the failure code ('encoder-start-failed',
-    /// 'encoder-failed', 'encoder-stalled', 'cancelled', and for a SIGKILL nobody here sent
-    /// 'out-of-memory' (the kernel's OOM-kill counters rose) or 'encoder-killed').
-    pub fn run_child(&self, rt: &Arc<Runtime>, item_id: &str, r: &EncodeRequest) -> Result<(), &'static str> {
+    /// Run one encoder, preserving an unsolicited signal for the clip failure.
+    pub(crate) fn run_child(&self, rt: &Arc<Runtime>, item_id: &str, r: &EncodeRequest) -> Result<(), ChildError> {
+        if r.window.is_some_and(|(start, end)| start < 0 || end <= start || r.encoder.remote) {
+            // The node protocol does not carry a window: never silently send a whole clip.
+            return Err(ChildError::StartFailed);
+        }
         if r.encoder.remote {
             return self.run_remote(rt, item_id, r);
         }
-        let device = if r.encoder.hardware { r.encoder.device.as_ref() } else { None };
-        let encode_args = super::super::planner::build_encode_args(&super::super::planner::EncodeArgs {
-            codec: r.codec,
-            encoder: &r.encoder.codec,
-            bitrate: r.bitrate,
-            quality: r.quality,
-            hw_frames: r.decode.is_some_and(|d| d.iter().any(|a| a == "-hwaccel_output_format")),
-            device,
-            hold_frames: r.hold_frames,
-            drop_frames: r.drop_frames,
-            smallest: r.smallest,
-            keep_order: r.smallest.is_some() && r.keep_order,
-            ..Default::default()
-        })
-        .map_err(|_| "encoder-start-failed")?;
-        let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-n"].iter().map(|s| s.to_string()).collect();
-        args.extend(r.decode.unwrap_or(&[]).iter().cloned());
-        // The original's decoder threads when the CPU decodes it for a CPU encoder
-        // (planner::cpu_decode_args: an input option, the same frames, so the same encode;
-        // a GPU encoder, many times quicker, keeps ffmpeg's own)
-        if !r.encoder.hardware && r.decode.map_or(true, |d| d.is_empty()) {
-            args.extend(super::super::planner::cpu_decode_args());
-        }
-        args.push("-i".into());
-        args.push(r.source.into());
-        args.extend(encode_args.iter().cloned());
-        for a in ["-an", "-sn", "-dn", "-progress", "pipe:1", "-nostats", "-f", "mp4"] {
-            args.push(a.into());
-        }
-        args.push(r.target.into());
+        let args = r.local_args().map_err(|_| ChildError::StartFailed)?;
+        let gpu = r.encoder.hardware.then(|| r.encoder.device.clone().or_else(|| {
+            let id=self.0.o.default_device.as_ref()?.as_ref()(r.codec)?;
+            self.0.o.resolve_device.as_ref()?.as_ref()(&id).map(|v|super::super::devices::device_of(&v))
+        }).unwrap_or_else(||super::super::planner::Device{id:"local-gpu".into(),..Default::default()}));
+        let _memory = if let Some(device)=&gpu {
+            let budget=super::super::gpu_memory::estimate_mib(self.0.o.tools.video_dimensions(r.source,&rt.signal()));
+            let serial=rt.lock().item(item_id).is_some_and(|i|i["resultCode"]=="gpu-memory-retry");
+            let waiting=serial.then(||self.0.o.gpu_memory.wait_serial(device));
+            let mut started=Instant::now();
+            Some(loop {
+                if rt.lock().stopped() {return Err(ChildError::Cancelled);}
+                let lease=match &waiting {
+                    Some(w)=>w.try_reserve(budget),
+                    None=>self.0.o.gpu_memory.try_reserve(device,budget,false),
+                };
+                if let Some(lease)=lease {break lease;}
+                if rt.lock().pause_requested {return Err(ChildError::GpuMemoryPaused);}
+                // Draining other encodes is not evidence of an out-of-memory
+                // failure. Start the memory timeout only once this turn is free.
+                if waiting.as_ref().map_or_else(||self.0.o.gpu_memory.draining(device),|w|w.waiting_on_encodes()) {started=Instant::now();}
+                if started.elapsed()>=Duration::from_secs(30) {return Err(ChildError::GpuMemoryWaitTimeout);}
+                std::thread::sleep(Duration::from_millis(200));
+            })
+        } else {None};
         let ffmpeg = self.0.o.tools.ffmpeg_path().to_string();
         if super::super::process::validate_request(&ffmpeg, &args).is_err() {
-            return Err("encoder-start-failed");
+            return Err(ChildError::StartFailed);
         }
         if let Some(f) = &self.0.o.on_spawn {
             f(&args);
@@ -296,7 +352,7 @@ impl Service {
         }
         // (the OOM killer counts its kill before it sends the SIGKILL: read again at the end)
         let oom_before = (self.0.o.oom_kills)();
-        let mut child = cmd.spawn().map_err(|_| "encoder-start-failed")?;
+        let mut child = cmd.spawn().map_err(|_| ChildError::StartFailed)?;
         let pid = child.id() as i32;
         let mut peak = 0u64;
         let mut sampled = Instant::now() - Duration::from_secs(1);
@@ -307,7 +363,7 @@ impl Service {
             let live = json!({
                 "jobId": s.manifest.id(), "itemId": item_id, "relativePath": rel, "encoder": r.encoder.codec,
                 "hardware": r.encoder.hardware, "decode": if r.decode.is_some_and(|d| !d.is_empty()) { "gpu" } else { "cpu" },
-                "device": render_device(&[r.decode.unwrap_or(&[]), encode_args.as_slice()].concat()), "node": null,
+                "device": render_device(&args), "node": null,
                 "deviceId": r.lane_id, "remote": false, "started": true, "pid": pid, "fps": null, "speed": null,
                 "bitrateKbps": null, "frame": null, "outTimeUs": null,
                 "durationUs": r.duration_us.filter(|d| *d > 0), "dropFrames": null, "dupFrames": null, "totalSizeB": null
@@ -330,9 +386,17 @@ impl Service {
             }
         }
         let mut stderr = child.stderr.take().unwrap();
-        std::thread::spawn(move || {
+        let memory_error=Arc::new(AtomicBool::new(false));
+        let memory_error2=memory_error.clone();
+        let stderr_reader=std::thread::spawn(move || {
             let mut sink = [0u8; 8192];
-            while matches!(stderr.read(&mut sink), Ok(n) if n > 0) {}
+            let mut tail=Vec::new();
+            while let Ok(n)=stderr.read(&mut sink) {
+                if n==0 {break;}
+                tail.extend_from_slice(&sink[..n]);
+                if super::super::gpu_memory::exhausted(&String::from_utf8_lossy(&tail)) {memory_error2.store(true,Ordering::SeqCst);}
+                if tail.len()>8192 {tail.drain(..tail.len()-8192);}
+            }
         });
         let mut stdout = child.stdout.take().unwrap();
         let last_activity = Arc::new(Mutex::new(Instant::now()));
@@ -420,6 +484,7 @@ impl Service {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     let _ = reader.join();
+                    let _ = stderr_reader.join();
                     use std::os::unix::process::ExitStatusExt;
                     let oom_after = (self.0.o.oom_kills)();
                     let s = rt.lock();
@@ -437,10 +502,19 @@ impl Service {
                     if let (Ok(()) | Err("out-of-memory"), Some(t)) = (&result, r.ticket) {
                         t.learn(peak);
                     }
-                    break result;
+                    // Some drivers report allocation failure only on stderr and exit zero.
+                    if !controlled && !ended_here && gpu.is_some() && memory_error.load(Ordering::SeqCst) {
+                        break Err(ChildError::GpuMemoryExhausted);
+                    }
+                    break result.map_err(|why| match why {
+                            "cancelled" => ChildError::Cancelled,
+                            "out-of-memory" | "encoder-killed" => ChildError::Retry(why),
+                            _ if status.signal().is_some() => ChildError::Crashed(status.to_string()),
+                            _ => ChildError::Failed,
+                        });
                 }
                 Ok(None) => {}
-                Err(_) => break Err("encoder-start-failed"),
+                Err(_) => break Err(ChildError::StartFailed),
             }
             let stopping = {
                 let s = rt.lock();
@@ -452,7 +526,7 @@ impl Service {
                     let _ = child.wait();
                     let _ = reader.join();
                 });
-                break Err("cancelled");
+                break Err(ChildError::Cancelled);
             }
             if last_activity.lock().unwrap().elapsed() >= stall {
                 if let Some(c) = rt.lock().children.get_mut(item_id) {
@@ -464,7 +538,7 @@ impl Service {
                     let _ = child.wait();
                     let _ = reader.join();
                 });
-                break Err("encoder-stalled");
+                break Err(ChildError::Stalled);
             }
             // (about once a second; a reaped process has no memory to read)
             if let Some(t) = r.ticket {
@@ -488,6 +562,9 @@ impl Service {
             s.encode_fps.remove(item_id);
         }
         self.note_waiting(rt);
+        if result==Err(ChildError::GpuMemoryExhausted) {
+            if let Some(device)=&gpu {self.0.o.gpu_memory.pressure(device);}
+        }
         result
     }
 }
@@ -497,12 +574,9 @@ impl Service {
     /// and the encoded file comes back to `target`; the progress, stall and
     /// cancel handling is ffmpeg's; reading, telemetry, verification and
     /// saving stay here.
-    fn run_remote(&self, rt: &Arc<Runtime>, item_id: &str, r: &EncodeRequest) -> Result<(), &'static str> {
-        let Some(nodes) = self.0.o.remote_nodes.clone() else { return Err("encoder-start-failed") };
-        // (a node is not told which pictures to leave out: convert keeps such a clip here)
-        if !r.drop_frames.is_empty() {
-            return Err("encoder-start-failed");
-        }
+    fn run_remote(&self, rt: &Arc<Runtime>, item_id: &str, r: &EncodeRequest) -> Result<(), ChildError> {
+        let Some(nodes) = self.0.o.remote_nodes.clone() else { return Err(ChildError::StartFailed) };
+        if !r.drop_frames.is_empty() { return Err(ChildError::StartFailed); }
         let device = r.encoder.device.as_ref().map(|d| d.id.clone()).unwrap_or_default();
         let child = nodes
             .encode(crate::nodes::main_side::EncodeRequest {
@@ -516,7 +590,7 @@ impl Service {
                 duration_us: r.duration_us.map(|d| d as f64),
                 benchmark: false,
             })
-            .map_err(|_| "encoder-start-failed")?;
+            .map_err(|_| ChildError::StartFailed)?;
         let kill = child.kill.clone();
         let name = r.encoder.device.as_ref().and_then(|d| d.name.clone()).unwrap_or(device);
         {
@@ -568,15 +642,15 @@ impl Service {
                     // (a node's encode ended by a signal nobody here sent, its OOM killer's
                     // among them, failed there: this server's own encoder takes the clip)
                     break if withdrawn && !controlled {
-                        Err("withdrawn")
+                        Err(ChildError::Withdrawn)
                     } else if controlled || ended_here {
-                        Err("cancelled")
-                    } else if signal.is_some() {
-                        Err("encoder-failed")
+                        Err(ChildError::Cancelled)
+                    } else if let Some(signal) = signal {
+                        Err(ChildError::Crashed(signal))
                     } else if code == Some(0) {
                         Ok(())
                     } else {
-                        Err(gone.unwrap_or("encoder-failed"))
+                        Err(gone.map_or(ChildError::Failed, ChildError::Retry))
                     };
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -585,14 +659,14 @@ impl Service {
                             c.termination_requested = true;
                         }
                         kill("SIGKILL");
-                        break Err("encoder-stalled");
+                        break Err(ChildError::Stalled);
                     }
                 }
                 // (gone without a close: as a kill)
                 Err(_) => {
                     let s = rt.lock();
                     let controlled = s.cancel_requested || s.stop_requested || s.recovery_required;
-                    break if s.children.get(item_id).is_some_and(|c| c.withdrawn) && !controlled { Err("withdrawn") } else { Err("cancelled") };
+                    break if s.children.get(item_id).is_some_and(|c| c.withdrawn) && !controlled { Err(ChildError::Withdrawn) } else { Err(ChildError::Cancelled) };
                 }
             }
         };
@@ -689,6 +763,97 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::converter::{planner::{Selected, Smallest}, runtime::{Converter, RuntimeOptions}, testutil::tempdir};
+
+    #[test]
+    fn encoders_keep_demux_time_base() {
+        for (family, codec) in [("h265", "libx265"), ("h265", "hevc_nvenc"), ("h265", "hevc_qsv"),
+            ("h265", "hevc_vaapi"), ("h265", "hevc_amf"), ("h265", "hevc_videotoolbox"),
+            ("av1", "libsvtav1"), ("av1", "libaom-av1"), ("av1", "av1_nvenc"), ("av1", "av1_qsv"),
+            ("av1", "av1_amf"), ("av1", "av1_vaapi"), ("av1", "av1_videotoolbox")] {
+            let encoder = Selected { family: family.into(), codec: codec.into(), hardware: !codec.starts_with("lib"),
+                remote: false, timed_out: false, device: None };
+            for (smallest, keep_order) in [(None, false), (Some(Smallest::default()), false), (Some(Smallest::default()), true)] {
+                if smallest.is_some() && codec != "libx265" { continue; }
+                for window in [None, Some((2_000_000, 8_000_000))] {
+                    let request = EncodeRequest { drop_frames: &[], ticket: None, source: "source.mp4", target: "output.mp4", codec: family, encoder: &encoder,
+                        bitrate: Some(200_000.0), quality: None, duration_us: Some(6_000_000), window,
+                        hold_frames: 0, smallest, keep_order, decode: None, lane_id: None };
+                    let args = request.local_args().unwrap();
+                    let context = format!("{codec}, smallest={smallest:?}, keep_order={keep_order}, window={window:?}");
+                    assert_eq!(args.iter().filter(|a| *a == "-enc_time_base").count(), 1, "{context}");
+                    assert_eq!(args.windows(2).filter(|w| *w == ["-enc_time_base", "demux"]).count(), 1, "{context}");
+                    let reorder = smallest.is_some() && !keep_order;
+                    assert_eq!(args.windows(2).any(|w| w == ["-bf", "0"]), family == "h265" && !reorder, "{context}");
+                    assert_eq!(args.windows(2).any(|w| w == ["-movflags", "+negative_cts_offsets"]), reorder, "{context}");
+                    assert_eq!(args.windows(2).any(|w| w == ["-avoid_negative_ts", "make_zero"]), !reorder, "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn segment_encode_is_bounded() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        let generated = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=12:duration=20", "-c:v", "libx264", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0", "-bf", "0", "-pix_fmt", "yuv420p", "-use_editlist", "0"])
+            .arg(&source).output().unwrap();
+        assert!(generated.status.success(), "{}", String::from_utf8_lossy(&generated.stderr));
+        let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let recorded = calls.clone();
+        std::fs::create_dir_all(dir.path().join("temp")).unwrap();
+        let mut options = RuntimeOptions::new(dir.path().join("data"), dir.path().join("temp"), "ffmpeg", "ffprobe");
+        options.auto_timer = false;
+        options.tune = Some(Box::new(move |o| o.on_spawn = Some(Arc::new(move |args| recorded.lock().unwrap().push(args.to_vec())))));
+        let converter = Converter::open(options).unwrap();
+        let initial = json!({ "state": "waiting", "config": {
+            "sourceRoot": dir.path(), "destinationRoot": null, "codec": "h265", "profileId": "balanced",
+            "networkMode": "auto", "outputMode": "replace", "includedGroups": ["SavedClips"],
+            "replacementConfirmed": true, "concurrency": 1, "verifyMode": "quick"
+        }});
+        let manifest = converter.store.create(initial.as_object().unwrap()).unwrap();
+        let rt = converter.service.ensure_runtime(manifest.id()).unwrap();
+        let selected = Selected { family: "h265".into(), codec: "libx265".into(), hardware: false, remote: false, timed_out: false, device: None };
+
+        for (name, smallest, keep_order) in [("bitrate", None, false), ("smallest", Some(Smallest::default()), false), ("smallest-ordered", Some(Smallest::default()), true)] {
+            let target = dir.path().join(format!("{name}.mp4"));
+            converter.service.run_child(&rt, name, &EncodeRequest { drop_frames: &[], ticket: None,
+                source: source.to_str().unwrap(), target: target.to_str().unwrap(), codec: "h265", encoder: &selected,
+                bitrate: if smallest.is_some() { None } else { Some(200_000.0) }, quality: None,
+                duration_us: Some(20_000_000), window: Some((7_000_000, 13_000_000)),
+                hold_frames: 24, smallest, keep_order, decode: None, lane_id: None,
+            }).unwrap();
+            let probed = Command::new("ffprobe")
+                .args(["-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "format=duration:stream=nb_read_frames", "-of", "json"])
+                .arg(&target).output().unwrap();
+            assert!(probed.status.success(), "{}", String::from_utf8_lossy(&probed.stderr));
+            let probe: Value = serde_json::from_slice(&probed.stdout).unwrap();
+            let duration: f64 = probe["format"]["duration"].as_str().unwrap().parse().unwrap();
+            let frames: u64 = probe["streams"][0]["nb_read_frames"].as_str().unwrap().parse().unwrap();
+            eprintln!("{name}: duration={duration}s, frames={frames}");
+            assert!((5.8..=6.3).contains(&duration), "{name}: duration {duration}, {probe}");
+            assert!((70..=75).contains(&frames), "{name}: frames {frames}, {probe}");
+            let recorded = calls.lock().unwrap();
+            let args = recorded.last().unwrap();
+            let seek = args.windows(2).position(|a| a == ["-ss", "7000000us"]).expect("seek to the requested start");
+            assert!(seek < args.iter().position(|a| a == "-i").unwrap(), "{name}: the seek belongs to the input");
+            assert!(!args.iter().any(|a| a.contains("tpad=")), "{name}: a segment must not inherit the source's lead-in hold");
+        }
+
+        let calls_before = calls.lock().unwrap().len();
+        for window in [(-1, 6_000_000), (0, 0), (13_000_000, 7_000_000), (i64::MIN, i64::MAX)] {
+            let target = dir.path().join("invalid.mp4");
+            let result = converter.service.run_child(&rt, "invalid", &EncodeRequest { drop_frames: &[], ticket: None,
+                source: source.to_str().unwrap(), target: target.to_str().unwrap(), codec: "h265", encoder: &selected,
+                bitrate: Some(200_000.0), quality: None, duration_us: None, window: Some(window),
+                hold_frames: 0, smallest: None, keep_order: false, decode: None, lane_id: None,
+            });
+            assert_eq!(result, Err(ChildError::StartFailed), "invalid window {window:?}");
+            assert!(!target.exists());
+        }
+        assert_eq!(calls.lock().unwrap().len(), calls_before, "invalid windows must not spawn ffmpeg");
+    }
 
     #[test]
     fn progress_lines_as_node_reads_them() {

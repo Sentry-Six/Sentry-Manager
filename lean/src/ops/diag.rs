@@ -194,7 +194,7 @@ pub fn diagnostics(ops: &Ops) -> Value {
         json!(ctx.recent_jobs(25).iter().map(|j| json!({ "type": j["type"], "status": j["status"], "title": s(&j["title"], 200), "detail": s(&j["detail"], 400), "startedAt": j["startedAt"], "finishedAt": j["finishedAt"] })).collect::<Vec<_>>()),
     );
     let conv = ctx.converter();
-    out.insert("converter".into(), json!({ "ready": conv.ready, "running": conv.running, "capabilities": if conv.ready { conv.capabilities.clone() } else { Value::Null }, "error": conv.error, "settings": db.setting("studio-settings") }));
+    out.insert("converter".into(), conv.with_failure(json!({ "ready": conv.ready, "running": conv.running, "capabilities": if conv.ready { conv.capabilities.clone() } else { Value::Null }, "error": conv.error, "settings": db.setting("studio-settings") })));
     out.insert(
         "settings".into(),
         json!({

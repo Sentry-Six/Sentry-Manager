@@ -79,6 +79,38 @@ impl CoreOps {
     }
 }
 
+fn health_folder_configs(vehicles: &[VehicleInfo], setups: &[Value]) -> Vec<Value> {
+    let mut configs = Vec::<Value>::new();
+    for c in setups {
+        if !configs.iter().any(|v| v["sourceRoot"] == c["sourceRoot"] && v["destinationRoot"] == c["destinationRoot"]) {
+            configs.push(c.clone());
+        }
+    }
+    for vehicle in vehicles {
+        // The share root, Studio's TeslaCam directory and the source path can
+        // identify the same vehicle. A second, unscoped walk of its parent
+        // would put the protected folders back in the startup warning.
+        if vehicle.roots.iter().any(|root| setups.iter().any(|c| c["sourceRoot"].as_str() == Some(root))) { continue; }
+        for root in &vehicle.roots {
+            let fallback = json!({"sourceRoot":root});
+            if !configs.contains(&fallback) { configs.push(fallback); }
+        }
+    }
+    configs
+}
+
+#[cfg(test)]
+#[test]
+fn folder_scope_health_uses_vehicle_setup_for_all_its_root_aliases() {
+    let car = VehicleInfo { roots: vec!["/cars/a".into(), "/cars/a/TeslaCam".into(), "/cars/a".into()], ..Default::default() };
+    let other = VehicleInfo { roots: vec!["/cars/b".into()], ..Default::default() };
+    let setup = json!({"sourceRoot":"/cars/a/TeslaCam","keepRecent":{"days":30,"zone":"UTC"},"includedGroups":["SavedClips"]});
+    let configs = health_folder_configs(&[car, other], std::slice::from_ref(&setup));
+    assert_eq!(configs.len(), 2, "{configs:?}");
+    assert!(configs.contains(&setup));
+    assert!(configs.contains(&json!({"sourceRoot":"/cars/b"})));
+}
+
 impl OpsCtx for CoreOps {
     fn db(&self) -> MutexGuard<'_, Connection> {
         self.state.db.conn()
@@ -121,6 +153,16 @@ impl OpsCtx for CoreOps {
         let Some(srv) = self.srv() else { return Vec::new() };
         srv.app().vehicles.list().iter().filter_map(|v| vehicle_info(&srv, &v.id)).collect()
     }
+    fn converter_folders(&self)->Vec<Value> {
+        let setups = match self.srv().and_then(|s| s.converter().cloned()) {
+            Some(converter) => {
+                let state = converter.runtime.auto.get_state();
+                state["settings"]["configs"].as_array().into_iter().flatten().chain(state["saved"].as_array().into_iter().flatten()).cloned().collect()
+            }
+            None => crate::converter::auto_convert::stored_folder_configs(&self.data_dir().join("converter/converter-auto")),
+        };
+        health_folder_configs(&self.vehicles(), &setups)
+    }
     fn vehicle_of_source(&self, source_root: &str) -> Result<Option<String>, String> {
         let Some(srv) = self.srv() else { return Err("the server is stopping".into()) };
         Ok(super::converter::try_vehicle_of(&srv, source_root)?.map(|v| v.id))
@@ -140,8 +182,11 @@ impl OpsCtx for CoreOps {
         self.srv().and_then(|s| s.converter().cloned()).is_some_and(|conv| conv.jobs.lock().unwrap().values().any(|st| super::converter::RUNNING.contains(&st.as_str())))
     }
     fn converter(&self) -> ConverterInfo {
-        let Some(conv) = self.srv().and_then(|s| s.converter().cloned()) else {
-            return ConverterInfo { ready: false, error: Some("CONVERTER_STARTING".into()), ..Default::default() };
+        let srv = self.srv();
+        let Some(conv) = srv.as_ref().and_then(|s| s.converter()) else {
+            let message = srv.as_ref().and_then(|s| s.converter_failure()).map(String::from);
+            let code = if message.is_some() { "CONVERTER_FAILED" } else { "CONVERTER_STARTING" };
+            return ConverterInfo { error: Some(code.into()), message, ..Default::default() };
         };
         let running = conv.jobs.lock().unwrap().values().any(|st| super::converter::RUNNING.contains(&st.as_str()));
         ConverterInfo {
@@ -153,6 +198,7 @@ impl OpsCtx for CoreOps {
                 c
             },
             error: None,
+            message: None,
             encoding_now: conv.runtime.encoding_now(),
             running,
             // (renameat2(RENAME_NOREPLACE) is called directly: no helper program is needed)
@@ -357,10 +403,11 @@ impl OpsCtx for CoreOps {
     fn system_summary(&self, placeholders: bool) -> Value {
         let (platform, arch) = crate::ops::build::platform_arch();
         let build = crate::ops::build::read_build_info(&self.state.config.app_root);
+        let conv = self.converter();
         json!({
             "made": crate::ops::js::iso(crate::ops::store::now_ms()), "version": build, "node": null, "platform": format!("{platform} {arch}"),
             "supervised": self.supervised(), "tlsMode": self.tls_mode(), "trustProxy": self.state.config.trust_proxy, "timezone": self.state.config.tz,
-            "gpus": self.detect_gpus(), "converter": { "ready": self.converter().ready },
+            "gpus": self.detect_gpus(), "converter": conv.with_failure(json!({ "ready": conv.ready })),
             "vehicles": self.vehicles().iter().enumerate().map(|(i, v)| {
                 let st = v.status.clone().unwrap_or_default();
                 json!({ "vehicle": if placeholders { format!("<vehicle-{}>", i + 1) } else { v.name.clone() }, "type": v.source_type, "healthy": st.healthy, "writable": st.writable, "freeBytes": st.free_bytes, "totalBytes": st.total_bytes, "recordings": v.recordings, "policy": v.policy })

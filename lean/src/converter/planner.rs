@@ -453,10 +453,8 @@ pub fn build_encode_args(a: &EncodeArgs) -> Result<Vec<String>, String> {
         args.extend(v(&["-bf", "0"]));
     }
     args.extend(["-tag:v".into(), (if a.codec == "h265" { "hvc1" } else { "av01" }).into()]);
-    args.extend(v(&["-fps_mode", "passthrough"]));
-    if reorder {
-        args.extend(v(&["-enc_time_base", "demux"]));
-    }
+    // Keep source presentation times for every encoder, including VFR clips.
+    args.extend(v(&["-fps_mode", "passthrough", "-enc_time_base", "demux"]));
     args.extend(v(&["-start_at_zero"]));
     if !reorder {
         args.extend(v(&["-avoid_negative_ts", "make_zero"]));
@@ -797,13 +795,16 @@ pub fn calculate_retry_bitrate(current: f64, actual: f64, target: f64, codec: &s
     Ok(bitrate_floor(codec).max(calc))
 }
 
+pub(super) fn size_retry_limit(encoder: &str) -> i64 {
+    if encoder == "libaom-av1" { 2 } else { 1 }
+}
+
 /// decideSizeRetry: (retry, bitrate)
 pub fn decide_size_retry(retry_count: i64, failure_reason: Option<&str>, codec: &str, encoder: &str, current: f64, actual: f64, target: f64) -> Result<(bool, Option<i64>), String> {
     if retry_count < 0 {
         return Err("retryCount must be a non-negative integer".into());
     }
-    let limit = if encoder == "libaom-av1" { 2 } else { 1 };
-    if failure_reason != Some("profile-size") || retry_count >= limit {
+    if failure_reason != Some("profile-size") || retry_count >= size_retry_limit(encoder) {
         return Ok((false, None));
     }
     Ok((true, Some(calculate_retry_bitrate(current, actual, target, codec)?)))
@@ -968,11 +969,15 @@ mod tests {
     /// buildEncodeArgs / decodeAccelArgs of the Node planner
     /// (src/main/converter/encoderPlanner.js, removed), frozen in
     /// tests/fixtures/node-reference/planner-args.json with the script that asked it.
+    /// Encode answers add the shared demux time-base rule to that frozen baseline.
     #[test]
     fn arguments_match_node() {
         let node: Vec<Value> = serde_json::from_value(crate::reference::json("planner-args.json")["answers"].clone()).unwrap();
         let encs = [("h265", vec!["libx265", "hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_vaapi", "hevc_videotoolbox"]), ("av1", vec!["libsvtav1", "libaom-av1", "av1_nvenc", "av1_qsv", "av1_amf", "av1_vaapi", "av1_videotoolbox"])];
         let dev = Device { node: Some("/dev/dri/renderD129".into()), index: Some(1), ..Default::default() };
+        // Node recorded these cases on four usable CPUs. Test the same
+        // inputs here. The default pool on this host is checked separately.
+        let recorded_pools = Some(4);
         let mut mine: Vec<Value> = vec![];
         for (codec, list) in &encs {
             for enc in list {
@@ -981,7 +986,7 @@ mod tests {
                         for hw in [false, true] {
                             for hold in [0, 5] {
                                 for preset in ["", "fast", "faster"] {
-                                    let r = build_encode_args(&EncodeArgs { codec, encoder: enc, bitrate: Some(1_234_567.5), quality: q, device: d, hw_frames: hw, hold_frames: hold, cpu_preset: Some(preset), vaapi_device: None, smallest: None, keep_order: false, x265_pools: None, drop_frames: &[] });
+                                    let r = build_encode_args(&EncodeArgs { codec, encoder: enc, bitrate: Some(1_234_567.5), quality: q, device: d, hw_frames: hw, hold_frames: hold, cpu_preset: Some(preset), vaapi_device: None, smallest: None, keep_order: false, x265_pools: recorded_pools, drop_frames: &[] });
                                     mine.push(r.map(|a| json!(a)).unwrap_or(json!("error")));
                                 }
                             }
@@ -1007,7 +1012,7 @@ mod tests {
                     for keep_order in [false, true] {
                         for hold in [0, 5] {
                             for preset in ["", "faster"] {
-                                let r = build_encode_args(&EncodeArgs { codec, encoder: enc, bitrate, quality: q, hold_frames: hold, cpu_preset: Some(preset), smallest: Some(Smallest { maxrate }), keep_order, ..Default::default() });
+                                let r = build_encode_args(&EncodeArgs { codec, encoder: enc, bitrate, quality: q, hold_frames: hold, cpu_preset: Some(preset), smallest: Some(Smallest { maxrate }), keep_order, x265_pools: recorded_pools, ..Default::default() });
                                 mine.push(r.map(|a| json!(a)).unwrap_or(json!("error")));
                             }
                         }

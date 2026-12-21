@@ -166,8 +166,8 @@ export async function upload(path, file, headers = {}, retried = false) {
 // ---------- the converter ----------
 export const clientId = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2)).slice(0, 64);
 export class ConverterError extends Error {
-  constructor(code, details) {
-    super(code);
+  constructor(code, details, message) {
+    super(message || code);
     this.code = code;
     this.details = details;
   }
@@ -178,7 +178,7 @@ const QUICK_CONV = /^(get|devices$|subscribeProgress$|unsubscribeProgress$)/;
 /** One converter call; resolves with its value or throws ConverterError. */
 export async function invoke(name, payload) {
   const out = await api(`/api/converter/invoke/${name}`, { method: 'POST', body: payload === undefined ? undefined : payload, headers: { 'X-Client-Id': clientId }, timeoutMs: QUICK_CONV.test(name) ? 30000 : 0 });
-  if (!out || out.ok !== true) throw new ConverterError(out?.error?.code || 'OPERATION_FAILED', out?.error?.details);
+  if (!out || out.ok !== true) throw new ConverterError(out?.error?.code || 'OPERATION_FAILED', out?.error?.details, out?.error?.message);
   return out.value;
 }
 

@@ -48,21 +48,22 @@ export const ERROR_WORDS = {
   CANCELLED: 'Cancelled.'
 };
 export const describe = (err) => {
+  if (err?.code === 'CONVERTER_FAILED') return `The Encoder couldn't start: ${err.message?.replace(/\.$/, '') || 'Check the server log for details'}. Fix the problem, then restart the container.`;
   if (err?.code === 'DEVICE_UNSUPPORTED' && err.details?.device) return `${err.details.device} can’t encode ${CODEC_WORD[err.details.codec] || err.details.codec}. Set it to Off or pick another format.`;
   return ERROR_WORDS[err?.code] || (err?.code || !err?.message ? errorWords(err?.code) : err.message);
 };
 
 /** Counts of a snapshot, whether its item list is complete or trimmed. */
 export function counts(s) {
-  const items = Array.isArray(s?.items) ? s.items : [];
-  const n = (state) => s?.itemStateCounts?.[state] ?? items.filter((i) => i.state === state).length;
-  const total = s?.itemCount ?? items.length;
-  const completed = n('completed');
-  const skipped = n('skipped');
-  const failed = n('failed');
-  const queued = n('queued');
-  const inFlight = s?.itemStateCounts?.active ?? items.filter((i) => i.state === 'processing').length;
-  return { total, completed, skipped, failed, queued, inFlight, done: completed + skipped + failed, failedItems: items.filter((i) => i.state === 'failed'), keptItems: items.filter((i) => i.state === 'completed' && i.offTarget) };
+  const items = (s?.items || []).filter(i => i.kind === 'video');
+  const byState = s?.videoStateCounts;
+  const n = state => byState ? byState[state === 'processing' ? 'active' : state] || 0 : items.filter(i => i.state === state).length;
+  const total = byState ? Object.values(byState).reduce((sum, count) => sum + count, 0) : items.length;
+  const completed = n('completed'), skipped = n('skipped'), failed = n('failed');
+  const done = completed + skipped + failed;
+  const noneConverted = (s?.counters?.files ?? completed) === 0 && (done === total || !ACTIVE.has(s?.state));
+  const fraction = total && !noneConverted ? done / total : 0;
+  return { total, completed, skipped, failed, queued:n('queued'), inFlight:n('processing'), done, fraction, failedItems: items.filter(i => i.state === 'failed'), keptItems: items.filter(i => i.state === 'completed' && i.offTarget) };
 }
 
 export function workingMs(s, at = Date.now()) {

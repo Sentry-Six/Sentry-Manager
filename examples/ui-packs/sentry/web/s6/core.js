@@ -219,10 +219,15 @@ export const act = (fn) => async (e) => {
 async function refused(out) {
   const code = out?.error?.code;
   const { errorWords } = await import('/web/clipFailure.js');
-  return Object.assign(new Error(errorWords(code)), { code });
+  return Object.assign(new Error(out?.error?.message || errorWords(code)), { code });
 }
 
 export const clientId = crypto.randomUUID();
+function converterValue(out) {
+  if (out?.ok) return out.value;
+  const { code, message } = out?.error || {};
+  throw Object.assign(new Error(message || code || 'Converter request failed'), { code });
+}
 export async function invoke(name, payload) {
   const out = await api('/api/converter/invoke/' + name, {
     method: 'POST',

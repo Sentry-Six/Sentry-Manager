@@ -709,7 +709,7 @@ fn zero_length_of(t: &Timeline) -> HashSet<usize> {
 /// Why a timeline with a zero-length sample before its last is not
 /// converted, for the source-invalid details (None: it has none, or they are
 /// all left out as dropped frames)
-fn zero_length_refusal(t: &Timeline) -> Option<Value> {
+pub(super) fn zero_length_refusal(t: &Timeline) -> Option<Value> {
     let n = t.samples.len();
     let zero = zero_length_of(t);
     let at: Vec<usize> = t.samples.iter().enumerate().filter(|(i, s)| s.duration_us == 0 && *i + 1 < n && !zero.contains(i)).map(|(i, _)| i).take(16).collect();
@@ -720,7 +720,7 @@ fn zero_length_refusal(t: &Timeline) -> Option<Value> {
 }
 
 fn same_timeline(a: &Timeline, b: &Timeline) -> bool {
-    if a.samples.len() != b.samples.len() || a.events.len() != b.events.len() || dropped_of(a) != dropped_of(b) || a.undecodable.zero_length != b.undecodable.zero_length {
+    if a.presentation != b.presentation || a.samples.len() != b.samples.len() || a.events.len() != b.events.len() || dropped_of(a) != dropped_of(b) || a.undecodable.zero_length != b.undecodable.zero_length {
         return false;
     }
     for (x, y) in a.samples.iter().zip(&b.samples) {
@@ -754,13 +754,17 @@ fn read_source_authority(o: &VerifyOptions, sb: Option<u64>, ob: Option<u64>) ->
 
 /// The original's timeline and timing, and the timing its encode must have.
 fn source_authority(bytes: &[u8], cached_timeline: Option<&Timeline>, sb: Option<u64>, ob: Option<u64>) -> Result<SourceAuthority, Verdict> {
-    let invalid = || failure(R::SOURCE_INVALID, sb, ob, json!({ "kind": "h264-container" }));
-    let timeline = extract(bytes).map_err(|_| invalid())?;
+    let invalid = || failure(R::SOURCE_INVALID, sb, ob, json!({ "kind": "sample-timing" }));
+    let timeline = extract(bytes).map_err(|e| failure(R::SOURCE_INVALID, sb, ob,
+        json!({"kind":if e.code == "INVALID_H264" {"h264-nal"} else {"h264-container"}, "code":e.code, "check":e.message, "sample":e.path})))?;
+    if let Some(s) = timeline.samples.iter().find(|s| s.duration_us < 0) {
+        return Err(failure(R::SOURCE_INVALID, sb, ob, json!({"kind":"nonpositive-sample-duration", "sampleIndex":s.sample_index, "durationUs":s.duration_us})));
+    }
     if let Some(why) = zero_length_refusal(&timeline) {
         return Err(failure(R::SOURCE_INVALID, sb, ob, json!({ "kind": "h264-container", "zeroLength": why })));
     }
     if !normalize_ok(&timeline) {
-        return Err(invalid());
+        return Err(failure(R::SOURCE_INVALID, sb, ob, json!({"kind":"timeline-metadata"})));
     }
     let lead_in_frames = timeline.lead_in.frames.unwrap_or(0);
     let mut timing = read_timing(bytes, &zero_length_of(&timeline)).ok_or_else(invalid)?;
@@ -775,7 +779,7 @@ fn source_authority(bytes: &[u8], cached_timeline: Option<&Timeline>, sb: Option
         ts.pop();
     }
     if ts != timing.samples {
-        return Err(invalid());
+        return Err(failure(R::SOURCE_INVALID, sb, ob, json!({"kind":"timeline-container-mismatch"})));
     }
     if let Some(cached) = cached_timeline {
         if !normalize_ok(cached) {
@@ -1096,7 +1100,10 @@ fn verify_owned_snapshot(o: &VerifyOptions, profile_id: &str, sb: u64, ob: u64, 
         );
     }
     let vfr = prove_vfr(&probe, &out);
-    let tol_frames = if vfr.is_some() { 1 } else { 0 };
+    // A guessed nominal rate is not evidence that a short sample may be
+    // rounded away. These clips need every frame and every tiny interval.
+    let tiny_samples = st.min_us < 1_000;
+    let tol_frames = if vfr.is_some() && !tiny_samples { 1 } else { 0 };
     let frame_delta = (src.expected.len() as i64 - n as i64).abs();
     let undecodable = |m: &mut Map<String, Value>| {
         if src.undecodable_frames > 0 {
@@ -1122,7 +1129,7 @@ fn verify_owned_snapshot(o: &VerifyOptions, profile_id: &str, sb: u64, ob: u64, 
         }
         return failure(R::FRAME_COUNT_MISMATCH, s, b, Value::Object(m));
     }
-    if src.lead_in_frames > 0 || src.undecodable_frames > 0 {
+    if src.lead_in_frames > 0 || src.undecodable_frames > 0 || tiny_samples {
         if let Some(Value::Object(mm)) = frame_timing_mismatch(&src.expected, &out.samples) {
             let mut m = Map::new();
             m.insert("kind".into(), json!("source-output-frame-timing"));
@@ -1227,12 +1234,9 @@ fn verify_owned_snapshot(o: &VerifyOptions, profile_id: &str, sb: u64, ob: u64, 
     Verdict { ok: true, reason: None, retryable: false, source_bytes: s, output_bytes: b, details: Value::Object(d), publication_artifact: None }
 }
 
-fn cleanup_failure(registry: &Registry, snap: &mut Snapshot, v: Verdict) -> Verdict {
+fn cleanup_failure(snap: &mut Snapshot, v: Verdict) -> Verdict {
     match snap.cleanup() {
-        Ok(()) => {
-            registry.forget(&snap.token);
-            v
-        }
+        Ok(()) => v,
         Err(_) => failure(R::SNAPSHOT_CLEANUP_FAILED, v.source_bytes, v.output_bytes, json!({ "kind": "cleanup-failed", "priorReason": v.reason })),
     }
 }
@@ -1283,23 +1287,30 @@ pub fn verify_candidate(o: &VerifyOptions) -> Verdict {
     // normalizeSnapshotContract: never the candidate's or the original's own path
     let same = |a: &Path, c: &Path| super::owned::resolve(a) == super::owned::resolve(c);
     if same(&snap.path, &o.candidate) || same(&snap.path, &o.source) || snap.size != ob || snap.sha256 != sha {
-        return cleanup_failure(o.registry, &mut snap, failure(R::SNAPSHOT_FAILED, s, b, json!({ "kind": "invalid-contract" })));
+        return cleanup_failure(&mut snap, failure(R::SNAPSHOT_FAILED, s, b, json!({ "kind": "invalid-contract" })));
     }
     let v = verify_owned_snapshot(o, &profile_id, sb, ob, &sha, &snap);
     if !v.ok {
-        return cleanup_failure(o.registry, &mut snap, v);
+        return cleanup_failure(&mut snap, v);
     }
     if !o.trusted_snapshot && read_exact_snapshot(&snap, ob, &sha, false).is_none() {
-        return cleanup_failure(o.registry, &mut snap, failure(R::SNAPSHOT_FAILED, s, b, json!({ "kind": "integrity-failed" })));
+        return cleanup_failure(&mut snap, failure(R::SNAPSHOT_FAILED, s, b, json!({ "kind": "integrity-failed" })));
     }
     if snap.transfer().is_err() {
-        return cleanup_failure(o.registry, &mut snap, failure(R::SNAPSHOT_TRANSFER_FAILED, s, b, json!({ "kind": "transfer-failed" })));
+        return cleanup_failure(&mut snap, failure(R::SNAPSHOT_TRANSFER_FAILED, s, b, json!({ "kind": "transfer-failed" })));
     }
     Verdict {
         publication_artifact: Some(Artifact { path: snap.path.to_string_lossy().into_owned(), token: snap.token.clone(), sha256: sha, size: ob }),
         ..v
     }
 }
+
+#[cfg(test)]
+#[path = "source_checks_tests.rs"]
+pub(super) mod source_checks_tests;
+#[cfg(test)]
+#[path = "frame_num_tests.rs"]
+mod frame_num_tests;
 
 #[cfg(test)]
 mod tests {

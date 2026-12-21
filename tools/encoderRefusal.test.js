@@ -1,4 +1,5 @@
 'use strict';
+require('./checks/webImports');
 
 // The Encoder page's failed clips: an unsafe-owned-path refusal shows why, in
 // plain words, with the check's own words under them.
@@ -121,9 +122,59 @@ test('the clips tables of the other interfaces show a failed clip\'s reason', ()
   const fs = require('node:fs');
   for (const page of ['flux/web/flux', 'horizon/web/hz', 'aurora/web/aurora', 'daylight/web/dl']) {
     const src = fs.readFileSync(path.join(__dirname, `../examples/ui-packs/${page}/pages/encoder.js`), 'utf8');
-    assert.match(src, /import \{ clipFailureWhy \} from '\/web\/clipFailure\.js';/, page);
-    assert.match(src, /clipFailureWhy\(i\.failure\)/, page);
+    assert.match(src, /import \{ clipFailureWhy, (?:UNFINISHED_FILE, )?withKeptOriginals \} from '\/web\/clipFailure\.js';/, page);
+    assert.match(src, /snap = withKeptOriginals\(s\)/, page);
+    assert.match(src, /resultCode [!=]== 'source-unfinished-file'/, page);
+    assert.match(src, /clipFailureWhy\(i\)/, page);
   }
+});
+
+test('Expert shows unfinished files with kept clips and only retries other failures', async () => {
+  const { createFootageConverterController, refusalWhy } = await load();
+  const { clipFailureWhy, withKeptOriginals, UNFINISHED_FILE } = await loadShared();
+  const { KEPT_REASONS } = await import('../examples/ui-packs/sentry/web/s6/encoderModel.js');
+  assert.equal(UNFINISHED_FILE, KEPT_REASONS['source-unfinished-file']);
+  const code = 'video-inspection-failed';
+  const old = {kind:'video', state:'failed', relativePath:'old.mp4', resultCode:code, failure:{code, retryable:false}};
+  const cut = {kind:'video', state:'skipped', relativePath:'cut.mp4', resultCode:'source-unfinished-file'};
+  const io = {...old, relativePath:'share.mp4', failure:{code, retryable:true}};
+  for (const explain of [refusalWhy, clipFailureWhy]) {
+    assert.deepEqual(explain(old.failure), {plain:UNFINISHED_FILE, detail:''});
+    assert.deepEqual(explain({code:cut.resultCode}), {plain:UNFINISHED_FILE, detail:''});
+    assert.deepEqual(explain(cut), {plain:UNFINISHED_FILE, detail:''});
+    assert.equal(explain({...old, attempts:1}), null);
+    assert.equal(explain({...old, resultCode:'cleanup-pending'}), null);
+    assert.equal(explain(io.failure), null);
+    assert.notEqual(explain({...old.failure, detail:'read error'})?.plain, UNFINISHED_FILE);
+  }
+  for (const mixed of [false, true]) {
+    const rows = [old, cut, ...(mixed ? [io] : [])];
+    const current = {id:'job', revision:1, state:'completed', items:rows, summary:{files:0}};
+    const elements = Object.fromEntries(['OffTargetRows', 'ErrorRows', 'CountSkipped', 'CountFailed', 'SummarySkipped',
+      'SummaryFailed', 'Retry'].map(k => ['#converter' + k, new EventTarget()]));
+    const root = {querySelector: k => elements[k], querySelectorAll: () => []};
+    const api = {getConverterCapabilities: async () => ({ok:true, value:{}}), getCurrentConverterJob: async () => ({ok:true, value:current})};
+    const ctl = createFootageConverterController({api, root, storage:null, autoPollMs:0});
+    try {
+      await ctl.init();
+      const text = elements['#converterOffTargetRows'].textContent;
+      assert.ok(text.includes(UNFINISHED_FILE) && text.includes('old.mp4') && text.includes('cut.mp4'));
+      assert.doesNotMatch(text, /source-unfinished-file|video-inspection-failed/);
+      assert.equal(elements['#converterRetry'].disabled, !mixed);
+      assert.equal(elements['#converterErrorRows'].hidden, !mixed);
+      for (const prefix of ['Count', 'Summary']) {
+        assert.equal(elements['#converter' + prefix + 'Skipped'].textContent, '2');
+        assert.equal(elements['#converter' + prefix + 'Failed'].textContent, mixed ? '1' : '0');
+      }
+      assert.equal(old.state, 'failed', 'the original snapshot stays intact');
+    } finally { ctl.destroy(); }
+  }
+  const paged = withKeptOriginals({items:[old], itemStateCounts:{failed:301}, videoStateCounts:{failed:301},
+    itemKeptCounts:{'source-unfinished-file':2}, itemFailureCounts:[{code, retryable:false, count:300}, {code, retryable:true, count:1}]});
+  assert.deepEqual(paged.itemStateCounts, {failed:1, skipped:300});
+  assert.deepEqual(paged.videoStateCounts, paged.itemStateCounts);
+  assert.equal(paged.itemKeptCounts['source-unfinished-file'], 302);
+  assert.equal(withKeptOriginals(paged), paged);
 });
 
 test('a converter request refused in the Sentry interface or in Horizon\'s top bar says why in words', () => {
@@ -131,12 +182,128 @@ test('a converter request refused in the Sentry interface or in Horizon\'s top b
   const pack = (f) => fs.readFileSync(path.join(__dirname, '../examples/ui-packs', f), 'utf8');
   const core = pack('sentry/web/s6/core.js');
   assert.equal(core.match(/throw await refused\(out\)/g)?.length, 2);
-  assert.match(core, /new Error\(errorWords\(code\)\), \{ code \}/);
+  assert.match(core, /new Error\(out\?\.error\?\.message \|\| errorWords\(code\)\), \{ code \}/);
   assert.match(pack('horizon/web/hz/main.js'), /toast\(errorWords\(r\.error\?\.code\), 'bad'\)/);
 });
 
 test('a cancel that failed for the connection or a sign-out never offers to set the job aside', async () => {
   const { cancelFailureOffersDiscard } = await load();
-  for (const code of ['NETWORK_ERROR', 'SIGNED_OUT', 'JOB_ACTIVE', 'SERVICE_SHUTDOWN', 'CANCELLED', 'CONVERTER_STARTING']) assert.equal(cancelFailureOffersDiscard(code), false, code);
+  for (const code of ['NETWORK_ERROR', 'SIGNED_OUT', 'JOB_ACTIVE', 'SERVICE_SHUTDOWN', 'CANCELLED', 'CONVERTER_STARTING', 'CONVERTER_FAILED']) assert.equal(cancelFailureOffersDiscard(code), false, code);
   for (const code of ['RECOVERY_REQUIRED', 'INVALID_MANIFEST', 'OWNED_CLEANUP_FAILED']) assert.equal(cancelFailureOffersDiscard(code), true, code);
+});
+
+const reason = 'Could not read the saved conversion pauses';
+const failed = { ok: false, error: { code: 'CONVERTER_FAILED', message: reason } };
+const starting = { ok: false, error: { code: 'CONVERTER_STARTING' } };
+const expected = `The Encoder couldn't start: ${reason}. Fix the problem, then restart the container.`;
+
+test('the Encoder keeps the server explanation visible and still distinguishes an in-progress start', async () => {
+  const { createFootageConverterController } = await load();
+  const root = { querySelector: () => null, querySelectorAll: () => [], getElementById: () => null };
+  for (const result of [starting, failed]) {
+    const notices = [];
+    const api = { getConverterAuto: async () => result, getConverterCapabilities: async () => result };
+    const controller = createFootageConverterController({ api, root, storage: null, autoPollMs: 0, notify: (...args) => notices.push(args) });
+    try {
+      await controller.init();
+      assert.equal(notices.length, 1);
+      if (result === starting) assert.match(notices[0][0], /still starting/);
+      else {
+        assert.equal(notices[0][0], expected);
+        assert.equal(notices[0][1].timeoutMs, 0);
+      }
+    } finally { controller.destroy(); }
+  }
+});
+
+test('vehicle settings keep the reason from the invoke response', async (t) => {
+  const vehicle = require('../web/vehicleEncoding.js');
+  t.mock.method(globalThis, 'fetch', async () => Response.json(failed));
+  await assert.rejects(vehicle.invoke('getAuto'), (err) => vehicle.errorText(err) === expected);
+  assert.match(vehicle.errorText(starting.error), /still starting/);
+});
+
+test('vehicle settings recheck a starting Encoder and stop at a permanent failure', async (t) => {
+  const { mount } = require('../web/vehicleEncoding.js');
+  const el = { ownerDocument: { getElementById: () => true }, addEventListener() {} };
+  const retries = [];
+  t.mock.method(globalThis, 'setTimeout', fn => retries.push(fn));
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ vehicles: [] }));
+  let error = starting.error;
+  const scope = { check() {}, invoke: async () => { throw error; } };
+  const view = mount(el, { scope });
+  await view.ready;
+  assert.match(el.innerHTML, /still starting/);
+  error = failed.error;
+  await retries.shift()();
+  assert.ok(el.innerHTML.includes(reason));
+  assert.equal(retries.length, 0);
+  view.destroy();
+});
+
+test('the saved settings line changes from starting to failed without reselecting the car', async (t) => {
+  const { encoderLine } = require('../web/vehicleEncoding.js');
+  const line = { isConnected: true };
+  const host = { ownerDocument: { getElementById: () => true }, querySelector: () => line };
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => Response.json(++calls === 1 ? starting : failed));
+  t.mock.method(globalThis, 'setTimeout', fn => queueMicrotask(fn));
+  await encoderLine(host, { folder: '/car' });
+  assert.equal(line.textContent, expected);
+  assert.equal(calls, 2);
+});
+
+test('each Encoder page shows the reason as text after startup fails', async (t) => {
+  // Resolve web-root imports as the browser would. Leave Daylight's router
+  // out of the test so importing its Encoder does not start the whole app.
+  const { readFileSync } = require('node:fs');
+  const root = pathToFileURL(path.resolve(__dirname, '..') + path.sep);
+  const alive = () => true;
+  globalThis.document = new EventTarget();
+  globalThis.window = globalThis;
+  t.after(() => { delete globalThis.document; delete globalThis.window; });
+  const delay = setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => ms === 3000 ? queueMicrotask(fn) : delay(fn, ms));
+  let reads;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url === '/api/auth/me') return Response.json({ role: 'admin' });
+    return Response.json(++reads === 1 ? starting : { ok: false, error: { ...failed.error, message: 'Cannot open <folder>.' } });
+  });
+  for (const folder of ['aurora/web/aurora', 'daylight/web/dl', 'sentry/web/s6', 'flux/web/flux', 'horizon/web/hz']) {
+    const base = new URL(`examples/ui-packs/${folder}/`, root);
+    const source = readFileSync(new URL('pages/encoder.js', base), 'utf8')
+      .replace("import { go } from '../app.js';", '')
+      .replaceAll("'/web/", `'${root.href}web/`).replaceAll("from '../", `from '${base.href}`);
+    const page = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+    const { invoke } = await import(new URL('core.js', base));
+    const view = { querySelector: () => ({}) };
+    const ctx = { alive, seq: alive, current: () => ({ id: 'car' }), scope: { invoke, alive }, body: view, view, query: new URLSearchParams() };
+    reads = 0;
+    if (folder.startsWith('aurora')) await page.default.mount(ctx);
+    else if (folder.startsWith('daylight')) await page.render(ctx);
+    else if (folder.startsWith('sentry')) await page.render(view, ctx);
+    else await page.default.mount(view, ctx);
+    assert.equal(reads, 2, folder);
+    assert.match(view.innerHTML, /role="alert".*Cannot open &lt;folder&gt;\. Fix the problem, then restart the container\./, folder);
+  }
+});
+
+test('a page opened during startup rechecks until it has an answer or the user leaves', async (t) => {
+  const { readAfterStartup } = await import('../web/converterStatus.js');
+  t.mock.method(globalThis, 'setTimeout', fn => queueMicrotask(fn));
+  for (const throws of [false, true]) {
+    let calls = 0, shown = 0;
+    const read = async () => {
+      const result = ++calls === 1 ? starting : failed;
+      if (throws) throw result.error;
+      return result;
+    };
+    const outcome = await readAfterStartup(read, () => true, () => shown++).catch(error => ({ error }));
+    assert.equal(outcome.error, failed.error);
+    assert.deepEqual([calls, shown], [2, 1]);
+    calls = 0;
+    let alive = true;
+    await readAfterStartup(read, () => alive, () => { alive = false; });
+    assert.equal(calls, 1);
+  }
 });

@@ -6,6 +6,25 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Try the Encoder on a few clips before you choose
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### New
+
+- In Sentry, the Encoder walks you through what to keep as recorded, how much to shrink the rest and when to run. Compare pictures and sizes from your own footage before you save. Expert still has the individual settings.
+- Keep the newest days as recorded. Check daily, weekly or monthly and catch up after the server was off. A speed test can help choose which devices to use.
+
+### Improved
+
+- The Encoder keeps working on folders it can write to. It groups the ones that need attention, shows how to fix them and checks again.
+
+### Fixed
+
+- Before replacing a clip, the Encoder checks what the share can do and which file is the original. An interrupted replacement can be picked up again, including on Unraid shares that span disks.
+- Clips the car did not finish, clips with missing pictures or a change of video settings and clips that would save no space can stay as recorded. Retry failed leaves those clips alone.
+- When the Encoder cannot start, the page gives the reason. A crash while encoding a clip can be told apart from pressing Cancel.
+
 ## Build 191: Logs that say why a conversion paused
 
 _December 20, 2026_

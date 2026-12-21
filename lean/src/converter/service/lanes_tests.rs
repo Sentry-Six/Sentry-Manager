@@ -134,6 +134,7 @@ pub struct FakeTools {
     pub timeline: Option<Timeline>,
 }
 impl Tools for FakeTools {
+    fn video_dimensions(&self,_s:&str,_c:&Arc<AtomicBool>)->Option<(u64,u64)> {Some((2896,1876))}
     fn inspect_video(&self, s: &str, _c: &Arc<AtomicBool>) -> CResult<Inspected> {
         // (a clip that cannot be read fails as ffprobe says it, without the share's error)
         let bytes = fs::read(s).map_err(|_| CError::code("VIDEO_INSPECTION_FAILED"))?;
@@ -198,6 +199,8 @@ if [ -e "$CTL/fail-if" ]; then
   case "$*" in *"$pat"*) code=1 ;; esac
 fi
 printf 'fps=100\nprogress=end\n'
+[ ! -e "$CTL/stderr" ] || cat "$CTL/stderr" >&2
+if [ -e "$CTL/oom-once" ]; then printf '[CUDA] CUDA_ERROR_OUT_OF_MEMORY\nError submitting packet to decoder\n' >&2; rm "$CTL/oom-once"; fi
 [ "$code" = 0 ] && printf 'encoded' > "$last"
 touch "$CTL/done/$$"
 exit $code
@@ -218,6 +221,7 @@ pub struct Harness {
 }
 
 pub struct HarnessOptions {
+    pub gpu_memory: Option<Arc<super::super::gpu_memory::Gate>>,
     pub clips: usize,
     pub devices: Vec<Value>,
     pub works: Works,
@@ -241,7 +245,7 @@ pub struct HarnessOptions {
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, away: Default::default(), free_space: None, clip_limit: None }
+        HarnessOptions { gpu_memory: None, clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, away: Default::default(), free_space: None, clip_limit: None }
     }
 }
 
@@ -294,6 +298,7 @@ impl Harness {
         }
         let (away, removed, clip_limit, gone) = (o.nodes_away.clone(), o.nodes_removed.clone(), o.clip_limit, o.away.clone());
         ro.tune = Some(Box::new(move |so| {
+            if let Some(gate) = o.gpu_memory { so.gpu_memory = gate; }
             if let Some(n) = nodes {
                 let n2 = n.clone();
                 so.set_node_slots = Some(Arc::new(move |id: &str, s: &Value| n2.set_slots(id, s)));
@@ -657,17 +662,20 @@ fn a_job_without_lanes_keeps_its_arguments_and_one_gpus_broken_decode_stays_its_
     let args = &h.spawned()[0].args;
     assert_eq!(&args[..10], &["-nostdin", "-hide_banner", "-loglevel", "error", "-n", "-hwaccel", "vaapi", "-hwaccel_device", "/dev/dri/renderD128", "-i"]);
     assert_eq!(&args[11..13], &["-c:v", "hevc_qsv"]);
-    assert!(h.resolved.lock().unwrap().is_empty(), "no device is looked up");
+    assert!(!h.resolved.lock().unwrap().is_empty(), "memory admission resolves the default GPU without changing encoder arguments");
+    assert!(h.resolved.lock().unwrap().iter().all(|id| *id == id_of(uhd())), "only the default GPU is resolved");
     drop(h);
     // NVIDIA as the default: zero-copy decode, no GPU index
     let works: Works = Arc::new(|e: &str, _a: &[String]| Some(e == "hevc_nvenc" || e.starts_with("lib")));
-    let h = Harness::new(HarnessOptions { clips: 1, hold: false, works, ..Default::default() });
+    let h = Harness::new(HarnessOptions { clips: 1, hold: false, works, devices: vec![t400(), cpu()], default_device: Some(Some(id_of(t400()))), ..Default::default() });
     let id = h.service().start(&h.config(json!({ "concurrency": 1 }))).unwrap();
     h.finish_job(&id);
     let args = &h.spawned()[0].args;
     assert_eq!(&args[..9], &["-nostdin", "-hide_banner", "-loglevel", "error", "-n", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
     assert_eq!(&args[11..13], &["-c:v", "hevc_nvenc"]);
     assert!(!args.iter().any(|a| a == "-gpu" || a == "-hwaccel_device"));
+    assert!(!h.resolved.lock().unwrap().is_empty());
+    assert!(h.resolved.lock().unwrap().iter().all(|id| *id == id_of(t400())), "memory admission resolves the default NVIDIA PCI device");
     drop(h);
     // decoding on the Arc fails; the UHD keeps decoding on its GPU
     let h = Harness::new(HarnessOptions { clips: 6, hold: false, ..Default::default() });
@@ -905,6 +913,170 @@ fn a_running_smallest_job_refuses_lanes() {
     let job = h.service().set_concurrency(&id, &json!(2)).unwrap();
     assert_eq!((&job["config"]["concurrency"], job["config"].get("lanes")), (&json!(2), None));
     assert_eq!(h.finish_job(&id)["state"], "completed");
+}
+
+
+#[test]
+fn readonly_folder_skips_before_encode_and_retries_after_permissions_change() {
+    use std::os::unix::fs::{PermissionsExt, MetadataExt};
+    assert_ne!(unsafe { libc::geteuid() }, 0, "run permission tests as an unprivileged user");
+    for replace in [true, false] {
+        let h = Harness::new(HarnessOptions {clips:2,hold:false,verify_ok:true,..Default::default()});
+        let folder = h.dir.path().join(if replace {"footage/RecentClips"} else {"out"});
+        let before = fs::metadata(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        let config = h.config(if replace {json!({"outputMode":"replace","destinationRoot":null,"replacementConfirmed":true})} else {json!({})});
+        let result = h.service().start(&config);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "all work or the destination root is locked: {result:?}");
+        let error=result.unwrap_err(); assert!(error.is("FOLDERS_NOT_WRITABLE"),"{error:?}");
+        assert!(error.detail.as_deref().unwrap().contains("uid/gid"));
+        assert_eq!(h.spawned().len(),0);
+        assert!(h.service().list().unwrap().is_empty(),"a blocked start is not a failed job");
+        let after = fs::metadata(&folder).unwrap();
+        assert_eq!((before.mtime(), before.mtime_nsec()), (after.mtime(),after.mtime_nsec()),"no probe files or mtime changes");
+        let retry=h.service().start(&config).unwrap();
+        let retried=h.finish_job(&retry);
+        assert_eq!(h.spawned().len(),2,"{retried}");
+        assert!(retried["items"].as_array().unwrap().iter().all(|i| i["state"]=="completed"),"{retried}");
+    }
+}
+
+#[test]
+fn folder_scope_midrun_lock_finishes_other_queued_work_before_pausing() {
+    midrun_folder_pause(true);
+    midrun_folder_pause(false);
+}
+fn midrun_folder_pause(replace:bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let h=Harness::new(HarnessOptions{clips:3,hold:true,verify_ok:true,..Default::default()});
+    let cfg=h.config(if replace {json!({"outputMode":"replace","destinationRoot":null,"replacementConfirmed":true})} else {json!({})});
+    let id=h.service().start(&cfg).unwrap();
+    assert!(until(||h.held().len()==1));
+    // The next queued clip now lives in a different folder that became locked.
+    let locked=h.dir.path().join("footage/SentryClips/new-upload");fs::create_dir_all(&locked).unwrap();
+    let rt=h.service().ensure_runtime(&id).unwrap();
+    assert!(until(||rt.manifest().items.len()==3));
+    let second=rt.manifest().items[1].value().clone();
+    let path=locked.join("2026-10-20_07-10-01-front.mp4");fs::rename(second["sourcePath"].as_str().unwrap(),&path).unwrap();
+    h.service().item_patch(&rt,second["id"].as_str().unwrap(),vec![("sourcePath",Some(json!(path))),("relativePath",Some(json!("SentryClips/new-upload/2026-10-20_07-10-01-front.mp4")))],vec![]).unwrap();
+    // Replacement needs write access. Separate output needs read and search access here.
+    let blocked_mode = if replace { 0o555 } else { 0o111 };
+    fs::set_permissions(&locked,fs::Permissions::from_mode(blocked_mode)).unwrap();
+    h.finish(&h.held()[0]);
+    assert!(until(|| h.spawned().len() == 2 && h.held().len() == 1), "the third clip must start while the second is locked");
+    let converting = h.service().get(&id).unwrap();
+    assert!(converting["permissionBlock"].is_null(), "{converting}");
+    assert_eq!(converting["folderWarning"]["readOnlyCount"], 1);
+    h.finish_all();
+    assert!(until(||h.service().get(&id).unwrap()["state"]=="paused"),"{:?}",h.service().get(&id));
+    let job=h.service().get(&id).unwrap();
+    assert_eq!(h.spawned().len(),2,"both writable clips finish");
+    assert_eq!(job["items"][0]["state"],"completed");
+    assert!(job["items"].as_array().unwrap().iter().all(|i|i["state"]!="failed"));
+    assert_eq!(job["permissionBlock"]["readOnlyCount"],1);
+    assert!(h.service().resume(&id).unwrap_err().is("FOLDERS_NOT_WRITABLE"));
+    fs::set_permissions(&locked,fs::Permissions::from_mode(0o755)).unwrap();
+    h.service().resume(&id).unwrap();let done=h.finish_job(&id);
+    assert!(done["items"].as_array().unwrap().iter().all(|i|i["state"]=="completed"),"{done}");
+    assert_eq!(h.spawned().len(),3,"completed clip must not run twice");
+}
+
+#[test]
+fn folder_scope_lock_during_encode_protects_publication_and_resumes_expert_work() {
+    use std::os::unix::fs::PermissionsExt;
+    for lock_source in [true, false] {
+        let h = Harness::new(HarnessOptions { clips: 1, hold: true, verify_ok: true, ..Default::default() });
+        let config = h.config(json!({}));
+        let id = h.service().start(&config).unwrap();
+        assert!(until(|| h.held().len() == 1));
+        let root = h.dir.path().join("footage/RecentClips");
+        let source = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        let original = fs::read(&source).unwrap();
+        // In copy mode both the source and the nearest existing destination parent matter.
+        let (locked, mode) = if lock_source { (root, 0o111) } else { (h.dir.path().join("out"), 0o555) };
+        fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+        h.finish_all();
+        assert!(until(|| h.service().get(&id).unwrap()["state"] == "paused"), "{:?}", h.service().get(&id));
+        let paused = h.service().get(&id).unwrap();
+        assert_eq!(paused["items"][0]["resultCode"], "folder-not-writable");
+        assert_eq!(fs::read(source).unwrap(), original);
+        assert_eq!(fs::read_dir(h.dir.path().join("out")).unwrap().count(), 0);
+        assert!(paused["items"][0]["ownedPaths"].as_object().is_none_or(|v| v.is_empty()));
+        fs::set_permissions(locked, fs::Permissions::from_mode(0o755)).unwrap();
+        h.conv.auto.tick();
+        assert!(until(|| h.spawned().len() == 2), "the folder repair must wake the Expert job");
+        assert_eq!(h.finish_job(&id)["items"][0]["resultCode"], "converted");
+    }
+}
+
+#[test]
+fn folder_scope_repair_cleans_prepared_share_file_before_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    for replace in [false, true] {
+        let h = Harness::new(HarnessOptions { clips: 1, hold: true, verify_ok: true, ..Default::default() });
+        let config = h.config(if replace { json!({"outputMode":"replace","destinationRoot":null,"replacementConfirmed":true}) } else { json!({}) });
+        let id = h.service().start(&config).unwrap();
+        assert!(until(|| h.held().len() == 1));
+        let rt = h.service().ensure_runtime(&id).unwrap();
+        // Hold the real commit slot until prepare has durably recorded a proved copy.
+        rt.lock().commit_holder = Some("busy-slot".into());
+        h.finish_all();
+        let key = if replace { "replacementCandidate" } else { "destinationPartial" };
+        let prepared = until(|| rt.manifest().items[0].value()["ownedArtifacts"][key]["state"] == "owned");
+        let original = h.dir.path().join("footage/RecentClips").join(clip_name(0));
+        let output = if replace { original.clone() } else { h.dir.path().join("out/RecentClips").join(clip_name(0)) };
+        let folder = output.parent().unwrap();
+        if prepared { fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap(); }
+        rt.lock().commit_holder = None;
+        rt.cv.notify_all();
+        assert!(prepared);
+        let job = h.service().when_idle(&id).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(job["state"], "paused", "{job}");
+        assert_eq!(job["items"][0]["resultCode"], "folder-not-writable");
+        assert_eq!(job["counters"]["files"], 0);
+        assert_eq!(fs::read(&original).unwrap(), vec![0; 4000]);
+        if !replace { assert!(!output.exists()); }
+        let held = rt.manifest().items[0].value()["ownedPaths"][key].as_str().unwrap().to_owned();
+        assert!(Path::new(&held).exists(), "the read-only folder still owns its unpublished copy");
+        h.conv.auto.tick();
+        let done = h.finish_job(&id);
+        assert_eq!(done["items"][0]["resultCode"], "converted", "{done}");
+        assert_eq!(done["counters"]["files"], 1);
+        assert!(!Path::new(&held).exists());
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+        assert_eq!(fs::read(output).unwrap(), b"encoded");
+    }
+}
+
+#[test]
+fn folder_scope_repairs_during_successive_encodes_run_without_a_permission_pause() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new(HarnessOptions { clips: 3, verify_ok: true, ..Default::default() });
+    let group = h.dir.path().join("footage/RecentClips");
+    let mut locked = vec![];
+    for i in 0..2 {
+        let folder = group.join(format!("locked-{i}"));
+        fs::create_dir(&folder).unwrap();
+        fs::rename(group.join(clip_name(i)), folder.join(clip_name(i))).unwrap();
+        // The scanner can see both sources, while the separate destinations need repair.
+        let destination = h.dir.path().join("out/RecentClips").join(format!("locked-{i}"));
+        fs::create_dir_all(&destination).unwrap();
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o555)).unwrap();
+        locked.push(destination);
+    }
+    let id = h.service().start(&h.config(json!({}))).unwrap();
+    let rt = h.service().ensure_runtime(&id).unwrap();
+    assert!(until(|| h.held().len() == 1 && rt.manifest().items.iter().filter(|i| i.str("resultCode").as_deref() == Some("folder-not-writable")).count() == 2));
+    for (i, folder) in locked.iter().enumerate() {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        h.finish(&h.held()[0]);
+        assert!(until(|| h.spawned().len() == i + 2 && h.held().len() == 1), "repaired clip {} did not run", i + 1);
+    }
+    let job = h.finish_job(&id);
+    assert_eq!(job["state"], "completed");
+    assert_eq!(job["counters"]["files"], 3);
 }
 
 /// A clip found while the scan goes on past clips it does not take (known or held back) is

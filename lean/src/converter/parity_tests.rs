@@ -388,6 +388,34 @@ fn automatic_conversion_decides_as_node_decides() {
         told += usize::from(without_blocked(s));
     }
     assert!(told > 0, "the scenario is blocked somewhere");
+    // Speed-test provenance is additive and absent from the frozen Node model.
+    // Keep comparing every existing field, service call and persisted file.
+    for step in mine["steps"].as_array_mut().unwrap() {
+        for key in ["state", "value"] {
+            if let Some(status) = step[key].get_mut("status").and_then(Value::as_object_mut) {
+                status.shift_remove("speedTests");
+            }
+        }
+    }
+    // A folder taken out of automatic conversion now pauses its running automatic job
+    // (Node left it working on clips the setup no longer asked for): that pause is the one
+    // service call the frozen model lacks. Assert it happened, then compare the rest.
+    let mut removal_pauses = 0;
+    for (step, theirs_step) in mine["steps"].as_array_mut().unwrap().iter_mut().zip(theirs["steps"].as_array().unwrap()) {
+        if theirs_step["op"] != "configure" {
+            continue;
+        }
+        let expected = theirs_step["calls"].as_array().cloned().unwrap_or_default();
+        if let Some(calls) = step.get_mut("calls").and_then(Value::as_array_mut) {
+            let before = calls.len();
+            calls.retain(|c| c.get(0) != Some(&json!("pause")) || expected.contains(c));
+            removal_pauses += before - calls.len();
+        }
+    }
+    assert!(removal_pauses > 0, "removing an automatic folder pauses its running job");
+    let metadata = mine["files"].as_object_mut().unwrap().shift_remove("speed-tests.json").unwrap();
+    let metadata: Value = serde_json::from_str(metadata.as_str().unwrap()).unwrap();
+    assert!(metadata.as_object().unwrap().values().all(|v| v["settingsSource"] == "user"), "legacy manual choices stay user-owned");
     for (i, (a, b)) in mine["steps"].as_array().unwrap().iter().zip(theirs["steps"].as_array().unwrap()).enumerate() {
         if let Some(e) = diff(a, b, &format!("step {i} ({})", b["op"])) {
             panic!("{e}");
@@ -398,6 +426,19 @@ fn automatic_conversion_decides_as_node_decides() {
         if name.starts_with("index-") {
             *text = json!(text.as_str().unwrap().replacen("\"refusals\":2,", "", 1).replacen(",\"copies\":1", "", 1));
         }
+}
+
+    // The converter revision intentionally advances so old give-ups retry.
+    // Assert the current revision, then compare every other persisted field.
+    for (name,raw) in mine["files"].as_object_mut().unwrap() {
+        if !name.starts_with("index-") {continue;}
+        let mut index:Value=serde_json::from_str(raw.as_str().unwrap()).unwrap();
+        let reference:Value=serde_json::from_str(theirs["files"][name].as_str().unwrap()).unwrap();
+        for (rel,record) in index["gaveUp"].as_object_mut().unwrap() {
+            assert_eq!(record[2],super::auto_convert::CONVERTER_REVISION);
+            record[2]=reference["gaveUp"][rel][2].clone();
+        }
+        *raw=json!(index.to_string());
     }
     assert_eq!(mine["files"], theirs["files"], "the files written");
     assert!(theirs["steps"].as_array().unwrap().iter().any(|s| s["calls"].as_array().unwrap().iter().any(|c| c[0] == "setLanes")), "the scenario reaches the lanes");

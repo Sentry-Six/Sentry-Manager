@@ -146,8 +146,8 @@ impl Discovery {
                 Some("0x1002") => "amd",
                 _ => continue,
             };
-            let driver = std::fs::read_link(sys.join("driver")).ok().and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()));
-            if driver.as_deref() == Some("nvidia") {
+            let driver = crate::ops::gpu::drm_driver(&sys);
+            if driver.as_deref() == Some("nvidia") || crate::ops::gpu::display_only_driver(driver.as_deref()) {
                 continue;
             }
             if out.iter().any(|d| d["pci"] == pci.as_str()) {

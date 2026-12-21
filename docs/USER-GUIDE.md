@@ -143,10 +143,10 @@ another way, then:
 3. Follow [Linux or most NAS](#linux-or-most-nas) from the `curl` line on.
 
 Unraid notes:
-- For footage on the Unraid box itself, mount it from `/mnt/disk1/...` or
-  `/mnt/cache/...`, **not** `/mnt/user/...`. On the pooled `/mnt/user` the
-  app may not be able to replace originals with converted copies: such a
-  clip fails and its original is kept.
+- Footage can be mounted from an Unraid user share (`/mnt/user/...`), a disk,
+  or a cache pool. For in-place shrinking on a user share, the Encoder tests
+  the file operations it needs on that storage. If the check fails, open
+  Expert and choose a separate output folder.
 
 ### TrueNAS SCALE
 

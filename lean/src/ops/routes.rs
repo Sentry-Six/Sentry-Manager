@@ -392,7 +392,7 @@ impl Ops {
         let uid = unsafe { libc::getuid() };
         json!({
             "version": self.build_info,
-            "converter": if conv.ready { json!({ "ready": true, "capabilities": conv.capabilities }) } else { json!({ "ready": false, "error": conv.error }) },
+            "converter": if conv.ready { json!({ "ready": true, "capabilities": conv.capabilities }) } else { conv.with_failure(json!({ "ready": false, "error": conv.error })) },
             "nativeHelper": conv.native_helper,
             "gpu": ctx.detect_gpus(),
             "dataFree": super::sys::disk_space(&ctx.data_dir()).map(|s| num(s.free)),

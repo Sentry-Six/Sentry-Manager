@@ -10,11 +10,13 @@
 //! the server and are left out; nothing here is weaker than what the server
 //! does today.
 
+mod access;
 mod ops;
 mod recover;
 
 use super::jobstore::states::{ArtifactState, ReplacementPhase};
 use super::owned::{self, errno_code, Expected};
+use super::mount_place::ReplacementFs;
 use super::snapshot::{Artifact, Registry, Validate};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +34,6 @@ pub use ops::{Adopted, Prepared, Reserved, Staged};
 pub use recover::{Cleaned, Recovered};
 
 pub const OWNED_PATH_FIELDS: [&str; 6] = ["stagedSource", "encodedCandidate", "publicationSnapshot", "destinationPartial", "replacementCandidate", "replacementBackup"];
-const DIRECTORY_SYNC_UNSUPPORTED: [&str; 6] = ["EISDIR", "EINVAL", "EPERM", "EACCES", "ENOSYS", "ENOTSUP"];
 
 pub fn message_of(code: &str) -> &'static str {
     match code {
@@ -41,6 +43,7 @@ pub fn message_of(code: &str) -> &'static str {
         "STAGING_FAILED" => "The source file could not be staged.",
         "CANCELLED" => "The file transaction was cancelled.",
         "INVALID_PUBLICATION_ARTIFACT" => "The verified publication artifact is invalid.",
+        "FOOTAGE_DRIVE_FULL" => "The footage drive is full. The original was kept.",
         "PUBLICATION_ARTIFACT_CHANGED" => "The verified publication artifact changed before publication.",
         "PUBLICATION_ARTIFACT_CONSUMED" => "The verified publication artifact was already consumed.",
         "PUBLICATION_CLEANUP_FAILED" => "The verified publication artifact could not be cleaned up.",
@@ -52,10 +55,16 @@ pub fn message_of(code: &str) -> &'static str {
         "SOURCE_OUTSIDE_ROOT" => "The replacement source is outside the selected source root.",
         "SOURCE_CHANGED" => "The original changed after input capture. Retain it and restart with a stable source.",
         "SOURCE_AUTHORITY_REQUIRED" => "The original input version is unknown. Preserve recovery files and restart safely.",
+        "REPLACEMENT_STORAGE_UNSAFE" => "This storage cannot safely replace originals. Choose a separate folder for shrunk clips.",
+        "CLIP_IN_USE" => "Another program may be using this clip. It will be tried again later.",
         "REPLACEMENT_COLLISION" => "An unrelated replacement artifact already exists.",
         "REPLACEMENT_FAILED" => "The original file could not be replaced safely.",
         READ_ONLY => "The original's folder is read-only for this server, so its converted copy could not be saved beside it.",
         "CHECKSUM_RECORD_FAILED" => "The original's checksum could not be recorded on the share before replacing it; the original was kept.",
+        "JOURNAL_SPACE_LOW" => "The app's data folder is almost full. Free up space and resume shrinking.",
+        "JOURNAL_SYNC_FAILED" => "The app could not safely save changes to its data folder. The original was kept.",
+        "REPLACEMENT_OWNERSHIP" => "This storage can't replace originals it doesn't own. Use a separate folder or fix the original's ownership on the host.",
+        "SOURCE_ACCESS_CHANGED" => "The app could not preserve who can access this clip. It was kept as recorded.",
         "INSUFFICIENT_REPLACEMENT_SPACE" => "There is not enough free space beside the original for its verified replacement.",
         "REPLACEMENT_SPACE_UNAVAILABLE" => "Free space on the original volume could not be checked safely.",
         "FINAL_VALIDATION_FAILED" => "The replaced file did not pass final validation.",
@@ -90,6 +99,8 @@ pub struct TxError {
     pub cleanup_pending: Option<Vec<String>>,
     pub valid_final: Option<Box<Saved>>,
     pub rolled_back: Option<(Paths, Artifacts)>,
+    /// The guarded unlink completed; only its subsequent directory sync failed.
+    unlink_completed: bool,
     /// UNSAFE_OWNED_PATH and SOURCE_CHANGED only: which check refused and
     /// the values that did not match ("check: field observed != recorded;
     /// ..."). No file contents, no secrets; the code and message stay as
@@ -99,7 +110,7 @@ pub struct TxError {
 
 impl TxError {
     pub fn new(code: &str) -> TxError {
-        TxError { code: code.into(), tx: true, message: message_of(code).into(), cleanup_pending: None, valid_final: None, rolled_back: None, detail: None }
+        TxError { code: code.into(), tx: true, message: message_of(code).into(), cleanup_pending: None, valid_final: None, rolled_back: None, unlink_completed: false, detail: None }
     }
 }
 
@@ -237,7 +248,7 @@ fn regular_single_diffs(st: &fs::Metadata) -> Vec<String> {
 
 impl From<io::Error> for TxError {
     fn from(e: io::Error) -> TxError {
-        TxError { code: owned::code_of(&e).into(), tx: false, message: e.to_string(), cleanup_pending: None, valid_final: None, rolled_back: None, detail: None }
+        TxError { code: owned::code_of(&e).into(), tx: false, message: e.to_string(), cleanup_pending: None, valid_final: None, rolled_back: None, unlink_completed: false, detail: None }
     }
 }
 
@@ -413,6 +424,9 @@ pub struct Options {
 }
 
 pub struct Tx {
+    read_mounts: fn() -> Option<super::mount_place::Table>,
+    checked_mounts: super::replacement_storage::CheckedMounts,
+    pub(super) journal_root: Option<PathBuf>,
     temp_root: PathBuf,
     chunk_size: usize,
     max_leases: usize,
@@ -428,6 +442,98 @@ pub struct Tx {
     /// whose job was discarded meanwhile.
     in_hand: Mutex<std::collections::HashMap<PathBuf, (std::thread::ThreadId, usize)>>,
     in_hand_cv: std::sync::Condvar,
+}
+
+/// Between a filesystem mutation and its journal record, keep proof in
+/// the publication's private directory. A backup name alone cannot prove
+/// the converter created a link, or that it removed its last one.
+struct BackupReceipt {
+    folder: File,
+    binding: [u8; 32],
+}
+
+struct RemovalGuard<'a> {
+    path: &'a str,
+    expected: &'a Expected,
+    quick: bool,
+    receipt: Option<&'a BackupReceipt>,
+}
+
+impl<'a> RemovalGuard<'a> {
+    fn kept(path: &'a str, expected: &'a Expected, quick: bool) -> Self {
+        Self { path, expected, quick, receipt: None }
+    }
+}
+
+impl BackupReceipt {
+    fn record_link(a: &Artifact, backup: &str, nonce: &str, e: &Expected) {
+        if let Some(receipt) = Self::linked(a, backup, nonce, e) { receipt.record(); }
+    }
+
+    fn record_displaced(a: &Artifact, backup: &str, nonce: &str, original: &Expected, withdrawn: Option<&File>) {
+        use owned::fuse_links::{displaced_raw_name, HiddenHistory, Observation};
+        if let Some((name, mtime)) = displaced_raw_name(Path::new(backup), original, withdrawn) {
+            if let Some(receipt) = Self::open(a, backup, nonce, original, None) { receipt.remember(&name, Observation::Displaced(mtime.as_deref())); }
+        }
+    }
+
+    fn linked(a: &Artifact, backup: &str, nonce: &str, e: &Expected) -> Option<Self> {
+        owned::force_sync_attributes(Path::new(backup));
+        let st = fs::symlink_metadata(backup).ok()?;
+        if !is_regular(&st) || st.nlink() != 2 { return None; }
+        // Removing and re-creating this hard link changes ctime: an old
+        // receipt cannot authorize a new pair at the same two names.
+        Self::open(a, backup, nonce, e, Some(ctime_ns(&st)))
+    }
+
+    fn unlinked(a: &Artifact, b: &Meta) -> Option<Self> {
+        if b.state == ArtifactState::Intent { return None; }
+        Self::open(a, &b.path, &b.nonce, &b.expected(), None)
+    }
+
+    fn open(a: &Artifact, backup: &str, nonce: &str, e: &Expected, linked_ctime: Option<i128>) -> Option<Self> {
+        if nonce.is_empty() || !owned::valid_expected(e) { return None; }
+        let path = dirname(&a.path);
+        let folder = fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&path).ok()?;
+        let real = fs::read_link(format!("/proc/self/fd/{}", folder.as_raw_fd())).ok()?;
+        if !same_pathbuf(&real, &path) { return None; }
+        let identity = serde_json::to_vec(&(&a.token, &a.sha256, backup, nonce, &e.device, &e.inode, e.size, &e.sha256, linked_ctime)).ok()?;
+        Some(Self { folder, binding: Sha256::digest(identity).into() })
+    }
+
+    fn record(&self) {
+        self.record_at(c"user.sentry-six.backup-receipt");
+    }
+
+    fn record_at(&self, key: &std::ffi::CStr) {
+        // SAFETY: the directory descriptor and the fixed-size value are live.
+        if unsafe { libc::fsetxattr(self.folder.as_raw_fd(), key.as_ptr(),
+            self.binding.as_ptr().cast(), self.binding.len(), 0) } == 0 {
+            let _ = self.folder.sync_all();
+        }
+    }
+
+    fn matches(&self) -> bool {
+        self.matches_at(c"user.sentry-six.backup-receipt")
+    }
+
+    fn matches_at(&self, key: &std::ffi::CStr) -> bool {
+        let mut found = [0u8; 32];
+        // SAFETY: found has room for exactly the requested number of bytes.
+        let n = unsafe { libc::fgetxattr(self.folder.as_raw_fd(), key.as_ptr(),
+            found.as_mut_ptr().cast(), found.len()) };
+        n == found.len() as isize && found == self.binding
+    }
+}
+
+impl owned::fuse_links::HiddenHistory for BackupReceipt {
+    fn observed(&self, name: &std::ffi::OsStr, when: owned::fuse_links::Observation) -> bool {
+        when.key(name).is_ok_and(|key| self.matches_at(&key))
+    }
+
+    fn remember(&self, name: &std::ffi::OsStr, when: owned::fuse_links::Observation) {
+        if let Ok(key) = when.key(name) { self.record_at(&key); }
+    }
 }
 
 /// Paths held by `Tx::hold` / `Tx::try_hold`; let go when dropped.
@@ -572,17 +678,8 @@ fn fresh_lstat(p: &str) -> std::io::Result<fs::Metadata> {
     if st.nlink() <= 1 {
         return Ok(st);
     }
-    force_sync_attributes(p);
+    owned::force_sync_attributes(Path::new(p));
     fs::symlink_metadata(p)
-}
-
-fn force_sync_attributes(p: &str) {
-    let Ok(c) = std::ffi::CString::new(p) else { return };
-    let mut sx: libc::statx = unsafe { std::mem::zeroed() };
-    // (the answer is not used: the call refreshes the kernel's cached attributes)
-    unsafe {
-        libc::statx(libc::AT_FDCWD, c.as_ptr(), libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_FORCE_SYNC, libc::STATX_BASIC_STATS, &mut sx);
-    }
 }
 
 fn is_regular(m: &fs::Metadata) -> bool {
@@ -636,12 +733,16 @@ fn canonical_for_new(p: &str) -> R<String> {
     Ok(s(&real))
 }
 
-fn sync_directory(dir: &Path) -> R<()> {
-    match File::open(dir).and_then(|f| f.sync_all()) {
-        Ok(()) => Ok(()),
-        Err(e) if DIRECTORY_SYNC_UNSUPPORTED.contains(&errno_code(&e)) => Ok(()),
-        Err(e) => Err(e.into()),
+// Publishing a new, separate copy never withdraws the original.
+fn sync_publication(dir: &Path, separate_copy: bool) -> R<()> {
+    match super::replacement_storage::sync_parent(dir) {
+        Err(error) if separate_copy && matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS | libc::EISDIR)) => Ok(()),
+        result => result.map_err(TxError::from),
     }
+}
+
+fn sync_directory(dir: &Path) -> R<()> {
+    super::replacement_storage::sync_parent(dir).map_err(TxError::from)
 }
 
 fn dirname(p: &str) -> PathBuf {
@@ -689,7 +790,7 @@ fn matches_identity(m: Option<&Meta>, st: &fs::Metadata) -> bool {
 /// quickExpected: identity and time only, while the proven time is unchanged.
 fn quick_expected(m: &Meta, mtime: Option<&str>, st: Option<&fs::Metadata>) -> Option<Expected> {
     let t = mtime?;
-    if mtime_stamp(st).as_deref() != Some(t) {
+    if !st.is_some_and(|st| matches_stat(Some(m), st)) || mtime_stamp(st).as_deref() != Some(t) {
         return None;
     }
     let mut e = m.expected();
@@ -738,6 +839,12 @@ impl<'a> Snap<'a> {
     }
     pub fn pending(mut self, p: &'a [String]) -> Self {
         self.cleanup_pending = p;
+        self
+    }
+    pub fn method(mut self, method: &str, dispute: Option<&str>) -> Self {
+        let mut fields = json!({"replacementMethod": method});
+        if let Some(detail) = dispute { fields["replacementDispute"] = json!(detail); }
+        self.item_fields = Some(fields);
         self
     }
     pub fn clears(mut self, c: &'a [&'a str]) -> Self {
@@ -865,6 +972,7 @@ pub struct Copied {
 }
 
 pub struct CopyArgs<'a> {
+    pub access_from: Option<&'a File>,
     pub expected: Option<(u64, String, Option<(String, String)>)>,
     pub cancel: Option<&'a AtomicBool>,
     pub collision: &'a str,
@@ -892,10 +1000,13 @@ impl Tx {
             return Err(txe("INVALID_TRANSACTION_INPUT"));
         }
         Ok(Tx {
+            journal_root: None,
             temp_root: PathBuf::from(root),
             chunk_size: if o.chunk_size > 0 { o.chunk_size } else { 1024 * 1024 },
             max_leases: o.max_active_leases,
             registry,
+            read_mounts: super::mount_place::Table::read,
+            checked_mounts: Default::default(),
             before_replace_original: o.before_replace_original,
             replacement_free_space: o.replacement_free_space,
             owned_identities: Mutex::new(IndexMap::new()),
@@ -933,6 +1044,10 @@ impl Tx {
         let keys = hold_keys(paths);
         let mut m = self.in_hand.lock().unwrap_or_else(|p| p.into_inner());
         self.take_held(&mut m, &keys).then(|| Held { tx: self, keys })
+    }
+
+    pub(super) fn discard_unpublished(&self, artifact: &Artifact) {
+        super::snapshot::discard_artifact(&self.registry, artifact);
     }
 
     /// the converter's private temp folder
@@ -1028,7 +1143,7 @@ impl Tx {
             if !same_path(&canonical_existing(target)?, target) {
                 return Err(refuse(code, CHECK, target, "realpath differs from path (linked folder)"));
             }
-            let mut f = File::open(target)?;
+            let mut f = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(target)?;
             super::fs_hook::event("read-open", Path::new(target));
             let before = f.metadata()?;
             if !before.is_file() {
@@ -1039,6 +1154,12 @@ impl Tx {
             drop_cached_pages(&f);
             let (n, sha) = self.hash_open(&mut f, cancel)?;
             let after = f.metadata()?;
+            let named = exact_lstat(target)?;
+            if !same_identity(&link, &before) || !same_identity(&after, &named)
+                || ctime_ns(&before) != ctime_ns(&named) || mtime_ns(&before) != mtime_ns(&named)
+                || !same_path(&canonical_existing(target)?, target) {
+                return Err(refuse(code, CHECK, target, "file or path changed while read"));
+            }
             if !same_identity(&before, &after) || Some(n) != size || Some(before.size()) != size || Some(after.size()) != size || Some(sha.as_str()) != sha256 {
                 let want = size.map(|s| s.to_string()).unwrap_or_else(|| "none".into());
                 let mut d = Vec::new();
@@ -1068,13 +1189,27 @@ impl Tx {
         self.read_exact_file(target, Some(a.size), Some(&a.sha256), code, cancel)
     }
 
-    /// proveCopy: read back in full as the same file it was written as; its proven time.
-    fn prove_copy(&self, target: &str, a: &Artifact, written: &fs::Metadata, code: &str) -> R<Option<String>> {
-        let p = self.read_exact_artifact(target, a, code, None)?;
-        if !same_identity(written, &p.stat) {
-            return Err(txe(code));
+    /// A share can move a file to another disk between journal steps. Only
+    /// its exact, singly linked name and a stable full read of the intended
+    /// bytes authorize using the new identity. Never carry an old time proof.
+    fn prove_single_copy(&self, target: &str, size: u64, sha: &str, code: &str, cancel: Option<&AtomicBool>) -> R<Observed> {
+        let p = self.read_exact_file(target, Some(size), Some(sha), code, cancel)?;
+        if !single_link(&p.stat) {
+            return Err(refuse(code, "read-exact", target, format!("nlink {} != 1", p.stat.nlink())));
         }
-        Ok(proven_mtime(&p))
+        Ok(p)
+    }
+
+    fn expected_at(&self, target: &str, expected: &Expected, code: &str) -> R<Expected> {
+        let Some(st) = lstat_or_none(target)? else { return Ok(expected.clone()) };
+        if st.dev().to_string() == expected.device && st.ino().to_string() == expected.inode {
+            return Ok(expected.clone());
+        }
+        if !owned::valid_expected(expected) {
+            return Err(refuse(code, "read-exact", target, "invalid ownership record"));
+        }
+        let p = self.prove_single_copy(target, expected.size, &expected.sha256, code, None)?;
+        Ok(Expected { device: p.stat.dev().to_string(), inode: p.stat.ino().to_string(), mtime_ns: None, ..expected.clone() })
     }
 
     /// inspectExactFile: hash a plain file at its real path, unchanged while read.
@@ -1156,8 +1291,11 @@ impl Tx {
                 fs::OpenOptions::new().read(true).write(true).open(target)?
             } else {
                 let f = fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(target).map_err(|e| {
-                    // (the copy beside an original: its folder refuses it, which is no changed copy)
-                    if a.collision == "REPLACEMENT_COLLISION" && REFUSED.contains(&errno_code(&e)) { txe(READ_ONLY) } else { e.into() }
+                    if super::folder_access::denied(&e) {
+                        let mut failure=txe("FOLDER_NOT_WRITABLE");
+                        failure.detail=Some(format!("{}: {e}",super::folder_access::folder_detail(Path::new(target).parent().unwrap_or(Path::new(target)))));
+                        failure
+                    } else {e.into()}
                 })?;
                 super::fs_hook::event("open-new", Path::new(target));
                 f
@@ -1253,14 +1391,16 @@ impl Tx {
                     cb(Event::ChunkCommitted, size, &next_sha, &progress)?;
                 }
             }
+            if let Some(original) = a.access_from { access::copy(original, &tf)?; }
             tf.sync_all()?;
             let source_after = sf.metadata()?;
             let source_path_after = exact_lstat(source)?;
-            let target_after = tf.metadata()?;
+            let mut target_after = tf.metadata()?;
             let target_path = exact_lstat(target)?;
             let observed = hex(&h.finalize());
             let bad_expected = match &a.expected {
-                Some((esize, esha, id)) => *esize != size || *esha != observed || id.as_ref().is_some_and(|(d, i)| *d != source_after.dev().to_string() || *i != source_after.ino().to_string()),
+                Some((esize, esha, id)) => *esize != size || *esha != observed || id.as_ref().is_some_and(|(d, i)|
+                    (*d != source_after.dev().to_string() || *i != source_after.ino().to_string()) && !single_link(&source_after)),
                 None => false,
             };
             if !same_identity(&source_link, &source_before)
@@ -1272,15 +1412,18 @@ impl Tx {
                 || source_after.size() != size
                 || target_after.size() != size
                 || !same_identity(&target_before, &target_after)
-                || !same_identity(&target_after, &target_path)
                 || bad_expected
             {
                 return Err(txe(a.failure));
             }
+            if !same_identity(&target_after, &target_path) {
+                if contained(&self.temp_root, Path::new(target)) { return Err(txe(a.failure)); }
+                target_after = self.prove_single_copy(target, size, &observed, a.failure, a.cancel)?.stat;
+            }
             drop(tf);
             drop(sf);
             super::fs_hook::event("copied", Path::new(target));
-            sync_directory(&dirname(target))?;
+            sync_publication(&dirname(target), a.collision == "PARTIAL_COLLISION")?;
             Ok(Copied {
                 size,
                 expected_source: SourceAuthority { size, sha256: observed.clone(), device: source_after.dev().to_string(), inode: source_after.ino().to_string() },
@@ -1288,19 +1431,58 @@ impl Tx {
                 stat: target_after,
             })
         })();
-        r.map_err(|e| if !e.tx && e.code == "EEXIST" { txe(a.collision) } else if e.tx { e } else { txe(a.failure) })
+        r.map_err(|e| match (e.tx, e.code.as_str()) {
+            (true, _) => e,
+            (false, "EEXIST") => txe(a.collision),
+            (false, "ENOSPC") if !contained(&self.temp_root, Path::new(target)) => txe("FOOTAGE_DRIVE_FULL"),
+            _ => txe(a.failure),
+        })
+    }
+
+    fn publication_denial(target: &str, error: &io::Error) -> Option<TxError> {
+        let dir = Path::new(target).parent()?;
+        if !super::folder_access::denied(error) || !super::folder_access::writable(dir).is_err_and(|e| super::folder_access::denied(&e)) {
+            return None;
+        }
+        let mut failure = txe("FOLDER_NOT_WRITABLE");
+        failure.detail = Some(format!("{}: {error}", super::folder_access::folder_detail(dir)));
+        Some(failure)
+    }
+
+    // Folder permissions have their own wait. A refusal by the share to move
+    // or unlink an individual open file is transient. The worker may defer it
+    // only after the transaction has restored the original and cleared its journal.
+    fn replacement_denial(&self, target: &str, error: &io::Error) -> Option<TxError> {
+        Self::publication_denial(target, error).or_else(|| {
+            (matches!(error.raw_os_error(), Some(libc::EBUSY | libc::ETXTBSY | libc::EACCES | libc::ESTALE))
+                && self.replacement_mount(&dirname(target)) == ReplacementFs::NeedsCheck)
+                .then(|| txe("CLIP_IN_USE"))
+        })
     }
 
     /// promoteNoReplace(from, to, collisionCode, { expectedSource, removeSource, identityOnly })
     fn promote_no_replace(&self, from: &str, to: &str, collision: &str, expected: Option<&Expected>, remove_source: bool, identity_only: bool) -> R<(bool, bool)> {
+        self.promote_with_links(from, to, collision, expected, remove_source, identity_only, owned::MoveLinks::Strict)
+    }
+
+    fn promote_with_links(&self, from: &str, to: &str, collision: &str, expected: Option<&Expected>, remove_source: bool, identity_only: bool, links: owned::MoveLinks) -> R<(bool, bool)> {
         let r = (|| -> R<(bool, bool)> {
-            let mut e = expected.cloned();
+            let mut e = expected.map(|e| self.expected_at(from, e, "UNSAFE_OWNED_PATH")).transpose()?;
             if let Some(x) = e.as_mut() {
                 if !identity_only {
                     x.mtime_ns = None;
                 }
             }
-            let res = owned::promote(Path::new(from), Path::new(to), e.as_ref(), remove_source, identity_only)?;
+            let res = owned::promote_with_links(Path::new(from), Path::new(to), e.as_ref(), remove_source, identity_only, links)
+                .map_err(|error| {
+                    if owned::code_of(&error) == "REPLACEMENT_OWNERSHIP" { return txe("REPLACEMENT_OWNERSHIP"); }
+                    if collision == "REPLACEMENT_COLLISION" {
+                        if let Some(denied) = self.replacement_denial(to, &error) { return denied; }
+                    } else if collision != "ROLLBACK_FAILED" {
+                        if let Some(denied) = Self::publication_denial(to, &error) { return denied; }
+                    }
+                    TxError::from(error)
+                })?;
             if !res.atomic_no_replace {
                 return Err(txe("ATOMIC_PROMOTION_UNSUPPORTED"));
             }
@@ -1310,11 +1492,11 @@ impl Tx {
             if !remove_source && res.source_removed {
                 return Err(txe("ATOMIC_PROMOTION_UNSUPPORTED"));
             }
-            sync_directory(&dirname(to))?;
+            sync_publication(&dirname(to), collision == "DESTINATION_COLLISION")?;
             Ok((true, res.source_removed))
         })();
         r.map_err(|e| {
-            if !e.tx && ["EEXIST", "EACCES", "EPERM"].contains(&e.code.as_str()) {
+            if !e.tx && (e.code == "EEXIST" || (collision != "REPLACEMENT_COLLISION" && ["EACCES", "EPERM"].contains(&e.code.as_str()))) {
                 txe(collision)
             } else if e.tx {
                 e
@@ -1332,6 +1514,14 @@ impl Tx {
             return Err(txe("INVALID_PUBLICATION_ARTIFACT"));
         }
         Ok(())
+    }
+
+    fn promote_replacement_candidate(&self, candidate: &str, source: &str, e: &Expected, quick: bool) -> R<bool> {
+        if lstat_or_none(source)?.is_some() {
+            return Err(txe("REPLACEMENT_COLLISION"));
+        }
+        self.assert_regular_unaliased(candidate, "UNSAFE_OWNED_PATH")?;
+        self.promote_no_replace(candidate, source, "REPLACEMENT_COLLISION", Some(e), true, quick).map(|(_, removed)| removed)
     }
 
     /// validateReadable(target, metadata, verifyReadable, failureCode)
@@ -1420,6 +1610,9 @@ impl Tx {
         if !single_link(&st) {
             d.push(format!("nlink {} != 1{}", st.nlink(), other_names(source, &st)));
         }
+        if d.is_empty() && st.size() == e.size && (st.dev().to_string() != e.device || st.ino().to_string() != e.inode) {
+            return Ok(self.prove_single_copy(source, e.size, &e.sha256, "SOURCE_CHANGED", None)?.stat);
+        }
         if st.dev().to_string() != e.device {
             d.push(format!("dev {} != {}", st.dev(), e.device));
         }
@@ -1438,7 +1631,7 @@ impl Tx {
     fn assert_source_authority(&self, source: &str, e: &SourceAuthority, cancel: Option<&AtomicBool>) -> R<SourceAuthority> {
         validate_source_authority(Some(e))?;
         let o = self.capture_source(source, cancel)?;
-        if o != *e {
+        if o.size != e.size || o.sha256 != e.sha256 {
             let mut d = Vec::new();
             if o.device != e.device {
                 d.push(format!("dev {} != {}", o.device, e.device));
@@ -1454,11 +1647,12 @@ impl Tx {
             }
             return Err(source_changed("source-authority", d.join("; ")));
         }
-        Ok(o)
+        let st = self.assert_source_identity(source, &o)?;
+        Ok(SourceAuthority { device: st.dev().to_string(), inode: st.ino().to_string(), ..o })
     }
 
     /// removeExactOwned(target, metadata, { allowMissing, allowIdentityAlias, guard, mtimeNs })
-    fn remove_exact_owned(&self, target: &str, m: Option<&Meta>, allow_missing: bool, allow_identity_alias: bool, guard: Option<(&str, &Expected, bool)>, mtime: Option<&str>) -> R<bool> {
+    fn remove_exact_owned(&self, target: &str, m: Option<&Meta>, allow_missing: bool, allow_identity_alias: bool, guard: Option<RemovalGuard>, mtime: Option<&str>) -> R<bool> {
         let Some(st) = lstat_or_none(target)? else {
             if allow_missing {
                 self.forget_owned(target);
@@ -1467,7 +1661,12 @@ impl Tx {
             return Err(unsafe_path("remove-exact-owned", target, "lstat ENOENT (missing)"));
         };
         let Some(m) = m else { return Err(unsafe_path("remove-exact-owned", target, "no record")) };
-        if (!allow_identity_alias && m.path != target) || m.nonce.is_empty() || m.state == ArtifactState::Intent || !matches_stat(Some(m), &st) || (!single_link(&st) && m.state != ArtifactState::CleanupPending) {
+        let relocated = m.path == target && m.state != ArtifactState::Intent && !matches_identity(Some(m), &st)
+            && m.size == Some(st.size()) && is_regular(&st) && single_link(&st) && owned::valid_expected(&m.expected());
+        let guarded_backup = guard.is_some() && !allow_identity_alias;
+        let links_ok = single_link(&st) || (m.state == ArtifactState::CleanupPending && !guarded_backup)
+            || (guarded_backup && m.path == target && matches_stat(Some(m), &st) && owned::fuse_links::original_links(Path::new(target), &st, 1)?);
+        if (!allow_identity_alias && m.path != target) || m.nonce.is_empty() || m.state == ArtifactState::Intent || (!matches_stat(Some(m), &st) && !relocated) || !links_ok {
             let mut d = Vec::new();
             if !allow_identity_alias && m.path != target {
                 d.push("record path differs from target".to_string());
@@ -1478,7 +1677,7 @@ impl Tx {
             if !matches_stat(Some(m), &st) || m.state == ArtifactState::Intent {
                 d.extend(stat_diffs(Some(m), &st));
             }
-            if !single_link(&st) && m.state != ArtifactState::CleanupPending {
+            if !links_ok {
                 d.push(format!("nlink {} != 1 (state {})", st.nlink(), m.state));
             }
             return Err(unsafe_path("remove-exact-owned", target, d.join("; ")));
@@ -1490,24 +1689,60 @@ impl Tx {
             Ok(_) => return Err(unsafe_path("remove-exact-owned", target, "realpath differs from path (linked folder)")),
             Err(e) => return Err(unsafe_path("remove-exact-owned", target, format!("realpath {}", e.code))),
         }
-        let quick = quick_expected(m, mtime, Some(&st));
-        let expected = quick.clone().unwrap_or_else(|| m.expected());
-        let g = guard.map(|(t, e, io)| owned::Guard { target: Path::new(t), expected: e, identity_only: io });
-        let r = owned::remove(Path::new(target), &expected, g, quick.is_some()).map_err(|_| txe("OWNED_CLEANUP_FAILED"))?;
+        let quick = quick_expected(m, mtime, Some(&st)).filter(|_| !relocated);
+        // The adapter hashes the held inode before its guarded quarantine/unlink.
+        let expected = if relocated {
+            Expected { device: st.dev().to_string(), inode: st.ino().to_string(), ..m.expected() }
+        } else { quick.clone().unwrap_or_else(|| m.expected()) };
+        let history = guard.as_ref().and_then(|g| g.receipt).map(|r| r as &dyn owned::fuse_links::HiddenHistory);
+        let g = guard.map(|g| owned::Guard {
+            target: Path::new(g.path), expected: g.expected, identity_only: g.quick, single_link: guarded_backup,
+            rehash_at_unlink: guarded_backup,
+        });
+        let target_path = Path::new(target);
+        let quarantine = owned::recorded_quarantine(target_path, &m.nonce);
+        let removal = owned::remove_to(target_path, &expected, g, quick.is_some(), &quarantine, guarded_backup || m.state != ArtifactState::CleanupPending, history);
+        let r = if guarded_backup {
+            removal.map_err(|err| self.replacement_denial(target, &err).unwrap_or_else(|| txe("OWNED_CLEANUP_FAILED")))
+        } else { removal.or_tx("OWNED_CLEANUP_FAILED") }?;
         if r.ownership_mismatch {
             return Err(unsafe_path("remove-exact-owned", target, format!("{} ({})", r.reason, if quick.is_some() { "identity-only" } else { "full hash" })));
         }
         if (!r.removed && !r.missing) || (r.missing && !allow_missing) {
             return Err(txe("OWNED_CLEANUP_FAILED"));
         }
-        sync_directory(&dirname(target)).or_tx("OWNED_CLEANUP_FAILED")?;
+        owned::test_hook("removed-before-dir-sync", target_path, &quarantine).map_err(TxError::from)
+            .and_then(|_| sync_directory(&dirname(target)))
+            .map_err(|_| TxError { unlink_completed: r.removed, ..txe("OWNED_CLEANUP_FAILED") })?;
         self.forget_owned(target);
         Ok(r.removed)
     }
 
-    /// linkBackupAside: the verified original's backup name as a second link (false: no hard links here).
-    fn link_backup_aside(&self, source: &str, backup: &str, e: &SourceAuthority) -> R<bool> {
-        let r = owned::link_backup(Path::new(source), Path::new(backup), &e.expected(), false).map_err(|err| {
+    pub(super) fn finish_storage_checks(&self, job: &str) { self.checked_mounts.finish(job); }
+
+    fn check_replacement_storage(&self, job: &str, source: &str) -> R<()> {
+        let dir = dirname(source);
+        sync_directory(&dir).map_err(|_| txe("REPLACEMENT_STORAGE_UNSAFE"))?;
+        if self.replacement_mount(&dir) != ReplacementFs::NeedsCheck { return Ok(()); }
+        self.checked_mounts.check(job, &dir).map_err(|notice| TxError {
+            detail: Some(notice.message), ..txe("REPLACEMENT_STORAGE_UNSAFE")
+        })
+    }
+
+    pub(super) fn replacement_mount(&self, dir: &Path) -> ReplacementFs {
+        (self.read_mounts)().and_then(|t| t.replacement_mount(dir)).unwrap_or(ReplacementFs::NeedsCheck)
+    }
+
+    /// An occupied name on a merged share can hide an entry on another branch.
+    /// Use it only when this mount demonstrated two-way exchange. Otherwise
+    /// move the original aside and publish into its vacant name.
+    fn link_backup_aside(&self, source: &str, backup: &str, e: &SourceAuthority, after_link: Option<&dyn Fn()>) -> R<bool> {
+        let dir = dirname(source);
+        if self.replacement_mount(&dir) != ReplacementFs::Local && !self.checked_mounts.exchange(&dir) {
+            return Ok(false);
+        }
+        let r = owned::link_backup_recording(Path::new(source), Path::new(backup), &e.expected(), false, after_link).map_err(|err| {
+            if let Some(denied) = self.replacement_denial(backup, &err) { return denied; }
             let c = owned::code_of(&err);
             if c == "EEXIST" || c == "EACCES" {
                 txe("REPLACEMENT_COLLISION")
@@ -1527,34 +1762,110 @@ impl Tx {
         }
     }
 
-    /// replaceOverOriginal: rename(2) the verified copy over the original's name.
-    fn replace_over_original(&self, candidate: &str, source: &str, backup: &str, expected_candidate: &Expected, identity_only: bool, e: &SourceAuthority) -> R<()> {
-        let r = owned::replace_over(Path::new(candidate), Path::new(source), Path::new(backup), expected_candidate, &e.device, &e.inode, identity_only).map_err(|_| txe("REPLACEMENT_FAILED"))?;
-        if !r.replaced {
-            return Err(if r.ownership_mismatch { unsafe_path("replace-over-original", candidate, &r.reason) } else { txe("REPLACEMENT_FAILED") });
+    /// Record the selected operation before either name changes. A successful exchange
+    /// with a disputed result leaves the three names and their journal for inspection.
+    fn replace_over_original(&self, job: &str, candidate: &str, source: &str, backup: &str, expected_candidate: &Expected, identity_only: bool,
+        e: &SourceAuthority, withdrawn: Option<&dyn Fn()>, record: &dyn Fn(&str, Option<&str>) -> R<()>) -> R<()> {
+        let ec = self.expected_at(candidate, expected_candidate, "PUBLICATION_ARTIFACT_CHANGED")?;
+        let original = e.expected();
+        let dir = dirname(source);
+        let mut use_exchange = self.checked_mounts.exchange(&dir);
+        let (c, s, b) = (Path::new(candidate), Path::new(source), Path::new(backup));
+        loop {
+            let method = if use_exchange { "exchange" } else if self.replacement_mount(&dir) == ReplacementFs::Local { "rename-over" } else { "move-aside" };
+            record(method, None)?;
+            self.check_journal_space(job)?;
+            if method == "move-aside" {
+                self.finish_link_move(source, backup, &original, true)?;
+                if let Some(record) = withdrawn { record(); }
+                if self.promote_replacement_candidate(candidate, source, &ec, false)? { return Ok(()); }
+                return Err(txe("REPLACEMENT_FAILED"));
+            }
+            let result = owned::replace_over_recording(c, s, b, &ec, &original, identity_only, use_exchange, withdrawn);
+            if use_exchange && result.as_ref().is_err_and(|e| matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP))) {
+                use_exchange = false;
+                continue;
+            }
+            let r = result.map_err(|err| self.replacement_denial(source, &err).unwrap_or_else(|| txe("REPLACEMENT_FAILED")))?;
+            if !r.replaced {
+                return Err(if r.ownership_mismatch { unsafe_path("replace-over-original", candidate, &r.reason) } else { txe("REPLACEMENT_FAILED") });
+            }
+            if r.ownership_mismatch {
+                let describe = |p: &Path| match owned::identity(p) {
+                    Ok(id) => format!("{}:{} {} bytes SHA-256 {}", id.device, id.inode, id.size, id.sha256),
+                    Err(err) => format!("unavailable ({err})"),
+                };
+                let detail = format!("{}; clip: {}; candidate: {}; backup: {}", r.reason, describe(s), describe(c), describe(b));
+                eprintln!("[CONVERTER] Kept disputed replacement files at {source}, {candidate}, {backup}: {detail}");
+                let _ = record(method, Some(&detail));
+                return Err(TxError { detail: Some(detail), ..txe("MANUAL_INTERVENTION") });
+            }
+            return sync_directory(&dir);
         }
-        if r.ownership_mismatch {
-            return Err(unsafe_path("replace-over-original", source, &r.reason));
-        }
-        sync_directory(&dirname(source))?;
-        Ok(())
     }
 
     /// dropBackupAlias: the backup name still a second link of the original at its own name goes.
-    fn drop_backup_alias(&self, source: &str, backup: &str) -> R<bool> {
+    fn drop_backup_alias(&self, source: &str, backup: &str, record: Option<&Meta>, interrupted: Option<(&SourceAuthority, &Artifact)>) -> R<bool> {
         let (a, b) = (lstat_or_none(source)?, lstat_or_none(backup)?);
         let (Some(a), Some(b)) = (a, b) else { return Ok(false) };
         if !is_regular(&a) || !is_regular(&b) || !same_identity(&a, &b) {
             return Ok(false);
         }
-        match fs::remove_file(backup) {
-            Ok(()) => {}
-            Err(e) if errno_code(&e) == "ENOENT" => return Ok(true),
-            Err(_) => return Err(txe("ROLLBACK_FAILED")),
-        }
-        sync_directory(&dirname(backup))?;
+        let m = record.filter(|m| m.path == backup && !m.nonce.is_empty()).ok_or_else(|| unsafe_path("drop-backup-alias", backup, "no backup record"))?;
+        let expected = if m.state == ArtifactState::Intent {
+            // Linking can succeed before releasing the old name fails. A receipt
+            // distinguishes our alias from a pre-existing colliding hard link.
+            let Some((authority, artifact)) = interrupted else { return Ok(false) };
+            let e = authority.expected();
+            if !BackupReceipt::linked(artifact, backup, &m.nonce, &e).is_some_and(|r| r.matches()) {
+                return Ok(false);
+            }
+            e
+        } else {
+            m.expected()
+        };
+        self.finish_link_move(backup, source, &expected, true)?;
         self.forget_owned(backup);
         Ok(true)
+    }
+
+    /// A no-replace move stopped after link(2), before unlink(2). Only
+    /// these two recorded names may account for the inode's links. Keep its
+    /// verified handle open and synced through the outstanding unlink.
+    fn finish_link_move(&self, from: &str, to: &str, expected: &Expected, original: bool) -> R<()> {
+        let fail = |why: &str| unsafe_path("finish-link-move", from, why);
+        if same_path(from, to) || !owned::valid_expected(expected)
+            || !same_path(&canonical_existing(from)?, from) || !same_path(&canonical_existing(to)?, to) {
+            return Err(fail("invalid link pair or ownership record"));
+        }
+        let owned::Opened::Verified(held, proof) = owned::open_verified(Path::new(to), expected, false)? else {
+            return Err(fail("kept name differs from the recorded file"));
+        };
+        held.sync_all()?;
+        if ctime_ns(&held.metadata()?) != ctime_ns(&proof) {
+            return Err(fail("the two names are not the only links to the verified file"));
+        }
+        owned::unlink_move_source(Path::new(from), Path::new(to), &proof, 2, original, Some(expected))
+            .map_err(|_| fail("the two names no longer match the verified file and link count"))?;
+        sync_directory(&dirname(from))
+    }
+
+    /// The mover can split an already journaled backup hard link before
+    /// the candidate is renamed. Both names must still hold the original.
+    fn drop_split_backup(&self, source: &str, backup: &str, bm: &Meta, e: &SourceAuthority) -> R<bool> {
+        if bm.path != backup || bm.state == ArtifactState::Intent || bm.size != Some(e.size) || bm.sha256.as_ref() != Some(&e.sha256) {
+            return Ok(false);
+        }
+        let (Some(src), Some(bak)) = (lstat_or_none(source)?, lstat_or_none(backup)?) else { return Ok(false) };
+        if !is_regular(&src) || !single_link(&src) || !is_regular(&bak) || !single_link(&bak) || src.size() != e.size
+            || same_identity(&src, &bak) || !same_path(&canonical_existing(source)?, source) {
+            return Ok(false);
+        }
+        // A final encode can have the same size too. Only a proven original
+        // takes this branch, and it is held and verified again at removal.
+        let Ok(p) = self.prove_single_copy(source, e.size, &e.sha256, "ROLLBACK_FAILED", None) else { return Ok(false) };
+        let guard = Expected { device: p.stat.dev().to_string(), inode: p.stat.ino().to_string(), ..e.expected() };
+        self.remove_exact_owned(backup, Some(bm), false, false, Some(RemovalGuard::kept(source, &guard, false)), None)
     }
 
     fn before_replace(&self, source: &str, root: &str, e: &SourceAuthority, job: &str, item: &str) -> R<()> {
@@ -1567,10 +1878,13 @@ impl Tx {
     /// backupRecord: the inode now at the backup name is the verified original (no read).
     fn backup_record(&self, backup: &str, nonce: &str, source_removed: bool, e: &SourceAuthority, proven_mtime: Option<&str>) -> R<(Meta, Option<String>)> {
         let state = if source_removed { ArtifactState::Owned } else { ArtifactState::CleanupPending };
-        let st = exact_lstat(backup).ok();
-        let Some(st) = st.filter(|st| is_regular(st) && st.dev().to_string() == e.device && st.ino().to_string() == e.inode && st.size() == e.size) else {
+        let mut st = exact_lstat(backup)?;
+        if !is_regular(&st) || st.size() != e.size {
             return Err(txe("REPLACEMENT_FAILED"));
-        };
+        }
+        if st.dev().to_string() != e.device || st.ino().to_string() != e.inode {
+            st = self.prove_single_copy(backup, e.size, &e.sha256, "REPLACEMENT_FAILED", None)?.stat;
+        }
         let m = mtime_stamp(Some(&st));
         let mt = if m.is_some() && m.as_deref() == proven_mtime { m } else { None };
         Ok((artifact_metadata(backup, nonce, state, Some(&st), Some(&e.sha256), e.size, None), mt))
@@ -1579,21 +1893,39 @@ impl Tx {
     /// removeReplacementBackup: only with the verified final held by the guard.
     fn remove_replacement_backup(&self, backup: &str, m: Option<&Meta>, final_path: &str, a: &Artifact, expected_final: Option<&Meta>, final_mtime: Option<&str>, backup_mtime: Option<&str>) -> R<bool> {
         let st = exact_lstat(final_path)?;
-        if !is_regular(&st) {
+        if !is_regular(&st) || !single_link(&st) {
             return Err(txe("FINAL_VALIDATION_FAILED"));
         }
-        if let Some(ef) = expected_final {
-            if !matches_identity(Some(ef), &st) {
-                return Err(txe("FINAL_VALIDATION_FAILED"));
-            }
+        if lstat_or_none(backup)?.is_some() {
+            access::check(&access::open(backup)?, &access::open(final_path)?)?;
+        }
+        let relocated = expected_final.is_some_and(|ef| !matches_identity(Some(ef), &st));
+        if !same_path(&canonical_existing(final_path)?, final_path) {
+            return Err(txe("FINAL_VALIDATION_FAILED"));
         }
         let fe = Expected { device: st.dev().to_string(), inode: st.ino().to_string(), size: a.size, sha256: a.sha256.clone(), mtime_ns: None };
-        let fm = Meta { path: final_path.into(), nonce: String::new(), state: ArtifactState::Owned, size: Some(a.size), sha256: Some(a.sha256.clone()), device: Some(fe.device.clone()), inode: Some(fe.inode.clone()), journal: None };
-        let quick = if expected_final.is_some() { quick_expected(&fm, final_mtime, Some(&st)) } else { None };
-        match &quick {
-            Some(q) => self.remove_exact_owned(backup, m, false, false, Some((final_path, q, true)), backup_mtime),
-            None => self.remove_exact_owned(backup, m, false, false, Some((final_path, &fe, false)), backup_mtime),
+        // The backup and its nonce-bound quarantine may both exist after a
+        // stop halfway through the link/unlink fallback. Undo only that
+        // private extra link, then repeat the normal guarded last unlink.
+        if let Some(bm) = m.filter(|b| b.path == backup && !b.nonce.is_empty() && b.state != ArtifactState::Intent && owned::valid_expected(&b.expected())) {
+            let quarantine = s(&owned::recorded_quarantine(Path::new(backup), &bm.nonce));
+            if lstat_or_none(&quarantine)?.is_some() {
+                let st = exact_lstat(backup)?;
+                let e = Expected { device: st.dev().to_string(), inode: st.ino().to_string(), ..bm.expected() };
+                self.finish_link_move(&quarantine, backup, &e, matches_identity(Some(bm), &st))?;
+            }
         }
+        let fm = Meta { path: final_path.into(), nonce: String::new(), state: ArtifactState::Owned, size: Some(a.size), sha256: Some(a.sha256.clone()), device: Some(fe.device.clone()), inode: Some(fe.inode.clone()), journal: None };
+        let quick = if expected_final.is_some() && !relocated { quick_expected(&fm, final_mtime, Some(&st)) } else { None };
+        let receipt = m.and_then(|b| BackupReceipt::unlinked(a, b));
+        let guard = RemovalGuard { path: final_path, expected: quick.as_ref().unwrap_or(&fe), quick: quick.is_some(), receipt: receipt.as_ref() };
+        let removed = self.remove_exact_owned(backup, m, false, false, Some(guard), backup_mtime);
+        if matches!(&removed, Ok(true)) || matches!(&removed, Err(e) if e.unlink_completed) {
+            if let Some(receipt) = receipt {
+                receipt.record();
+            }
+        }
+        removed
     }
 
     /// removePrivateFile: a work file by its exact name, folder and identity.
@@ -1650,7 +1982,7 @@ impl Tx {
         }
         match self.remove_private_snapshot(a, m) {
             Ok(()) => {
-                self.registry.forget(&a.token);
+                self.registry.forget(a);
                 Ok(true)
             }
             Err(e) if e.tx && e.code == "OWNED_CLEANUP_FAILED" => Ok(false),
@@ -1677,7 +2009,7 @@ impl Tx {
     }
 
     fn adapter_remove(&self, target: &str, e: &Expected, guard: Option<(&str, &Expected)>) -> R<bool> {
-        let g = guard.map(|(t, e)| owned::Guard { target: Path::new(t), expected: e, identity_only: false });
+        let g = guard.map(|(t, e)| owned::Guard { target: Path::new(t), expected: e, identity_only: false, single_link: true, rehash_at_unlink: false });
         let r = owned::remove(Path::new(target), e, g, false).map_err(|_| txe("OWNED_CLEANUP_FAILED"))?;
         if r.ownership_mismatch {
             return Err(unsafe_path("adapter-remove", target, &r.reason));
@@ -1695,6 +2027,7 @@ impl Tx {
     pub(super) fn find_quarantined(&self, target: &str, m: Option<&Meta>) -> R<Vec<String>> {
         let Some(m) = m.filter(|m| m.state != ArtifactState::Intent) else { return Ok(vec![]) };
         let folder = dirname(target);
+        let named = owned::recorded_quarantine(Path::new(target), &m.nonce);
         let mut out = vec![];
         for n in fs::read_dir(&folder)? {
             let name = n?.file_name().to_string_lossy().into_owned();
@@ -1704,7 +2037,7 @@ impl Tx {
             }
             let left = s(&folder.join(&name));
             let Some(st) = lstat_or_none(&left)? else { continue };
-            if is_regular(&st) && matches_stat(Some(m), &st) {
+            if Path::new(&left) == named || (is_regular(&st) && matches_stat(Some(m), &st)) {
                 out.push(left);
             }
         }
@@ -1724,18 +2057,55 @@ impl Tx {
         if lstat_or_none(target)?.is_some() {
             return Ok(false);
         }
-        let Some(left) = self.find_quarantined(target, m)?.into_iter().next() else { return Ok(false) };
-        owned::move_noreplace(Path::new(&left), Path::new(target))?;
-        let st = lstat_or_none(target)?;
-        if !st.is_some_and(|st| is_regular(&st) && matches_stat(m, &st)) {
-            return Err(unsafe_path("restore-quarantined", target, "the file put back is not the recorded one"));
+        let found = self.find_quarantined(target, m)?;
+        if found.is_empty() { return Ok(false); }
+        let [left] = found.as_slice() else { return Err(unsafe_path("restore-quarantined", target, "multiple quarantine names")) };
+        let m = m.filter(|r| r.path == target && !r.nonce.is_empty() && owned::valid_expected(&r.expected()))
+            .ok_or_else(|| unsafe_path("restore-quarantined", target, "invalid backup record"))?;
+        let st = exact_lstat(left)?;
+        let exact_hidden_alias = !single_link(&st) && Path::new(left) == owned::recorded_quarantine(Path::new(target), &m.nonce)
+            && matches_stat(Some(m), &st) && same_path(&canonical_existing(left)?, left)
+            && owned::fuse_links::original_links(Path::new(left), &st, 1)?;
+        if !exact_hidden_alias {
+            self.assert_regular_unaliased(left, "UNSAFE_OWNED_PATH")?;
         }
-        sync_directory(&dirname(target))?;
+        self.promote_with_links(left, target, "ROLLBACK_FAILED", Some(&m.expected()), true, false, owned::MoveLinks::Original { linked: None, withdrawn: None })?;
         Ok(true)
+    }
+
+    /// Rebind the journal before resuming a share copy or moving it into
+    /// unlink quarantine. A restart can then identify the quarantined inode.
+    fn bind_relocated_copy(&self, op: &Op, target: &str, field: &str, paths: &Paths, arts: &mut Artifacts, a: Option<&Artifact>, code: &str) -> R<()> {
+        let m = arts.get(field).ok_or_else(|| unsafe_path("rebind-copy", target, "missing ownership record"))?;
+        let Some(st) = lstat_or_none(target)? else { return Ok(()) };
+        if m.state == ArtifactState::Intent || matches_identity(Some(m), &st) { return Ok(()); }
+        if m.path != target || m.nonce.is_empty() || !owned::valid_expected(&m.expected()) {
+            return Err(refuse(code, "rebind-copy", target, "invalid ownership record"));
+        }
+        let size = st.size();
+        let digest = if m.state == ArtifactState::Writing {
+            a.filter(|a| a.size == size).map(|a| a.sha256.as_str()).or_else(||
+                m.journal.as_ref()?.committed.as_ref().filter(|c| c.size == size).map(|c| c.sha256.as_str()))
+        } else {
+            m.sha256.as_deref().filter(|_| m.size == Some(size))
+        }.ok_or_else(|| refuse(code, "rebind-copy", target, "size has no complete artifact or committed digest"))?;
+        let proof = self.prove_single_copy(target, size, digest, code, op.cancel)?;
+        let complete = a.is_some_and(|a| a.size == size && a.sha256 == digest);
+        let state = if complete && m.state == ArtifactState::Writing { ArtifactState::Owned } else { m.state.clone() };
+        let journal = (state == ArtifactState::Writing).then(|| Journal { committed: Some(Mark { size, sha256: digest.into() }), pending: None });
+        let bound = artifact_metadata(target, &m.nonce, state, Some(&proof.stat), Some(digest), size, journal);
+        let mut updated = arts.clone();
+        updated.insert(field.into(), bound);
+        persist(op, Snap::new(paths, &updated).step("share-copy-relocated").artifact(a))?;
+        *arts = updated;
+        Ok(())
     }
 
     /// removeShareCopy: an interrupted copy of the verified snapshot on the share.
     fn remove_share_copy(&self, target: &str, m: &Meta, a: Option<&Artifact>) -> R<bool> {
+        if m.path != target || m.nonce.is_empty() {
+            return Err(unsafe_path("remove-share-copy", target, "record path differs or nonce is empty"));
+        }
         let Some(st) = lstat_or_none(target)? else {
             if m.state != ArtifactState::Intent {
                 self.remove_quarantined(target, Some(m), None);
@@ -1761,6 +2131,8 @@ impl Tx {
                     return Err(unsafe_path("remove-share-copy", target, format!("size {size} != 0 (state intent)")));
                 }
                 empty_sha()
+            } else if let Some(mark) = m.journal.as_ref().and_then(|j| j.committed.as_ref()).filter(|c| c.size == size && matches_identity(Some(m), &st)) {
+                mark.sha256.clone()
             } else {
                 let Some(a) = a.filter(|a| matches_identity(Some(m), &st) && size <= a.size) else {
                     let d = match a {
@@ -1784,6 +2156,14 @@ impl Tx {
             return Ok(removed);
         }
         self.remove_exact_owned(target, Some(m), true, false, None, None)
+    }
+
+    pub(super) fn check_journal_space(&self, job: &str) -> R<()> {
+        let job_dir = self.journal_root.as_ref().map(|root| validate_id(job).map(|id| root.join(id))).transpose()?;
+        let dir = job_dir.as_deref().unwrap_or(&self.temp_root);
+        let free = match &self.replacement_free_space { Some(read) => read(dir), None => statvfs_free(dir) };
+        if !free.is_ok_and(|n| n >= 512 * 1024 * 1024) { return Err(txe("JOURNAL_SPACE_LOW")); }
+        sync_directory(dir).map_err(|_| txe("JOURNAL_SYNC_FAILED"))
     }
 
     /// assertReplacementSpace: room beside the original for its replacement and 512 MiB.

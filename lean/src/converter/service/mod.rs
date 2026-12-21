@@ -12,10 +12,11 @@
 
 pub mod cpu_gate;
 mod encode;
+mod permissions;
 pub mod lanes;
 mod recover;
 pub mod tools;
-mod work;
+pub(crate) mod work;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -24,8 +25,17 @@ pub mod lanes_tests;
 mod node_tests;
 #[cfg(test)]
 mod refusal_tests;
+#[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
+mod speed_tests;
+#[cfg(test)]
+mod gpu_memory_tests;
+#[cfg(test)]
+mod manifest_tests;
 
 pub use encode::{parse_progress_line, Progress};
+pub(crate) use encode::EncodeRequest;
 
 use super::contracts;
 use super::error::CError;
@@ -33,7 +43,7 @@ use super::jobstore::states::{ItemState, JobState, ReplacementPhase};
 use super::jobstore::{ItemIn, JobStore, Manifest, Patch};
 use super::staging::{self, Tx};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -44,8 +54,19 @@ pub const OWNED_KEYS: [&str; 6] = ["stagedSource", "encodedCandidate", "publicat
 const PRIVATE_SNAPSHOT_KEYS: [&str; 3] = ["ownedPaths", "ownedArtifacts", "publicationArtifact"];
 pub const MAX_RECORDED_ATTEMPTS: i64 = 3;
 pub const UNDER_SOURCE_SHARES: [f64; 2] = [0.85, 0.6];
+
+fn temporary_retry(item:&Value)->bool {
+    if item["state"] == "skipped" && item["resultCode"] == "clip-in-use" { return true; }
+    if item["state"]!="failed" || item["resultCode"].as_str().is_some_and(|c|c.contains("cleanup-pending")) {return false;}
+    let code=item["resultCode"].as_str().or(item["failure"]["code"].as_str()).unwrap_or("");
+    if code=="invalid-h264" {return false;}
+    item["failure"]["retryable"]==true || (code=="frame-count-mismatch" && item["encoder"].as_str().is_some_and(|e|
+        ["_nvenc","_vaapi","_qsv","_amf"].iter().any(|suffix|e.ends_with(suffix))))
+}
 pub const QUICK_RETRY_LIMIT: u32 = 2;
 pub const SOURCE_READS_AT_ONCE: usize = 2;
+pub const DEFAULT_JOB_CLIP_LIMIT: usize = 40_000;
+pub(crate) const FOLDER_WORK_READY: &str = "folder-work-ready";
 /// tidy_old_jobs: how long a finished job's record is kept, and how many are kept whatever their age
 pub const KEEP_JOBS_MS: i64 = 90 * 86_400_000;
 pub const KEEP_JOBS: usize = 50;
@@ -78,7 +99,8 @@ impl Fail {
 
 impl From<CError> for Fail {
     fn from(e: CError) -> Fail {
-        Fail { code: if e.code.is_empty() { None } else { Some(e.code) }, ..Default::default() }
+        let detail=Some(match e.path {Some(p)=>format!("{p}: {}",e.message),None=>e.message});
+        Fail { code: if e.code.is_empty() { None } else { Some(e.code) }, detail, ..Default::default() }
     }
 }
 
@@ -89,7 +111,7 @@ impl From<staging::TxError> for Fail {
             valid_final: e.valid_final.map(|b| *b),
             rolled_back: e.rolled_back.is_some(),
             cleanup_pending: e.cleanup_pending,
-            detail: e.detail,
+            detail: e.detail.or_else(|| matches!(e.code.as_str(), "JOURNAL_SPACE_LOW" | "SOURCE_ACCESS_CHANGED" | "REPLACEMENT_OWNERSHIP").then(|| e.message.to_string())),
             ..Default::default()
         }
     }
@@ -106,12 +128,33 @@ static FAILURE_DETAILS: Mutex<Option<HashMap<(String, String), String>>> = Mutex
 const MAX_FAILURE_DETAILS: usize = 4096;
 pub const UNSAFE_OWNED_PATH_RESULT: &str = "unsafe-owned-path";
 pub const SOURCE_CHANGED_RESULT: &str = "source-changed";
+
+// The journal accepts only code and retryable in a failure. Distinguish a
+// newly inconclusive inspection from old, detail-free snapshots across a
+// restart without changing the public code or storing ffprobe output.
+pub(crate) const INSPECTION_INCONCLUSIVE: &str = "video-inspection-inconclusive";
+pub(crate) const INSPECTION_FAILED: &str = "video-inspection-failed";
+pub(crate) const INSPECTION_DETAIL: &str = "The Encoder couldn't read the video information for this clip.";
+
+pub(crate) fn legacy_unfinished(item: &Value) -> bool {
+    item["state"] == "failed" && item["kind"] != "asset"
+        && item["resultCode"] == INSPECTION_FAILED && item["failure"]["code"] == INSPECTION_FAILED
+        && item["failure"]["retryable"] == false && item["failure"]["detail"].is_null()
+        && item.get("attempts").is_none_or(|n| n == 0)
+}
+
 /// The failure codes whose refusal says why (logged with the clip's name,
 /// failure.detail in the snapshot), and the name each is logged under.
+pub(crate) fn log_line(line: String) {
+    super::say::warn_each("converter-operation", line);
+}
+
 pub fn detailed_failure(code: &str) -> Option<&'static str> {
     match code {
         UNSAFE_OWNED_PATH_RESULT => Some("UNSAFE_OWNED_PATH"),
         SOURCE_CHANGED_RESULT => Some("SOURCE_CHANGED"),
+        "folder-not-writable" => Some("FOLDER_NOT_WRITABLE"),
+        "encoder-crashed" => Some("ENCODER_CRASHED"),
         _ => None,
     }
 }
@@ -132,7 +175,7 @@ pub(crate) static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub fn note_clip_refusal(job: &str, item: &str, relative_path: &str, e: &Fail) -> String {
     let detail = e.detail.clone().filter(|d| !d.is_empty()).unwrap_or_else(|| DETAIL_NOT_RECORDED.to_string());
     let label = detailed_failure(&stable_failure(e, "operation-failed")).unwrap_or("UNSAFE_OWNED_PATH");
-    super::say::warn_each("clip-refused", format!("[CONVERTER] {label} clip {relative_path:?} ({job} {item}) failed: {detail}"));
+    super::say::warn_each("clip-refused", format!("[CONVERTER] {label} clip {relative_path:?} ({job} {item}) {}: {detail}",if label=="FOLDER_NOT_WRITABLE" {"blocked"} else {"failed"}));
     set_failure_detail(job, item, Some(&detail));
     detail
 }
@@ -165,6 +208,7 @@ pub fn failure_detail(job: &str, item: &str) -> Option<String> {
 
 /// A failed clip's snapshot with its refusal detail; one this process never
 /// saw (the clip failed before a restart) says so.
+#[cfg(test)]
 fn with_failure_detail(job: &str, v: &Value) -> Option<Value> {
     with_detail_from(v, |item| failure_detail(job, item))
 }
@@ -177,8 +221,19 @@ fn failure_details_of(job: &str) -> HashMap<String, String> {
 
 /// with_failure_detail, the clip's detail looked up by `detail`
 fn with_detail_from(v: &Value, detail: impl FnOnce(&str) -> Option<String>) -> Option<Value> {
-    detailed_failure(v.get("failure").and_then(|f| f.get("code")).and_then(Value::as_str)?)?;
-    let d = detail(v.get("id")?.as_str()?).unwrap_or_else(|| DETAIL_NOT_KNOWN.to_string());
+    let code = v.get("failure")?.get("code")?.as_str()?;
+    if code == INSPECTION_FAILED && v["resultCode"] == INSPECTION_INCONCLUSIVE {
+        let mut row = v.clone();
+        row["resultCode"] = json!(INSPECTION_FAILED);
+        row["failure"]["detail"] = json!(INSPECTION_DETAIL);
+        return Some(row);
+    }
+    let d = if code == "footage-drive-full" {
+        super::staging::message_of("FOOTAGE_DRIVE_FULL").to_owned()
+    } else {
+        detailed_failure(code)?;
+        detail(v.get("id")?.as_str()?).unwrap_or_else(|| DETAIL_NOT_KNOWN.to_string())
+    };
     let mut c = v.clone();
     c["failure"]["detail"] = Value::String(d);
     Some(c)
@@ -220,7 +275,7 @@ pub fn note_backup_cleanup(job: &str, rel_dir: &str, name: &str, o: &super::left
     }
     let c = map.entry(job.to_string()).or_default();
     match o {
-        Outcome::Removed | Outcome::RemovedCopy(_) | Outcome::RemovedExtra(_) => c.removed += 1,
+        Outcome::Removed | Outcome::RemovedExtra(_) => c.removed += 1,
         Outcome::Restored => c.restored += 1,
         Outcome::Binned { .. } => c.binned += 1,
         Outcome::Kept(why) => {
@@ -350,12 +405,41 @@ pub fn compose(base: &Own, incoming: &Value, clear: &[String]) -> Own {
     if incoming.get("clearPublicationArtifact") == Some(&Value::Bool(true)) {
         publication = None;
     }
+    if !paths.contains_key("publicationSnapshot") && clear.iter().chain(incoming_clears.iter()).any(|k| k == "publicationSnapshot") {
+        publication = None;
+    }
     Own { paths, arts, publication }
 }
 
 /// ownershipOf(value)
 pub fn ownership_of(v: &Value) -> Own {
     compose(&Own::default(), v, &[])
+}
+
+/// A terminal manifest can mirror its last item's files at job level.
+/// Keep both records in the same durable update, including partial cleanup.
+fn patch_terminal_ownership(mut patch: Patch, manifest: &Manifest, before: &Own, after: &Own) -> Patch {
+    let mut top = ownership_of(&Value::Object(manifest.top.clone()));
+    let mut changed = false;
+    for (key, path) in &before.paths {
+        if top.paths.get(key) != Some(path) || top.arts.get(key) != before.arts.get(key) { continue; }
+        if let (Some(p), Some(a)) = (after.paths.get(key), after.arts.get(key)) {
+            top.paths.insert(key.clone(), p.clone());
+            top.arts.insert(key.clone(), a.clone());
+        } else {
+            top.paths.shift_remove(key);
+            top.arts.shift_remove(key);
+        }
+        if key == "publicationSnapshot" && top.publication == before.publication {
+            top.publication = after.publication.clone();
+        }
+        changed = true;
+    }
+    if changed {
+        patch = patch.set("ownedPaths", Value::Object(top.paths)).set("ownedArtifacts", Value::Object(top.arts))
+            .set("publicationArtifact", top.publication.unwrap_or(Value::Null));
+    }
+    patch
 }
 
 /// A change of a clip's fields: Some sets, None removes (mergeItem).
@@ -391,6 +475,56 @@ pub fn recorded_from(m: &Manifest) -> Option<JobState> {
 /// A clip's state, from a copy of the clip (`RtState::item`) or one being built.
 pub fn item_state(item: &Value) -> ItemState {
     ItemState::parse(item["state"].as_str().unwrap_or(""))
+}
+
+pub(crate) fn kept_reason(item: &Value) -> Option<&'static str> {
+    if item["kind"] == "asset" || !matches!(item["state"].as_str(), Some("skipped" | "completed")) {
+        return None;
+    }
+    item["resultCode"].as_str().and_then(tools::kept_result)
+}
+
+/// The extra Activity count for a clip, independent of whether its video was converted or skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipDisposition {
+    Kept(&'static str),
+    FolderWait,
+    InUse,
+    Other,
+}
+
+impl ClipDisposition {
+    pub(crate) fn of(item: &Value) -> Self {
+        if let Some(reason) = kept_reason(item) {
+            Self::Kept(reason)
+        } else if item["kind"] != "asset" && item["state"] == "skipped" {
+            match item["resultCode"].as_str() {
+                Some("folder-not-writable") => Self::FolderWait,
+                Some("clip-in-use") => Self::InUse,
+                _ => Self::Other,
+            }
+        } else {
+            Self::Other
+        }
+    }
+
+    pub(crate) fn count(self, kept: &mut BTreeMap<&'static str, usize>, waiting: &mut usize, in_use: &mut usize) {
+        match self {
+            Self::Kept(reason) => *kept.entry(reason).or_default() += 1,
+            Self::FolderWait => *waiting += 1,
+            Self::InUse => *in_use += 1,
+            Self::Other => {}
+        }
+    }
+}
+
+pub(crate) fn kept_and_waiting<'a>(items: impl IntoIterator<Item = &'a Value>) -> (BTreeMap<&'static str, usize>, usize, usize) {
+    let mut kept = BTreeMap::new();
+    let (mut waiting, mut in_use) = (0, 0);
+    for item in items {
+        ClipDisposition::of(item).count(&mut kept, &mut waiting, &mut in_use);
+    }
+    (kept, waiting, in_use)
 }
 
 fn carries_private(item: &Value, key: &str) -> bool {
@@ -455,6 +589,7 @@ pub fn already_at_destination(config: &Value, item: &Value) -> bool {
 
 #[derive(Clone)]
 pub struct Options {
+    pub gpu_memory: Arc<super::gpu_memory::Gate>,
     pub store: Arc<JobStore>,
     pub staging: Arc<Tx>,
     pub tools: Arc<dyn Tools>,
@@ -466,7 +601,8 @@ pub struct Options {
     pub job_clip_limit: usize,
     pub discovery_batch_size: usize,
     pub discovery_flush_ms: i64,
-    /// skipDiscovered(config, discovered): clips the host holds back
+    /// skipDiscovered(config, discovered): clips the host holds back; rechecked
+    /// before each automatic item starts so queued work follows current rules.
     pub skip_discovered: Option<Arc<dyn Fn(&Value, &Value) -> bool + Send + Sync>>,
     /// for tests: called with each encode's arguments before it starts
     pub on_spawn: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
@@ -502,6 +638,7 @@ pub struct Options {
 impl Options {
     pub fn new(store: Arc<JobStore>, staging: Arc<Tx>, tools: Arc<dyn Tools>) -> Options {
         Options {
+            gpu_memory: Arc::new(super::gpu_memory::Gate::system()),
             store,
             staging,
             tools,
@@ -510,7 +647,7 @@ impl Options {
             backoff_max_ms: 30_000,
             encode_stall_ms: 10 * 60_000,
             snapshot_interval_ms: 250,
-            job_clip_limit: 40_000,
+            job_clip_limit: DEFAULT_JOB_CLIP_LIMIT,
             // (runtime.js: 200 at a time, every 250 ms while workers wait)
             discovery_batch_size: 200,
             discovery_flush_ms: 250,
@@ -568,18 +705,23 @@ impl std::ops::Deref for Event {
     }
 }
 
+pub(crate) struct ClipCounts {
+    /// Converted, skipped and failed videos, as reported in itemCounts.
+    pub videos: (u64, u64, u64),
+    pub kept: BTreeMap<&'static str, usize>,
+    pub waiting: usize,
+    pub in_use: usize,
+}
+
 /// A job's public snapshot (publicSnapshot) without copies of its clips: `public_snapshot`
 /// is `snap.to_value()`, and its clip `n` is `snap.item(n)`.
 pub struct Snap {
     /// every field but "items", in public_snapshot's order
     head: Map<String, Value>,
     items: Arc<Vec<Arc<super::jobstore::Item>>>,
-    /// the clips whose failure shows a detail (with_failure_detail), as public_snapshot copies them:
-    /// found on the first read of a clip (the window's live update), not for every snapshot (the
-    /// Activity line reads only the job's fields and the clips as kept)
-    detailed: std::sync::OnceLock<HashMap<usize, Value>>,
-    /// the job's refusal details as they were when the snapshot was taken (FAILURE_DETAILS)
-    details: HashMap<String, String>,
+    /// Only recorded detail text is captured. A job waiting on thousands of folders can
+    /// share every clip, including those that will show the default detail after a restart.
+    detailed: HashMap<String, String>,
 }
 
 impl Snap {
@@ -591,27 +733,33 @@ impl Snap {
             }
             head.insert(k.clone(), v.clone());
         }
+        if m.get("recovery").is_some_and(|r| r["action"] == "manual-intervention") {
+            let active = m.active_item();
+            let item = active.or_else(|| {
+                let mut pending = m.items.iter().filter(|i| i.state() == ItemState::Processing);
+                let first = pending.next()?;
+                pending.next().is_none().then_some(first)
+            });
+            if let Some(item) = item {
+                let mut files = json!({"relativePath":item.str("relativePath")});
+                let paths = item.get("ownedPaths");
+                let backup = paths.as_ref().and_then(|p| p["replacementBackup"].as_str())
+                    .or_else(|| active.and_then(|_| m.get("ownedPaths"))?.get("replacementBackup")?.as_str());
+                if let (Some(src), Some(bak)) = (item.str("sourcePath"), backup) {
+                    let bak = Path::new(bak);
+                    if bak.parent() == Path::new(&src).parent() {
+                        files["backup"] = json!(bak.file_name().and_then(|s| s.to_str()));
+                    }
+                }
+                head.insert("recoveryFiles".into(), files);
+            }
+        }
         // (only when this process tidied something for the job: every other snapshot is as before)
         if let Some(c) = backup_cleanup_json(m.id()) {
             head.insert("backupCleanup".into(), c);
         }
-        Snap { head, items: m.items.clone(), detailed: std::sync::OnceLock::new(), details: failure_details_of(m.id()) }
-    }
-
-    fn detailed(&self) -> &HashMap<usize, Value> {
-        self.detailed.get_or_init(|| {
-            let mut detailed = HashMap::new();
-            for (n, it) in self.items.iter().enumerate() {
-                // (only a clip whose refusal shows a detail is read back)
-                if it.failure_code().and_then(detailed_failure).is_none() {
-                    continue;
-                }
-                if let Some(d) = with_detail_from(&it.value(), |item| self.details.get(item).cloned()) {
-                    detailed.insert(n, d);
-                }
-            }
-            detailed
-        })
+        let detailed = if m.items.is_empty() { HashMap::new() } else { failure_details_of(m.id()) };
+        Snap { head, items: m.items.clone(), detailed }
     }
 
     /// the snapshot without "items"
@@ -632,34 +780,39 @@ impl Snap {
         &self.items[n]
     }
 
-    /// the job's videos converted, skipped and failed (`Tally` of each clip as kept)
-    pub fn clip_tally(&self) -> (u64, u64, u64) {
-        let (mut ok, mut skipped, mut failed) = (0, 0, 0);
-        for it in self.items.iter() {
-            match it.tally() {
-                super::jobstore::Tally::Converted => ok += 1,
+    /// Count the full job from the classifications cached on its immutable clips.
+    pub(crate) fn clip_counts(&self) -> ClipCounts {
+        let (mut converted, mut skipped, mut failed) = (0, 0, 0);
+        let mut kept = BTreeMap::new();
+        let (mut waiting, mut in_use) = (0, 0);
+        for item in self.items.iter() {
+            match item.tally() {
+                super::jobstore::Tally::Converted => converted += 1,
                 super::jobstore::Tally::Skipped => skipped += 1,
                 super::jobstore::Tally::Failed => failed += 1,
                 super::jobstore::Tally::Other => {}
             }
+            item.disposition.count(&mut kept, &mut waiting, &mut in_use);
         }
-        (ok, skipped, failed)
+        ClipCounts { videos: (converted, skipped, failed), kept, waiting, in_use }
+    }
+
+    /// Converted, skipped and failed video counts in the same order as the full snapshot.
+    pub fn clip_tally(&self) -> (u64, u64, u64) {
+        self.clip_counts().videos
     }
 
     /// clip `n` as public_snapshot shows it
     pub fn item(&self, n: usize) -> Value {
-        let v = match self.detailed().get(&n) {
-            Some(d) => d.clone(),
-            None => self.items[n].value(),
-        };
-        if !PRIVATE_SNAPSHOT_KEYS.iter().any(|k| carries_private(&v, k)) {
-            return v;
+        let item = &self.items[n];
+        let mut row = with_detail_from(&item.value(), |id| self.detailed.get(id).cloned())
+            .unwrap_or_else(|| item.value());
+        if PRIVATE_SNAPSHOT_KEYS.iter().any(|k| carries_private(&row, k)) {
+            if let Some(fields) = row.as_object_mut() {
+                for k in PRIVATE_SNAPSHOT_KEYS { fields.shift_remove(k); }
+            }
         }
-        let mut c = obj(Some(&v));
-        for k in PRIVATE_SNAPSHOT_KEYS {
-            c.shift_remove(k);
-        }
-        Value::Object(c)
+        row
     }
 
     /// public_snapshot(manifest)
@@ -688,6 +841,7 @@ pub struct RtState {
     pub queue_closed: bool,
     pub producer_done: bool,
     pub pause_requested: bool,
+    preview_pause: Option<u64>,
     pub cancel_requested: bool,
     pub stop_requested: bool,
     pub halted: bool,
@@ -707,6 +861,7 @@ pub struct RtState {
     pub commit_holder: Option<String>,
     pub running: bool,
     pub run_kind: Option<&'static str>,
+    startup_recovering: bool,
     /// the step a stop interrupted (the job's state, or the one its pause recorded)
     pub stop_phase: Option<JobState>,
     pub stop_item_id: Option<String>,
@@ -716,6 +871,7 @@ pub struct RtState {
     pub last_progress: Option<Value>,
     pub suppress_launch: bool,
     pub snapshot_pending: bool,
+    pub snapshot_dirty: bool,
     pub workers: Vec<std::thread::JoinHandle<SResult<()>>>,
     pub release_recovery: Option<bool>,
     /// workers per lane (None: the default lane of a job without lanes): (live, retiring)
@@ -749,6 +905,7 @@ pub struct Runtime {
     pub cv: Condvar,
     pub persist: Mutex<()>,
     pub abort: Mutex<Arc<AtomicBool>>,
+    pub folder_scan_at: Mutex<std::time::Instant>,
 }
 
 impl Runtime {
@@ -761,6 +918,7 @@ impl Runtime {
                 queue_closed: false,
                 producer_done: false,
                 pause_requested: false,
+                preview_pause: None,
                 cancel_requested: false,
                 stop_requested: false,
                 halted: false,
@@ -780,6 +938,7 @@ impl Runtime {
                 commit_holder: None,
                 running: false,
                 run_kind: None,
+                startup_recovering: false,
                 stop_phase: None,
                 stop_item_id: None,
                 stop_while_paused: false,
@@ -788,6 +947,7 @@ impl Runtime {
                 last_progress: None,
                 suppress_launch: false,
                 snapshot_pending: false,
+                snapshot_dirty: false,
                 workers: vec![],
                 release_recovery: None,
                 lane_counters: HashMap::new(),
@@ -806,6 +966,7 @@ impl Runtime {
             cv: Condvar::new(),
             persist: Mutex::new(()),
             abort: Mutex::new(Arc::new(AtomicBool::new(false))),
+            folder_scan_at:Mutex::new(std::time::Instant::now()),
         })
     }
     pub fn lock(&self) -> MutexGuard<'_, RtState> {
@@ -814,6 +975,13 @@ impl Runtime {
     pub fn manifest(&self) -> Manifest {
         self.lock().manifest.clone()
     }
+    fn snapshot(&self) -> Snap {
+        let (m, recovering) = { let s = self.lock(); (s.manifest.clone(), s.startup_recovering) };
+        let mut snap = Snap::of(&m);
+        if recovering { snap.head.insert("startupRecovering".into(), json!(true)); }
+        snap
+    }
+
     pub fn signal(&self) -> Arc<AtomicBool> {
         self.abort.lock().unwrap().clone()
     }
@@ -870,6 +1038,8 @@ pub struct Inner {
     pub listeners: Mutex<Vec<(u64, Listener)>>,
     pub listener_seq: AtomicU64,
     pub shutting_down: AtomicBool,
+    preview_active: AtomicBool,
+    speed_test_active: AtomicBool,
     pub command: Mutex<()>,
     pub owner_seq: AtomicU64,
     pub reads: Arc<(Mutex<usize>, Condvar)>,
@@ -889,11 +1059,67 @@ pub struct Inner {
 #[derive(Clone)]
 pub struct Service(pub Arc<Inner>);
 
+pub struct PreviewLease(Service);
+pub struct SpeedTestLease(Service);
+impl Drop for SpeedTestLease {
+    fn drop(&mut self) { self.0.0.speed_test_active.store(false, Ordering::SeqCst); }
+}
+impl Drop for PreviewLease {
+    fn drop(&mut self) { self.0.0.preview_active.store(false, Ordering::SeqCst); }
+}
+
 pub fn service_error(code: &str) -> Fail {
     Fail::code(code)
 }
 
 impl Service {
+    /// Reserve the whole server without changing a job. A requested test may
+    /// borrow an owner pause only after discovery and every worker have drained.
+    /// The command lock makes this check atomic with start/resume/retry.
+    pub fn try_speed_test(&self, requested: bool) -> SResult<Option<SpeedTestLease>> {
+        self.mutate(|| {
+            if self.0.shutting_down.load(Ordering::SeqCst) { return Err(service_error("SERVICE_SHUTDOWN")); }
+            if self.preview_active() || self.speed_test_active() { return Ok(None); }
+            for rt in self.0.jobs.lock().unwrap().values() {
+                let s = rt.lock();
+                if !s.children.is_empty() || !s.encodes.is_empty() || !s.in_flight.is_empty() || s.commit_holder.is_some()
+                    || s.node_checks.values().any(|n| *n > 0) || (s.manifest.state().is_terminal() && s.running) { return Ok(None); }
+            }
+            for j in self.list_summaries()? {
+                if ["completed", "failed", "cancelled"].contains(&j["state"].as_str().unwrap_or("")) { continue; }
+                if !requested || j["state"] != "paused" || !j["recovery"].is_null() { return Ok(None); }
+                // A persisted owner pause has no work in this process until resumed.
+                let Some(rt) = j["id"].as_str().and_then(|id| self.runtime_of(id)) else { continue };
+                let s = rt.lock();
+                let drained = if s.running {
+                    s.pause_requested && s.producer_done && s.parked_workers >= s.live_workers
+                } else {
+                    s.live_workers == 0
+                };
+                if !drained || s.preview_pause.is_some()
+                    || !s.children.is_empty() || !s.encodes.is_empty() || !s.in_flight.is_empty() || s.commit_holder.is_some()
+                    || s.node_checks.values().any(|n| *n > 0) || s.recovery_required || s.cancel_requested || s.stop_requested {
+                    return Ok(None);
+                }
+            }
+            self.0.speed_test_active.store(true, Ordering::SeqCst);
+            Ok(Some(SpeedTestLease(self.clone())))
+        })
+    }
+    pub fn speed_test_active(&self) -> bool { self.0.speed_test_active.load(Ordering::SeqCst) }
+    /// Reserve the converter while idle (parked jobs may keep their ownership).
+    /// The command lock closes the idle-check/start-or-resume race.
+    pub fn try_preview(&self) -> SResult<Option<PreviewLease>> {
+        self.mutate(|| {
+            if self.0.shutting_down.load(Ordering::SeqCst) { return Err(service_error("SERVICE_SHUTDOWN")); }
+            if self.preview_active() || self.speed_test_active() || super::runtime::preview_conversion(self)?.is_some() { return Ok(None); }
+            self.0.preview_active.store(true, Ordering::SeqCst);
+            Ok(Some(PreviewLease(self.clone())))
+        })
+    }
+
+    pub fn preview_active(&self) -> bool { self.0.preview_active.load(Ordering::SeqCst) }
+
     pub fn new(o: Options) -> Service {
         Service(Arc::new(Inner {
             o,
@@ -901,6 +1127,8 @@ impl Service {
             listeners: Mutex::new(vec![]),
             listener_seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
+            preview_active: AtomicBool::new(false),
+            speed_test_active: AtomicBool::new(false),
             command: Mutex::new(()),
             owner_seq: AtomicU64::new(1),
             reads: Arc::new((Mutex::new(0), Condvar::new())),
@@ -1004,12 +1232,13 @@ impl Service {
             return;
         }
         if urgent || self.0.o.snapshot_interval_ms == 0 {
-            let snap = Snap::of(&rt.manifest());
+            let snap = rt.snapshot();
             self.emit_snapshot(rt, snap);
             return;
         }
         {
             let mut s = rt.lock();
+            s.snapshot_dirty = true;
             if s.snapshot_pending {
                 return;
             }
@@ -1018,12 +1247,21 @@ impl Service {
         let me = self.clone();
         let rt = rt.clone();
         let ms = self.0.o.snapshot_interval_ms;
-        std::thread::spawn(move || {
+        // Keep one delivery worker per running job. Hold the pending guard through
+        // delivery and coalesce the changes made while listeners handle the snapshot.
+        std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(ms));
-            rt.lock().snapshot_pending = false;
-            if me.has_listeners() {
-                let snap = Snap::of(&rt.manifest());
-                me.emit_snapshot(&rt, snap);
+            let dirty = {
+                let mut s = rt.lock();
+                std::mem::take(&mut s.snapshot_dirty)
+            };
+            if dirty && me.has_listeners() {
+                me.emit_snapshot(&rt, rt.snapshot());
+            }
+            let mut s = rt.lock();
+            if !s.running && !s.snapshot_dirty {
+                s.snapshot_pending = false;
+                break;
             }
         });
     }
@@ -1106,6 +1344,17 @@ impl Service {
                 if let Some(p) = &phase {
                     changes.push(("replacementPhase", Some(p.clone().into())));
                 }
+                if snapshot.get("phase").is_some() {
+                    if let Some(a) = snapshot.get("publicationArtifact") {
+                        changes.push(("expectedOutput", Some(json!({"size": a["size"], "sha256": a["sha256"]}))));
+                    }
+                }
+                if let Some(dispute) = snapshot["itemFields"].get("replacementDispute") {
+                    changes.push(("replacementDispute", Some(dispute.clone())));
+                }
+                if let Some(method) = snapshot["itemFields"].get("replacementMethod") {
+                    changes.push(("replacementMethod", Some(method.clone())));
+                }
                 if let Some(e) = snapshot.get("itemFields").and_then(|f| f.get("expectedSource")) {
                     if super::jobstore::normalize::truthy(e) {
                         changes.push(("expectedSource", Some(e.clone())));
@@ -1117,7 +1366,10 @@ impl Service {
                 };
                 *c2.lock().unwrap() = Some(comb.clone());
                 if phase.is_none() && (item_scope || !s.is_lead(&item_id)) {
-                    return Some(Patch::new().items(items));
+                    let patch = Patch::new().items(items);
+                    return Some(if item_scope && s.manifest.state().is_terminal() {
+                        patch_terminal_ownership(patch, &s.manifest, &base, &comb)
+                    } else { patch });
                 }
                 let mut p = Patch::new();
                 if let Some(ph) = &phase {
@@ -1174,7 +1426,9 @@ impl Service {
             if s.running || self.0.shutting_down.load(Ordering::SeqCst) {
                 return Ok(rt.clone());
             }
-            rt.aborted() || s.recovery_required || s.cancel_requested || s.halted
+            // The terminal worker can still call forget_finished after waking idle
+            // waiters. Its pointer must identify only the run that just ended.
+            s.manifest.state().is_terminal() || rt.aborted() || s.recovery_required || s.cancel_requested || s.halted
         };
         if !spent {
             return Ok(rt);
@@ -1259,7 +1513,16 @@ impl Service {
 
     /// start(config): the new job's id
     pub fn start(&self, config: &Value) -> SResult<String> {
+        self.start_part(config, None)
+    }
+
+    fn start_part(&self, config: &Value, folder_run: Option<&str>) -> SResult<String> {
+        let mut config = config.clone();
+        if let Some(c) = config.as_object_mut() { c.shift_remove("deviceSettingsSource"); }
+        let config = &config;
         self.mutate(|| {
+            if self.speed_test_active() { return Err(service_error("SPEED_TEST_RUNNING")); }
+            if self.preview_active() { return Err(service_error("JOB_ACTIVE")); }
             if self.0.shutting_down.load(Ordering::SeqCst) {
                 return Err(service_error("SERVICE_SHUTDOWN"));
             }
@@ -1279,9 +1542,16 @@ impl Service {
             if !active.is_empty() && !Self::may_run_alongside(config, &active.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>()) {
                 return Err(service_error("JOB_ACTIVE"));
             }
+            let parts = self.folder_parts(config, folder_run)?;
+            let folders = self.start_folder_report(config, &parts)?;
+            if let Some(id) = self.resume_folder_part(config, &parts, &folders)? { return Ok(id); }
             let now = (self.0.o.now)();
             let mut initial = Map::new();
+            if let Some(part) = parts.first() {
+                initial.insert("folderWaitRun".into(), json!(part.run));
+            }
             initial.insert("config".into(), config.clone());
+            if folders.has_warning() || folders.storage.is_some() { initial.insert("folderWarning".into(), json!(folders)); }
             initial.insert("state".into(), JobState::Discovering.into());
             initial.insert("createdAt".into(), json!(now));
             initial.insert("updatedAt".into(), json!(now));
@@ -1306,10 +1576,8 @@ impl Service {
 
     /// get(id) as a Snap (its clips not copied)
     pub fn get_snap(&self, id: &str) -> SResult<Snap> {
-        let m = match self.runtime_of(id) {
-            Some(rt) => rt.manifest(),
-            None => self.0.o.store.load(id).map_err(Fail::from)?.ok_or_else(|| service_error("JOB_NOT_FOUND"))?,
-        };
+        if let Some(rt) = self.runtime_of(id) { return Ok(rt.snapshot()); }
+        let m = self.0.o.store.load(id).map_err(Fail::from)?.ok_or_else(|| service_error("JOB_NOT_FOUND"))?;
         Ok(Snap::of(&m))
     }
 
@@ -1394,27 +1662,71 @@ impl Service {
     /// liveJobs()
     pub fn live_jobs(&self) -> Vec<Value> {
         self.0.jobs.lock().unwrap().values().map(|rt| {
-            let m = rt.manifest();
-            json!({ "id": m.id(), "state": m.state(), "autoConvert": m.config().get("autoConvert") == Some(&Value::Bool(true)) })
+            let s = rt.lock();
+            let m = &s.manifest;
+            let mut job = json!({ "id": m.id(), "state": m.state(), "autoConvert": m.config().get("autoConvert") == Some(&Value::Bool(true)), "sourceRoot": m.config().get("sourceRoot").cloned().unwrap_or(Value::Null) });
+            if let Some(block) = m.get("permissionBlock") { job["permissionBlock"] = block.clone(); }
+            // (a job still waiting for its startup recovery runs on once let go)
+            if let Some(rec) = m.get("recovery").filter(|r| !r.is_null()) { job["recovery"] = rec.clone(); }
+            // (a Pause asked for and still letting the clips in progress finish)
+            if s.pause_requested { job["pauseRequested"] = json!(true); }
+            job
         }).collect()
     }
 
-    /// pause(id)
-    pub fn pause(&self, id: &str) -> SResult<Value> {
-        self.pause_snap(id).map(|s| s.to_value())
-    }
-
-    /// pause, its answer a [`Snap`] (no copy of every clip)
-    pub fn pause_snap(&self, id: &str) -> SResult<Snap> {
+    /// Claim only a pause this preview actually requests. Existing owner,
+    /// recovery and network pauses are never claimed or resumed by a preview.
+    pub fn pause_for_preview(&self, id: &str) -> SResult<Option<u64>> {
         self.mutate(|| {
             let rt = self.ensure_runtime(id)?;
-            if rt.manifest().state().is_terminal() {
-                return Ok(Snap::of(&rt.manifest()));
+            {
+                let s = rt.lock();
+                if !s.running || s.pause_requested || s.cancel_requested || s.stop_requested || s.recovery_required
+                    || s.manifest.state().is_terminal() || matches!(s.manifest.state(), JobState::Paused | JobState::PausedNetwork) {
+                    return Ok(None);
+                }
             }
-            rt.lock().pause_requested = true;
-            self.emit(&rt, "pause_requested", vec![]);
-            Ok(Snap::of(&rt.manifest()))
+            let token = self.0.owner_seq.fetch_add(1, Ordering::SeqCst);
+            self.pause_now(id, Some(token))?;
+            Ok(Some(token))
         })
+    }
+
+    pub fn resume_after_preview(&self, id: &str, token: u64) -> SResult<()> {
+        self.mutate(|| {
+            let Some(rt) = self.runtime_of(id) else { return Ok(()) };
+            {
+                let s = rt.lock();
+                if s.preview_pause != Some(token) || !s.pause_requested || s.cancel_requested || s.stop_requested
+                    || s.manifest.state().is_terminal() || self.0.shutting_down.load(Ordering::SeqCst) { return Ok(()); }
+            }
+            self.resume_now(id).map(|_| ())
+        })
+    }
+
+    /// pause(id): the owner's new request also revokes any preview's claim.
+    pub fn pause(&self, id: &str) -> SResult<Value> { self.pause_snap(id).map(|s| s.to_value()) }
+
+    pub fn pause_snap(&self, id: &str) -> SResult<Snap> { self.mutate(|| self.pause_now(id, None)) }
+
+    fn pause_now(&self, id: &str, owner: Option<u64>) -> SResult<Snap> {
+        let rt = self.ensure_runtime(id)?;
+        if rt.manifest().state().is_terminal() { return Ok(Snap::of(&rt.manifest())); }
+        {
+            let mut s = rt.lock(); s.pause_requested = true; s.preview_pause = owner;
+        }
+        // Taking over an existing permission wait revokes its automatic resume.
+        self.update(&rt, |s| {
+            if s.manifest.str("pauseReason") == Some(FOLDER_WORK_READY) {
+                return Some(Patch::new().set("pauseReason", Value::Null));
+            }
+            s.manifest.get("permissionBlock").map(|block| {
+                let patch = Patch::new().set("permissionBlock", Value::Null);
+                if s.manifest.get("folderWarning").is_none() { patch.set("folderWarning", block.clone()) } else { patch }
+            })
+        })?;
+        self.emit(&rt, "pause_requested", vec![]);
+        Ok(Snap::of(&rt.manifest()))
     }
 
     fn wake_paused(rt: &Runtime) {
@@ -1429,18 +1741,53 @@ impl Service {
         self.resume_snap(id).map(|s| s.to_value())
     }
 
-    /// resume, its answer a [`Snap`] (no copy of every clip)
     pub fn resume_snap(&self, id: &str) -> SResult<Snap> {
+        self.mutate(|| self.resume_now(id))
+    }
+
+    pub fn resume_folder_wait(&self, id: &str) -> SResult<Value> {
         self.mutate(|| {
-            let rt = self.live_runtime(id)?;
-            let (state, pause_requested, running, from) = {
-                let s = rt.lock();
-                (s.manifest.state(), s.pause_requested, s.running, recorded_from(&s.manifest))
-            };
-            if state != JobState::Paused && !pause_requested {
+            let rt = self.ensure_runtime(id)?;
+            let m = rt.manifest();
+            if m.state() != JobState::Paused || (m.get("permissionBlock").is_none() && m.str("pauseReason") != Some(FOLDER_WORK_READY)) {
                 return Err(service_error("JOB_NOT_PAUSED"));
             }
-            if from == Some(JobState::Replacing) && !running {
+            self.resume_now(id).map(|s| s.to_value())
+        })
+    }
+
+    fn resume_now(&self, id: &str) -> SResult<Snap> {
+        if self.speed_test_active() { return Err(service_error("SPEED_TEST_RUNNING")); }
+        if self.preview_active() { return Err(service_error("JOB_ACTIVE")); }
+        let rt = self.live_runtime(id)?;
+        // A drained worker can have persisted Paused just before releasing
+        // its run. A startup transaction must settle before an external resume.
+        let finishing = {
+            let s = rt.lock();
+            // A clean pause can queue Resume before the startup gate opens.
+            // Recovery clears its marker when it puts work back in the queue,
+            // before it records a requested pause. Acknowledging Resume in
+            // that window would let the pending pause overwrite it.
+            let parking = s.pause_requested && s.manifest.state() != JobState::Paused;
+            if s.startup_recovering && (parking || s.manifest.get("recovery").is_some_and(super::jobstore::normalize::truthy)) {
+                return Err(Fail { code: Some("RECOVERY_IN_PROGRESS".into()), retryable: true, ..Default::default() });
+            }
+            s.running && !s.consuming && s.manifest.state() == JobState::Paused && s.producer_done
+        };
+        if finishing { self.wait_idle(&rt); }
+        rt.lock().preview_pause = None;
+        let (state, pause_requested, running, from) = {
+            let s = rt.lock();
+            (s.manifest.state(), s.pause_requested, s.running, recorded_from(&s.manifest))
+        };
+        if state != JobState::Paused && !pause_requested {
+            return Err(service_error("JOB_NOT_PAUSED"));
+        }
+        if rt.manifest().str("pauseReason") == Some("journal-space-low") {
+            self.0.o.staging.check_journal_space(id).map_err(Fail::from)?;
+            self.update(&rt, |_| Some(Patch::new().set("pauseReason", Value::Null)))?;
+        }
+        if from == Some(JobState::Replacing) && !running {
                 // (no longer asked to pause, or the job would pause again as soon as it goes on)
                 let asked = {
                     let mut s = rt.lock();
@@ -1468,23 +1815,24 @@ impl Service {
                 Self::wake_paused(&rt);
                 if let Some(now) = retry {
                     let (service, id) = (self.clone(), id.to_string());
-                    std::thread::spawn(move || super::runtime::retry_recoveries(&service, vec![(id, now)]));
+                    std::thread::spawn(move || super::runtime::retry_recoveries(&service, None, vec![(id, now)]));
                 }
                 self.emit(&rt, "resumed", vec![]);
                 return Ok(Snap::of(&rt.manifest()));
             }
+            self.prepare_folder_resume(&rt)?;
             self.release_interrupted_save(&rt, false)?;
             let m = rt.manifest();
             if m.str("activeItemId").is_some() && m.get("recovery").is_some_and(super::jobstore::normalize::truthy) {
                 return Err(service_error("RECOVERY_REQUIRED"));
-            }
-            {
-                let mut s = rt.lock();
-                s.pause_requested = false;
-                s.pause_persisted = false;
-            }
-            self.update(&rt, |_| Some(Patch::new().state(JobState::Waiting).set("recovery", Value::Null)))?;
-            Self::wake_paused(&rt);
+        }
+        {
+            let mut s = rt.lock();
+            s.pause_requested = false;
+            s.pause_persisted = false;
+        }
+        self.update(&rt, |_| Some(Patch::new().state(JobState::Waiting).set("recovery", Value::Null)))?;
+        Self::wake_paused(&rt);
             let idle = {
                 let mut s = rt.lock();
                 s.resumed_in_recovery = s.running && s.run_kind == Some("recovery") && !s.consuming;
@@ -1495,11 +1843,13 @@ impl Service {
             }
             self.emit(&rt, "resumed", vec![]);
             Ok(Snap::of(&rt.manifest()))
-        })
     }
 
     fn queued_ids(m: &Manifest) -> Vec<String> {
-        m.items.iter().filter(|i| i.state() == ItemState::Queued).map(|i| i.id().to_string()).collect()
+        let (mut retries, normal):(Vec<_>,Vec<_>)=m.items.iter().filter(|i|i.state()==ItemState::Queued)
+            .partition(|i|i.str("resultCode").as_deref()==Some("gpu-memory-retry"));
+        retries.extend(normal);
+        retries.into_iter().map(|i|i.id().to_string()).collect()
     }
 
     /// A job resumed while its recovery was ending has nothing running it once that ended
@@ -1548,18 +1898,17 @@ impl Service {
             if m.state() == JobState::Cancelled {
                 return Ok(Snap::of(&m));
             }
-            {
-                let mut s = rt.lock();
-                s.cancel_requested = true;
-                s.queue_closed = true;
-            }
-            rt.do_abort();
-            Self::wake_paused(&rt);
-            self.terminate_children(&rt);
+            self.request_cancel(&rt);
             if rt.lock().running {
                 // (bounded, as Discard's: the other jobs' commands wait behind this one; a job whose
                 // thread is still stuck on a dead share is finalized by that thread when it ends)
                 self.wait_idle_for(&rt, std::time::Duration::from_secs(30));
+                // (a run that ended without finishing it, a recovery that left the job paused just
+                // as the Cancel came, is finished here)
+                let ended = { let s = rt.lock(); !s.running && s.cancel_requested };
+                if ended && !rt.manifest().state().is_terminal() {
+                    self.finalize(&rt)?;
+                }
             } else {
                 self.finalize(&rt)?;
             }
@@ -1567,29 +1916,81 @@ impl Service {
         })
     }
 
+    fn request_cancel(&self, rt: &Runtime) {
+        {
+            let mut state = rt.lock();
+            state.cancel_requested = true;
+            state.queue_closed = true;
+        }
+        rt.do_abort();
+        Self::wake_paused(rt);
+        self.terminate_children(rt);
+    }
+
     /// discard(id)
     pub fn discard(&self, id: &str) -> SResult<Value> {
         self.mutate(|| {
             if let Some(rt) = self.runtime_of(id) {
-                {
-                    let mut s = rt.lock();
-                    s.cancel_requested = true;
-                    s.queue_closed = true;
+                if rt.lock().running {
+                    self.request_cancel(&rt);
+                    self.wait_idle_for(&rt, std::time::Duration::from_secs(30));
+                    if rt.lock().running { return Err(service_error("JOB_ACTIVE")); }
                 }
-                rt.do_abort();
-                Self::wake_paused(&rt);
-                self.terminate_children(&rt);
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                let mut s = rt.lock();
-                while s.running && std::time::Instant::now() < deadline {
-                    s = rt.cv.wait_timeout(s, std::time::Duration::from_millis(100)).unwrap().0;
-                }
-                drop(s);
-                self.0.jobs.lock().unwrap().remove(id);
             }
             self.0.o.store.discard(id).map_err(Fail::from)?;
+            self.0.jobs.lock().unwrap().remove(id);
             self.emit_raw("discarded", id, None, vec![]);
             Ok(json!({ "jobId": id, "discarded": true }))
+        })
+    }
+
+    /// Explicit recovery of temporary failures, including older GPU shortfalls
+    /// whose encode stderr was not retained. A user pause remains a pause.
+    pub fn retry_temporary(&self, id: &str) -> SResult<Value> {
+        self.mutate(|| {
+            if self.speed_test_active() {return Err(service_error("SPEED_TEST_RUNNING"));}
+            if self.preview_active() {return Err(service_error("JOB_ACTIVE"));}
+            let rt=self.ensure_runtime(id)?;
+            let m=rt.manifest();
+            let paused=m.state()==JobState::Paused;
+            {
+                let s=rt.lock();
+                if s.recovery_required || m.get("recovery").is_some_and(|r|!r.is_null()) || recorded_from(&m)==Some(JobState::Replacing) {
+                    return Err(service_error("RECOVERY_REQUIRED"));
+                }
+                if paused {
+                    let drained=if s.running {s.pause_requested && s.producer_done && s.parked_workers>=s.live_workers} else {s.live_workers==0};
+                    if !drained || s.preview_pause.is_some() || s.cancel_requested || s.stop_requested
+                        || !s.in_flight.is_empty() || !s.children.is_empty() || !s.encodes.is_empty() || s.commit_holder.is_some()
+                        || s.node_checks.values().any(|n|*n>0) {return Err(service_error("JOB_ACTIVE"));}
+                } else if s.running || !matches!(m.state(),JobState::Completed|JobState::Failed) {return Err(service_error("JOB_ACTIVE"));}
+            }
+            let selected:Vec<String>=m.items.iter().filter(|i|temporary_retry(&i.value())).map(|i|i.id().to_string()).collect();
+            if selected.is_empty() {return Err(service_error("NO_FAILED_ITEMS"));}
+            let rt=self.live_runtime(id)?;
+            self.recheck_run_storage(&rt, m.config())?;
+            let selected_ids:std::collections::HashSet<String>=selected.iter().cloned().collect();
+            for id in &selected {
+                let item=m.item(id).unwrap();
+                if !self.reconcile_item_ownership(&rt,id,Some(ownership_of(&item.value())),false)? {return Err(service_error("RECOVERY_REQUIRED"));}
+            }
+            self.update(&rt,|s| {
+                let items=s.manifest.items.iter().map(|i|if selected_ids.contains(i.id()) {
+                    let gpu=matches!(i.str("resultCode").as_deref(), Some("gpu-memory-exhausted" | "frame-count-mismatch" | "encoder-crashed"));
+                    ItemIn::Raw(merge(&i.value(),&vec![("state",Some(ItemState::Queued.into())),("attempts",Some(json!(0))),
+                        ("failure",None),("resultCode",Some(json!(if gpu {"gpu-memory-retry"} else {"temporary-retry"})))]))
+                } else {ItemIn::Trusted(i.clone())}).collect();
+                Some(Patch::new().state(if paused {JobState::Paused} else {JobState::Waiting}).set("summary",Value::Null)
+                    .set("summaryDismissed",json!(false)).set("failure",Value::Null).items(items))
+            })?;
+            if paused {
+                let mut s=rt.lock();
+                for id in selected.into_iter().rev() {if !s.queue.contains(&id) {s.queue.push_front(id);}}
+            } else {
+                {let mut s=rt.lock();s.queue.clear();s.queue_closed=false;s.producer_done=false;}
+                self.launch(&rt,false,Self::queued_ids(&rt.manifest()));
+            }
+            Ok(public_snapshot(&rt.manifest()))
         })
     }
 
@@ -1601,7 +2002,9 @@ impl Service {
     /// retry_failed, its answer a [`Snap`] (no copy of every clip)
     pub fn retry_failed_snap(&self, id: &str) -> SResult<Snap> {
         self.mutate(|| {
-            let rt = self.live_runtime(id)?;
+            if self.speed_test_active() { return Err(service_error("SPEED_TEST_RUNNING")); }
+            if self.preview_active() { return Err(service_error("JOB_ACTIVE")); }
+            let rt = self.ensure_runtime(id)?;
             let m = rt.manifest();
             if recorded_from(&m) == Some(JobState::Replacing) {
                 return Err(service_error("RECOVERY_REQUIRED"));
@@ -1612,18 +2015,21 @@ impl Service {
             if !matches!(m.state(), JobState::Completed | JobState::Failed) {
                 return Err(service_error("JOB_NOT_RETRYABLE"));
             }
-            if !m.items.iter().any(|i| i.state() == ItemState::Failed) {
+            let retry = |i: &Arc<super::jobstore::Item>| i.state() == ItemState::Failed && !legacy_unfinished(&i.value());
+            if !m.items.iter().any(retry) {
                 return Err(service_error("NO_FAILED_ITEMS"));
             }
-            for item in m.items.iter().filter(|i| i.state() == ItemState::Failed) {
+            let rt = self.live_runtime(id)?;
+            self.recheck_run_storage(&rt, m.config())?;
+            for item in m.items.iter().filter(|i| retry(i)) {
                 if !self.reconcile_item_ownership(&rt, item.id(), Some(ownership_of(&item.value())), false)? {
-                    super::say::warn(format!("[CONVERTER] Retry failed refused: the files clip {:?} ({id} {}) kept from its failed run could not be cleaned up, so no clip ran again", item.str("relativePath").unwrap_or_default(), item.id()));
+                    log_line(format!("[CONVERTER] Retry failed refused: the files clip {:?} ({id} {}) kept from its failed run could not be cleaned up, so no clip ran again", item.str("relativePath").unwrap_or_default(), item.id()));
                     return Err(service_error("RECOVERY_REQUIRED"));
                 }
             }
             let lanes = self.lanes_with_newer_counts(&m);
             self.update(&rt, |s| {
-                let items = s.manifest.items.iter().map(|i| if i.state() == ItemState::Failed {
+                let items = s.manifest.items.iter().map(|i| if retry(i) {
                     ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Queued.into())), ("attempts", Some(json!(0))), ("failure", None), ("resultCode", None)]))
                 } else {
                     ItemIn::Trusted(i.clone())
@@ -2203,7 +2609,11 @@ pub(crate) mod snap_tests {
                         c["failure"] = json!({ "code": code, "retryable": false });
                         c["resultCode"] = json!(code);
                     }
-                    2 => c["state"] = json!("skipped"),
+                    2 => {
+                        c["state"] = json!("skipped");
+                        c["resultCode"] = json!(if i % 2 == 0 { "folder-not-writable" } else { "too-short" });
+                        if i % 2 == 0 { c["failure"] = json!({"code":"folder-not-writable","retryable":true}); }
+                    }
                     3 => {
                         c["ownedPaths"] = json!({ "stagedSource": format!("/data/converter-temp/{i}.mp4") });
                     }
@@ -2231,6 +2641,17 @@ pub(crate) mod snap_tests {
             set_failure_detail(id, &format!("item-{i:06}"), Some(&format!("detail of {i}")));
         }
         m
+    }
+
+    #[test]
+    fn folder_wait_snapshots_keep_only_recorded_detail_and_render_the_rest_on_demand() {
+        let m = job("folder-waits", 600);
+        set_failure_detail(m.id(), "item-000002", Some("folder was read-only"));
+        let snap = Snap::of(&m);
+        set_failure_detail(m.id(), "item-000002", None);
+        assert_eq!(snap.item(2)["failure"]["detail"], "folder was read-only", "detail at this revision");
+        assert!(!snap.detailed.contains_key("item-000016"), "a folder wait with no recorded detail needs only the shared clip");
+        assert_eq!(snap.item(16)["failure"]["detail"], DETAIL_NOT_KNOWN);
     }
 
     #[test]
@@ -2307,7 +2728,13 @@ mod transition_cost {
         let of = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
         // (what Snap::of did before: every clip's refusal detail looked up at once)
         let t = std::time::Instant::now();
-        for _ in 0..reps { let s = Snap::of(&cur); std::hint::black_box(s.detailed().len()); }
+        for _ in 0..reps {
+            let s = Snap::of(&cur);
+            let detailed: HashMap<_, _> = s.items.iter().enumerate().filter_map(|(n, it)| {
+                with_detail_from(&it.value(), |id| s.detailed.get(id).cloned()).map(|row| (n, row))
+            }).collect();
+            std::hint::black_box(detailed);
+        }
         let eager = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
         eprintln!("N={n}: Snap::of with every refusal detail looked up (as before) {eager:.2} ms");
         let s = Snap::of(&cur);
@@ -2322,7 +2749,7 @@ mod transition_cost {
         }
         let count = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
         let t = std::time::Instant::now();
-        for _ in 0..reps { std::hint::black_box(s.clip_tally()); }
+        for _ in 0..reps { std::hint::black_box(s.clip_counts()); }
         let tally = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
         eprintln!("N={n}: manifest clone {clone:.2} ms, Snap::of {of:.2} ms, clip count reading every clip's fields (as before) {count:.2} ms, clip tally {tally:.2} ms");
         let _ = std::fs::remove_dir_all(&root);

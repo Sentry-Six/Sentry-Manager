@@ -1,7 +1,8 @@
 // Encoder: start, watch and steer conversions through /api/converter/invoke/* and
 // the /api/converter/events stream. Per-lane throughput comes from /api/stats.
 import '/web/vehicleEncoding.js';
-import { clipFailureWhy } from '/web/clipFailure.js';
+import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
+import { clipFailureWhy, withKeptOriginals } from '/web/clipFailure.js';
 import { resultText, errorWords } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
 import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
@@ -42,10 +43,15 @@ const ERRORS = {
   NETWORK_ERROR: 'Could not reach the server.',
   TIMEOUT: 'The server took too long to answer.'
 };
-const errText = (e) => (e?.code === 'DEVICE_UNSUPPORTED' && e.details ? `${e.details.device} can't encode ${String(e.details.codec).toUpperCase()}. Set it to 0 or pick another codec.` : ERRORS[e?.code] || errorWords(e?.code));
+function errText(e) {
+  if (e?.code === 'CONVERTER_FAILED') return window.SentryVehicleEncoding.errorText(e);
+  if (e?.code === 'DEVICE_UNSUPPORTED' && e.details) return `${e.details.device} can't encode ${String(e.details.codec).toUpperCase()}. Set it to 0 or pick another codec.`;
+  return ERRORS[e?.code] || errorWords(e?.code);
+}
+
 // a refused read is not "no conversion"
 const NOT_SHOWN = 'Only an admin can see the Encoder, and from outside only when the rules in Settings → Security allow it.';
-const readProblem = (err) => (/only watch|home network/i.test(String(err?.code || '')) ? NOT_SHOWN : err?.code === 'CONVERTER_STARTING' ? 'The converter is starting…' : 'What converts could not be read. Trying again when the server answers.');
+const readProblem = (err) => err?.code === 'CONVERTER_FAILED' ? window.SentryVehicleEncoding.errorText(err) : (/only watch|home network/i.test(String(err?.code || '')) ? NOT_SHOWN : err?.code === 'CONVERTER_STARTING' ? 'The converter is starting…' : 'What converts could not be read. Trying again when the server answers.');
 const unwrap = (r) => {
   if (r?.ok) return r.value;
   throw Object.assign(new Error(errText(r?.error)), { code: r?.error?.code });
@@ -53,8 +59,17 @@ const unwrap = (r) => {
 const STATE_TONE = { encoding: 'cyan', discovering: 'violet', waiting: 'violet', staging: 'violet', verifying: 'cyan', copying: 'cyan', replacing: 'cyan', 'writing-telemetry': 'cyan', paused: 'amber', paused_network: 'amber', completed: 'green', failed: 'red', cancelled: '' };
 
 export default {
-  async mount(el, { params }) {
+  async mount(el, { params, seq }) {
+    const c = await readAfterStartup(() => invoke('getCapabilities'), seq, () => {
+      el.innerHTML = '<div class="phead"><h1>Encoder</h1><p role="status">The converter is starting…</p></div>';
+    });
+    if (!seq()) return;
+    if (c.error?.code === 'CONVERTER_FAILED') {
+      el.innerHTML = `<section class="card"><h1>Encoder ${chip('failed', 'red')}</h1><p role="alert">${esc(errText(c.error))}</p></section>`;
+      return;
+    }
     let snap = null;
+    let startupError = null;
     let problem = ''; // why what converts cannot be shown
     let live = null;
     let enc = null; // /api/stats encoder block
@@ -141,6 +156,7 @@ export default {
         return [live?.waitingOnNode ? 'on node / verify / save' : 'verify / save', 'violet'];
       }
       if (i.state === 'queued') return [snap?.state === 'discovering' ? 'discovered' : 'waiting', ''];
+      if (i.resultCode === 'source-unfinished-file') return ['kept as recorded', ''];
       if (i.state === 'completed' && i.offTarget) return [`kept · ${i.offTarget.savedPercent}% smaller (target ${i.offTarget.targetPercent}%)`, 'amber'];
       if (i.state === 'completed') return [i.kind === 'asset' || i.eligibleVideo === false ? 'copied' : 'done', 'green'];
       if (i.state === 'failed') return [`failed: ${resultText(i.failure?.code || i.resultCode)}`, 'red'];
@@ -150,6 +166,13 @@ export default {
 
     // ---------- header + KPIs ----------
     function drawHead() {
+      if (startupError) {
+        const failed = startupError.code === 'CONVERTER_FAILED';
+        $('#enc-state').innerHTML = chip(failed ? 'failed' : 'starting', failed ? 'red' : 'violet');
+        $('#enc-sub').textContent = failed ? errText(startupError) : 'The converter is starting…';
+        $('#enc-actions').replaceChildren();
+        return;
+      }
       const s = snap;
       const stName = s?.state || (problem ? 'not shown' : 'idle');
       $('#enc-state').innerHTML = chip(stName.replace('_', ' '), STATE_TONE[stName] || '');
@@ -159,6 +182,13 @@ export default {
       bus.emit('converter-state', s?.state || null);
       const jv = jobVehicle();
       $('#enc-sub').innerHTML = s ? `<span class="mono">${esc(s.id.slice(0, 8))}</span> · ${esc(jv?.name || s.config?.sourceRoot || '')} → ${esc(String(s.config?.codec || '').toUpperCase())} · ${esc(s.config?.outputMode === 'replace' ? 'replace originals' : `copies in ${s.config?.destinationRoot}`)} · verify ${esc(s.config?.verifyMode || 'full')}${s.config?.autoConvert ? ' · automatic' : ''} · started ${esc(isoish(s.createdAt))}` : problem ? esc(problem) : 'No conversion yet. Set one up on the left.';
+      const recovery = recoveryText(s);
+      if (recovery) {
+        $('#enc-actions').innerHTML = `<p role="status">${esc(recovery)}</p>`;
+        $('#enc-backup').replaceChildren();
+        delete $('#enc-backup').dataset.html;
+        return;
+      }
       const a = [];
       if (s && RUNNING.has(s.state)) a.push(`<button class="btn" type="button" data-job="pause">${icon('pause')}Pause</button>`);
       if (s && (s.state === 'paused' || s.state === 'paused_network')) a.push(`<button class="btn primary" type="button" data-job="resume">${icon('play')}Resume</button>`);
@@ -330,7 +360,7 @@ export default {
           const [label, tone] = itemState(i);
           const saved = i.outputBytes && i.sourceBytes && i.kind === 'video' ? (1 - i.outputBytes / i.sourceBytes) * 100 : null;
           // a failed clip's reason (failure.detail), in plain words on a row of its own
-          const why = i.state === 'failed' ? clipFailureWhy(i.failure) : null;
+          const why = clipFailureWhy(i);
           const whyRow = why ? `<tr class="ist-why"><td colspan="8"><div class="why-box"><span>${esc(why.plain)}</span>${why.detail ? `<code>${esc(why.detail)}</code>` : ''}</div></td></tr>` : '';
           return `<tr class="ist-${esc(i.state)}${why ? ' has-why' : ''}"><td class="mono small ell" title="${esc(i.relativePath)}">${esc(String(i.relativePath || '').split('/').slice(-2).join('/'))}</td><td class="small">${esc(String(i.group || '').replace('Clips', ''))}</td><td class="small">${esc(i.camera || i.assetType || '')}</td><td${why ? ` title="${esc(why.plain)}${why.detail ? `\n${esc(why.detail)}` : ''}"` : ''}>${chip(label, tone)}</td><td class="r num">${bytes(i.sourceBytes)}</td><td class="r num">${i.outputBytes ? bytes(i.outputBytes) : '—'}</td><td class="r num">${saved === null ? '—' : pct(saved, 1)}</td><td class="r num">${i.attempts ?? 0}</td></tr>${whyRow}`;
         }).join('') || `<tr><td colspan="8" class="muted" style="padding:14px">${snap ? 'No clips match.' : problem ? esc(problem) : 'No conversion yet.'}</td></tr>`}</tbody>`;
@@ -682,7 +712,7 @@ export default {
       if (!s || !s.id) return;
       if (snap && s.id === snap.id && !force && Number.isSafeInteger(s.revision) && s.revision < lastRev) return;
       if (snap && s.id === snap.id && !s.items && snap.items) s = { ...snap, ...s, items: snap.items, pause: s.pause };
-      snap = s;
+      snap = withKeptOriginals(s);
       lastRev = s.revision ?? lastRev;
     }
     let drawQueued = false;
@@ -705,6 +735,8 @@ export default {
     }
     async function refreshCurrent() {
       const r = await invoke('getCurrent');
+      if (!seq()) return;
+      startupError = ['CONVERTER_FAILED', 'CONVERTER_STARTING'].includes(r.error?.code) ? r.error : null;
       if (r.ok) {
         if (r.value) applySnap(r.value, true);
         else snap = null;
@@ -761,7 +793,7 @@ export default {
     }
 
     // ---------- start ----------
-    const [d, c, a, x] = await Promise.all([invoke('devices'), invoke('getCapabilities'), invoke('getAuto'), api('/api/stats').catch(() => ({}))]);
+    const [d, a, x] = await Promise.all([invoke('devices'), invoke('getAuto'), api('/api/stats').catch(() => ({}))]);
     devices = d.ok ? d.value?.devices || [] : [];
     devAnswer = d.ok ? d.value : null;
     // (a node's number set under Nodes, also from another interface or browser)

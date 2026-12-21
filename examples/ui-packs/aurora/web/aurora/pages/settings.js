@@ -405,7 +405,7 @@ async function system(box) {
   const v = sys.version || {};
   box.innerHTML = `<section class="panel"><div class="panel-head"><h2>System</h2></div><dl class="kv">
     <dt>Version</dt><dd class="mono"${buildTip(v) ? ` title="${esc(buildTip(v))}"` : ''}>${esc(buildText(v, v.version || 'development'))}</dd>
-    <dt>Converter</dt><dd>${sys.converter?.ready ? `ready · replace originals ${esc(caps.replacement)} · cleanup ${esc(caps.ownershipCleanup)}` : `not ready (${esc(sys.converter?.error || 'starting')})`}</dd>
+    <dt>Converter</dt><dd>${sys.converter?.ready ? `ready · replace originals ${esc(caps.replacement)} · cleanup ${esc(caps.ownershipCleanup)}` : sys.converter?.error === 'CONVERTER_FAILED' ? `Couldn't start: ${esc(sys.converter.message)}` : `not ready (${esc(sys.converter?.error || 'starting')})`}</dd>
     <dt>Safe rename helper</dt><dd>${sys.nativeHelper ? 'installed' : 'missing (link + unlink fallback)'}</dd>
     <dt>GPUs</dt><dd>${gpus.length ? gpus.join('<br>') : 'none visible (the CPU encoders are used)'}</dd>
     ${(g.hints || []).length ? `<dt>GPU hints</dt><dd>${g.hints.map(esc).join('<br>')}</dd>` : ''}

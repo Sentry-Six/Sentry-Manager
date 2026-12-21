@@ -336,7 +336,7 @@ async function system(box) {
   const gpus = [...(sys.gpu?.nvidia || []).map((g) => `${g.name} (driver ${g.driver})`), ...(sys.gpu?.gpus || []).filter((g) => g.vendor !== 'nvidia').map((g) => `${g.name || g.vendorName} · ${g.node}${g.virtual ? ' · not a GPU' : g.passedThrough ? (g.encodes ? ` · encodes ${Object.entries(g.encodes).filter(([, x]) => x).map(([k]) => k.toUpperCase()).join(', ') || 'nothing'}` : '') : ' · not passed into the container'}`)];
   box.innerHTML = `<section class="card"><header class="card-h"><h2>System</h2></header><dl class="kv">
     <dt>version</dt><dd class="mono" title="${esc(buildTip(sys.version || {}))}">${esc(buildText(sys.version, ctx.host?.version || 'dev'))}</dd>
-    <dt>converter</dt><dd>${sys.converter?.ready ? `ready · replace originals ${esc(caps.replacement)} · cleanup ${esc(caps.ownershipCleanup)} · publication ${esc(caps.separatePublication)}` : `not ready (${esc(sys.converter?.error || 'starting')})`}</dd>
+    <dt>converter</dt><dd>${sys.converter?.ready ? `ready · replace originals ${esc(caps.replacement)} · cleanup ${esc(caps.ownershipCleanup)} · publication ${esc(caps.separatePublication)}` : sys.converter?.error === 'CONVERTER_FAILED' ? `Couldn't start: ${esc(sys.converter.message)}` : `not ready (${esc(sys.converter?.error || 'starting')})`}</dd>
     <dt>safe rename helper</dt><dd>${sys.nativeHelper ? 'installed' : 'missing (link + unlink fallback)'}</dd>
     <dt>GPUs</dt><dd>${gpus.length ? gpus.map(esc).join('<br>') : 'none visible (the CPU encoders are used)'}</dd>
     ${(sys.gpu?.hints || []).length ? `<dt>GPU hints</dt><dd class="small">${sys.gpu.hints.map(esc).join('<br>')}</dd>` : ''}

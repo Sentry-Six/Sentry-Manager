@@ -41,6 +41,13 @@ fn check(id: &str, group: &str, label: &str, status: &str, detail: &str, hint: &
     json!({ "detail": detail, "hint": hint, "id": id, "group": group, "label": label, "status": status })
 }
 
+fn encoder_failure(message: &str) -> Value {
+    let mut failure = check("encoder", "Video", "Encoder", "bad", &format!("The Encoder couldn't start: {message}"), "Fix the problem, then restart the container.");
+    failure["code"] = json!("CONVERTER_FAILED");
+    failure["message"] = json!(message);
+    failure
+}
+
 /// How much of a share is free (0 to 1), when its size is known.
 fn free_ratio(st: &ShareStatus) -> Option<f64> {
     match (st.total_bytes.filter(|t| *t != 0.0), st.free_bytes) {
@@ -174,6 +181,20 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
         }
     }
 
+    // Full folder walk once per health request/startup, never per clip. Access
+    // queries neither create probe files nor change directory mtimes.
+    for (n,config) in ctx.converter_folders().iter().enumerate() {
+        let report=crate::converter::folder_access::scan(config);
+        if let Some(storage) = &report.storage {
+            out.push(check(&format!("converter-storage-{n}"), "Video", "Saving shrunk clips",
+                if storage.blocked { "warn" } else { "ok" }, &storage.message, ""));
+        }
+        let unreadable=report.roots.iter().any(|r|r.unreadable.count>0);
+        if !report.has_warning() && !unreadable {continue;}
+        out.push(check(&format!("converter-folders-{n}"),"Video","Shrinking folder permissions",
+            "warn",&report.detail(),&report.hint));
+    }
+
     // ---- video tools
     let ten = Duration::from_secs(10);
     let ff = sys::first_line(&ctx.ffmpeg_path(), &["-hide_banner", "-version"], ten);
@@ -186,7 +207,9 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
     out.push(check("ffprobe", "Video", "ffprobe runs", if fp.is_ok() { "ok" } else { "bad" }, fp.as_ref().err().map_or("", |e| e.as_str()), if fp.is_ok() { "" } else { "The image is damaged: install it again (see Settings → Updates)." }));
     let gpus = ctx.usable_gpus();
     let conv = ctx.converter();
-    if !conv.ready {
+    if let Some(message) = &conv.message {
+        out.push(encoder_failure(message));
+    } else if !conv.ready {
         out.push(check("encoder", "Video", "Converter", "warn", "The converter has not started.", "See the logs below for why."));
     } else if conv.encoding_now {
         out.push(check("encoder", "Video", "GPU encoder", "skip", "Not tested while something converts (a busy GPU would fail the test).", ""));
@@ -254,6 +277,16 @@ impl Health {
         self.last.lock().unwrap().clone()
     }
 
+    /// A page may have run Health before the last startup attempt. Keep
+    /// the other checks and their timestamps intact.
+    pub fn converter_failed(&self, message: &str) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(checks) = last.as_mut().and_then(|v| v["checks"].as_array_mut()) else { return };
+        if let Some(encoder) = checks.iter_mut().find(|c| c["id"] == "encoder") {
+            *encoder = encoder_failure(message);
+        }
+    }
+
     /// Runs every check; a run already going is waited for and its result given.
     pub fn run(&self, ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>, startup: bool) -> Value {
         {
@@ -274,9 +307,17 @@ impl Health {
             }
         }
         let _over = Over(self);
-        let list = checks(ctx, snapshots);
+        let mut list = checks(ctx, snapshots);
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        // If startup ended during this run, don't write an old warning back
+        // over the failure that converter_failed just recorded.
+        if let Some(encoder) = list.iter_mut().find(|c| c["id"] == "encoder" && c["status"] == "warn") {
+            if let Some(message) = ctx.converter().message {
+                *encoder = encoder_failure(&message);
+            }
+        }
         let res = json!({ "at": now_ms(), "checks": list, "startup": startup });
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(res.clone());
+        *last = Some(res.clone());
         res
     }
 
@@ -374,9 +415,14 @@ pub fn startup_check(ctx: &dyn OpsCtx, health: &Health, notes: &Notes, snapshots
     if let Some(e) = unkept {
         ctx.log("health", Level::Error, &format!("Startup check: its notifications were not kept: {e}"));
     }
+    for c in checks.iter().filter(|c|c["status"]=="warn" && c["id"].as_str().is_some_and(|id|id.starts_with("converter-folders-"))) {
+        ctx.log("health",Level::Warn,&format!("Startup check: {}: {}",s(c,"label"),s(c,"detail")));
+    }
     if !bad.is_empty() {
         let text: Vec<String> = bad.iter().map(|c| format!("{}{}", s(c, "label"), if s(c, "detail").is_empty() { String::new() } else { format!(" ({})", s(c, "detail")) })).collect();
         ctx.log("health", Level::Error, &format!("Startup check: {}", text.join("; ")));
+    } else if checks.iter().any(|c|c["status"]=="warn") {
+        ctx.log("health", Level::Info, "Startup check: no failed checks; review the warnings in Health");
     } else {
         ctx.log("health", Level::Info, &format!("Startup check: all {} checks passed or were skipped", checks.len()));
     }
@@ -518,5 +564,29 @@ mod tests {
         *ctx.ffmpeg.lock().unwrap() = "true".into();
         startup_check(&*ctx, &h, &notes, None);
         assert!(store::list(&ctx.db(), true, 200, None).unwrap().iter().all(|n| n["dedupeKey"] != "health:ffmpeg"));
+    }
+}
+
+#[cfg(test)]
+mod readonly_tests {
+    use super::*;
+    use crate::ops::{testing::FakeCtx,ctx::VehicleInfo};
+    use std::os::unix::fs::{PermissionsExt,MetadataExt};
+    #[test]
+    fn readonly_health_names_child_folders_without_writing_to_them() {
+        let ctx=FakeCtx::new(); let root=ctx.data_dir().join("footage");
+        let folder=root.join("SavedClips/generated"); std::fs::create_dir_all(&folder).unwrap();
+        let before=std::fs::metadata(&folder).unwrap();
+        std::fs::set_permissions(&folder,std::fs::Permissions::from_mode(0o555)).unwrap();
+        ctx.vehicles.lock().unwrap().push(VehicleInfo{id:"generated".into(),name:"Generated".into(),roots:vec![root.to_string_lossy().into()],..Default::default()});
+        let findings=checks(&*ctx,None);
+        std::fs::set_permissions(&folder,std::fs::Permissions::from_mode(0o755)).unwrap();
+        let finding=findings.iter().find(|c|c["id"].as_str().is_some_and(|id|id.starts_with("converter-folders-")));
+        assert!(finding.is_some(),"missing folder health finding: {findings:?}");
+        let finding=finding.unwrap(); assert_eq!(finding["status"],"warn");
+        let text=finding.to_string(); for expected in ["1 folder", "SavedClips/generated", "uid/gid", "read and search", "write and search", "new footage"] {assert!(text.contains(expected),"{expected}: {text}");}
+        let after=std::fs::metadata(&folder).unwrap(); assert_eq!((before.mtime(),before.mtime_nsec()),(after.mtime(),after.mtime_nsec()));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(),0);
+        assert!(!checks(&*ctx,None).iter().any(|c|c["id"].as_str().is_some_and(|id|id.starts_with("converter-folders-"))),"healthy folder scans must preserve existing health answers");
     }
 }

@@ -1,13 +1,13 @@
 {
-  "generatedFrom": "tools/contract/routes.js (static reading of the source; regenerate with `node tools/contract/routes.js`)",
+  "generatedFrom": "Original Node contract, extended by hand for the Rust preview route and converter commands. See tools/contract/README.md.",
   "totals": {
-    "serverRoutes": 196,
-    "serverRouterRoutes": 176,
+    "serverRoutes": 197,
+    "serverRouterRoutes": 177,
     "serverInlineRoutes": 20,
-    "serverApiRoutes": 187,
-    "serverDistinctApiPaths": 162,
+    "serverApiRoutes": 188,
+    "serverDistinctApiPaths": 163,
     "byAccess": {
-      "admin": 98,
+      "admin": 99,
       "can-now-token": 2,
       "can-token": 3,
       "metrics-token": 1,
@@ -15,21 +15,21 @@
       "public": 7,
       "signed-in": 79
     },
-    "uiCallSites": 798,
-    "uiDistinctCalls": 208,
+    "uiCallSites": 799,
+    "uiDistinctCalls": 209,
     "uiCallSitesBySource": {
       "aurora": 104,
       "built-in": 241,
       "daylight": 110,
       "flux": 113,
       "horizon": 110,
-      "sentry": 117,
+      "sentry": 118,
       "studio": 3
     },
     "uiMethodUnknown": 52,
     "liveChannels": 2,
     "liveEventTypes": 5,
-    "converterIpcChannels": 22,
+    "converterIpcChannels": 31,
     "uiCallsWithoutRoute": 0,
     "routesNoUiCalls": 14,
     "routesNoUiCallsExternal": 12,
@@ -3154,6 +3154,22 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/converter/previews/:id/images/:asset",
+      "area": "Converter and encoder",
+      "auth": "session",
+      "access": "admin",
+      "confirmPassword": false,
+      "kind": "router",
+      "response": "binary",
+      "query": [],
+      "source": "lean/src/wire/converter_preview.rs:image",
+      "callSites": 1,
+      "calledFrom": [
+        "sentry"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/studio/readDir",
       "area": "Viewer, clip ranges, telemetry and speed",
@@ -3672,7 +3688,8 @@
     },
     {
       "name": "getCurrent",
-      "call": "POST /api/converter/invoke/getCurrent"
+      "call": "POST /api/converter/invoke/getCurrent",
+      "note": "Job snapshots may include folderWarning while shrinking continues. permissionBlock identifies a permission pause. Truncated snapshots include whole-job itemKeptCounts by reason and itemFolderWaitCount for camera clips waiting for folder access."
     },
     {
       "name": "pause",
@@ -3724,7 +3741,8 @@
     },
     {
       "name": "getAuto",
-      "call": "POST /api/converter/invoke/getAuto"
+      "call": "POST /api/converter/invoke/getAuto",
+      "note": "Per-source folderAccess reports the scan. blocked is true for a permission-refused start or a permission pause."
     },
     {
       "name": "setAuto",
@@ -3749,6 +3767,47 @@
     {
       "name": "setLanes",
       "call": "POST /api/converter/invoke/setLanes"
+    },
+    {
+      "name": "previewStart",
+      "call": "POST /api/converter/invoke/previewStart",
+      "note": "Queue a measured preview for a vehicle and return its id."
+    },
+    {
+      "name": "previewGet",
+      "call": "POST /api/converter/invoke/previewGet",
+      "note": "Read the state and the latest results for a preview id."
+    },
+    {
+      "name": "previewCancel",
+      "call": "POST /api/converter/invoke/previewCancel",
+      "note": "Request cancellation of a preview by id."
+    },
+    {
+      "name": "requestSpeedTest",
+      "call": "POST /api/converter/invoke/requestSpeedTest"
+    },
+    {
+      "name": "applySpeedTest",
+      "call": "POST /api/converter/invoke/applySpeedTest"
+    },
+    {
+      "name": "failedClips",
+      "call": "POST /api/converter/invoke/failedClips"
+    },
+    {
+      "name": "keptClips",
+      "call": "POST /api/converter/invoke/keptClips",
+      "note": "Pages clips kept as recorded by jobId and offset. Returns total, nextOffset, and up to 100 items with their relative paths, states, and result codes."
+    },
+    {
+      "name": "retryTemporary",
+      "call": "POST /api/converter/invoke/retryTemporary"
+    },
+    {
+      "name": "checkFolders",
+      "call": "POST /api/converter/invoke/checkFolders",
+      "note": "Returns the folder inventory plus startBlocked. newestFolder names the newest dated read-only example when present. rootBlocked is true for a permission-denied root. New warnings include roots[].folders (all observed denied paths with ownership, leaf and optional filesystem/mountReadOnly) and fixHost (platform, containerized, docker and optional containerId)."
     }
   ],
   "liveChannels": [
@@ -10427,6 +10486,14 @@
       "source": "web/workLimitsSettings.js:89",
       "how": "api",
       "route": "GET /api/settings/work-limits"
+    },
+    {
+      "method": "GET",
+      "path": "/api/converter/previews/:id/images/:asset",
+      "raw": "/api/converter/previews/:id/images/:asset",
+      "source": "examples/ui-packs/sentry/web/s6/pages/encoder.js",
+      "how": "img",
+      "route": "GET /api/converter/previews/:id/images/:asset"
     }
   ],
   "mismatches": {

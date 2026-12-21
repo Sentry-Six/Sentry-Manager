@@ -43,21 +43,22 @@ const ERRORS = {
   CANCELLED: 'Cancelled.'
 };
 export function explain(err) {
+  if (err?.code === 'CONVERTER_FAILED') return `The Encoder couldn't start: ${err.message?.replace(/\.$/, '') || 'Check the server log for details'}. Fix the problem, then restart the container.`;
   if (err?.code === 'DEVICE_UNSUPPORTED' && err.details?.device) return `${err.details.device} can’t encode ${CODEC[err.details.codec] || err.details.codec}. Set it to 0 or pick another codec.`;
   return ERRORS[err?.code] || errorWords(err?.code);
 }
 
 /** Counts of a snapshot, whether its item list is complete or trimmed. */
 export function counts(s) {
-  const items = Array.isArray(s?.items) ? s.items : [];
-  const n = (st) => s?.itemStateCounts?.[st] ?? items.filter((i) => i.state === st).length;
-  const total = s?.itemCount ?? items.length;
-  const completed = n('completed');
-  const skipped = n('skipped');
-  const failed = n('failed');
-  const queued = n('queued');
-  const working = s?.itemStateCounts?.active ?? items.filter((i) => i.state === 'processing').length;
-  return { total, completed, skipped, failed, queued, working, done: completed + skipped + failed };
+  const items = (s?.items || []).filter(i => i.kind === 'video');
+  const byState = s?.videoStateCounts;
+  const n = state => byState ? byState[state === 'processing' ? 'active' : state] || 0 : items.filter(i => i.state === state).length;
+  const total = byState ? Object.values(byState).reduce((sum, count) => sum + count, 0) : items.length;
+  const completed = n('completed'), skipped = n('skipped'), failed = n('failed');
+  const done = completed + skipped + failed;
+  const noneConverted = (s?.counters?.files ?? completed) === 0 && (done === total || !ACTIVE.has(s?.state));
+  const fraction = total && !noneConverted ? done / total : 0;
+  return { total, completed, skipped, failed, queued:n('queued'), working:n('processing'), done, fraction };
 }
 
 /** Clips per minute and time left, from the last two minutes of progress. */

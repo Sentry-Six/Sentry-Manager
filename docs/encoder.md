@@ -75,14 +75,31 @@ the vehicles, with *Remove*.
 - **Safe replacement.** In replace mode an original is only removed after its
   converted copy is verified, and only if it is still exactly the file that
   was converted (device, inode, size and SHA-256 are checked). The copy is
-  moved in with a no-replace rename, which also holds on SMB. Clips copy
+  moved in only if the destination name is empty. Clips copy
   their conversions to the share at the same time; only the renames that
   swap a clip in go one clip at a time. Each copy is read back in full right
   after it is written; in the swap the original gets a full check right
   before it is moved aside, and the copy and the moved original are then
-  checked by device, inode, size and modification time (fully again if any
-  of those changed). On the Encoder page, "Save / replace" includes the copy
+  checked by device, inode, size and modification time on local filesystems
+  and supported Unraid user shares. Network and desktop mounts use full
+  content checks through the final backup removal. On the Encoder page, "Save / replace" includes the copy
   and "Wait to save" is the wait for those renames.
+- **Unraid user shares.** One event folder under `/mnt/user` can contain
+  clips from several disks. Encoder moves the original to its backup name
+  before placing the verified copy at the vacant clip name. It checks the
+  final copy before removing the backup. If another program is reading
+  the original, Unraid can keep its bytes under a temporary
+  `.fuse_hidden…` name in the event folder. Encoder checks that every extra
+  link belongs to that same original and leaves those names to Unraid.
+  The reader can finish, and Unraid frees the space when the last reader
+  closes the clip. An unexplained hard link still stops replacement.
+  To keep future events together,
+  set the share's **Split level** to allow splitting through the clip group
+  (`SentryClips` or `SavedClips`) and keep each dated event folder on one
+  disk. For `share/SentryClips/<event>/<clip>`, choose **Automatically split
+  only the top two directory levels**. Count one more level for each folder
+  between the share and the clip group. Changing this setting affects new
+  writes. [Unraid share settings](https://docs.unraid.net/unraid-os/using-unraid-to/manage-storage/shares/#split-level)
 - **Separate destination**, if you pick it: the originals stay and the
   converted copies go to a folder you choose (under `/data/converted` or a
   vehicle's share). A vehicle whose folder is read-only for this server can
@@ -142,7 +159,7 @@ the vehicles, with *Remove*.
   (checked when the clip is verified). GPUs and nodes are not used for it
   (with several GPUs the Encoder shows one number for it instead of the
   rows), and `CPU_ENCODER_PRESET` does not change it.
-- **Every clip ends up in one codec.** With *Constant quality*, *Smallest
+- **Profiles without a size target.** With *Constant quality*, *Smallest
   (CPU only)* or a custom bitrate, a clip that does not come out smaller
   (busy repeater footage, night, rain) is encoded again at 85% of its
   original bitrate, then 60%, instead of staying H.264. Only if even that is
@@ -151,15 +168,293 @@ the vehicles, with *Remove*.
   little bigger, as long as it passed every other check. Turning it on also
   tries again the clips automatic conversion had left as they were for this
   reason.
-- **Size profiles** (5%, 20%, 50% smaller) retry a clip that comes out too
-  big at a lower bitrate; *Keep clips that can't reach the size target*
-  (off by default) then keeps it anyway, if it is smaller than the original
-  and passed every other check, and marks it "kept: 14% smaller (target 20%)".
+- **Size profiles** aim for 5%, 20% or 50% smaller. If a verified copy saves
+  space but misses the target, the converter retries it at a lower bitrate.
+  *Keep clips that can't reach the size target* lets it use a smaller copy
+  that still misses after the retry and shows the savings, for example
+  “kept: 14% smaller (target 20%)”. With that option off (the Expert
+  default), a smaller copy that still misses the target fails verification.
+  If a verified copy is the same size as the original or larger, the
+  converter discards it and records `no-savings`. Replace mode leaves the
+  original in place. Separate-folder mode copies it unchanged. The 85% and
+  60% retries and *Always convert, even if larger* apply only to profiles
+  without a size target.
 - **Gave up is not forever.** The automatic window stops retrying a clip
   after it fails three times, or when converting it would not save space.
   When an update changes the converter, those clips are tried again once.
+  The next eligible automatic run rechecks clips that previously failed
+  with `not-smaller`, including ones that reached the three-failure limit.
+  The earlier job keeps its original results.
 - **After a restart** the Encoder page shows the job that is running now,
   even if the page was left open while the server restarted.
+
+## Guided setup (Sentry)
+
+In the Sentry interface, the Encoder walks through what to keep as
+recorded, how much to shrink older footage, and when to run.
+
+**Keep recent footage as recorded.** The keep window leaves the newest
+footage alone and shrinks footage once it is older than the chosen number
+of days. It starts at 30 days. Choose 3, 7, 14, 30 or 60 days, or a custom
+number from 1 to 365. Days follow the vehicle's time zone. The keep window
+never deletes anything; cleanup rules still decide what gets deleted.
+Choose which kinds of clips to shrink and their order. Saved, Sentry and
+Recent are all included by default, in that order.
+
+**Space levels** all use H.265:
+
+- **Standard** uses Balanced (`balanced`), aiming for about 20% smaller.
+- **Medium**, the recommended default, uses Aggressive (`aggressive`),
+  aiming for about 50% smaller.
+- **High** uses Smallest (`smallest`), aiming for about 60% smaller. It uses
+  the CPU and can take longer.
+
+These are targets, not promised savings. The **preview** picks one Saved
+clip and one Sentry clip from the vehicle's original front-camera footage.
+It shrinks about six seconds around the save or trigger at each level,
+using the same settings as a real run. Compare the original and smaller
+copy, including the zoomed detail. Sizes and savings are measured on that
+sample. Your footage is only read. **Try another clip** picks another event.
+The preview waits while another preview or a shrinking run is using the
+encoder.
+
+**When to check** offers every night at an hour you choose (02:00 by
+default), once a week on a chosen weekday, once a month on day 1–28, or
+**As clips age**, which checks every hour. Calendar times use the browser's
+time zone, shown on the page. The schedule is shared by every vehicle that
+shrinks automatically. A check starts work; it does not set a finish time.
+**Only when electricity is cheapest** uses the hours in Settings >
+Electricity price. Work pauses outside those hours and resumes when they
+return.
+
+**Finish the first catch-up run as soon as possible** is on by default.
+It starts shrinking footage already outside the keep window after setup,
+ignoring the schedule and electricity hours until caught up. Later runs
+follow the schedule. Turning a vehicle back on, shortening its keep window,
+including another kind of clip or changing the level can start another
+catch-up run. **Pause** holds until you press **Resume**, even when the next
+scheduled check arrives.
+
+Review the choices and confirm replacement before turning on automatic
+shrinking. Each smaller copy is checked before it replaces the original.
+The status screen shows progress, space saved and the next check.
+
+A verified copy that saves no space appears under **kept as recorded** with
+the reason **Wouldn't get smaller, so it was left as is.** Expand the count to
+see how many clips were kept for each reason. Choose **See clips** for file
+names grouped by reason. The run summary lists clips waiting for folder access
+separately. Event files and clips already converted stay out of the summary.
+
+Clips with a proven source defect appear in **kept as recorded**: two frames
+sharing a timestamp, a NAL extending beyond its recorded sample boundary, or
+a sample table whose header or declared entries are missing bytes
+(`source-unfinished-sample-table`). That reason requires proof from the original;
+it does not describe a complete two-sample recorder shutdown stub.
+
+**The car changed its video settings partway through this recording. Left as is
+so nothing is lost.** This reason (`source-mixed-video-settings`) appears when
+the original video track lists multiple sample descriptions. Shrinking stops
+before encoding because the converter can't verify the pictures and driving
+data across that change. Replace mode leaves the file in place. Separate-folder
+mode copies the original bytes. The next eligible automatic run rechecks
+previous failures and remembers each recording it keeps.
+
+An H.264 recording can start between keyframes and stop before the next one.
+Before encoding, the converter checks originals shorter than one second, plus
+clips declaring exactly two frames. Using the duration and frame count already
+read by ffprobe catches subsecond shutdown clips before they reach the GPU.
+Normal recordings incur no extra decode at admission.
+
+The same decode checks both shutdown cases. For clips declaring two frames or
+lasting at most 100 ms, one playable frame qualifies as **Too short to shrink**
+(`too-short`). A clean, complete decode with packets and an explicitly empty
+list of frames qualifies as `source-no-playable-frames`. Sentry shows
+**The car stopped recording before any picture could play.** Genuine short clips with multiple
+playable frames continue through normal shrinking and verification.
+
+If a recording loses a keyframe, later frames can refer to a picture the
+decoder never received. If applying the source timing or verifying the encode
+reveals a source/output frame-count mismatch, the converter checks the original
+once for that attempt. If a clean software decode reads every expected video
+packet and produces fewer pictures than the recording presents, the clip
+appears under **kept as recorded** with the reason
+`source-missing-reference-frames`. An MP4 edit list can trim the recording
+even when the decoder reads additional packets. The encoder may produce more
+or fewer frames than the software decoder. In either case, replace mode
+leaves the original in place and separate-folder mode copies its original
+bytes. A fully decodable original, a source file that changes during the
+attempt, or an inconclusive proof leaves the mismatch eligible for its usual
+retry options. The next eligible automatic run rechecks previous failures and
+remembers a proven kept clip.
+
+If the encoder crashes, fails without writing output, or produces an MP4 with
+no video samples, the converter also checks the original. It removes the
+partial candidate and uses the same proof before it can keep the recording.
+A failed encode needs no second encode to identify a stub. The proof has a
+30-second timeout, cancellation and an output limit. A decoder error, missing
+result or interrupted decode leaves the source unclassified.
+
+For a playable original or an inconclusive proof, an unexpected signal gives
+`encoder-crashed`. The container log and current job detail identify the signal.
+The original stays in place. A GPU crash can be transient, so **Retry clips that
+failed for temporary reasons** can queue it for a later, single-encode GPU
+retry. A CPU crash remains failed. Ordinary encoder failures retain their
+normal fallback behavior, and an MP4 with no video samples remains
+`encoded-no-video-samples`.
+
+The next eligible automatic run checks previously failed stubs, including
+older items marked failed with `cancelled`. It keeps proven originals without
+a manual retry or an index reset. An owner-cancelled job stays cancelled and a
+user pause continues to wait for **Resume**.
+
+Expand the list for relative paths and a plain reason; **Show more clips** reads more
+pages. These originals are left alone in replace mode (copied unchanged in
+copy mode). Other source, encode, verification and cleanup errors still count
+under **Needs attention**. The sentence and **Current run** counts use the same
+job; older job summaries do not replace the current run's numbers.
+
+GPU memory exhaustion is temporary. An explicit memory-allocation error from
+NVENC/CUDA, VA-API or QSV rejects that encode even if ffmpeg reports success;
+the frame-count check still has zero tolerance. The converter cleans up the
+candidate and tries again with one encode at a time on that GPU, at most three
+attempts total. The status screen says when clips will be retried. A pause is
+kept, and a failed retry leaves the original in place. **Retry clips that failed
+for temporary reasons** queues eligible failures; it also offers a fresh check
+for older GPU frame-count failures whose encode logs were not retained. It never
+queues `invalid-h264` and never resumes a paused run.
+
+NVIDIA lanes use the configured parallel count as an upper bound. Before each
+encode, a bounded `nvidia-smi` query checks free memory by PCI address, and a
+shared reservation prevents simultaneous workers spending the same budget.
+The estimate is 512 MiB plus 96 bytes per pixel, rounded up to MiB, with 128 MiB
+left free. At 2896×1876 this is 1,010 MiB per encode: 1,304 MiB free admits one.
+Unknown dimensions budget for UHD. This conservative estimate is checked with
+synthetic readings and the reported one-versus-four encode observations; it is
+not a measured allocation for every driver. Reservations also leave headroom
+for allocations still growing. Unreadable memory telemetry keeps the existing
+lane behavior; a detected memory failure still serializes the GPU for 60 seconds.
+An admission wait ends after 30 seconds and counts toward the bounded attempts.
+
+**Speed test.** Before the first automatic run, a setup without chosen device
+settings tests temporary copies of original H.264 clips on this server. It uses
+H.265 at the selected space level and the configured verification mode. Each
+local GPU is tested on its own at 1, 2, 4, 6 and 8 clips at once; High tests the
+CPU instead. It chooses the lightest successful setting within 5% of the fastest
+for each device. It never replaces footage during the test. A change to the
+server's devices prompts another test for settings managed by the speed test.
+
+Automatic tests wait until every conversion job has finished and no preview is
+running. **Test again** may also run while a job is fully paused by you, after
+its current work has stopped. The job stays paused; Resume is unavailable until
+the test finishes. Tests never pause, cancel or resume jobs themselves. If no
+original clips remain, or a test fails or is cancelled, shrinking keeps the
+existing settings and the status screen explains why the test did not finish.
+
+Settings chosen in Expert stay yours. A requested test shows its recommendation
+beside your current setting; **Use these settings** saves it for automatic
+shrinking. The status card shows measured speed, device counts and the
+test date. Step 2 shows a speed estimate only when a result exists for that
+level. Speeds measured on each device separately are approximate when used
+together, since they share the server and footage storage.
+The test samples current GPU memory too, including other applications' usage,
+and does not test or recommend a parallel level beyond that budget. Its result
+shows when memory limited the test and how much was already in use.
+
+**Expert** opens the full Encoder controls. The switch only changes the
+view; it never saves settings or starts work. Saving in Expert keeps the
+keep window and calendar schedule. Changing the interval or time window
+there replaces the calendar schedule with that timing. Settings outside
+the three levels appear as **Customized in Expert** in guided setup.
+
+## Footage folder permissions
+
+A read-only folder affects the clips that need it. For example, if March
+footage is due for shrinking and today's upload folder is read-only, the
+March clips can still shrink. Step 4 of guided setup, Encoder status and
+Health show how many folders need attention, the newest dated example when
+available, folder owners and modes, and the app's uid/gid.
+
+Expert starts, guided setup and automatic checks can proceed with writable
+work. A read-only root or a batch whose eligible clips all need read-only
+folders still blocks a start. A setup with no footage due yet can wait for its
+schedule. In separate-copy mode the source folder and the output folder both
+need write and search permission. For new output folders the server checks
+the nearest existing parent.
+
+During a run the worker checks each clip's folders and periodically refreshes
+the whole-share warning. A clip that hits a permission denial waits as
+`skipped / folder-not-writable`. Its original stays in place. The job
+continues through the other clips and pauses for permissions when only
+blocked clips remain. Publication checks the folders again. If a permission
+change prevents removal of a prepared copy, the job retains its ownership
+record for cleanup after access returns.
+
+Give the affected folders to the user the app runs as, with write and search
+permission. On Unraid, use **Tools > Docker Safe New Perms**, or correct
+ownership and permissions with `chown`/`chmod`. Check ACL masks and read-only
+mounts too. Correct the uploader's permissions so tomorrow's folders arrive
+writable. The permission check uses the server's effective user and groups.
+The separate replacement check uses throwaway files on network and desktop mounts.
+
+Repairing even one waiting clip's folders lets the job continue. Automatic
+checks revisit permission pauses, including those saved by older builds.
+**Encoder > Check again** requests a check now. Automatic resumes follow the
+electricity window, with the existing catch-up exception for automatic jobs.
+A pause you requested still waits for **Resume**. Completed clips keep their
+results when other clips retry.
+
+The next automatic check retries queued items from an interrupted run, clips
+waiting for folder permissions, and older `publication-artifact-changed`
+failures, including those recorded as nonretryable. Previously converted clips
+remain in the conversion index and are not encoded again. There is no need to
+clear the index or delete job history. For an older failed catch-up run, fix the
+folders and press **Check again** with automatic shrinking enabled.
+
+A discovery error on a child folder or file is recorded with a count and a few
+paths, and discovery continues elsewhere. Health lists inaccessible paths too.
+The next run tries them again. An unreadable source root stops discovery with
+the root path and the actual error.
+
+## NAS shares and Docker Desktop
+
+When the container reaches footage over NFS, SMB/CIFS or a desktop bind mount,
+the file operations available inside the container depend on the mount and its
+options. Encoder tests replacement using small, generated files in a private
+folder on the footage mount before starting a replace job. The check also
+covers selected mounts nested below the footage root. **Encoder** shows the
+result during setup. **Health** shows the last replacement check.
+
+On a share that passes, Encoder moves the original aside, then saves the
+verified copy only if the clip name is still empty. It checks the file contents
+while holding the files open. Two writes can have the same modification time
+on a NAS. A timestamp alone cannot prove that the bytes are unchanged.
+
+- **NFS.** A reader can keep the original under a temporary `.nfs…` name in
+  the same folder. Encoder checks the original's identity and accounts for
+  every link. Leave these entries for the NFS client to remove when the last
+  reader closes. If the share keeps returning stale information, Encoder
+  retains the recovery records.
+- **SMB/CIFS.** A player, indexer or other program can hold a clip open and
+  prevent a rename or deletion. Once the original is safely back at its name,
+  Encoder works through the other clips and tries the busy clip once more.
+  If it is still in use, the next automatic run can pick it up.
+- **Docker Desktop.** Windows drive mounts (including WSL `9p`/drvfs) and
+  macOS file sharing (virtiofs, gRPC FUSE or osxfs) use the same check. If
+  the mount cannot identify the files consistently, protect an occupied name,
+  or account for an open file after removal, replacement is blocked before
+  encoding. Choose **Expert → Separate folder** and use a destination that
+  supports safe publication, such as a local Linux volume. Originals remain
+  on the source drive. Encoder never switches the output setting on its own.
+
+Old backup or temporary copy names without a matching job record stay in
+place on these mounts. Their names alone cannot establish which bytes are safe
+to remove.
+
+A stop during the check can leave a hidden `.sentry-replace-check-…` folder
+containing only test data created by the check. Encoder ignores abandoned
+check folders. A stop during an actual replacement uses the job's recorded
+backup, verified copy and recovery information. When the evidence is
+inconclusive, keep those files for recovery.
 
 ## GPU
 

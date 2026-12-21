@@ -8,8 +8,28 @@ use super::*;
 use crate::converter::snapshot::Registry;
 use std::sync::Arc;
 
+// Tests replacing the process-wide owned-path hook must own its whole lifetime.
+pub(super) static OWNED_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const JOB: &str = "job-1";
 const ITEM: &str = "item-000001";
+
+#[path = "mover_tests.rs"]
+mod mover_tests;
+#[path = "split_share_tests.rs"]
+mod split_share_tests;
+#[path = "fuse_hidden_tests.rs"]
+mod fuse_hidden_tests;
+#[path = "network_share_tests.rs"]
+mod network_share_tests;
+
+#[test]
+fn memory_bound_cleaned_publication_releases_its_capability() {
+    let e = setup("cleaned-capability");
+    assert!(e.tx.cleanup_publication(Some(&e.artifact), None).unwrap());
+    assert!(!Path::new(&e.artifact.path).exists());
+    assert!(!e.registry.validate(&e.artifact, crate::converter::snapshot::Validate::Consume), "cleanup before publication must release the live capability too");
+}
 
 fn sha(b: &[u8]) -> String {
     crate::converter::tesla_sei::sha256_hex(b)
@@ -49,7 +69,11 @@ impl Drop for Env {
 }
 
 pub fn setup(tag: &str) -> Env {
-    let base = std::env::temp_dir().join(format!("lean-staging-{tag}-{}-{}", std::process::id(), new_nonce()));
+    setup_in(&std::env::temp_dir(), tag)
+}
+
+fn setup_in(parent: &Path, tag: &str) -> Env {
+    let base = parent.join(format!("lean-staging-{tag}-{}-{}", std::process::id(), new_nonce()));
     fs::create_dir_all(&base).unwrap();
     let root = fs::canonicalize(&base).unwrap();
     let temp_root = root.join("tmp/sentry-six-converter");
@@ -235,7 +259,7 @@ fn a_folder_that_refuses_the_copy_is_told_apart_and_keeps_the_original() {
     let e = env.tx.prepare_replacement(&env.op(&rec)).unwrap_err();
     let refused = refuses_writes(&dir) && refuses_a_write_test(&dir);
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!((e.code.as_str(), refused), (READ_ONLY, true));
+    assert_eq!((e.code.as_str(), refused), ("FOLDER_NOT_WRITABLE", true));
     assert_eq!(fs::read(&env.source).unwrap(), env.original);
     assert_eq!(env.names().len(), 1);
 }
@@ -396,15 +420,19 @@ fn fold(writes: &[Value], n: usize) -> (Paths, Artifacts, Option<String>, Option
 /// still recorded.
 #[test]
 fn a_crash_before_any_record_of_a_replacement_recovers_safely() {
-    use crate::converter::recovery::{inspect, replacement_action, ReplaceState};
+    check_replacement_crashes(setup);
+}
+
+fn check_replacement_crashes(make_env: fn(&str) -> Env) {
     let probe = setup("crash-probe");
     let rec = probe.recorder();
     probe.tx.replace_original(&probe.op(&rec)).unwrap();
     let total = probe.writes.lock().unwrap().len();
-    assert_eq!(total, 8, "prepare, writing, owned, candidate-written, original-backed-up, candidate-promoted, final-validated, backup-deleted");
+    assert_eq!(total, 9, "prepare, writing, owned, candidate-written, original-backed-up, candidate-promoted, final-validated, backup-deleted, snapshot cleanup");
     let mut outcomes = Vec::new();
     for n in 0..total {
-        let env = setup(&format!("crash-{n}"));
+        let env = make_env(&format!("crash-{n}"));
+        let original = File::open(&env.source).unwrap();
         let count = std::sync::atomic::AtomicUsize::new(0);
         let crash = |v: &Value| -> Result<(), String> {
             if count.fetch_add(1, Ordering::SeqCst) >= n {
@@ -413,84 +441,96 @@ fn a_crash_before_any_record_of_a_replacement_recovers_safely() {
             env.writes.lock().unwrap().push(v.clone());
             Ok(())
         };
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
         let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.tx.replace_original(&env.op(&crash)))).is_err();
-        std::panic::set_hook(prev);
         assert!(crashed, "record {n}");
-        let writes = env.writes.lock().unwrap().clone();
-        let (mut paths, mut arts, phase, artifact) = fold(&writes, n);
-        // a new process: a new transaction manager (no leases, no memory)
-        let rec = env.recorder();
-        let fresh = Tx::new(Options { temp_root: env.temp_root.clone(), chunk_size: 16 * 1024, max_active_leases: 4, before_replace_original: None, replacement_free_space: Some(Box::new(|_| Ok(u64::MAX / 4))) }, env.registry.clone()).unwrap();
-        let outcome: &str = match (phase.clone(), artifact.clone()) {
-            (None, _) => {
-                // not yet replacing: the clip's leftovers go and it is converted again
-                let op = Op { owned_paths: paths.clone(), owned_artifacts: arts.clone(), publication_artifact: artifact.clone(), ..env.op(&rec) };
-                match fresh.cleanup_owned_artifacts(&op) {
-                    Ok(c) if c.cleaned => "requeue",
-                    _ => "park",
-                }
-            }
-            (Some(_), None) => "recorded",
-            (Some(mut phase), Some(a)) => {
-                let mut out = "park";
-                for _ in 0..6 {
-                    let facts = inspect(
-                        &ReplaceState {
-                            replacing: true,
-                            copying: false,
-                            source: &env.source,
-                            separate_final: None,
-                            replacement_candidate: paths.get("replacementCandidate").map(String::as_str),
-                            encoded_candidate: None,
-                            destination_partial: paths.get("destinationPartial").map(String::as_str),
-                            replacement_backup: paths.get("replacementBackup").map(String::as_str),
-                            artifact: Some(&a),
-                        },
-                        None,
-                    )
-                    .ok();
-                    let action = replacement_action(Some(&ReplacementPhase::parse(&phase)), facts.as_ref(), true);
-                    if action == "manual-intervention" {
-                        break;
-                    }
-                    let op = Op { action: Some(action.into()), owned_paths: paths.clone(), owned_artifacts: arts.clone(), publication_artifact: Some(a.clone()), ..env.op(&rec) };
-                    let Ok(r) = fresh.recover_replacement(&op) else { break };
-                    paths = r.owned_paths.clone();
-                    arts = r.owned_artifacts.clone();
-                    if r.action == Some("restart-replacement") || r.phase == Some(ReplacementPhase::BackupRestored) {
-                        let op = Op { owned_paths: paths.clone(), owned_artifacts: arts.clone(), publication_artifact: r.publication_artifact.clone().or(Some(a.clone())), ..env.op(&rec) };
-                        out = match fresh.cleanup_owned_artifacts(&op) {
-                            Ok(c) if c.cleaned => "requeue",
-                            _ => "requeue-pending",
-                        };
-                        break;
-                    }
-                    if r.phase == Some(ReplacementPhase::BackupDeleted) {
-                        out = "complete";
-                        break;
-                    }
-                    phase = r.phase.map(|p| p.to_string()).unwrap_or_default();
-                }
-                out
-            }
-        };
-        let bytes = fs::read(&env.source).unwrap_or_else(|_| panic!("crash {n} ({phase:?}): the original's name is empty"));
-        match outcome {
-            "complete" => assert_eq!(bytes, env.conversion, "crash {n}: completed with the conversion"),
-            "requeue" => assert_eq!(bytes, env.original, "crash {n}: the original is back"),
-            _ => assert!(bytes == env.original || bytes == env.conversion, "crash {n}: the original's name holds something else"),
-        }
-        if outcome == "complete" || outcome == "requeue" {
-            let left: Vec<String> = env.names().into_iter().filter(|x| !x.starts_with("2026")).collect();
-            assert!(left.is_empty(), "crash {n} ({phase:?}, {outcome}): left {left:?}");
-        }
-        outcomes.push(format!("{n}:{}:{outcome}", phase.unwrap_or_default()));
+        outcomes.push(check_replacement_restart(&env, &original, &n.to_string()));
     }
     eprintln!("crash outcomes: {outcomes:?}");
     // no crash point leaves the clip waiting for a decision
     assert!(outcomes.iter().all(|o| !o.ends_with(":park")), "{outcomes:?}");
+}
+
+
+fn check_replacement_restart(env: &Env, original: &File, at: &str) -> String {
+    let result = restart_replacement(env, at);
+    let outcome = result.rsplit(':').next().unwrap();
+    if outcome == "complete" || outcome == "requeue" {
+        assert_eq!(original.metadata().unwrap().nlink(), u64::from(outcome == "requeue"), "crash {at}: original inode's remaining names");
+        let left: Vec<String> = env.names().into_iter().filter(|x| !x.starts_with("2026")).collect();
+        assert!(left.is_empty(), "crash {at} ({result}): left {left:?}");
+    }
+    result
+}
+
+fn restart_replacement(env: &Env, at: &str) -> String {
+    use crate::converter::recovery::{inspect, replacement_action, ReplaceState};
+    let writes = env.writes.lock().unwrap().clone();
+    let (mut paths, mut arts, phase, artifact) = fold(&writes, writes.len());
+    // a new process: a new transaction manager (no leases, no memory)
+    let rec = env.recorder();
+    let mut fresh = Tx::new(Options { temp_root: env.temp_root.clone(), chunk_size: 16 * 1024, max_active_leases: 4, before_replace_original: None, replacement_free_space: Some(Box::new(|_| Ok(u64::MAX / 4))) }, env.registry.clone()).unwrap();
+    fresh.read_mounts = env.tx.read_mounts;
+    if !env.tx.checked_mounts.exchange(&env.footage) { fresh.checked_mounts.emulate_no_exchange(&env.footage); }
+    let outcome: &str = match (phase.clone(), artifact.clone()) {
+        (None, _) => {
+            // not yet replacing: the clip's leftovers go and it is converted again
+            let op = Op { owned_paths: paths.clone(), owned_artifacts: arts.clone(), publication_artifact: artifact.clone(), ..env.op(&rec) };
+            match fresh.cleanup_owned_artifacts(&op) {
+                Ok(c) if c.cleaned => "requeue",
+                _ => "park",
+            }
+        }
+        (Some(_), None) => "recorded",
+        (Some(mut phase), Some(a)) => {
+            let mut out = "park";
+            for _ in 0..6 {
+                let facts = inspect(
+                    &ReplaceState {
+                        replacing: true,
+                        copying: false,
+                        source: &env.source,
+                        separate_final: None,
+                        replacement_candidate: paths.get("replacementCandidate").map(String::as_str),
+                        encoded_candidate: None,
+                        destination_partial: paths.get("destinationPartial").map(String::as_str),
+                        replacement_backup: paths.get("replacementBackup").map(String::as_str),
+                        artifact: Some(&a),
+                    },
+                    None,
+                )
+                .ok();
+                let action = replacement_action(Some(&ReplacementPhase::parse(&phase)), facts.as_ref(), true);
+                if action == "manual-intervention" {
+                    break;
+                }
+                let op = Op { action: Some(action.into()), owned_paths: paths.clone(), owned_artifacts: arts.clone(), publication_artifact: Some(a.clone()), ..env.op(&rec) };
+                let Ok(r) = fresh.recover_replacement(&op) else { break };
+                paths = r.owned_paths.clone();
+                arts = r.owned_artifacts.clone();
+                if r.action == Some("restart-replacement") || r.phase == Some(ReplacementPhase::BackupRestored) {
+                    let op = Op { owned_paths: paths.clone(), owned_artifacts: arts.clone(), publication_artifact: r.publication_artifact.clone().or(Some(a.clone())), ..env.op(&rec) };
+                    out = match fresh.cleanup_owned_artifacts(&op) {
+                        Ok(c) if c.cleaned => "requeue",
+                        _ => "requeue-pending",
+                    };
+                    break;
+                }
+                if r.phase == Some(ReplacementPhase::BackupDeleted) {
+                    out = "complete";
+                    break;
+                }
+                phase = r.phase.map(|p| p.to_string()).unwrap_or_default();
+            }
+            out
+        }
+    };
+    let bytes = fs::read(&env.source).unwrap_or_else(|_| panic!("crash {at} ({phase:?}): the original's name is empty"));
+    match outcome {
+        "complete" => assert_eq!(bytes, env.conversion, "crash {at}: completed with the conversion"),
+        "requeue" => assert_eq!(bytes, env.original, "crash {at}: the original is back"),
+        _ => assert!(bytes == env.original || bytes == env.conversion, "crash {at}: the original's name holds something else"),
+    }
+    format!("{at}:{}:{outcome}", phase.unwrap_or_default())
 }
 
 
@@ -516,6 +556,7 @@ fn owned_meta(path: &str, nonce: &str, state: &str) -> Meta {
 /// backup's link count.
 #[test]
 fn a_backup_that_still_reports_two_links_names_the_link_count() {
+    let _hook = OWNED_HOOK_LOCK.lock().unwrap();
     let env = setup("stale-nlink");
     let rec = env.recorder();
     let prepared = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
@@ -605,9 +646,8 @@ fn a_backup_removed_but_reported_failed_keeps_the_validated_copy() {
     let backup = PathBuf::from(&prepared.backup);
     let b2 = backup.clone();
     let _serial = crate::converter::owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    *crate::converter::owned::TEST_HOOK.write().unwrap() = Some(Arc::new(move |event: &str, from: &Path, to: &Path| {
-        if event == "quarantined" && from == b2.as_path() {
-            fs::remove_file(to)?;
+    *crate::converter::owned::TEST_HOOK.write().unwrap() = Some(Arc::new(move |event: &str, from: &Path, _to: &Path| {
+        if event == "removed-before-dir-sync" && from == b2.as_path() {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
         Ok(())
@@ -706,7 +746,7 @@ fn the_guard_of_a_backup_removal_names_the_final_files_mismatch() {
     let m = owned_meta(&b, "n-b", "owned");
     let st = fs::metadata(&fin).unwrap();
     let wrong = Expected { device: st.dev().to_string(), inode: st.ino().to_string(), size: 3, sha256: "0".repeat(64), mtime_ns: Some("7".into()) };
-    let d = refusal(env.tx.remove_exact_owned(&b, Some(&m), false, false, Some((&fin, &wrong, true)), None).err().expect("refused"));
+    let d = refusal(env.tx.remove_exact_owned(&b, Some(&m), false, false, Some(RemovalGuard::kept(&fin, &wrong, true)), None).err().expect("refused"));
     let real = st.mtime() as i128 * 1_000_000_000 + st.mtime_nsec() as i128;
     assert_eq!(d, format!("remove-exact-owned: remove guard (kept file): identity-only: mtime_ns {real} != 7 (full hash)"));
     assert!(Path::new(&b).exists(), "the backup is kept");
@@ -722,13 +762,13 @@ fn replace_over_original_names_the_name_that_is_no_longer_the_original() {
     // the backup name is a different file, not a second link of the original
     fs::write(&backup, &env.original).unwrap();
     let b = fs::metadata(&backup).unwrap();
-    let d = refusal(env.tx.replace_over_original(&cand, &env.source, &backup, &ec, false, &env.expected).err().expect("refused"));
+    let d = refusal(env.tx.replace_over_original("job", &cand, &env.source, &backup, &ec, false, &env.expected, None, &|_, _| Ok(())).err().expect("refused"));
     assert_eq!(d, format!("replace-over-original: replace-over before rename: backup name lstat: dev:ino {}:{} != {}:{}", b.dev(), b.ino(), env.expected.device, env.expected.inode));
     // a candidate whose recorded time is not its time now (identity-only)
     fs::remove_file(&backup).unwrap();
     fs::hard_link(&env.source, &backup).unwrap();
     let stale = Expected { mtime_ns: Some("11".into()), ..ec.clone() };
-    let d = refusal(env.tx.replace_over_original(&cand, &env.source, &backup, &stale, true, &env.expected).err().expect("refused"));
+    let d = refusal(env.tx.replace_over_original("job", &cand, &env.source, &backup, &stale, true, &env.expected, None, &|_, _| Ok(())).err().expect("refused"));
     assert!(d.starts_with("replace-over-original: replace-over candidate: identity-only: mtime_ns ") && d.ends_with(" != 11"), "{d}");
     assert_eq!(fs::read(&env.source).unwrap(), env.original, "nothing was replaced");
 }
@@ -901,4 +941,277 @@ fn a_link_count_read_again_never_hides_a_real_second_link() {
     fs::remove_file(&link).unwrap();
     assert_eq!(super::exact_lstat(&s(&f)).unwrap().nlink(), 1);
     assert!(super::lstat_or_none(&s(&env.footage.join("missing"))).unwrap().is_none());
+}
+
+
+#[test]
+fn readonly_publication_create_reports_permission_without_artifact_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup("readonly");
+    fs::set_permissions(&env.footage,fs::Permissions::from_mode(0o555)).unwrap();
+    let target=env.footage.join("candidate");
+    let error=env.tx.copy_exclusive(&env.artifact.path,&s(&target),CopyArgs {access_from:None,expected:Some((env.artifact.size,env.artifact.sha256.clone(),None)),cancel:None,collision:"REPLACEMENT_COLLISION",failure:"PUBLICATION_ARTIFACT_CHANGED",resume:None,hooks:Hooks::default()},&mut |_,_,_,_|Ok(())).err().unwrap();
+    assert_eq!(error.code,"FOLDER_NOT_WRITABLE","{error:?}");
+    assert!(!target.exists());
+    assert_eq!(fs::read(&env.source).unwrap(),env.original);
+}
+
+#[test]
+fn folder_scope_publication_syscalls_report_a_denied_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup("promotion-denied");
+    let candidate = env.candidate();
+    fs::write(&candidate, &env.conversion).unwrap();
+    let expected = crate::converter::owned::identity(Path::new(&candidate)).unwrap();
+    let destination = s(&env.footage.join("published.mp4"));
+    let backup = s(&env.footage.join("backup.mp4"));
+    fs::set_permissions(&env.footage, fs::Permissions::from_mode(0o555)).unwrap();
+    let copy = env.tx.promote_no_replace(&candidate, &destination, "DESTINATION_COLLISION", Some(&expected), true, false).unwrap_err();
+    let replace = env.tx.link_backup_aside(&env.source, &backup, &env.expected, None).unwrap_err();
+    assert_eq!((copy.code.as_str(), replace.code.as_str()), ("FOLDER_NOT_WRITABLE", "FOLDER_NOT_WRITABLE"));
+    assert!(!Path::new(&destination).exists() && !Path::new(&backup).exists());
+    assert_eq!(fs::read(&env.source).unwrap(), env.original);
+    assert_eq!(fs::read(&candidate).unwrap(), env.conversion);
+}
+
+#[test]
+fn safety49_rollback_requires_the_original_digest_before_cleanup() {
+    let env = setup("recover-proof");
+    let rec = env.recorder();
+    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    let op = Op { action: Some("rollback-complete".into()), owned_paths: p.owned_paths,
+        owned_artifacts: p.owned_artifacts, ..env.op(&rec) };
+    fs::write(&env.source, random(env.original.len(), 3)).unwrap();
+    let error = env.tx.recover_replacement(&op).err().expect("unproven rollback accepted");
+    assert_eq!(error.code, "MANUAL_INTERVENTION");
+    assert!(Path::new(&env.candidate()).exists() && Path::new(&env.artifact.path).exists());
+}
+
+#[test]
+fn safety49_backup_deleted_needs_positive_output_proof() {
+    use crate::converter::recovery::{replacement_action, Facts};
+    let facts = Facts { source_exists: true, final_valid: false, ..Default::default() };
+    assert_eq!(replacement_action(Some(&ReplacementPhase::BackupDeleted), Some(&facts), true), "manual-intervention");
+}
+
+#[test]
+fn safety49_swap_journals_the_mounts_verified_exchange_method() {
+    use crate::converter::mount_place::{mnt_id, Table};
+    fn merged() -> Option<Table> {
+        let id = mnt_id(&std::env::temp_dir())?;
+        Table::parse(format!("{id} 1 0:71 / / rw - fuse.shfs simulated rw\n"))
+    }
+    let mut env = setup("exchange");
+    env.tx.read_mounts = merged;
+    let rec = env.recorder();
+    env.tx.replace_original(&env.op(&rec)).unwrap();
+    let log = env.writes.lock().unwrap();
+    assert!(log.iter().any(|s| s["phase"] == "original-backed-up" && s["itemFields"]["replacementMethod"] == "exchange"));
+    assert_eq!(fs::read(&env.source).unwrap(), env.conversion);
+}
+
+#[test]
+fn safety49_local_backup_last_name_requires_its_recorded_digest() {
+    let env = setup("final-backup-proof");
+    let backup = s(&env.footage.join("BACKUP-clip.mp4"));
+    fs::rename(&env.source, &backup).unwrap();
+    fs::write(&env.source, &env.conversion).unwrap();
+    let bm = env.stat_meta(&backup, &new_nonce(), "owned", &sha(&random(env.original.len(), 4)));
+    let fm = env.stat_meta(&env.source, &new_nonce(), "owned", &env.artifact.sha256);
+    let mt = |path| owned::mtime_ns(&fs::metadata(path).unwrap());
+    let r = env.tx.remove_replacement_backup(&backup, Some(&bm), &env.source, &env.artifact,
+        Some(&fm), Some(&mt(&env.source)), Some(&mt(&backup)));
+    assert!(r.is_err(), "released backup with conflicting digest: {r:?}");
+    assert!(env.names().len() >= 2);
+}
+
+#[test]
+fn alpha50_full_private_staging_area_keeps_its_own_error() {
+    let env = setup("staging-full");
+    let target = env.temp_root.join("generated-partial");
+    let error = env.tx.copy_exclusive(&env.source, target.to_str().unwrap(),
+        CopyArgs { access_from: None, expected: None, cancel: None, collision: "PARTIAL_COLLISION",
+            failure: "STAGING_FAILED", resume: None, hooks: Hooks { created: true, ..Default::default() } },
+        &mut |_, _, _, _| Err(io::Error::from_raw_os_error(libc::ENOSPC).into())).err().unwrap();
+    assert_eq!(error.code, "STAGING_FAILED");
+}
+
+#[test]
+fn alpha50_candidate_space_failure_keeps_its_reason_and_original() {
+    let env = setup("candidate-full");
+    let original = access::open(&env.source).unwrap();
+    let candidate = env.candidate();
+    let error = env.tx.copy_exclusive(&env.artifact.path, &candidate,
+        CopyArgs { access_from: Some(&original), expected: None, cancel: None, collision: "REPLACEMENT_COLLISION",
+            failure: "PUBLICATION_ARTIFACT_CHANGED", resume: None, hooks: Hooks { created: true, ..Default::default() } },
+        &mut |_, _, _, _| Err(io::Error::from_raw_os_error(libc::ENOSPC).into())).err().unwrap();
+    assert_eq!(error.code, "FOOTAGE_DRIVE_FULL");
+    assert_eq!(fs::read(&env.source).unwrap(), env.original);
+}
+
+#[test]
+fn safety49_checks_journal_space_at_swap_after_preparing() {
+    let mut env = setup("journal-space");
+    let footage = env.footage.clone();
+    env.tx.replacement_free_space = Some(Box::new(move |dir| Ok(if dir == footage { u64::MAX / 4 } else { 512*1024*1024 - 1 })));
+    let rec = env.recorder();
+    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    let error = env.tx.swap_replacement(&Op { prepared: Some(&p), persist: Some(&rec), ..Default::default() }).unwrap_err();
+    assert_eq!(error.code, "JOURNAL_SPACE_LOW");
+    assert_eq!(fs::read(&env.source).unwrap(), env.original);
+}
+
+#[test]
+fn safety49_rollback_restores_the_ordinary_name_despite_journal_failure() {
+    let env = setup("rollback-full");
+    let rec = env.recorder();
+    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    fs::rename(&env.source, &p.backup).unwrap();
+    let mut paths = p.owned_paths;
+    paths.insert("replacementBackup".into(), p.backup.clone());
+    let mut arts = p.owned_artifacts;
+    arts.insert("replacementBackup".into(), env.stat_meta(&p.backup, &p.backup_nonce, "owned", &env.expected.sha256));
+    let full = |_: &Value| Err("No space left on device (os error 28)".into());
+    let op = Op { owned_paths: paths, owned_artifacts: arts, ..env.op(&full) };
+    assert!(env.tx.rollback_replacement(&op).is_err());
+    assert_eq!(fs::read(&env.source).ok(), Some(env.original.clone()), "the durable backup intent can restore the ordinary name");
+    assert!(Path::new(&env.artifact.path).exists());
+}
+
+#[test]
+fn safety49_sync_permission_denied_is_a_failed_barrier() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup("dirsync-denied");
+    let parent = env.root.join("denied");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+    let result = sync_directory(&parent);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(result.is_err(), "permission to open the parent for sync was denied");
+}
+
+/// Run as the app uid against a root-owned fixture prepared with these modes and ACL.
+#[test]
+#[ignore = "requires ALPHA50_FOREIGN_ACCESS with root-owned files"]
+fn alpha50_foreign_access_is_checked_on_both_open_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = PathBuf::from(std::env::var_os("ALPHA50_FOREIGN_ACCESS").unwrap());
+    let env = setup("foreign-access");
+    let candidate = access::open(&env.source).unwrap();
+    assert_ne!(candidate.metadata().unwrap().uid(), 0);
+    for (name, mode, allowed) in [("public", 0o777, true), ("private-group", 0o707, false),
+        ("owner-write", 0o644, false), ("named-acl", 0o777, false), ("special", 0o1777, false)] {
+        let original = File::open(root.join(name)).unwrap();
+        let st = original.metadata().unwrap();
+        assert_eq!((st.uid(), st.gid(), st.mode() & 0o7777), (0, 0, mode));
+        candidate.set_permissions(fs::Permissions::from_mode(0o600)).unwrap();
+        let copied = access::copy(&original, &candidate);
+        if allowed {
+            copied.unwrap();
+            assert_eq!(candidate.metadata().unwrap().mode() & 0o7777, mode);
+            access::check(&original, &candidate).unwrap();
+            candidate.set_permissions(fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(access::check(&original, &candidate).is_err());
+            let named = File::open(root.join("named-acl")).unwrap();
+            let key = c"system.posix_acl_access".as_ptr();
+            let mut blob = [0u8; 64];
+            let len = unsafe { libc::fgetxattr(named.as_raw_fd(), key, blob.as_mut_ptr().cast(), blob.len()) };
+            assert!(len > 0);
+            assert_eq!(unsafe { libc::fsetxattr(candidate.as_raw_fd(), key, blob.as_ptr().cast(), len as usize, 0) }, 0);
+            assert!(access::check(&original, &candidate).is_err());
+            assert!(access::copy(&original, &candidate).is_err());
+            assert_eq!(unsafe { libc::fremovexattr(candidate.as_raw_fd(), key) }, 0);
+        } else {
+            assert_eq!(copied.unwrap_err().code, "REPLACEMENT_OWNERSHIP", "{name}");
+            candidate.set_permissions(fs::Permissions::from_mode(mode)).unwrap();
+            assert!(access::check(&original, &candidate).is_err(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn safety49_replacement_preserves_complete_access_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup("access");
+    fs::set_permissions(&env.source, fs::Permissions::from_mode(0o2640)).unwrap();
+    let before = fs::metadata(&env.source).unwrap();
+    env.tx.replace_original(&env.op(&env.recorder())).unwrap();
+    let after = fs::metadata(&env.source).unwrap();
+    assert_eq!((after.mode(), after.uid(), after.gid()), (before.mode(), before.uid(), before.gid()));
+}
+
+#[test]
+fn safety49_replacement_preserves_named_posix_acl() {
+    let env = setup("access-acl");
+    let mut acl = 2u32.to_le_bytes().to_vec(); // Linux POSIX ACL xattr format
+    for (tag, perm, id) in [(1u16, 6u16, u32::MAX), (2, 4, 12345), (4, 4, u32::MAX), (16, 4, u32::MAX), (32, 0, u32::MAX)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    let set = access::open(&env.source).unwrap();
+    let key = c"system.posix_acl_access".as_ptr();
+    let rc = unsafe { libc::fsetxattr(set.as_raw_fd(), key, acl.as_ptr().cast(), acl.len(), 0) };
+    if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EOPNOTSUPP) { return; }
+    assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+    drop(set);
+    env.tx.replace_original(&env.op(&env.recorder())).unwrap();
+    let after = access::open(&env.source).unwrap();
+    let mut saved = vec![0u8; acl.len()];
+    assert_eq!(unsafe { libc::fgetxattr(after.as_raw_fd(), key, saved.as_mut_ptr().cast(), saved.len()) }, acl.len() as isize);
+    assert_eq!(saved, acl);
+}
+
+#[test]
+fn safety49_reader_interrupted_link_pair_can_be_requeued() {
+    let env = setup("reader-recovery");
+    let rec = env.recorder();
+    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    fs::hard_link(&env.source, &p.backup).unwrap();
+    let mut paths = p.owned_paths;
+    paths.insert("replacementBackup".into(), p.backup.clone());
+    let mut arts = p.owned_artifacts;
+    arts.insert("replacementBackup".into(), artifact_metadata(&p.backup, &p.backup_nonce, ArtifactState::Intent, None, None, 0, None));
+    BackupReceipt::record_link(&env.artifact, &p.backup, &p.backup_nonce, &env.expected.expected());
+    let op = Op { action: Some("restore-backup".into()), owned_paths: paths, owned_artifacts: arts, ..env.op(&rec) };
+    assert_eq!(env.tx.recover_replacement(&op).unwrap().phase, Some(ReplacementPhase::BackupRestored));
+    assert_eq!(fs::read(&env.source).unwrap(), env.original);
+    assert_eq!(env.names().len(), 1);
+}
+
+#[test]
+fn safety49_failed_hardlink_is_not_a_filename_collision() {
+    let env = setup("foreign-owner");
+    let source = PathBuf::from(&env.source);
+    let r = fuse_hidden_tests::with_hook(Arc::new(move |step, from, _to| {
+        if from == source {
+            let errno = match step { "link-before" => libc::EOPNOTSUPP, "rename-noreplace" => libc::EINVAL,
+                "noreplace-link" => libc::EPERM, _ => return Ok(()) };
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        Ok(())
+    }), || env.tx.replace_original(&env.op(&env.recorder())));
+    assert_eq!(r.unwrap_err().code, "REPLACEMENT_OWNERSHIP");
+    assert_eq!(fs::read(&env.source).unwrap(), env.original);
+}
+
+#[test]
+fn safety49_disputed_exchange_recovery_retains_all_names() {
+    let env = setup("exchange-dispute");
+    let rec = env.recorder();
+    let p = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    let mut paths = p.owned_paths;
+    paths.insert("replacementBackup".into(), p.backup.clone());
+    let mut arts = p.owned_artifacts;
+    fs::rename(&env.source, &p.backup).unwrap();
+    let bm = env.stat_meta(&p.backup, &p.backup_nonce, "owned", &env.expected.sha256);
+    arts.insert("replacementBackup".into(), bm);
+    fs::rename(env.candidate(), &env.source).unwrap();
+    fs::write(env.candidate(), b"unrecognized displaced file").unwrap();
+    let op = Op { action: Some("promote-candidate".into()), owned_paths: paths, owned_artifacts: arts, ..env.op(&rec) };
+    assert!(env.tx.recover_replacement(&op).is_err());
+    assert_eq!(fs::read(env.candidate()).unwrap(), b"unrecognized displaced file");
+    assert_eq!(fs::read(p.backup).unwrap(), env.original);
+    assert_eq!(fs::read(&env.source).unwrap(), env.conversion);
+    assert!(Path::new(&env.artifact.path).exists());
 }

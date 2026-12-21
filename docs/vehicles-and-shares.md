@@ -89,16 +89,11 @@ Two things to check:
 
 - **Permissions.** The web app runs as user `1000:1000`. If the footage
   belongs to another user on the server, set `PUID` and `PGID` in `.env` to
-  that user's numbers (`id <user>` shows them). Otherwise the vehicle shows
-  as read-only and nothing can be converted or moved to the Recycle Bin. The
-  folder you mount must itself be writable for that user, not only the folders
-  in it: check it with `ls -ldn /mnt/tesla`.
-- **Replacing originals** needs a filesystem that can rename a file without
-  ever overwriting another one. Local disks with ext4, XFS or Btrfs can.
-  Where it can't (Unraid's pooled `/mnt/user` shares may be one), the clip
-  fails and its original is kept: on Unraid, use the disk or cache path
-  (`/mnt/disk1/...`, `/mnt/cache/...`) instead. In a folder the app can't
-  write to, *Replace originals* is refused when you start it; convert to a
-  separate destination there.
+  that user's numbers (`id <user>` shows them). A separate output folder
+  needs write access. Its source folders need read and traverse access.
+  The Recycle Bin and in-place shrinking need write access to the footage.
+- **Replacing originals.** On pooled and network storage, including Unraid
+  `/mnt/user` shares, the Encoder tests the file operations it needs using
+  scratch files. If the storage check fails, choose a separate output folder.
 
 Keep `/data` in its own folder, not inside the footage folder.

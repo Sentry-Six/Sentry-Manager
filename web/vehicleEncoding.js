@@ -35,13 +35,19 @@
     SOURCE_UNAVAILABLE: 'The vehicle’s footage can’t be reached right now (is the share connected?).',
     AUTO_UNAVAILABLE: 'The Encoder is still starting. Try again in a moment.',
     CONVERTER_STARTING: 'The Encoder is still starting. Try again in a moment.',
+    CONVERTER_FAILED: "The Encoder couldn't start",
     TOO_MANY_AUTO_SOURCES: 'Too many vehicles have saved settings.'
   };
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const label = (list, id) => (list.find((x) => x[0] === id) || [])[1];
-  // (a code without words of its own is never shown bare)
-  const errorText = (err) => ERRORS[err?.code] || (err?.code && err.message === err.code ? `That didn’t work (${String(err.code).toLowerCase().replace(/_/g, ' ')}). The server log has more.` : err?.message) || 'That didn’t work.';
+  function errorText(err) {
+    if (err?.code === 'CONVERTER_FAILED') {
+      const reason = err.message && err.message !== err.code ? err.message.replace(/\.$/, '') : 'Check the server log for details';
+      return `${ERRORS.CONVERTER_FAILED}: ${reason}. Fix the problem, then restart the container.`;
+    }
+    return ERRORS[err?.code] || (err?.code && err.message === err.code ? `The server couldn't complete that request. The server log has more.` : err?.message) || 'That didn’t work.';
+  }
   const hour = (h) => `${String(h).padStart(2, '0')}:00`;
 
   // ---------- plain words ----------
@@ -165,7 +171,7 @@
     if (res.status === 401) { location.href = '/login'; throw new Error('Signed out'); }
     const data = await res.json().catch(() => null);
     if (!res.ok) throw new Error(data?.error || res.statusText);
-    if (!data?.ok) throw Object.assign(new Error(data?.error?.code || 'FAILED'), { code: data?.error?.code });
+    if (!data?.ok) throw Object.assign(new Error(data?.error?.message || data?.error?.code || 'FAILED'), { code: data?.error?.code });
     return data.value;
   }
   async function vehicles() {
@@ -245,8 +251,14 @@
 .ve-order{display:grid;gap:6px;margin:0;padding:0;list-style:none}
 .ve-order li{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .ve-order li span{flex:1;min-width:8em}
-.ve-error{color:#e5484d;margin:0}
-.ve-line{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;font-size:.92em;min-width:0}
+.ve-error{color:#e5484d;margin:0;overflow-wrap:anywhere}
+.ve-line{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;font-size:.92em;min-width:0;overflow-wrap:anywhere}
+.ve-folder-warning{flex-basis:100%;min-width:0;overflow-wrap:anywhere}
+.ve-folder-warning .folder-pills{display:flex;gap:.75em;flex-wrap:wrap}
+.ve-folder-warning .folder-list{max-height:40vh;overflow:auto}
+.ve-folder-warning pre{white-space:pre;max-height:24vh;overflow:auto;overflow-wrap:normal}
+.ve-folder-warning .folder-list ul{list-style:none;padding-left:0}
+.ve-folder-warning details{margin:.5em 0}
 .ve-line b{overflow-wrap:anywhere}
 @media (max-width:560px){.ve-rows{grid-template-columns:1fr;gap:2px}.ve-rows dd{margin-bottom:8px}}
 `;
@@ -277,16 +289,27 @@
     // the devices answer and web/cpuLimits.js: how many CPU encodes run at once here
     let devicesAnswer = null; let cpuLine = null;
     let editing = opts.edit || null; let dead = false; let draft = null;
+    let retry, request = 0;
 
-    async function load() {
-      const [vs, st, caps, devs, limits] = await Promise.all([
-        vehicles(), send('getAuto'), send('getCapabilities').catch(() => ({})), send('devices').catch(() => ({})),
-        import('/web/cpuLimits.js').catch(() => null)
-      ]);
-      opts.scope?.check();
-      cars = vs; state = st; devices = devs?.devices || []; replaceOk = caps?.replacement === 'available';
+    async function show(refresh = false) {
+      clearTimeout(retry);
+      const id = ++request;
+      try {
+        const [vs, st, caps, devs, limits] = await Promise.all([
+          vehicles(), send('getAuto'), send('getCapabilities').catch(() => ({})), send('devices').catch(() => ({})), import('/web/cpuLimits.js').catch(() => null)
+        ]);
+        opts.scope?.check();
+        if (dead || id !== request) return;
+        cars = vs; state = st; devices = devs?.devices || []; replaceOk = caps?.replacement === 'available';
       devicesAnswer = devs && typeof devs === 'object' ? devs : null;
       cpuLine = typeof limits?.cpuLimitLine === 'function' ? limits.cpuLimitLine : null;
+        draw();
+      } catch (err) {
+        if (dead || id !== request) return;
+        if (refresh && !['CONVERTER_STARTING', 'CONVERTER_FAILED'].includes(err?.code)) throw err;
+        el.innerHTML = `<p class="ve-error">${esc(errorText(err))}</p>`;
+        if (err?.code === 'CONVERTER_STARTING') retry = setTimeout(show, 3000);
+      }
     }
 
     function card(v) {
@@ -420,7 +443,7 @@
 
     function draw() {
       if (dead) return;
-      const intro = opts.intro === false ? '' : `<p class="${k.muted}" style="margin:0">What each vehicle converts with. A vehicle with automatic conversion on uses these for its automatic runs; in the Encoder, “Load these” fills the form with them for a run you start.${opts.encoderHref ? ` <a href="${esc(opts.encoderHref)}">Open the Encoder</a>` : ''}</p>`;
+      const intro = opts.intro === false ? '' : `<p class="${k.muted}" style="margin:0">The settings each car's automatic shrinking uses. In the Encoder, “Load these” copies them into a run you start.${opts.encoderHref ? ` <a href="${esc(opts.encoderHref)}">Open the Encoder</a>` : ''}</p>`;
       const unused = unusedFolders(state, cars);
       el.innerHTML = `<div class="ve">${intro}${cars.length ? `<div class="ve-cards">${cars.map(card).join('')}</div>` : `<p class="ve-empty">Add a vehicle in Settings first.</p>`}${unused.length ? `<div class="ve-cards">${unused.map(unusedCard).join('')}</div>` : ''}</div>`;
       const form = el.querySelector('[data-ve-form]');
@@ -544,17 +567,15 @@
       }
     });
 
-    const ready = (async () => {
-      try { await load(); draw(); } catch (err) { if (!dead) el.innerHTML = `<p class="ve-error">${esc(errorText(err))}</p>`; }
-    })();
     return {
-      ready,
+      ready: show(),
       /** Fresh data (another tab saved); an open editor is left alone. */
-      async refresh() { if (editing) return; await load(); draw(); },
-      destroy() { dead = true; }
+      async refresh() { if (!editing) await show(true); },
+      destroy() { dead = true; clearTimeout(retry); }
     };
   }
 
+  const lineRequests = new WeakMap();
   /**
    * The Encoder's one line for the picked vehicle: "Model 3 saved settings:
    * H.265 · Balanced · Replace · Quick  [Load these] [Encoding per vehicle]".
@@ -570,16 +591,40 @@
       line.className = `ve-line ${opts.lineClass || ''}`.trim();
       host.append(line);
     }
-    line.dataset.folder = opts.folder || '';
+    const request = {};
+    lineRequests.set(line, request);
+    const current = () => lineRequests.get(line) === request;
     let state = opts.state;
-    if (!state) { try { state = await invoke('getAuto'); } catch (_) { state = null; } }
-    if (line.dataset.folder !== (opts.folder || '')) return line; // picked another meanwhile
+    while (!state) {
+      try { state = await invoke('getAuto'); break; } catch (err) {
+        if (!current()) return line;
+        if (err?.code !== 'CONVERTER_FAILED' && err?.code !== 'CONVERTER_STARTING') break;
+        line.textContent = errorText(err);
+        if (err.code === 'CONVERTER_FAILED') return line;
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        if (!current() || !line.isConnected) return line;
+      }
+    }
+    if (!current()) return line; // picked another meanwhile
+    const source = state?.status?.sources?.[opts.folder];
+    const warning = source?.folderAccess ? await import('/web/folderWarning.js') : null;
+    if (!current()) return line;
     const entry = state && opts.folder ? savedFor(state, opts.folder) : null;
     const name = esc(opts.name || 'This vehicle');
     const link = opts.href ? `<a href="${esc(opts.href)}"${opts.target ? ` target="${esc(opts.target)}"` : ''}>Encoding per vehicle</a>` : '';
     line.innerHTML = entry
       ? `<span>${name} saved settings: <b>${esc(summary(entry.config))}</b>${entry.automatic ? ' (automatic on)' : ''}</span><button type="button" class="${k.btn}" data-ve-load>Load these</button>${link}`
       : `<span>${name} has no saved encoding settings — this form is used.</span>${link}`;
+    if (warning) {
+      const notice = warning.folderNotice(null, source);
+      if (notice.text) {
+        const card = line.ownerDocument.createElement('section');
+        card.className = k.card + ' ve-folder-warning';
+        card.innerHTML = '<h3>' + esc(notice.title || 'Folder access') + '</h3><p>' + esc(notice.text) + '</p><div></div>';
+        warning.folderControls(card.lastElementChild, esc).update(notice);
+        line.append(card);
+      }
+    }
     line.querySelector('[data-ve-load]')?.addEventListener('click', () => opts.onLoad?.(JSON.parse(JSON.stringify(entry.config))));
     return line;
   }

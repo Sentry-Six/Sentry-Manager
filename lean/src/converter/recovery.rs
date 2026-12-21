@@ -19,7 +19,7 @@ pub struct Facts {
     pub source_exists: bool,
     pub backup_exists: bool,
     pub final_valid: bool,
-    pub partial_final_same_identity: bool,
+    pub partial_final_proven: bool,
 }
 
 fn table(phase: &ReplacementPhase) -> Option<&'static [(&'static str, &'static str)]> {
@@ -28,6 +28,7 @@ fn table(phase: &ReplacementPhase) -> Option<&'static [(&'static str, &'static s
         CandidateWritten => &[
             ("1100", "backup-original"),
             ("1110", "backup-original"),
+            ("1111", "promote-candidate"),
             ("1010", "promote-candidate"),
             ("0110", "validate-final"),
             ("0100", "restart-replacement"),
@@ -35,11 +36,11 @@ fn table(phase: &ReplacementPhase) -> Option<&'static [(&'static str, &'static s
             ("0111", "delete-backup"),
             ("0101", "finish-replacement"),
         ],
-        OriginalBackedUp => &[("1110", "backup-original"), ("1010", "promote-candidate"), ("0110", "validate-final"), ("0010", "restore-backup"), ("0111", "delete-backup"), ("0101", "finish-replacement")],
+        OriginalBackedUp => &[("1100", "rollback-complete"), ("1110", "backup-original"), ("1010", "promote-candidate"), ("1111", "promote-candidate"), ("0110", "validate-final"), ("0010", "restore-backup"), ("0111", "delete-backup"), ("0101", "finish-replacement")],
         CandidatePromoted => &[("1010", "promote-candidate"), ("0110", "validate-final"), ("0010", "restore-backup"), ("0111", "delete-backup"), ("0101", "finish-replacement")],
         FinalValidated => &[("0111", "delete-backup"), ("0101", "finish-replacement"), ("0010", "restore-backup")],
-        BackupDeleted => &[("0111", "delete-backup"), ("0101", "finish-replacement"), ("0100", "finish-replacement"), ("0010", "restore-backup")],
-        RollbackStarted | BackupRestored | RollbackFailed => &[("0100", "rollback-complete"), ("0010", "restore-backup"), ("1010", "restore-backup"), ("1110", "restore-backup")],
+        BackupDeleted => &[("0111", "delete-backup"), ("0101", "finish-replacement"), ("0010", "restore-backup")],
+        RollbackStarted | BackupRestored | RollbackFailed => &[("1100", "rollback-complete"), ("0100", "rollback-complete"), ("0010", "restore-backup"), ("1010", "restore-backup"), ("1110", "restore-backup")],
         Unknown(_) => return None,
     })
 }
@@ -71,14 +72,30 @@ fn exists(p: Option<&str>) -> std::io::Result<bool> {
     }
 }
 
+/// A separate destination was published if it still names the recorded
+/// partial inode, or the record says promotion already happened. Identical
+/// bytes at a pre-existing destination alone do not establish that history.
+pub fn recorded_copy_pair(partial: &str, m: &super::staging::Meta, dest: &std::fs::Metadata, a: &Artifact) -> bool {
+    use super::jobstore::states::ArtifactState;
+    use std::os::unix::fs::MetadataExt;
+    m.path == partial && !m.nonce.is_empty() && m.size == Some(a.size) && m.sha256.as_deref() == Some(&a.sha256)
+        && matches!(m.state, ArtifactState::Owned | ArtifactState::CleanupPending) && dest.is_file() && dest.nlink() == 1
+        && (m.state == ArtifactState::CleanupPending || (m.device == Some(dest.dev().to_string()) && m.inode == Some(dest.ino().to_string())))
+}
+
 /// matchesDigest: the file holds exactly the artifact's bytes.
 pub fn matches_digest(target: &str, a: &Artifact, cancel: Option<&AtomicBool>) -> std::io::Result<bool> {
-    let mut f = match File::open(target) {
+    matches_content(target, a.size, &a.sha256, cancel)
+}
+
+pub fn matches_content(target: &str, size: u64, digest: &str, cancel: Option<&AtomicBool>) -> std::io::Result<bool> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut f = match File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(target) {
         Ok(f) => f,
         Err(_) => return Ok(false),
     };
     let st = f.metadata()?;
-    if !st.is_file() || st.len() != a.size {
+    if !st.is_file() || st.len() != size {
         return Ok(false);
     }
     let mut h = Sha256::new();
@@ -100,7 +117,9 @@ pub fn matches_digest(target: &str, a: &Artifact, cancel: Option<&AtomicBool>) -
         h.update(&buf[..n]);
         off += n as u64;
     }
-    Ok(hex(&h.finalize()) == a.sha256)
+    let version = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+    Ok(hex(&h.finalize()) == digest && version(&st) == version(&f.metadata()?)
+        && std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file() && version(&st) == version(&m)))
 }
 
 /// createRecoveryInspector for a replace-mode job.
@@ -138,7 +157,7 @@ pub fn inspect(s: &ReplaceState, cancel: Option<&AtomicBool>) -> std::io::Result
         same = a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino();
     }
     let _ = Path::new(s.source);
-    Ok(Facts { candidate_exists, partial_exists, final_exists, source_exists, backup_exists, final_valid, partial_final_same_identity: same })
+    Ok(Facts { candidate_exists, partial_exists, final_exists, source_exists, backup_exists, final_valid, partial_final_proven: same })
 }
 
 #[cfg(test)]
@@ -152,7 +171,7 @@ mod tests {
         assert_eq!(replacement_action(Some(&p("candidate-written")), Some(&f(true, true, true, false)), true), "backup-original");
         assert_eq!(replacement_action(Some(&p("original-backed-up")), Some(&f(true, false, true, false)), true), "promote-candidate");
         assert_eq!(replacement_action(Some(&p("candidate-promoted")), Some(&f(false, true, true, true)), true), "delete-backup");
-        assert_eq!(replacement_action(Some(&p("backup-deleted")), Some(&f(false, true, false, false)), true), "finish-replacement");
+        assert_eq!(replacement_action(Some(&p("backup-deleted")), Some(&f(false, true, false, false)), true), "manual-intervention");
         assert_eq!(replacement_action(Some(&p("rollback-started")), Some(&f(true, true, true, false)), true), "restore-backup");
         assert_eq!(replacement_action(Some(&p("final-validated")), Some(&f(true, true, true, true)), true), "manual-intervention");
         assert_eq!(replacement_action(Some(&p("candidate-written")), Some(&f(true, true, true, false)), false), "manual-intervention", "no recorded original");

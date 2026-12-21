@@ -1,4 +1,4 @@
-//! src/main/converter/ipc.js (the 22 channels, their checks and answers,
+//! src/main/converter/ipc.js (the original channels, their checks and answers,
 //! the live updates) behind server/converterBridge.js (verification never
 //! Off from the server, every folder through the footage guard):
 //!
@@ -10,16 +10,21 @@
 
 use super::contracts;
 use super::ctx::ConverterCtx;
-use super::service::{Fail, Listener, SResult, Service};
+use super::service::{kept_reason, legacy_unfinished, Fail, Listener, SResult, Service, INSPECTION_FAILED, INSPECTION_INCONCLUSIVE, INSPECTION_DETAIL};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub const CHANNELS: [&str; 22] = [
+pub const CHANNELS: [&str; 31] = [
     "converter:chooseFolder", "converter:start", "converter:getCurrent", "converter:pause", "converter:setConcurrency", "converter:resume", "converter:cancel", "converter:discard", "converter:retryFailed", "converter:dismissSummary",
     "converter:getCapabilities", "converter:subscribeProgress", "converter:unsubscribeProgress", "converter:runBenchmark", "converter:cancelBenchmark", "converter:getAuto", "converter:setAuto", "converter:checkAutoNow",
     "converter:saveVehicle", "converter:forgetVehicle", "converter:devices", "converter:setLanes",
+    "converter:previewStart", "converter:previewGet", "converter:previewCancel",
+    "converter:requestSpeedTest", "converter:applySpeedTest",
+    "converter:failedClips",
+    "converter:keptClips",
+    "converter:retryTemporary", "converter:checkFolders",
 ];
 const GROUPS: [&str; 3] = ["RecentClips", "SavedClips", "SentryClips"];
 const ACTIVE_STATES: [&str; 10] = ["discovering", "waiting", "staging", "encoding", "writing-telemetry", "verifying", "copying", "replacing", "paused", "paused_network"];
@@ -54,7 +59,8 @@ fn code_err(code: String) -> IpcError {
 
 impl From<Fail> for IpcError {
     fn from(f: Fail) -> IpcError {
-        IpcError { code: f.code.unwrap_or_default(), retryable: f.retryable, details: None, own: false }
+        let blocked=f.is("FOLDERS_NOT_WRITABLE") || f.is("REPLACEMENT_STORAGE_UNSAFE");
+        IpcError { code: f.code.unwrap_or_default(), retryable: f.retryable, details:if blocked {f.detail.map(|d|json!({"blocked":true,"message":d}))} else {None}, own: blocked }
     }
 }
 
@@ -76,6 +82,7 @@ pub trait ServiceApi: Send + Sync {
     fn cancel(&self, id: &str) -> SResult<Value>;
     fn discard(&self, id: &str) -> SResult<Value>;
     fn retry_failed(&self, id: &str) -> SResult<Value>;
+    fn retry_temporary(&self, _id:&str)->SResult<Value> {Err(Fail::code("OPERATION_FAILED"))}
     fn dismiss_summary(&self, id: &str) -> SResult<Value>;
     fn set_concurrency(&self, id: &str, value: &Value) -> SResult<Value>;
     /// (Node answers OPERATION_FAILED for a service without setLanes)
@@ -175,6 +182,7 @@ impl ServiceApi for Service {
     fn retry_failed(&self, id: &str) -> SResult<Value> {
         Service::retry_failed(self, id)
     }
+    fn retry_temporary(&self,id:&str)->SResult<Value> {Service::retry_temporary(self,id)}
     fn dismiss_summary(&self, id: &str) -> SResult<Value> {
         Service::dismiss_summary(self, id)
     }
@@ -204,6 +212,7 @@ impl ServiceApi for Service {
 // ---- payload checks ------------------------------------------------------------
 
 fn private_key(k: &str) -> bool {
+    if matches!(k,"processUid"|"processGid"|"source-nal-boundary"){return false;}
     let l = k.to_lowercase();
     PRIVATE_WORDS.iter().any(|w| l.contains(w))
 }
@@ -290,7 +299,7 @@ pub fn sanitize_snapshot(snapshot: &Value) -> R<Value> {
         |n| {
             let it = &items[n];
             let id = it.get("id");
-            (it.get("state").and_then(Value::as_str), it.get("resultCode").and_then(Value::as_str).unwrap_or("").contains("cleanup-pending"), id.is_some() && id == active)
+            (it.get("state").and_then(Value::as_str), it.get("resultCode").and_then(Value::as_str).unwrap_or("").contains("cleanup-pending"), id.is_some() && id == active, it["kind"] == "video", it["resultCode"] == "gpu-memory-retry", super::service::ClipDisposition::of(it))
         },
         |n| items[n].clone(),
     )
@@ -310,7 +319,7 @@ pub fn sanitize_snap(snap: &super::service::Snap) -> R<Value> {
         |n| {
             // (what the job holds of every clip: no clip read back but the ones sent)
             let c = snap.clip(n);
-            (Some(c.state_str()), c.cleanup_pending(), active.as_deref() == Some(c.id()))
+            (Some(c.state_str()), c.cleanup_pending(), active.as_deref() == Some(c.id()), c.video, c.gpu_retry, c.disposition)
         },
         |n| snap.item(n),
     )
@@ -321,15 +330,24 @@ pub fn sanitize_snap(snap: &super::service::Snap) -> R<Value> {
 /// n as the snapshot shows it stored: its state (when a string), whether its resultCode holds
 /// "cleanup-pending", and whether its id is the job's activeItemId; `item(n)` is the clip as
 /// sent.
-fn truncated<'a>(head: &Map<String, Value>, count: usize, facts: impl Fn(usize) -> (Option<&'a str>, bool, bool), item: impl Fn(usize) -> Value) -> R<Value> {
+fn truncated<'a>(head: &Map<String, Value>, count: usize, facts: impl Fn(usize) -> (Option<&'a str>, bool, bool, bool, bool, super::service::ClipDisposition), item: impl Fn(usize) -> Value) -> R<Value> {
     let mut state_counts = Map::new();
+    let mut video_states = BTreeMap::new();
     let mut by_state = [0usize; ITEM_STATE_KEYS.len()];
     let mut processing = 0usize;
     let mut cleanup_pending = 0usize;
     let mut active_index = None;
     let mut failed: Vec<usize> = Vec::new();
+    let (mut kept_counts, mut folder_waits, mut in_use) = (BTreeMap::new(), 0, 0);
+    let mut failures = BTreeMap::new();
+    let mut gpu_retries = 0;
     for n in 0..count {
-        let (st, cleanup, active) = facts(n);
+        let (st, cleanup, active, video, retry, disposition) = facts(n);
+        disposition.count(&mut kept_counts, &mut folder_waits, &mut in_use);
+        if retry && matches!(st, Some("queued" | "processing")) { gpu_retries += 1; }
+        if let Some(state) = st.filter(|_| video) {
+            *video_states.entry(if state == "processing" { "active" } else { state }).or_insert(0usize) += 1;
+        }
         if let Some(st) = st {
             for (i, k) in ITEM_STATE_KEYS.iter().enumerate() {
                 if st == *k {
@@ -350,6 +368,22 @@ fn truncated<'a>(head: &Map<String, Value>, count: usize, facts: impl Fn(usize) 
             active_index = Some(n);
         }
     }
+    for &n in &failed {
+        let clip = item(n);
+        let failure = &clip["failure"];
+        let result = clip["resultCode"].as_str().unwrap_or("");
+        let result = if result == INSPECTION_FAILED && !legacy_unfinished(&clip) && failure["retryable"] == false {
+            INSPECTION_INCONCLUSIVE
+        } else { result };
+        let key = (failure["code"].as_str().unwrap_or("").to_owned(), result.to_owned(), failure["retryable"].as_bool(), clip["encoder"].as_str().unwrap_or("").to_owned());
+        *failures.entry(key).or_insert(0usize) += 1;
+    }
+    let failure_counts = Value::Array(failures.into_iter().map(|((code, result, retryable, encoder), count)| {
+        if result == INSPECTION_INCONCLUSIVE {
+            return json!({"code":code, "resultCode":INSPECTION_FAILED, "retryable":retryable, "encoder":encoder, "count":count, "detail":INSPECTION_DETAIL});
+        }
+        json!({"code":code, "resultCode":result, "retryable":retryable, "encoder":encoder, "count":count})
+    }).collect());
     for (i, k) in ITEM_STATE_KEYS.iter().enumerate() {
         state_counts.insert((*k).into(), json!(by_state[i]));
     }
@@ -380,7 +414,14 @@ fn truncated<'a>(head: &Map<String, Value>, count: usize, facts: impl Fn(usize) 
         let mut prepared = head.clone();
         prepared.insert("items".into(), Value::Array(selected.iter().map(|n| item(*n)).collect()));
         prepared.insert("itemCount".into(), json!(count));
+        prepared.insert("videoStateCounts".into(), json!(video_states));
         prepared.insert("itemStateCounts".into(), Value::Object(state_counts.clone()));
+        prepared.insert("itemFailureCounts".into(), failure_counts.clone());
+        prepared.insert("itemGpuRetryCount".into(), json!(gpu_retries));
+        prepared.insert("itemTooShortCount".into(), json!(kept_counts.get("too-short").copied().unwrap_or(0)));
+        prepared.insert("itemKeptCounts".into(), json!(kept_counts));
+        prepared.insert("itemFolderWaitCount".into(), json!(folder_waits));
+        if in_use > 0 { prepared.insert("itemInUseCount".into(), json!(in_use)); }
         prepared.insert("cleanupPendingCount".into(), json!(cleanup_pending));
         prepared.insert("itemsTruncated".into(), json!(true));
         match bounded(&Value::Object(prepared), MAX_SNAPSHOT_BYTES, true, true) {
@@ -434,6 +475,18 @@ pub fn response_error(e: &IpcError) -> Value {
     let mut err = Map::new();
     err.insert("code".into(), json!(if ok { raw } else { "OPERATION_FAILED".into() }));
     err.insert("retryable".into(), json!(e.retryable));
+    if matches!(e.code.as_str(), "FOLDERS_NOT_WRITABLE" | "REPLACEMENT_STORAGE_UNSAFE") {
+        let fallback = if e.code == "REPLACEMENT_STORAGE_UNSAFE" { super::staging::message_of(&e.code) } else { "Shrinking is blocked by read-only folders." };
+        let message = e.details.as_ref().and_then(|d| d["message"].as_str()).unwrap_or(fallback);
+        err.insert("message".into(), json!(message));
+        err.insert("blocked".into(), json!(true));
+    }
+    if e.code == "RECOVERY_IN_PROGRESS" {
+        err.insert("message".into(), json!("The Encoder is still recovering this job. Try again in a moment."));
+    }
+    if e.code == "SPEED_TEST_RUNNING" {
+        err.insert("message".into(), json!("A speed test is running; resume when it finishes"));
+    }
     if e.own {
         if let Some(d) = e.details.as_ref().filter(|d| d.is_object()) {
             if let Ok(b) = bounded(d, 4096, false, false) {
@@ -524,12 +577,22 @@ fn group_list_ok(v: Option<&Value>, exact: bool) -> bool {
     a.iter().all(|g| g.as_str().is_some_and(|s| GROUPS.contains(&s) && seen.insert(s.to_string())))
 }
 
+/// A manual job never carries a null `keepRecent`: the job's config is normalized without it
+fn without_null_keep_recent(mut config: Value) -> Value {
+    if let Some(m) = config.as_object_mut() {
+        if m.get("keepRecent").is_some_and(Value::is_null) {
+            m.shift_remove("keepRecent");
+        }
+    }
+    config
+}
+
 /// validateStartConfig(payload)
 pub fn validate_start_config(p: Option<&Value>, replacement: &str) -> R<Value> {
     let Some(m) = p.and_then(Value::as_object) else { return fail("INVALID_REQUEST") };
     let has = |k: &str| m.contains_key(k);
     let mut expected: Vec<&str> = vec!["sourceRoot", "destinationRoot", "codec", "profileId", "networkMode", "outputMode", "includedGroups", "replacementConfirmed"];
-    for k in ["groupOrder", "concurrency", "bitrateKbps", "qualityLevel", "verifyMode", "lanes", "keepOffTarget", "keepLarger"] {
+    for k in ["groupOrder", "concurrency", "bitrateKbps", "qualityLevel", "verifyMode", "lanes", "keepOffTarget", "keepLarger", "keepRecent"] {
         if has(k) {
             expected.push(k);
         }
@@ -555,6 +618,11 @@ pub fn validate_start_config(p: Option<&Value>, replacement: &str) -> R<Value> {
     }
     if has("keepLarger") && (!m["keepLarger"].is_boolean() || (m["keepLarger"] == true && !no_target)) {
         return fail("INVALID_KEEP_LARGER");
+    }
+    // (null is how the guided page turns the keep window off: saveVehicle/setAuto carry it to the
+    // automatic settings, which remove it; a manual start drops it below)
+    if has("keepRecent") && !m["keepRecent"].is_null() && !super::keep_recent::valid(&m["keepRecent"]) {
+        return fail("INVALID_REQUEST");
     }
     let mut lanes = None;
     if has("lanes") {
@@ -675,6 +743,7 @@ pub struct Bridge {
     clients: Mutex<HashMap<String, (Arc<Sink>, Arc<std::sync::atomic::AtomicBool>)>>,
     senders: Arc<Mutex<HashMap<String, Sender>>>,
     vetted: Mutex<HashMap<String, usize>>,
+    previews: Mutex<Option<Arc<crate::wire::converter_preview::Previews>>>,
     extras: Arc<Mutex<Extras>>,
 }
 
@@ -702,7 +771,7 @@ pub fn capabilities(staging: &Value) -> Value {
 
 impl Bridge {
     pub fn new(service: Arc<dyn ServiceApi>, ctx: Arc<dyn ConverterCtx>, capabilities: Value) -> Arc<Bridge> {
-        let b = Arc::new(Bridge { service: service.clone(), ctx: ctx.clone(), capabilities, clients: Mutex::new(HashMap::new()), senders: Arc::new(Mutex::new(HashMap::new())), vetted: Mutex::new(HashMap::new()), extras: Default::default() });
+        let b = Arc::new(Bridge { service: service.clone(), ctx: ctx.clone(), capabilities, clients: Mutex::new(HashMap::new()), senders: Arc::new(Mutex::new(HashMap::new())), vetted: Mutex::new(HashMap::new()), extras: Default::default(), previews: Mutex::new(None) });
         let senders = b.senders.clone();
         // (weak: the extras hold the service, which holds this listener)
         let extras = Arc::downgrade(&b.extras);
@@ -770,6 +839,21 @@ impl Bridge {
 
     pub fn channels(&self) -> Vec<&'static str> {
         CHANNELS.to_vec()
+    }
+
+    pub fn mount_previews(&self, previews: Arc<crate::wire::converter_preview::Previews>) {
+        *self.previews.lock().unwrap() = Some(previews);
+    }
+
+    pub fn previews(&self) -> Option<Arc<crate::wire::converter_preview::Previews>> { self.previews.lock().unwrap().clone() }
+
+    /// Preview updates use the same subscriptions, SSE name and dead-client cleanup.
+    pub fn preview_progress(&self, event: Value) {
+        let text = format!("event: converter:progress\ndata: {event}\n\n");
+        let list: Vec<_> = self.senders.lock().unwrap().iter().map(|(k, s)| (k.clone(), s.sink.clone(), s.alive.clone())).collect();
+        for (key, sink, alive) in list {
+            if !alive.load(std::sync::atomic::Ordering::SeqCst) || !sink(&text) { self.senders.lock().unwrap().remove(&key); }
+        }
     }
 
     /// attachEvents(clientId, res): `sink` writes SSE text and answers false once the client is gone.
@@ -864,7 +948,9 @@ impl Bridge {
             }
         }
         let mut added = vec![];
-        if self.check_paths(&mut payload, &mut added).is_err() {
+        // Preview payloads contain ids only. Their strict schema rejects path
+        // keys before the folder guard can resolve or rewrite any of them.
+        if !matches!(name, "previewStart" | "previewGet" | "previewCancel") && self.check_paths(&mut payload, &mut added).is_err() {
             self.release(&added);
             return json!({ "ok": false, "error": { "code": "PATH_NOT_ALLOWED" } });
         }
@@ -922,6 +1008,16 @@ impl Bridge {
     fn handle(&self, name: &str, p: Option<&Value>, client: Option<&str>) -> R<Value> {
         let replacement = self.capabilities["replacement"].as_str().unwrap_or("unavailable").to_string();
         match name {
+            "previewStart" | "previewGet" | "previewCancel" => {
+                let p = p.ok_or_else(|| code_err("INVALID_REQUEST".into()))?;
+                if name == "previewStart" { crate::wire::converter_preview::validate_start(p).map_err(code_err)?; }
+                let previews = self.previews().ok_or_else(|| code_err("PREVIEW_UNAVAILABLE".into()))?;
+                match name {
+                    "previewStart" => previews.start(p),
+                    "previewGet" => previews.get(p),
+                    _ => previews.cancel(p),
+                }.map_err(code_err)
+            }
             "chooseFolder" => {
                 let Some(m) = p.and_then(Value::as_object) else { return fail("INVALID_REQUEST") };
                 if !m.get("purpose").and_then(Value::as_str).is_some_and(|x| x == "source" || x == "destination") || m.keys().any(|k| k != "purpose" && k != "defaultPath") {
@@ -936,31 +1032,62 @@ impl Bridge {
                 }
             }
             "start" => {
-                let config = validate_start_config(p, &replacement)?;
+                let config = without_null_keep_recent(validate_start_config(p, &replacement)?);
                 self.not_during_a_benchmark()?;
                 self.not_on_a_read_only_folder(&config)?;
                 self.check_lane_encoders(&config)?;
                 Ok(json!({ "jobId": safe_job_id(Some(&json!(self.service.start(&config)?)))? }))
             }
+            "checkFolders" => {
+                let Some(m)=p.and_then(Value::as_object).filter(|m|m.len()==1 && m.contains_key("config")) else {return fail("INVALID_REQUEST")};
+                let config=validate_start_config(m.get("config"), &replacement)?;
+                let report = super::folder_access::assess(&config);
+                let blocked = report.storage_refusal().is_some() || report.root_blocked || (report.has_warning() && match self.extras().auto {
+                    Some(auto) => auto.guided_folder_work(&config)?,
+                    None => {
+                        let now = super::jobstore::now_ms() as i64;
+                        super::folder_access::discovery_access(&config, |d| super::keep_recent::is_young(&config, &d.value, now))?
+                    }
+                } == Some(false));
+                let mut value = json!(report);
+                value["startBlocked"] = json!(blocked);
+                Ok(value)
+            }
             "getCurrent" => {
                 no_payload(p)?;
                 self.current_job()
             }
+            "failedClips" | "keptClips" => {
+                let Some(m) = p.and_then(Value::as_object).filter(|m| m.len() == 2 && m.contains_key("jobId")) else { return fail("INVALID_REQUEST") };
+                let Some(offset) = m.get("offset").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()) else { return fail("INVALID_REQUEST") };
+                let job = self.service.get(&safe_job_id(m.get("jobId"))?)?;
+                let matches: Vec<&Value> = job["items"].as_array().into_iter().flatten().filter(|i| {
+                    if name == "keptClips" { kept_reason(i).is_some() || legacy_unfinished(i) }
+                    else { i["state"] == "failed" && !legacy_unfinished(i) }
+                }).collect();
+                let items: Vec<Value> = matches.iter().skip(offset).take(100).map(|i| {
+                    let mut row=json!({
+                    "relativePath":i["relativePath"],"resultCode":i["resultCode"],"encoder":i["encoder"],
+                    "failure":{"code":i["failure"]["code"],"retryable":i["failure"]["retryable"]}
+                    });
+                    if name == "keptClips" {row["state"]=i["state"].clone();}
+                    if i["failure"]["code"] == INSPECTION_FAILED && i["failure"]["detail"].is_string() {
+                        row["failure"]["detail"] = json!(INSPECTION_DETAIL);
+                    }
+                    row
+                }).collect();
+                let next = offset.saturating_add(items.len());
+                bounded(&json!({"total":matches.len(),"nextOffset":if next < matches.len() {Some(next)} else {None},"items":items}), MAX_SNAPSHOT_BYTES, true, true)
+            }
             "pause" => {
                 let id = job_id(p)?;
-                // paused by the owner: automatic conversion does not resume it when the hours start or
-                // its devices are back (said first, so it does not resume it just then)
-                let auto = self.extras().auto;
-                let noted = auto.as_ref().is_some_and(|a| a.owner_pauses(&id));
-                let answer = self.answer("pause", &id, &Value::Null, |s, id| s.pause(id));
-                if let Some(auto) = auto {
-                    match &answer {
-                        Ok(_) => auto.owner_paused(&id),
-                        Err(_) if noted => auto.pause_refused(&id),
-                        Err(_) => {}
-                    }
-                }
-                Ok(self.with_pause(answer?.sanitized()?))
+                // paused by the owner: no automatic resume runs it on until they resume it
+                // (recorded before the pause, between two of automatic conversion's ticks)
+                let snap = match self.extras().auto {
+                    Some(auto) => auto.owner_pause(&id, || self.answer("pause", &id, &Value::Null, |s, id| s.pause(id)))?,
+                    None => self.answer("pause", &id, &Value::Null, |s, id| s.pause(id))?,
+                };
+                Ok(self.with_pause(snap.sanitized()?))
             }
             "setConcurrency" => {
                 let m = p.and_then(Value::as_object);
@@ -1014,10 +1141,17 @@ impl Bridge {
             "resume" => {
                 let id = job_id(p)?;
                 self.not_during_a_benchmark()?;
-                let snap = self.answer("resume", &id, &Value::Null, |s, id| s.resume(id))?;
+                let (snap, mark) = match self.extras().auto {
+                    Some(auto) => {
+                        let (r, m) = auto.owner_guarded(&id, || self.answer("resume", &id, &Value::Null, |s, id| s.resume(id)));
+                        (r?, Some(m))
+                    }
+                    None => (self.answer("resume", &id, &Value::Null, |s, id| s.resume(id))?, None),
+                };
                 // resumed by the owner: "pause my own conversions" leaves it alone now
-                if let Some(auto) = self.extras().auto {
-                    auto.owner_resumed(&id);
+                // (a Pause that came in meanwhile is newer and stays)
+                if let (Some(auto), Some(mark)) = (self.extras().auto, mark) {
+                    auto.owner_resumed_since(&id, mark);
                 }
                 Ok(self.with_pause(snap.sanitized()?))
             }
@@ -1032,19 +1166,42 @@ impl Bridge {
                 }
                 answer?.sanitized()
             }
-            "discard" => {
-                self.service.discard(&job_id(p)?)?;
-                self.current_job()
-            }
-            "retryFailed" => {
+            "discard" | "retryFailed" | "retryTemporary" => {
                 let id = job_id(p)?;
-                self.not_during_a_benchmark()?;
-                let snap = self.answer("retryFailed", &id, &Value::Null, |s, id| s.retry_failed(id))?;
-                // (a Pause from before the job ended does not count for this run)
-                if let Some(auto) = self.extras().auto {
-                    auto.forget_pause(&id);
+                if name != "discard" { self.not_during_a_benchmark()?; }
+                let auto = self.extras().auto;
+                // (Cancel may wait for the run to go idle: not under job_control; the job ends,
+                // and an ended job's record is dropped on the next tick anyway)
+                let mut mark = auto.as_ref().map(|a| a.owner_mark(&id));
+                let mut guarded = |op: &dyn Fn() -> SResult<Value>| -> SResult<Value> {
+                    match &auto {
+                        Some(a) => {
+                            let (r, m) = a.owner_guarded(&id, op);
+                            mark = Some(m);
+                            r
+                        }
+                        None => op(),
+                    }
+                };
+                let (ended, out) = match name {
+                    "discard" => {
+                        self.service.discard(&id)?;
+                        (true, self.current_job())
+                    }
+                    "retryFailed" => (true, sanitize_snapshot(&guarded(&|| self.service.retry_failed(&id))?)),
+                    // (a retry on a paused job keeps it paused: still the person's pause)
+                    _ => {
+                        let snap = guarded(&|| self.service.retry_temporary(&id))?;
+                        (snap["state"] != "paused", sanitize_snapshot(&snap))
+                    }
+                };
+                // (ended, or started again: no longer a job the person keeps paused)
+                if ended {
+                    if let (Some(auto), Some(mark)) = (auto, mark) {
+                        auto.clear_owner_paused_since(&id, mark);
+                    }
                 }
-                snap.sanitized()
+                out
             }
             "dismissSummary" => self.answer("dismissSummary", &job_id(p)?, &Value::Null, |s, id| s.dismiss_summary(id))?.sanitized(),
             "getCapabilities" => {
@@ -1092,6 +1249,13 @@ impl Bridge {
                 no_payload(p)?;
                 let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
                 self.auto_answer(&auto, &auto.get_state())
+            }
+            "requestSpeedTest" | "applySpeedTest" => {
+                let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
+                let Some(m) = p.and_then(Value::as_object).filter(|m| m.len() == 1) else { return fail("INVALID_REQUEST") };
+                let Some(root) = m.get("sourceRoot").and_then(Value::as_str).filter(|r| !r.is_empty() && js_len(r) <= 4096) else { return fail("INVALID_REQUEST") };
+                let state = if name == "requestSpeedTest" { auto.request_speed_test(root) } else { auto.apply_speed_test(root) }.map_err(code_err)?;
+                bounded(&state, MAX_PAYLOAD_BYTES, false, true)
             }
             "setAuto" => self.set_auto(p, &replacement),
             "saveVehicle" => {
@@ -1213,14 +1377,20 @@ impl Bridge {
 
     fn set_auto(&self, p: Option<&Value>, replacement: &str) -> R<Value> {
         let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
-        let Some(m) = p.and_then(Value::as_object).filter(|m| m.keys().all(|k| ["enabled", "intervalMinutes", "window", "holdManual", "keepRunning", "openAtLogin", "config", "removeSource"].contains(&k.as_str()))) else { return fail("INVALID_REQUEST") };
+        let Some(m) = p.and_then(Value::as_object).filter(|m| m.keys().all(|k| ["enabled", "intervalMinutes", "window", "holdManual", "keepRunning", "openAtLogin", "config", "removeSource", "schedule", "catchUp"].contains(&k.as_str()))) else { return fail("INVALID_REQUEST") };
         let interval_ok = m.get("intervalMinutes").and_then(Value::as_f64).is_some_and(|i| super::auto_convert::INTERVAL_MINUTES.iter().any(|x| *x as f64 == i));
         if !m.get("enabled").is_some_and(Value::is_boolean) || !interval_ok || !m.get("keepRunning").is_some_and(Value::is_boolean) || !m.get("openAtLogin").is_some_and(Value::is_boolean) {
             return fail("INVALID_REQUEST");
         }
-        if m.get("holdManual").is_some_and(|h| !h.is_boolean()) {
+        if m.get("holdManual").is_some_and(|h| !h.is_boolean()) || m.get("catchUp").is_some_and(|c| !c.is_boolean()) {
             return fail("INVALID_REQUEST");
         }
+        // (the guided page's calendar schedule; Original sends none, and the stored one may stay)
+        let schedule = match m.get("schedule") {
+            None => None,
+            Some(Value::Null) => Some(Value::Null),
+            Some(v) => Some(super::schedule::normalize(v).map_err(code_err)?),
+        };
         if let Some(r) = m.get("removeSource") {
             if !r.as_str().is_some_and(|r| js_len(r) <= 4096) {
                 return fail("INVALID_REQUEST");
@@ -1250,6 +1420,10 @@ impl Bridge {
         if let Some(r) = m.get("removeSource") {
             next["removeSource"] = r.clone();
         }
+        if let Some(s) = schedule {
+            next["schedule"] = s;
+        }
+        if let Some(c) = m.get("catchUp") { next["catchUp"] = c.clone(); }
         self.auto_answer(&auto, &auto.configure(&next).map_err(code_err)?)
     }
 }
@@ -1271,12 +1445,30 @@ mod snap_tests {
     use super::*;
     use crate::converter::service::{snap_tests as jobs, Snap};
 
+    #[test]
+    fn alpha50_trimmed_job_counts_only_video_states_for_clip_displays() {
+        let mut items = vec![json!({"kind":"asset","state":"completed"}); 300];
+        items.push(json!({"kind":"video","state":"skipped"}));
+        items.push(json!({"kind":"video","state":"processing"}));
+        let snap = sanitize_snapshot(&json!({"items":items})).unwrap();
+        assert_eq!(snap["itemCount"], 302);
+        assert_eq!(snap["videoStateCounts"], json!({"skipped":1, "active":1}));
+    }
+
     // (sanitize_snapshot as it was)
     fn reference_sanitize_snapshot(snapshot: &Value) -> R<Value> {
         let Some(m) = snapshot.as_object() else { return fail("INVALID_SNAPSHOT") };
         let items = m.get("items").and_then(Value::as_array);
         let Some(items) = items.filter(|i| i.len() > 256) else { return bounded(snapshot, MAX_SNAPSHOT_BYTES, true, true) };
         let count = items.len();
+        let mut video_states = BTreeMap::new();
+        for item in items.iter().filter(|i| i["kind"] == "video") {
+            if let Some(state) = item["state"].as_str() {
+                // The public snapshot uses active for processing so the privacy filter preserves the count.
+                let state = if state == "processing" { "active" } else { state };
+                *video_states.entry(state).or_insert(0usize) += 1;
+            }
+        }
         let mut state_counts = Map::new();
         for k in ITEM_STATE_KEYS {
             state_counts.insert(k.into(), json!(items.iter().filter(|i| i["state"] == k).count()));
@@ -1285,6 +1477,20 @@ mod snap_tests {
         let cleanup_pending = items.iter().filter(|i| i.get("resultCode").and_then(Value::as_str).unwrap_or("").contains("cleanup-pending")).count();
         let active_index = items.iter().position(|i| i.get("id").is_some() && i.get("id") == m.get("activeItemId"));
         let failed: Vec<usize> = items.iter().enumerate().filter(|(_, i)| i["state"] == "failed").map(|(n, _)| n).collect();
+        // Preserve reasons from the complete manifest, not only the visible window.
+        // An absent retryable flag stays unknown rather than becoming false.
+        let mut failures = BTreeMap::new();
+        for &n in &failed {
+            let i = &items[n];
+            let key = (i["failure"]["code"].as_str().unwrap_or("").to_string(),
+                i["resultCode"].as_str().unwrap_or("").to_string(), i["failure"]["retryable"].as_bool(), i["encoder"].as_str().unwrap_or("").to_string());
+            *failures.entry(key).or_insert(0usize) += 1;
+        }
+        let failure_counts = json!(failures.into_iter().map(|((code,result,retryable,encoder),count)|
+            json!({"code":code,"resultCode":result,"retryable":retryable,"encoder":encoder,"count":count})).collect::<Vec<_>>());
+        let gpu_retries=items.iter().filter(|i| (i["state"]=="queued" || i["state"]=="processing") && i["resultCode"]=="gpu-memory-retry").count();
+        let (kept_counts, folder_waits, in_use) = super::super::service::kept_and_waiting(items);
+        let too_short = kept_counts.get("too-short").copied().unwrap_or(0);
         let mut limit = 256usize;
         loop {
             let mut selected: Vec<usize> = Vec::new();
@@ -1311,7 +1517,14 @@ mod snap_tests {
             let mut prepared = m.clone();
             prepared.insert("items".into(), Value::Array(selected.iter().map(|n| items[*n].clone()).collect()));
             prepared.insert("itemCount".into(), json!(count));
+            prepared.insert("videoStateCounts".into(), json!(video_states));
             prepared.insert("itemStateCounts".into(), Value::Object(state_counts.clone()));
+            prepared.insert("itemFailureCounts".into(), failure_counts.clone());
+            prepared.insert("itemGpuRetryCount".into(), json!(gpu_retries));
+            prepared.insert("itemTooShortCount".into(), json!(too_short));
+            prepared.insert("itemKeptCounts".into(), json!(kept_counts));
+            prepared.insert("itemFolderWaitCount".into(), json!(folder_waits));
+            if in_use > 0 { prepared.insert("itemInUseCount".into(), json!(in_use)); }
             prepared.insert("cleanupPendingCount".into(), json!(cleanup_pending));
             prepared.insert("itemsTruncated".into(), json!(true));
             match bounded(&Value::Object(prepared), MAX_SNAPSHOT_BYTES, true, true) {
@@ -1341,6 +1554,18 @@ mod snap_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_channels_reject_paths() {
+        let bridge = Bridge::new(Arc::new(Fake::default()), Arc::new(Guard(std::env::temp_dir())), json!({}));
+        for key in ["path", "sourceRoot", "defaultPath", "ffmpegArgs"] {
+            let mut p = json!({"vehicleId":"car"}); p[key] = json!("/outside");
+            assert_eq!(bridge.invoke("previewStart", Some(p), None)["error"]["code"], "INVALID_REQUEST");
+        }
+        for name in ["previewStart", "previewGet", "previewCancel"] {
+            assert_ne!(bridge.invoke(name, Some(json!({})), None)["error"]["code"], "UNKNOWN_CHANNEL");
+        }
+    }
 
     /// The stand-in job service of lean/parity/converterBridge.js.
     #[derive(Default)]
@@ -1398,6 +1623,27 @@ mod tests {
         }
         fn subscribe(&self, _l: Listener) -> u64 {
             0
+        }
+    }
+
+    impl super::super::auto_convert::AutoService for Fake {
+        fn start(&self, c: &Value) -> SResult<String> {
+            ServiceApi::start(self, c)
+        }
+        fn get(&self, id: &str) -> SResult<Value> {
+            self.get_(id)
+        }
+        fn list(&self) -> SResult<Vec<Value>> {
+            ServiceApi::list(self)
+        }
+        fn pause(&self, id: &str) -> SResult<Value> {
+            self.get_(id)
+        }
+        fn resume(&self, id: &str) -> SResult<Value> {
+            self.get_(id)
+        }
+        fn set_lanes(&self, id: &str, _l: &Value) -> SResult<Value> {
+            self.get_(id)
         }
     }
 
@@ -1544,26 +1790,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    impl super::super::auto_convert::AutoService for Fake {
-        fn start(&self, c: &Value) -> SResult<String> {
-            ServiceApi::start(self, c)
-        }
-        fn get(&self, id: &str) -> SResult<Value> {
-            self.get_(id)
-        }
-        fn list(&self) -> SResult<Vec<Value>> {
-            ServiceApi::list(self)
-        }
-        fn pause(&self, id: &str) -> SResult<Value> {
-            self.get_(id)
-        }
-        fn resume(&self, id: &str) -> SResult<Value> {
-            self.get_(id)
-        }
-        fn set_lanes(&self, id: &str, _l: &Value) -> SResult<Value> {
-            self.get_(id)
-        }
-    }
 
     #[test]
     fn the_schedule_alone_is_saved_and_leaves_every_vehicle_as_it_is() {
@@ -1639,6 +1865,180 @@ mod tests {
     }
 
     #[test]
+    fn start_config_allows_keep_recent() {
+        let base = std::env::temp_dir().join(format!("lean-keep-recent-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        let config = |keep: Value| json!({
+            "sourceRoot": base.join("src"), "destinationRoot": null, "codec": "h265", "profileId": "balanced", "networkMode": "direct",
+            "outputMode": "replace", "includedGroups": ["RecentClips"], "replacementConfirmed": true, "keepRecent": keep
+        });
+        let ok = validate_start_config(Some(&config(json!({ "days": 7, "zone": "UTC" }))), "available").unwrap();
+        assert_eq!(ok["keepRecent"], json!({ "days": 7, "zone": "UTC" }));
+        for bad in [json!({ "days": 0, "zone": "UTC" }), json!({ "days": 7 }), json!("UTC")] {
+            assert_eq!(validate_start_config(Some(&config(bad)), "available").unwrap_err().code, "INVALID_REQUEST");
+        }
+        // null passes through (the automatic settings read it as "remove"); a manual start strips it
+        let off = validate_start_config(Some(&config(Value::Null)), "available").unwrap();
+        assert_eq!(off.get("keepRecent"), Some(&Value::Null));
+        assert!(without_null_keep_recent(off).get("keepRecent").is_none());
+        assert_eq!(without_null_keep_recent(ok.clone()), ok);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A bridge over a stand-in service with a real automatic-conversion store (no timer, no clips).
+    fn keep_recent_bridge(tag: &str) -> (Arc<Bridge>, std::path::PathBuf, Arc<Fake>) {
+        let base = std::env::temp_dir().join(format!("lean-keep-recent-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("allowed/src")).unwrap();
+        let caps = capabilities(&json!({ "separatePublication": "native-atomic", "ownershipCleanup": "atomic-expected-ownership", "replacement": "available" }));
+        let fake = Arc::new(Fake::default());
+        let bridge = Bridge::new(fake.clone(), Arc::new(Guard(base.clone())), caps);
+        let scanner: Arc<super::super::auto_convert::Scanner> = Arc::new(|_c: &Value, _a: &std::sync::atomic::AtomicBool, _out: &mut dyn FnMut(Value) -> bool| Ok(()));
+        let mut o = super::super::auto_convert::AutoOptions::new(fake.clone(), scanner, base.clone());
+        o.timer = false;
+        bridge.set_extras(Extras { devices: None, auto: Some(super::super::auto_convert::Auto::new(o)), benchmark: None });
+        (bridge, base, fake)
+    }
+
+    fn keep_config(base: &std::path::Path, codec: &str, keep: Option<Value>) -> Value {
+        let mut c = json!({
+            "sourceRoot": base.join("allowed/src"), "destinationRoot": null, "codec": codec, "profileId": "balanced", "networkMode": "direct",
+            "outputMode": "replace", "includedGroups": ["RecentClips"], "replacementConfirmed": true
+        });
+        if let Some(k) = keep {
+            c["keepRecent"] = k;
+        }
+        c
+    }
+
+    fn set_auto_payload(config: Value) -> Value {
+        json!({ "enabled": true, "intervalMinutes": 60, "window": null, "holdManual": false, "keepRunning": false, "openAtLogin": false, "config": config })
+    }
+
+    #[test]
+    fn folder_scope_guided_check_uses_eligible_clips_and_keeps_the_newest_examples() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let (bridge, base, _) = keep_recent_bridge("folder-scope");
+        let config = keep_config(&base, "h265", Some(json!({"days":30, "zone":"UTC"})));
+        let root = base.join("allowed/src");
+        let group = root.join("RecentClips");
+        let locked: Vec<_> = (1..=7).map(|d| group.join(format!("2020-03-{d:02}"))).collect();
+        for path in &locked { fs::create_dir_all(path).unwrap(); }
+        let old = "2020-03-01_12-00-00-front.mp4";
+        fs::write(locked[0].join(old), b"fixture").unwrap();
+        for path in &locked { fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap(); }
+        let young = group.join("2099-12-01");
+        let excluded = root.join("SavedClips/2020-03-01_12-00-00");
+        for (folder, clip) in [(&young, "2099-12-01_12-00-00-front.mp4"), (&excluded, old)] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join(clip), b"fixture").unwrap();
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        // A writable folder containing only protected footage cannot admit the blocked older clip.
+        fs::write(group.join("2099-12-01_12-00-00-front.mp4"), b"fixture").unwrap();
+        let check = |selection: &Value| {
+            let result = bridge.invoke("checkFolders", Some(json!({"config":selection})), None);
+            assert_eq!(result["ok"], true, "{result}");
+            result["value"].clone()
+        };
+        let blocked = check(&config);
+        assert_eq!(blocked["readOnlyCount"], 1, "{blocked}");
+        assert_eq!(blocked["startBlocked"], true, "{blocked}");
+        fs::write(group.join(old), b"fixture").unwrap();
+        let mixed = check(&config);
+        assert_eq!(mixed["startBlocked"], false, "{mixed}");
+        assert_eq!(mixed["readOnlyCount"], 1);
+        assert_eq!(mixed["newestFolder"], json!(locked[0]));
+        assert_eq!(mixed["roots"][0]["folders"][0]["folder"], json!(locked[0]));
+        let mut copy = config.clone();
+        let destination = base.join("allowed/copies");
+        copy["outputMode"] = json!("separate");
+        copy["destinationRoot"] = json!(destination);
+        copy["replacementConfirmed"] = json!(false);
+        fs::create_dir_all(destination.join("RecentClips")).unwrap();
+        fs::write(destination.join("RecentClips").join(old), b"already copied").unwrap();
+        assert_eq!(check(&copy)["startBlocked"], false, "a separate output only needs to read the source folder");
+        let blocked_output = destination.join("RecentClips/2020-03-01");
+        fs::create_dir(&blocked_output).unwrap();
+        fs::set_permissions(&blocked_output, fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(check(&copy)["startBlocked"], true, "a finished copy cannot admit work whose destination is blocked");
+        fs::set_permissions(&blocked_output, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::remove_file(group.join(old)).unwrap();
+        fs::set_permissions(&locked[0], fs::Permissions::from_mode(0)).unwrap();
+        assert_eq!(check(&config)["startBlocked"], true, "an unreadable selected folder cannot establish an empty schedule");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(check(&config)["startBlocked"], true, "an unusable root still refuses a start");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        for path in locked { fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap(); }
+        for path in [young, excluded] { fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap(); }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn save_vehicle_and_set_auto_keep_or_remove_keep_recent() {
+        let (bridge, base, _) = keep_recent_bridge("save");
+        let ok = |a: Value| assert_eq!(a["ok"], true, "{a}");
+        let keep = json!({ "days": 30, "zone": "UTC" });
+        let saved = |b: &Arc<Bridge>| b.extras().auto.unwrap().get_state()["saved"].as_array().unwrap().clone();
+        // saveVehicle (not automatic): kept when absent, removed on null
+        ok(bridge.invoke("saveVehicle", Some(json!({ "config": keep_config(&base, "h265", Some(keep.clone())) })), None));
+        ok(bridge.invoke("saveVehicle", Some(json!({ "config": keep_config(&base, "av1", None) })), None));
+        assert_eq!((saved(&bridge)[0]["codec"].clone(), saved(&bridge)[0]["keepRecent"].clone()), (json!("av1"), keep.clone()));
+        ok(bridge.invoke("saveVehicle", Some(json!({ "config": keep_config(&base, "av1", Some(Value::Null)) })), None));
+        assert!(saved(&bridge)[0].get("keepRecent").is_none());
+        // setAuto: kept when absent, removed on null
+        let stored = |b: &Arc<Bridge>| b.extras().auto.unwrap().get_state()["settings"]["configs"][0].clone();
+        ok(bridge.invoke("setAuto", Some(set_auto_payload(keep_config(&base, "h265", Some(keep.clone())))), None));
+        ok(bridge.invoke("setAuto", Some(set_auto_payload(keep_config(&base, "av1", None))), None));
+        assert_eq!((stored(&bridge)["codec"].clone(), stored(&bridge)["keepRecent"].clone()), (json!("av1"), keep));
+        ok(bridge.invoke("setAuto", Some(set_auto_payload(keep_config(&base, "av1", Some(Value::Null)))), None));
+        assert!(stored(&bridge).get("keepRecent").is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn set_auto_takes_a_calendar_schedule_and_an_original_save_keeps_it() {
+        let (bridge, base, _) = keep_recent_bridge("schedule");
+        let settings = |b: &Arc<Bridge>| b.extras().auto.unwrap().get_state()["settings"].clone();
+        let nightly = json!({ "kind": "daily", "hour": 2, "zone": "UTC" });
+        let mut guided = set_auto_payload(keep_config(&base, "h265", None));
+        guided["intervalMinutes"] = json!(1440);
+        guided["schedule"] = nightly.clone();
+        guided["catchUp"] = json!(false);
+        let a = bridge.invoke("setAuto", Some(guided.clone()), None);
+        assert_eq!(a["ok"], true, "{a}");
+        assert_eq!((settings(&bridge)["schedule"].clone(), settings(&bridge)["catchUp"].clone()), (nightly.clone(), json!(false)));
+        // Original's save: no schedule, no catchUp, the 1440 and window it was shown
+        let mut original = set_auto_payload(keep_config(&base, "av1", None));
+        original["intervalMinutes"] = json!(1440);
+        assert_eq!(bridge.invoke("setAuto", Some(original), None)["ok"], true);
+        assert_eq!((settings(&bridge)["schedule"].clone(), settings(&bridge)["catchUp"].clone()), (nightly, json!(false)));
+        for (k, bad, code) in [("schedule", json!({ "kind": "daily", "hour": 25, "zone": "UTC" }), "INVALID_AUTO_SCHEDULE"), ("catchUp", json!("yes"), "INVALID_REQUEST")] {
+            let mut p = guided.clone();
+            p[k] = bad;
+            assert_eq!(bridge.invoke("setAuto", Some(p), None)["error"]["code"], code);
+        }
+        let mut off = guided.clone();
+        off["schedule"] = Value::Null;
+        off["intervalMinutes"] = json!(60);
+        assert_eq!(bridge.invoke("setAuto", Some(off), None)["ok"], true);
+        assert!(settings(&bridge).get("schedule").is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manual_start_with_null_keep_recent_makes_a_job_without_it() {
+        let (bridge, base, fake) = keep_recent_bridge("start");
+        let a = bridge.invoke("start", Some(keep_config(&base, "h265", Some(Value::Null))), None);
+        assert_eq!(a["ok"], true, "{a}");
+        let jobs = ServiceApi::list(fake.as_ref()).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0]["config"].as_object().unwrap().get("keepRecent").is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn smallest_keeps_only_the_total_of_its_lanes() {
         let base = std::env::temp_dir().join(format!("lean-smallest-lanes-{}", std::process::id()));
         std::fs::create_dir_all(base.join("src")).unwrap();
@@ -1655,6 +2055,60 @@ mod tests {
     }
 
     #[test]
+    fn run_summary_counts_folder_and_busy_waits_outside_the_item_window() {
+        let mut items = vec![json!({"kind":"video","state":"skipped","resultCode":"folder-not-writable"}); 19];
+        items.extend([
+            json!({"kind":"asset","state":"skipped","resultCode":"folder-not-writable"}),
+            json!({"kind":"video","state":"queued","resultCode":"folder-not-writable"}),
+            json!({"kind":"video","state":"failed","resultCode":"folder-not-writable"}),
+            json!({"kind":"video","state":"skipped","resultCode":"too-short"}),
+        ]);
+        items.resize(40_000, json!({"kind":"asset","state":"skipped","resultCode":"asset-retained"}));
+        items[3400] = json!({"kind":"video","state":"skipped","resultCode":"clip-in-use"});
+        items[3401] = json!({"kind":"asset","state":"skipped","resultCode":"clip-in-use"});
+        let snapshot = sanitize_snapshot(&json!({"items":items})).unwrap();
+        assert_eq!(snapshot["itemCount"], 40_000);
+        assert_eq!(snapshot["itemKeptCounts"]["too-short"], 1);
+        assert_eq!(snapshot["itemStateCounts"]["failed"], 1);
+        assert!(!snapshot["items"].as_array().unwrap().iter().any(|i| i["state"] == "skipped" && i["resultCode"] == "folder-not-writable"));
+        assert_eq!(snapshot["itemFolderWaitCount"], 19);
+        assert_eq!(snapshot["itemInUseCount"], 1);
+    }
+
+    #[test]
+    fn run_summary_kept_list_pages_only_clips_counted_as_kept() {
+        let (bridge, base, fake) = keep_recent_bridge("mixed-kept-clips");
+        let mut items = vec![json!({"kind":"video","state":"failed","resultCode":"encode-failed"}); 101];
+        items.push(json!({"kind":"asset","state":"skipped","resultCode":"asset-retained"}));
+        items.push(json!({"kind":"video","state":"skipped","resultCode":"folder-not-writable"}));
+        items.push(json!({"kind":"video","state":"skipped","resultCode":"too-short","relativePath":"short.mp4"}));
+        items.push(json!({"kind":"video","state":"completed","resultCode":"no-savings","relativePath":"unchanged.mp4"}));
+        items.push(json!({"kind":"video","state":"skipped","resultCode":"source-unfinished-file","relativePath":"cut.mp4"}));
+        items.push(json!({"kind":"video","state":"failed","resultCode":"video-inspection-failed","relativePath":"old.mp4",
+            "failure":{"code":"video-inspection-failed","retryable":false}}));
+        fake.0.lock().unwrap().1.push(("job-1".into(), json!({"id":"job-1","items":items})));
+        let page = bridge.invoke("keptClips", Some(json!({"jobId":"job-1","offset":0})), None);
+        assert_eq!(page["ok"], true, "{page}");
+        assert_eq!(page["value"]["total"], 4);
+        assert_eq!(page["value"]["nextOffset"], Value::Null);
+        assert_eq!(page["value"]["items"][0]["relativePath"], "short.mp4");
+        assert_eq!(page["value"]["items"][1]["relativePath"], "unchanged.mp4");
+        assert_eq!(page["value"]["items"][2]["relativePath"], "cut.mp4");
+        assert_eq!(page["value"]["items"][3]["relativePath"], "old.mp4");
+        assert_eq!(bridge.invoke("failedClips", Some(json!({"jobId":"job-1","offset":0})), None)["value"]["total"], 101);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn readonly_large_kept_counts_preserve_all_three_source_reasons() {
+        let codes=["source-duplicate-timestamp","source-nal-boundary","source-unfinished-sample-table"];
+        let items:Vec<Value>=(0..900).map(|i|json!({"id":format!("item-{i}"),"state":"skipped","resultCode":codes[i%3]})).collect();
+        let snapshot=sanitize_snapshot(&json!({"id":"job-1","items":items})).unwrap();
+        for code in codes {assert_eq!(snapshot["itemKeptCounts"][code],300,"{code}");}
+        assert_eq!(snapshot["itemStateCounts"]["failed"],0);
+    }
+
+    #[test]
     fn large_snapshots_are_cut_as_node_cuts_them() {
         let items: Vec<Value> = (0..600).map(|i| json!({ "id": format!("item-{i:06}"), "state": if i % 50 == 0 { "failed" } else if i == 7 { "processing" } else { "queued" }, "resultCode": if i == 3 { json!("cleanup-pending") } else { Value::Null }, "ownedPaths": {} })).collect();
         let snap = json!({ "id": "job-1", "activeItemId": "item-000007", "state": "encoding", "items": items, "ownedArtifacts": {} });
@@ -1667,6 +2121,67 @@ mod tests {
         assert!(s.get("ownedArtifacts").is_none() && s["items"][0].get("ownedPaths").is_none());
         assert_eq!(s["items"][0]["id"], "item-000000");
         assert!(s["items"].as_array().unwrap().iter().any(|i| i["id"] == "item-000007"));
+    }
+
+    #[test]
+    fn status_failure_counts_preserve_reasons_outside_the_snapshot_window() {
+        let items: Vec<Value> = (0..600).map(|i| {
+            let code = if i < 400 { "frame-count-mismatch" } else if i < 450 { "invalid-h264" } else { "EIO" };
+            json!({"id":format!("item-{i:06}"),"state":if i < 500 {"failed"} else {"completed"},
+                "relativePath":format!("RecentClips/generated-{i}.mp4"),"resultCode":code,"failure":{"code":code,"retryable":i >= 450}})
+        }).collect();
+        let out = sanitize_snapshot(&json!({"id":"job-1","state":"paused","items":items})).unwrap();
+        assert!(out["itemFailureCounts"].is_array(), "a trimmed snapshot must retain all failure counts by reason and retryability");
+        let groups = out["itemFailureCounts"].as_array().unwrap();
+        assert_eq!(groups.iter().map(|g| g["count"].as_u64().unwrap()).sum::<u64>(), 500);
+        assert_eq!(groups.iter().find(|g| g["code"] == "frame-count-mismatch").unwrap()["count"], 400);
+        assert_eq!(groups.iter().find(|g| g["code"] == "invalid-h264").unwrap()["retryable"], false);
+        assert_eq!(groups.iter().find(|g| g["code"] == "EIO").unwrap()["retryable"], true);
+        assert_eq!(out["items"].as_array().unwrap().len(), 256);
+    }
+
+    #[test]
+    fn status_short_clips_are_counted_and_paginated_outside_the_snapshot_window() {
+        let (bridge, base, fake) = keep_recent_bridge("short-clips");
+        let items: Vec<Value> = (0..400).map(|i| json!({"state":if i < 300 {"skipped"} else {"completed"},
+            "relativePath":format!("RecentClips/stub-{i}.mp4"),"sourcePath":"/private/stub.mp4", "resultCode":if i < 300 {"too-short"} else {"converted"}})).collect();
+        let original = json!({"id":"job-1","state":"completed","items":items});
+        let snapshot = sanitize_snapshot(&original).unwrap();
+        assert_eq!(snapshot["itemTooShortCount"], 300);
+        assert_eq!(snapshot["itemStateCounts"]["failed"], 0);
+        fake.0.lock().unwrap().1.push(("job-1".into(),original.clone()));
+        let out = bridge.invoke("keptClips", Some(json!({"jobId":"job-1","offset":100})), None);
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["value"]["total"], 300);
+        assert_eq!(out["value"]["nextOffset"], 200);
+        assert_eq!(out["value"]["items"][0]["state"], "skipped");
+        assert!(out["value"]["items"][0].get("sourcePath").is_none());
+        assert_eq!(bridge.invoke("failedClips", Some(json!({"jobId":"job-1","offset":0})), None)["value"]["total"], 0);
+        assert_eq!(fake.get_("job-1").unwrap(), original);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn status_failed_clips_are_read_only_paginated_and_only_expose_relative_paths() {
+        let (bridge, base, fake) = keep_recent_bridge("failed-clips");
+        let items: Vec<Value> = (0..250).map(|i| json!({"state":"failed","relativePath":format!("RecentClips/generated-{i}.mp4"),
+            "sourcePath":"/private/generated/source.mp4","resultCode":"invalid-h264","failure":{"code":"invalid-h264","retryable":false}})).collect();
+        let original = json!({"id":"job-1","state":"paused","items":items});
+        fake.0.lock().unwrap().1.push(("job-1".into(),original.clone()));
+        let out = bridge.invoke("failedClips", Some(json!({"jobId":"job-1","offset":100})), None);
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["value"]["total"], 250);
+        assert_eq!(out["value"]["nextOffset"], 200);
+        assert_eq!(out["value"]["items"].as_array().unwrap().len(), 100);
+        assert_eq!(out["value"]["items"][0]["relativePath"], "RecentClips/generated-100.mp4");
+        assert!(out["value"]["items"][0].get("sourcePath").is_none());
+        assert_eq!(out["value"]["items"][0]["failure"]["retryable"], false);
+        assert_eq!(bridge.invoke("failedClips",Some(json!({"jobId":"job-1","offset":200})),None)["value"]["nextOffset"], Value::Null);
+        for bad in [json!({"jobId":"job-1","offset":-1}),json!({"jobId":"job-1","offset":0,"unexpected":true})] {
+            assert_eq!(bridge.invoke("failedClips",Some(bad),None)["error"]["code"], "INVALID_REQUEST");
+        }
+        assert_eq!(fake.get_("job-1").unwrap(), original);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

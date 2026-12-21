@@ -11,10 +11,39 @@ use super::super::recovery::{self, Facts};
 use super::super::staging::Op;
 
 impl Service {
+    /// Run before interrupted workers and automatic discovery start. Summaries
+    /// carry all owned paths, so jobs without leftovers need no manifest load.
+    pub(crate) fn sweep_terminal_leftovers(&self, summaries: &[Arc<Value>]) -> SResult<()> {
+        use std::collections::{HashMap, HashSet};
+        let mut owners = HashMap::new();
+        let mut shared = HashSet::new();
+        for job in summaries {
+            let id = job["id"].as_str().unwrap_or("");
+            let names: Vec<_> = job["ownedPaths"].as_object().into_iter().flat_map(|p| p.values()).filter_map(Value::as_str).collect();
+            for key in staging::hold_keys(&names) {
+                if owners.insert(key.clone(), id).is_some_and(|other| other != id) { shared.insert(key); }
+            }
+        }
+        self.mutate(|| {
+            for job in summaries {
+                if !matches!(job["state"].as_str(), Some("completed" | "failed")) || obj(job.get("ownedPaths")).is_empty() { continue; }
+                let rt = self.ensure_runtime(job["id"].as_str().unwrap())?;
+                if !rt.lock().running && rt.manifest().state().is_terminal() {
+                    self.sweep_finished_leftovers(&rt, Some(&shared))?;
+                }
+                self.forget_finished(&rt);
+            }
+            Ok(())
+        })
+    }
+
     fn inspect_with_signal(&self, rt: &Runtime) -> impl FnMut(&Manifest) -> Result<Facts, CError> + '_ {
         let signal = rt.signal();
         let tools = self.0.o.tools.clone();
         move |m: &Manifest| {
+            if m.active_item().is_some_and(|i| i.str("replacementDispute").is_some()) {
+                return Ok(Facts::default());
+            }
             if signal.load(Ordering::SeqCst) {
                 return Err(CError::code("CANCELLED"));
             }
@@ -59,8 +88,21 @@ impl Service {
             {
                 let mut s = rt.lock();
                 s.manifest = recovered.clone();
+                // A drained permission pause has no worker to recover. Register
+                // the manifest so the very first scheduled check can resume it.
+                let owns = |paths: Option<&Value>| paths.and_then(Value::as_object).is_some_and(|p| !p.is_empty());
+                if recovered.state() == JobState::Paused && (recovered.get("permissionBlock").is_some() || recovered.str("pauseReason") == Some(FOLDER_WORK_READY))
+                    && recovered.get("recovery").is_none() && recovered.str("activeItemId").is_none()
+                    && recovered.replacement_phase().is_none() && recovered.get("publicationArtifact").is_none()
+                    && !owns(recovered.get("ownedPaths"))
+                    && recovered.items.iter().all(|i| i.state() != ItemState::Processing && !owns(i.get("ownedPaths").as_ref()) && i.get("publicationArtifact").is_none()) {
+                    drop(s);
+                    self.refresh_recovered_folder_pause(&rt, &recovered)?;
+                    return Ok(Snap::of(&rt.manifest()));
+                }
                 s.running = true;
                 s.run_kind = Some("recovery");
+                s.startup_recovering = true;
                 s.release_recovery = if defer { Some(false) } else { None };
             }
             // (one at rest as it was left has nothing to put right)
@@ -96,12 +138,21 @@ impl Service {
                         me.emit(&rt2, "recovery_failed", vec![("code", json!(stable_failure(&e, "operation-failed")))]);
                     }
                 }
+                // (a Cancel that came while its recovery left the job paused, and gave up waiting
+                // for it, is finished here: its runtime is not used again)
+                let pending = { let s = rt2.lock(); s.cancel_requested && !s.manifest.state().is_terminal() };
+                if pending {
+                    let _ = me.finalize(&rt2);
+                }
+                me.0.o.staging.finish_storage_checks(&id2);
                 {
                     let mut s = rt2.lock();
                     s.running = false;
                     s.run_kind = None;
+                    s.startup_recovering = false;
                 }
                 rt2.cv.notify_all();
+                me.queue_snapshot(&rt2, true);
                 me.run_if_resumed_in_recovery(&rt2);
             });
             Ok(Snap::of(&rt.manifest()))
@@ -167,15 +218,26 @@ impl Service {
     }
 
     /// continueRecovery(id)
-    pub fn continue_recovery(&self, id: &str) -> SResult<()> {
+    pub fn continue_recovery(&self, id: &str, owner_paused: bool) -> SResult<()> {
         let rt = self.ensure_runtime(id)?;
         {
             let mut s = rt.lock();
             if s.release_recovery == Some(false) && !self.0.shutting_down.load(Ordering::SeqCst) {
+                // Restore a Pause that returned before the worker drained. Recovery can
+                // reconcile an interrupted replacement, then launch parks before new work.
+                s.pause_requested |= owner_paused;
                 s.release_recovery = Some(true);
             }
         }
         rt.cv.notify_all();
+        Ok(())
+    }
+
+    /// Serialize storage reconciliation, including the decision to park.
+    /// The same worker may then spend hours encoding ordinary clips.
+    pub(crate) fn wait_for_recovery(&self, id: &str) -> SResult<()> {
+        let rt = self.ensure_runtime(id)?;
+        drop(rt.cv.wait_while(rt.lock(), |s| s.startup_recovering).unwrap_or_else(|p| p.into_inner()));
         Ok(())
     }
 
@@ -264,23 +326,43 @@ impl Service {
     }
 
     /// sweepFinishedLeftovers
-    fn sweep_finished_leftovers(&self, rt: &Arc<Runtime>) -> SResult<()> {
+    fn sweep_finished_leftovers(&self, rt: &Arc<Runtime>, terminal: Option<&std::collections::HashSet<PathBuf>>) -> SResult<()> {
+        if self.0.o.store.cleanup_held.load(Ordering::Acquire) { return Ok(()); }
         let private = ["stagedSource", "encodedCandidate", "publicationSnapshot"];
-        // (only a finished clip that owns files is read back)
-        let finished: Vec<Value> = rt.manifest().items.iter().filter(|e| e.state().is_terminal() && e.owns_paths()).filter(|e| {
+        let finished: Vec<Value> = rt.manifest().items.iter().filter(|e| {
+            if !e.owns_paths() { return false; }
             let p = obj(e.get("ownedPaths").as_ref());
-            !p.is_empty() && p.keys().all(|k| private.contains(&k.as_str()))
-        }).map(|e| e.value()).collect();
+            e.state().is_terminal() && !p.is_empty() && if terminal.is_some() {
+                matches!(e.str("resultCode").as_deref(), Some("cleanup-pending" | "completed-cleanup-pending"))
+            } else { p.keys().all(|k| private.contains(&k.as_str())) }
+        }).map(|e| e.value().clone()).collect();
         for item in finished {
             let id = item["id"].as_str().unwrap();
             let own = ownership_of(&item);
+            let names: Vec<_> = own.paths.values().filter_map(Value::as_str).collect();
+            let _held = self.0.o.staging.hold(&names);
+            if let Some(shared) = terminal {
+                if staging::hold_keys(&names).iter().any(|p| shared.contains(p)) || own.arts.values().any(|m|
+                    m["state"] == "intent" && !m["path"].as_str().is_some_and(|p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))) {
+                    continue;
+                }
+            }
             let cleanup = self.cleanup_ownership(rt, id, Some(&own), None, true);
             if cleanup.cleaned {
                 let mut changes: Changes = vec![("ownedPaths", Some(json!({}))), ("ownedArtifacts", Some(json!({}))), ("publicationArtifact", None)];
                 if item["resultCode"] == "completed-cleanup-pending" {
                     changes.push(("resultCode", Some(json!(if item["eligibleVideo"] == json!(false) { "copied" } else { "converted" }))));
+                } else if item["resultCode"] == "cleanup-pending" {
+                    changes.push(("resultCode", item["failure"].get("code").cloned()));
                 }
-                self.item_patch(rt, id, changes, vec![])?;
+                changes.push(("replacementPhase", None));
+                self.update(rt, |s| {
+                    let patch = Patch::new().items(with_item(&s.manifest, id, |i| merge(i, &changes)));
+                    Some(if terminal.is_some() {
+                        let before = s.manifest.item(id).map(|i| ownership_of(&i.value())).unwrap_or_default();
+                        patch_terminal_ownership(patch, &s.manifest, &before, &Own::default())
+                    } else { patch })
+                })?;
             }
             Self::set_ownership(rt, id, None);
         }
@@ -379,13 +461,14 @@ impl Service {
 
     /// performRecovery(runtime, id, inspect, recovered)
     pub fn perform_recovery(&self, rt: &Arc<Runtime>, id: &str, recovered: Manifest) -> SResult<()> {
+        self.recheck_run_storage(rt, recovered.config())?;
         let mut recovered = recovered;
         let mut rec = recovered.get("recovery").cloned().unwrap_or(Value::Null);
         let action_of = |r: &Value| r.get("action").and_then(Value::as_str).map(str::to_string);
         if action_of(&rec).as_deref() != Some("manual-intervention") && !self.release_interrupted_items(rt, recovered.str("activeItemId"))? {
             return Ok(());
         }
-        self.sweep_finished_leftovers(rt)?;
+        self.sweep_finished_leftovers(rt, None)?;
         if action_of(&rec).as_deref() == Some("resume-network") {
             let interrupted = recovered.active_item().map(|i| i.value());
             let role = rec.get("pathRole").and_then(Value::as_str).unwrap_or("discovery").to_string();
@@ -474,6 +557,7 @@ impl Service {
                 ("ownedArtifacts", Some(Value::Object(retained.0.arts.clone()))),
                 ("failure", None),
                 ("replacementPhase", None),
+                ("expectedOutput", None),
             ];
             let keep = retained.0.paths.contains_key("publicationSnapshot");
             changes.push(("publicationArtifact", if keep { publication.clone() } else { None }));
@@ -582,8 +666,25 @@ impl Service {
             let mut action = action;
             let Some(publication_v) = publication.clone() else {
                 let phase = rec_phase.clone();
+                let source = item["sourcePath"].as_str().unwrap_or("");
+                let original = expected.as_ref().unwrap();
+                let own = Own { paths: obj(Some(&item_or_job("ownedPaths"))), arts: obj(Some(&item_or_job("ownedArtifacts"))), publication: None };
+                let records = own.arts_typed();
+                for key in ["replacementBackup", "replacementCandidate"] {
+                    let path = own.paths.get(key).and_then(Value::as_str).or_else(|| records.get(key).map(|m| m.path.as_str()));
+                    if let Some(path) = path {
+                        let absent = std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                        if !absent || !self.0.o.staging.find_quarantined(path, records.get(key)).is_ok_and(|q| q.is_empty()) {
+                            park(phase)?;
+                            return Ok(());
+                        }
+                    }
+                }
                 if action == "rollback-complete" {
-                    let own = Own { paths: obj(Some(&item_or_job("ownedPaths"))), arts: obj(Some(&item_or_job("ownedArtifacts"))), publication: None };
+                    if !recovery::matches_content(source, original.size, &original.sha256, Some(&signal)).unwrap_or(false) {
+                        park(phase)?;
+                        return Ok(());
+                    }
                     if !self.requeue_recovered(rt, &item, &own)? {
                         park(phase)?;
                         return Ok(());
@@ -594,13 +695,17 @@ impl Service {
                 }
                 let mut size = None;
                 if phase == Some(ReplacementPhase::BackupDeleted) && action == "finish-replacement" {
-                    size = std::fs::metadata(item["sourcePath"].as_str().unwrap_or("")).ok().map(|m| m.len()).filter(|s| *s > 0);
+                    if let Ok(mark) = serde_json::from_value::<staging::Mark>(item["expectedOutput"].clone()) {
+                        if recovery::matches_content(source, mark.size, &mark.sha256, Some(&signal)).unwrap_or(false) {
+                            size = Some(mark.size);
+                        }
+                    }
                 }
                 let Some(size) = size else {
                     park(phase)?;
                     return Ok(());
                 };
-                complete_recovered(item["sourcePath"].as_str().unwrap_or(""), size, ownership_of(&item), vec![])?;
+                complete_recovered(source, size, own, vec![])?;
                 self.emit(rt, "recovered", vec![]);
                 return Ok(());
             };
@@ -630,6 +735,11 @@ impl Service {
                             action = "restart-replacement".into();
                             step += 1;
                             continue;
+                        }
+                        if e.code == "JOURNAL_SPACE_LOW" {
+                            park(None)?;
+                            self.update(rt, |_| Some(Patch::new().set("pauseReason", json!("journal-space-low"))))?;
+                            return Ok(());
                         }
                         let _ = park(None);
                         return Err(Fail::from(e));

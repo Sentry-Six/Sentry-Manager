@@ -43,6 +43,60 @@ fn quiet(root: &Path) -> JobStore {
     JobStore::new(root).unwrap().with_unreadable(Box::new(|_, _| {}))
 }
 
+#[test]
+fn manifest_budget_refusals_name_the_limit_and_observed_value() {
+    use normalize::*;
+    for (budget, name, value, maximum) in [
+        (Budget {nodes:LIMIT_NODES+1,..Default::default()},"LIMIT_NODES",LIMIT_NODES+1,LIMIT_NODES),
+        (Budget {string_units:LIMIT_STRING_UNITS+1,..Default::default()},"LIMIT_STRING_UNITS",LIMIT_STRING_UNITS+1,LIMIT_STRING_UNITS),
+        (Budget {estimated:LIMIT_BYTES+1,..Default::default()},"LIMIT_BYTES",LIMIT_BYTES+1,LIMIT_BYTES),
+    ] {
+        let e = Budget::default().add(&budget).unwrap_err();
+        assert!(e.path.unwrap().contains(name));
+        assert!(e.message.contains(&value.to_string()) && e.message.contains(&maximum.to_string()));
+    }
+    let e = preflight(&json!(vec![Value::Null; LIMIT_ITEMS+1])).unwrap_err();
+    assert_eq!(e.path.as_deref(),Some("LIMIT_ITEMS"));
+    let mut nested=Value::Null;
+    for _ in 0..=LIMIT_DEPTH {nested=json!([nested]);}
+    let e=preflight(&nested).unwrap_err();
+    assert_eq!(e.path.as_deref(),Some("LIMIT_DEPTH"));
+}
+
+#[test]
+fn manifest_corrupt_journal_logs_the_exact_rule_before_quarantine() {
+    let root=tmp("manifest-replay-reason");
+    let store=quiet(&root);
+    let id=format!("job-{}",random_uuid().unwrap());
+    let m=store.create(&initial(&id,vec![clip(0)])).unwrap();
+    let mut top=m.top.clone(); top.insert("revision".into(),json!(2));
+    fs::write(root.join(&id).join("job.journal"),format!("{}\n",json!({"r":2,"top":top,"set":[]}))).unwrap();
+    assert_eq!(store.load(&id).unwrap_err().code,"CORRUPT_MANIFEST");
+    assert!(crate::converter::service::LOGGED.lock().unwrap().iter().any(|l|l.contains(&id)&&l.contains("journal.line1")&&l.contains("revisions must be consecutive")));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn live_summaries_do_not_read_or_replay_the_live_job_on_each_poll() {
+    let root = tmp("live-summaries");
+    let store = quiet(&root);
+    let live = store.create(&initial("job-a", (0..10).map(clip).collect())).unwrap();
+    store.create(&initial("job-b", vec![clip(0)])).unwrap();
+    let summary = summarize(&live);
+    // A live service already has the accepted manifest. Listing must not try to
+    // replay this disk copy just to replace its answer with that live summary.
+    let manifest = root.join("job-a/job.json");
+    fs::write(&manifest, b"unreadable stored manifest").unwrap();
+    let out = store.summaries_with_live(&HashMap::from([("job-a".into(), summary.clone())])).unwrap();
+    assert_eq!(out.len(), 2, "live jobs use memory, inactive jobs still use the store");
+    assert_eq!(*out[0], summary);
+    assert_eq!(out[1]["id"], "job-b");
+    assert_eq!(fs::read(&manifest).unwrap(), b"unreadable stored manifest", "a status poll must not replay or quarantine the live job");
+    // Without a live override, normal validation/quarantine is unchanged.
+    assert_eq!(store.summaries().unwrap().len(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn changed(item: &Arc<Item>, changes: Value) -> ItemIn {
     let mut m = item.to_map();
     for (k, v) in changes.as_object().unwrap() {
@@ -53,6 +107,19 @@ fn changed(item: &Arc<Item>, changes: Value) -> ItemIn {
         }
     }
     ItemIn::Raw(Value::Object(m))
+}
+
+#[test]
+fn keep_recent_round_trips_through_normalize() {
+    let root = tmp("keep-recent");
+    let store = quiet(&root);
+    let mut m = initial("job-k", (0..1).map(clip).collect());
+    m.get_mut("config").unwrap()["keepRecent"] = json!({ "days": 30, "zone": "America/New_York" });
+    let created = store.create(&m).unwrap();
+    assert_eq!(created.config()["keepRecent"], json!({ "days": 30, "zone": "America/New_York" }));
+    let again = quiet(&root).load("job-k").unwrap().unwrap();
+    assert_eq!(again.config()["keepRecent"], json!({ "days": 30, "zone": "America/New_York" }));
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -254,6 +321,7 @@ fn frozen_items_are_reused_and_summaries_count() {
         .collect();
     let m = store.transition("job-e", Patch::new().items(items)).unwrap();
     let again = store.transition("job-e", Patch::new().set("state", json!("paused"))).unwrap();
+    assert!(std::ptr::eq(m.items.as_ptr(), again.items.as_ptr()), "a top-only change shares the clip list");
     for (a, b) in m.items.iter().zip(again.items.iter()) {
         assert!(Arc::ptr_eq(a, b));
     }
@@ -493,7 +561,7 @@ fn parity_with_node_store() {
         let theirs = node(&["recover", a.to_str().unwrap(), facts_file.to_str().unwrap()]);
         let store = quiet(&b);
         let g = |k: &str| f.get(k) == Some(&json!(true));
-        let typed = Facts { candidate_exists: g("candidateExists"), partial_exists: g("partialExists"), final_exists: g("finalExists"), source_exists: g("sourceExists"), backup_exists: g("backupExists"), final_valid: g("finalValid"), partial_final_same_identity: g("partialFinalSameIdentity") };
+        let typed = Facts { candidate_exists: g("candidateExists"), partial_exists: g("partialExists"), final_exists: g("finalExists"), source_exists: g("sourceExists"), backup_exists: g("backupExists"), final_valid: g("finalValid"), partial_final_proven: g("partialFinalSameIdentity") };
         for id in ids {
             let mine = match store.recover(id, &mut |_| Ok(typed), false) {
                 Ok(m) => m.to_json(),
@@ -903,6 +971,36 @@ fn an_old_job_file_with_a_state_no_list_knows_is_set_aside_whole_and_the_others_
     let st = JobState::parse(other["state"].as_str().unwrap());
     assert!(!st.is_active() && !st.is_terminal());
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn safety49_discard_preserves_the_journal_of_an_unsettled_clip() {
+    let root = tmp("unresolved");
+    let store = quiet(&root);
+    let mut item = clip(0);
+    item["ownedPaths"] = json!({"replacementCandidate": "/footage/car/TeslaCam/TEMP-H265-clip.mp4"});
+    let base = store.create(&initial("job-a", vec![clip(0)])).unwrap();
+    let next = store.transition("job-a", Patch::new().items(vec![ItemIn::Raw(item)])).unwrap();
+    let record = JobStore::journal_record(&base, &next).unwrap();
+    let paths = store.job_paths("job-a").unwrap();
+    fs::write(&paths.journal, &record).unwrap();
+    let before = fs::read(&paths.manifest).unwrap();
+    assert_eq!(store.discard("job-a").unwrap_err().code, "RECOVERY_REQUIRED");
+    assert_eq!(fs::read_to_string(paths.journal).unwrap(), record);
+    assert_eq!(fs::read(paths.manifest).unwrap(), before);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn safety49_job_creation_requires_a_durable_jobs_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp("dirsync");
+    let store = quiet(&root);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
+    let result = store.create(&initial("new-job", vec![]));
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(result.is_err(), "reported durable creation despite denied directory sync");
+    fs::remove_dir_all(root).unwrap();
 }
 
 // ---- clips kept on disk -------------------------------------------------------

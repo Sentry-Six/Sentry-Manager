@@ -511,7 +511,7 @@ async function system({ el }) {
   el.innerHTML = `<div class="stack">
     <div class="card stack"><h2>System</h2>
       ${sys ? kv([
-        ['Converter', sys.converter.ready ? 'Ready' : `Not ready yet (${esc(sys.converter.error || 'starting')})`],
+        ['Converter', sys.converter.ready ? 'Ready' : sys.converter.error === 'CONVERTER_FAILED' ? `Couldn't start: ${esc(sys.converter.message)}` : `Not ready yet (${esc(sys.converter.error || 'starting')})`],
         ['Graphics cards', gpuText(sys.gpu)],
         ['Data folder free', bytes(sys.dataFree)],
         ['Server time zone', esc(sys.timezone)]
