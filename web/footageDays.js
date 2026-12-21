@@ -53,6 +53,55 @@ export function movingText(out, bytes) {
   return parts.join(' and ');
 }
 
+/**
+ * Draws a scrolling list of days anew (draw) and keeps it where it was: the row just pressed (day),
+ * else the first one in sight, stays in its place, and so does the keyboard focus. The first time
+ * it is drawn the chosen day is brought into sight. Rows are [data-day]; only the list scrolls.
+ */
+export function keepPlace(list, day, draw) {
+  const rows = () => [...list.querySelectorAll('[data-day]')];
+  const box = list.getBoundingClientRect();
+  const had = rows();
+  const seen = had.map((r) => ({ day: r.dataset.day, at: r.getBoundingClientRect() }))
+    .filter(({ at }) => at.bottom > box.top && at.top < box.bottom && at.right > box.left && at.left < box.right);
+  const mark = seen.find((x) => x.day === day) || seen[0];
+  const focused = had.find((r) => r === document.activeElement)?.dataset.day;
+  const { scrollTop, scrollLeft } = list;
+  draw();
+  const row = (d) => rows().find((r) => r.dataset.day === d);
+  if (!had.length) {
+    const r = day && row(day)?.getBoundingClientRect();
+    if (r) {
+      const now = list.getBoundingClientRect();
+      list.scrollTop += r.top - now.top - (list.clientHeight - r.height) / 2;
+      list.scrollLeft += r.left - now.left - (list.clientWidth - r.width) / 2;
+    }
+    return;
+  }
+  list.scrollTop = scrollTop;
+  list.scrollLeft = scrollLeft;
+  const r = mark && row(mark.day)?.getBoundingClientRect();
+  if (r) {
+    const now = list.getBoundingClientRect();
+    list.scrollTop += (r.top - now.top) - (mark.at.top - box.top);
+    list.scrollLeft += (r.left - now.left) - (mark.at.left - box.left);
+  }
+  if (focused !== undefined && document.activeElement === document.body) row(focused)?.focus({ preventScroll: true });
+}
+
+/**
+ * Another day was picked in a list that stays in sight beside it (pane, position: sticky): a page
+ * scrolled down in the day before goes to the start of the new one, where the pane has not moved.
+ * The box around both needs a min-height of the window below the pane's top, so that a short day
+ * (or one still loading) cannot pull the page, and the pane with it, up.
+ */
+export function toDayStart(pane) {
+  const css = getComputedStyle(pane);
+  if (css.position !== 'sticky') return;
+  const start = Math.ceil(pane.parentElement.getBoundingClientRect().top + window.scrollY - (parseFloat(css.top) || 0));
+  if (window.scrollY > start) window.scrollTo({ top: start, behavior: 'instant' });
+}
+
 /** Scans wait for a drive the footage was on: someone can say it is not coming back. */
 export const driveGone = (error) => /^The drive .* is not mounted\./.test(error || '');
 export const DRIVE_GONE = {

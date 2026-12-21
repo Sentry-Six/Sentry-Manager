@@ -375,6 +375,8 @@ details.more-info summary { cursor: pointer; min-height: 44px; display: flex; al
 /* ---------- Footage ---------- */
 .foot-bar { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 18px; }
 .foot-bar .field { min-width: 160px; }
+/* (the day under the strip fills the window: a short one, or one still loading, would pull the page) */
+#day { min-height: calc(100dvh - 160px); }
 .filmstrip-wrap { position: relative; margin: 0 -32px; }
 .filmstrip {
   display: flex; gap: 16px; overflow-x: auto; scroll-snap-type: x mandatory; scroll-padding: 0 32px; padding: 14px 32px 22px;
