@@ -44,7 +44,7 @@ const day = `#/viewer?day=${DAY}`;
 const INTERFACES = {
   original: { pages: ['overview', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
     footage: '#/footage', toggle: `.day[data-day="${DAY}"] [data-toggle]`, card: '.recs .rec' },
-  sentry: { pages: ['overview', 'footage', 'encoder', 'activity', 'bin', 'notifications', 'drives', 'account', 'server', 'health', 'settings', 'settings/cleanup'], day,
+  sentry: { pages: ['overview', 'footage', 'encoder', 'activity', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'health/server', 'health/logs', 'settings', 'settings/cleanup'], day,
     footage: `#/footage?from=${DAY}&to=${DAY}`, card: '.day-recs .recording' },
   horizon: { pages: ['dashboard', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'alerts', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
     footage: `#/footage?day=${DAY}`, card: '#ft-tracks .track', days: '#ft-days' },
@@ -520,6 +520,7 @@ async function check(browser, root, name) {
         // (a busy machine may still be loading the page's parts)
         await until('its text', 10000, async () => (await page.evaluate(() => document.body.innerText.trim().length)) >= 40)
           .catch(() => problems.push(`${where}: the page is empty`));
+        if (await page.getByText('Page not found', { exact: true }).first().isVisible()) problems.push(`${where}: page not found`);
       }
       await page.close();
     }
