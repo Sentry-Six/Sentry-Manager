@@ -22,7 +22,6 @@ const path = require('path');
 const https = require('https');
 const net = require('net');
 const { spawn, spawnSync } = require('child_process');
-const { chromium } = require('playwright-core');
 
 const REPO = path.join(__dirname, '..', '..');
 const PASSWORD = 'browser check password';
@@ -574,7 +573,20 @@ async function check(browser, root, name) {
   return problems.length;
 }
 
+async function countProblems(names, checkOne) {
+  let failed = 0;
+  await Promise.all([0, 1].map(async () => {
+    while (names.length) {
+      // Another browser can finish while this one is running.
+      const count = await checkOne(names.shift());
+      failed += count;
+    }
+  }));
+  return failed;
+}
+
 async function main() {
+  const { chromium } = require('playwright-core');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sm-browser-'));
   let failed = 0;
   let browser;
@@ -583,7 +595,7 @@ async function main() {
     browser = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
     // two at a time: more would make the playing itself stutter on a small machine
     const names = (arg('only') ? arg('only').split(',') : Object.keys(INTERFACES)).slice();
-    await Promise.all([0, 1].map(async () => { while (names.length) failed += await check(browser, root, names.shift()); }));
+    failed = await countProblems(names, (name) => check(browser, root, name));
   } finally {
     await browser?.close().catch(() => {});
     if (!process.argv.includes('--keep')) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
@@ -592,4 +604,5 @@ async function main() {
   return failed ? 1 : 0;
 }
 
-main().then((code) => process.exit(code), (e) => { console.error(e.stack || e.message); process.exit(2); });
+module.exports = { countProblems };
+if (require.main === module) main().then((code) => process.exit(code), (e) => { console.error(e.stack || e.message); process.exit(2); });
