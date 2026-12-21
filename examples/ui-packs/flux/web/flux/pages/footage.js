@@ -5,7 +5,7 @@ import { split, seg, wireSeg, drawer, empty, chip } from '../ui.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
 import { addHoursCss, dayView, viewSwitchHtml, hoursHtml, wireHours } from '/web/dayHours.js';
-import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
+import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP, keepPlace, toDayStart } from '/web/footageDays.js';
 
 /** A recording's place tag: at the saved place it started and ended at, else from one and/or to one. */
 const placeText = (r) => (r.place ? `at ${r.place}` : r.from && r.to ? `${r.from} → ${r.to}` : r.from ? `from ${r.from}` : r.to ? `to ${r.to}` : '');
@@ -130,6 +130,7 @@ export default {
       <div id="fo-split">
         <section class="days-pane" aria-label="Days"><div class="pane-title"><span>Days</span><span class="faint small" id="fo-days-n"></span></div><div class="days" id="fo-days"></div></section>
         <section class="recs-pane" aria-label="Recordings" id="fo-pane">
+          <div id="fo-note"></div>
           <div class="day-view" id="fo-view" hidden></div>
           <div id="fo-hours" hidden></div>
           <div id="fo-recs">
@@ -157,6 +158,7 @@ export default {
         for (;;) {
           const got = await api(`/api/vehicles/${encodeURIComponent(v.id)}/days?${new URLSearchParams({ category, offset: String(out.days.length), limit: '100', sum: '1', ...(prot ? { protected: prot } : {}) })}`);
           if (late()) return;
+          dayWant = Math.max(dayWant, (got.dates || []).indexOf(f.date) + 1); // (the open day is listed, however old)
           const have = new Set(out.days.map((d) => d.day));
           const more = got.days.filter((d) => !have.has(d.day));
           out = { ...got, days: out.days.concat(more) };
@@ -327,7 +329,7 @@ export default {
       const exact = typeof days.bytes === 'number';
       const allBytes = exact ? days.bytes : list.reduce((n, d) => n + d.bytes, 0);
       const maxB = Math.max(1, ...list.map((d) => d.bytes));
-      $('#fo-days').innerHTML = `<button type="button" class="day${f.date ? '' : ' on'}" data-day=""><div class="day-top"><b>All days</b><span class="num small">${!exact && list.length < days.total ? 'over ' : ''}${bytes(allBytes)}</span></div><div class="small muted">${plural(days.recordings || 0, 'recording')}</div></button>
+      keepPlace($('#fo-days'), f.date, () => { $('#fo-days').innerHTML = `<button type="button" class="day${f.date ? '' : ' on'}" data-day=""><div class="day-top"><b>All days</b><span class="num small">${!exact && list.length < days.total ? 'over ' : ''}${bytes(allBytes)}</span></div><div class="small muted">${plural(days.recordings || 0, 'recording')}</div></button>
         ${days.error ? `<p class="bad-text small">${esc(days.error)}</p>${driveGone(days.error) ? `<button class="btn sm" type="button" data-drive-gone>${DRIVE_GONE.button}</button>` : ''}` : ''}
         ${list.map((d) => {
           const cats = Object.entries(d.byCategory || {});
@@ -341,8 +343,6 @@ export default {
             ${ix ? `<div><span class="chip violet" title="Speeds read for the Viewer's speed graph">${ix}</span></div>` : ''}
             ${d.canRecordings > 0 ? `<div><span class="chip can" title="${esc(`CAN Bridge data for ${plural(d.canRecordings, 'recording')} of this day (car data in the Viewer)`)}">${(d.canRecordings === d.recordings ? 'CAN' : `CAN ${d.canRecordings}/${d.recordings}`)}</span></div>` : ''}
             ${d.archive ? `<div><span class="chip gap${GAP_TONE[d.archive.state] || ''}" title="${esc(d.archive.summary)}">${gapLabel(d.archive)}</span>${carChip(d.archive)}</div>` : ''}
-            ${d.archive && f.date === d.day ? `<p class="note small gap-note${GAP_TONE[d.archive.state] || ''}">${esc(d.archive.summary)}${d.archive.state === 'partial' ? ` ${esc(d.archive.advice || ARCHIVE_ADVICE)}` : ''}</p>` : ''}
-            ${f.date === d.day ? carFilesNote(d.carFiles) : ''}
             <div class="day-actions">
               <button class="btn sm" type="button" data-play-day="${esc(d.day)}" aria-label="Play ${esc(d.day)}">${icon('play')}Play</button>
               <button class="btn sm" type="button" data-del-day="${esc(d.day)}">Delete day</button>
@@ -352,7 +352,10 @@ export default {
           </div>`;
         }).join('')}
         ${list.length && list.length < days.total ? `<button class="btn sm" type="button" data-older>Older days (${(days.total - list.length).toLocaleString()} more)</button>` : ''}
-        ${!list.length && !days.error ? '<p class="muted small" style="padding:8px">No days match.</p>' : ''}`;
+        ${!list.length && !days.error ? '<p class="muted small" style="padding:8px">No days match.</p>' : ''}`; });
+      // (beside the list, not in its row: a row that grows when chosen moves the days under it)
+      const d = list.find((x) => x.day === f.date);
+      $('#fo-note').innerHTML = d ? `${d.archive ? `<p class="note small gap-note${GAP_TONE[d.archive.state] || ''}">${esc(d.archive.summary)}${d.archive.state === 'partial' ? ` ${esc(d.archive.advice || ARCHIVE_ADVICE)}` : ''}</p>` : ''}${carFilesNote(d.carFiles)}` : '';
     }
     $('#fo-days').addEventListener('click', (e) => {
       const older = e.target.closest('[data-older]');
@@ -382,6 +385,7 @@ export default {
     function pickDay(day) {
       f.date = day;
       f.cursor = 0;
+      toDayStart($('.days-pane'));
       history.replaceState(null, '', day ? `#/footage?day=${day}` : '#/footage');
       drawDays();
       load();

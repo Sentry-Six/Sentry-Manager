@@ -4,7 +4,7 @@ import { h, ico, api, car, size, count, since, dayName, words, wall, wallDay, to
 import { addHoursCss, dayView, hourShort, hoursHtml, viewSwitchHtml, wireHours } from '/web/dayHours.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
-import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
+import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP, keepPlace, toDayStart } from '/web/footageDays.js';
 
 /** A recording's place tag: at the saved place it started and ended at, else from one and/or to one. */
 const placeText = (r) => (r.place ? `at ${r.place}` : r.from && r.to ? `${r.from} → ${r.to}` : r.from ? `from ${r.from}` : r.to ? `to ${r.to}` : '');
@@ -137,6 +137,7 @@ export default {
         for (;;) {
           const got = await api(`/api/vehicles/${encodeURIComponent(v.id)}/days?${new URLSearchParams({ category: cat, offset: String(out.days.length), limit: '100', sum: '1', ...(prot ? { protected: prot } : {}) })}`);
           if (late()) return;
+          dayWant = Math.max(dayWant, (got.dates || []).indexOf(f.day) + 1); // (the open day is listed, however old)
           const have = new Set(out.days.map((d) => d.day));
           const more = got.days.filter((d) => !have.has(d.day));
           out = { ...got, days: out.days.concat(more) };
@@ -200,7 +201,7 @@ export default {
       // (the server's sum of every day, also those not loaded)
       const exact = typeof days.bytes === 'number';
       const all = exact ? days.bytes : list.reduce((n, d) => n + d.bytes, 0);
-      paint($('#ft-days'), `<button type="button" class="album${f.day ? '' : ' on'}" data-day="" aria-pressed="${!f.day}">
+      keepPlace($('#ft-days'), f.day, () => paint($('#ft-days'), `<button type="button" class="album${f.day ? '' : ' on'}" data-day="" aria-pressed="${!f.day}">
           <span class="album-art all" aria-hidden="true">${ico('horizon')}</span>
           <span class="album-t"><b>All days</b><span class="small dim">${count(days.recordings || 0, 'track')} · ${!exact && list.length < days.total ? 'over ' : ''}${size(all)}</span></span></button>
         ${days.error ? `<p class="small badtx">${h(days.error)}</p>${driveGone(days.error) ? `<button class="btn sm" type="button" data-drive-gone>${DRIVE_GONE.button}</button>` : ''}` : ''}
@@ -218,7 +219,7 @@ export default {
               <span class="tiny faint">${cats.map(([c, n]) => `${c} ${n}`).join(' · ')}${d.protected ? ` · ${d.protected} protected` : ''} · ${enc}% converted${ix ? ` · <span class="album-ix">${h(ix.toLowerCase())}</span>` : ''}</span>${d.canRecordings > 0 ? `<span class="album-gap"><span class="pill can" title="${h(`CAN Bridge data for ${count(d.canRecordings, 'recording')} of this day (car data in the Viewer)`)}">${(d.canRecordings === d.recordings ? 'CAN' : `CAN ${d.canRecordings}/${d.recordings}`)}</span></span>` : ''}${gap}</span></button>`;
         }).join('')}
         ${list.length && list.length < days.total ? `<button class="btn sm" type="button" data-older>Older days (${(days.total - list.length).toLocaleString()} more)</button>` : ''}
-        ${!list.length && !days.error ? '<p class="small dim">No days match these filters.</p>' : ''}`);
+        ${!list.length && !days.error ? '<p class="small dim">No days match these filters.</p>' : ''}`));
     }
     $('#ft-days').addEventListener('click', (e) => {
       const older = e.target.closest('[data-older]');
@@ -238,12 +239,12 @@ export default {
     function pickDay(day) {
       f.day = day;
       f.cur = 0;
+      toDayStart($('.albums'));
       history.replaceState(null, '', day ? `#/footage?day=${day}` : '#/footage');
       drawDays();
       loadRecs();
       loadHours();
       if (byHour()) drawTracks(); // (the hours of the day before go at once)
-      if (matchMedia('(max-width: 1023px)').matches) $('#ft-head').scrollIntoView({ block: 'start', behavior: 'smooth' });
     }
 
     function drawHead() {
