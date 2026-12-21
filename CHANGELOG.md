@@ -6,7 +6,7 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
-## Next build (waiting): Changes from skittles' builds 174–191
+## Next build (waiting): Changes from skittles' builds 174–192
 
 _On `release/next-update`, not published yet. It gets its build number when it is._
 
@@ -45,6 +45,8 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 ### Fixed
 
+- Footage: picking an older day no longer makes the list of days jump. It stays where you scrolled it, also while the day loads or when the day is short, and the new day opens at its start. This was so in Horizon, Flux and Aurora.
+- Footage in Horizon and Flux: opening the page on an older day, such as with Back from the Viewer, shows that day in the list instead of the newest ones.
 - The preview above the Viewer's timeline is no longer an empty black box: it shows a nearby picture or says that it is loading, that there is none, or that it is too dark to see. Pictures are only made where the pointer stops, so they come sooner.
 - A recording whose picture came out black gets one from another moment, also for recordings already on the server. Footage from a dark night still looks dark.
 - Horizon: the large camera is in the middle of its space again in a wide, low window.

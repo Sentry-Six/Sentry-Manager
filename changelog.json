@@ -3,7 +3,7 @@
   "builds": [
     {
       "build": "next",
-      "title": "Changes from skittles' builds 174–191",
+      "title": "Changes from skittles' builds 174–192",
       "changes": [
         { "type": "new", "text": "Logs: a line each time a conversion pauses or goes on, with the reason, such as its hours, someone pressing Pause, or a share that does not answer. Tick \"Everything\" to see them, where the page has that choice." },
         { "type": "new", "text": "Logs: after a restart, each unfinished conversion that stays paused is listed with its reason and since when." },
@@ -11,6 +11,8 @@
         { "type": "improved", "text": "CAN Bridge lines no longer fill up the Logs page. They are now in the Nerd panel under \"CAN log\", and have their own space, so they cannot push out other lines. Download on the Logs page still holds everything." },
         { "type": "security", "text": "Problem reports: folder names you chose are also removed from the converter's lines." },
         { "type": "new", "text": "Footage: a day now opens hour by hour, in every interface. Each hour has a bar that shows which minutes have footage and where the Sentry and Saved events are, with its own picture, Play and Export. \"By recording\" brings the recording cards back, for protecting and deleting." },
+        { "type": "fixed", "text": "Footage: picking an older day no longer makes the list of days jump. It stays where you scrolled it, also while the day loads or when the day is short, and the new day opens at its start. This was so in Horizon, Flux and Aurora." },
+        { "type": "fixed", "text": "Footage in Horizon and Flux: opening the page on an older day, such as with Back from the Viewer, shows that day in the list instead of the newest ones." },
         { "type": "new", "text": "Viewer: a row of hour buttons plays only that hour, so the timeline is easy to use on a day with many hours of footage. \"Whole day\" goes back, and the moment you are watching stays on screen." },
         { "type": "improved", "text": "Export: the start and the end can be typed as a time of day. A time without footage goes to the nearest clip and says so." },
         { "type": "new", "text": "Export on an hour opens the Viewer on that hour with the start and the end already set." },
