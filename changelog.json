@@ -3,9 +3,8 @@
   "builds": [
     {
       "build": "next",
-      "title": "Encoder saves, plus changes from skittles' builds 174–191",
+      "title": "Changes from skittles' builds 174–191",
       "changes": [
-        { "type": "fixed", "text": "The Encoder's saved settings, Pauses and speed notes are written safely to disk, so a power cut right after a save can no longer leave an empty file that stops the Encoder from starting. Thanks to chufleco." },
         { "type": "new", "text": "Logs: a line each time a conversion pauses or goes on, with the reason, such as its hours, someone pressing Pause, or a share that does not answer. Tick \"Everything\" to see them, where the page has that choice." },
         { "type": "new", "text": "Logs: after a restart, each unfinished conversion that stays paused is listed with its reason and since when." },
         { "type": "improved", "text": "Logs: the converter's own messages now show here too, such as an interrupted conversion that could not be put right or a graphics card that cannot be used. Before, they were only in the container's log. Messages that repeat for every clip are limited." },
@@ -318,10 +317,10 @@
     },
     {
       "build": 51,
-      "date": "2026-12-20",
-      "title": "Encoder speed notes",
+      "date": "2026-12-19",
+      "title": "Encoder settings and Pauses survive a power cut",
       "changes": [
-        { "type": "improved", "text": "The Encoder skips writing speed notes when the settings have not changed." }
+        { "type": "fixed", "text": "The Encoder's saved settings, Pauses and speed notes are written safely to disk, so a power cut right after a save can no longer leave an empty file that stops the Encoder from starting. Thanks to chufleco." }
       ]
     },
     {

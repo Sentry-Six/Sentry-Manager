@@ -6,7 +6,7 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
-## Next build (waiting): Encoder saves, plus changes from skittles' builds 174–191
+## Next build (waiting): Changes from skittles' builds 174–191
 
 _On `release/next-update`, not published yet. It gets its build number when it is._
 
@@ -45,7 +45,6 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 ### Fixed
 
-- The Encoder's saved settings, Pauses and speed notes are written safely to disk, so a power cut right after a save can no longer leave an empty file that stops the Encoder from starting. Thanks to chufleco.
 - The preview above the Viewer's timeline is no longer an empty black box: it shows a nearby picture or says that it is loading, that there is none, or that it is too dark to see. Pictures are only made where the pointer stops, so they come sooner.
 - A recording whose picture came out black gets one from another moment, also for recordings already on the server. Footage from a dark night still looks dark.
 - Horizon: the large camera is in the middle of its space again in a wide, low window.
@@ -331,13 +330,13 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 - A post-quantum (ML-DSA-65) certificate can be turned on in Settings → Security, beside the usual one: browsers that can check it (Chrome 150 and newer) get it, every other device keeps the usual certificate. It is off until you install its certificate authority on your devices.
 - HTTPS uses post-quantum key exchange (X25519MLKEM768) with browsers and devices that support it, for the page, nodes, Let's Encrypt and the app's own requests; older devices connect as before.
 
-## Build 51: Encoder speed notes
+## Build 51: Encoder settings and Pauses survive a power cut
 
-_December 20, 2026_
+_December 19, 2026_
 
-### Improved
+### Fixed
 
-- The Encoder skips writing speed notes when the settings have not changed.
+- The Encoder's saved settings, Pauses and speed notes are written safely to disk, so a power cut right after a save can no longer leave an empty file that stops the Encoder from starting. Thanks to chufleco.
 
 ## Build 50: Encoder startup errors and unfinished recordings
 
