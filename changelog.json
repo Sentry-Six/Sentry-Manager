@@ -12,6 +12,16 @@
       ]
     },
     {
+      "build": 192,
+      "date": "2026-12-21",
+      "commit": "20b0c72f69c1869a7cf283446905e449ff61559a",
+      "title": "The list of days stays put",
+      "changes": [
+        { "type": "fixed", "text": "Footage: picking an older day no longer makes the list of days jump. It stays where you scrolled it, also while the day loads or when the day is short, and the new day opens at its start. This was so in Horizon, Flux and Aurora." },
+        { "type": "fixed", "text": "Footage in Horizon and Flux: opening the page on an older day, such as with Back from the Viewer, shows that day in the list instead of the newest ones." }
+      ]
+    },
+    {
       "build": 191,
       "date": "2026-12-20",
       "commit": "39e6368aae7571aca53dc8e9a2c2892d568a9a3e",

@@ -20,6 +20,15 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 - Sentry takes you back to the same page after you sign in again. If notifications cannot load, you can try again from the same window.
 - The Viewer’s settings open in the browser again. In Aurora, the event marker stays within the recorded part of a short clip.
 
+## Build 192: The list of days stays put
+
+_December 21, 2026_
+
+### Fixed
+
+- Footage: picking an older day no longer makes the list of days jump. It stays where you scrolled it, also while the day loads or when the day is short, and the new day opens at its start. This was so in Horizon, Flux and Aurora.
+- Footage in Horizon and Flux: opening the page on an older day, such as with Back from the Viewer, shows that day in the list instead of the newest ones.
+
 ## Build 191: Logs that say why a conversion paused
 
 _December 20, 2026_
