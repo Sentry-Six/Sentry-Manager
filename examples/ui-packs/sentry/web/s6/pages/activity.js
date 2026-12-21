@@ -120,11 +120,11 @@ async function renderPage(el, ctx) {
   }
   await load();
   if (!valid()) return () => {};
-  const stop = follow((s) => {
+  const stop = admin ? follow((s) => {
       snapshot = s;
       // (until the jobs come, the reason they did not stays on screen)
       if (shown) draw();
-    }, ctx.scope),
+    }, ctx.scope) : null,
     // (a hidden tab asks nothing, so the server's monitor can rest; it catches up when shown)
     timer = setInterval(() => {
       if (!document.hidden) load();
@@ -135,7 +135,7 @@ async function renderPage(el, ctx) {
   document.addEventListener('visibilitychange', visible);
   return () => {
     stopped = true;
-    stop();
+    stop?.();
     clearInterval(timer);
     document.removeEventListener('visibilitychange', visible);
   };

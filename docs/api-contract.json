@@ -1,5 +1,5 @@
 {
-  "generatedFrom": "tools/contract/routes.js (static reading of the source; regenerate with `node tools/contract/routes.js`)",
+  "generatedFrom": "Original Node contract, with /api/auth/me calls updated from the pages. See tools/contract/README.md.",
   "totals": {
     "serverRoutes": 196,
     "serverRouterRoutes": 176,
@@ -15,15 +15,15 @@
       "public": 7,
       "signed-in": 79
     },
-    "uiCallSites": 798,
+    "uiCallSites": 824,
     "uiDistinctCalls": 208,
     "uiCallSitesBySource": {
-      "aurora": 104,
-      "built-in": 241,
-      "daylight": 110,
-      "flux": 113,
-      "horizon": 110,
-      "sentry": 117,
+      "aurora": 108,
+      "built-in": 247,
+      "daylight": 115,
+      "flux": 117,
+      "horizon": 113,
+      "sentry": 121,
       "studio": 3
     },
     "uiMethodUnknown": 52,
@@ -47,7 +47,7 @@
       "response": "json",
       "query": [],
       "source": "server/index.js:930",
-      "callSites": 25,
+      "callSites": 51,
       "calledFrom": [
         "aurora",
         "built-in",
@@ -3939,7 +3939,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/aurora/web/aurora/main.js:308",
+      "source": "examples/ui-packs/aurora/web/aurora/main.js:342",
       "how": "fetch",
       "route": "GET /api/auth/me"
     },
@@ -4330,8 +4330,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/aurora/web/aurora/pages/settings.js:18",
-      "how": "fetch",
+      "source": "examples/ui-packs/aurora/web/aurora/pages/alerts.js:75",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -4701,8 +4701,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/aurora/web/login.js:22",
-      "how": "fetch",
+      "source": "examples/ui-packs/aurora/web/aurora/pages/encoder.js:42",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -4733,7 +4733,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/daylight/web/dl/app.js:229",
+      "source": "examples/ui-packs/aurora/web/aurora/pages/policies.js:22",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -5280,8 +5280,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/daylight/web/dl/pages/settings.js:18",
-      "how": "fetch",
+      "source": "examples/ui-packs/aurora/web/aurora/pages/settings.js:18",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -5336,7 +5336,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/daylight/web/dl/pages/settings.js:263",
+      "source": "examples/ui-packs/aurora/web/aurora/pages/sky.js:194",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -5587,7 +5587,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/daylight/web/login.js:45",
+      "source": "examples/ui-packs/aurora/web/login.js:26",
       "how": "fetch",
       "route": "GET /api/auth/me"
     },
@@ -6195,8 +6195,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/flux/web/flux/pages/settings.js:12",
-      "how": "fetch",
+      "source": "examples/ui-packs/daylight/web/dl/app.js:243",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -6259,7 +6259,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/flux/web/flux/pages/settings.js:163",
+      "source": "examples/ui-packs/daylight/web/dl/pages/encoder.js:137",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -6497,8 +6497,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/flux/web/login.js:17",
-      "how": "fetch",
+      "source": "examples/ui-packs/daylight/web/dl/pages/home.js:150",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -7076,8 +7076,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/horizon/web/hz/pages/settings.js:14",
-      "how": "fetch",
+      "source": "examples/ui-packs/daylight/web/dl/pages/notifications.js:18",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -7140,7 +7140,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/horizon/web/hz/pages/settings.js:163",
+      "source": "examples/ui-packs/daylight/web/dl/pages/policies.js:17",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7386,8 +7386,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/horizon/web/login.js:252",
-      "how": "fetch",
+      "source": "examples/ui-packs/daylight/web/dl/pages/server.js:135",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -7477,7 +7477,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/main.js:236",
+      "source": "examples/ui-packs/daylight/web/dl/pages/settings.js:18",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7493,7 +7493,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/pages/activity.js:10",
+      "source": "examples/ui-packs/daylight/web/dl/pages/settings.js:276",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7541,8 +7541,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/pages/bin.js:10",
-      "how": "api",
+      "source": "examples/ui-packs/daylight/web/login.js:45",
+      "how": "fetch",
       "route": "GET /api/auth/me"
     },
     {
@@ -7581,8 +7581,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/pages/footage.js:32",
-      "how": "api",
+      "source": "examples/ui-packs/flux/web/flux/main.js:246",
+      "how": "fetch",
       "route": "GET /api/auth/me"
     },
     {
@@ -7617,7 +7617,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:9",
+      "source": "examples/ui-packs/flux/web/flux/main.js:418",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7775,7 +7775,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/pages/server.js:6",
+      "source": "examples/ui-packs/flux/web/flux/pages/encoder.js:57",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -7807,7 +7807,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:41",
+      "source": "examples/ui-packs/flux/web/flux/pages/notifications.js:20",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -8607,7 +8607,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "web/account.js:192",
+      "source": "examples/ui-packs/flux/web/flux/pages/settings.js:13",
       "how": "api",
       "route": "GET /api/auth/me"
     },
@@ -9479,8 +9479,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "web/eventMap.js:133",
-      "how": "fetch",
+      "source": "examples/ui-packs/flux/web/flux/pages/settings.js:167",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -9762,7 +9762,7 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "web/login.js:17",
+      "source": "examples/ui-packs/flux/web/login.js:21",
       "how": "fetch",
       "route": "GET /api/auth/me"
     },
@@ -10112,8 +10112,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "web/placesSettings.js:236",
-      "how": "fetch",
+      "source": "examples/ui-packs/horizon/web/hz/main.js:376",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -10392,8 +10392,8 @@
       "method": "GET",
       "path": "/api/auth/me",
       "raw": "/api/auth/me",
-      "source": "web/viewerMap.js:435",
-      "how": "fetch",
+      "source": "examples/ui-packs/horizon/web/hz/pages/alerts.js:18",
+      "how": "api",
       "route": "GET /api/auth/me"
     },
     {
@@ -10427,6 +10427,214 @@
       "source": "web/workLimitsSettings.js:89",
       "how": "api",
       "route": "GET /api/settings/work-limits"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/horizon/web/hz/pages/encoder.js:58",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/horizon/web/hz/pages/settings.js:16",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/horizon/web/hz/pages/settings.js:167",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/horizon/web/login.js:256",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/main.js:145",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/main.js:244",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/main.js:290",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/activity.js:11",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/bin.js:12",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/footage.js:54",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/health.js:10",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/notifications.js:14",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/overview.js:25",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/server.js:6",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "examples/ui-packs/sentry/web/s6/pages/settings.js:42",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/account.js:200",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/app.js:1856",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/app.js:2376",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/app.js:3188",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/app.js:3244",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/electronApiShim.js:411",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/eventMap.js:158",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/health.js:271",
+      "how": "api",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/login.js:17",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/placesSettings.js:241",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/api/auth/me",
+      "raw": "/api/auth/me",
+      "source": "web/viewerMap.js:435",
+      "how": "fetch",
+      "route": "GET /api/auth/me"
     }
   ],
   "mismatches": {

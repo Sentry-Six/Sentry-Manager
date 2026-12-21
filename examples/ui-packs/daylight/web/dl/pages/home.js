@@ -25,16 +25,16 @@ function card({ tone = '', iconName, q, a, detail = '', body = '', action = '', 
   </article>`;
 }
 
-// scanError: why the footage of the vehicle shown could not be read at the last look
-function safeCard(scanError = '') {
+function safeCard(admin, scanError = '') {
   const list = state.vehicles;
   if (!list.length) {
+    if (!admin) return card({ iconName: 'car', q: 'Is my car’s footage safe?', a: 'No vehicles yet', detail: 'Recordings will appear after an administrator adds a vehicle.' });
     return card({ tone: 'warn', iconName: 'car', q: 'Is my car’s footage safe?', a: 'Let’s add your car first', detail: 'Tell Sentry Manager where your Tesla’s footage is kept and it will start looking after it.', action: '<a class="btn btn-primary" href="#/settings/add-vehicle">Add my vehicle</a>' });
   }
   const bad = list.filter((v) => !shareHealth(v).ok);
   if (bad.length) {
     const v = bad[0];
-    return card({ tone: 'bad', iconName: 'alert', q: 'Is my car’s footage safe?', a: `${esc(v.name)}’s footage can’t be reached`, detail: esc(shareHealth(v).detail || 'The share or folder isn’t answering. Nothing is lost; we just can’t see it right now.'), action: `<button class="btn btn-primary" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Try to reconnect</button>` });
+    return card({ tone: 'bad', iconName: 'alert', q: 'Is my car’s footage safe?', a: `${esc(v.name)}’s footage can’t be reached`, detail: esc(shareHealth(v).detail || 'The share or folder isn’t answering. Nothing is lost; we just can’t see it right now.'), action: admin ? `<button class="btn btn-primary" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Try to reconnect</button>` : '' });
   }
   // the folder answers, but the footage is not there (its drive is not mounted)
   const unread = list.find((v) => v.scanError) || (scanError && !vehicle()?.inventory ? vehicle() : null);
@@ -57,10 +57,10 @@ function safeCard(scanError = '') {
   return card({ tone: 'good', iconName: 'shieldCheck', q: 'Is my car’s footage safe?', a: 'Yes, everything looks good', detail: `${plural(total, 'recording')} kept${last ? ` · checked ${ago(last)}` : ''}. ${protectedHint}`, action: '<a class="btn btn-soft" href="#/footage">Look at my footage</a>' });
 }
 
-function spaceCard() {
+function spaceCard(admin) {
   const list = state.vehicles.filter((v) => fin(v.share?.totalBytes) && v.share.totalBytes > 0);
   if (!list.length) {
-    return card({ iconName: 'disk', q: 'How much space is left?', a: 'We’ll know once connected', detail: 'Free space shows here as soon as a vehicle’s footage is reachable.', action: '<a class="btn btn-soft" href="#/settings/vehicles">Vehicle settings</a>' });
+    return card({ iconName: 'disk', q: 'How much space is left?', a: 'We’ll know once connected', detail: 'Free space shows here as soon as a vehicle’s footage is reachable.', action: admin ? '<a class="btn btn-soft" href="#/settings/vehicles">Vehicle settings</a>' : '' });
   }
   const v = list.reduce((a, b) => (a.share.freeBytes / a.share.totalBytes <= b.share.freeBytes / b.share.totalBytes ? a : b));
   const free = v.share.freeBytes;
@@ -76,8 +76,8 @@ function spaceCard() {
     : bin > 0 ? '<a class="btn btn-primary" href="#/bin">Free up space</a>' : '<a class="btn btn-primary" href="#/encoder">Shrink my footage</a>';
   return card({
     tone, iconName: 'disk', q: 'How much space is left?', a: `${bytes(free)} free`,
-    detail: `${list.length > 1 ? `${esc(v.name)} has the least room. ` : ''}${pct(used * 100)} of ${bytes(v.share.totalBytes)} used. ${tip} Saved by conversions: ${saved ? `${bytes(saved)} · ${plural(clips, 'clip')} replaced` : 'none yet'}. Days of footage: ${fin(state.footageDays) ? state.footageDays.toLocaleString() : '—'}.${(() => { const f = fullIn(v.storage); return f ? ` ${esc(f.text)}${v.storage.capped ? '' : ` (about ${bytes(v.storage.perDay)} of footage a day)`}.` : ''; })()}`,
-    body: `${meter(used, tone === 'good' ? '' : tone)}<div data-savings-chart="${esc(v.id)}" style="margin-top:12px"></div>`, action
+    detail: `${list.length > 1 ? `${esc(v.name)} has the least room. ` : ''}${pct(used * 100)} of ${bytes(v.share.totalBytes)} used. ${tip} Freed by conversions: ${saved ? `${bytes(saved)} · ${plural(clips, 'clip')} replaced` : 'none yet'}. Days of footage: ${fin(state.footageDays) ? state.footageDays.toLocaleString() : '—'}.${(() => { const f = fullIn(v.storage); return f ? ` ${esc(f.text)}${v.storage.capped ? '' : ` (about ${bytes(v.storage.perDay)} of footage a day)`}.` : ''; })()}`,
+    body: `${meter(used, tone === 'good' ? '' : tone)}<div data-savings-chart="${esc(v.id)}" style="margin-top:12px"></div>`, action: admin ? action : ''
   });
 }
 
@@ -123,7 +123,7 @@ function needsCard() {
   });
 }
 
-function vehicleCard(v) {
+function vehicleCard(v, admin) {
   const h = shareHealth(v);
   const inv = v.inventory;
   return `<article class="card vehicle-card">
@@ -137,7 +137,7 @@ function vehicleCard(v) {
     </div>
     <div class="actions">
       <a class="btn btn-soft btn-sm" href="#/footage?vehicle=${encodeURIComponent(v.id)}">Footage</a>
-      <button class="btn btn-sm" type="button" data-scan="${esc(v.id)}">${icon('refresh')} Look for new footage</button>
+      ${admin ? `<button class="btn btn-sm" type="button" data-scan="${esc(v.id)}">${icon('refresh')} Look for new footage</button>` : ''}
     </div>
   </article>`;
 }
@@ -147,6 +147,8 @@ const CPU_NA_SHORT = { windows: 'CPU n/a (Windows)', vm: 'CPU n/a (VM)' };
 
 export async function render(ctx) {
   const { view } = ctx;
+  const admin = (await api('/api/auth/me')).role === 'admin';
+  if (!ctx.alive()) return;
   let snap;
   let convProblem = ''; // why what converts cannot be shown
   let days = null;
@@ -164,11 +166,11 @@ export async function render(ctx) {
         <p class="eyebrow">${esc(now.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' }))}</p>
         <h1>${greeting()}</h1>
         <p class="lede">Here’s how your Tesla footage is doing today.</p></div></div>
-      <section class="status-grid" aria-label="At a glance">${safeCard(scanError)}${spaceCard()}${convertCard(snap, convProblem)}${needsCard()}</section>
+      <section class="status-grid" aria-label="At a glance">${safeCard(admin, scanError)}${spaceCard(admin)}${admin ? convertCard(snap, convProblem) : ''}${needsCard()}</section>
       ${state.vehicles.length ? `<section class="section"><div class="section-head"><h2>Latest days</h2><a class="btn btn-ghost btn-sm" href="#/footage">All footage ${icon('next')}</a></div>
         <div class="days-strip" id="latest-days">${days === null ? (daysErr ? problem(`Couldn’t load the latest days: ${daysErr}`, 'data-days-retry') : '<div class="loading"><span class="spin"></span><span>Loading…</span></div>') : days.length ? days.map(dayTile).join('') : `<p class="muted">No footage yet. It shows up here once ${esc(vehicle()?.name || 'the car')} has recorded some.</p>`}</div></section>
-      <section class="section"><div class="section-head"><h2>Your vehicles</h2><a class="btn btn-ghost btn-sm" href="#/settings/vehicles">Manage ${icon('next')}</a></div>
-        <div class="vehicle-cards">${state.vehicles.map(vehicleCard).join('')}</div></section>` : ''}
+      <section class="section"><div class="section-head"><h2>Your vehicles</h2>${admin ? `<a class="btn btn-ghost btn-sm" href="#/settings/vehicles">Manage ${icon('next')}</a>` : ''}</div>
+        <div class="vehicle-cards">${state.vehicles.map((v) => vehicleCard(v, admin)).join('')}</div></section>` : ''}
       <section class="section"><div class="section-head"><h2>Server</h2><a class="btn btn-ghost btn-sm" href="#/server">Details &amp; logs ${icon('next')}</a></div>
         <div class="card" id="health">${healthBody(health)}</div></section>
     </div>`;
@@ -262,7 +264,7 @@ export async function render(ctx) {
   ctx.every(10000, loadHealth);
 
   let lastState = null;
-  const stop = follow((s, _waiting, problem) => {
+  if (admin) ctx.cleanup(follow((s, _waiting, problem) => {
     convProblem = problem;
     const changedState = (s?.state || null) !== lastState;
     lastState = s?.state || null;
@@ -271,8 +273,7 @@ export async function render(ctx) {
     // (a part with highlighted text waits for the highlight to go)
     if (cc && !changedState) liveDraw(cc, () => { const c = view.querySelector('#convert-card'); if (c) c.outerHTML = convertCard(snap, convProblem); }, 'dl:convert-card');
     else liveDraw(view.firstElementChild || view, () => ctx.alive() && redraw(), 'dl:home');
-  });
-  ctx.cleanup(stop);
+  }));
   ctx.on('topics', (topics) => {
     if (topics.some((t) => ['vehicles', 'inventory', 'notifications', 'bin'].includes(t))) {
       if (topics.includes('inventory') && vehicle()) api(`/api/vehicles/${encodeURIComponent(vehicle().id)}/days?limit=4`).then((d) => { days = d.days; scanError = d.error || ''; daysErr = null; liveDraw(view.firstElementChild || view, () => ctx.alive() && redraw(), 'dl:home'); }, (err) => {

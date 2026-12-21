@@ -108,6 +108,7 @@ async function refreshJobBadges() {
     const running = list.filter((j) => j.status === 'running');
     setBadge('jobs', running.length ? String(running.length) : '', 'busy');
   } catch { /* shown on the page */ }
+  if (!state.admin) return;
   const cur = await invoke('getCurrent');
   const st = cur.ok ? cur.value?.state : null;
   const active = ['discovering', 'waiting', 'staging', 'encoding', 'writing-telemetry', 'verifying', 'copying', 'replacing'].includes(st);
@@ -414,7 +415,8 @@ async function signOut() {
     document.documentElement.classList.toggle('calm', Boolean(s.appearance?.reduceEffects));
     clockPref.h24 = Boolean(s.appearance?.clock24);
   }, () => { /* shown by the pages */ });
-  await Promise.all([settings, loadVehicles().catch(() => {}), loadNotes().catch(() => {})]);
+  const account = api('/api/auth/me').then((me) => { state.admin = me.role === 'admin'; }, () => {});
+  await Promise.all([account, settings, loadVehicles().catch(() => {}), loadNotes().catch(() => {})]);
   drawVehiclePicker();
   drawNoteBadge();
   const first = render();

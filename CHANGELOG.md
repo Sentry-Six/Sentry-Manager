@@ -6,6 +6,20 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): A clearer view for watch-only accounts
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Improved
+
+- Screen readers can name the buttons in a folded sidebar and tell which window opened. Health labels are easier to read and long names and paths wrap on phones.
+
+### Fixed
+
+- Watch-only accounts can read vehicle details, Health and retention settings without being offered changes that only an administrator can make. Dashboards leave out the server log and Encoder controls.
+- Sentry takes you back to the same page after you sign in again. If notifications cannot load, you can try again from the same window.
+- The Viewer’s settings open in the browser again. In Aurora, the event marker stays within the recorded part of a short clip.
+
 ## Build 191: Logs that say why a conversion paused
 
 _December 20, 2026_

@@ -19,7 +19,9 @@ let system = null;
 
 export default {
   async mount(el, { sub, params, go, status, alive }) {
-    const shown = (await isAdmin()) ? TABS : TABS.filter(([k]) => !ADMIN_ONLY.includes(k));
+    const admin = await isAdmin();
+    const shown = admin ? TABS : TABS.filter(([k]) => !['nodes', 'security', 'help', 'homeassistant'].includes(k));
+    if (!alive()) return {};
     const tab = shown.some(([k]) => k === sub.split('/')[0]) ? sub.split('/')[0] : 'vehicles';
     let inner = null; // the Nodes page, when that section shows
     if (tab === 'nodes') document.title = 'Nodes · Settings · Horizon · Sentry Manager';
@@ -34,7 +36,7 @@ export default {
     const parts = { vehicles, places, account, interface: iface, display, updates, security, system: sys, power, help, homeassistant, nodes: async (b) => { inner = await nodesPage.mount(b, { sub: '', params, go, alive, status: () => {} }); } };
     // a section that can't load (a watch-only account's Security, say) says so in its own panel:
     // the section list stays, so the other sections are a tap away
-    const draw = () => parts[tab](box, { params, go }).catch((err) => {
+    const draw = () => parts[tab](box, { params, go, admin }).catch((err) => {
       if (!box.isConnected) return;
       box.innerHTML = `<div class="blank hud"><p>${h(err.message || 'This section could not load.')}</p><button class="btn" type="button" data-retry>${ico('refresh')}Try again</button></div>`;
       box.querySelector('[data-retry]').onclick = () => { box.innerHTML = '<div class="loading"><i></i><i></i><i></i></div>'; draw(); };
@@ -44,24 +46,24 @@ export default {
       unmount() { inner?.unmount?.(); },
       onTopics(t) {
         inner?.onTopics?.(t);
-        if (tab === 'vehicles' && t.includes('vehicles') && !box.querySelector('#v-form')) liveDraw(box, () => vehicles(box, { params: new URLSearchParams(), go }), 'hz:settings-vehicles');
+        if (tab === 'vehicles' && t.includes('vehicles') && !box.querySelector('#v-form')) liveDraw(box, () => vehicles(box, { params: new URLSearchParams(), go, admin }), 'hz:settings-vehicles');
       }
     };
   }
 };
 
 // ---------- vehicles ----------
-async function vehicles(box, { params, go }) {
+async function vehicles(box, { params, go, admin }) {
   if (!system) system = await api('/api/system').catch(() => null);
-  const editId = params.get('edit');
-  const adding = params.get('add') === '1';
+  const editId = admin && params.get('edit');
+  const adding = admin && params.get('add') === '1';
   const v = editId ? app.vehicles.find((x) => x.id === editId) : null;
-  box.innerHTML = `<section class="panel hud">${panelHead(`${ico('car')}Garage`, `<a class="btn go sm" href="#/settings/vehicles?add=1">${ico('plus')}Add vehicle</a>`)}
+  box.innerHTML = `<section class="panel hud">${panelHead(`${ico('car')}Garage`, admin ? `<a class="btn go sm" href="#/settings/vehicles?add=1">${ico('plus')}Add vehicle</a>` : '')}
     <div class="garage">${app.vehicles.map((x) => `<div class="bay"><div class="bay-h"><b>${h(x.name)}</b>${x.share?.healthy ? (x.share.writable === false ? pill(x.share.full ? 'share full' : 'read-only', 'org') : pill('connected', 'grn')) : pill('unavailable', 'red')}</div>
       <p class="small dim mono wrap-any">${h(x.source.type === 'smb' ? x.source.share : x.source.path)}</p>
       <p class="small faint">${h(x.timezone)} · id <span class="mono">${h(x.id)}</span>${x.security ? ` · ${h(x.security)}` : ''}</p>
       ${x.share?.lastError ? `<p class="small badtx">${h(x.share.lastError)}</p>` : ''}
-      <div class="row"><button class="btn sm" type="button" data-scan="${h(x.id)}">${ico('refresh')}Scan</button><button class="btn sm" type="button" data-recon="${h(x.id)}">Reconnect</button><a class="btn sm" href="#/settings/vehicles?edit=${encodeURIComponent(x.id)}">Edit</a></div></div>`).join('') || '<p class="dim">No vehicles yet.</p>'}</div></section>
+      ${admin ? `<div class="row"><button class="btn sm" type="button" data-scan="${h(x.id)}">${ico('refresh')}Scan</button><button class="btn sm" type="button" data-recon="${h(x.id)}">Reconnect</button><a class="btn sm" href="#/settings/vehicles?edit=${encodeURIComponent(x.id)}">Edit</a></div>` : ''}</div>`).join('') || '<p class="dim">No vehicles yet.</p>'}</div></section>
     ${adding || v ? carForm(v) : ''}`;
   box.querySelectorAll('[data-scan]').forEach((b) => { b.onclick = () => act(b, async () => { await api(`/api/vehicles/${encodeURIComponent(b.dataset.scan)}/scan`, { body: {} }); toast('Scanning. Jobs shows the progress.'); }); });
   box.querySelectorAll('[data-recon]').forEach((b) => { b.onclick = () => act(b, async () => { const out = await api(`/api/vehicles/${encodeURIComponent(b.dataset.recon)}/reconnect`, { body: {} }); toast(out.share?.healthy === false ? `Still unavailable: ${out.share.lastError || ''}` : 'Reconnected.'); await loadCars(); }); });

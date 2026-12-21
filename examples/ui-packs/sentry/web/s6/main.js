@@ -141,6 +141,13 @@ export async function render(vehicleChanged = false, { quiet = false } = {}) {
   try {
     if (['viewer', 'encoder'].includes(key)) {
       if (vehicleChanged !== true) selectVehicle(q.get('vehicle'));
+      if (key === 'encoder') {
+        const me = await owner.api('/api/auth/me');
+        if (me.role !== 'admin') {
+          mount.innerHTML = '<section class="card"><h2>Encoder setup is for administrators.</h2><p>You can watch recordings in the Viewer.</p><a class="btn" href="#/viewer">Open Viewer</a></section>';
+          return;
+        }
+      }
       showStudio(
         key,
         current(),

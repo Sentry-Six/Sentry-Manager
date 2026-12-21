@@ -3,6 +3,7 @@
 
 // Per car (Encoding per vehicle) is its sub-tab (Policies | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
+import { makeFormReadOnly } from '/web/readOnlyForm.js';
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
 import { emptyLine, firstRunText, ranText, BIN_WAITS } from '/web/cleanupNotes.js';
 import perCar from './vehicles.js';
@@ -18,6 +19,7 @@ const retention = {
   topics: ['inventory'],
   async mount(ctx) {
     const { body, actions } = ctx;
+    const admin = (await api('/api/auth/me')).role === 'admin';
     const v = current();
     actions.innerHTML = vehiclePicker();
     if (!v) {
@@ -46,6 +48,7 @@ const retention = {
           <p class="note" id="pol-note" style="margin-top:16px"></p>
           <div class="actions"><button class="btn" type="button" id="run">${icon('play')} Run now</button><button class="btn primary" type="submit">${icon('check')} Save</button></div>
         </section></form>`;
+      if (!admin) makeFormReadOnly($('#pol', body));
       note({ policy, preview });
     }
     const read = () => {
@@ -60,6 +63,7 @@ const retention = {
     };
     body.addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (!admin) return;
       try {
         const out = await api(url, { method: 'PUT', body: read() });
         toast('Policy saved.');
@@ -67,7 +71,7 @@ const retention = {
       } catch (err) { toast(err.message, 'bad'); }
     });
     body.addEventListener('click', async (e) => {
-      if (!e.target.closest('#run')) return;
+      if (!admin || !e.target.closest('#run')) return;
       try {
         // (counted for the form as it is; nothing is saved before the yes)
         const wanted = read();

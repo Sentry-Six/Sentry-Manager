@@ -318,6 +318,9 @@ kbd { font-family: var(--mono); font-size: 13px; padding: 2px 7px; border-radius
 .gauge-legend { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; font-size: 13px; color: var(--ink-2); margin-top: 6px; }
 .gauge-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
 .ring-inner .ring-fill { stroke: var(--au-violet); filter: drop-shadow(0 0 6px rgba(155, 125, 255, .6)); }
+.win { overflow-wrap: anywhere; }
+.car-pill, .veh-pick { max-width: 100%; }
+.win select { max-width: 100%; }
 .hero-cars { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
 .car-pill { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 16px; border-radius: 999px; border: 1px solid var(--line-2); background: rgba(255, 255, 255, .05); color: var(--ink); cursor: pointer; font: 500 14px var(--font); }
 .car-pill.on { border-color: rgba(94, 242, 184, .55); background: rgba(94, 242, 184, .12); }
@@ -482,7 +485,9 @@ body[data-route="viewer"] .win-body { display: flex; flex-direction: column; }
 .vw-top { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .vw-hours { margin-bottom: 10px; min-width: 0; }
 .vw-title { font-size: 18px; font-weight: 400; display: flex; gap: 8px 10px; align-items: center; flex-wrap: wrap; min-width: 0; }
-.vw-stage { position: relative; }
+/* The previous pixel fit can outlive its viewport by one animation frame.
+   Contain that camera projection inside the stage while fit() measures again. */
+.vw-stage { position: relative; overflow-x: clip; }
 .vw-title > span { white-space: nowrap; }
 .vw-title .vw-date { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .vw-title .d-short { display: none; }

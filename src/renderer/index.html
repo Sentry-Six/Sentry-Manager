@@ -2353,7 +2353,7 @@
 
                     <!-- Display Section -->
                     <div class="settings-accordion open" data-section="display">
-                        <div class="settings-accordion-header" onclick="this.parentElement.classList.toggle('open')">
+                        <div class="settings-accordion-header">
                             <div class="settings-accordion-header-left">
                                 <svg class="settings-accordion-section-icon" viewBox="0 0 24 24" fill="none"
                                     stroke="currentColor" stroke-width="2">
@@ -2429,7 +2429,7 @@
 
                     <!-- Playback Section -->
                     <div class="settings-accordion" data-section="playback">
-                        <div class="settings-accordion-header" onclick="this.parentElement.classList.toggle('open')">
+                        <div class="settings-accordion-header">
                             <div class="settings-accordion-header-left">
                                 <svg class="settings-accordion-section-icon" viewBox="0 0 24 24" fill="none"
                                     stroke="currentColor" stroke-width="2">
@@ -2566,7 +2566,7 @@
 
                     <!-- Shortcuts Section -->
                     <div class="settings-accordion" data-section="shortcuts">
-                        <div class="settings-accordion-header" onclick="this.parentElement.classList.toggle('open')">
+                        <div class="settings-accordion-header">
                             <div class="settings-accordion-header-left">
                                 <svg class="settings-accordion-section-icon" viewBox="0 0 24 24" fill="none"
                                     stroke="currentColor" stroke-width="2">
@@ -2721,7 +2721,7 @@
 
                     <!-- Storage Section -->
                     <div class="settings-accordion" data-section="storage">
-                        <div class="settings-accordion-header" onclick="this.parentElement.classList.toggle('open')">
+                        <div class="settings-accordion-header">
                             <div class="settings-accordion-header-left">
                                 <svg class="settings-accordion-section-icon" viewBox="0 0 24 24" fill="none"
                                     stroke="currentColor" stroke-width="2">
@@ -2734,6 +2734,7 @@
                             <span class="material-symbols-outlined mi-sm">expand_more</span>
                         </div>
                         <div class="settings-accordion-body">
+                            <p class="web-storage-note" hidden>The Viewer uses the footage folder configured for the selected vehicle in Manager Settings.</p>
                             <div class="settings-sub-label" style="margin-bottom:4px;font-size:11px;opacity:0.6;text-transform:uppercase;letter-spacing:0.05em;" data-i18n="ui.settings.teslacamFolder">TeslaCam Folder</div>
                             <div class="input-row">
                                 <input type="text" id="defaultFolderPath" class="text-input"
@@ -2750,7 +2751,7 @@
 
                     <!-- SentryUSB Section -->
                     <div class="settings-accordion" data-section="sentryusb">
-                        <div class="settings-accordion-header" onclick="this.parentElement.classList.toggle('open')">
+                        <div class="settings-accordion-header">
                             <div class="settings-accordion-header-left">
                                 <svg class="settings-accordion-section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                     <rect x="2" y="6" width="20" height="12" rx="2"/>
@@ -2761,6 +2762,7 @@
                             <span class="material-symbols-outlined mi-sm">expand_more</span>
                         </div>
                         <div class="settings-accordion-body">
+                            <p class="web-storage-note" hidden>The desktop Viewer can load a Sentry USB drive-data file for drive statistics and map events.</p>
                             <div class="settings-sub-label" style="margin-bottom:4px;font-size:11px;opacity:0.6;text-transform:uppercase;letter-spacing:0.05em;">Sentry USB Drive Data</div>
                             <div class="input-row">
                                 <input type="text" id="driveDataFilePath" class="text-input"
@@ -2798,7 +2800,7 @@
 
                     <!-- About Section -->
                     <div class="settings-accordion" data-section="about">
-                        <div class="settings-accordion-header" onclick="this.parentElement.classList.toggle('open')">
+                        <div class="settings-accordion-header">
                             <div class="settings-accordion-header-left">
                                 <svg class="settings-accordion-section-icon" viewBox="0 0 24 24" fill="none"
                                     stroke="currentColor" stroke-width="2" stroke-linecap="round"
