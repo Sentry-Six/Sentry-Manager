@@ -2,6 +2,14 @@
   "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
   "builds": [
     {
+      "build": "next",
+      "title": "The list of days stays put",
+      "changes": [
+        { "type": "fixed", "text": "Footage: picking an older day no longer makes the list of days jump. It stays where you scrolled it, also while the day loads or when the day is short, and the new day opens at its start. This was so in Horizon, Flux and Aurora." },
+        { "type": "fixed", "text": "Footage in Horizon and Flux: opening the page on an older day, such as with Back from the Viewer, shows that day in the list instead of the newest ones." }
+      ]
+    },
+    {
       "build": 191,
       "date": "2026-12-20",
       "commit": "39e6368aae7571aca53dc8e9a2c2892d568a9a3e",

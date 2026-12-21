@@ -7,7 +7,8 @@
 // leaves behind: an event's copies (one stamped a second later), an empty front file and a rear
 // file that is shorter than the others. Its drive runs over the top of an hour: the hours of the day
 // in Footage, one hour in the Viewer, its Export and the picture over the timeline are checked too
-// (checkHours; not for pages from before they were there).
+// (checkHours; not for pages from before they were there). Where the days are a list beside or above the
+// open day, picking an older one must leave that list where it is (checkDays).
 //
 //   node tools/checks/browser.js --bin lean/target/release/sentry-lean
 //        [--only daylight,flux] [--app-root DIR]
@@ -47,11 +48,11 @@ const INTERFACES = {
   sentry: { pages: ['overview', 'footage', 'encoder', 'activity', 'bin', 'notifications', 'drives', 'account', 'server', 'health', 'settings', 'settings/cleanup'], day,
     footage: `#/footage?from=${DAY}&to=${DAY}`, card: '.day-recs .recording' },
   horizon: { pages: ['dashboard', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'alerts', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
-    footage: `#/footage?day=${DAY}`, card: '#ft-tracks .track' },
+    footage: `#/footage?day=${DAY}`, card: '#ft-tracks .track', days: '#ft-days' },
   flux: { pages: ['overview', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
-    footage: `#/footage?day=${DAY}`, card: '#fo-table tr[data-id]' },
+    footage: `#/footage?day=${DAY}`, card: '#fo-table tr[data-id]', days: '#fo-days' },
   aurora: { pages: ['sky', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'alerts', 'drives', 'account', 'sentryusb', 'health', 'settings'], day: `#/viewer/${CAR}/day/${DAY}`,
-    footage: `#/footage/${DAY}`, card: '.recs .rec' },
+    footage: `#/footage/${DAY}`, card: '.recs .rec', days: '#strip' },
   daylight: { pages: ['home', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'server', 'more', 'settings'], day,
     footage: `#/footage/${DAY}`, card: '.rec-list .rec-card' }
 };
@@ -189,6 +190,91 @@ async function press(page) {
 }
 /** The minutes that played, in order: what smSaw was told, one entry for each time a minute began. */
 const minutesOf = (seen) => seen.filter((x) => x.minute).map((x) => x.minute).filter((m, i, a) => m !== a[i - 1]);
+
+/**
+ * A long list of days, scrolled to the older ones, with the page scrolled down in a day of 24 hours:
+ * a press on a day of one hour (slow to answer) leaves the pressed day where it is, all along.
+ * The days and hours are the check's own, made from the server's answers.
+ */
+async function checkDays({ name, base, newPage, step }) {
+  const { footage, days: LIST } = INTERFACES[name];
+  if (!LIST) return;
+  for (const [size, viewport] of [['wide', { width: 1440, height: 900 }], ['low', { width: 1100, height: 600 }], ['phone', { width: 390, height: 844 }]]) {
+    await step(`Footage, an older day picked (${size})`, async () => {
+      const page = await newPage();
+      try {
+        await page.setViewportSize(viewport);
+        const older = (n) => new Date(Date.parse(`${DAY}T00:00:00Z`) - n * 86400000).toISOString().slice(0, 10);
+        await page.route((u) => u.pathname === `/api/vehicles/${CAR}/days`, async (r) => {
+          const got = await (await r.fetch()).json();
+          const one = got.days.find((d) => d.day === DAY);
+          const days = Array.from({ length: 64 }, (_, i) => ({ ...one, day: older(i) }));
+          const from = Number(new URL(r.request().url()).searchParams.get('offset') || 0);
+          await r.fulfill({ json: { ...got, days: days.slice(from), total: days.length, dates: days.map((d) => d.day) } });
+        });
+        let answered = '';
+        await page.route((u) => u.pathname === `/api/vehicles/${CAR}/hours`, async (r) => {
+          const u = new URL(r.request().url());
+          const date = u.searchParams.get('date');
+          u.searchParams.set('date', DAY);
+          const got = await (await r.fetch({ url: u.href })).json();
+          const hours = Array.from({ length: date === DAY ? 24 : 1 }, (_, hour) => ({ ...got.hours[0], hour }));
+          if (date !== DAY) await new Promise((done) => { setTimeout(done, 700); });
+          await r.fulfill({ json: { ...got, hours } });
+          answered = date;
+        });
+        await page.goto(`${base}/${footage}`, { waitUntil: 'load' });
+        const rows = () => page.evaluate(() => [...document.querySelectorAll('.dh-row')].filter((x) => x.getClientRects().length).length);
+        await until('a day of 24 hours', 20000, async () => (await rows()) === 24);
+        await page.waitForTimeout(500);
+        // two picks: from the long day, then from a short one further down the list
+        for (const n of [40, 52]) {
+          const want = older(n);
+          const spot = await page.evaluate(async ([sel, day, first]) => {
+            const list = document.querySelector(sel);
+            const row = () => list.querySelector(`[data-day="${day}"]`);
+            const wait = (ms) => new Promise((done) => { setTimeout(done, ms); });
+            const l = list.getBoundingClientRect();
+            const r = row().getBoundingClientRect();
+            list.scrollTop += r.top - l.top - (list.clientHeight - r.height) / 2;
+            list.scrollLeft += r.left - l.left - (list.clientWidth - r.width) / 2;
+            await wait(700);
+            // (as far down as leaves the pressed day in sight: a list beside the hours always is)
+            if (first) {
+              window.scrollBy({ top: 1200, behavior: 'instant' });
+              const top = row().getBoundingClientRect().top;
+              if (top < 190) window.scrollBy({ top: top - 190, behavior: 'instant' });
+            }
+            await wait(300);
+            const b = row().getBoundingClientRect();
+            return { x: b.left + b.width / 2, y: b.top + Math.min(30, b.height / 2), page: window.scrollY };
+          }, [LIST, want, n === 40]);
+          if (n === 40 && spot.page < 50) throw new Error(`the page did not scroll (${spot.page} px): nothing to see`);
+          await page.mouse.move(spot.x, spot.y);
+          await page.waitForTimeout(500); // (a row under the mouse may lift)
+          await page.evaluate(([sel, day]) => {
+            const at = () => { const r = document.querySelector(sel)?.querySelector(`[data-day="${day}"]`)?.getBoundingClientRect(); return r ? { x: r.left, y: r.top } : null; };
+            const from = at();
+            const moved = window.smMoved = { x: 0, y: 0 };
+            const look = () => {
+              if (window.smMoved !== moved) return; // (another day is watched by now)
+              const now = at();
+              for (const k of ['x', 'y']) if (!now || Math.abs(now[k] - from[k]) > Math.abs(moved[k])) moved[k] = now ? Math.round(now[k] - from[k]) : 9999;
+              requestAnimationFrame(look);
+            };
+            look();
+          }, [LIST, want]);
+          answered = '';
+          await page.mouse.click(spot.x, spot.y);
+          await until(`the hours of ${want}`, 10000, async () => answered === want && (await rows()) === 1);
+          await page.waitForTimeout(500);
+          const moved = await page.evaluate(() => window.smMoved);
+          if (Math.abs(moved.x) > 6 || Math.abs(moved.y) > 6) throw new Error(`the days list did not stay put: ${want} moved ${moved.x} px across and ${moved.y} px down`);
+        }
+      } finally { await page.close(); }
+    });
+  }
+}
 
 /**
  * The day by the hour: its rows in Footage and the switch to the recordings, then one hour in the
@@ -422,8 +508,9 @@ async function check(browser, root, name) {
         // (live updates keep a connection open: the page is done when nothing was asked for a moment)
         await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
         await page.waitForTimeout(400);
-        const text = await page.evaluate(() => document.body.innerText.trim().length);
-        if (text < 40) problems.push(`${where}: the page is empty`);
+        // (a busy machine may still be loading the page's parts)
+        await until('its text', 10000, async () => (await page.evaluate(() => document.body.innerText.trim().length)) >= 40)
+          .catch(() => problems.push(`${where}: the page is empty`));
       }
       await page.close();
     }
@@ -462,6 +549,7 @@ async function check(browser, root, name) {
         try { await fn(); return true; } catch (e) { problems.push(`${what}: ${String(e.message || e).split('\n')[0]}`); return false; }
       };
       await checkHours({ name, base: server.base, newPage, seen, step });
+      await checkDays({ name, base: server.base, newPage, step });
     }
     console.log(`${problems.length ? 'FAIL' : 'ok  '} ${name}: ${pages.length} pages at two sizes, the day as ${order.join(' ')}${HAS_HOURS ? ', and by the hour' : ''} (${Math.round((Date.now() - started) / 1000)} s)`);
   } catch (e) {

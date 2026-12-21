@@ -6,6 +6,15 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): The list of days stays put
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Fixed
+
+- Footage: picking an older day no longer makes the list of days jump. It stays where you scrolled it, also while the day loads or when the day is short, and the new day opens at its start. This was so in Horizon, Flux and Aurora.
+- Footage in Horizon and Flux: opening the page on an older day, such as with Back from the Viewer, shows that day in the list instead of the newest ones.
+
 ## Build 191: Logs that say why a conversion paused
 
 _December 20, 2026_

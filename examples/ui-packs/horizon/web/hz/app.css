@@ -441,6 +441,8 @@ text.tk-hot { fill: #ffb3c2; }
 .ft-filters { padding: 10px 14px; }
 .ft-filters .in { width: auto; }
 .ft-body { display: grid; grid-template-columns: minmax(260px, 320px) minmax(0, 1fr); gap: 16px; align-items: start; }
+/* (never shorter than the window: a short day, or one still loading, would pull the Days list up) */
+@media (min-width: 1024px) { .ft-body { min-height: calc(100dvh - 100px); } }
 .albums { padding: 14px; position: sticky; top: 100px; max-height: calc(100dvh - 120px); display: flex; flex-direction: column; }
 .album-list { display: grid; gap: 6px; overflow-y: auto; min-height: 0; padding-right: 2px; grid-auto-rows: max-content; align-content: start; }
 .album {
@@ -533,7 +535,7 @@ text.tk-hot { fill: #ffb3c2; }
   .tk-acts { grid-area: acts; }
 }
 @media (max-width: 1023px) {
-  .ft-body { grid-template-columns: 1fr; }
+  .ft-body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; min-height: calc(100dvh + 60px); }
   .albums { position: relative; top: auto; max-height: none; padding: 10px; }
   .album-list { display: flex; overflow-x: auto; overflow-y: hidden; scroll-snap-type: x proximity; gap: 8px; padding-bottom: 4px; }
   .album { flex: none; width: 230px; scroll-snap-align: start; }
