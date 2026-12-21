@@ -2142,5 +2142,5 @@ fn after_a_restart_every_interrupted_job_carries_on_at_once() {
         assert_eq!(c.service.when_idle(id).unwrap()["state"], "completed");
     }
     c.shutdown();
-    fs::remove_dir_all(&base).unwrap();
+    remove_base(&base);
 }
