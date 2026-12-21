@@ -47,6 +47,7 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 - Footage: picking an older day no longer makes the list of days jump. It stays where you scrolled it, also while the day loads or when the day is short, and the new day opens at its start. This was so in Horizon, Flux and Aurora.
 - Footage in Horizon and Flux: opening the page on an older day, such as with Back from the Viewer, shows that day in the list instead of the newest ones.
+- With a filter on, Footage in Horizon and Flux no longer loads extra pages of days when you open an older day.
 - The preview above the Viewer's timeline is no longer an empty black box: it shows a nearby picture or says that it is loading, that there is none, or that it is too dark to see. Pictures are only made where the pointer stops, so they come sooner.
 - A recording whose picture came out black gets one from another moment, also for recordings already on the server. Footage from a dark night still looks dark.
 - Horizon: the large camera is in the middle of its space again in a wide, low window.

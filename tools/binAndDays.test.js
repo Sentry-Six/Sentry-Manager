@@ -217,16 +217,19 @@ test('a vehicle picked while the Viewer (Aurora: any of its pages) still loads i
 });
 
 // ---------- days ----------
-/** A server with n days (newest first), at most 100 in an answer. */
-function dayServer(n) {
+/** The dates cover the whole vehicle. Only the rows and total are filtered. */
+function dayServer(n, filter = (all) => all) {
   const all = Array.from({ length: n }, (_, i) => new Date(Date.UTC(2026, 0, 1) - i * 864e5).toISOString().slice(0, 10));
+  const offsets = [];
   const api = async (url) => {
     const q = new URLSearchParams(url.split('?')[1]);
     const from = Number(q.get('offset') || 0);
+    offsets.push(from);
+    const rows = filter(all, q);
     await tick();
-    return { total: all.length, dates: all, days: all.slice(from, from + Math.min(100, Number(q.get('limit')))).map((day) => ({ day, bytes: 1 })) };
+    return { total: rows.length, dates: all, days: rows.slice(from, from + Math.min(100, Number(q.get('limit')))).map((day) => ({ day, bytes: 1 })) };
   };
-  return { all, api };
+  return { all, api, offsets };
 }
 
 function auroraDays(n, start = null) {
@@ -272,12 +275,17 @@ test('aurora: Older days pressed twice, or during a refresh, lists every day onc
 });
 
 for (const [pack, file] of [['horizon', `${PACKS}/horizon/web/hz/pages/footage.js`], ['flux', `${PACKS}/flux/web/flux/pages/footage.js`]]) {
+  function open(api, f) {
+    const src = between(read(file), 'let dayWant = 100;', 'function recQuery()');
+    return new Function('api', 'v', 'f', 'el', '$', 'drawDays', 'liveDraw', `let days = { days: [] }, alive = true;
+      ${src}
+      return { loadDays, older() { dayWant = days.days.length + 100; return loadDays(); }, get days() { return days.days.map((d) => d.day); } };`)(api, { id: 'a' }, f, {}, () => ({}), () => {}, (r, d) => d());
+  }
+
   test(`${pack}: days past the newest 100 can be reached`, async () => {
     const { all, api } = dayServer(250);
-    const src = between(read(file), 'let dayWant = 100;', 'function recQuery()');
-    const p = new Function('api', 'v', 'f', 'el', '$', 'drawDays', 'liveDraw', `let days = { days: [] }, alive = true;
-      ${src}
-      return { loadDays, older() { dayWant = days.days.length + 100; return loadDays(); }, get days() { return days.days.map((d) => d.day); } };`)(api, { id: 'a' }, { cat: 'all', category: 'all' }, {}, () => ({}), () => {}, (r, d) => d());
+    const f = { cat: 'all', category: 'all' };
+    const p = open(api, f);
     await p.loadDays();
     assert.deepEqual(p.days, all.slice(0, 100));
     await p.older();
@@ -286,7 +294,71 @@ for (const [pack, file] of [['horizon', `${PACKS}/horizon/web/hz/pages/footage.j
     assert.deepEqual(p.days, all.slice(0, 200), 'a live update keeps them');
     await p.older();
     assert.deepEqual(p.days, all);
+    f.cat = f.category = 'Saved';
+    await p.loadDays();
+    assert.deepEqual(p.days, all.slice(0, 100), 'Older days only carries over for the same category');
     assert.match(read(file), /data-older/);
+  });
+
+  test(`${pack}: an old day on the first filtered page takes one request, including on refresh`, async () => {
+    const { all, api, offsets } = dayServer(2200, (dates, q) => q.get('category') === 'Saved' ? dates.slice(1000) : dates);
+    const f = { cat: 'Saved', category: 'Saved', day: all[1005], date: all[1005], prot: '' };
+    const p = open(api, f);
+    const requests = async (live) => {
+      offsets.length = 0;
+      await p.loadDays(live);
+      return offsets.length;
+    };
+    const first = await requests();
+    const refresh = await requests(true);
+    const shown = p.days;
+    // Pick All days, then clear the category. No old day needs finding now.
+    f.day = f.date = '';
+    f.cat = f.category = 'all';
+    const cleared = await requests();
+    const again = await requests(true);
+    assert.deepEqual([first, refresh, cleared, again], [1, 1, 1, 1]);
+    assert.deepEqual(shown, all.slice(1000, 1100));
+    assert.deepEqual(p.days, all.slice(0, 100));
+  });
+
+  test(`${pack}: Back from the Viewer finds the open day on the third filtered page`, async () => {
+    const { all, api, offsets } = dayServer(2200, (dates, q) => q.get('category') === 'Saved' ? dates.slice(800) : dates);
+    const p = open(api, { cat: 'Saved', category: 'Saved', day: all[1005], date: all[1005], prot: '' });
+    await p.loadDays();
+    assert.deepEqual(offsets, [0, 100, 200]);
+    assert.deepEqual(p.days, all.slice(800, 1100));
+  });
+
+  test(`${pack}: a filter that skips the open day stops once past it and resets Older days`, async () => {
+    const { all, api, offsets } = dayServer(350, (dates, q) => q.has('protected') ? dates.slice(106) : dates);
+    const f = { cat: 'all', category: 'all', day: '', date: '', prot: '' };
+    const p = open(api, f);
+    await p.loadDays();
+    await p.older();
+    f.day = f.date = all[105];
+    f.prot = '1';
+    offsets.length = 0;
+    await p.loadDays();
+    assert.deepEqual(offsets, [0]);
+    assert.deepEqual(p.days, all.slice(106, 206));
+  });
+
+  test(`${pack}: a missing date or a page with no new days ends the search`, async () => {
+    const { all, api, offsets } = dayServer(400);
+    const f = { cat: 'all', category: 'all', day: '2000-01-01', date: '2000-01-01', prot: '' };
+    const p = open(async (url) => {
+      const page = await api(url);
+      if (offsets.length === 2) page.days = all.slice(0, 100).map((day) => ({ day, bytes: 1 }));
+      return page;
+    }, f);
+    await p.loadDays();
+    assert.deepEqual(offsets, [0]);
+    offsets.length = 0;
+    f.day = f.date = all[320];
+    await p.loadDays();
+    assert.deepEqual(offsets, [0, 100]);
+    assert.deepEqual(p.days, all.slice(0, 100));
   });
 }
 

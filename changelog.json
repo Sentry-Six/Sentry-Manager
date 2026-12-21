@@ -13,6 +13,7 @@
         { "type": "new", "text": "Footage: a day now opens hour by hour, in every interface. Each hour has a bar that shows which minutes have footage and where the Sentry and Saved events are, with its own picture, Play and Export. \"By recording\" brings the recording cards back, for protecting and deleting." },
         { "type": "fixed", "text": "Footage: picking an older day no longer makes the list of days jump. It stays where you scrolled it, also while the day loads or when the day is short, and the new day opens at its start. This was so in Horizon, Flux and Aurora." },
         { "type": "fixed", "text": "Footage in Horizon and Flux: opening the page on an older day, such as with Back from the Viewer, shows that day in the list instead of the newest ones." },
+        { "type": "fixed", "text": "With a filter on, Footage in Horizon and Flux no longer loads extra pages of days when you open an older day." },
         { "type": "new", "text": "Viewer: a row of hour buttons plays only that hour, so the timeline is easy to use on a day with many hours of footage. \"Whole day\" goes back, and the moment you are watching stays on screen." },
         { "type": "improved", "text": "Export: the start and the end can be typed as a time of day. A time without footage goes to the nearest clip and says so." },
         { "type": "new", "text": "Export on an hour opens the Viewer on that hour with the start and the end already set." },
