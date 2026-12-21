@@ -576,13 +576,18 @@
         select.addEventListener('change', () => toShell({ type: 'select-vehicle', id: select.value }));
         document.getElementById('chooseFolderBtn')?.before(select);
       }
-      // times in the clock format of Settings (the Viewer keeps window._timeFormat as it changes)
-      let timeFormat = '12h';
-      const clock24 = settings().then((s) => { timeFormat = s?.timeFormat || '12h'; });
+      // The embedded Viewer has no clock selector to load this setting.
+      // Notify the hour buttons if the first day was drawn before it arrived.
+      const clock24 = settings().then((s) => {
+        if (window._timeFormat) return;
+        const format = s?.timeFormat || '12h';
+        window._timeFormat = format;
+        window.dispatchEvent(new CustomEvent('timeFormatChanged', { detail: { format } }));
+      });
       const clock = (hms) => {
         const [h, m, s] = hms.split('-').map(Number);
         const tail = `:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-        return (window._timeFormat || timeFormat) === '24h' ? `${String(h).padStart(2, '0')}${tail}` : `${h % 12 || 12}${tail} ${h < 12 ? 'AM' : 'PM'}`;
+        return window._timeFormat === '24h' ? `${String(h).padStart(2, '0')}${tail}` : `${h % 12 || 12}${tail} ${h < 12 ? 'AM' : 'PM'}`;
       };
       // Find moments: a list of the day's hard braking, swerves and top
       // speeds under the clip list; picking one plays it (web/moments.js)
