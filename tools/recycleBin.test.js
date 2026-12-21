@@ -15,6 +15,14 @@ test('manual cleanup with expiry configured is described even when scheduling is
   assert.match(binNote({ enabled: false, binDays: 3 }), /run/i);
 });
 
+test('the Bin explains which actions need an administrator', async () => {
+  const { binNote } = await model();
+  for (const policy of [{}, { enabled: true, binDays: 7 }]) {
+    assert.match(binNote(policy), /administrator/);
+    assert.doesNotMatch(binNote(policy), /you can restore/i);
+  }
+});
+
 test('a mixed restore reports file counts and the specific access failure', async () => {
   const { restoreResult } = await import('../web/binResults.js');
   const result = restoreResult([{ restored: 2, remaining: 1, failed: 1, accessErrors: 1, error: 'EACCES in event folder' }]);
