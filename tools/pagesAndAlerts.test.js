@@ -131,7 +131,7 @@ test('flux bin: Select all and the command act on the rows shown', () => {
 test('sentry bin: Empty is one request the server finishes, and the page follows the bin', () => {
   const src = read(`${PACKS}/sentry/web/s6/pages/bin.js`);
   const empty = between(src, '  async function empty() {', '  async function run(');
-  assert.match(empty, /send\('\/api\/bin\/empty', \{ body: \{ confirm: true, vehicle: v\.id \} \}\)/);
+  assert.match(empty, /send\('\/api\/bin\/empty', \{ body: \{ ids, confirm: true, vehicle: v\.id \} \}\)/);
   assert.match(src, /addEventListener\('s6:changed', changed\)/);
   assert.match(src, /removeEventListener\('s6:changed', changed\)/);
   assert.match(read(`${PACKS}/sentry/web/s6/main.js`), /topics\.includes\('bin'\)\) window\.dispatchEvent/);

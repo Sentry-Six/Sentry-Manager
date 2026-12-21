@@ -107,6 +107,18 @@ test('every interface uses those words', () => {
 });
 
 // ---------- Recycle Bin: whose list, whose deletion ----------
+test('each Empty button submits the item ids it showed for confirmation', () => {
+  const dirs = ['sentry/web/s6', 'horizon/web/hz', 'flux/web/flux', 'aurora/web/aurora', 'daylight/web/dl'];
+  for (const file of ['web/app.js', ...dirs.map((d) => `${PACKS}/${d}/pages/bin.js`)]) {
+    const source = read(file);
+    const call = source.indexOf("('/api/bin/empty'");
+    const confirm = source.lastIndexOf('Empty the Recycle Bin?', call);
+    const capture = source.lastIndexOf('const ids = items.map(', confirm);
+    assert.ok(capture >= 0 && confirm > capture && call > confirm, file);
+    assert.match(source.slice(call, source.indexOf(';', call)), /body: \{ ids, confirm: true, vehicle:/, file);
+  }
+});
+
 async function binPage(pack, role = 'admin') {
   globalThis.location ??= { hash: '#/bin' };
   const part = () => ({ on: {}, addEventListener(t, f) { this.on[t] = f; }, innerHTML: '', textContent: '', className: '', disabled: false, hidden: false, checked: false });

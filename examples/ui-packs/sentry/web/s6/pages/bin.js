@@ -1,4 +1,4 @@
-import { describeRows, deleteVerification, restoreItem, restoreResult } from '/web/binResults.js';
+import { describeRows, deleteVerification, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 import { ownedRender, scope } from '../core.js';
 import { esc, act, sheet, api as send, toast as say } from '../core.js';
 import { binNote, expiresIn } from '../bin.js';
@@ -63,6 +63,7 @@ async function renderPage(el, ctx) {
   async function empty() {
     if (!admin || busy || !valid()) return;
     cancel();
+    const ids = items.map(item => item.id);
     const total = items.reduce((n, i) => n + i.bytes, 0);
     const question = scope(() => [current()?.id], { signal: ctx.scope.signal, alive: valid });
     pending = question;
@@ -88,8 +89,8 @@ async function renderPage(el, ctx) {
     outcome = 'Deleting… The server finishes this by itself, also when you leave this page.';
     draw();
     try {
-      const out = await send('/api/bin/empty', { body: { confirm: true, vehicle: v.id } });
-      outcome = `Deleted ${plural(out.deleted, 'item')} (${size(out.bytes)})${out.failed ? `; ${Number(out.failed).toLocaleString()} could not be deleted` : ''}.`;
+      const out = await send('/api/bin/empty', { body: { ids, confirm: true, vehicle: v.id } });
+      outcome = emptyResult(out, size);
       say(outcome, out.failed > 0);
     } catch (e) {
       outcome = '';
