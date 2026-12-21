@@ -33,7 +33,7 @@ test('every interface has the Home Assistant settings, for admins only', () => {
     const t = read(f);
     assert.match(t, /createMqttSettings\(/, name);
     assert.match(t, /'homeassistant', 'Home Assistant'/, `${name}: in the section list`);
-    assert.match(t, /k !== 'homeassistant'|ADMIN_ONLY = \[[^\]]*'homeassistant'/, `${name}: hidden from watch-only accounts`);
+    assert.match(t, /k !== 'homeassistant'|(?:ADMIN_ONLY = |!)\[[^\]]*'homeassistant'/, `${name}: hidden from watch-only accounts`);
   }
   // the Sentry interface shows its whole settings list to admins only; the built-in page asks /api/mqtt, which refuses others
   assert.match(read('examples/ui-packs/sentry/web/s6/pages/settings.js'), /key === 'homeassistant'[\s\S]*createMqttSettings\(/);
