@@ -375,6 +375,13 @@ async function checkHours({ name, base, newPage, seen, step }) {
     if (jumps.size) throw new Error(`a camera jumped back: ${[...jumps].join('; ')}`);
   });
 
+  await step('Viewer, the saved 24-hour clock', async () => {
+    const button = `[data-dh-hour="${Number(HOUR)}"]`;
+    const f = await until('the hour button', 10000, () => frameWith(page, button));
+    const label = (await f.locator(button).first().textContent()).trim();
+    if (label !== `${HOUR}:00`) throw new Error(`the button says "${label}", expected "${HOUR}:00"`);
+  });
+
   // a place in the hour's last clip, under the mouse (Daylight's timeline is of that clip alone)
   let spot = null;
   await step('Viewer, the preview over the timeline', async () => {
@@ -551,6 +558,7 @@ async function check(browser, root, name) {
         where = what;
         try { await fn(); return true; } catch (e) { problems.push(`${what}: ${String(e.message || e).split('\n')[0]}`); return false; }
       };
+      await ask('PUT', '/api/settings/appearance', { clock24: true });
       await checkHours({ name, base: server.base, newPage, seen, step });
       await checkDays({ name, base: server.base, newPage, step });
     }
