@@ -338,7 +338,10 @@ function codeWords(code, message = (_key, fallback) => fallback) {
 // replacing originals in a folder this server cannot write to
 const SOURCE_READ_ONLY_WORDS = ['errorSourceReadOnly', 'This folder is read-only for this server, so its originals can\'t be replaced. Give the server write access to it, or choose a separate folder.'];
 
-const UNFINISHED_FILE = "The car stopped recording before this file was finished, so it can't be played. It was left as is.";
+const KEPT_FILE_REASONS = {
+    'source-unfinished-file': ['unfinishedFile', "The car stopped recording before this file was finished, so it can't be played. It was left as is."],
+    'source-invalid-mp4-start': ['invalidMp4Start', "The start of this file doesn't match the MP4 format. The Encoder left it unchanged."],
+};
 
 function legacyUnfinished(item) {
     const failure = item.failure || item;
@@ -349,9 +352,8 @@ function legacyUnfinished(item) {
 
 function refusalWhy(item, message = (_key, fallback) => fallback) {
     const failure = item?.failure || item;
-    if ((item?.resultCode || failure?.code) === 'source-unfinished-file' || (item && legacyUnfinished(item))) {
-        return { plain: message('unfinishedFile', UNFINISHED_FILE), detail: '' };
-    }
+    const code = item && legacyUnfinished(item) ? 'source-unfinished-file' : item?.resultCode || failure?.code;
+    if (Object.hasOwn(KEPT_FILE_REASONS, code)) return { plain: message(...KEPT_FILE_REASONS[code]), detail: '' };
     const detail = typeof failure?.detail === 'string' ? failure.detail.trim() : '';
     if (failure?.code === 'video-inspection-failed') return detail ? { plain: detail, detail: '' } : null;
     if (!detail) {
@@ -1676,11 +1678,15 @@ function createFootageConverterController(options = {}) {
         setHidden(elements.errorRows, failedItems.length === 0);
         // Kept originals belong with the other retained clips, outside the
         // failure list and its Retry failed action.
-        const unfinished = items.filter(item => item.resultCode === 'source-unfinished-file' || legacyUnfinished(item));
-        const why = { plain: message('unfinishedFile', UNFINISHED_FILE) };
-        const keptRows = unfinished.map(item => [item.relativePath || item.id, null, why]);
-        const hidden = (snapshot?.itemKeptCounts?.['source-unfinished-file'] || 0) + old - unfinished.length;
-        if (hidden > 0) keptRows.push([message('moreKept', '{count} more kept as recorded', { count: hidden }), null, why]);
+        const keptRows = [];
+        for (const [code, words] of Object.entries(KEPT_FILE_REASONS)) {
+            const unfinished = code === 'source-unfinished-file';
+            const shown = items.filter(item => item.resultCode === code || (unfinished && legacyUnfinished(item)));
+            const why = { plain: message(...words) };
+            for (const item of shown) keptRows.push([item.relativePath || item.id, message('keptAsRecorded', 'Kept as recorded'), why]);
+            const hidden = (snapshot?.itemKeptCounts?.[code] || 0) + (unfinished ? old : 0) - shown.length;
+            if (hidden > 0) keptRows.push([message('moreKept', '{count} more kept as recorded', { count: hidden }), null, why]);
+        }
         const offTargetItems = items.filter((item) => item.state === 'completed' && item.offTarget);
         for (const item of offTargetItems) keptRows.push([item.relativePath || item.id,
             message('itemOffTarget', 'kept: {saved}% smaller (target {target}%)', { saved: item.offTarget.savedPercent, target: item.offTarget.targetPercent })]);

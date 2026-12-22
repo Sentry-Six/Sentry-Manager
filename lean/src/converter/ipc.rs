@@ -2087,16 +2087,22 @@ mod tests {
         items.push(json!({"kind":"video","state":"skipped","resultCode":"source-unfinished-file","relativePath":"cut.mp4"}));
         items.push(json!({"kind":"video","state":"failed","resultCode":"video-inspection-failed","relativePath":"old.mp4",
             "failure":{"code":"video-inspection-failed","retryable":false}}));
+        items.push(json!({"kind":"video","state":"skipped","resultCode":"source-invalid-mp4-start","relativePath":"start.mp4"}));
+        items.push(json!({"kind":"video","state":"failed","resultCode":"video-inspection-inconclusive","relativePath":"unknown.mp4",
+            "failure":{"code":"video-inspection-failed","retryable":false}}));
         fake.0.lock().unwrap().1.push(("job-1".into(), json!({"id":"job-1","items":items})));
         let page = bridge.invoke("keptClips", Some(json!({"jobId":"job-1","offset":0})), None);
         assert_eq!(page["ok"], true, "{page}");
-        assert_eq!(page["value"]["total"], 4);
+        assert_eq!(page["value"]["total"], 5);
         assert_eq!(page["value"]["nextOffset"], Value::Null);
         assert_eq!(page["value"]["items"][0]["relativePath"], "short.mp4");
         assert_eq!(page["value"]["items"][1]["relativePath"], "unchanged.mp4");
         assert_eq!(page["value"]["items"][2]["relativePath"], "cut.mp4");
         assert_eq!(page["value"]["items"][3]["relativePath"], "old.mp4");
-        assert_eq!(bridge.invoke("failedClips", Some(json!({"jobId":"job-1","offset":0})), None)["value"]["total"], 101);
+        assert_eq!(page["value"]["items"][4]["relativePath"], "start.mp4");
+        let failed = bridge.invoke("failedClips", Some(json!({"jobId":"job-1","offset":100})), None);
+        assert_eq!(failed["value"]["total"], 102);
+        assert_eq!(failed["value"]["items"][1]["relativePath"], "unknown.mp4");
         let _ = std::fs::remove_dir_all(base);
     }
 

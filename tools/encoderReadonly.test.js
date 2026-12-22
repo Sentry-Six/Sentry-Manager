@@ -6,6 +6,26 @@ const inspection = 'video-inspection-failed';
 const legacy = {kind:'video', state:'failed', attempts:0, relativePath:'RecentClips/old.mp4',
   resultCode:inspection, failure:{code:inspection, retryable:false}};
 
+test('Normal groups invalid MP4 starts separately from cut-off recordings, including hidden clips', async () => {
+  const {clipFailures, currentRunSummary} = await load();
+  const reason = "The start of this file doesn't match the MP4 format. The Encoder left it unchanged.";
+  const code = 'source-invalid-mp4-start';
+  const clip = {kind:'video', state:'skipped', resultCode:code, relativePath:'RecentClips/start.mp4'};
+  const cut = {...clip, resultCode:'source-unfinished-file', relativePath:'RecentClips/cut.mp4'};
+  const issues = clipFailures({items:[clip]});
+  assert.deepEqual(issues.keptGroups, [{reason, count:1, paths:[clip.relativePath]}]);
+  assert.deepEqual([issues.attention, issues.temporary, issues.attentionText], [0, 0, '']);
+  const snapshot = {items:[clip, cut], itemsTruncated:true, itemStateCounts:{skipped:301, failed:0},
+    itemKeptCounts:{[code]:300, [cut.resultCode]:1}};
+  assert.deepEqual(clipFailures(snapshot).keptGroups, [
+    {reason, count:300, paths:[clip.relativePath]}, {reason:unfinished, count:1, paths:[cut.relativePath]},
+  ]);
+  assert.equal(currentRunSummary(snapshot), 'Current run: 0 converted, 301 kept as recorded, 0 failed');
+  const unknown = {...legacy, resultCode:'video-inspection-inconclusive'};
+  const mixed = clipFailures({items:[clip, unknown]});
+  assert.deepEqual([mixed.kept, mixed.attention], [1, 1]);
+});
+
 test('unfinished originals and old detail-free failures are kept together without offering Retry', async () => {
   const {clipFailures, currentRunSummary} = await load();
   const kept = {...legacy, state:'skipped', resultCode:'source-unfinished-file', failure:null, relativePath:'RecentClips/cut.mp4'};

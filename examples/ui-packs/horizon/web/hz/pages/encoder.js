@@ -3,7 +3,7 @@
 // Everything goes through /api/converter/invoke/* and /api/converter/events.
 import '/web/vehicleEncoding.js';
 import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
-import { clipFailureWhy, withKeptOriginals } from '/web/clipFailure.js';
+import { clipFailureWhy, keptFileReason, withKeptOriginals } from '/web/clipFailure.js';
 import { resultText, errorWords } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
 import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
@@ -179,7 +179,7 @@ export default {
         return [live?.waitingOnNode ? 'on a node / verify / save' : 'verify / save', 'mag'];
       }
       if (i.state === 'queued') return [snap?.state === 'discovering' ? 'found' : 'waiting', ''];
-      if (i.resultCode === 'source-unfinished-file') return ['kept as recorded', ''];
+      if (keptFileReason(i)) return ['kept as recorded', ''];
       if (i.state === 'completed' && i.offTarget) return [`kept off target · ${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`, 'org'];
       if (i.state === 'completed') return [i.kind === 'asset' || i.eligibleVideo === false ? 'copied' : 'done', 'grn'];
       if (i.state === 'failed') return [`failed: ${resultText(i.failure?.code || i.resultCode)}`, 'red'];

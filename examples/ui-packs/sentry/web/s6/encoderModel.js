@@ -21,6 +21,7 @@ export const KEPT_REASONS = {
   'source-nal-boundary': unfinished,
   'source-unfinished-sample-table': unfinished,
   'source-unfinished-file': "The car stopped recording before this file was finished, so it can't be played. It was left as is.",
+  'source-invalid-mp4-start': "The start of this file doesn't match the MP4 format. The Encoder left it unchanged.",
   'source-mixed-video-settings': 'The car changed its video settings partway through this recording. Left as is so nothing is lost.',
 };
 const codeOf = (item) => item.resultCode || item.failure?.code || item.code;

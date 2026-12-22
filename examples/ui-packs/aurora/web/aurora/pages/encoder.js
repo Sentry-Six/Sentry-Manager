@@ -4,7 +4,7 @@
 
 import '/web/vehicleEncoding.js';
 import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
-import { clipFailureWhy, withKeptOriginals } from '/web/clipFailure.js';
+import { clipFailureWhy, keptFileReason, withKeptOriginals } from '/web/clipFailure.js';
 import { resultText } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
 import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
@@ -234,7 +234,7 @@ export default {
       const order = { processing: 0, failed: 1, queued: 2, completed: 3, skipped: 4 };
       const shown = [...items].sort((a, b) => (order[a.state] ?? 5) - (order[b.state] ?? 5)).slice(0, 200);
       box.innerHTML = shown.length ? `<table class="tbl stack-sm"><thead><tr><th>Clip</th><th>State</th><th>Size</th></tr></thead><tbody>${shown.map((i) => `<tr><td data-label="Clip">${esc(i.relativePath || i.id)}${i.kind === 'asset' ? ' <span class="muted tiny">(event file)</span>' : ''}</td>
-        <td data-label="State"><span class="chip ${i.state === 'completed' ? 'green' : i.state === 'failed' ? 'red' : i.state === 'processing' ? 'teal' : ''}">${esc(i.resultCode === 'source-unfinished-file' ? 'Kept as recorded' : ITEM_TEXT[i.state] || i.state)}</span>${i.state !== 'completed' && (i.failure?.code || i.resultCode) ? ` <span class="muted tiny">${esc(resultText(i.failure?.code || i.resultCode))}</span>` : ''}${i.state === 'completed' && i.offTarget ? ` <span class="muted tiny">kept: ${esc(i.offTarget.savedPercent)}% smaller (target ${esc(i.offTarget.targetPercent)}%)</span>` : ''}${whyBox(i)}</td>
+        <td data-label="State"><span class="chip ${i.state === 'completed' ? 'green' : i.state === 'failed' ? 'red' : i.state === 'processing' ? 'teal' : ''}">${esc(keptFileReason(i) ? 'Kept as recorded' : ITEM_TEXT[i.state] || i.state)}</span>${!keptFileReason(i) && i.state !== 'completed' && (i.failure?.code || i.resultCode) ? ` <span class="muted tiny">${esc(resultText(i.failure?.code || i.resultCode))}</span>` : ''}${i.state === 'completed' && i.offTarget ? ` <span class="muted tiny">kept: ${esc(i.offTarget.savedPercent)}% smaller (target ${esc(i.offTarget.targetPercent)}%)</span>` : ''}${whyBox(i)}</td>
         <td data-label="Size" class="mono small">${bytes(i.sourceBytes)}${fin(i.outputBytes) ? ` → ${bytes(i.outputBytes)}` : ''}</td></tr>`).join('')}</tbody></table>${snap.itemsTruncated ? `<p class="muted tiny" style="padding:8px 12px">Showing ${shown.length} of ${snap.itemCount} clips.</p>` : ''}` : '<p class="muted" style="padding:12px">Finding clips…</p>';
       box.scrollTop = top;
       const t = snap.timings?.totalMs;

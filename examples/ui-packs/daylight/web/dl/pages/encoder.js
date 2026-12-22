@@ -4,7 +4,7 @@
 
 import '/web/vehicleEncoding.js';
 import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
-import { clipFailureWhy, UNFINISHED_FILE, withKeptOriginals } from '/web/clipFailure.js';
+import { clipFailureWhy, keptFileReason, withKeptOriginals } from '/web/clipFailure.js';
 import { resultText } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
 import { autoWhy, checkedNow, pausedLine, freshPause } from '/web/autoStatus.js';
@@ -183,7 +183,7 @@ async function overview(ctx) {
     const recovery = recoveryText(snap);
     if (recovery) return `<div class="card enc-hero" id="job"><h2>${snap.startupRecovering ? 'Recovering the job' : 'A clip needs attention'}</h2><p role="status">${esc(recovery)}</p></div>`;
     const c = counts(snap);
-    const unfinished = (snap.items || []).filter(i => i.resultCode === 'source-unfinished-file');
+    const kept = (snap.items || []).filter(keptFileReason);
     const p = pace.read(snap);
     const v = vehicleForRoot(snap.config?.sourceRoot);
     const frac = c.fraction;
@@ -223,7 +223,7 @@ async function overview(ctx) {
           + `<button class="btn" type="button" data-cmd="cancel">${icon('close')} Stop</button>`
           : `${c.failed ? `<button class="btn" type="button" data-cmd="retryFailed">${icon('refresh')} Try the failed clips again</button>` : ''}<button class="btn btn-primary" type="button" data-cmd="dismissSummary">${icon('check')} Done</button><a class="btn" href="#/encoder/new">Convert more</a>`}
       </div>
-      ${unfinished.length ? details('Kept as recorded', `<p>${esc(UNFINISHED_FILE)}</p><ul class="files">${unfinished.map(i => `<li>${esc(i.relativePath || i.id)}</li>`).join('')}</ul>`) : ''}
+      ${kept.length ? details('Kept as recorded', `<ul class="files">${kept.map(i => `<li>${esc(i.relativePath || i.id)}<span class="clip-why">${esc(keptFileReason(i))}</span></li>`).join('')}</ul>`) : ''}
       ${details('More details', `${kv([
         ['Footage', `<span class="mono">${esc(snap.config?.sourceRoot || '')}</span>`],
         ['Copies go to', snap.config?.outputMode === 'replace' ? 'Replace the originals after checking' : `<span class="mono">${esc(snap.config?.destinationRoot || '')}</span>`],

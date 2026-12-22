@@ -1369,8 +1369,8 @@ impl Service {
         let item = Item_ { v: item_v.clone() };
         let id = item.s("id");
         let m = rt.manifest();
-        let unfinished = codes.0 == "source-unfinished-file";
-        if unfinished {
+        let unreadable_mp4 = matches!(codes.0, "source-unfinished-file" | "source-invalid-mp4-start");
+        if unreadable_mp4 {
             // A transfer may have started since discovery or while ffprobe
             // was running. A held clip is picked up again on a later scan.
             let st = std::fs::symlink_metadata(source_name).map_err(CError::from)?;
@@ -1383,7 +1383,7 @@ impl Service {
         }
         // A failed inspection never produced a destination file. Don't start
         // copying an unplayable original just because it now has a reason.
-        if m.config()["outputMode"] == "replace" || unfinished {
+        if m.config()["outputMode"] == "replace" || unreadable_mp4 {
             self.item_patch(rt, &id, vec![("state", Some(ItemState::Skipped.into())), ("resultCode", Some(json!(codes.0))), ("eligibleVideo", Some(json!(false)))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
             return Ok(());
         }
@@ -1440,8 +1440,10 @@ impl Service {
         match self.process_video(rt, item, lane) {
             Err(e) if e.code.as_deref().and_then(tools::kept_code).is_some() && Self::ownership_for(rt,item["id"].as_str().unwrap()).is_none_or(|o|o.paths.is_empty()) => {
                 let code=tools::kept_code(e.code.as_deref().unwrap()).unwrap();
+                // The last transfer check can still defer this clip.
+                self.process_asset(rt, item, (code, code))?;
                 log_line(format!("[CONVERTER] Job {} kept clip {:?} as recorded: {e}: {}",rt.manifest().id(),item["relativePath"].as_str().unwrap_or(""),e.detail.as_deref().unwrap_or("source defect")));
-                self.process_asset(rt,item,(code,code))
+                Ok(())
             }
             Err(e) if e.is("SOURCE_TOO_SHORT") => self.process_asset(rt, item, ("too-short", "too-short")),
             Err(e) if e.is("KEEP_ORIGINAL") && Self::ownership_for(rt, item["id"].as_str().unwrap()).map_or(true, |o| o.paths.is_empty()) => {

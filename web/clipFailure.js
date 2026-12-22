@@ -108,6 +108,13 @@ export const errorWords = (code) => {
 
 export const UNFINISHED_FILE = "The car stopped recording before this file was finished, so it can't be played. It was left as is.";
 
+export function keptFileReason(item) {
+    const code = item?.resultCode || item?.failure?.code || item?.code;
+    if (code === 'source-unfinished-file') return UNFINISHED_FILE;
+    if (code === 'source-invalid-mp4-start') return "The start of this file doesn't match the MP4 format. The Encoder left it unchanged.";
+    return null;
+}
+
 function legacyUnfinished(item) {
     const failure = item.failure || item;
     return item.kind !== 'asset' && (item.state == null || item.state === 'failed') && (item.attempts ?? 0) === 0 &&
@@ -141,7 +148,8 @@ export function withKeptOriginals(snapshot) {
  */
 export function clipFailureWhy(item) {
     const failure = item?.failure || item;
-    if ((item?.resultCode || failure?.code) === 'source-unfinished-file' || (item && legacyUnfinished(item))) return { plain: UNFINISHED_FILE, detail: '' };
+    const kept = keptFileReason(item) || (item && legacyUnfinished(item) && UNFINISHED_FILE);
+    if (kept) return { plain: kept, detail: '' };
     if (item?.state && item.state !== 'failed') return null;
     if (failure?.code === 'footage-drive-full') return { plain: 'The footage drive is full. The original was kept.', detail: '' };
     const detail = typeof failure?.detail === 'string' ? failure.detail.trim() : '';

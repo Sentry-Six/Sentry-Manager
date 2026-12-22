@@ -122,10 +122,49 @@ test('the clips tables of the other interfaces show a failed clip\'s reason', ()
   const fs = require('node:fs');
   for (const page of ['flux/web/flux', 'horizon/web/hz', 'aurora/web/aurora', 'daylight/web/dl']) {
     const src = fs.readFileSync(path.join(__dirname, `../examples/ui-packs/${page}/pages/encoder.js`), 'utf8');
-    assert.match(src, /import \{ clipFailureWhy, (?:UNFINISHED_FILE, )?withKeptOriginals \} from '\/web\/clipFailure\.js';/, page);
+    assert.match(src, /import \{ clipFailureWhy, keptFileReason, withKeptOriginals \} from '\/web\/clipFailure\.js';/, page);
     assert.match(src, /snap = withKeptOriginals\(s\)/, page);
-    assert.match(src, /resultCode [!=]== 'source-unfinished-file'/, page);
+    assert.match(src, /keptFileReason\(i\)/, page);
     assert.match(src, /clipFailureWhy\(i\)/, page);
+  }
+});
+
+test('Expert and the other interfaces explain invalid MP4 starts without guessing why or offering Retry', async () => {
+  const { createFootageConverterController, refusalWhy } = await load();
+  const { clipFailureWhy, keptFileReason, withKeptOriginals } = await loadShared();
+  const reason = "The start of this file doesn't match the MP4 format. The Encoder left it unchanged.";
+  const code = 'source-invalid-mp4-start';
+  const clip = {kind:'video', state:'skipped', relativePath:'start.mp4', resultCode:code};
+  const unknown = {kind:'video', state:'failed', relativePath:'unknown.mp4', resultCode:'video-inspection-inconclusive',
+    failure:{code:'video-inspection-failed', retryable:false}};
+  assert.equal(keptFileReason(clip), reason);
+  assert.equal(keptFileReason(unknown), null);
+  for (const explain of [refusalWhy, clipFailureWhy]) {
+    assert.deepEqual(explain(clip), {plain:reason, detail:''});
+    assert.deepEqual(explain({code}), {plain:reason, detail:''});
+    assert.equal(explain(unknown), null);
+  }
+  for (const mixed of [false, true]) {
+    const current = {id:'job', revision:1, state:'completed', summary:{files:0}, items:mixed ? [clip, unknown] : [clip],
+      itemsTruncated:true, itemStateCounts:{skipped:301, failed:mixed ? 1 : 0},
+      itemKeptCounts:{[code]:300, 'source-unfinished-file':1}};
+    assert.equal(withKeptOriginals(current), current);
+    const elements = Object.fromEntries(['OffTargetRows', 'ErrorRows', 'CountSkipped', 'CountFailed', 'Retry']
+      .map(k => ['#converter' + k, new EventTarget()]));
+    const root = {querySelector:k => elements[k], querySelectorAll:() => []};
+    const api = {getConverterCapabilities:async () => ({ok:true, value:{}}), getCurrentConverterJob:async () => ({ok:true, value:current})};
+    const ctl = createFootageConverterController({api, root, storage:null, autoPollMs:0});
+    try {
+      await ctl.init();
+      const rows = elements['#converterOffTargetRows'].textContent.split('\n');
+      assert.ok(rows.some(line => line.includes('start.mp4') && line.includes('Kept as recorded') && line.includes(reason)));
+      assert.ok(rows.some(line => line.includes('299 more kept as recorded') && line.includes(reason)));
+      assert.ok(rows.some(line => line.includes('1 more kept as recorded') && line.includes('car stopped recording')));
+      assert.equal(elements['#converterRetry'].disabled, !mixed);
+      assert.equal(elements['#converterErrorRows'].hidden, !mixed);
+      assert.equal(elements['#converterCountFailed'].textContent, mixed ? '1' : '0');
+      assert.equal(elements['#converterCountSkipped'].textContent, '301');
+    } finally { ctl.destroy(); }
   }
 });
 

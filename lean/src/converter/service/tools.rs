@@ -318,10 +318,8 @@ impl Tools for RealTools {
                 Err(_) => return Err(e),
             };
             if cancel.load(std::sync::atomic::Ordering::SeqCst) { return Err(CError::code("CANCELLED")); }
-            if !timed_out && missing_index_diagnostic(&probe)
-                .is_some_and(|missing| unfinished_mp4(&bytes, missing) && stable_read(source, before, &bytes))
-            {
-                return Err(unfinished_error());
+            if let Some(defect) = index_rejection(source, before, &bytes, &probe, timed_out) {
+                return Err(defect);
             }
             if let Err(defect) = timeline::extract(&bytes) {
                 let classified = source_defect(defect, &bytes);
@@ -526,6 +524,41 @@ fn stable_read(source: &str, before: Option<SourceVersion>, bytes: &[u8]) -> boo
     before.is_some_and(|v| v.2 == bytes.len() as u64 && Some(v) == source_version(source))
 }
 
+fn index_rejection(source: &str, before: Option<SourceVersion>, bytes: &[u8], probe: &ProcResult, first_timed_out: bool) -> Option<CError> {
+    if first_timed_out { return None; }
+    let missing = missing_index_diagnostic(probe)?;
+    let defect = if unfinished_mp4(bytes, missing) {
+        unfinished_error()
+    } else if missing && invalid_mp4_start(bytes) && clean_mp4_rejection(source, probe) {
+        CError::new("SOURCE_INVALID_MP4_START", "The first MP4 box has a non-printable type and extends past the end of the file.")
+    } else {
+        return None;
+    };
+    stable_read(source, before, bytes).then_some(defect)
+}
+
+/// A regular box length larger than the *whole* file, and no plausible
+/// four-character type. Leave short headers, extended sizes and recognizable
+/// boxes alone. This proves an invalid start, not that the file was ever video.
+fn invalid_mp4_start(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize > bytes.len()
+        && bytes[4..8].iter().any(|b| !(b' '..=b'~').contains(b))
+}
+
+/// Without a recognizable box, require ffprobe's complete empty JSON object
+/// and exactly the two MP4 errors for this input. A suffix match could hide
+/// a share error, a different path or a diagnostic from another demuxer.
+fn clean_mp4_rejection(source: &str, probe: &ProcResult) -> bool {
+    let mut lines = probe.stderr.lines();
+    let address = lines.next()
+        .and_then(|line| line.strip_prefix("[mov,mp4,m4a,3gp,3g2,mj2 @ 0x"))
+        .and_then(|s| s.strip_suffix("] moov atom not found"));
+    address.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        && lines.next().and_then(|s| s.strip_suffix(": Invalid data found when processing input")) == Some(source)
+        && lines.next().is_none()
+        && serde_json::from_str::<Value>(&probe.stdout).is_ok_and(|v| v.as_object().is_some_and(|o| o.is_empty()))
+}
+
 /// A front-loaded index can pass ffprobe even when mdat was cut off.
 /// The timeline might have come from a staged copy. Confirm against the
 /// original before attributing that failure to the recording.
@@ -584,6 +617,70 @@ fn unfinished_file_partial_probe_is_not_proof() {
     ] { assert_eq!(missing_index_diagnostic(&incomplete), None); }
 }
 
+#[cfg(test)]
+#[test]
+fn invalid_mp4_start_needs_the_whole_rejection_for_this_file_and_a_stable_read() {
+    use crate::converter::testutil::tempdir;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("generated clip.mp4");
+    let source = path.to_str().unwrap();
+    let bytes = [0x97, 0xfb, 0xc2, 0x92, 0x02, 0xf1, 0xdd, 0xe7].repeat(32);
+    std::fs::write(source, &bytes).unwrap();
+    let before = source_version(source);
+    let missing = "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1ab] moov atom not found";
+    let invalid = format!("{source}: Invalid data found when processing input");
+    let clean = ProcResult { status: Some(1), stdout: "{\n\n}\n".into(),
+        stderr: format!("{missing}\n{invalid}\n"), ..Default::default() };
+    let check = |probe: &ProcResult| index_rejection(source, before, &bytes, probe, false);
+    assert_eq!(check(&clean).unwrap().code, "SOURCE_INVALID_MP4_START");
+    for probe in [
+        ProcResult { timed_out: true, ..clean.clone() },
+        ProcResult { signal: Some("SIGTERM".into()), ..clean.clone() },
+        ProcResult { aborted: true, ..clean.clone() },
+        ProcResult { output_limit_exceeded: true, ..clean.clone() },
+        ProcResult { error: Some("PROCESS_START_FAILED".into()), ..clean.clone() },
+        ProcResult { status: None, ..clean.clone() },
+        ProcResult { status: Some(0), ..clean.clone() },
+        ProcResult { status: Some(2), ..clean.clone() },
+    ] { assert!(check(&probe).is_none(), "{probe:?}"); }
+    for stdout in ["", "{", "{}\npartial", r#"{"streams":[]}"#, r#"{"format":{"duration":"1"}}"#] {
+        assert!(check(&ProcResult { stdout: stdout.into(), ..clean.clone() }).is_none(), "{stdout}");
+    }
+    for stderr in [
+        String::new(), missing.to_string(), invalid.clone(), format!("{invalid}\n{missing}"),
+        format!("{missing}\nother.mp4: Invalid data found when processing input"),
+        format!("{missing}\nInput/output error: Invalid data found when processing input"),
+        format!("[read error] moov atom not found\n{invalid}"),
+        clean.stderr.replace("0x1ab", "0x"), clean.stderr.replace("0x1ab", "0x1ab EIO"),
+        format!("{missing}\n{invalid}\n{invalid}"), format!("Connection timed out\n{}", clean.stderr),
+        format!("{}[file @ 0x1ab] Input/output error", clean.stderr),
+    ] { assert!(check(&ProcResult { stderr, ..clean.clone() }).is_none()); }
+    assert!(index_rejection(source, before, &bytes, &clean, true).is_none(), "first probe timed out");
+    assert!(index_rejection(source, None, &bytes, &clean, false).is_none());
+    assert!(index_rejection(source, before, &bytes[..128], &clean, false).is_none(), "short read");
+    let link = dir.path().join("link.mp4");
+    std::os::unix::fs::symlink(source, &link).unwrap();
+    assert!(source_version(link.to_str().unwrap()).is_none());
+    std::fs::File::open(source).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    assert!(check(&clean).is_none(), "same length, different modification time");
+    let current = source_version(source);
+    let other = dir.path().join("other");
+    std::fs::write(&other, &bytes).unwrap();
+    std::fs::rename(other, source).unwrap();
+    assert!(index_rejection(source, current, &bytes, &clean, false).is_none(), "same size, different file");
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_mp4_start_does_not_guess_from_a_name_or_a_missing_index() {
+    for bytes in [
+        &b""[..], b"\xff\xff\xff\xff\xff\xff\xff", b"plain text named .mp4",
+        b"\0\0\0\0\xff\xff\xff\xff", b"\0\0\0\x01\xff\xff\xff\xff\0\0\0\0\0\0\0\x10",
+        b"\0\0\0\x08\xff\xff\xff\xff", b"\0\0\0\x08free", b"\xff\xff\xff\xffmdat",
+        b"\xff\xff\xff\xffftyp", b"\xff\xff\xff\xffabcd", b"\0\0\0\x10ftypmp42\0\0\0\0",
+    ] { assert!(!invalid_mp4_start(bytes), "{bytes:?}"); }
+}
+
 /// Only precise defects read from the original qualify. Never classify encoder
 /// output or a generic probe/verifier failure as damage to the source.
 fn source_defect(e:CError,bytes:&[u8])->CError {
@@ -609,6 +706,7 @@ const KEPT_SOURCE_CODES: &[(&str, &str)] = &[
     ("SOURCE_DUPLICATE_TIMESTAMP", "source-duplicate-timestamp"),
     ("SOURCE_NAL_BOUNDARY", "source-nal-boundary"),
     ("SOURCE_UNFINISHED_FILE", "source-unfinished-file"),
+    ("SOURCE_INVALID_MP4_START", "source-invalid-mp4-start"),
     ("SOURCE_UNFINISHED_SAMPLE_TABLE", "source-unfinished-sample-table"),
     ("SOURCE_MIXED_VIDEO_SETTINGS", "source-mixed-video-settings"),
     ("SOURCE_EXTRA_TRACKS", "source-extra-tracks"),

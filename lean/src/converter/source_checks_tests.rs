@@ -279,8 +279,15 @@ fn source_checks_packet_frame_deficit_is_not_permission_to_ignore_broken_nals() 
     converter.shutdown();
 }
 
+// Two impossible first box headers, followed by generated payload. A missing
+// index by itself cannot distinguish these from a recording cut off at the end.
+const INVALID_STARTS: [[u8; 8]; 2] = [
+    [0x97, 0xfb, 0xc2, 0x92, 0x02, 0xf1, 0xdd, 0xe7],
+    [0xfe, 0x14, 0xa0, 0x4e, 0xd1, 0xfa, 0xfe, 0x00],
+];
+
 #[test]
-fn unfinished_file_is_kept_without_touching_the_source_or_retrying_it() {
+fn unfinished_file_and_invalid_mp4_start_are_kept_without_touching_the_source_or_retrying_it() {
     use crate::converter::runtime::{Converter, RuntimeOptions};
     use std::os::unix::fs::MetadataExt;
     let dir = tempdir().unwrap();
@@ -293,7 +300,15 @@ fn unfinished_file_is_kept_without_touching_the_source_or_retrying_it() {
     let r = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&clip)
         .args(["-c", "copy", "-movflags", "+faststart"]).arg(&fast).output().unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
-    let originals = [&clip, &fast].map(|path| {
+    let mut originals = Vec::new();
+    for (camera, start) in ["left_pillar", "right_pillar"].into_iter().zip(INVALID_STARTS) {
+        let path = root.join(format!("RecentClips/2020-01-01_00-00-00-{camera}.mp4"));
+        let mut bytes = fs::read(&clip).unwrap();
+        bytes[..8].copy_from_slice(&start);
+        fs::write(&path, &bytes).unwrap();
+        originals.push((path.clone(), bytes, fs::metadata(&path).unwrap()));
+    }
+    for path in [&clip, &fast] {
         let mut bytes = fs::read(path).unwrap();
         let tree = mp4w::parse(&bytes).unwrap();
         let mdat = tree.node(tree.find(mp4w::ROOT, b"mdat")[0]);
@@ -301,8 +316,8 @@ fn unfinished_file_is_kept_without_touching_the_source_or_retrying_it() {
         let cut = ((mdat.content + mdat.end) / 2) as usize;
         bytes.truncate(cut);
         fs::write(path, &bytes).unwrap();
-        (path, bytes, fs::metadata(path).unwrap())
-    });
+        originals.push((path.clone(), bytes, fs::metadata(path).unwrap()));
+    }
     let mut opts = RuntimeOptions::new(dir.path().join("data"), dir.path().join("temp"), "ffmpeg", "ffprobe");
     opts.auto_timer = false;
     let conv = Converter::open(opts).unwrap();
@@ -314,29 +329,33 @@ fn unfinished_file_is_kept_without_touching_the_source_or_retrying_it() {
             "includedGroups":["RecentClips"],"networkMode":"direct","concurrency":1})).unwrap();
         conv.service.when_idle(&id).unwrap();
         let job = conv.service.get(&id).unwrap();
-        assert_eq!(job["items"].as_array().unwrap().len(), 2, "{job}");
+        assert_eq!(job["items"].as_array().unwrap().len(), 4, "{job}");
         for item in job["items"].as_array().unwrap() {
-            assert_eq!(item["resultCode"], "source-unfinished-file", "{job}");
+            let invalid_start = item["relativePath"].as_str().unwrap().ends_with("_pillar.mp4");
+            assert_eq!(item["resultCode"], if invalid_start { "source-invalid-mp4-start" } else { "source-unfinished-file" }, "{item}");
             assert_eq!(item["state"], "skipped");
             assert_eq!(item["eligibleVideo"], false);
             assert!(item["failure"].is_null());
             assert_eq!(item["attempts"], 0);
             assert!(!out.join(item["relativePath"].as_str().unwrap()).exists());
         }
-        assert_eq!(conv.service.get_snap(&id).unwrap().clip_tally(), (0, 2, 0));
+        assert_eq!(conv.service.get_snap(&id).unwrap().clip_tally(), (0, 4, 0));
         assert_eq!(job["counters"]["files"], 0);
-        let trimmed = crate::converter::ipc::sanitize_snapshot(&json!({"items":vec![&job["items"][0]; 257]})).unwrap();
-        assert_eq!(trimmed["itemKeptCounts"]["source-unfinished-file"], 257);
+        let rows: Vec<_> = job["items"].as_array().unwrap().iter().cycle().take(260).collect();
+        let trimmed = crate::converter::ipc::sanitize_snapshot(&json!({"items":rows})).unwrap();
+        assert_eq!(trimmed["itemKeptCounts"]["source-unfinished-file"], 130);
+        assert_eq!(trimmed["itemKeptCounts"]["source-invalid-mp4-start"], 130);
         assert_eq!(trimmed["itemStateCounts"]["failed"], 0);
+        assert_eq!(trimmed["itemFailureCounts"], json!([]));
         assert!(conv.service.retry_failed(&id).unwrap_err().is("NO_FAILED_ITEMS"));
     }
     conv.shutdown();
     for (path, bytes, before) in originals {
-        let after = fs::metadata(path).unwrap();
+        let after = fs::metadata(&path).unwrap();
         assert_eq!((before.ino(), before.modified().unwrap()), (after.ino(), after.modified().unwrap()));
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
-    assert_eq!(fs::read_dir(clip.parent().unwrap()).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(clip.parent().unwrap()).unwrap().count(), 4);
 }
 
 #[test]
@@ -378,6 +397,50 @@ fn unfinished_file_requires_a_complete_stable_read_and_a_format_error() {
     reject(&format!("cat '{}' >> \"$last\"", dir.path().join("chunk").display()), "moov atom not found");
     assert_eq!(inspect().code, "VIDEO_INSPECTION_FAILED");
     assert_eq!(fs::read(&clip).unwrap(), &bytes[..cut+100]);
+
+    let diagnostic = format!("[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1] moov atom not found\n{}: Invalid data found when processing input", clip.display());
+    fs::write(&clip, INVALID_STARTS[0].repeat(32)).unwrap();
+    reject("echo '{}'\necho more >> \"$last\"", &diagnostic);
+    assert_eq!(inspect().code, "VIDEO_INSPECTION_FAILED", "invalid header but still being copied");
+    reject("echo '{}'\nmv \"$last\" \"$last.moved\"", &diagnostic);
+    let lost = inspect();
+    assert_eq!(lost.code, "ENOENT");
+    assert!(Service::is_retryable_network(&Fail::from(lost)));
+}
+
+#[test]
+fn invalid_mp4_start_is_deferred_if_a_transfer_begins_during_the_probe() {
+    use crate::converter::runtime::{Converter, RuntimeOptions};
+    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("footage");
+    fs::create_dir_all(root.join("RecentClips")).unwrap();
+    fs::create_dir(dir.path().join("temp")).unwrap();
+    let clip = root.join("RecentClips/2020-01-01_00-00-00-back.mp4");
+    generate(&clip, &[400; 48]);
+    let mut bytes = fs::read(&clip).unwrap();
+    bytes[..8].copy_from_slice(&INVALID_STARTS[1]);
+    fs::write(&clip, &bytes).unwrap();
+    let hold = dir.path().join("copying");
+    let probe = dir.path().join("probe");
+    fs::write(&probe, format!("#!/bin/sh\nfor last; do :; done\nif [ \"$last\" = '{}' ]; then touch '{}'; fi\nexec ffprobe \"$@\"\n",
+        clip.display(), hold.display())).unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut opts = RuntimeOptions::new(dir.path().join("data"), dir.path().join("temp"), "ffmpeg", probe.to_str().unwrap());
+    opts.auto_timer = false;
+    opts.hold_discovered = Some(Arc::new(move |_, _| hold.exists()));
+    let conv = Converter::open(opts).unwrap();
+    let id = conv.service.start(&json!({"sourceRoot":root,"destinationRoot":null,"outputMode":"replace","replacementConfirmed":true,
+        "codec":"h265","profileId":"balanced","verifyMode":"quick","includedGroups":["RecentClips"],
+        "networkMode":"direct","concurrency":1})).unwrap();
+    conv.service.when_idle(&id).unwrap();
+    let job = conv.service.get(&id).unwrap();
+    assert_eq!(job["items"][0]["resultCode"], "held", "{job}");
+    assert!(job["items"][0]["failure"].is_null());
+    assert!(!crate::converter::service::LOGGED.lock().unwrap().iter().any(|line|
+        line.contains(&id) && line.contains("SOURCE_INVALID_MP4_START")), "don't report a held file as damaged");
+    assert_eq!(fs::read(clip).unwrap(), bytes);
+    conv.shutdown();
 }
 
 #[test]

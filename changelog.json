@@ -2,6 +2,13 @@
   "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
   "builds": [
     {
+      "build": "next",
+      "title": "Clearer Encoder results for damaged files",
+      "changes": [
+        { "type": "fixed", "text": "The Encoder now lists files with an invalid MP4 start under “Kept as recorded” and explains why it left them unchanged." }
+      ]
+    },
+    {
       "build": 53,
       "date": "2026-12-21",
       "commit": "ace591d1254849ee4a52bcd4477c845d35550d1e",
