@@ -440,9 +440,17 @@ pub(crate) mod fake {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
+    /// A program that answers `--fake-ready` without doing anything, returned only once it starts:
+    /// another test starting a program while this one was being written can hold it open, and
+    /// starting it then fails ("text file busy").
     fn script(path: &Path, body: &str) -> String {
-        std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\n[ \"$1\" = --fake-ready ] && exit 0\n{body}")).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        while let Err(e) = std::process::Command::new(path).arg("--fake-ready").status() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "{}: {e}", path.display());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         path.to_string_lossy().into_owned()
     }
 
