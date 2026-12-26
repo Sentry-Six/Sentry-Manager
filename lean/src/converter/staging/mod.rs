@@ -21,7 +21,7 @@ use super::snapshot::{Artifact, Registry, Validate};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
+use crate::core::sha256::Sha256;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -937,6 +937,8 @@ enum Inspected {
 thread_local! {
     /// Runs on this thread after each inspect read's hash, before its after-stats.
     pub static INSPECT_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> = const { std::cell::RefCell::new(None) };
+    /// What this thread read back from its file system, not from cached pages.
+    pub static READ_BACK: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// One read-back: size, digest and the stats around it.
@@ -1133,7 +1135,8 @@ impl Tx {
     }
 
     /// readExactFile: a plain file at its real path whose bytes are `size` and `sha256`.
-    fn read_exact_file(&self, target: &str, size: Option<u64>, sha256: Option<&str>, code: &str, cancel: Option<&AtomicBool>) -> R<Observed> {
+    /// `on_disk`: a file that was read back from its local disk already, not read from there again.
+    fn read_exact_file(&self, target: &str, size: Option<u64>, sha256: Option<&str>, code: &str, cancel: Option<&AtomicBool>, on_disk: Option<&Expected>) -> R<Observed> {
         const CHECK: &str = "read-exact";
         (|| -> R<Observed> {
             let link = exact_lstat(target)?;
@@ -1151,7 +1154,11 @@ impl Tx {
             }
             // (the proof reads what the file system holds, not this machine's cached pages of
             // what was written: a cifs or NFS client would otherwise answer from its own cache)
-            drop_cached_pages(&f);
+            if !on_disk.is_some_and(|e| before.dev().to_string() == e.device && before.ino().to_string() == e.inode && Some(owned::mtime_ns(&before)) == e.mtime_ns) {
+                #[cfg(test)]
+                READ_BACK.with(|r| r.borrow_mut().push(target.into()));
+                drop_cached_pages(&f);
+            }
             let (n, sha) = self.hash_open(&mut f, cancel)?;
             let after = f.metadata()?;
             let named = exact_lstat(target)?;
@@ -1183,17 +1190,17 @@ impl Tx {
     }
 
     fn read_exact_meta(&self, target: &str, m: &Meta, code: &str) -> R<Observed> {
-        self.read_exact_file(target, m.size, m.sha256.as_deref(), code, None)
+        self.read_exact_file(target, m.size, m.sha256.as_deref(), code, None, None)
     }
     fn read_exact_artifact(&self, target: &str, a: &Artifact, code: &str, cancel: Option<&AtomicBool>) -> R<Observed> {
-        self.read_exact_file(target, Some(a.size), Some(&a.sha256), code, cancel)
+        self.read_exact_file(target, Some(a.size), Some(&a.sha256), code, cancel, None)
     }
 
     /// A share can move a file to another disk between journal steps. Only
     /// its exact, singly linked name and a stable full read of the intended
     /// bytes authorize using the new identity. Never carry an old time proof.
     fn prove_single_copy(&self, target: &str, size: u64, sha: &str, code: &str, cancel: Option<&AtomicBool>) -> R<Observed> {
-        let p = self.read_exact_file(target, Some(size), Some(sha), code, cancel)?;
+        let p = self.read_exact_file(target, Some(size), Some(sha), code, cancel, None)?;
         if !single_link(&p.stat) {
             return Err(refuse(code, "read-exact", target, format!("nlink {} != 1", p.stat.nlink())));
         }

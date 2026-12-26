@@ -19,7 +19,7 @@ use super::record::RecordSink;
 use crate::footage::short::Rel;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use crate::core::sha256::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
