@@ -1,7 +1,7 @@
 //! Folder inventory is advisory. Admission and retries use the folders of the
 //! actual clips, and a permission pause is persisted only after workers drain.
 use super::*;
-use super::super::{folder_access::{self, FolderChecks, Report}, jobstore::Item};
+use super::super::{folder_access::{self, Ask, FolderChecks, Report}, jobstore::Item};
 use std::collections::HashSet;
 
 const FOLDER_RESCAN: std::time::Duration = std::time::Duration::from_secs(300);
@@ -120,7 +120,7 @@ impl Service {
     }
 
     pub(super) fn start_folder_report(&self, config: &Value, parts: &[FolderPart]) -> SResult<Report> {
-        let report = folder_access::job_report(config, true);
+        let report = folder_access::job_report(config, Ask::Sample);
         if let Some(error) = report.storage_refusal() { return Err(error); }
         if report.root_blocked || (parts.is_empty() && report.has_warning() && self.undiscovered_folder_work(config, &HashSet::new())? == Some(false)) {
             return Err(report.refusal());
@@ -147,9 +147,9 @@ impl Service {
 
     pub(super) fn refresh_folder_warning(&self, rt: &Arc<Runtime>, denied: bool) -> SResult<()> {
         let Ok(mut last) = rt.folder_scan_at.try_lock() else { return Ok(()) };
-        if last.elapsed() >= FOLDER_RESCAN || (denied && rt.lock().manifest.get("folderWarning").is_none()) {
+        if last.elapsed() >= FOLDER_RESCAN || (denied && !folder_access::names_folders(rt.lock().manifest.get("folderWarning"))) {
             let config = rt.lock().manifest.config().clone();
-            self.record_folder_warning(rt, &folder_access::job_report(&config, false))?;
+            self.record_folder_warning(rt, &folder_access::job_report(&config, Ask::Nothing))?;
             *last = std::time::Instant::now();
         }
         Ok(())
@@ -158,7 +158,7 @@ impl Service {
     pub(super) fn folder_preflight(&self, rt: &Arc<Runtime>, item: &Value) -> SResult<()> {
         self.refresh_folder_warning(rt, false)?;
         let config = rt.lock().manifest.config().clone();
-        folder_access::check_item(&config, item)
+        folder_access::try_item(&config, item)
     }
 
     /// Select only repaired skips, in manifest order. Completed and otherwise
@@ -205,11 +205,13 @@ impl Service {
     // window, requeueing an item, or touching any interrupted publication.
     pub(super) fn refresh_recovered_folder_pause(&self, rt: &Arc<Runtime>, m: &Manifest) -> SResult<()> {
         if m.config()["autoConvert"] != true || !folder_access::scoped(m.config()) { return Ok(()); }
-        let report = folder_access::job_report(m.config(), false);
+        let mut report = folder_access::job_report(m.config(), Ask::Refused);
         let mut checks = FolderChecks::default();
         let runnable = !report.root_blocked && report.storage_refusal().is_none() &&
             (m.items.iter().any(|i| (retry_wait(i) || i.state().is_in_flight()) && self.can_release(m.config(), &i.value(), &mut checks))
                 || self.work_outside_page(m, &[]).ok().flatten() == Some(true));
+        // (with what a share's server refused in the checks just now)
+        if !runnable && !report.has_warning() { report = folder_access::job_report(m.config(), Ask::Nothing); }
         let block = if runnable { Value::Null } else { json!(&report) };
         let reason = if runnable { json!(FOLDER_WORK_READY) } else { Value::Null };
         let warning = warning(&report);
@@ -248,7 +250,7 @@ impl Service {
 
     pub(super) fn prepare_folder_resume(&self, rt: &Arc<Runtime>) -> SResult<()> {
         let m = rt.manifest();
-        let report = folder_access::job_report(m.config(), true);
+        let mut report = folder_access::job_report(m.config(), Ask::Refused);
         if let Some(error) = report.storage_refusal() {
             self.record_folder_warning(rt, &report)?;
             return Err(error);
@@ -271,6 +273,7 @@ impl Service {
             blocked = access == Some(false);
         }
         if blocked {
+            if !report.has_warning() { report = folder_access::job_report(m.config(), Ask::Nothing); }
             let value = warning(&report);
             self.update(rt, |s| {
                 let mut patch = Patch::new().set("folderWarning", value.clone());
@@ -301,7 +304,7 @@ impl Service {
             }
             let ready = self.ready_folder_items(rt, &m, &mut FolderChecks::default(), &tried)?;
             if ready.is_empty() { return Ok(()); }
-            let report = folder_access::job_report(m.config(), false);
+            let report = folder_access::job_report(m.config(), Ask::Nothing);
             if report.root_blocked || report.storage_refusal().is_some() { return Ok(()); }
             self.release_folder_items(rt, &ready, &report, Patch::new())?;
             tried.extend(ready);
@@ -338,7 +341,7 @@ impl Service {
             // finished. Keep the cursor and every permission wait for Resume.
             Err(error) => log_line(format!("[CONVERTER] Job {} could not check remaining folder work: {error}", m.id())),
         }
-        let report = folder_access::job_report(m.config(), false);
+        let report = folder_access::job_report(m.config(), Ask::Nothing);
         self.update(rt, |s| {
             let mut patch = Patch::new().state(JobState::Paused).set("activeItemId", Value::Null)
                 .set("folderWarning", warning(&report));

@@ -1767,7 +1767,10 @@ impl Service {
             if m.state() != JobState::Paused || (m.get("permissionBlock").is_none() && m.str("pauseReason") != Some(FOLDER_WORK_READY)) {
                 return Err(service_error("JOB_NOT_PAUSED"));
             }
-            self.resume_now(id).map(|s| s.to_value())
+            self.0.rests.resuming(id, Some("folders"));
+            let resumed = self.resume_now(id);
+            if resumed.is_err() { self.0.rests.resuming(id, None); }
+            resumed.map(|s| s.to_value())
         })
     }
 

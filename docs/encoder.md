@@ -404,6 +404,15 @@ mounts too. Correct the uploader's permissions so tomorrow's folders arrive
 writable. The permission check uses the server's effective user and groups.
 The separate replacement check uses throwaway files on network and desktop mounts.
 
+On a network share the mount can say that a folder is writable while the NAS
+refuses it. There the folder check, a start and each clip before it is
+converted also create and remove an empty file, `.sentry-write-check-…`.
+Refused folders wait as above, with the permission to check on the NAS: the
+user name the share signs in with needs write access to the footage folder and
+everything in it. In a group with many folders the folder check tries the first,
+the last and some in between, and every folder once the NAS refuses one of them.
+While a job waits, only the refused folders are tried again.
+
 Repairing even one waiting clip's folders lets the job continue. Automatic
 checks revisit permission pauses, including those saved by older builds.
 **Encoder > Check again** requests a check now. Automatic resumes follow the

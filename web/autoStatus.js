@@ -20,6 +20,7 @@ const PAUSED_WHY = {
   interrupted: 'it was stopped while a clip was being saved. Press Resume to go on',
   recovering: 'it was interrupted and is being put right. Press Resume if it stays like this',
   share: 'its share does not answer. It goes on by itself once the share is back',
+  folders: 'the app has no write access to some footage folders. Health names them and what to check; it goes on by itself once that is fixed',
   'auto-off': 'automatic conversion is off for its vehicle. Press Resume to finish it, or cancel it',
   unknown: 'the reason was lost. Press Resume to go on, or cancel it'
 };

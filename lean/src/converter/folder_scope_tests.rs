@@ -106,6 +106,93 @@ fn folder_scope_blocked_full_batch_cannot_starve_later_writable_clips_or_lose_wa
 }
 
 #[test]
+fn a_clip_in_a_folder_its_share_refuses_waits_unconverted_and_goes_on_after_the_repair() {
+    // the last folder is tried at the start, one in the middle only before its own clip
+    for refused in ["2020-01-03", "2020-01-02"] {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let days = ["2020-01-01", "2020-01-02", "2020-01-03"].map(|day| base.join("footage/RecentClips").join(day));
+        for day in &days { fs::create_dir_all(day).unwrap(); }
+        generate(&days[0].join(NAME), &[400; 48]);
+        let original = fs::read(days[0].join(NAME)).unwrap();
+        for day in &days[1..] { fs::write(day.join(NAME), &original).unwrap(); }
+        let locked = days.iter().find(|day| day.ends_with(refused)).unwrap();
+        let share = crate::converter::testutil::RefusingShare::new(&base.join("footage"));
+        share.refuse(&[locked]);
+        let converter = open(base, Arc::new(AtomicBool::new(true)));
+        let id = converter.service.start(&config(base, false)).unwrap();
+        let job = converter.service.when_idle(&id).unwrap();
+        assert_eq!(job["state"], "paused", "{refused}: {job}");
+        assert_eq!(job["permissionBlock"]["readOnlyCount"], 1, "{refused}: {job}");
+        assert_eq!(job["permissionBlock"]["roots"][0]["folders"][0]["refusedByServer"], true, "{refused}: {job}");
+        for item in job["items"].as_array().unwrap() {
+            if item["relativePath"].as_str().unwrap().contains(refused) {
+                assert_eq!((&item["state"], &item["resultCode"]), (&json!("skipped"), &json!("folder-not-writable")));
+                assert!(item["encoder"].is_null() && item["timings"].is_null(), "nothing is converted that cannot be saved: {item}");
+            } else { assert_eq!(item["state"], "completed", "{refused}: {item}"); }
+        }
+        assert_eq!(fs::read(locked.join(NAME)).unwrap(), original);
+        share.refuse(&[]);
+        converter.service.resume(&id).unwrap();
+        let done = converter.service.when_idle(&id).unwrap();
+        assert_eq!(done["state"], "completed", "{refused}: {done}");
+        assert!(fs::metadata(locked.join(NAME)).unwrap().len() < original.len() as u64);
+        converter.shutdown();
+    }
+}
+
+#[test]
+fn a_healthy_share_is_tried_by_the_start_and_before_each_clip_only() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let days = ["2020-01-01", "2020-01-02", "2020-01-03"].map(|day| base.join("footage/RecentClips").join(day));
+    for day in &days { fs::create_dir_all(day).unwrap(); }
+    generate(&days[0].join(NAME), &[400; 48]);
+    for day in &days[1..] { fs::copy(days[0].join(NAME), day.join(NAME)).unwrap(); }
+    let share = crate::converter::testutil::RefusingShare::new(&base.join("footage"));
+    let converter = open(base, Arc::new(AtomicBool::new(true)));
+    let id = converter.service.start(&config(base, false)).unwrap();
+    let job = converter.service.when_idle(&id).unwrap();
+    assert_eq!(job["state"], "completed", "{job}");
+    assert_eq!(job["folderWarning"]["storage"]["blocked"], false, "a passed storage check is not a folder warning: {job}");
+    assert_eq!(share.tried().iter().filter(|dir| **dir == days[1]).count(), 2);
+    converter.shutdown();
+}
+
+#[test]
+fn a_paused_job_names_the_folder_its_share_refuses_again_after_a_restart() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let days = ["2020-01-01", "2020-01-02", "2020-01-03"].map(|day| base.join("footage/RecentClips").join(day));
+    for day in &days { fs::create_dir_all(day).unwrap(); }
+    generate(&days[0].join(NAME), &[400; 48]);
+    for day in &days[1..] { fs::copy(days[0].join(NAME), day.join(NAME)).unwrap(); }
+    let footage = base.join("footage");
+    let share = crate::converter::testutil::RefusingShare::new(&footage);
+    share.refuse(&[&days[1]]);
+    let mut setup = config(base, false);
+    setup["keepRecent"] = json!({"days":30,"zone":"America/New_York"});
+    let converter = open(base, Arc::new(AtomicBool::new(true)));
+    converter.start().unwrap();
+    converter.auto.configure(&json!({"enabled":true,"config":setup,"catchUp":true})).unwrap();
+    converter.auto.check_now();
+    let id = converter.auto.get_state()["status"]["lastJobId"].as_str().unwrap().to_owned();
+    assert_eq!(converter.service.when_idle(&id).unwrap()["permissionBlock"]["readOnlyCount"], 1);
+    converter.shutdown();
+    drop(converter);
+    // a new process has not been refused anything yet
+    crate::converter::folder_access::forget_refused(&footage);
+    let converter = open(base, Arc::new(AtomicBool::new(true)));
+    converter.start().unwrap();
+    let job = converter.service.get(&id).unwrap();
+    assert_eq!((&job["state"], &job["permissionBlock"]["readOnlyCount"]), (&json!("paused"), &json!(1)), "{job}");
+    crate::converter::folder_access::forget_refused(&footage);
+    let refusal = converter.service.resume(&id).unwrap_err();
+    assert!(refusal.is("FOLDERS_NOT_WRITABLE") && refusal.detail.as_ref().unwrap().contains("2020-01-02"), "{refusal:?}");
+    converter.shutdown();
+}
+
+#[test]
 fn folder_scope_build44_resume_finds_writable_video_after_the_saved_cursor() {
     let dir = tempdir().unwrap();
     let base = dir.path();
