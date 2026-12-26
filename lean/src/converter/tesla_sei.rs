@@ -2,7 +2,7 @@
 //! (type-5 user data with the 42..42 69 marker, nothing else in it) and the
 //! SHA-256 fingerprint of its payload.
 
-use sha2::{Digest, Sha256};
+use crate::core::sha256::Sha256;
 
 /// Strict: an escape that is not followed by 0..3, or 00 00 0x (x <= 2), is invalid (None).
 pub fn remove_emulation_prevention_bytes(buf: &[u8]) -> Option<Vec<u8>> {

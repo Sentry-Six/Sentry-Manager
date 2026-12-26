@@ -4,10 +4,12 @@ use super::fuse_hidden_tests::with_hook;
 use super::*;
 use crate::converter::mount_place::{mnt_id, Table};
 
-fn network_mounts() -> Option<Table> {
+fn mounts(fs: &str) -> Option<Table> {
     let id = mnt_id(&std::env::temp_dir())?;
-    Table::parse(format!("{id} 1 0:1 / / rw - nfs4 generated rw\n"))
+    Table::parse(format!("{id} 1 0:1 / / rw - {fs} generated rw\n"))
 }
+
+fn network_mounts() -> Option<Table> { mounts("nfs4") }
 
 fn network_env(tag: &str) -> Env {
     let mut env = setup(tag);
@@ -360,5 +362,20 @@ fn network_share_sharing_denials_defer_only_after_restoring_the_original() {
                 assert_eq!(env.names().len(), 1);
             },
         );
+    }
+}
+
+#[test]
+fn network_share_reads_the_saved_clip_back_again_and_a_local_disk_does_not() {
+    let kinds: [(fn() -> Option<Table>, bool); 3] = [(|| mounts("ext4"), false), (|| mounts("fuse.shfs"), true), (network_mounts, true)];
+    for (read_mounts, again) in kinds {
+        let mut env = setup("read-back");
+        env.tx.read_mounts = read_mounts;
+        READ_BACK.take();
+        env.tx.replace_original(&env.op(&env.recorder())).unwrap();
+        let read = READ_BACK.take();
+        assert!(read.contains(&env.candidate()), "the copy beside the original always is: {read:?}");
+        assert_eq!(read.contains(&env.source), again, "{read:?}");
+        assert_eq!(fs::read(&env.source).unwrap(), env.conversion);
     }
 }

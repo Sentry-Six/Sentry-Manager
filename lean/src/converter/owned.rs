@@ -12,7 +12,7 @@
 //! as a server-side rename that never replaces. Filesystems without it fall
 //! back to link + unlink, where link never replaces either.
 
-use sha2::{Digest, Sha256};
+use crate::core::sha256::Sha256;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read};
