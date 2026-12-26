@@ -1292,8 +1292,10 @@ impl Tx {
             } else {
                 let f = fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(target).map_err(|e| {
                     if super::folder_access::denied(&e) {
+                        let dir=Path::new(target).parent().unwrap_or(Path::new(target));
+                        let _=super::folder_access::try_write(dir);
                         let mut failure=txe("FOLDER_NOT_WRITABLE");
-                        failure.detail=Some(format!("{}: {e}",super::folder_access::folder_detail(Path::new(target).parent().unwrap_or(Path::new(target)))));
+                        failure.detail=Some(format!("{}: {e}",super::folder_access::folder_detail(dir)));
                         failure
                     } else {e.into()}
                 })?;
@@ -1441,7 +1443,7 @@ impl Tx {
 
     fn publication_denial(target: &str, error: &io::Error) -> Option<TxError> {
         let dir = Path::new(target).parent()?;
-        if !super::folder_access::denied(error) || !super::folder_access::writable(dir).is_err_and(|e| super::folder_access::denied(&e)) {
+        if !super::folder_access::denied(error) || !super::folder_access::try_write(dir).is_err_and(|e| super::folder_access::denied(&e)) {
             return None;
         }
         let mut failure = txe("FOLDER_NOT_WRITABLE");
@@ -1724,8 +1726,9 @@ impl Tx {
         let dir = dirname(source);
         sync_directory(&dir).map_err(|_| txe("REPLACEMENT_STORAGE_UNSAFE"))?;
         if self.replacement_mount(&dir) != ReplacementFs::NeedsCheck { return Ok(()); }
-        self.checked_mounts.check(job, &dir).map_err(|notice| TxError {
-            detail: Some(notice.message), ..txe("REPLACEMENT_STORAGE_UNSAFE")
+        self.checked_mounts.check(job, &dir).map_err(|notice| {
+            let refused = super::folder_access::try_write(&dir).is_err_and(|e| super::folder_access::denied(&e));
+            TxError { detail: Some(notice.message), ..txe(if refused { "FOLDER_NOT_WRITABLE" } else { "REPLACEMENT_STORAGE_UNSAFE" }) }
         })
     }
 

@@ -1,7 +1,7 @@
 //! Exercise the replacement sequence on private bytes, using the same
 //! no-replace and guarded removal operations as the worker. A trial has no
 //! authority over an existing clip or a file left by an earlier trial.
-use super::{jobstore, mount_place::Table, owned, scanner};
+use super::{folder_access::denied, jobstore, mount_place::{ReplacementFs, Table}, owned, scanner};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -24,13 +24,8 @@ pub struct StorageNotice {
 }
 
 fn blocked(dir: &Path, reason: &str) -> StorageNotice {
-    StorageNotice {
-        blocked: true,
-        message: format!(
-            "{}: {reason} Open Expert and choose a separate folder on another drive for shrunk clips.",
-            dir.display()
-        ),
-    }
+    let advice = if reason == ACCESS { super::folder_access::SHARE_HINT } else { "Open Expert and choose a separate folder on another drive for shrunk clips." };
+    StorageNotice { blocked: true, message: format!("{}: {reason} {advice}", dir.display()) }
 }
 
 pub(super) fn assess(config: &Value) -> Option<StorageNotice> {
@@ -67,6 +62,44 @@ const LINKS: &str = "This storage could not reliably count the names of an open 
 const MOVE: &str = "This storage could not move a file safely while protecting other files in the folder.";
 const RELEASE: &str = "This storage could not safely remove an open file while keeping its verified copy.";
 const CHECK: &str = "The app could not finish its storage check.";
+const ACCESS: &str = "The app has no write access here.";
+
+fn unfinished(error: io::Error) -> &'static str {
+    super::service::log_line(format!("[CONVERTER] Storage check: {error}"));
+    if denied(&error) { ACCESS } else { CHECK }
+}
+
+// The same name for every trial of this process (one at a time in a folder), so an account
+// that may create files but not delete them is left with one of them, not one per trial.
+static WRITE_TRIAL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!(".sentry-write-check-{}-{}", std::process::id(), owned::random_hex(8)));
+static TURNS: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
+
+/// Makes and removes an empty file in `dir`, on the mounts whose own permission bits do
+/// not say what the server behind them allows. The folder keeps its date where it can.
+pub(super) fn write_trial(dir: &Path) -> io::Result<()> {
+    let real = fs::canonicalize(dir)?;
+    if Table::read().and_then(|t| t.replacement_mount(&real)) != Some(ReplacementFs::NeedsCheck) {
+        return Ok(());
+    }
+    let mut turn = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&real, &mut turn);
+    let _turn = TURNS[std::hash::Hasher::finish(&turn) as usize % TURNS.len()].lock().unwrap_or_else(|e| e.into_inner());
+    let parent = dir_file(&real)?;
+    let date = parent.metadata().and_then(|m| m.modified());
+    let path = fd_path(&parent).join(&*WRITE_TRIAL);
+    owned::test_hook("write-trial", &real, &path)?;
+    let create = || File::options().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map(drop);
+    let remove = || owned::test_hook("write-trial-remove", &real, &path).and_then(|_| fs::remove_file(&path));
+    let result = match create() {
+        // (an earlier trial's, whose removal was refused)
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => remove().and_then(|_| create()),
+        other => other,
+    }.and_then(|_| remove());
+    if let Ok(date) = date {
+        let _ = parent.set_times(fs::FileTimes::new().set_modified(date));
+    }
+    result
+}
 
 // Pin both directories. A renamed or replaced parent cannot redirect a trial
 // operation. Never sweep a previous trial or recursively delete this directory.
@@ -166,30 +199,30 @@ fn remember_barrier(parent: &File) -> io::Result<()> {
 
 fn trial(dir: &Path) -> Result<File, &'static str> {
     let (parent, ()) = scratch_trial(dir, exercise)?;
-    remember_barrier(&parent).map_err(|_| CHECK)?;
+    remember_barrier(&parent).map_err(unfinished)?;
     Ok(parent)
 }
 
 fn scratch_trial<T>(dir: &Path, test: impl FnOnce(&Path, &[String; 2]) -> Result<T, &'static str>) -> Result<(File, T), &'static str> {
-    let parent = dir_file(dir).map_err(|_| CHECK)?;
+    let parent = dir_file(dir).map_err(unfinished)?;
     let uuid = || jobstore::random_uuid().map_err(|_| CHECK);
     let path = fd_path(&parent).join(format!(".sentry-replace-check-{}", uuid()?));
     let tokens = [uuid()?, uuid()?];
-    fs::DirBuilder::new().mode(0o700).create(&path).map_err(|_| CHECK)?;
+    fs::DirBuilder::new().mode(0o700).create(&path).map_err(unfinished)?;
     let folder = dir_file(&path).map_err(|_| CHECK)?;
     let pinned = fd_path(&folder);
     let result = test(&pinned, &tokens);
     // Cleanup has its own content proof even if the filesystem failed the
     // inode test. Only these known names and this trial's random bytes qualify.
     for name in ["original", "candidate", "alias", "backup", "quarantine"] {
-        clean_token(&pinned.join(name), &tokens).map_err(|_| CHECK)?;
+        clean_token(&pinned.join(name), &tokens).map_err(unfinished)?;
     }
     let held = folder.metadata().map_err(|_| CHECK)?;
     let named = fs::symlink_metadata(&path).map_err(|_| CHECK)?;
     if !named.is_dir() || (held.dev(), held.ino()) != (named.dev(), named.ino()) {
         return Err(CHECK);
     }
-    fs::remove_dir(&path).map_err(|_| CHECK)?;
+    fs::remove_dir(&path).map_err(unfinished)?;
     Ok((parent, result?))
 }
 
@@ -241,8 +274,8 @@ fn exercise(dir: &Path, tokens: &[String; 2]) -> Result<(), &'static str> {
     let candidate = dir.join("candidate");
     let backup = dir.join("backup");
     let alias = dir.join("alias");
-    let a = create(&original, &tokens[0]).map_err(|_| CHECK)?;
-    let b = create(&candidate, &tokens[1]).map_err(|_| CHECK)?;
+    let a = create(&original, &tokens[0]).map_err(unfinished)?;
+    let b = create(&candidate, &tokens[1]).map_err(unfinished)?;
     owned::test_hook("probe-reopen", &original, &candidate).map_err(|_| IDENTITY)?;
     if a.inode == b.inode || !verified(&original, &a, 1) || !verified(&candidate, &b, 1) {
         return Err(IDENTITY);
@@ -287,5 +320,5 @@ fn exercise(dir: &Path, tokens: &[String; 2]) -> Result<(), &'static str> {
         return Err(RELEASE);
     }
     drop(reader);
-    File::open(dir).and_then(|f| f.sync_all()).map_err(|_| CHECK)
+    File::open(dir).and_then(|f| f.sync_all()).map_err(unfinished)
 }

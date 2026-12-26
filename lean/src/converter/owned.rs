@@ -391,7 +391,7 @@ fn lstat(p: &Path) -> Option<fs::Metadata> {
     fs::symlink_metadata(p).ok()
 }
 
-fn random_hex(n: usize) -> String {
+pub(super) fn random_hex(n: usize) -> String {
     let mut b = vec![0u8; n];
     if let Ok(mut f) = File::open("/dev/urandom") {
         let _ = f.read_exact(&mut b);

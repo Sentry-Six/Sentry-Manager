@@ -175,7 +175,8 @@ A root with denied directories includes `folders`, the complete observed list.
 Each entry carries the same path and ownership fields as an example, plus
 `leaf` (a fully enumerated directory below the root containing only regular
 files or no entries). When the visible mount is known it also carries
-`filesystem` and `mountReadOnly`. A `pathLossy` flag marks paths that cannot be represented exactly as text. The warning's optional `fixHost` provides
+`filesystem` and `mountReadOnly`. `refusedByServer: true`, also on an example,
+marks a folder whose mount allows writing while the server behind it refused. A `pathLossy` flag marks paths that cannot be represented exactly as text. The warning's optional `fixHost` provides
 `platform`, `containerized`, `docker`, and, when identified from Docker's
 hostname bind mount or its control group, `containerId`. Older saved reports can omit these fields.
 The same inventory travels in job warnings, permission pauses and automatic
@@ -184,7 +185,9 @@ source status. Health continues to use the bounded examples.
 `checkFolders` also returns `startBlocked` (boolean). A positive
 `readOnlyCount` can accompany `startBlocked:false` while eligible folders
 are writable. A permission-denied root or exclusively permission-blocked
-eligible work sets `startBlocked:true`. Permission checks create no files.
+eligible work sets `startBlocked:true`. Permission checks create no files,
+except on network and desktop mounts: there `checkFolders`, a start, a resume
+and each clip before its conversion create and remove an empty file.
 A permission-refused start or resume returns `FOLDERS_NOT_WRITABLE` with
 `blocked:true`, `retryable:true` and a detailed `message`.
 

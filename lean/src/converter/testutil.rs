@@ -1,7 +1,10 @@
 //! Small helpers for the converter's tests.
 
+use super::owned;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// A scratch folder removed when dropped.
 pub struct TempDir(PathBuf);
@@ -24,6 +27,44 @@ pub fn tempdir() -> std::io::Result<TempDir> {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d)?;
     Ok(TempDir(std::fs::canonicalize(&d)?))
+}
+
+/// A share whose server refuses writes in some folders while its mount allows them.
+pub struct RefusingShare {
+    root: PathBuf,
+    refused: Arc<Mutex<BTreeSet<PathBuf>>>,
+    tried: Arc<Mutex<Vec<PathBuf>>>,
+    _share: super::mount_place::TestShare,
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+impl RefusingShare {
+    pub fn new(root: &Path) -> Self {
+        let _serial = owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = root.canonicalize().unwrap();
+        let (refused, tried) = (Arc::new(Mutex::new(BTreeSet::new())), Arc::new(Mutex::new(Vec::new())));
+        let (no, seen, at) = (refused.clone(), tried.clone(), root.clone());
+        *owned::TEST_HOOK.write().unwrap() = Some(Arc::new(move |event: &str, dir: &Path, _: &Path| {
+            if event != "write-trial" || !dir.starts_with(&at) { return Ok(()); }
+            seen.lock().unwrap().push(dir.to_path_buf());
+            if no.lock().unwrap().contains(dir) { Err(std::io::Error::from_raw_os_error(libc::EACCES)) } else { Ok(()) }
+        }));
+        Self { _share: super::mount_place::TestShare::new(&root), root, refused, tried, _serial }
+    }
+
+    pub fn refuse(&self, dirs: &[&Path]) {
+        *self.refused.lock().unwrap() = dirs.iter().map(|d| d.to_path_buf()).collect();
+    }
+
+    /// The folders a write was tried in since the last call, one entry per trial.
+    pub fn tried(&self) -> Vec<PathBuf> { std::mem::take(&mut self.tried.lock().unwrap()) }
+}
+
+impl Drop for RefusingShare {
+    fn drop(&mut self) {
+        *owned::TEST_HOOK.write().unwrap() = None;
+        super::folder_access::forget_refused(&self.root);
+    }
 }
 
 /// A copy of an MP4 (one video track) whose given samples last no time, as

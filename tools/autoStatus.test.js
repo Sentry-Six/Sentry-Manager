@@ -62,7 +62,7 @@ test('an older server gives no reason, and none is made up', async () => {
 test('every reason the server gives has words, and the ones that need somebody say to press Resume', async () => {
   const { pausedLine } = await load();
   const say = (why, code) => pausedLine({ id: 'j', state: 'paused', pause: { why, code } });
-  for (const why of ['window', 'off-peak', 'devices', 'vehicle', 'benchmark', 'share']) {
+  for (const why of ['window', 'off-peak', 'devices', 'vehicle', 'benchmark', 'share', 'folders']) {
     assert.match(say(why), /^Paused: \S/, why);
     assert.doesNotMatch(say(why), /Resume/, why);
   }

@@ -621,7 +621,7 @@ impl Service {
                 }
             }
         };
-        let check_discovered = m.get("folderWarning").is_some();
+        let check_discovered = super::super::folder_access::names_folders(m.get("folderWarning"));
         let mut folder_checks = super::super::folder_access::FolderChecks::default();
         // A scoped scan has already assessed its eligible clip folders. A
         // protected, read-only upload must not trigger another inventory walk.

@@ -3108,6 +3108,33 @@ fn a_job_without_a_reason_is_left_alone_when_someone_is_needed() {
 }
 
 #[test]
+fn a_job_that_waits_for_folder_access_says_so_whoever_started_it() {
+    let waiting = |make: &dyn Fn(Value) -> Value| {
+        let t = Paused::new(make, &state_of_186().to_string());
+        t.s.set("job-1", |j| j["permissionBlock"] = json!({ "readOnlyCount": 2 }));
+        *t.s.failing_resumes.lock().unwrap() = 9;
+        let a = t.open();
+        a.start();
+        (t, a)
+    };
+    let (t, a) = waiting(&always);
+    assert_eq!(t.why(&a, "job-1"), "folders");
+    t.now.store(PAUSED_AT + 3 * LONG_PAUSE_MS, Ordering::SeqCst);
+    a.tick();
+    t.now.fetch_add(PAUSE_GRACE_MS, Ordering::SeqCst);
+    a.tick();
+    assert_eq!(t.told.lock().unwrap()[0]["why"], "folders");
+    assert!(t.due(), "told of after a day");
+    t.s.set("job-1", |j| j["config"]["autoConvert"] = json!(false));
+    assert_eq!(t.why(&a, "job-1"), "folders");
+    a.owner_paused("job-1");
+    assert_eq!(t.why(&a, "job-1"), "owner");
+    // (nothing resumes it once its vehicle's automatic conversion is off)
+    let (t, a) = waiting(&|_| always(car("/cars/other", "h265")));
+    assert_eq!(t.why(&a, "job-1"), "auto-off");
+}
+
+#[test]
 fn a_pause_pressed_while_a_job_without_a_reason_is_resumed_wins() {
     let t = Paused::new(always, &state_of_186().to_string());
     t.bench.store(true, Ordering::SeqCst);

@@ -1,9 +1,9 @@
-//! Non-mutating folder access checks, performed by the server's effective identity.
+//! Folder access checks, performed by the server's effective identity. Only `try_write` writes.
 //! Never infer access from mode bits: ACL masks and mounted filesystems decide it.
 use super::service::{Fail, SResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::{HashMap, HashSet}, ffi::CString, fs, os::unix::{ffi::OsStrExt, fs::MetadataExt}, path::{Path, PathBuf}, sync::{Mutex, OnceLock}};
+use std::{collections::{BTreeSet, HashMap, HashSet}, ffi::CString, fs, os::unix::{ffi::OsStrExt, fs::MetadataExt}, path::{Path, PathBuf}, sync::{Mutex, OnceLock}};
 
 pub const EXAMPLES: usize = 5;
 const MAX_FOLDERS: usize = 500;
@@ -77,6 +77,10 @@ pub struct Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<super::replacement_storage::StorageNotice>,
 }
+/// Whether a job's `folderWarning` is about folders: on a share it also carries a passed storage check.
+pub(super) fn names_folders(warning: Option<&Value>) -> bool {
+    warning.is_some_and(|w| w["readOnlyCount"].as_u64().unwrap_or(0) > 0 || w["rootBlocked"] == true)
+}
 impl Report {
     pub fn has_warning(&self) -> bool { self.read_only_count > 0 || self.root_blocked }
 
@@ -91,12 +95,17 @@ impl Report {
     }
     pub fn detail(&self)->String {
         let roots=self.roots.iter().map(|r|format!("{} {}: {} folders are read-only{}{}",r.role,r.root,r.read_only_count,
-            if r.examples.is_empty(){String::new()}else{format!("; {}",r.examples.iter().map(|e|format!("{} (owner uid/gid {}/{}, mode {})",e["folder"].as_str().unwrap_or(""),e["ownerUid"],e["ownerGid"],e["mode"].as_str().unwrap_or("unknown"))).collect::<Vec<_>>().join("; "))},
+            if r.examples.is_empty(){String::new()}else{format!("; {}",r.examples.iter().map(|e| {
+                let folder=e["folder"].as_str().unwrap_or("");
+                if e["refusedByServer"]==true {format!("{folder} (refused by the server behind this share)")}
+                else {format!("{folder} (owner uid/gid {}/{}, mode {})",e["ownerUid"],e["ownerGid"],e["mode"].as_str().unwrap_or("unknown"))}
+            }).collect::<Vec<_>>().join("; "))},
             if r.unreadable.count==0 {String::new()}else{format!("; {} paths could not be read: {}",r.unreadable.count,r.unreadable.examples.join("; "))})).collect::<Vec<_>>().join(". ");
         let newest = self.newest_folder.as_ref().map(|p| format!(" Newest dated folder: {p}.")).unwrap_or_default();
         format!("{roots}.{newest} {}", self.hint)
     }
 }
+pub(super) const SHARE_HINT: &str = "Check the permissions where the footage is stored: on a NAS, the user name this share signs in with needs write access to the footage folder and everything in it.";
 pub fn hint()->String {format!("Check the host permissions and mount settings for uid/gid {}/{}. A separate output needs read and search access to the source, and write and search access at the destination. Replacement needs write and search access in the footage folders. Check read-only mounts, ACL masks, and the permissions the uploader gives new footage.",unsafe{libc::geteuid()},unsafe{libc::getegid()})}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,6 +117,13 @@ impl FolderAccess {
     }
 
     pub(super) fn check(self, dir: &Path) -> std::io::Result<()> {
+        self.mounted(dir)?;
+        if self == Self::Write && refused(dir) { return Err(std::io::Error::from_raw_os_error(libc::EACCES)); }
+        Ok(())
+    }
+
+    /// As the mount says, which on a share need not be what its server allows.
+    fn mounted(self, dir: &Path) -> std::io::Result<()> {
         let path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
         let access = match self { Self::Read => libc::R_OK, Self::Write => libc::W_OK };
         if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), access | libc::X_OK, libc::AT_EACCESS) } == 0 {
@@ -118,11 +134,85 @@ impl FolderAccess {
     }
 }
 
+/// Folders a share's server refused a write in although the mount allows it, as last tried.
+/// The folder walks and Health write nothing and go by these.
+static REFUSED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+const MAX_REFUSED: usize = 20_000;
+
+fn refused(dir: &Path) -> bool { REFUSED.lock().unwrap().contains(dir) }
+
+/// Whether a server refused a folder this setup writes in.
+fn refused_in(config: &Value) -> bool {
+    let field = if config["outputMode"] == "separate" { "destinationRoot" } else { "sourceRoot" };
+    let Some(root) = config[field].as_str().filter(|s| !s.is_empty()).map(Path::new) else { return false };
+    let parent = existing_parent(root);
+    REFUSED.lock().unwrap().iter().any(|dir| dir.starts_with(root) || *dir == parent)
+}
+
+#[cfg(test)]
+pub(super) fn forget_refused(root: &Path) { REFUSED.lock().unwrap().retain(|dir| !dir.starts_with(root)); }
+
+/// Write access as the server behind a share decides it, not only as its mount shows it.
+pub(super) fn try_write(dir: &Path) -> std::io::Result<()> {
+    FolderAccess::Write.mounted(dir)?;
+    let result = super::replacement_storage::write_trial(dir);
+    let mut refused = REFUSED.lock().unwrap();
+    match &result {
+        Ok(()) => { refused.remove(dir); }
+        Err(error) if denied(error) && refused.len() < MAX_REFUSED => { refused.insert(dir.to_path_buf()); }
+        // (any other error, as from a share that is away, says nothing about access)
+        Err(_) => {}
+    }
+    result
+}
+
+/// Which folders a check asks a share's server about: none, those it refused before (what a
+/// waiting job does every half minute), or some of the others too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ask { Nothing, Refused, Sample }
+
+/// Folders of one parent in a sample; its last one comes on top.
+const SAMPLE: usize = 32;
+
+/// Those of `dirs` that refuse a write: all are tried once one does (or `known` to).
+fn refusing(mut dirs: Vec<PathBuf>, known: bool) -> HashSet<PathBuf> {
+    dirs.sort();
+    dirs.dedup();
+    let (mut sample, mut rest) = (Vec::new(), Vec::new());
+    for siblings in dirs.chunk_by(|a, b| a.parent() == b.parent()) {
+        let step = siblings.len().div_ceil(SAMPLE);
+        for (i, dir) in siblings.iter().enumerate() {
+            if i % step == 0 || i + 1 == siblings.len() { sample.push(dir); } else { rest.push(dir); }
+        }
+    }
+    let mut refusing = refusing_of(&sample);
+    if known || !refusing.is_empty() { refusing.extend(refusing_of(&rest)); }
+    refusing
+}
+
+fn refusing_of(dirs: &[&PathBuf]) -> HashSet<PathBuf> {
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = dirs.chunks(dirs.len().div_ceil(WALK_LISTERS).max(1))
+            .map(|part| scope.spawn(move || part.iter().filter(|dir| try_write(dir).is_err_and(|e| denied(&e))).map(|dir| dir.to_path_buf()).collect::<Vec<_>>())).collect();
+        parts.into_iter().flat_map(|part| part.join().unwrap()).collect()
+    })
+}
+
+/// Asks again about the folders at and below `root` that were refused. Whether one still is.
+fn retry_refused(root: &Path) -> bool {
+    let known: Vec<_> = REFUSED.lock().unwrap().iter().filter(|dir| dir.starts_with(root)).cloned().collect();
+    let still = refusing_of(&known.iter().collect::<Vec<_>>());
+    for dir in known.iter().filter(|dir| !still.contains(*dir) && matches!(dir.try_exists(), Ok(false))) { REFUSED.lock().unwrap().remove(dir); }
+    !still.is_empty()
+}
+
 pub fn writable(dir:&Path)->std::io::Result<()> { FolderAccess::Write.check(dir) }
 pub fn denied(error:&std::io::Error)->bool {matches!(error.raw_os_error(),Some(libc::EACCES|libc::EPERM|libc::EROFS))}
 pub fn folder_detail(dir:&Path)->Value {
     let m=fs::metadata(dir).ok();
-    json!({"folder":dir.to_string_lossy(),"ownerUid":m.as_ref().map(|m|m.uid()),"ownerGid":m.as_ref().map(|m|m.gid()),"mode":m.map(|m|format!("{:04o}",m.mode()&0o7777)),"processUid":unsafe{libc::geteuid()},"processGid":unsafe{libc::getegid()}})
+    let mut detail=json!({"folder":dir.to_string_lossy(),"ownerUid":m.as_ref().map(|m|m.uid()),"ownerGid":m.as_ref().map(|m|m.gid()),"mode":m.map(|m|format!("{:04o}",m.mode()&0o7777)),"processUid":unsafe{libc::geteuid()},"processGid":unsafe{libc::getegid()}});
+    if refused(dir) {detail["refusedByServer"]=json!(true);}
+    detail
 }
 /// Missing copy subfolders need permission on the nearest existing ancestor.
 pub fn existing_parent(dir:&Path)->PathBuf {
@@ -165,12 +255,12 @@ impl RootReport {
 const WALK_LISTERS: usize = 8;
 
 /// What listing one folder found; `walk` notes these in path order.
-struct Visit { dir: PathBuf, issues: Vec<(PathBuf, std::io::Error)>, blocked: bool, leaf: bool }
+struct Visit { dir: PathBuf, issues: Vec<(PathBuf, std::io::Error)>, blocked: bool, leaf: bool, clips: bool }
 
 fn visit(dir: &Path, root: &Path, access: FolderAccess) -> (Visit, Vec<PathBuf>) {
     #[cfg(test)]
     if dir.file_name().is_some_and(|n| n == "panic-while-listing") { panic!("boom") }
-    let mut v = Visit { dir: dir.to_path_buf(), issues: Vec::new(), blocked: false, leaf: dir != root };
+    let mut v = Visit { dir: dir.to_path_buf(), issues: Vec::new(), blocked: false, leaf: dir != root, clips: false };
     match access.check(dir) {
         Err(error) if denied(&error) => v.blocked = true,
         Err(error) => v.issues.push((dir.to_path_buf(), error)),
@@ -186,7 +276,10 @@ fn visit(dir: &Path, root: &Path, access: FolderAccess) -> (Visit, Vec<PathBuf>)
                         v.leaf = false;
                         if !entry.file_name().to_string_lossy().starts_with('.') { children.push(entry.path()); }
                     }
-                    Ok(t) => v.leaf &= t.is_file(),
+                    Ok(t) => {
+                        v.leaf &= t.is_file();
+                        v.clips |= t.is_file() && super::scanner::parse_tesla_filename(&entry.file_name().to_string_lossy()).is_some();
+                    }
                     Err(error) => { v.issues.push((entry.path(), error)); v.leaf = false; }
                 },
                 Err(error) => { v.issues.push((dir.to_path_buf(), error)); v.leaf = false; }
@@ -199,8 +292,8 @@ fn visit(dir: &Path, root: &Path, access: FolderAccess) -> (Visit, Vec<PathBuf>)
 /// Every folder under `dir` (dot folders skipped), listed by up to WALK_LISTERS
 /// threads, then noted in path order: the same folders, counts and problems
 /// as `walk_in_order`. Recurse in a suggested ownership command only for a
-/// known leaf below the root.
-fn walk(dir: &Path, out: &mut RootReport, seen: &mut HashSet<PathBuf>, table: Option<&super::mount_place::Table>, access: FolderAccess, limit: usize) {
+/// known leaf below the root. `sample` also asks the server behind a share (`refusing`).
+fn walk(dir: &Path, out: &mut RootReport, seen: &mut HashSet<PathBuf>, table: Option<&super::mount_place::Table>, access: FolderAccess, limit: usize, sample: Option<bool>) {
     use std::collections::VecDeque;
     use std::sync::Condvar;
     if !seen.insert(dir.to_path_buf()) { return; }
@@ -243,6 +336,10 @@ fn walk(dir: &Path, out: &mut RootReport, seen: &mut HashSet<PathBuf>, table: Op
     *seen = seen_now.into_inner().unwrap();
     let mut visits = visits.into_inner().unwrap();
     visits.sort_by(|a, b| a.dir.cmp(&b.dir));
+    if let Some(known) = sample {
+        let refusing = refusing(visits.iter().filter(|v| v.clips && !v.blocked).map(|v| v.dir.clone()).collect(), known);
+        for v in &mut visits { v.blocked |= refusing.contains(&v.dir); }
+    }
     for v in visits {
         for (path, error) in &v.issues { out.unreadable.note(path, error); }
         if v.blocked { out.note_read_only(&v.dir, table, v.leaf, limit); }
@@ -300,13 +397,14 @@ fn protected_folder(config: &Value, path: &Path, window: Option<&super::keep_rec
 /// A copy destination can be empty, or several of its subdirectories may
 /// still need creating. Match access to the selected *source* clip names and
 /// their actual output parents. Healthy folders need no per-file stat or probe.
-fn selected_folders(config: &Value, roots: &mut [RootReport], mounts: Option<&super::mount_place::Table>) {
+fn selected_folders(config: &Value, roots: &mut [RootReport], mounts: Option<&super::mount_place::Table>, sample: Option<bool>) {
     use std::sync::Mutex;
     let Some(source) = config["sourceRoot"].as_str().map(Path::new) else { return };
     let target = config["destinationRoot"].as_str().filter(|_| config["outputMode"] == "separate").map(Path::new);
     let window = super::keep_recent::Window::from_config(config, super::jobstore::now_ms() as i64);
     // (filled by several folder listers at once)
     let denied_dirs = Mutex::new([HashSet::<PathBuf>::new(), HashSet::new()]);
+    let allowed_dirs = Mutex::new([Vec::<PathBuf>::new(), Vec::new()]);
     let unreadable = Mutex::new(Issues::default());
     let issue = |path: &Path, error: &std::io::Error| {
         if protected_folder(config, path, window.as_ref()) { return; }
@@ -318,22 +416,26 @@ fn selected_folders(config: &Value, roots: &mut [RootReport], mounts: Option<&su
     let denied_at = |path: &Path, access: FolderAccess| access.check(path).is_err_and(|e| denied(&e));
     let result = super::scanner::scan_folders(config, &issue, &|folder| {
         let source_denied = denied_at(folder.dir, FolderAccess::source(config));
-        let dest_denied = target.and_then(|root| {
-            let dest = existing_parent(&root.join(folder.dir.strip_prefix(source).ok()?));
-            denied_at(&dest, FolderAccess::Write).then_some(dest)
-        });
-        if (source_denied || dest_denied.is_some()) && folder.needs_access(target.is_some(), window.as_ref()) {
+        let dest = target.and_then(|root| Some(existing_parent(&root.join(folder.dir.strip_prefix(source).ok()?))));
+        let dest_denied = dest.as_ref().is_some_and(|dest| denied_at(dest, FolderAccess::Write));
+        if (source_denied || dest_denied || sample.is_some()) && folder.needs_access(target.is_some(), window.as_ref()) {
             let mut dirs = denied_dirs.lock().unwrap();
+            let mut allowed = allowed_dirs.lock().unwrap();
             if source_denied { dirs[0].insert(folder.dir.to_owned()); }
-            if let Some(dest) = dest_denied { dirs[1].insert(dest); }
+            else if target.is_none() { allowed[0].push(folder.dir.to_owned()); }
+            if let Some(dest) = dest { if dest_denied { dirs[1].insert(dest); } else { allowed[1].push(dest); } }
         }
     });
+    let mut denied_dirs = denied_dirs.into_inner().unwrap();
+    if let Some(known) = sample {
+        for (dirs, allowed) in denied_dirs.iter_mut().zip(allowed_dirs.into_inner().unwrap()) { dirs.extend(refusing(allowed, known)); }
+    }
     if let Some(root) = roots.first_mut() {
         root.unreadable = unreadable.into_inner().unwrap();
         if let Err(e) = result { root.unreadable.note(source, &std::io::Error::other(e)); }
     }
     let mut remaining = MAX_FOLDERS;
-    for (root, mut dirs) in roots.iter_mut().zip(denied_dirs.into_inner().unwrap()) {
+    for (root, mut dirs) in roots.iter_mut().zip(denied_dirs) {
         let base = PathBuf::from(&root.root);
         let dir = existing_parent(&base);
         let access = if root.read_only_source { FolderAccess::Read } else { FolderAccess::Write };
@@ -354,21 +456,23 @@ fn key(config:&Value, job: bool)->String {
     json!([config["outputMode"], config["sourceRoot"], config["destinationRoot"], config["keepRecent"], config["includedGroups"], manual]).to_string()
 }
 static REPORTS:OnceLock<Mutex<HashMap<String,Report>>>=OnceLock::new();
-pub fn scan(config: &Value) -> Report { inventory(config, false, false) }
-pub(super) fn job_report(config: &Value, probe: bool) -> Report { inventory(config, probe, true) }
+pub fn scan(config: &Value) -> Report { inventory(config, Ask::Nothing, false) }
+pub(super) fn job_report(config: &Value, ask: Ask) -> Report { inventory(config, ask, true) }
 
 pub fn automatic_check(config: &Value) -> Report {
-    if cached(config).is_some_and(|r| r.storage_refusal().is_some()) { assess(config) } else { scan(config) }
+    let again = refused_in(config) || cached(config).is_some_and(|r| r.storage_refusal().is_some());
+    inventory(config, if again { Ask::Refused } else { Ask::Nothing }, false)
 }
 
 /// Setup, start and resume test replacement on this mount configuration.
 /// Periodic permission walks and Health only report the last observed result.
-pub fn assess(config: &Value) -> Report { inventory(config, true, false) }
+pub fn assess(config: &Value) -> Report { inventory(config, Ask::Sample, false) }
 
-fn inventory(config:&Value, probe: bool, job: bool)->Report {
+fn inventory(config:&Value, ask: Ask, job: bool)->Report {
     let mounts = super::mount_place::Table::read();
     let mut r=Report{process_uid:unsafe{libc::geteuid()},process_gid:unsafe{libc::getegid()},hint:hint(),..Default::default()};
     let mut remaining = MAX_FOLDERS;
+    let mut known = false;
     for (field,role) in [("sourceRoot","Source"),("destinationRoot","Copy destination")] {
         let Some(root)=config[field].as_str().filter(|s|!s.is_empty()) else{continue};
         if field=="destinationRoot" && config["outputMode"]=="replace" {continue;}
@@ -377,7 +481,12 @@ fn inventory(config:&Value, probe: bool, job: bool)->Report {
         let dir=if field=="destinationRoot"{existing_parent(Path::new(root))}else{PathBuf::from(root)};
         // The root (or the parent where a future destination must be created)
         // is an admission prerequisite, independent of the examples we retain.
-        r.root_blocked |= access.check(&dir).is_err_and(|e| denied(&e))
+        let ask = if access == FolderAccess::Write { ask } else { Ask::Nothing };
+        if ask != Ask::Nothing { known |= retry_refused(Path::new(root)); }
+        let mut allowed = if ask == Ask::Nothing { access.check(&dir) } else { try_write(&dir) };
+        // (a copy folder that is there can refuse writes and hold folders that do not)
+        if field == "destinationRoot" && dir == Path::new(root) { allowed = access.mounted(&dir); }
+        r.root_blocked |= allowed.is_err_and(|e| denied(&e))
             || (field == "sourceRoot" && fs::read_dir(&dir).is_err_and(|e| denied(&e)));
         if scoped(config) {
             r.roots.push(rr);
@@ -385,30 +494,37 @@ fn inventory(config:&Value, probe: bool, job: bool)->Report {
         }
         if field=="destinationRoot" && dir!=Path::new(root) {
             if let Err(e)=writable(&dir) {if denied(&e){rr.note_read_only(&dir, mounts.as_ref(), false, remaining);}else{rr.unreadable.note(&dir,&e);}}
-        } else {walk(&dir,&mut rr,&mut HashSet::new(),mounts.as_ref(),access,remaining);}
+        } else {walk(&dir,&mut rr,&mut HashSet::new(),mounts.as_ref(),access,remaining,(ask == Ask::Sample).then_some(known));}
         remaining -= rr.folders.len();
         rr.folders.sort_by(|a,b| a["folder"].as_str().cmp(&b["folder"].as_str()));
         r.read_only_count+=rr.read_only_count;r.roots.push(rr);
     }
     if scoped(config) {
         let selection = if job { job_eligibility(config) } else { std::borrow::Cow::Borrowed(config) };
-        selected_folders(&selection, &mut r.roots, mounts.as_ref());
+        selected_folders(&selection, &mut r.roots, mounts.as_ref(), (ask == Ask::Sample).then_some(known));
         r.read_only_count = r.roots.iter().map(|root| root.read_only_count).sum();
     }
     if r.has_warning() {
         let host = fix_host(mounts.as_ref(), &r.roots);
-        if host.platform == "unraid" || r.roots.iter().flat_map(|root| &root.folders).any(|f| f["filesystem"] == "fuse.shfs") {
-            r.hint.push_str(" On Unraid, open Tools > Docker Safe New Perms and check which shares it will change.");
+        let folders: Vec<_> = r.roots.iter().flat_map(|root| &root.folders).collect();
+        let by_server = folders.iter().filter(|f| f["refusedByServer"] == true).count();
+        if by_server > 0 && by_server == folders.len() {
+            r.hint = SHARE_HINT.into();
+        } else {
+            if host.platform == "unraid" || folders.iter().any(|f| f["filesystem"] == "fuse.shfs") {
+                r.hint.push_str(" On Unraid, open Tools > Docker Safe New Perms and check which shares it will change.");
+            }
+            if by_server > 0 { r.hint = format!("{} {SHARE_HINT}", r.hint); }
         }
         r.fix_host = Some(host);
     }
     r.newest_folder = r.roots.iter().flat_map(|root| &root.examples)
         .filter_map(|e| e["folder"].as_str()).filter_map(|p| footage_date_name(p).map(|date| (date, p)))
         .max().map(|(_, path)| path.to_owned());
-    if probe && !r.root_blocked { r.storage = super::replacement_storage::assess(config); }
+    if ask != Ask::Nothing && !r.root_blocked { r.storage = super::replacement_storage::assess(config); }
     let mut cache=REPORTS.get_or_init(Default::default).lock().unwrap();
     let key = key(config, job);
-    if !probe && config["outputMode"] != "separate" {
+    if ask == Ask::Nothing && config["outputMode"] != "separate" {
         r.storage = cache.get(&key).and_then(|last| last.storage.clone());
     }
     if cache.len()>=128 && !cache.contains_key(&key){cache.clear();}
@@ -421,7 +537,7 @@ pub(super) fn recheck_storage(config: &Value) -> Option<Report> {
     let key = key(config, true);
     let previous = REPORTS.get_or_init(Default::default).lock().unwrap().get(&key).cloned();
     if storage.is_none() && previous.as_ref().is_none_or(|r| r.storage.is_none()) { return None; }
-    let mut report = previous.unwrap_or_else(|| job_report(config, false));
+    let mut report = previous.unwrap_or_else(|| job_report(config, Ask::Nothing));
     report.storage = storage;
     REPORTS.get_or_init(Default::default).lock().unwrap().insert(key, report.clone());
     Some(report)
@@ -429,9 +545,10 @@ pub(super) fn recheck_storage(config: &Value) -> Option<Report> {
 
 /// Only permission errors become a folder wait. A vanished file or a network
 /// error still goes through the existing source and publication recovery paths.
-fn check_dir(dir: &Path, access: FolderAccess) -> SResult<()> {
+fn check_dir(dir: &Path, access: FolderAccess, ask: bool) -> SResult<()> {
     let parent = existing_parent(dir);
-    if let Err(error) = access.check(&parent) {
+    let result = if ask && access == FolderAccess::Write { try_write(&parent) } else { access.check(&parent) };
+    if let Err(error) = result {
         if denied(&error) {
             return Err(Fail { code: Some("FOLDER_NOT_WRITABLE".into()), retryable: true,
                 detail: Some(format!("{}: {error}", folder_detail(&parent))), ..Default::default() });
@@ -454,7 +571,12 @@ fn check_targets(config: &Value, item: &Value, mut check: impl FnMut(&Path, Fold
 }
 
 pub fn check_item(config: &Value, item: &Value) -> SResult<()> {
-    check_targets(config, item, check_dir)
+    check_targets(config, item, |dir, access| check_dir(dir, access, false))
+}
+
+/// `check_item` before a clip is converted: also asks the server behind a share.
+pub fn try_item(config: &Value, item: &Value) -> SResult<()> {
+    check_targets(config, item, |dir, access| check_dir(dir, access, true))
 }
 
 /// Cache only within one admission decision. The worker and the publisher
@@ -467,7 +589,7 @@ impl FolderChecks {
         check_targets(config, item, |dir, access| {
             let key = (dir.to_owned(), access);
             if let Some(result) = self.0.get(&key) { return result.clone(); }
-            let result = check_dir(dir, access);
+            let result = check_dir(dir, access, true);
             self.0.insert(key, result.clone());
             result
         }).is_ok()
@@ -508,12 +630,180 @@ mod tests {
         let new = |r: &Path| RootReport { root: r.to_string_lossy().into(), role: "Source".into(), ..Default::default() };
         let (mut par, mut seq) = (new(root), new(root));
         let table = super::super::mount_place::Table::read();
-        walk(root, &mut par, &mut HashSet::new(), table.as_ref(), access, limit);
+        walk(root, &mut par, &mut HashSet::new(), table.as_ref(), access, limit, None);
         walk_in_order(root, &mut seq, &mut HashSet::new(), table.as_ref(), access, limit);
         (par, seq)
     }
     fn sorted(v: &[Value]) -> Vec<String> { let mut v: Vec<String> = v.iter().map(|f| f.to_string()).collect(); v.sort(); v }
     fn sorted_issues(i: &Issues) -> Vec<String> { let mut v = i.examples.clone(); v.sort(); v }
+
+    /// Four events in Sentry, two in Saved, each with a clip.
+    fn share_with_clips(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let events = |group: &str, days: std::ops::RangeInclusive<u32>| days.map(|day| {
+            let dir = root.join(group).join(format!("2026-12-{day:02}_10-00-00"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("2026-12-{day:02}_10-00-00-front.mp4")), b"clip").unwrap();
+            dir
+        }).collect();
+        (events("SentryClips", 1..=4), events("SavedClips", 1..=2))
+    }
+    fn replace_config(root: &Path) -> Value {
+        json!({"sourceRoot":root, "destinationRoot":null, "outputMode":"replace", "includedGroups":["SavedClips","SentryClips"],
+            "groupOrder":["SavedClips","SentryClips","RecentClips"]})
+    }
+    fn clip_in(dir: &Path) -> Value {
+        json!({"kind":"video", "sourcePath":dir.join(format!("{}-front.mp4", dir.file_name().unwrap().to_str().unwrap()))})
+    }
+    fn names(dirs: &[&PathBuf]) -> BTreeSet<PathBuf> { dirs.iter().map(|d| d.to_path_buf()).collect() }
+
+    #[test]
+    fn folders_a_share_refuses_behind_its_mount_are_found_before_a_start() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let root = temp.path().join("TeslaCam");
+        let (sentry, saved) = share_with_clips(&root);
+        let share = crate::converter::testutil::RefusingShare::new(&root);
+        let mut guided = replace_config(&root);
+        guided["keepRecent"] = json!({"days":7, "zone":"America/New_York"});
+        for config in [replace_config(&root), guided] {
+            share.refuse(&[]);
+            share.tried();
+            let fine = assess(&config);
+            assert!(!fine.has_warning() && !fine.root_blocked, "{fine:?}");
+            assert!(fine.storage_refusal().is_none(), "{:?}", fine.storage);
+            assert_eq!(share.tried().into_iter().collect::<BTreeSet<_>>(), names(&[&root, &sentry[0], &sentry[1], &sentry[2], &sentry[3], &saved[0], &saved[1]]));
+
+            share.refuse(&[&sentry[1], &sentry[3]]);
+            let report = assess(&config);
+            assert_eq!((report.read_only_count, report.root_blocked), (2, false), "{report:?}");
+            let folders: Vec<_> = report.roots[0].folders.iter().map(|f| (f["folder"].as_str().unwrap(), f["refusedByServer"] == true)).collect();
+            assert_eq!(folders, [(sentry[1].to_str().unwrap(), true), (sentry[3].to_str().unwrap(), true)]);
+            assert_eq!(report.hint, SHARE_HINT);
+            assert!(report.detail().contains("refused by the server behind this share") && !report.detail().contains("uid/gid"), "{}", report.detail());
+            share.tried();
+            assert_eq!(scan(&config).read_only_count, 2, "a look that writes nothing goes by the last answer");
+            assert!(share.tried().is_empty());
+            assert!(check_item(&config, &clip_in(&sentry[3])).unwrap_err().is("FOLDER_NOT_WRITABLE"));
+            assert!(try_item(&config, &clip_in(&sentry[1])).unwrap_err().is("FOLDER_NOT_WRITABLE"));
+            assert!(try_item(&config, &clip_in(&sentry[2])).is_ok());
+            share.tried();
+            assert_eq!(job_report(&config, Ask::Refused).read_only_count, 2);
+            assert_eq!(share.tried().into_iter().collect::<BTreeSet<_>>(), names(&[&root, &sentry[1], &sentry[3]]), "a waiting job leaves the healthy folders alone");
+
+            share.refuse(&[&sentry[1]]);
+            assert_eq!(assess(&config).read_only_count, 1, "a repaired folder is found by the next check");
+            share.refuse(&[]);
+            assert!(try_item(&config, &clip_in(&sentry[1])).is_ok());
+            assert_eq!(scan(&config).read_only_count, 0);
+        }
+        for dir in sentry.iter().chain(&saved).chain([&root]) {
+            assert!(fs::read_dir(dir).unwrap().all(|e| !e.unwrap().file_name().as_encoded_bytes().starts_with(b".")), "{dir:?}");
+        }
+    }
+
+    #[test]
+    fn a_large_share_is_tried_here_and_there_until_a_folder_refuses() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let root = temp.path().join("SentryClips");
+        let dirs: Vec<_> = (0..200).map(|i| root.join(format!("event-{i:03}"))).collect();
+        for dir in &dirs { fs::create_dir_all(dir).unwrap(); }
+        let share = crate::converter::testutil::RefusingShare::new(&root);
+        assert!(refusing(dirs.clone(), false).is_empty());
+        let tried = share.tried();
+        assert!(tried.len() <= SAMPLE + 1 && tried.contains(&dirs[0]) && tried.contains(&dirs[199]), "{tried:?}");
+        let week: HashSet<_> = dirs[90..100].iter().cloned().collect();
+        share.refuse(&week.iter().map(|d| d.as_path()).collect::<Vec<_>>());
+        assert_eq!(refusing(dirs.clone(), false), week, "a refused week in the middle is found whole");
+        share.tried();
+        assert!(retry_refused(&root));
+        assert_eq!(share.tried().into_iter().collect::<HashSet<_>>(), week, "a waiting job leaves the healthy folders alone");
+        fs::remove_dir(&dirs[90]).unwrap();
+        share.refuse(&[]);
+        assert!(!retry_refused(&root) && !dirs.iter().any(|dir| refused(dir)));
+    }
+
+    #[test]
+    fn a_copy_folder_that_refuses_writes_can_hold_folders_that_do_not() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let root = temp.path().join("TeslaCam");
+        let (sentry, _) = share_with_clips(&root);
+        let copies = temp.path().join("copies");
+        fs::create_dir_all(copies.join("SentryClips")).unwrap();
+        let share = crate::converter::testutil::RefusingShare::new(&copies);
+        share.refuse(&[&copies]);
+        let mut config = replace_config(&root);
+        config["outputMode"] = json!("separate");
+        config["destinationRoot"] = json!(copies);
+        let item = |dir: &Path, group: &str| {
+            let mut item = clip_in(dir);
+            item["relativePath"] = json!(format!("{group}/{}", item["sourcePath"].as_str().unwrap().split(&format!("{group}/")).last().unwrap()));
+            item
+        };
+        assert!(try_item(&config, &item(&sentry[0], "SentryClips")).is_ok());
+        let saved = root.join("SavedClips/2026-12-01_10-00-00");
+        assert!(try_item(&config, &item(&saved, "SavedClips")).unwrap_err().is("FOLDER_NOT_WRITABLE"), "a missing one is made in it");
+        let start = |config: &Value| (assess(config).root_blocked, discovery_access(config, |_| false).unwrap());
+        assert_eq!(start(&config), (false, Some(true)), "which holds up only the clips that need it");
+        fs::remove_dir(copies.join("SentryClips")).unwrap();
+        assert!(assess(&config).has_warning());
+        assert_eq!(start(&config), (false, Some(false)), "and here every one does");
+    }
+
+    #[test]
+    fn a_share_that_refuses_its_main_folder_blocks_a_start_with_the_permission_to_check() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let nas = temp.path().join("nas");
+        let root = nas.join("TeslaCam");
+        share_with_clips(&root);
+        let share = crate::converter::testutil::RefusingShare::new(&nas);
+        share.refuse(&[&root]);
+        let report = assess(&replace_config(&root));
+        assert!(report.root_blocked && report.storage.is_none(), "{report:?}");
+        assert!(report.refusal().detail.unwrap().ends_with(SHARE_HINT));
+        assert!(automatic_check(&replace_config(&root)).root_blocked);
+        share.refuse(&[]);
+        assert!(!automatic_check(&replace_config(&root)).root_blocked, "an automatic check asks a refusing server again");
+        share.tried();
+        automatic_check(&replace_config(&root));
+        assert!(share.tried().is_empty(), "and leaves one alone that refused nothing");
+
+        let mut copies = replace_config(&root);
+        copies["outputMode"] = json!("separate");
+        copies["destinationRoot"] = json!(nas.join("copies"));
+        share.refuse(&[&root, &nas]);
+        assert!(assess(&replace_config(&root)).root_blocked && !refused_in(&copies), "a refused source does not matter to copies elsewhere");
+        assert!(assess(&copies).root_blocked && refused_in(&copies), "a missing copy folder needs its parent");
+        assert!(refused_in(&replace_config(&root)), "what another setup was refused is still known");
+        fs::create_dir(nas.join("copies")).unwrap();
+        assert!(!refused_in(&copies));
+    }
+
+    #[test]
+    fn a_write_trial_leaves_the_folder_as_it_was_and_asks_only_shares() {
+        use super::super::{owned, replacement_storage::write_trial};
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let dir = temp.path().join("event");
+        fs::create_dir_all(&dir).unwrap();
+        let share = crate::converter::testutil::RefusingShare::new(&dir);
+        let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::open(&dir).unwrap().set_times(fs::FileTimes::new().set_modified(date)).unwrap();
+        write_trial(&dir).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(fs::metadata(&dir).unwrap().modified().unwrap(), date);
+        share.refuse(&[&dir]);
+        assert!(denied(&write_trial(&dir).unwrap_err()));
+        drop(share);
+        let _serial = owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        *owned::TEST_HOOK.write().unwrap() = Some(std::sync::Arc::new(|event: &str, _: &Path, _: &Path| {
+            if event == "write-trial-remove" { Err(std::io::Error::from_raw_os_error(libc::EACCES)) } else { Ok(()) }
+        }));
+        let local = write_trial(&dir);
+        let share = super::super::mount_place::TestShare::new(&dir);
+        let kept = [write_trial(&dir), write_trial(&dir)];
+        *owned::TEST_HOOK.write().unwrap() = None;
+        drop(share);
+        assert!(local.is_ok() && kept.iter().all(|r| denied(r.as_ref().unwrap_err())), "{local:?} {kept:?}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "an account that may not delete leaves one empty file, not one per trial");
+    }
 
     #[test]
     fn parallel_permission_walk_matches_the_walk_in_order() {
@@ -570,7 +860,7 @@ mod tests {
         std::thread::spawn(move || {
             let r = std::panic::catch_unwind(|| {
                 let mut out = RootReport { root: root.to_string_lossy().into(), ..Default::default() };
-                walk(&root, &mut out, &mut HashSet::new(), None, FolderAccess::Write, 500);
+                walk(&root, &mut out, &mut HashSet::new(), None, FolderAccess::Write, 500, None);
             });
             let _ = tx.send(r.is_err());
         });
@@ -599,7 +889,7 @@ mod tests {
         assert_eq!(denied.roots[1].folders[0]["folder"], json!(parent));
         fs::remove_file(src.join(old).join("event.json")).unwrap();
         assert_eq!(scan(&config).read_only_count, 0);
-        assert_eq!(job_report(&config, false).read_only_count, 1, "Expert also copies the young sidecar");
+        assert_eq!(job_report(&config, Ask::Nothing).read_only_count, 1, "Expert also copies the young sidecar");
         assert_eq!(cached(&config).unwrap().read_only_count, 0, "manual inventory cannot replace a guided report");
         fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
     }

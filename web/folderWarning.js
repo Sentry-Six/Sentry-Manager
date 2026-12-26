@@ -83,11 +83,11 @@ export function folderFix(report) {
         steps.add('Give the app user permission to read and enter the source folders on the machine that stores the footage.');
         continue;
       }
-      if (['nfs','nfs4','cifs','smb3','smbfs'].includes(fs)) {
+      if (entry.refusedByServer || ['nfs','nfs4','cifs','smb3','smbfs'].includes(fs)) {
         network = true;
-        steps.add(fs.startsWith('nfs')
+        steps.add(fs?.startsWith('nfs')
           ? 'On the NAS, allow the user mapped by the NFS share to write. With root squashing, even Docker’s root user cannot change ownership.'
-          : 'On the NAS, give the SMB share account write access. Docker’s root user cannot override the share permissions.');
+          : 'The app has no write access here. Check the permissions on the NAS: the user name this share signs in with needs write access to the footage folder and everything in it.');
         continue;
       }
       steps.add(platformTips[host?.platform] || 'Give the app write access in the folder permissions on the machine that stores the clips.');
@@ -142,7 +142,7 @@ export function folderControls(host, esc, openSheet) {
     const fix = folderFix(report);
     const pills = groups.map(g => `<span>${esc(g.name)} <b>${g.items.length}</b></span>`).join('');
     const list = groups.map(g => `<section><h4>${esc(g.name)}</h4><ul>${g.items.map(e =>
-      `<li><details><summary>${esc(e.label)}</summary><small>${esc([e.role, e.relative].filter(Boolean).join(' · '))}<br>Owner ${esc(e.ownerUid ?? '?')}:${esc(e.ownerGid ?? '?')} · Mode ${esc(e.mode || '?')} · App ${esc(report.processUid ?? '?')}:${esc(report.processGid ?? '?')}</small></details></li>`).join('')}</ul></section>`).join('');
+      `<li><details><summary>${esc(e.label)}</summary><small>${esc([e.role, e.relative].filter(Boolean).join(' · '))}<br>${e.refusedByServer ? 'Writing is refused here by the NAS or computer that holds the footage' : `Owner ${esc(e.ownerUid ?? '?')}:${esc(e.ownerGid ?? '?')} · Mode ${esc(e.mode || '?')} · App ${esc(report.processUid ?? '?')}:${esc(report.processGid ?? '?')}`}</small></details></li>`).join('')}</ul></section>`).join('');
     const partial = shown < count ? `<p>Showing ${shown} of ${count} folders. Check again to refresh the list.</p>` : '';
     const inventory = `${partial}<div class="folder-list" tabindex="0" role="region" aria-label="Folders by footage group">${list}</div>`;
     const fixBody = fix.steps.map(s => '<p>' + esc(s) + '</p>').join('') +
