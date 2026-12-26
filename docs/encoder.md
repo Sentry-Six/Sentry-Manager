@@ -40,6 +40,8 @@ with *Load these*, which fills the form only when you click it. When a
 vehicle gets a new footage folder, its settings go with it, unless the new
 folder already has its own. Settings of a folder no vehicle uses show below
 the vehicles, with *Remove*.
+*Save for* your vehicle, next to *Start conversion*, saves the settings on
+the Encoder page for it, and the page opens with them the next time.
 
 - **Telemetry is always kept.** Tesla stores speed, GPS, gear, Autopilot and
   more in every video frame. The converter copies that into the H.265 or AV1

@@ -259,6 +259,8 @@ const converterEnglish = Object.freeze({
     laneCpuHint: "Uses the server's CPU cores; slower than a GPU",
     startBusy: "A conversion is running. Start this one when it finishes, or turn on Automatic conversion for this vehicle.",
     startBusyFor: "A conversion is running ({vehicle}). Start this one when it finishes, or turn on Automatic conversion for this vehicle.",
+    saveForVehicle: "Save for {name}",
+    savedForVehicle: "Encoding settings saved for {name}.",
     laneCantEncode: "Can't encode {codec}",
     lanesTotal: "{count} at once in total. Each GPU takes its next clip when it is free, so a faster one converts more of them.",
     lanesNone: "Nothing is set to convert: turn on a GPU or the CPU.",
@@ -319,6 +321,8 @@ const converterEnglish = Object.freeze({
 // page is in English there). tools/studioLanguage.test.js checks that none is missing.
 const esConverter = {
     autoDetail: "Cada origen tiene los suyos: sus clips nuevos se convierten según el horario de abajo con los ajustes de arriba, guardados para este origen al activar esto. Cambiar el horario los deja como están; desactívelo y actívelo para usar otros ajustes. Los demás orígenes conservan los suyos, activados o no.",
+    saveForVehicle: "Guardar para {name}",
+    savedForVehicle: "Ajustes de conversión guardados para {name}.",
     errorSourceReadOnly: "Este servidor solo puede leer esta carpeta, así que sus originales no se pueden reemplazar. Dé al servidor permiso de escritura o elija una carpeta aparte.",
     failedSourceReadOnly: "Este servidor no puede escribir en la carpeta del clip, así que su original no se pudo reemplazar y quedó como estaba. Dé al servidor permiso de escritura en la carpeta y use Retry failed, o convierta a una carpeta aparte.",
     whyEncode: "la conversión falló", whyNoEncoder: "no se encontró ningún codificador que funcione", whyCheck: "el archivo nuevo no pasó la comprobación", whyTelemetry: "los datos de conducción no se pudieron traspasar",
@@ -338,6 +342,8 @@ const esNotifications = {
 };
 const frConverter = {
     autoDetail: "Chaque source a les siens : ses nouveaux clips sont convertis selon le planning ci-dessous avec les réglages ci-dessus, enregistrés pour cette source quand vous activez cette option. Changer le planning les laisse tels quels ; désactivez puis réactivez pour utiliser d'autres réglages. Les autres sources gardent les leurs, activées ou non.",
+    saveForVehicle: "Enregistrer pour {name}",
+    savedForVehicle: "Réglages de conversion enregistrés pour {name}.",
     errorSourceReadOnly: "Ce serveur ne peut que lire ce dossier, ses originaux ne peuvent donc pas être remplacés. Donnez au serveur l'accès en écriture ou choisissez un dossier séparé.",
     failedSourceReadOnly: "Ce serveur ne peut pas écrire dans le dossier du clip : son original n'a pas pu être remplacé et a été gardé tel quel. Donnez au serveur l'accès en écriture au dossier, puis utilisez Retry failed, ou convertissez vers un dossier séparé.",
     whyEncode: "la conversion a échoué", whyNoEncoder: "aucun encodeur qui fonctionne n'a été trouvé", whyCheck: "le nouveau fichier n'a pas passé la vérification", whyTelemetry: "les données de conduite n'ont pas pu être reprises",
@@ -357,6 +363,8 @@ const frNotifications = {
 };
 const deConverter = {
     autoDetail: "Jede Quelle hat ihre eigenen: Neue Clips werden nach dem Zeitplan unten mit den Einstellungen oben konvertiert, die beim Einschalten für diese Quelle gespeichert werden. Ein geänderter Zeitplan lässt sie unverändert; für andere Einstellungen aus- und wieder einschalten. Andere Quellen behalten ihre, ob ein oder aus.",
+    saveForVehicle: "Für {name} speichern",
+    savedForVehicle: "Konvertierungseinstellungen für {name} gespeichert.",
     errorSourceReadOnly: "Dieser Server kann diesen Ordner nur lesen, daher können die Originale nicht ersetzt werden. Geben Sie dem Server Schreibzugriff oder wählen Sie einen separaten Ordner.",
     failedSourceReadOnly: "Dieser Server kann nicht in den Ordner des Clips schreiben, daher konnte das Original nicht ersetzt werden und blieb unverändert. Geben Sie dem Server Schreibzugriff auf den Ordner und nutzen Sie dann Retry failed, oder konvertieren Sie in einen separaten Ordner.",
     whyEncode: "die Konvertierung ist fehlgeschlagen", whyNoEncoder: "kein funktionierender Encoder gefunden", whyCheck: "die neue Datei hat die Prüfung nicht bestanden", whyTelemetry: "die Fahrdaten konnten nicht übernommen werden",
@@ -376,6 +384,8 @@ const deNotifications = {
 };
 const zhConverter = {
     autoDetail: "每个来源各有自己的设置：新片段会按下面的时间表，用上面的设置转换；这些设置在您打开此项时为该来源保存。更改时间表不会改变它们；要使用其他设置，请关闭后再打开。其他来源无论开关都保留各自的设置。",
+    saveForVehicle: "为 {name} 保存",
+    savedForVehicle: "已为 {name} 保存转换设置。",
     errorSourceReadOnly: "此服务器只能读取该文件夹，因此无法替换原始文件。请给服务器写入权限，或选择单独的文件夹。",
     failedSourceReadOnly: "此服务器无法写入该片段的文件夹，因此原始文件未能替换，保持原样。请给服务器该文件夹的写入权限，然后使用 Retry failed，或转换到单独的文件夹。",
     whyEncode: "转换失败", whyNoEncoder: "没有找到可用的编码器", whyCheck: "新文件没有通过检查", whyTelemetry: "行车数据无法转移到新文件",
@@ -395,6 +405,8 @@ const zhNotifications = {
 };
 const jaConverter = {
     autoDetail: "ソースごとに設定があります。新しいクリップは、下のスケジュールに従い、上の設定で変換されます。設定はこれをオンにしたときにこのソース用に保存されます。スケジュールを変えても設定はそのままです。別の設定を使うには、一度オフにしてからオンにしてください。ほかのソースは、オンでもオフでもそれぞれの設定のままです。",
+    saveForVehicle: "{name} 用に保存",
+    savedForVehicle: "{name} の変換設定を保存しました。",
     errorSourceReadOnly: "このサーバーはこのフォルダーを読み取ることしかできないため、元のファイルを置き換えられません。サーバーに書き込み権限を与えるか、別のフォルダーを選んでください。",
     failedSourceReadOnly: "このサーバーはクリップのフォルダーに書き込めないため、元のファイルを置き換えられず、そのまま残しました。フォルダーへの書き込み権限をサーバーに与えてから Retry failed を使うか、別のフォルダーに変換してください。",
     whyEncode: "変換に失敗しました", whyNoEncoder: "使えるエンコーダーが見つかりませんでした", whyCheck: "新しいファイルが検査に通りませんでした", whyTelemetry: "走行データを引き継げませんでした",
@@ -414,6 +426,8 @@ const jaNotifications = {
 };
 const koConverter = {
     autoDetail: "소스마다 설정이 따로 있습니다. 새 클립은 아래 일정에 따라 위 설정으로 변환되며, 설정은 이 항목을 켤 때 이 소스용으로 저장됩니다. 일정을 바꿔도 설정은 그대로입니다. 다른 설정을 쓰려면 껐다가 다시 켜세요. 다른 소스는 켜져 있든 꺼져 있든 각자의 설정을 유지합니다.",
+    saveForVehicle: "{name}용으로 저장",
+    savedForVehicle: "{name}의 변환 설정을 저장했습니다.",
     errorSourceReadOnly: "이 서버는 이 폴더를 읽기만 할 수 있어 원본을 바꿀 수 없습니다. 서버에 쓰기 권한을 주거나 별도의 폴더를 선택하세요.",
     failedSourceReadOnly: "이 서버는 클립의 폴더에 쓸 수 없어 원본을 바꾸지 못하고 그대로 두었습니다. 서버에 폴더 쓰기 권한을 준 다음 Retry failed를 사용하거나 별도의 폴더로 변환하세요.",
     whyEncode: "변환에 실패했습니다", whyNoEncoder: "작동하는 인코더를 찾지 못했습니다", whyCheck: "새 파일이 검사를 통과하지 못했습니다", whyTelemetry: "주행 데이터를 옮기지 못했습니다",
@@ -433,6 +447,8 @@ const koNotifications = {
 };
 const ptConverter = {
     autoDetail: "Cada origem tem as suas: os clipes novos são convertidos no horário abaixo com as configurações acima, salvas para esta origem quando você ativa esta opção. Mudar o horário as deixa como estão; desative e ative de novo para usar outras configurações. As outras origens mantêm as delas, ativadas ou não.",
+    saveForVehicle: "Salvar para {name}",
+    savedForVehicle: "Configurações de conversão salvas para {name}.",
     errorSourceReadOnly: "Este servidor só pode ler esta pasta, então os originais não podem ser substituídos. Dê ao servidor acesso de gravação ou escolha uma pasta separada.",
     failedSourceReadOnly: "Este servidor não consegue gravar na pasta do clipe, então o original não pôde ser substituído e ficou como estava. Dê ao servidor acesso de gravação à pasta e use Retry failed, ou converta para uma pasta separada.",
     whyEncode: "a conversão falhou", whyNoEncoder: "nenhum codificador que funcione foi encontrado", whyCheck: "o novo arquivo não passou na verificação", whyTelemetry: "os dados de direção não puderam ser transferidos",
@@ -452,6 +468,8 @@ const ptNotifications = {
 };
 const ruConverter = {
     autoDetail: "У каждого источника свои настройки: новые клипы преобразуются по расписанию ниже с настройками выше, которые сохраняются для этого источника при включении. Изменение расписания их не меняет; чтобы применить другие настройки, выключите и снова включите. Остальные источники сохраняют свои, включены они или нет.",
+    saveForVehicle: "Сохранить для {name}",
+    savedForVehicle: "Настройки преобразования для {name} сохранены.",
     errorSourceReadOnly: "Этот сервер может только читать эту папку, поэтому оригиналы нельзя заменить. Дайте серверу право записи или выберите отдельную папку.",
     failedSourceReadOnly: "Этот сервер не может записывать в папку клипа, поэтому оригинал не удалось заменить, и он остался как был. Дайте серверу право записи в папку и нажмите Retry failed или преобразуйте в отдельную папку.",
     whyEncode: "преобразование не удалось", whyNoEncoder: "не найден работающий кодировщик", whyCheck: "новый файл не прошёл проверку", whyTelemetry: "данные поездки не удалось перенести",
@@ -471,6 +489,8 @@ const ruNotifications = {
 };
 const itConverter = {
     autoDetail: "Ogni sorgente ha le sue: i nuovi clip vengono convertiti secondo la pianificazione qui sotto con le impostazioni qui sopra, salvate per questa sorgente quando attivi l'opzione. Cambiare la pianificazione le lascia come sono; disattiva e riattiva per usare altre impostazioni. Le altre sorgenti mantengono le loro, attive o no.",
+    saveForVehicle: "Salva per {name}",
+    savedForVehicle: "Impostazioni di conversione salvate per {name}.",
     errorSourceReadOnly: "Questo server può solo leggere questa cartella, quindi gli originali non possono essere sostituiti. Dai al server l'accesso in scrittura o scegli una cartella separata.",
     failedSourceReadOnly: "Questo server non può scrivere nella cartella del clip, quindi l'originale non è stato sostituito ed è rimasto com'era. Dai al server l'accesso in scrittura alla cartella, poi usa Retry failed, oppure converti in una cartella separata.",
     whyEncode: "la conversione non è riuscita", whyNoEncoder: "nessun codificatore funzionante trovato", whyCheck: "il nuovo file non ha superato il controllo", whyTelemetry: "non è stato possibile trasferire i dati di guida",
@@ -490,6 +510,8 @@ const itNotifications = {
 };
 const nlConverter = {
     autoDetail: "Elke bron heeft eigen instellingen: nieuwe clips worden volgens het schema hieronder geconverteerd met de instellingen hierboven, die voor deze bron worden opgeslagen als u dit aanzet. Een ander schema laat ze zoals ze zijn; zet dit uit en weer aan om andere instellingen te gebruiken. Andere bronnen houden die van zichzelf, aan of uit.",
+    saveForVehicle: "Opslaan voor {name}",
+    savedForVehicle: "Conversie-instellingen voor {name} opgeslagen.",
     errorSourceReadOnly: "Deze server kan deze map alleen lezen, dus de originelen kunnen niet worden vervangen. Geef de server schrijftoegang of kies een aparte map.",
     failedSourceReadOnly: "Deze server kan niet naar de map van de clip schrijven, dus het origineel kon niet worden vervangen en is gebleven zoals het was. Geef de server schrijftoegang tot de map en gebruik dan Retry failed, of converteer naar een aparte map.",
     whyEncode: "het converteren is mislukt", whyNoEncoder: "er is geen werkende encoder gevonden", whyCheck: "het nieuwe bestand kwam niet door de controle", whyTelemetry: "de rijgegevens konden niet worden overgenomen",
@@ -509,6 +531,8 @@ const nlNotifications = {
 };
 const plConverter = {
     autoDetail: "Każde źródło ma własne ustawienia: nowe klipy są konwertowane według harmonogramu poniżej z ustawieniami powyżej, zapisanymi dla tego źródła przy włączeniu tej opcji. Zmiana harmonogramu ich nie zmienia; aby użyć innych ustawień, wyłącz i włącz ponownie. Pozostałe źródła zachowują swoje, włączone lub nie.",
+    saveForVehicle: "Zapisz dla {name}",
+    savedForVehicle: "Zapisano ustawienia konwersji dla {name}.",
     errorSourceReadOnly: "Ten serwer może tylko odczytywać ten folder, więc nie można zastąpić oryginałów. Nadaj serwerowi prawo zapisu lub wybierz osobny folder.",
     failedSourceReadOnly: "Ten serwer nie może zapisywać w folderze klipu, więc oryginału nie udało się zastąpić i pozostał bez zmian. Nadaj serwerowi prawo zapisu w folderze i użyj Retry failed albo konwertuj do osobnego folderu.",
     whyEncode: "konwersja nie powiodła się", whyNoEncoder: "nie znaleziono działającego kodera", whyCheck: "nowy plik nie przeszedł kontroli", whyTelemetry: "nie udało się przenieść danych z jazdy",
@@ -528,6 +552,8 @@ const plNotifications = {
 };
 const trConverter = {
     autoDetail: "Her kaynağın kendi ayarları vardır: yeni klipler aşağıdaki programa göre, yukarıdaki ayarlarla dönüştürülür; ayarlar bunu açtığınızda bu kaynak için kaydedilir. Programı değiştirmek onları olduğu gibi bırakır; başka ayarlar kullanmak için kapatıp yeniden açın. Diğer kaynaklar açık ya da kapalı, kendi ayarlarını korur.",
+    saveForVehicle: "{name} için kaydet",
+    savedForVehicle: "{name} için dönüştürme ayarları kaydedildi.",
     errorSourceReadOnly: "Bu sunucu bu klasörü yalnızca okuyabiliyor, bu yüzden orijinaller değiştirilemez. Sunucuya yazma izni verin veya ayrı bir klasör seçin.",
     failedSourceReadOnly: "Bu sunucu klibin klasörüne yazamıyor, bu yüzden orijinali değiştirilemedi ve olduğu gibi kaldı. Sunucuya klasöre yazma izni verip Retry failed kullanın veya ayrı bir klasöre dönüştürün.",
     whyEncode: "dönüştürme başarısız oldu", whyNoEncoder: "çalışan bir kodlayıcı bulunamadı", whyCheck: "yeni dosya kontrolden geçemedi", whyTelemetry: "sürüş verileri aktarılamadı",

@@ -609,6 +609,7 @@ function collectElements(root) {
         replacementConfirmationRow: byId('converterReplacementConfirmationRow'),
         estimate: byId('converterEstimate'),
         startButton: byId('converterStart'),
+        saveVehicleButton: byId('converterSaveVehicle'),
         pauseButton: byId('converterPause'),
         resumeButton: byId('converterResume'),
         cancelButton: byId('converterCancel'),
@@ -1337,6 +1338,10 @@ function createFootageConverterController(options = {}) {
         });
     }
 
+    // settings loaded before the devices were known: their rows are filled then, and sent till then
+    let lanesToCome = null;
+    let devicesAsked = false;
+
     // Asked at start, without holding up the page: with two or more GPUs the
     // rows replace the single number. Asked again (`again`) when the page is
     // shown, as a node paired, renamed or removed meanwhile changes the rows;
@@ -1386,7 +1391,8 @@ function createFootageConverterController(options = {}) {
         }
         renderLanes();
         // (again: the running job's rows, not the remembered ones)
-        if (snapshot?.config) syncLanes(snapshot.config, { force: again && jobActive() });
+        const loaded = jobActive() ? null : lanesToCome;
+        if (loaded || snapshot?.config) syncLanes(loaded || snapshot.config, { force: again && jobActive() });
         return undefined;
     }
 
@@ -1689,6 +1695,7 @@ function createFootageConverterController(options = {}) {
         // Only Start waits for a running job: the setup stays open for the
         // next one (another vehicle, or its automatic conversion)
         setDisabled(elements.startButton, active);
+        renderSaveVehicle();
         renderStartBusy(active);
         // Parallel conversions stays open during a run: changing it applies
         // to the running job (see liveConcurrency)
@@ -2482,10 +2489,13 @@ function createFootageConverterController(options = {}) {
         if (profileId === 'custom' && customBitrateKbps() === null) throw apiError('BITRATE_INVALID');
         // { concurrency } as always, or with several GPUs { concurrency, lanes }
         const parallel = rowsShown() ? lanesConfig() : { concurrency: selectedConcurrency() };
+        const codec = selected(elements.codecOptions, 'converterCodec', 'h265');
+        if (!rowsShown() && lanesToCome?.lanes && profileId !== 'smallest' && lanesToCome.codec === codec
+            && lanesToCome.concurrency === parallel.concurrency) parallel.lanes = lanesToCome.lanes;
         return {
             sourceRoot,
             destinationRoot: outputMode === 'replace' ? null : destinationRoot,
-            codec: selected(elements.codecOptions, 'converterCodec', 'h265'),
+            codec,
             profileId,
             ...profileSettings(profileId),
             ...keepOffTargetSetting(profileId),
@@ -2565,6 +2575,28 @@ function createFootageConverterController(options = {}) {
         }
     }
 
+    function renderSaveVehicle() {
+        const button = elements.saveVehicleButton;
+        if (!button) return;
+        const vehicle = api.saveConverterVehicle && globalThis.sentrySourceLabel?.(currentSource());
+        button.hidden = !vehicle;
+        button.title = message('saveForVehicle', 'Save for {name}', { name: vehicle || '' });
+        setText(button, button.title);
+    }
+
+    // The form's settings, kept for the vehicle: the Encoder opens with them, and its automatic conversion uses them.
+    async function saveForVehicle() {
+        const name = globalThis.sentrySourceLabel?.(currentSource()) || currentSource();
+        try {
+            unwrap(await api.saveConverterVehicle(configFromControls()));
+            notify(message('savedForVehicle', 'Encoding settings saved for {name}.', { name }), { type: 'success' });
+            globalThis.dispatchEvent?.(new CustomEvent('sentry:converter-saved'));
+            await refreshAuto();
+        } catch (error) {
+            notify(describeError(error), { type: 'error' });
+        }
+    }
+
     async function command(method, { confirmMessage } = {}) {
         if (!snapshot?.id || typeof api[method] !== 'function') return;
         if (confirmMessage && !confirmAction(confirmMessage)) return;
@@ -2622,7 +2654,8 @@ function createFootageConverterController(options = {}) {
             const config = event?.detail?.config;
             if (!config || typeof config !== 'object') return;
             syncConfig(config);
-            syncLanes(config, { force: true });
+            if (devicesAsked) syncLanes(config, { force: true });
+            else lanesToCome = config;
             renderGroupOrder();
             updateVerifyOptions();
             render();
@@ -2711,6 +2744,7 @@ function createFootageConverterController(options = {}) {
             if (benchmarkRunning) void Promise.resolve(api.cancelConverterBenchmark?.()).catch(() => {});
         });
         elements.startButton?.addEventListener('click', start);
+        elements.saveVehicleButton?.addEventListener('click', saveForVehicle);
         elements.pauseButton?.addEventListener('click', () => command('pauseConverter'));
         elements.resumeButton?.addEventListener('click', () => command('resumeConverter'));
         elements.cancelButton?.addEventListener('click', () => { void cancelJob(); });
@@ -2736,7 +2770,7 @@ function createFootageConverterController(options = {}) {
         elements.autoCheckNow?.addEventListener?.('click', () => checkAutoNow());
         // another vehicle chosen: its own automatic setting
         // (also when the vehicles' names arrive: the Start note names the running one)
-        for (const type of ['input', 'change']) elements.sourcePath?.addEventListener?.(type, () => { renderAuto(); renderStartBusy(ACTIVE_STATES.has(snapshot?.state)); });
+        for (const type of ['input', 'change']) elements.sourcePath?.addEventListener?.(type, () => { renderAuto(); renderSaveVehicle(); renderStartBusy(ACTIVE_STATES.has(snapshot?.state)); });
     }
 
     async function initialize() {
@@ -2745,7 +2779,7 @@ function createFootageConverterController(options = {}) {
         bind();
         // not awaited: the page is drawn as usual and switches to one row per
         // GPU when (and if) the answer says there are several
-        void loadDevices().catch(() => {});
+        void loadDevices().catch(() => {}).then(() => { devicesAsked = true; lanesToCome = null; });
         Promise.resolve(options.pauseWords).then((words) => {
             pauseWords = words || null;
             renderPausedLine();
