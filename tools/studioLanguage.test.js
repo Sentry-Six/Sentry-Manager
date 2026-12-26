@@ -49,7 +49,7 @@ const codeWords = vm.runInNewContext(page.match(/const CODE_WORDS = (\[\n[\s\S]*
 
 test('the newer messages are there in every language, with the same places to fill in', () => {
   const groups = {
-    converter: ['autoDetail', 'errorSourceReadOnly', 'failedSourceReadOnly', ...codeWords.map(([key]) => key)],
+    converter: ['autoDetail', 'saveForVehicle', 'savedForVehicle', 'errorSourceReadOnly', 'failedSourceReadOnly', ...codeWords.map(([key]) => key)],
     clipBrowser: ['deleteConfirmDay', 'deleteFinalConfirmDay'],
     notifications: ['someNotRead', 'shareAway', 'connectionLost', 'signedOut', 'manyFailed', 'cameraDamaged']
   };
