@@ -1176,8 +1176,8 @@ impl Auto {
     /// not known now. `job`: its snapshot or summary. why: "owner", "window" (the hours),
     /// "off-peak", "devices" (none available), "vehicle" (another vehicle has them), "benchmark",
     /// "resume-failed" (with its code; tried again), "interrupted" (a save: needs Resume),
-    /// "recovering" (an interruption being put right), "share" (away), "auto-off" (its vehicle's
-    /// automatic conversion is), "unknown" (the record of the pauses was damaged).
+    /// "recovering" (an interruption being put right), "share" (away), "folders" (no write access),
+    /// "auto-off" (its vehicle's automatic conversion is), "unknown" (the record of the pauses was damaged).
     pub fn pause_reason(&self, job: &Value) -> Option<Value> {
         let (id, state) = (job["id"].as_str()?, job["state"].as_str()?);
         if state != "paused" && state != "paused_network" {
@@ -1193,6 +1193,7 @@ impl Auto {
         let flag = |k: &str| entry.is_some_and(|e| e[k] == true);
         let enabled = s.settings["enabled"] == true;
         let failed = s.resume_errors.get(id);
+        let folders = !job["permissionBlock"].is_null();
         // what keeps one that goes on by itself from it
         let waits = || {
             if !in_hours && (enabled || !automatic) {
@@ -1214,13 +1215,15 @@ impl Auto {
         } else if s.status["heldManual"].as_array().is_some_and(|a| a.iter().any(|x| x == id)) {
             waits()
         } else if !automatic {
-            Some("owner")
+            Some(if folders { "folders" } else { "owner" })
         } else if flag("pausedForDevices") {
             waits().or(Some(if has(&s.devices_taken) { "vehicle" } else { "devices" }))
         } else if entry.is_none() {
             None
         } else if !enabled || (Self::config_for(&s, root).is_none() && !flag("pausedForWindow")) {
             Some("auto-off")
+        } else if folders {
+            Some("folders")
         } else {
             waits()
         };
@@ -1370,7 +1373,7 @@ impl Auto {
             self.job_moved(&job);
             {
                 let mut s = self.lock();
-                s.seen.insert(id.clone(), json!({ "id": job["id"], "state": job["state"], "updatedAt": job["updatedAt"], "recovery": job["recovery"], "config": { "autoConvert": true, "sourceRoot": root } }));
+                s.seen.insert(id.clone(), json!({ "id": job["id"], "state": job["state"], "updatedAt": job["updatedAt"], "recovery": job["recovery"], "permissionBlock": (!job["permissionBlock"].is_null()).then_some(true), "config": { "autoConvert": true, "sourceRoot": root } }));
                 // (it runs: whatever paused it before is over)
                 if job["state"] != "paused" && s.unsure.contains(&id) {
                     s.unsure.retain(|x| *x != id);

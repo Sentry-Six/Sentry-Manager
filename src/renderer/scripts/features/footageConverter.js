@@ -335,6 +335,9 @@ function codeWords(code, message = (_key, fallback) => fallback) {
     return hit ? message(hit[0], hit[1]) : null;
 }
 
+// refusals the server explains itself: which folder, and what to check
+const FOLDER_ERRORS = new Set(['FOLDERS_NOT_WRITABLE', 'REPLACEMENT_STORAGE_UNSAFE']);
+
 // replacing originals in a folder this server cannot write to
 const SOURCE_READ_ONLY_WORDS = ['errorSourceReadOnly', 'This folder is read-only for this server, so its originals can\'t be replaced. Give the server write access to it, or choose a separate folder.'];
 
@@ -2529,12 +2532,16 @@ function createFootageConverterController(options = {}) {
             });
         }
         if (error?.code === 'LANES_TOO_MANY') return message(...labels.LANES_TOO_MANY, { max: MAX_CONCURRENCY });
+        if (FOLDER_ERRORS.has(error?.code) && error.message !== error.code) return error.message;
         if (error?.code === 'NETWORK_ERROR') return message('errorNetwork', "Couldn't reach Sentry Manager. If the browser warned about this site's certificate, reload the page and continue past it, or install the certificate authority from Settings › Security & HTTPS.");
         if (error?.code === 'HTTP_ERROR') return message('errorHttp', 'Sentry Manager answered {status}. Try again; if it keeps happening, look in Health › Logs.', { status: error.status || '?' });
         return labels[error?.code]
             ? message(...labels[error.code])
             : message('errorActionFailed', 'Converter action failed: {code}', { code: words(error?.code || 'OPERATION_FAILED') });
     }
+
+    // (the server's sentence takes longer to read than a notice usually stays)
+    const tell = (error) => notify(describeError(error), FOLDER_ERRORS.has(error?.code) ? { type: 'error', timeoutMs: 15000, dismissible: true } : { type: 'error' });
 
     async function start() {
         pendingStartEvents = new Map();
@@ -2561,7 +2568,7 @@ function createFootageConverterController(options = {}) {
             if (buffered?.progress) applySnapshot(buffered.progress.snapshot, buffered.progress.revision);
         } catch (error) {
             pendingStartEvents = null;
-            notify(describeError(error), { type: 'error' });
+            tell(error);
         }
     }
 
@@ -2572,7 +2579,7 @@ function createFootageConverterController(options = {}) {
             const next = unwrap(await api[method](snapshot.id));
             if (next) applySnapshot(next, next.revision);
         } catch (error) {
-            notify(describeError(error), { type: 'error' });
+            tell(error);
         }
     }
 

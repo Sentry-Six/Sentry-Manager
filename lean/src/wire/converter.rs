@@ -598,6 +598,7 @@ fn paused_words(why: &str, code: Option<&str>) -> String {
         "interrupted" => "It was stopped while a clip was being saved. Press Resume in the Encoder tab.".into(),
         "recovering" => "It was interrupted and has not been put right yet. Press Resume in the Encoder tab.".into(),
         "share" => "The vehicle's share does not answer. Check that it is on and connected; the conversion then goes on by itself.".into(),
+        "folders" => "The app has no write access to some footage folders. Health names them and what to check; the conversion then goes on by itself.".into(),
         "auto-off" => "Automatic conversion is off for this vehicle. Press Resume in the Encoder tab to finish this one, or Cancel to end it.".into(),
         _ => "Why is not known: the saved record of its pause was damaged. Press Resume in the Encoder tab, or Cancel to end it.".into(),
     }

@@ -800,6 +800,22 @@ test('fix guidance follows the observed host and share and quotes only named fol
     assert.match(fix('linux',fs).steps.join(' '), /NAS/);
     assert.equal(fix('linux',fs).command, '');
   }
+  assert.match(fix('linux','cifs').steps.join(' '), /no write access.*Check the permissions on the NAS/);
+});
+
+test('a folder refused by the NAS says so instead of the owner its mount shows', () => {
+  const report = refusedByServer => ({processUid:1000, processGid:1000, readOnlyCount:1, fixHost:{platform:'linux',docker:true}, roots:[{root:'/cam', role:'Source',
+    folders:[{folder:'/cam/SentryClips/2026-12-01_18-20-12', ownerUid:1000, ownerGid:1000, mode:'0770', filesystem:'cifs', refusedByServer}]}]});
+  const shown = refusedByServer => {
+    const host = {replaceChildren() {}, querySelector() { return null; }};
+    model.folderControls(host, String).update(model.folderNotice(null, {folderAccess:report(refusedByServer)}));
+    return host.innerHTML;
+  };
+  assert.match(shown(true), /Writing is refused here by the NAS/);
+  assert.equal(model.folderFix(report(true)).command, '');
+  assert.equal(model.folderFix({...report(true), roots:[{root:'/cam', folders:[{folder:'/cam/one', mode:'0755', filesystem:'fuse.sshfs', refusedByServer:true}]}]}).command, '');
+  assert.doesNotMatch(shown(true), /Owner|Mode/);
+  assert.match(shown(undefined), /Owner 1000:1000 · Mode 0770/);
 });
 
 test('many folders share one command per action and prevention notes come after it', () => {
