@@ -1524,6 +1524,31 @@ impl Service {
         mine.iter().all(|d| !taken.contains(d))
     }
 
+    /// Start and both retries hold the command lock from this check through launch.
+    /// A paused job can requeue its own temporary failures without conflicting with itself.
+    fn check_job_conflicts(&self, config: &Value, retry_id: Option<&str>) -> SResult<()> {
+        let mut active = Vec::new();
+        for s in self.0.o.store.summaries().map_err(Fail::from)? {
+            if JobState::parse(s["state"].as_str().unwrap_or("")).is_active() {
+                active.push((*s).clone());
+            }
+        }
+        for rt in self.0.jobs.lock().unwrap().values() {
+            let m = rt.manifest();
+            if m.state().is_active() {
+                active.retain(|s| s["id"] != m.id());
+                active.push(json!({ "id": m.id(), "state": m.state(), "config": m.config() }));
+            }
+        }
+        if let Some(id) = retry_id {
+            active.retain(|s| s["id"] != id);
+        }
+        if !active.is_empty() && !Self::may_run_alongside(config, &active) {
+            return Err(service_error("JOB_ACTIVE"));
+        }
+        Ok(())
+    }
+
     /// start(config): the new job's id
     pub fn start(&self, config: &Value) -> SResult<String> {
         self.start_part(config, None)
@@ -1539,22 +1564,7 @@ impl Service {
             if self.0.shutting_down.load(Ordering::SeqCst) {
                 return Err(service_error("SERVICE_SHUTDOWN"));
             }
-            let mut active: Vec<(String, Value)> = Vec::new();
-            for s in self.0.o.store.summaries().map_err(Fail::from)? {
-                if JobState::parse(s["state"].as_str().unwrap_or("")).is_active() {
-                    active.push((s["id"].as_str().unwrap_or("").to_string(), (*s).clone()));
-                }
-            }
-            for rt in self.0.jobs.lock().unwrap().values() {
-                let m = rt.manifest();
-                if m.state().is_active() {
-                    active.retain(|(id, _)| id != m.id());
-                    active.push((m.id().to_string(), json!({ "state": m.state(), "config": m.config() })));
-                }
-            }
-            if !active.is_empty() && !Self::may_run_alongside(config, &active.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>()) {
-                return Err(service_error("JOB_ACTIVE"));
-            }
+            self.check_job_conflicts(config, None)?;
             let parts = self.folder_parts(config, folder_run)?;
             let folders = self.start_folder_report(config, &parts)?;
             if let Some(id) = self.resume_folder_part(config, &parts, &folders)? { return Ok(id); }
@@ -1982,6 +1992,7 @@ impl Service {
             }
             let selected:Vec<String>=m.items.iter().filter(|i|temporary_retry(&i.value())).map(|i|i.id().to_string()).collect();
             if selected.is_empty() {return Err(service_error("NO_FAILED_ITEMS"));}
+            self.check_job_conflicts(m.config(), Some(id))?;
             let rt=self.live_runtime(id)?;
             self.recheck_run_storage(&rt, m.config())?;
             let selected_ids:std::collections::HashSet<String>=selected.iter().cloned().collect();
@@ -2034,6 +2045,7 @@ impl Service {
             if !m.items.iter().any(retry) {
                 return Err(service_error("NO_FAILED_ITEMS"));
             }
+            self.check_job_conflicts(m.config(), Some(id))?;
             let rt = self.live_runtime(id)?;
             self.recheck_run_storage(&rt, m.config())?;
             for item in m.items.iter().filter(|i| retry(i)) {

@@ -13,6 +13,8 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 ### Fixed
 
 - The Encoder now lists files with an invalid MP4 start under “Kept as recorded” and explains why it left them unchanged.
+- The Encoder no longer lets you retry an older conversion while another job is using the same footage folder.
+- When a trusted helper PC sends back several clips, the server now limits how many it checks at once to reduce CPU and memory use.
 
 ## Build 53: The Viewer's hour buttons follow your clock
 

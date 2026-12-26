@@ -153,6 +153,46 @@ fn a_node_lane_encodes_there_its_pictures_are_checked_here_and_the_clip_is_saved
     assert!(r.compared.lock().unwrap().is_empty());
 }
 
+#[test]
+fn a_trusted_nodes_queue_does_not_multiply_full_verifications() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let node = Arc::new(FakeNode::default());
+    node.trusted.store(true, Ordering::SeqCst);
+    let gate = Arc::new(Mutex::new(()));
+    let wait = gate.clone();
+    let (started, calls) = mpsc::channel();
+    let h = Harness::new(HarnessOptions {
+        clips: 8, devices: vec![node_device(1)], nodes: Some(Arc::new(node.clone())),
+        verify_ok: true, on_verify: Some(Arc::new(move |request| {
+            started.send(request.verify_mode).unwrap();
+            let _wait = wait.lock().unwrap();
+        })),
+        ..Default::default()
+    });
+    // Hold every verification while the node returns all eight clips. Its one slot
+    // allows three checks here (one plus two extra), even when pictures are trusted.
+    let blocked = gate.lock().unwrap();
+    let id = h.service().start(&h.config(json!({
+        "lanes": [{"device": NODE, "concurrency": 1}], "verifyMode": "full"
+    }))).unwrap();
+    assert!(until(|| node.sent.lock().unwrap().len() == 8));
+    let mut modes = Vec::new();
+    while modes.len() < 8 {
+        let timeout = if modes.len() < 3 { Duration::from_secs(10) } else { Duration::from_millis(500) };
+        let Ok(mode) = calls.recv_timeout(timeout) else { break };
+        modes.push(mode);
+    }
+    let at_once = modes.len();
+    drop(blocked);
+    let job = h.finish_job(&id);
+    modes.extend(calls.try_iter());
+    assert_eq!(at_once, 3);
+    assert_eq!(modes, vec!["full"; 8]);
+    assert_eq!(states(&job), vec!["completed:converted"; 8]);
+}
+
 /// "Use N at once" pressed after a job ended: Retry failed goes on with the new number.
 #[test]
 fn a_retry_uses_the_number_the_owner_set_since_the_job_ended() {

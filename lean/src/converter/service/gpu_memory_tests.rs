@@ -205,6 +205,40 @@ fn failed_retry_survives_previous_worker_cleanup() {
     check_terminal_retry(Service::retry_failed);
 }
 
+fn check_retry_while_folder_in_use(retry: fn(&Service, &str) -> SResult<Value>) {
+    let h = Harness::new(gpu_options(1));
+    let mut config = gpu_config(&h, 1);
+    config["autoConvert"] = json!(true);
+    fs::write(h.ctl.join("stderr"), "CUDA_ERROR_OUT_OF_MEMORY\n").unwrap();
+    let old = h.service().start(&config).unwrap();
+    let failed = h.finish_job(&old);
+    assert_eq!(failed["items"][0]["failure"]["retryable"], true, "{failed}");
+
+    // Different devices would allow both automatic jobs if the folders were separate.
+    fs::remove_file(h.ctl.join("stderr")).unwrap();
+    fs::write(h.ctl.join("hold"), "").unwrap();
+    config["lanes"] = json!([{"device":"cpu", "concurrency":1}]);
+    let current = h.service().start(&config).unwrap();
+    assert!(until(|| h.held().len() == 1));
+    let result = retry(h.service(), &old);
+    assert_eq!(result.err().and_then(|e| e.code).as_deref(), Some("JOB_ACTIVE"));
+    assert_eq!(h.service().get(&old).unwrap(), failed, "a refused retry leaves the failed clip alone");
+
+    assert_eq!(h.finish_job(&current)["items"][0]["state"], "completed");
+    retry(h.service(), &old).unwrap();
+    assert_eq!(h.finish_job(&old)["state"], "completed");
+}
+
+#[test]
+fn failed_retry_checks_for_another_job_using_the_folder() {
+    check_retry_while_folder_in_use(Service::retry_failed);
+}
+
+#[test]
+fn temporary_retry_checks_for_another_job_using_the_folder() {
+    check_retry_while_folder_in_use(Service::retry_temporary);
+}
+
 #[test]
 fn gpu_memory_waiting_retry_prevents_new_normal_encodes_until_it_runs_alone() {
     let mut options = gpu_options(12); options.hold = true;

@@ -1705,7 +1705,6 @@ impl Service {
         }
         let mut used_cpu_fallback = !selected.hardware;
         let mut node_losses = 0u32;
-        let mut check: Option<CheckSlot> = None;
         let zero_copy = super::super::lead_in::hold_frames(Some(&timeline.lead_in)) == 0 && drop_frames.is_empty();
         let tiers = self.encode_decode_tiers(&selected, zero_copy);
         let InitialPlan { mut selected, mut bitrate, mut quality, smallest, keep_order, hold_frames, decode: mut tiers, codec, profile_id, cpu_only, no_target, target_bytes, duration_us } =
@@ -1891,14 +1890,14 @@ impl Service {
             Self::compose_into(rt, &id, &adopted_own);
             timing.mark("metadata");
             self.item_patch(rt, &id, vec![], vec![("state", JobState::Verifying.into()), ("activeItemId", json!(id))])?;
+            // A trusted node skips the picture comparison, but its clips still use this
+            // server's verifier. Keep the clips sent ahead from all decoding here at once.
+            let check = if selected.remote { Some(self.take_check_slot(rt, lane)?) } else { None };
             // Encoded on another server: its pictures must match the original's
             // before anything else is checked or saved (unless the node is trusted)
             let node_id = selected.device.as_ref().map(|d| d.id.clone()).unwrap_or_default();
             let trusted = selected.remote && self.0.o.remote_nodes.as_ref().is_some_and(|n| n.trusted(&node_id));
             if selected.remote && !trusted {
-                if check.is_none() {
-                    check = Some(self.take_check_slot(rt, lane)?);
-                }
                 timing.mark("checkWait");
                 let same = match &self.0.o.compare_picture {
                     Some(f) => f(source, &adopted.path, &signal, Some(inspected.duration_seconds)),
@@ -1924,7 +1923,7 @@ impl Service {
                         return Err(service_error("NODE_PICTURE_MISMATCH"));
                     }
                     from_node = true;
-                    drop(check.take());
+                    drop(check);
                     selected = self.local_encoder(&codec, cpu_only)?;
                     tiers = self.encode_decode_tiers(&selected, zero_copy);
                     used_cpu_fallback = !selected.hardware;
@@ -1952,7 +1951,7 @@ impl Service {
                 on_decode_accel_fallback: Some(Arc::new(move || me.note_verify_fallback(&verified_key))),
             });
             timing.mark("verify");
-            drop(check.take());
+            drop(check);
             let details = verdict.details.clone();
             if verdict.ok && details.get("larger") == Some(&json!(true)) {
                 super::super::say::info_each("kept-larger", format!("[CONVERTER] Kept although larger (option on): {:?} {} bytes larger than the original", item.s("relativePath"), details["largerBytes"]));

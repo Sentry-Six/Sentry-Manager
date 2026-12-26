@@ -54,6 +54,7 @@ pub fn gpu_of(args: &[String]) -> Option<String> {
 }
 
 pub type Works = Arc<dyn Fn(&str, &[String]) -> Option<bool> + Send + Sync>;
+pub type OnVerify = Arc<dyn Fn(&VerifyRequest) + Send + Sync>;
 
 /// desktopWorks: QSV on the Arc and (H.265 only) on the UHD 770, also the
 /// default GPU without device arguments; NVENC on the T400. No VA-API.
@@ -127,6 +128,7 @@ pub struct FakeTools {
     pub planner: Arc<Planner<Arc<FakeProbe>>>,
     pub ffmpeg: String,
     pub verify_ok: bool,
+    pub on_verify: Option<OnVerify>,
     /// the snapshot registry a passing verdict records its snapshot in
     pub registry: OnceLock<Arc<crate::converter::snapshot::Registry>>,
     pub verified: Mutex<Vec<String>>,
@@ -147,6 +149,7 @@ impl Tools for FakeTools {
         Ok(())
     }
     fn verify(&self, _r: &VerifyRequest) -> Verdict {
+        if let Some(f) = &self.on_verify { f(_r); }
         self.verified.lock().unwrap().push(_r.candidate.to_string());
         let fail = Verdict { ok: false, reason: Some("decode-failed"), retryable: false, source_bytes: None, output_bytes: None, details: json!({}), publication_artifact: None };
         if !self.verify_ok || fs::read(_r.candidate).map_or(true, |b| b.is_empty() || b == b"bad") {
@@ -228,6 +231,7 @@ pub struct HarnessOptions {
     pub hold: bool,
     pub default_device: Option<Option<String>>,
     pub verify_ok: bool,
+    pub on_verify: Option<OnVerify>,
     pub nodes: Option<Arc<dyn super::lanes::NodeLanes>>,
     pub compare: Option<Arc<dyn Fn(&str, &str, &Arc<AtomicBool>, Option<f64>) -> Value + Send + Sync>>,
     pub hold_discovered: Option<Arc<dyn Fn(&Value, &Value) -> bool + Send + Sync>>,
@@ -245,7 +249,7 @@ pub struct HarnessOptions {
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { gpu_memory: None, clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, away: Default::default(), free_space: None, clip_limit: None }
+        HarnessOptions { gpu_memory: None, clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, on_verify: None, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, away: Default::default(), free_space: None, clip_limit: None }
     }
 }
 
@@ -277,7 +281,7 @@ impl Harness {
         }
         let probe = Arc::new(FakeProbe { works: o.works.clone(), calls: AtomicUsize::new(0), advertised: None });
         let planner = Arc::new(Planner::new(probe.clone(), "linux", "ffmpeg"));
-        let tools = Arc::new(FakeTools { planner: planner.clone(), ffmpeg: ffmpeg.to_string_lossy().to_string(), verify_ok: o.verify_ok, registry: OnceLock::new(), verified: Mutex::new(vec![]), timeline: o.timeline.clone() });
+        let tools = Arc::new(FakeTools { planner: planner.clone(), ffmpeg: ffmpeg.to_string_lossy().to_string(), verify_ok: o.verify_ok, on_verify: o.on_verify, registry: OnceLock::new(), verified: Mutex::new(vec![]), timeline: o.timeline.clone() });
         let tools2 = tools.clone();
         let devices = o.devices.clone();
         let resolved = Arc::new(Mutex::new(vec![]));
