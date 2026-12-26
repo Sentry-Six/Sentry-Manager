@@ -21,6 +21,7 @@ pub mod http;
 pub mod log;
 pub mod routes;
 pub mod server;
+pub mod sha256;
 pub mod state;
 pub mod supervised;
 pub mod tls;

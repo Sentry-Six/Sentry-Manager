@@ -27,6 +27,7 @@ libc = "0.2"
 bytes = "1"
 unicode-normalization = "0.1"
 sha2 = "0.10"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 indexmap = { version = "2", features = ["serde"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 fancy-regex = "0.13"

@@ -5,7 +5,7 @@
 use super::jobstore::states::ReplacementPhase;
 use super::snapshot::Artifact;
 use super::tesla_sei::hex;
-use sha2::{Digest, Sha256};
+use crate::core::sha256::Sha256;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;

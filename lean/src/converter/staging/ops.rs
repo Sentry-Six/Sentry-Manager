@@ -809,7 +809,8 @@ impl Tx {
             let Some(cst) = lstat_or_none(&candidate)?.filter(|c| is_regular(c) && single_link(c) && c.size() == artifact.size) else {
                 return Err(txe("PUBLICATION_ARTIFACT_CHANGED"));
             };
-            let trust_mtime = self.replacement_mount(&dirname(source)) != ReplacementFs::NeedsCheck;
+            let mount = self.replacement_mount(&dirname(source));
+            let trust_mtime = mount != ReplacementFs::NeedsCheck;
             let mut quick = quick_expected(&arts["replacementCandidate"], p.candidate_mtime_ns.as_deref(), Some(&cst));
             if !trust_mtime || quick.is_none() && (p.candidate_mtime_ns.is_some() || !matches_identity(arts.get("replacementCandidate"), &cst)) {
                 // changed since prepare read it back: read in full again before the original is touched
@@ -866,7 +867,9 @@ impl Tx {
             persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::CandidatePromoted).artifact(Some(artifact)).pending(&pend))?;
             // the clip now at the original's name is read in full before the original goes
             // (as a separate-folder publication and recovery always do)
-            self.validate_readable(source, artifact, op.verify_readable, "FINAL_VALIDATION_FAILED")?;
+            let on_disk = quick.as_ref().filter(|_| mount == ReplacementFs::Local);
+            self.read_exact_file(source, Some(artifact.size), Some(&artifact.sha256), "FINAL_VALIDATION_FAILED", None, on_disk)?;
+            if op.verify_readable.is_some_and(|v| !v(Path::new(source))) { return Err(txe("FINAL_VALIDATION_FAILED")); }
             persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::FinalValidated).artifact(Some(artifact)))?;
             let ef = if source_removed { arts.get("replacementCandidate").cloned() } else { None };
             if let Err(e) = self.remove_replacement_backup(backup, arts.get("replacementBackup"), source, artifact, ef.as_ref(), quick.as_ref().and_then(|q| q.mtime_ns.as_deref()), backup_mtime.as_deref()) {
