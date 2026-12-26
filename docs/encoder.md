@@ -25,12 +25,24 @@ could go unnoticed.**
 Use Full if you want to check every frame, especially on a new encoder.
 A separate folder lets you keep the originals.
 
-Retry and restart use the checks saved with the job. Older Replace jobs
-still use Full. Older separate-copy jobs keep their previous setting.
-Changing just the schedule leaves the checks alone. Saving through an
-older interface can raise the checks to Full for all groups. Finish active
-jobs before going back to an older server. It may be unable to resume a job
-with per-folder checks.
+**When a change takes effect.** Each time an automatic job starts checking
+a clip, it uses the stricter of the job's original choice for that folder
+and the vehicle's current saved choice for it. This also applies when Retry
+or a restart causes a clip to be checked again. A check already underway
+keeps its result. If you switch to Full after a Quick check starts, the
+Encoder can still save that copy or replace the original using the Quick
+result. Switching to Quick cannot lower a job's original Full setting.
+
+Manual jobs keep their own choices, including on Retry and after a restart.
+Older Replace jobs still use Full. Older separate copies keep their previous
+check unless you raise it for automatic conversion. Saving through an older
+interface can raise the checks to Full for all groups.
+
+**Let running Encoder jobs finish before going back to an older build.**
+Older builds can reject jobs and automatic settings with per-folder checks.
+They can also retry a folder using an earlier Quick setting before checking
+your new settings. Check the folder choices before restarting automatic
+conversion on an older build.
 
 **Automatic conversion is per vehicle.** Pick a vehicle at the top of the
 Encoder, choose its settings, and tick *Convert this source's new clips
@@ -40,11 +52,11 @@ alone. Vehicles you leave unticked are never converted by themselves. The
 list under the checkbox shows which vehicles convert automatically and with
 what. The schedule, the time window and off-peak are shared: each check goes
 through the automatic vehicles one after another, one conversion at a time,
-and a vehicle whose share is down doesn't hold up the others. Settings are
-changed while nothing is converting (the vehicle picker is locked during a
-conversion). Cancelling an automatic conversion leaves the clips that are there now
-as they are. Clips that arrive later still convert by themselves, and *Check now*
-or saving the vehicle's settings converts the rest too.
+and a vehicle whose share is down doesn't hold up the others. The vehicle
+picker is locked during a conversion. Cancelling an automatic conversion
+leaves existing clips as they are. Clips that arrive later still convert by
+themselves, and *Check now* or saving the vehicle's settings converts the
+rest too.
 
 **Encoding per vehicle** (Encoder → *Encoding per vehicle*; in the example
 interfaces, its own page next to the Encoder) shows one card per vehicle with

@@ -466,7 +466,7 @@ fn network_share_worker_retries_a_busy_clip_once_then_leaves_it_for_the_next_run
     struct Reset;
     impl Drop for Reset { fn drop(&mut self) { *owned::TEST_HOOK.write().unwrap() = None; } }
     let _reset = Reset;
-    for (locked_attempts, retry_same_job) in [(1, false), (2, false), (2, true)] {
+    for (locked_attempts, retry_same_job, automatic) in [(1, false, false), (2, false, false), (2, true, false), (2, true, true)] {
         let base = make_base("network-share-busy", 1);
         let _share = super::super::mount_place::TestShare::new(&base);
         let source = output_of(&base, "replace", &clip_name(0));
@@ -482,10 +482,14 @@ fn network_share_worker_retries_a_busy_clip_once_then_leaves_it_for_the_next_run
             }
             Ok(())
         }));
-        let converter = open(&base, fixtures().ffmpeg.to_str().unwrap(), "ffprobe", None);
+        let converter = open(&base, &recording_ffmpeg(&base), "ffprobe", None);
         let mut config = config(&base, "replace", "direct", 1);
         if retry_same_job {
             config["verifyByGroup"] = json!({"SentryClips":"quick","SavedClips":"full"});
+        }
+        if automatic {
+            converter.auto.configure(&scheduled(&config)).unwrap();
+            config["autoConvert"] = json!(true);
         }
         let id = converter.service.start(&config).unwrap();
         let job = converter.service.when_idle(&id).unwrap();
@@ -496,6 +500,13 @@ fn network_share_worker_retries_a_busy_clip_once_then_leaves_it_for_the_next_run
             assert_eq!(job["items"][0]["failure"]["retryable"], true);
             assert_eq!(sha(&source), before);
             assert!(leftovers(&base).is_empty());
+            if automatic {
+                assert_eq!(full_decodes(&base), 0);
+                let mut stricter = config.clone();
+                stricter.as_object_mut().unwrap().shift_remove("autoConvert");
+                stricter["verifyByGroup"]["SentryClips"] = json!("full");
+                converter.auto.configure(&scheduled(&stricter)).unwrap();
+            }
             let next = if retry_same_job {
                 converter.service.retry_temporary(&id).unwrap();
                 id.clone()
@@ -505,7 +516,7 @@ fn network_share_worker_retries_a_busy_clip_once_then_leaves_it_for_the_next_run
             if retry_same_job {
                 assert_eq!(retried["config"]["verifyByGroup"], config["verifyByGroup"]);
                 assert_eq!(retried["config"]["verifyMode"], "full");
-                assert_eq!(full_decodes(&base), 0, "the retry still used Quick");
+                assert_eq!(full_decodes(&base), usize::from(automatic), "only the automatic retry was raised to Full");
             }
         } else {
             assert_eq!(job["items"][0]["state"], "completed");
@@ -730,7 +741,7 @@ fn crash_child_entry() {
     } else {
         "ffmpeg".into()
     };
-    let ffprobe = if point == "verify" || point == "verify-groups" { wrapper(&base, "ffprobe", "case \"$*\" in *sentry-six-verification-*) kill -9 $PPID; exit 1;; esac") } else { "ffprobe".into() };
+    let ffprobe = if matches!(point.as_str(), "verify" | "verify-groups" | "verify-auto") { wrapper(&base, "ffprobe", "case \"$*\" in *sentry-six-verification-*) kill -9 $PPID; exit 1;; esac") } else { "ffprobe".into() };
     let no_links = std::env::var("LEAN_CRASH_NOLINKS").is_ok_and(|v| v == "1");
     let p2 = point.clone();
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -776,6 +787,11 @@ fn crash_child_entry() {
         cfg["verifyByGroup"] = json!({"SentryClips":"quick","RecentClips":"full","OtherClips":"quick"});
         cfg["includedGroups"].as_array_mut().unwrap().push(json!("OtherClips"));
     }
+    if point == "verify-auto" {
+        cfg["verifyByGroup"] = json!({"SentryClips":"quick"});
+        c.auto.configure(&scheduled(&cfg)).unwrap();
+        cfg["autoConvert"] = json!(true);
+    }
     let id = c.service.start(&cfg).unwrap();
     if point == "lowered" {
         // several encoding at once, then fewer at once (one), then the stop
@@ -804,11 +820,33 @@ fn crash(base: &Path, point: &str, mode: &str, network: &str, concurrency: usize
         .unwrap()
 }
 
+// The parity test truncates its own argument log between runs. Never share
+// that log when counting verification decodes in a parallel test.
+fn recording_ffmpeg(base: &Path) -> String {
+    let path = base.join("ffmpeg-record");
+    fs::copy(&fixtures().ffmpeg, &path).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
 fn full_decodes(base: &Path) -> usize {
-    ffmpeg_calls(&fixtures().ffmpeg, base).iter().filter(|c| {
+    ffmpeg_calls(&base.join("ffmpeg-record"), base).iter().filter(|c| {
         c.windows(2).any(|w| w[0] == "-err_detect" && w[1] == "explode") &&
         c.windows(2).any(|w| w[0] == "-i" && w[1].starts_with("<base>/"))
     }).count()
+}
+
+// Recovery registers a running worker before start returns. Wait for that
+// worker to exit (including a failure), with a watchdog for stalled work.
+fn recovered_job(c: &Converter, id: &str) -> Value {
+    let rt = c.service.ensure_runtime(id).unwrap();
+    while rt.lock().running {
+        let before = rt.manifest().revision();
+        c.service.wait_idle_for(&rt, std::time::Duration::from_secs(30));
+        let after = rt.manifest();
+        assert!(!rt.lock().running || after.revision() > before,
+            "recovery made no progress in 30 s: {}", after.to_value());
+    }
+    c.service.get(id).unwrap()
 }
 
 #[test]
@@ -823,19 +861,141 @@ fn group_verification_recovers_mid_verify_and_decodes_only_full_clips() {
     }
     let died = crash(&base, "verify-groups", "replace", "direct", 1, false);
     assert_eq!(died.status.signal(), Some(libc::SIGKILL), "{}", String::from_utf8_lossy(&died.stderr));
-    let c = open(&base, fixtures().ffmpeg.to_str().unwrap(), "ffprobe", None);
+    let c = open(&base, &recording_ffmpeg(&base), "ffprobe", None);
     let job = c.store.list().unwrap().remove(0);
     assert_eq!(job.config()["verifyMode"], "full");
     assert_eq!(job.config()["verifyByGroup"]["SentryClips"], "quick");
     c.start().unwrap();
-    // Startup relaunches the interrupted work on a background thread.
-    assert!(until(|| c.service.get(job.id()).is_ok_and(|m| m["state"] == "completed"), 30_000));
-    let after = c.service.when_idle(job.id()).unwrap();
+    let after = recovered_job(&c, job.id());
     assert_eq!(after["state"], "completed", "{after}");
     let clips = after["items"].as_array().unwrap();
     assert_eq!(clips.len(), 4);
     assert!(clips.iter().all(|i| i["state"] == "completed"), "{after}");
     assert_eq!(full_decodes(&base), 2, "Recent and the unconfigured Saved group");
+    c.shutdown();
+    remove_base(&base);
+}
+
+// Saving a calendar without catch-up lets the test control the start of work.
+fn scheduled(cfg: &Value) -> Value {
+    json!({"enabled":true, "config":cfg, "schedule":{"kind":"daily","hour":2,"zone":"UTC"}, "catchUp":false})
+}
+
+#[test]
+fn automatic_verification_after_restart_uses_the_saved_upgrade() {
+    use std::os::unix::process::ExitStatusExt;
+    let base = make_base("verify-auto", 1);
+    let died = crash(&base, "verify-auto", "replace", "direct", 1, false);
+    assert_eq!(died.status.signal(), Some(libc::SIGKILL), "{}", String::from_utf8_lossy(&died.stderr));
+    let path = base.join("data/converter-auto/settings.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["configs"][0]["verifyByGroup"]["SentryClips"] = json!("full");
+    fs::write(path, saved.to_string()).unwrap();
+    let c = open(&base, &recording_ffmpeg(&base), "ffprobe", None);
+    let job = c.store.list().unwrap().remove(0);
+    assert_eq!(job.config()["verifyByGroup"]["SentryClips"], "quick");
+    c.start().unwrap();
+    let after = recovered_job(&c, job.id());
+    assert_eq!(after["items"][0]["state"], "completed", "{after}");
+    assert_eq!(full_decodes(&base), 1);
+    assert_eq!(codec_of(&output_of(&base, "replace", &clip_name(0))), "hevc");
+    assert!(leftovers(&base).is_empty(), "{:?}", leftovers(&base));
+    c.shutdown();
+    remove_base(&base);
+}
+
+fn upgrade_automatic_verification(at_swap: bool) {
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+    let base = make_base("auto-upgrade", 1);
+    let recent = base.join("footage/TeslaCam/RecentClips");
+    fs::create_dir_all(&recent).unwrap();
+    let mut options = RuntimeOptions::new(base.join("data"), base.join("temp"), &recording_ffmpeg(&base), "ffprobe");
+    options.auto_timer = false;
+    let (entered, reached) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let once = Mutex::new(Some(resume));
+    let stop = move || {
+        if let Some(rx) = once.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+    };
+    options.tune = Some(Box::new(move |o| {
+        o.read_host = Arc::new(super::cpu_gate::roomy_host);
+        if at_swap {
+            o.swap_gate = Some(Arc::new(move |_, swap| { stop(); swap(); }));
+        } else {
+            let skip = o.skip_discovered.take().unwrap();
+            o.skip_discovered = Some(Arc::new(move |cfg, item| {
+                if item["group"] == "SentryClips" { stop(); }
+                skip(cfg, item)
+            }));
+        }
+    }));
+    let c = Converter::open(options).unwrap();
+    c.start().unwrap();
+    let mut cfg = config(&base, "replace", "direct", 1);
+    cfg["verifyByGroup"] = json!({"SentryClips":"quick","RecentClips":"quick"});
+    c.auto.configure(&scheduled(&cfg)).unwrap();
+    c.auto.check_now();
+    reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    let job = c.store.list().unwrap().remove(0);
+    assert_eq!(job.config()["autoConvert"], true);
+    let group = if at_swap { "SentryClips" } else { "RecentClips" };
+    assert_eq!(job.config()["verifyByGroup"][group], "quick");
+    cfg["verifyByGroup"][group] = json!("full");
+    c.auto.configure(&scheduled(&cfg)).unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(base.join("data/converter-auto/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved["configs"][0]["verifyByGroup"][group], "full");
+    if !at_swap { fs::copy(&fixtures().clip, recent.join(clip_name(1))).unwrap(); }
+    release.send(()).unwrap();
+    let after = c.service.when_idle(job.id()).unwrap();
+    assert_eq!(after["counters"]["files"], if at_swap { 1 } else { 2 }, "{after}");
+    assert!(after["items"].as_array().unwrap().iter().all(|i| i["state"] == "completed"), "{after}");
+    if at_swap {
+        assert_eq!(full_decodes(&base), 0, "the Quick check finished before the save");
+        assert_eq!(codec_of(&output_of(&base, "replace", &clip_name(0))), "hevc");
+    } else {
+        assert_eq!(full_decodes(&base), 1, "only the newly discovered Recent clip needs Full");
+    }
+    c.shutdown();
+    remove_base(&base);
+}
+
+#[test]
+fn automatic_verification_upgrade_before_discovery_reaches_the_group() {
+    upgrade_automatic_verification(false);
+}
+
+#[test]
+fn automatic_verification_keeps_a_quick_result_when_full_is_saved_before_replacement() {
+    upgrade_automatic_verification(true);
+}
+
+#[test]
+fn automatic_verification_keeps_the_stricter_choice_for_this_root_and_group() {
+    let base = make_base("auto-checks", 0);
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    let mut cfg = config(&base, "separate", "direct", 1);
+    cfg["includedGroups"] = json!(["RecentClips", "SentryClips", "OtherClips"]);
+    cfg["verifyByGroup"] = json!({"RecentClips":"quick", "OtherClips":"quick"});
+    c.auto.configure(&scheduled(&cfg)).unwrap();
+    let mut job = cfg.clone();
+    job["autoConvert"] = json!(true);
+    job["verifyByGroup"] = json!({"SentryClips":"quick", "OtherClips":"quick"});
+    let mode = |job: &Value, group: Value| c.service.verification_mode(job, &json!({"group":group}));
+    assert_eq!(mode(&job, json!("RecentClips")), "full", "the job was stricter");
+    assert_eq!(mode(&job, json!("SentryClips")), "full", "the saved choice was stricter");
+    assert_eq!(mode(&job, Value::Null), "quick");
+    job.as_object_mut().unwrap().shift_remove("verifyByGroup");
+    job["verifyMode"] = json!("off");
+    assert_eq!(mode(&job, Value::Null), "quick", "legacy Off is weaker than Quick");
+    job["sourceRoot"] = json!("/another-car");
+    assert_eq!(mode(&job, Value::Null), "full", "an unknown root defaults to Full");
+    job.as_object_mut().unwrap().shift_remove("autoConvert");
+    job["sourceRoot"] = cfg["sourceRoot"].clone();
+    assert_eq!(mode(&job, json!("SentryClips")), "off", "manual jobs keep their own setting");
     c.shutdown();
     remove_base(&base);
 }

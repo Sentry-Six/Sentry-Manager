@@ -755,6 +755,15 @@ impl Auto {
         num_eq(&g[0], &d["sourceBytes"]) && num_eq(&g[1], &d["mtimeMs"]) && g[2].as_f64() == Some(CONVERTER_REVISION as f64)
     }
 
+    /// A removed automatic setup can still be saved for the vehicle and
+    /// its job retried. Never borrow another vehicle's settings.
+    pub(super) fn saved_verification(&self, root: &Value, group: Option<&Value>) -> &'static str {
+        let s = self.lock();
+        s.settings["configs"].as_array().into_iter().flatten().chain(&s.saved)
+            .find(|c| c["sourceRoot"] == *root)
+            .map_or(super::contracts::DEFAULT_VERIFY_MODE, |c| super::contracts::effective_verify_mode(c, group))
+    }
+
     /// isKnown(config, discovered): used by the job service while an automatic job discovers files
     pub fn is_known(&self, config: &Value, d: &Value) -> bool {
         if config.get("autoConvert") != Some(&json!(true)) {

@@ -158,7 +158,7 @@ async function renderStatus(mount, ctx, initial, show) {
     const jobVerification = current?.config && window.SentryVehicleEncoding.verifyWords(current.config);
     update('[data-verification-status]', esc(`Automatic verification · ${verification}`));
     update('[data-current-run]', esc([runSummary, jobVerification && jobVerification !== verification
-      ? `This run · ${jobVerification}` : ''].filter(Boolean).join(' · ')));
+      ? `This run started with ${jobVerification}` : ''].filter(Boolean).join(' · ')));
     const discoveryText = discoveryIssueText(current?.discoveryIssues);
     mount.querySelector('[data-discovery-issues]').hidden = !discoveryText;
     update('[data-discovery-issues]', esc(discoveryText));

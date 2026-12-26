@@ -747,6 +747,16 @@ test('planSentence uses each schedule and replaces the hour for off-peak', () =>
   }
 });
 
+test('planSentence distinguishes Other folders alone from an empty selection', () => {
+  const onlyOther = model.fromSaved({ ...simple, includedGroups: ['OtherClips'] });
+  for (const keep of [null, 30]) {
+    const plan = model.planSentence({ ...onlyOther, keep });
+    assert.match(plan, /Other folders only/);
+    assert.doesNotMatch(plan, /no clip groups selected|all footage/);
+  }
+  assert.match(model.planSentence({ ...onlyOther, other: false }), /no clip groups selected/);
+});
+
 test('planSentence respects group inclusion, date choices, and optional vehicle names', () => {
   assert.equal(model.planSentence(choice({ keep: 1, when: 'week', weekday: 6, hour: 0,
     included: { SavedClips: false, SentryClips: true, RecentClips: true } }), ['Car A', 'Car B']),

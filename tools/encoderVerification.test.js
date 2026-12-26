@@ -40,6 +40,13 @@ test('vehicle editor, saved banner and comparisons agree about legacy and mixed 
   }
 });
 
+test('the automatic timing hint stays out of manual-only forms without hiding the Quick warning', () => {
+  assert.match(VE.verifyControls(mixed), /automatic run/i);
+  const manual = VE.verifyControls(mixed, 'input', { manualOnly: true });
+  assert.doesNotMatch(manual, /automatic run/i);
+  assert.ok(manual.includes(warning));
+});
+
 test('excluding a Quick group hides the warning and reselecting starts it at Full', () => {
   const select = { value: 'quick', dataset: { verifyGroup: 'RecentClips' }, closest: () => row };
   const row = {}, note = {};

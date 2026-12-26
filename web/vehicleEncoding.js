@@ -17,6 +17,7 @@
   const SIZE_PROFILES = [['conservative', 'High quality', 5], ['balanced', 'Balanced', 20], ['aggressive', 'Smaller', 50]];
   const QUALITY_LEVELS = [['high', 'High — keeps the most detail'], ['balanced', 'Balanced'], ['small', 'Small — smallest files']];
   const VERIFY_HINT = 'Quick compares streams, length, frame count, size and driving data. Full also decodes every frame.';
+  const AUTO_VERIFY_HINT = 'An automatic run uses your new choice for clips it starts checking after you save, unless it started with Full for that folder.';
   const VERIFY_WARNING = 'For groups set to Quick, the Encoder deletes the original after the lighter check. A damaged frame could go unnoticed.';
   const GROUPS = [['RecentClips', 'Recent drives'], ['SavedClips', 'Saved clips'], ['SentryClips', 'Sentry events']];
   const DEFAULT_ORDER = ['SavedClips', 'SentryClips', 'RecentClips'];
@@ -105,7 +106,7 @@
   function verifyWarning(config) {
     return config.outputMode === 'replace' && Object.values(verification(config).verifyByGroup).includes('quick') ? VERIFY_WARNING : '';
   }
-  function verifyControls(config, inputClass = 'input') {
+  function verifyControls(config, inputClass = 'input', { manualOnly = false } = {}) {
     const { verifyByGroup } = verification(config);
     return `<div data-verification role="group" aria-label="Verification">
       ${VERIFY_GROUPS.map((g) => `<div data-verify-row="${g}"${g in verifyByGroup ? '' : ' hidden'}>
@@ -115,6 +116,7 @@
           </select>
         </label></div>`).join('')}
       <p style="font-size:.9em;margin:6px 0">${VERIFY_HINT}</p>
+      ${manualOnly ? '' : `<p style="font-size:.9em;margin:6px 0">${AUTO_VERIFY_HINT}</p>`}
       <p data-verify-warning role="alert" style="color:inherit;font-weight:600;border-left:3px solid #e99b34;padding-left:10px;margin:8px 0"${verifyWarning(config) ? '' : ' hidden'}>${VERIFY_WARNING}</p>
     </div>`;
   }

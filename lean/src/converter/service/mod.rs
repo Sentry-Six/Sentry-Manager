@@ -604,6 +604,8 @@ pub struct Options {
     /// skipDiscovered(config, discovered): clips the host holds back; rechecked
     /// before each automatic item starts so queued work follows current rules.
     pub skip_discovered: Option<Arc<dyn Fn(&Value, &Value) -> bool + Send + Sync>>,
+    /// Installed by the runtime before any automatic work (including recovery).
+    pub(super) auto: Arc<std::sync::OnceLock<Arc<super::auto_convert::Auto>>>,
     /// holdItem(config, item): the host holds this clip back now (a protected recording,
     /// a clip still arriving). Checked for every job before a clip starts, and again just
     /// before an original is replaced.
@@ -662,6 +664,7 @@ impl Options {
             discovery_batch_size: 200,
             discovery_flush_ms: 250,
             skip_discovered: None,
+            auto: Default::default(),
             hold_item: None,
             swap_gate: None,
             too_hot: None,
@@ -1547,6 +1550,19 @@ impl Service {
             return Err(service_error("JOB_ACTIVE"));
         }
         Ok(())
+    }
+
+    /// Choose once when verification starts. A later save can affect the next
+    /// check, including a Retry, but cannot weaken the job's original choice.
+    fn verification_mode(&self, config: &Value, item: &Value) -> &'static str {
+        let group = item.get("group");
+        let job = contracts::effective_verify_mode(config, group);
+        if job == "full" || config["autoConvert"] != true { return job; }
+        let Some(auto) = self.0.o.auto.get() else { return contracts::DEFAULT_VERIFY_MODE };
+        match auto.saved_verification(&config["sourceRoot"], group) {
+            "off" => job,
+            current => current,
+        }
     }
 
     /// start(config): the new job's id

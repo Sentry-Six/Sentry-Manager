@@ -474,12 +474,13 @@ const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Frida
 
 export function planSentence(choice, vehicleNames = []) {
   const saving = SAVING[choice.level];
+  const first = choice.order.find((group) => choice.included[group]);
+  const order = first ? `${GROUP_NAMES[first]} first` : choice.other ? 'Other folders only' : 'no clip groups selected';
+  const footage = !first && choice.other ? 'footage' : 'all footage';
   const start =
     choice.keep == null
-      ? `Shrinking all footage, ${saving ? `aiming to save ${saving} of the space` : 'with your Expert settings'}`
+      ? `Shrinking ${footage}, ${saving ? `aiming to save ${saving} of the space` : 'with your Expert settings'}`
       : `Keeping the last ${choice.keep} ${choice.keep === 1 ? 'day' : 'days'} as recorded, shrinking older footage ${saving ? `by ${saving}` : 'with your Expert settings'}`;
-  const first = choice.order.find((group) => choice.included[group]);
-  const order = first ? `${GROUP_NAMES[first]} first` : 'no clip groups selected';
   const schedule = scheduleText(choice).replace(/^./, (letter) => letter.toLowerCase());
   const sentence = `${start}, ${order}, ${schedule}.`;
   if (!vehicleNames.length) return sentence;

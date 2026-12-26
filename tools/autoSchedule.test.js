@@ -71,7 +71,7 @@ for (const [name, file, call, ask, config] of [
   });
 }
 
-test('daylight: the schedule goes without settings, unless the settings were changed too', async () => {
+function daylightEditor() {
   const code = between(read('examples/ui-packs/daylight/web/dl/pages/encoder.js'), '  async function saveAuto(turnOn, btn) {', '\n  draw();\n');
   const save = async ({ turnOn, configs, fields, above = { concurrency: 3 }, use = true }) => {
     const sent = [];
@@ -84,6 +84,28 @@ test('daylight: the schedule goes without settings, unless the settings were cha
     return sent;
   };
   const fields = { interval: '180', window: 'any', codec: 'av1', profile: 'quality', mode: 'replace', group: ['SentryClips'] };
+  return { save, fields };
+}
+
+test('daylight: a verification edit keeps the tested lanes without sending server metadata', async () => {
+  const { save, fields } = daylightEditor();
+  const lanes = [{ device: 'cpu', concurrency: 3 }];
+  const mine = car('/a', { lanes, deviceSettingsSource: 'test', nodesOff: ['node:x'] });
+  const [edit] = await save({ turnOn: true, configs: [mine], fields: { ...fields, 'verify-SentryClips': 'quick' }, use: false });
+  assert.deepEqual(edit.config, car('/a', { lanes, verifyByGroup: { SentryClips: 'quick' } }));
+  const [changed] = await save({ turnOn: true, configs: [mine], fields, above: { concurrency: 2 } });
+  assert.deepEqual(changed.config, car('/a', { concurrency: 2 }));
+});
+
+test('daylight: saving Full replaces a legacy separate-copy off setting', async () => {
+  const { save, fields } = daylightEditor();
+  const mine = car('/a', { outputMode: 'separate', destinationRoot: '/out', replacementConfirmed: false, verifyMode: 'off' });
+  const [edit] = await save({ turnOn: true, configs: [mine], fields: { ...fields, mode: 'separate', 'verify-SentryClips': 'full' } });
+  assert.deepEqual(edit.config, { ...mine, verifyMode: 'full', verifyByGroup: { SentryClips: 'full' } });
+});
+
+test('daylight: the schedule goes without settings, unless the settings were changed too', async () => {
+  const { save, fields } = daylightEditor();
   let sent = await save({ turnOn: true, configs: [car('/a')], fields });
   assert.deepEqual([sent.length, sent[0].enabled, sent[0].intervalMinutes, 'config' in sent[0]], [1, true, 180, false]);
   // a setting changed: only that one changes, the vehicle's level, check, order and clips at once stay

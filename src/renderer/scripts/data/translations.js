@@ -166,7 +166,7 @@ const converterEnglish = Object.freeze({
     benchmarkFilesPerKwh: "Files/kWh",
     benchmarkCodecEfficient: "{codec}: most efficient at {count} at once — {rate} files per kWh at {watts} W",
     verification: "Verification",
-    verifyHint: "Quick compares streams, length, frame count, size and driving data. Full also decodes every frame.",
+    verifyHint: "Quick compares streams, length, frame count, size and driving data. Full also decodes every frame. An automatic run uses your new choice for clips it starts checking after you save, unless it started with Full for that folder.",
     verifyReplaceNote: "For groups set to Quick, the Encoder deletes the original after the lighter check. A damaged frame could go unnoticed.",
     benchmarkVerifyTitle: "{codec} · {count} at once",
     benchmarkVerifyCaption: "Verification modes at each codec's fastest setting: files per minute (verification time per clip)",

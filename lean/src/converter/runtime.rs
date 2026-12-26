@@ -237,7 +237,7 @@ impl Converter {
         }
         // skipDiscovered: clips an earlier automatic run handled, and clips the host holds back
         let hold = o.hold_discovered.clone();
-        let auto_cell: Arc<std::sync::OnceLock<Arc<super::auto_convert::Auto>>> = Arc::new(std::sync::OnceLock::new());
+        let auto_cell = so.auto.clone();
         let held = move |c: &Value, d: &Value| hold.as_ref().is_some_and(|h| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(c, d))).unwrap_or(true));
         let held = Arc::new(held);
         let (cell, h2) = (auto_cell.clone(), held.clone());

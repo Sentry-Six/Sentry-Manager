@@ -471,7 +471,7 @@ async function overview(ctx) {
     if (ch.profile === 'smallest' && ch.codec !== 'h265') return toast('Smallest (CPU only) makes H.265 only. Pick H.265 or another size.', { kind: 'bad' });
     // what the form does not show of a vehicle's own settings (folder, devices, order, bitrate) stays as it is
     const changed = () => {
-      const { nodesOff, profileId, bitrateKbps, qualityLevel, keepOffTarget, keepLarger, ...own } = mine;
+      const { nodesOff, deviceSettingsSource, profileId, bitrateKbps, qualityLevel, keepOffTarget, keepLarger, ...own } = mine;
       const target = ['conservative', 'balanced', 'aggressive'].includes(ch.profile);
       return {
         ...own,
@@ -491,7 +491,8 @@ async function overview(ctx) {
       };
     };
     // the form still as it was drawn from the vehicle's settings: only the schedule is saved
-    const unchanged = mine && ch.codec === mine.codec && ch.profile === mine.profileId
+    // Legacy Off is displayed as Full. Saving the displayed choice must upgrade it on disk.
+    const unchanged = mine && mine.verifyMode !== 'off' && ch.codec === mine.codec && ch.profile === mine.profileId
       && (ch.profile !== 'quality' || ch.quality === (mine.qualityLevel || 'balanced')) && JSON.stringify(ch.verifyByGroup) === JSON.stringify(window.SentryVehicleEncoding.verification(mine).verifyByGroup)
       && ch.keepOffTarget === (mine.keepOffTarget === true) && ch.keepLarger === (mine.keepLarger === true)
       && ch.mode === (mine.outputMode === 'replace' && canReplace() ? 'replace' : 'separate') && [...GROUPS, 'OtherClips'].every((g) => groups.includes(g) === mine.includedGroups.includes(g));
@@ -505,7 +506,7 @@ async function overview(ctx) {
           let config = unchanged ? null : mine ? changed() : configFrom(ch, v);
           // (other numbers under Clips at once than the vehicle converts with: the owner says whether they count here too)
           if (mine && info.devices && ch.profile !== 'smallest') {
-            const { nodesOff, lanes, ...own } = config || mine;
+            const { nodesOff, deviceSettingsSource, lanes, ...own } = config || mine;
             const above = { ...own, ...parallelConfig() };
             if (!window.SentryVehicleEncoding.sameSettings(config || mine, above) && await confirmDialog({ title: `Use these clips at once for ${v.name} too?`, body: `<p>The numbers under Clips at once differ from the ones ${esc(v.name)} is converted with automatically.</p>`, ok: 'Use the new numbers', cancel: 'Keep its numbers' })) config = above;
           }
@@ -651,7 +652,7 @@ async function wizard(ctx) {
         <div class="choices compact" role="group" aria-label="How much smaller">${[['conservative', 'Light', 'About 5% smaller, looks identical'], ['balanced', 'Balanced', 'About 20% smaller. Recommended'], ['aggressive', 'Strong', 'About half the size'], ['quality', 'Constant quality', 'Size varies: still scenes shrink most']].map(([p, t, d]) => `<button type="button" class="choice" data-profile="${p}" aria-pressed="${ch.profile === p}"><span><b>${t}</b><span>${d}</span></span></button>`).join('')}</div>
         ${ch.profile === 'quality' ? `<label class="check" style="margin-top:14px"><input type="checkbox" id="keeplarger"${ch.keepLarger ? ' checked' : ''}> <span>Always convert, even a clip that comes out a little larger (after two tries at a lower bitrate)</span></label>` : `<label class="check" style="margin-top:14px"><input type="checkbox" id="offtarget"${ch.keepOffTarget ? ' checked' : ''}> <span>Keep clips that can’t shrink quite that much, as long as they’re still smaller than the original and pass every check</span></label>`}
         ${ch.profile === 'quality' ? `<label class="field" style="margin-top:14px"><span>Quality</span><select class="input" id="quality">${Object.entries(QUALITY_WORD).map(([k, t]) => `<option value="${k}"${ch.quality === k ? ' selected' : ''}>${t}</option>`).join('')}</select></label>` : ''}
-        <div class="field" style="margin-top:14px">Verification${window.SentryVehicleEncoding.verifyControls({ includedGroups: ch.groups, outputMode: ch.mode, verifyByGroup: ch.verifyByGroup })}</div>
+        <div class="field" style="margin-top:14px">Verification${window.SentryVehicleEncoding.verifyControls({ includedGroups: ch.groups, outputMode: ch.mode, verifyByGroup: ch.verifyByGroup }, 'input', { manualOnly: true })}</div>
         ${details('More details', `
           ${ch.mode === 'separate' ? `<label class="field" style="margin-top:12px"><span>Where the copies go</span><div class="row" style="flex-wrap:nowrap"><input class="input mono" id="dest" value="${esc(ch.destination || defaultDestination(v()))}" style="flex:1;min-width:0"><button class="btn" type="button" id="browse">Browse</button></div></label>` : ''}
           <p class="muted small" style="margin-top:12px">Clips at once: ${parallelConfig().concurrency}${parallelConfig().lanes ? ` across ${plural(parallelConfig().lanes.length, 'device')}` : ''}. Change it on the Encoder page.</p>`, ch.mode === 'separate')}`;

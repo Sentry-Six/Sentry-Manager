@@ -1930,7 +1930,7 @@ impl Service {
                     continue;
                 }
             }
-            let verify_mode = contracts::effective_verify_mode(&config, item.v.get("group"));
+            let verify_mode = self.verification_mode(&config, &item.v);
             let verify_accel = if verify_mode == "full" { self.verify_decode_accel(&selected) } else { None };
             let verified_key = Self::decode_key(&selected);
             let me = self.clone();

@@ -18,7 +18,7 @@
         {
           "author": "Sentry Manager",
           "builtin": true,
-          "bytes": 708570,
+          "bytes": 708687,
           "description": "The Sentry family: what matters first, with Liquid Glass and details one tap away.",
           "files": 43,
           "id": "sentry",
@@ -44,7 +44,7 @@
         {
           "author": "Daylight pack",
           "builtin": true,
-          "bytes": 440556,
+          "bytes": 440753,
           "description": "A calm, friendly interface: a Today page that answers your questions first, a calendar of footage, a big six-camera Viewer, guided conversions, light and dark looks.",
           "files": 33,
           "id": "daylight",
