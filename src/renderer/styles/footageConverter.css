@@ -1198,6 +1198,28 @@ body.converter-mode #driveList {
     white-space: pre-line;
 }
 
+.converter-verify-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(100px, 40%);
+    align-items: center;
+    gap: 8px;
+    margin: 6px 0;
+    font-size: 13px;
+}
+
+.converter-disclosure.converter-verify-note {
+    border-left: 3px solid #e99b34;
+    padding: 4px 10px;
+    font-size: 13px;
+    color: var(--text-primary);
+}
+
+.converter-disclosure.converter-job-verification {
+    color: var(--text-secondary);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+
 /* Hint text under converter settings (was unstyled: browser-default 16px). */
 .converter-disclosure {
     display: block;

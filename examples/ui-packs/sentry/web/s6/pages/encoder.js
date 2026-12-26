@@ -1,3 +1,4 @@
+import '/web/vehicleEncoding.js';
 import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
 import { folderNotice, folderControls } from '/web/folderWarning.js';
 import { esc, invoke as previewInvoke, api as previewApi, clientId, scope, sheet } from '../core.js';
@@ -57,6 +58,7 @@ async function renderStatus(mount, ctx, initial, show) {
       <div class="encoder-status-copy"><div class="encoder-on-pill">Automatic shrinking is on</div><h2 tabindex="-1">${esc(vehicle.name)} is set. You can forget about it.</h2><p data-plan></p></div>
       <div class="encoder-status-actions"><button type="button" data-change>Change setup</button><button type="button" class="ghost" data-off>Turn off</button></div>
     </div><div data-custom-status hidden></div><p data-separate-output hidden>Copies go to a separate folder, so this doesn't free space on the drive.</p><div class="encoder-summary" data-status-numbers></div>
+      <p class="encoder-estimate-note" data-verification-status></p>
       <p class="encoder-estimate-note" data-current-run></p>
       <p class="encoder-estimate-note" data-discovery-issues hidden></p>
       <p class="encoder-estimate-note" data-savings-note hidden>Recorded savings for this vehicle since its savings counter was last reset.</p>
@@ -152,7 +154,11 @@ async function renderStatus(mount, ctx, initial, show) {
     const issues = clipFailures(current);
     const folders = folderNotice(current && ACTIVE.has(current.state) ? current : null, status.sources?.[root], footageToday(vehicle.timezone));
     const runSummary = currentRunSummary(current, issues);
-    update('[data-current-run]', esc(runSummary));
+    const verification = window.SentryVehicleEncoding.verifyWords(config);
+    const jobVerification = current?.config && window.SentryVehicleEncoding.verifyWords(current.config);
+    update('[data-verification-status]', esc(`Automatic verification · ${verification}`));
+    update('[data-current-run]', esc([runSummary, jobVerification && jobVerification !== verification
+      ? `This run · ${jobVerification}` : ''].filter(Boolean).join(' · ')));
     const discoveryText = discoveryIssueText(current?.discoveryIssues);
     mount.querySelector('[data-discovery-issues]').hidden = !discoveryText;
     update('[data-discovery-issues]', esc(discoveryText));
@@ -455,6 +461,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
       <div class="encoder-eyebrow">Step 4 of 4</div><h2 id="encoder-step-4-heading" tabindex="-1">Here's what will happen</h2>
       <p class="encoder-lead" data-plan></p><div class="encoder-review" data-review></div>
       <p class="encoder-callout" data-level-change hidden></p>
+      <div class="encoder-callout encoder-verification"><h3>Verification by folder</h3><div data-checks></div></div>
       <label class="encoder-switch encoder-ack"><input class="toggle-switch" type="checkbox" role="switch" data-ack required><span><b>Replace the originals with the smaller copies</b><small>This is what frees the space. Each copy is checked first.</small></span></label>
       <p class="encoder-callout encoder-info">${icon('info')}<span>You can change any of this later.</span></p>
       <div class="encoder-callout" data-replacement hidden></div>
@@ -524,6 +531,8 @@ async function renderWizard(mount, ctx, auto, editing, show) {
     const estimate = footageEstimate(days, choice.keep, vehicle.timezone, choice.level, today);
     const level = LEVELS.find((l) => l.id === choice.level);
     const order = choice.order.filter((g) => choice.included[g]);
+    const orderNames = order.map((g) => GROUPS[g].name.replace(' clips', ''));
+    if (choice.other) orderNames.push('Other folders');
     const excludedNames = choice.order.filter((g) => !choice.included[g]).map((g) => GROUPS[g].name);
     const codec = choice.level === 'custom' ? saved?.codec?.toUpperCase() : 'H.265';
     const tested = auto.status?.speedTests?.[root];
@@ -533,14 +542,14 @@ async function renderWizard(mount, ctx, auto, editing, show) {
     const rows = [
       ['calendar_month', 'keep', choice.keep == null ? 'No keep window' : `Newest ${choice.keep} ${choice.keep === 1 ? 'day stays' : 'days stay'} as recorded`, `${size(estimate.kept)} right now · day-level estimate`, 1],
       ['hard_drive', 'space', level ? `${level.name}: about ${level.pct}% smaller` : 'Customized in Expert', level ? estimate.shrink === 0 ? nothingWaiting() : `Gets back about ${size(estimate.saved)} from ${size(estimate.shrink)} of older footage · estimate across all clip kinds` : expertSummary(saved), 2],
-      ['conversion_path', 'order', `Order: ${order.map((g) => GROUPS[g].name.replace(' clips', '')).join(' → ')}`, excludedNames.length ? `${excludedNames.join(' and ')} stay as recorded` : order[0] === 'SavedClips' ? 'Saved clips are done first, so your important moments shrink first' : `${GROUPS[order[0]].name} are done first`, 1],
+      ['conversion_path', 'order', `Order: ${orderNames.join(' → ')}`, excludedNames.length ? `${excludedNames.join(' and ')} stay as recorded` : order[0] === 'SavedClips' ? 'Saved clips are done first, so your important moments shrink first' : `${GROUPS[order[0]].name} are done first`, 1],
       ['schedule', 'schedule', scheduleText(choice), choice.catchUp ? 'Catch-up starts as soon as setup finishes.' : 'Catch-up follows the schedule and electricity hours.', 3],
-      ['shield', '', 'Safe by default', `Telemetry kept · each copy checked before an original is replaced${codec ? ` · ${codec}` : ''}${device ? ` on ${device}` : ''}`, 0],
+      ['shield', '', 'Driving data preserved', `Each copy is checked before replacement${codec ? ` · ${codec}` : ''}${device ? ` on ${device}` : ''}`, 0],
     ];
     mount.querySelector('[data-review]').innerHTML = rows.map(([glyph, label, text, detail, target]) => `<div class="encoder-review-row"><span class="encoder-review-icon" aria-hidden="true">${icon(glyph)}</span><div><b>${esc(text)}</b><small>${esc(detail)}</small></div>${target ? `<button type="button" class="ghost" data-edit="${target}" aria-label="Edit ${label}" ${saving ? 'disabled' : ''}>Edit</button>` : ''}</div>`).join('');
     const change = mount.querySelector('[data-level-change]');
     change.hidden = !saved || levelOf(saved) !== 'custom' || choice.level === 'custom';
-    change.textContent = `Picking a level changes your Expert encoding to H.265 with the selected space target, removes custom bitrate, quality and larger-result settings, and replaces the originals. Other settings, including device lanes and verification, stay as saved.`;
+    change.textContent = `Picking a level changes your Expert encoding to H.265 with the selected space target, removes custom bitrate, quality and larger-result settings, and replaces the originals. Your device lanes stay as saved.`;
     const notice = mount.querySelector('[data-replacement]');
     notice.hidden = !replacementUnavailable && !expertOnly && acknowledged;
     notice.textContent = replacementUnavailable
@@ -548,6 +557,7 @@ async function renderWizard(mount, ctx, auto, editing, show) {
       : !expertOnly ? 'Turn on “Replace the originals” to continue.'
       : 'Separate copies stay in Expert because they need a destination and do not free space on this share. Open Expert to keep these settings, or pick a space level to replace originals.';
     const ack = mount.querySelector('[data-ack]');
+    for (const select of mount.querySelectorAll('[data-verify-group]')) select.disabled = saving;
     ack.checked = acknowledged; ack.disabled = saving || replacementUnavailable || expertOnly;
     const button = mount.querySelector('[data-save]');
     button.hidden = step !== 4 || replacementUnavailable || expertOnly;
@@ -810,7 +820,10 @@ async function renderWizard(mount, ctx, auto, editing, show) {
     if (step === 1) drawFootage();
     if (step === 2) { drawLevels(); startPreview(); }
     if (step === 3) drawSchedule();
-    if (step === 4) checkFolders();
+    if (step === 4) {
+      mount.querySelector('[data-checks]').innerHTML = window.SentryVehicleEncoding.verifyControls(toVehicleConfig(choice, vehicle, saved));
+      checkFolders();
+    }
     drawReview();
     mount.querySelector(`[data-encoder-step="${step}"] h2`).focus();
   }
@@ -877,6 +890,12 @@ async function renderWizard(mount, ctx, auto, editing, show) {
   mount.querySelector('[data-review]').onclick = (event) => {
     const button = event.target.closest('[data-edit]');
     if (button && !saving) { step = Number(button.dataset.edit); showStep(); }
+  };
+  mount.querySelector('[data-checks]').onchange = (event) => {
+    const config = toVehicleConfig(choice, vehicle, saved);
+    choice.verifyByGroup = window.SentryVehicleEncoding.updateVerification(event.currentTarget, config.includedGroups, config.outputMode);
+    if (event.target.value === 'quick') acknowledged = false;
+    drawReview();
   };
   mount.querySelector('[data-ack]').onchange = (event) => { acknowledged = event.target.checked; drawReview(); };
   mount.querySelector('[data-review-expert]').onclick = openExpert;

@@ -11,6 +11,27 @@ by its verified H.265 or AV1 version (when the share supports a safe
 replacement; see below). Keeping the originals and writing the converted
 copies somewhere else is a choice you make in the Output section.
 
+**Choose how to check each folder.** New jobs use **Full** for every
+group. You can keep Full for SavedClips and SentryClips and pick **Quick**
+for RecentClips to save time on everyday driving. If you include *Other
+folders*, such as imports, they get their own choice too. In Sentry, make
+these choices on the Review step for automatic shrinking or in Expert for
+a manual run. You can also edit them in *Encoding per vehicle*.
+
+Quick compares the streams, length, frame count, size and driving data.
+Full also decodes every frame. **If you replace originals and choose Quick,
+the Encoder deletes the original after the lighter check. A damaged frame
+could go unnoticed.**
+Use Full if you want to check every frame, especially on a new encoder.
+A separate folder lets you keep the originals.
+
+Retry and restart use the checks saved with the job. Older Replace jobs
+still use Full. Older separate-copy jobs keep their previous setting.
+Changing just the schedule leaves the checks alone. Saving through an
+older interface can raise the checks to Full for all groups. Finish active
+jobs before going back to an older server. It may be unable to resume a job
+with per-folder checks.
+
 **Automatic conversion is per vehicle.** Pick a vehicle at the top of the
 Encoder, choose its settings, and tick *Convert this source's new clips
 automatically*: that vehicle's new clips are converted on the schedule with
@@ -35,7 +56,7 @@ groups and their order, devices, and automatic conversion with its schedule.
 same checks as a run you start, including the confirmation for replacing
 originals; settings can be saved with automatic conversion off, and turning
 it off keeps them. In the Encoder, the picked vehicle's saved settings show
-in one line ("Model 3 saved settings: H.265 · Balanced · Replace · Quick")
+in one line ("Model 3 saved settings: H.265 · Balanced · Replace · Full")
 with *Load these*, which fills the form only when you click it. When a
 vehicle gets a new footage folder, its settings go with it, unless the new
 folder already has its own. Settings of a folder no vehicle uses show below
@@ -345,7 +366,8 @@ An admission wait ends after 30 seconds and counts toward the bounded attempts.
 
 **Speed test.** Before the first automatic run, a setup without chosen device
 settings tests temporary copies of original H.264 clips on this server. It uses
-H.265 at the selected space level and the configured verification mode. Each
+H.265 at the selected space level. Setups with per-folder checks use Full
+for the speed test, even if some folders use Quick during conversion. Each
 local GPU is tested on its own at 1, 2, 4, 6 and 8 clips at once; Smallest tests the
 CPU instead. It chooses the lightest successful setting within 5% of the fastest
 for each device. It never replaces footage during the test. A change to the

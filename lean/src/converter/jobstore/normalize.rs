@@ -26,9 +26,9 @@ pub const TOP_FIELDS: [&str; 28] = [
     "schemaVersion", "id", "state", "revision", "config", "items", "counters", "summary", "summaryDismissed", "discoveryComplete", "createdAt", "updatedAt", "activeItemId", "ownedPaths", "ownedArtifacts",
     "publicationArtifact", "replacementPhase", "recovery", "failure", "timings", "pausedMs", "pauseReason", "moreAfter", "permissionBlock", "folderWarning", "folderWaitRun", "folderRetryPass", "discoveryIssues",
 ];
-const CONFIG_FIELDS: [&str; 20] = [
+const CONFIG_FIELDS: [&str; 21] = [
     "sourceRoot", "destinationRoot", "codec", "profileId", "networkMode", "outputMode", "includedGroups", "groupOrder", "replacementConfirmed", "concurrency", "bitrateKbps", "qualityLevel", "autoConvert", "verifyMode", "lanes",
-    "keepOffTarget", "keepLarger", "resumeAfter", "part", "keepRecent",
+    "keepOffTarget", "keepLarger", "resumeAfter", "part", "keepRecent", "verifyByGroup",
 ];
 const ITEM_FIELDS: [&str; 29] = [
     "id", "state", "kind", "group", "eventId", "relativePath", "sourcePath", "sourceBytes", "mtimeMs", "timestampKey", "camera", "assetType", "eligibleVideo", "outputPath", "outputBytes", "attempts", "encoder", "failure",
@@ -657,6 +657,13 @@ fn normalize_config(v: &Value) -> R<Value> {
             }
             _ => return invalid("verifyMode: expected quick or full"),
         }
+    }
+    if let Some(modes) = m.get("verifyByGroup") {
+        if !contracts::valid_group_verification(modes) {
+            return invalid("verifyByGroup: expected quick or full for known groups");
+        }
+        out.insert("verifyMode".into(), Value::from(contracts::DEFAULT_VERIFY_MODE));
+        out.insert("verifyByGroup".into(), modes.clone());
     }
     if let Some(k) = m.get("keepOffTarget") {
         let Some(b) = k.as_bool() else { return invalid("keepOffTarget: expected boolean") };

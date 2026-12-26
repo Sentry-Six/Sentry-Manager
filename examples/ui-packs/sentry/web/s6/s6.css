@@ -3510,6 +3510,9 @@ dialog {
 .encoder-switches .encoder-switch + .encoder-switch { border-top: 1px solid var(--border); }
 .encoder-callout, .encoder-ack { border: 1px solid var(--border); border-radius: 16px; padding: 16px; }
 .encoder-review { display: grid; gap: 10px; }
+.encoder-verification { margin-top: 10px; }
+.encoder-verification [data-verification] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); column-gap: 22px; }
+.encoder-verification [data-verification] > p { grid-column: 1 / -1; }
 .encoder-review-row { display: grid; grid-template-columns: 42px minmax(0, 1fr) auto; gap: 16px; align-items: center; padding: 16px 18px; border: 1px solid var(--border); border-radius: 16px; background: rgba(255,255,255,.035); }
 .encoder-review-icon { width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center; background: oklch(0.82 0.18 150 / .15); color: var(--accent); flex: none; }
 .encoder-review-row b { display: block; font-weight: 600; }

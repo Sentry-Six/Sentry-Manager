@@ -593,7 +593,7 @@ pub fn validate_start_config(p: Option<&Value>, replacement: &str) -> R<Value> {
     let Some(m) = p.and_then(Value::as_object) else { return fail("INVALID_REQUEST") };
     let has = |k: &str| m.contains_key(k);
     let mut expected: Vec<&str> = vec!["sourceRoot", "destinationRoot", "codec", "profileId", "networkMode", "outputMode", "includedGroups", "replacementConfirmed"];
-    for k in ["groupOrder", "concurrency", "bitrateKbps", "qualityLevel", "verifyMode", "lanes", "keepOffTarget", "keepLarger", "keepRecent"] {
+    for k in ["groupOrder", "concurrency", "bitrateKbps", "qualityLevel", "verifyMode", "verifyByGroup", "lanes", "keepOffTarget", "keepLarger", "keepRecent"] {
         if has(k) {
             expected.push(k);
         }
@@ -635,6 +635,9 @@ pub fn validate_start_config(p: Option<&Value>, replacement: &str) -> R<Value> {
     if has("verifyMode") && !m["verifyMode"].as_str().is_some_and(contracts::is_valid_verify_mode) {
         return fail("INVALID_VERIFY_MODE");
     }
+    if has("verifyByGroup") && !contracts::valid_group_verification(&m["verifyByGroup"]) {
+        return fail("INVALID_VERIFY_MODE");
+    }
     if !m["codec"].as_str().is_some_and(|c| c == "h265" || c == "av1") {
         return fail("INVALID_CODEC");
     }
@@ -660,6 +663,10 @@ pub fn validate_start_config(p: Option<&Value>, replacement: &str) -> R<Value> {
     }
     let (source_abs, source_real) = canonical_directory(m.get("sourceRoot"))?;
     let mut out = m.clone();
+    // A reader that understands only the scalar must never get a weaker check.
+    if has("verifyByGroup") {
+        out.insert("verifyMode".into(), json!(contracts::DEFAULT_VERIFY_MODE));
+    }
     // Smallest (CPU only) runs on this server's CPU: its lanes become their total
     let cpu_only = profile == contracts::SMALLEST_PROFILE_ID;
     let with_lanes = |mut o: Map<String, Value>| -> Value {
@@ -688,7 +695,7 @@ pub fn validate_start_config(p: Option<&Value>, replacement: &str) -> R<Value> {
         if replacement != "available" {
             return fail("REPLACEMENT_UNAVAILABLE");
         }
-        if has("verifyMode") && m["verifyMode"] == "off" {
+        if !has("verifyByGroup") && has("verifyMode") && m["verifyMode"] == "off" {
             out.insert("verifyMode".into(), json!("quick"));
         }
         out.insert("sourceRoot".into(), json!(source_real));
@@ -1033,7 +1040,10 @@ impl Bridge {
                 }
             }
             "start" => {
-                let config = without_null_keep_recent(validate_start_config(p, &replacement)?);
+                let mut config = without_null_keep_recent(validate_start_config(p, &replacement)?);
+                if let (Some(auto), Some(sent)) = (self.extras().auto, config.as_object_mut()) {
+                    auto.protect_group_verification(sent);
+                }
                 self.not_during_a_benchmark()?;
                 self.not_on_a_read_only_folder(&config)?;
                 self.check_lane_encoders(&config)?;
@@ -1974,6 +1984,47 @@ mod tests {
         for path in locked { fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap(); }
         for path in [young, excluded] { fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap(); }
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn group_verification_survives_legacy_editors_and_promotion_to_auto() {
+        let (bridge, base, fake) = keep_recent_bridge("verify-groups");
+        let mut legacy = keep_config(&base, "h265", None);
+        legacy["verifyMode"] = json!("quick");
+        legacy["includedGroups"] = json!(["SavedClips","RecentClips","OtherClips"]);
+        legacy["outputMode"] = json!("separate");
+        legacy["replacementConfirmed"] = json!(false);
+        legacy["destinationRoot"] = json!(base.join("allowed/out"));
+        let mut mixed = legacy.clone();
+        for bad in [json!(null), json!([]), json!({"OtherClips":"off"}), json!({"Foo":"quick"}), json!({"SavedClips":true})] {
+            mixed["verifyByGroup"] = bad;
+            assert_eq!(validate_start_config(Some(&mixed), "available").unwrap_err().code, "INVALID_VERIFY_MODE");
+        }
+        let modes = json!({"SavedClips":"full","RecentClips":"quick"});
+        mixed["verifyByGroup"] = modes.clone();
+        let check = |c: &Value| {
+            assert_eq!(c["verifyByGroup"], modes, "{c}");
+            assert_eq!(c["verifyMode"], "full", "safe scalar for readers ignoring the new field");
+            let mut downgraded = c.clone();
+            downgraded.as_object_mut().unwrap().shift_remove("verifyByGroup");
+            assert_eq!(contracts::effective_verify_mode(&downgraded, Some(&json!("SavedClips"))), "full");
+        };
+        let save = |name, payload| {
+            let a = bridge.invoke(name, Some(payload), None);
+            assert_eq!(a["ok"], true, "{a}");
+            a["value"].clone()
+        };
+        check(&save("saveVehicle", json!({"config":mixed}))["saved"][0]);
+        check(&save("saveVehicle", json!({"config":legacy}))["saved"][0]);
+        check(&save("setAuto", set_auto_payload(legacy.clone()))["settings"]["configs"][0]);
+        check(&save("setAuto", set_auto_payload(legacy.clone()))["settings"]["configs"][0]);
+        save("start", legacy.clone());
+        check(&ServiceApi::list(fake.as_ref()).unwrap()[0]["config"]);
+        legacy["verifyMode"] = json!("full");
+        let promoted = save("saveVehicle", json!({"config":legacy}));
+        assert_eq!(promoted["settings"]["configs"][0]["verifyByGroup"], json!({}));
+        assert_eq!(promoted["settings"]["configs"][0]["verifyMode"], "full");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

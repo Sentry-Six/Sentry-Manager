@@ -16,9 +16,7 @@ const CONCURRENCY_STORAGE_KEY = 'converterConcurrency';
 const LANES_STORAGE_KEY = 'converterLanes';
 // Which node groups under Parallel conversions are open (node -> true)
 const NODE_GROUPS_STORAGE_KEY = 'converterNodeGroups';
-const VERIFY_STORAGE_KEY = 'converterVerifyMode';
-const VERIFY_MODES = ['off', 'quick', 'full'];
-// The benchmark times these; Off stays a setting but is not compared
+const VERIFY_GROUPS = [...DEFAULT_GROUP_ORDER, 'OtherClips'];
 const COMPARED_VERIFY_MODES = ['quick', 'full'];
 const CODEC_LABELS = { h265: 'H.265', av1: 'AV1' };
 // The benchmark dialog's introduction with several GPUs (encoder.html has the
@@ -577,7 +575,8 @@ function collectElements(root) {
         keepOffTargetRow: byId('converterKeepOffTargetRow'),
         keepLarger: byId('converterKeepLarger'),
         keepLargerRow: byId('converterKeepLargerRow'),
-        verifyMode: byId('converterVerifyMode'),
+        verifyOptions: all('[data-converter-verify]'),
+        jobVerification: byId('converterJobVerification'),
         verifyReplaceNote: byId('converterVerifyReplaceNote'),
         benchmarkVerifyTable: byId('converterBenchmarkVerifyTable'),
         benchmarkVerifyHead: byId('converterBenchmarkVerifyHead'),
@@ -830,28 +829,43 @@ function createFootageConverterController(options = {}) {
         return elements.keepLarger?.checked === true ? { keepLarger: true } : {};
     }
 
-    function storedVerifyMode() {
-        try {
-            const value = storage?.getItem?.(VERIFY_STORAGE_KEY);
-            return VERIFY_MODES.includes(value) ? value : null;
-        } catch (_) { return null; }
+    // The Studio renderer also runs standalone. Match the server's legacy
+    // Replace rule even when an old job stored a Quick preference.
+    function verifyFor(config, group) {
+        if (config.verifyByGroup !== undefined) return config.verifyByGroup?.[group] === 'quick' ? 'quick' : 'full';
+        if (config.outputMode === 'separate' && ['quick', 'off'].includes(config.verifyMode)) return config.verifyMode;
+        return 'full';
     }
 
-    function replacingSelected() {
-        return selected(elements.outputOptions, 'converterOutput', 'separate') === 'replace';
+    function verificationText(config) {
+        const groups = VERIFY_GROUPS.filter((g) => (config.includedGroups || DEFAULT_GROUP_ORDER).includes(g));
+        const modes = groups.map((g) => verifyFor(config, g));
+        const text = new Set(modes).size === 1 ? verifyLabel(modes[0]) : groups.map((g, i) =>
+            `${g === 'OtherClips' ? 'Other folders' : g} · ${verifyLabel(modes[i])}`).join(', ');
+        return `${message('verification', 'Verification')} · ${text}`;
     }
 
-    // Quick is the default. Replacing originals always fully decodes the replacement first.
-    function selectedVerifyMode() {
-        const value = VERIFY_MODES.includes(elements.verifyMode?.value) ? elements.verifyMode.value : 'quick';
-        return replacingSelected() ? 'full' : value;
+    function selectedGroups() {
+        return elements.groupOptions.filter((entry) => entry.checked)
+            .map((entry) => entry.dataset?.converterGroup).filter((group) => VERIFY_GROUPS.includes(group));
+    }
+
+    function selectedVerification(groups) {
+        return Object.fromEntries(groups.map((group) => {
+            const select = elements.verifyOptions.find((el) => el.dataset.converterVerify === group);
+            return [group, select?.value === 'quick' ? 'quick' : 'full'];
+        }));
     }
 
     function updateVerifyOptions() {
-        const replacing = replacingSelected();
-        for (const option of elements.verifyMode?.options || []) option.disabled = replacing && option.value !== 'full';
-        if (replacing && elements.verifyMode) elements.verifyMode.value = 'full';
-        setHidden(elements.verifyReplaceNote, !replacing);
+        const groups = selectedGroups();
+        for (const select of elements.verifyOptions) {
+            const included = groups.includes(select.dataset.converterVerify);
+            setHidden(select.closest?.('label'), !included);
+            if (!included) select.value = 'full';
+        }
+        const replacing = selected(elements.outputOptions, 'converterOutput', 'separate') === 'replace';
+        setHidden(elements.verifyReplaceNote, !replacing || !Object.values(selectedVerification(groups)).includes('quick'));
     }
 
     function customConcurrencySelected() {
@@ -1449,8 +1463,9 @@ function createFootageConverterController(options = {}) {
         if (elements.qualityLevel && ['high', 'balanced', 'small'].includes(config.qualityLevel)) {
             elements.qualityLevel.value = config.qualityLevel;
         }
-        // Jobs saved before the setting existed ran full verification.
-        if (elements.verifyMode) elements.verifyMode.value = VERIFY_MODES.includes(config.verifyMode) ? config.verifyMode : 'full';
+        for (const select of elements.verifyOptions) {
+            select.value = verifyFor(config, select.dataset.converterVerify) === 'quick' ? 'quick' : 'full';
+        }
         if (elements.keepOffTarget) elements.keepOffTarget.checked = config.keepOffTarget === true;
         if (elements.keepLarger) elements.keepLarger.checked = config.keepLarger === true;
         updateCustomBitrateVisibility();
@@ -1461,6 +1476,7 @@ function createFootageConverterController(options = {}) {
             ? [...config.groupOrder]
             : [...DEFAULT_GROUP_ORDER];
         if (elements.replacementConfirmation) elements.replacementConfirmation.checked = config.replacementConfirmed === true;
+        updateVerifyOptions();
     }
 
     // The note under Start while another conversion runs
@@ -1597,6 +1613,8 @@ function createFootageConverterController(options = {}) {
         const paused = snapshot?.state === 'paused';
 
         const statusLabel = STATUS_LABELS[snapshot?.state];
+        setHidden(elements.jobVerification, !snapshot?.config);
+        setText(elements.jobVerification, snapshot?.config ? verificationText(snapshot.config) : '');
         setText(elements.status, snapshot
             ? statusLabel ? message(...statusLabel) : message('statusReady', 'Converter ready')
             : message('ready', 'Ready to configure'));
@@ -2035,7 +2053,7 @@ function createFootageConverterController(options = {}) {
             if (profileId === 'custom' && bitrateKbps === null) throw apiError('BITRATE_INVALID');
             const request = {
                 codecs: profileId === 'smallest' ? ['h265'] : ['h265', 'av1'],
-                verifyMode: selectedVerifyMode(),
+                verifyMode: 'full',
                 profileId,
                 ...profileSettings(profileId),
                 sourceRoot: elements.sourcePath?.value?.trim() || null
@@ -2230,7 +2248,7 @@ function createFootageConverterController(options = {}) {
             const busy = status.active?.[config.sourceRoot] || (status.activeJobId && status.activeSource === config.sourceRoot)
                 ? ` · ${status.active?.[config.sourceRoot]?.pausedForDevices ? message('autoListWaitingDevice', 'waiting for a free device') : message('autoListActive', 'converting now')}`
                 : waiting > 0 ? ` · ${message('autoListWaiting', '{count} new clips waiting', { count: waiting })}` : '';
-            detail.textContent = ` ${codec} · ${output}${busy}`;
+            detail.textContent = ` ${codec} · ${output} · ${verificationText(config)}${busy}`;
             item.append(name, detail);
             if (config.sourceRoot === currentSource()) item.className = 'current';
             return item;
@@ -2467,11 +2485,8 @@ function createFootageConverterController(options = {}) {
         const sourceRoot = elements.sourcePath?.value?.trim();
         const outputMode = selected(elements.outputOptions, 'converterOutput', 'separate');
         const destinationRoot = elements.destinationPath?.value?.trim();
-        const includedGroups = elements.groupOptions
-            .filter((entry) => entry.checked)
-            .map((entry) => entry.dataset?.converterGroup)
-            // (Other: clips in no Tesla clip folder, converted only when chosen)
-            .filter((group) => GROUPS.includes(group) || group === 'OtherClips');
+        const includedGroups = selectedGroups();
+        const verifyByGroup = selectedVerification(includedGroups);
         if (!sourceRoot) throw apiError('SOURCE_REQUIRED');
         if (includedGroups.length === 0) throw apiError('GROUP_REQUIRED');
         if (outputMode === 'separate' && !destinationRoot) throw apiError('DESTINATION_REQUIRED');
@@ -2482,7 +2497,7 @@ function createFootageConverterController(options = {}) {
                 'replacementConfirm',
                 'Replace originals in {sourceRoot}? Each original is backed up first, and a failed replacement restores that backup for rollback.',
                 { sourceRoot }
-            ))) throw apiError('REPLACEMENT_CONFIRMATION_REQUIRED');
+            ) + (Object.values(verifyByGroup).includes('quick') ? `\n\n${elements.verifyReplaceNote.textContent}` : ''))) throw apiError('REPLACEMENT_CONFIRMATION_REQUIRED');
         }
         const profileId = selectedProfile();
         if (profileId === 'custom' && customBitrateKbps() === null) throw apiError('BITRATE_INVALID');
@@ -2502,7 +2517,8 @@ function createFootageConverterController(options = {}) {
             groupOrder: [...groupOrder],
             replacementConfirmed: outputMode === 'replace',
             ...parallel,
-            verifyMode: selectedVerifyMode()
+            verifyMode: 'full',
+            verifyByGroup
         };
     }
 
@@ -2641,11 +2657,9 @@ function createFootageConverterController(options = {}) {
             item.down?.addEventListener('click', () => moveGroup(item.group, 'down'));
         }
         setConcurrency(storedConcurrency() ?? DEFAULT_CONCURRENCY);
-        if (elements.verifyMode) elements.verifyMode.value = storedVerifyMode() ?? 'quick';
-        elements.verifyMode?.addEventListener?.('change', () => {
-            updateVerifyOptions();
-            try { storage?.setItem?.(VERIFY_STORAGE_KEY, selectedVerifyMode()); } catch (_) { /* preference only */ }
-        });
+        for (const option of [...elements.groupOptions, ...elements.verifyOptions]) {
+            option.addEventListener?.('change', updateVerifyOptions);
+        }
         updateVerifyOptions();
         elements.profileSelect?.addEventListener?.('change', updateCustomBitrateVisibility);
         updateCustomBitrateVisibility();

@@ -104,13 +104,13 @@ function lastChoices() {
   return {
     mode: c.mode === 'separate' ? 'separate' : 'replace',
     vehicleId: c.vehicleId,
-    groups: Array.isArray(c.groups) && c.groups.length ? c.groups.filter((g) => GROUPS.includes(g)) : [...GROUPS],
+    groups: Array.isArray(c.groups) && c.groups.length ? c.groups.filter((g) => [...GROUPS, 'OtherClips'].includes(g)) : [...GROUPS],
     codec: c.codec === 'av1' ? 'av1' : 'h265',
     profile: ['conservative', 'balanced', 'aggressive', 'quality'].includes(c.profile) ? c.profile : 'balanced',
     quality: ['high', 'balanced', 'small'].includes(c.quality) ? c.quality : 'balanced',
     keepOffTarget: c.keepOffTarget === true,
     keepLarger: c.keepLarger === true,
-    verify: c.verify === 'full' ? 'full' : 'quick',
+    verifyByGroup: c.verifyByGroup || {},
     destination: typeof c.destination === 'string' ? c.destination : ''
   };
 }
@@ -129,11 +129,11 @@ function configFrom(ch, v) {
     ...(ch.keepLarger && ch.profile === 'quality' ? { keepLarger: true } : {}),
     networkMode: 'auto',
     outputMode: ch.mode,
-    includedGroups: GROUPS.filter((g) => ch.groups.includes(g)),
+    includedGroups: [...GROUPS, 'OtherClips'].filter((g) => ch.groups.includes(g)),
     groupOrder: [...GROUPS],
     replacementConfirmed: ch.mode === 'replace',
     ...parallelConfig(),
-    verifyMode: ch.mode === 'replace' ? 'full' : ch.verify
+    ...window.SentryVehicleEncoding.verification({ includedGroups: ch.groups, verifyByGroup: ch.verifyByGroup })
   };
 }
 
@@ -228,8 +228,8 @@ async function overview(ctx) {
         ['Footage', `<span class="mono">${esc(snap.config?.sourceRoot || '')}</span>`],
         ['Copies go to', snap.config?.outputMode === 'replace' ? 'Replace the originals after checking' : `<span class="mono">${esc(snap.config?.destinationRoot || '')}</span>`],
         ['Format', esc(`${CODEC_WORD[snap.config?.codec] || ''} · ${PROFILE_WORD[snap.config?.profileId] || snap.config?.profileId || ''}${snap.config?.qualityLevel ? ` (${QUALITY_WORD[snap.config.qualityLevel]})` : ''}`)],
-        ['Checking', snap.config?.verifyMode === 'full' || snap.config?.outputMode === 'replace' ? 'Thorough (decodes every frame)' : 'Quick (streams, length, frames, driving data)'],
-        ['Kinds', esc((snap.config?.includedGroups || []).map((g) => GROUP_WORD[g] || g).join(', '))],
+        ['Checking', esc(window.SentryVehicleEncoding.verifyWords(snap.config))],
+        ['Kinds', esc((snap.config?.includedGroups || []).map((g) => GROUP_WORD[g] || 'Other folders').join(', '))],
         ['Original size', summary ? bytes(summary.sourceVideoBytes) : bytes(snap.counters?.sourceVideoBytes)],
         ['New size', summary ? bytes(summary.outputVideoBytes) : bytes(snap.counters?.outputVideoBytes)],
         ['Live encoder', snap.progress?.fps ? `${snap.progress.fps} frames/s` : ''],
@@ -291,11 +291,11 @@ async function overview(ctx) {
     const mine = v ? s.configs.find((c) => c.sourceRoot === footageOf(v) || vehicleForRoot(c.sourceRoot)?.id === v.id) : null;
     const on = Boolean(s.enabled && mine);
     const others = s.configs.filter((c) => c !== mine).map((c) => vehicleForRoot(c.sourceRoot)?.name || c.sourceRoot);
-    const ch = mine ? { codec: mine.codec, profile: mine.profileId, quality: mine.qualityLevel || 'balanced', keepOffTarget: mine.keepOffTarget === true, keepLarger: mine.keepLarger === true, groups: mine.includedGroups, mode: mine.outputMode, verify: mine.verifyMode || 'full' } : { ...lastChoices(), mode: canReplace() ? lastChoices().mode : 'separate' };
+    const ch = mine ? { codec: mine.codec, profile: mine.profileId, quality: mine.qualityLevel || 'balanced', keepOffTarget: mine.keepOffTarget === true, keepLarger: mine.keepLarger === true, groups: mine.includedGroups, mode: mine.outputMode, verifyByGroup: window.SentryVehicleEncoding.verification(mine).verifyByGroup } : { ...lastChoices(), mode: canReplace() ? lastChoices().mode : 'separate' };
     // (a size this form does not offer, set under Encoding per vehicle, is shown and kept)
     const profiles = ['conservative', 'balanced', 'aggressive', 'quality', ...(['custom', 'smallest'].includes(mine?.profileId) ? [mine.profileId] : [])];
     const profileWord = (p) => (p === 'custom' ? `Custom bitrate (${Number(mine.bitrateKbps) / 1000} Mbps)` : PROFILE_WORD[p]);
-    const verifies = [['quick', 'Quick (length, frames and driving data)'], ['full', 'Full (also plays every frame, slower)'], ...(ch.verify === 'off' ? [['off', 'Off (no checks)']] : [])];
+
     const win = s.window?.follow === 'off-peak' ? 'offpeak' : s.window ? 'hours' : 'any';
     const hours = Array.from({ length: 24 }, (_, h) => h);
     const hourName = (h) => new Date(2000, 0, 1, h).toLocaleTimeString([], hourOpts(clockPref.h24 ? { minute: '2-digit' } : {}));
@@ -309,6 +309,7 @@ async function overview(ctx) {
     return `<div class="card" id="auto"><div class="row-between"><div><h2>Automatic conversion</h2><p class="muted" style="margin-top:6px">New footage is converted by itself, a little at a time.</p></div>
         <label class="switch"><input type="checkbox" id="auto-on"${on ? ' checked' : ''}${v ? '' : ' disabled'}><span>${v ? `For ${esc(v.name)}` : 'Add a vehicle first'}</span></label></div>
       <p class="small" style="margin-top:12px">${chip(s.enabled ? 'On' : 'Off', s.enabled ? 'good' : 'grey')} <span class="muted">${esc(statusLine)}</span></p>
+      ${mine ? `<p class="small" style="margin-top:6px">Saved verification · ${esc(window.SentryVehicleEncoding.verifyWords(mine))}</p>` : ''}
       ${on && autoWhy(auto, mine.sourceRoot, (r) => vehicleForRoot(r)?.name || '') ? `<p class="small" style="margin-top:6px">${esc(autoWhy(auto, mine.sourceRoot, (r) => vehicleForRoot(r)?.name || ''))}.</p>` : ''}
       ${others.length ? `<p class="muted small" style="margin-top:6px">Also converting automatically: ${esc(others.join(', '))}.</p>` : ''}
       ${st.error ? `<div class="note note-warn" style="margin-top:10px">${icon('alert')}<span>The last check didn’t work: ${esc(describe({ code: st.error }))}</span></div>` : ''}
@@ -321,11 +322,11 @@ async function overview(ctx) {
         <label class="field"><span>Format</span><select class="input" name="codec"><option value="h265"${ch.codec === 'h265' ? ' selected' : ''}>H.265 (plays everywhere)</option><option value="av1"${ch.codec === 'av1' ? ' selected' : ''}>AV1 (smallest, slower)</option></select></label>
         <label class="field"><span>How much smaller</span><select class="input" name="profile">${profiles.map((p) => `<option value="${p}"${ch.profile === p ? ' selected' : ''}>${esc(profileWord(p))}</option>`).join('')}</select></label>
         <label class="field" data-quality${ch.profile === 'quality' ? '' : ' hidden'}><span>Quality level</span><select class="input" name="quality">${Object.entries(QUALITY_WORD).map(([q, t]) => `<option value="${q}"${ch.quality === q ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
-        <label class="field"><span>Check each copy</span><select class="input" name="verify">${verifies.map(([k, t]) => `<option value="${k}"${ch.verify === k ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
         <label class="check full"><input type="checkbox" name="offtarget"${ch.keepOffTarget ? ' checked' : ''}> <span>Keep clips that can’t shrink quite that much, as long as they’re still smaller than the original and pass every check</span></label>
         <label class="check full"><input type="checkbox" name="keeplarger"${ch.keepLarger ? ' checked' : ''}> <span>With constant quality: always convert, even a clip that comes out a little larger</span></label>
         <label class="field"><span>Originals</span><select class="input" name="mode"><option value="replace"${ch.mode === 'replace' ? ' selected' : ''}${canReplace() ? '' : ' disabled'}>Replace them once each copy checks out</option><option value="separate"${ch.mode === 'separate' ? ' selected' : ''}>Keep them; put copies in the converted folder</option></select></label>
-        <fieldset class="full" style="border:0;padding:0;margin:0"><legend class="field" style="margin-bottom:6px">Which footage</legend><div class="row">${GROUPS.map((g) => `<label class="check"><input type="checkbox" name="group" value="${g}"${ch.groups.includes(g) ? ' checked' : ''}> ${GROUP_WORD[g]}</label>`).join('')}</div></fieldset>
+        <fieldset class="full" style="border:0;padding:0;margin:0"><legend class="field" style="margin-bottom:6px">Which footage</legend><div class="row">${[...GROUPS, 'OtherClips'].map((g) => `<label class="check"><input type="checkbox" name="group" value="${g}"${ch.groups.includes(g) ? ' checked' : ''}> ${GROUP_WORD[g] || 'Other folders'}</label>`).join('')}</div></fieldset>
+        <div class="full field">Verification${window.SentryVehicleEncoding.verifyControls({ includedGroups: ch.groups, outputMode: ch.mode, verifyByGroup: ch.verifyByGroup })}</div>
         ${mine ? `<p class="full muted small">${mine.outputMode === 'separate' && mine.destinationRoot ? `Copies go to ${esc(mine.destinationRoot)}. ` : ''}Devices: ${esc(window.SentryVehicleEncoding.devicesWords(mine, info.answer?.devices || info.devices?.lanes))}. These stay as they are when you save here; change them under <a href="#/policies/per-car">Encoding per vehicle</a>.</p>` : ''}
         <div class="full row"><button class="btn btn-primary" type="submit">Save options</button><button class="btn" type="button" id="auto-check"${s.enabled ? '' : ' disabled'}>${icon('refresh')} Check now</button></div>
       </form></div></details></div>`;
@@ -433,6 +434,7 @@ async function overview(ctx) {
     const form = view.querySelector('#auto-form');
     if (form) {
       view.querySelector('#auto-more').addEventListener('toggle', (e) => { autoOpen = e.target.open; });
+      form.addEventListener('change', () => window.SentryVehicleEncoding.updateVerification(form, new FormData(form).getAll('group'), form.mode.value));
       form.window.onchange = () => {
         form.querySelectorAll('[data-hours]').forEach((x) => { x.hidden = form.window.value !== 'hours'; });
         form.querySelector('[data-window]').hidden = form.window.value === 'any';
@@ -465,7 +467,7 @@ async function overview(ctx) {
     const groups = f.getAll('group');
     if (!groups.length) return toast('Pick at least one kind of footage.', { kind: 'bad' });
     const mine = auto.settings.configs.find((c) => c.sourceRoot === footageOf(v) || vehicleForRoot(c.sourceRoot)?.id === v.id);
-    const ch = { mode: f.get('mode') === 'replace' && canReplace() ? 'replace' : 'separate', codec: f.get('codec'), profile: f.get('profile'), quality: f.get('quality') || mine?.qualityLevel || 'balanced', keepOffTarget: f.get('offtarget') === 'on', keepLarger: f.get('keeplarger') === 'on', groups, verify: f.get('verify') || (mine ? mine.verifyMode || 'full' : 'quick'), destination: '' };
+    const ch = { mode: f.get('mode') === 'replace' && canReplace() ? 'replace' : 'separate', codec: f.get('codec'), profile: f.get('profile'), quality: f.get('quality') || mine?.qualityLevel || 'balanced', keepOffTarget: f.get('offtarget') === 'on', keepLarger: f.get('keeplarger') === 'on', groups, ...window.SentryVehicleEncoding.readVerification(f, groups), destination: '' };
     if (ch.profile === 'smallest' && ch.codec !== 'h265') return toast('Smallest (CPU only) makes H.265 only. Pick H.265 or another size.', { kind: 'bad' });
     // what the form does not show of a vehicle's own settings (folder, devices, order, bitrate) stays as it is
     const changed = () => {
@@ -483,20 +485,20 @@ async function overview(ctx) {
         ...(ch.keepOffTarget && target ? { keepOffTarget: true } : {}),
         ...(ch.keepLarger && !target ? { keepLarger: true } : {}),
         outputMode: ch.mode,
-        includedGroups: GROUPS.filter((g) => groups.includes(g)),
+        includedGroups: [...GROUPS, 'OtherClips'].filter((g) => groups.includes(g)),
         replacementConfirmed: ch.mode === 'replace',
-        verifyMode: ch.verify
+        verifyMode: ch.verifyMode, verifyByGroup: ch.verifyByGroup
       };
     };
     // the form still as it was drawn from the vehicle's settings: only the schedule is saved
     const unchanged = mine && ch.codec === mine.codec && ch.profile === mine.profileId
-      && (ch.profile !== 'quality' || ch.quality === (mine.qualityLevel || 'balanced')) && ch.verify === (mine.verifyMode || 'full')
+      && (ch.profile !== 'quality' || ch.quality === (mine.qualityLevel || 'balanced')) && JSON.stringify(ch.verifyByGroup) === JSON.stringify(window.SentryVehicleEncoding.verification(mine).verifyByGroup)
       && ch.keepOffTarget === (mine.keepOffTarget === true) && ch.keepLarger === (mine.keepLarger === true)
-      && ch.mode === (mine.outputMode === 'replace' && canReplace() ? 'replace' : 'separate') && GROUPS.every((g) => groups.includes(g) === mine.includedGroups.includes(g));
+      && ch.mode === (mine.outputMode === 'replace' && canReplace() ? 'replace' : 'separate') && [...GROUPS, 'OtherClips'].every((g) => groups.includes(g) === mine.includedGroups.includes(g));
     return busy(btn, async () => {
       try {
         if (turnOn) {
-          if (ch.mode === 'replace' && mine?.outputMode !== 'replace' && !(await confirmDialog({ title: 'Replace originals automatically?', body: `<p>New clips of ${esc(v.name)} will be converted and each original replaced once its smaller copy has been checked (picture, length, frames and driving data).</p>`, ok: 'Turn it on' }))) {
+          if (ch.mode === 'replace' && mine?.outputMode !== 'replace' && !(await confirmDialog({ title: 'Replace originals automatically?', body: `<p>New clips of ${esc(v.name)} will be converted and each original replaced once its smaller copy has been checked. ${window.SentryVehicleEncoding.verifyWarning({ ...ch, outputMode: ch.mode, includedGroups: groups })}</p>`, ok: 'Turn it on' }))) {
             draw();
             return;
           }
@@ -594,7 +596,7 @@ function showSaved() {
     onLoad: (c) => {
       store.set('choices', {
         ...store.get('choices', {}), vehicleId: v.id, mode: c.outputMode, codec: c.codec, profile: c.profileId, quality: c.qualityLevel || 'balanced',
-        keepOffTarget: c.keepOffTarget === true, keepLarger: c.keepLarger === true, groups: c.includedGroups, verify: c.verifyMode, destination: c.destinationRoot || ''
+        keepOffTarget: c.keepOffTarget === true, keepLarger: c.keepLarger === true, groups: c.includedGroups, verifyByGroup: window.SentryVehicleEncoding.verification(c).verifyByGroup, destination: c.destinationRoot || ''
       });
       toast(`${v.name}’s saved settings are ready in the guided flow.`, { kind: 'good' });
       location.hash = '#/encoder/new';
@@ -637,7 +639,7 @@ async function wizard(ctx) {
       return `<h2>Which footage?</h2><p class="muted" style="margin:6px 0 18px">Pick the vehicle and the kinds of clips to convert.</p>
         <div class="choices compact" role="group" aria-label="Vehicle">${state.vehicles.map((x) => `<button type="button" class="choice" data-vehicle="${esc(x.id)}" aria-pressed="${x.id === ch.vehicleId}"><span class="choice-icon">${icon('car')}</span><span><b>${esc(x.name)}</b><span>${x.inventory ? `${plural(x.inventory.recordings, 'recording')} · ${bytes(x.inventory.bytes)}` : 'Not scanned yet'}</span></span></button>`).join('')}</div>
         <h3 style="margin:22px 0 10px">Kinds of clips</h3>
-        <div class="stack-sm">${GROUPS.map((g) => `<label class="check"><input type="checkbox" data-group="${g}"${ch.groups.includes(g) ? ' checked' : ''}> <span><b>${GROUP_WORD[g]}</b> <span class="muted">${g === 'RecentClips' ? 'everyday driving' : g === 'SavedClips' ? 'clips you saved with the horn or the screen' : 'what the car saw while parked'}</span></span></label>`).join('')}</div>`;
+        <div class="stack-sm">${[...GROUPS, 'OtherClips'].map((g) => `<label class="check"><input type="checkbox" data-group="${g}"${ch.groups.includes(g) ? ' checked' : ''}> <span><b>${GROUP_WORD[g] || 'Other folders'}</b> <span class="muted">${g === 'RecentClips' ? 'everyday driving' : g === 'SavedClips' ? 'clips you saved with the horn or the screen' : g === 'SentryClips' ? 'what the car saw while parked' : 'clips outside the three Tesla folders'}</span></span></label>`).join('')}</div>`;
     }
     if (step === 3) {
       return `<h2>How small?</h2><p class="muted" style="margin:6px 0 18px">The defaults suit most people.</p>
@@ -649,16 +651,17 @@ async function wizard(ctx) {
         <div class="choices compact" role="group" aria-label="How much smaller">${[['conservative', 'Light', 'About 5% smaller, looks identical'], ['balanced', 'Balanced', 'About 20% smaller. Recommended'], ['aggressive', 'Strong', 'About half the size'], ['quality', 'Constant quality', 'Size varies: still scenes shrink most']].map(([p, t, d]) => `<button type="button" class="choice" data-profile="${p}" aria-pressed="${ch.profile === p}"><span><b>${t}</b><span>${d}</span></span></button>`).join('')}</div>
         ${ch.profile === 'quality' ? `<label class="check" style="margin-top:14px"><input type="checkbox" id="keeplarger"${ch.keepLarger ? ' checked' : ''}> <span>Always convert, even a clip that comes out a little larger (after two tries at a lower bitrate)</span></label>` : `<label class="check" style="margin-top:14px"><input type="checkbox" id="offtarget"${ch.keepOffTarget ? ' checked' : ''}> <span>Keep clips that can’t shrink quite that much, as long as they’re still smaller than the original and pass every check</span></label>`}
         ${ch.profile === 'quality' ? `<label class="field" style="margin-top:14px"><span>Quality</span><select class="input" id="quality">${Object.entries(QUALITY_WORD).map(([k, t]) => `<option value="${k}"${ch.quality === k ? ' selected' : ''}>${t}</option>`).join('')}</select></label>` : ''}
-        ${details('More details', `<label class="field"><span>How carefully to check each result</span><select class="input" id="verify"${ch.mode === 'replace' ? ' disabled' : ''}><option value="quick"${ch.mode !== 'replace' && ch.verify === 'quick' ? ' selected' : ''}>Quick: streams, length, frames, size and driving data (recommended)</option><option value="full"${ch.mode === 'replace' || ch.verify === 'full' ? ' selected' : ''}>Thorough: also decodes every frame (slower)</option></select>${ch.mode === 'replace' ? '<span class="muted small">Replacing originals always checks thoroughly.</span>' : ''}</label>
+        <div class="field" style="margin-top:14px">Verification${window.SentryVehicleEncoding.verifyControls({ includedGroups: ch.groups, outputMode: ch.mode, verifyByGroup: ch.verifyByGroup })}</div>
+        ${details('More details', `
           ${ch.mode === 'separate' ? `<label class="field" style="margin-top:12px"><span>Where the copies go</span><div class="row" style="flex-wrap:nowrap"><input class="input mono" id="dest" value="${esc(ch.destination || defaultDestination(v()))}" style="flex:1;min-width:0"><button class="btn" type="button" id="browse">Browse</button></div></label>` : ''}
           <p class="muted small" style="margin-top:12px">Clips at once: ${parallelConfig().concurrency}${parallelConfig().lanes ? ` across ${plural(parallelConfig().lanes.length, 'device')}` : ''}. Change it on the Encoder page.</p>`, ch.mode === 'separate')}`;
     }
     const x = v();
     return `<h2>Ready when you are</h2><p class="muted" style="margin:6px 0 18px">Here’s what will happen.</p>
       <ul class="summary-list">
-        <li>${icon('car')}<span>Convert <b>${esc(x.name)}</b>’s ${esc(ch.groups.map((g) => GROUP_WORD[g].toLowerCase()).join(', '))}${x.inventory ? ` (up to ${bytes(x.inventory.bytes)})` : ''}.</span></li>
+        <li>${icon('car')}<span>Convert <b>${esc(x.name)}</b>’s ${esc(ch.groups.map((g) => (GROUP_WORD[g] || 'Other folders').toLowerCase()).join(', '))}${x.inventory ? ` (up to ${bytes(x.inventory.bytes)})` : ''}.</span></li>
         <li>${icon('sparkle')}<span>To <b>${CODEC_WORD[ch.codec]}</b>, ${esc(PROFILE_WORD[ch.profile].toLowerCase())}${ch.profile === 'quality' ? `, ${QUALITY_WORD[ch.quality].toLowerCase()}` : ''}.</span></li>
-        <li>${icon('shieldCheck')}<span>Every converted clip is checked (${ch.verify === 'full' || ch.mode === 'replace' ? 'thoroughly' : 'quickly'}) against its original, driving data included.</span></li>
+        <li>${icon('shieldCheck')}<span>Verification · ${window.SentryVehicleEncoding.verifyWords(configFrom(ch, x))} <strong>${window.SentryVehicleEncoding.verifyWarning(configFrom(ch, x))}</strong></span></li>
         <li>${icon(ch.mode === 'replace' ? 'restore' : 'folder')}<span>${ch.mode === 'replace' ? 'Then it takes the original’s place. Each original is backed up first and put back if anything goes wrong.' : `Copies go to <span class="mono">${esc(ch.destination || defaultDestination(x))}</span>; originals stay as they are.`}</span></li>
         <li>${icon('clock')}<span>It runs in the background. You can pause or stop it any time.</span></li>
       </ul>
@@ -679,13 +682,15 @@ async function wizard(ctx) {
   const wire = () => {
     view.querySelectorAll('[data-mode]').forEach((b) => { b.onclick = () => { ch.mode = b.dataset.mode; remember(); step = 2; draw(); }; });
     view.querySelectorAll('[data-vehicle]').forEach((b) => { b.onclick = () => { ch.vehicleId = b.dataset.vehicle; ch.destination = ''; remember(); draw(); }; });
-    view.querySelectorAll('[data-group]').forEach((b) => { b.onchange = () => { ch.groups = GROUPS.filter((g) => view.querySelector(`[data-group="${g}"]`).checked); remember(); }; });
+    view.querySelectorAll('[data-group]').forEach((b) => { b.onchange = () => { ch.groups = [...GROUPS, 'OtherClips'].filter((g) => view.querySelector(`[data-group="${g}"]`).checked); remember(); }; });
     view.querySelectorAll('[data-codec]').forEach((b) => { b.onclick = () => { ch.codec = b.dataset.codec; remember(); draw(); }; });
     view.querySelectorAll('[data-profile]').forEach((b) => { b.onclick = () => { ch.profile = b.dataset.profile; remember(); draw(); }; });
     view.querySelector('#quality')?.addEventListener('change', (e) => { ch.quality = e.target.value; remember(); });
     view.querySelector('#offtarget')?.addEventListener('change', (e) => { ch.keepOffTarget = e.target.checked; remember(); });
     view.querySelector('#keeplarger')?.addEventListener('change', (e) => { ch.keepLarger = e.target.checked; remember(); });
-    view.querySelector('#verify')?.addEventListener('change', (e) => { ch.verify = e.target.value; remember(); });
+    view.querySelectorAll('[data-verify-group]').forEach((select) => {
+      select.onchange = () => { ch.verifyByGroup = window.SentryVehicleEncoding.updateVerification(view, ch.groups, ch.mode); remember(); };
+    });
     view.querySelector('#dest')?.addEventListener('change', (e) => { ch.destination = e.target.value.trim(); remember(); });
     view.querySelector('#browse')?.addEventListener('click', async () => {
       const chosen = await pickFolder(ch.destination || info.context?.outputRoots?.[0]);

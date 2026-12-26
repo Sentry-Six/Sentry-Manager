@@ -543,14 +543,6 @@
     removeAllListeners: (channel) => listeners.delete(channel)
   };
 
-  // Telemetry checks can never be Off in Sentry Manager (insurance requirement;
-  // the server upgrades Off to Quick as well), so the choice is removed.
-  window.addEventListener('DOMContentLoaded', () => {
-    const select = document.getElementById('converterVerifyMode');
-    select?.querySelector('option[value="off"]')?.remove();
-    if (select && !select.value) select.value = 'quick';
-  });
-
   // Viewer tab: paused while you are on another tab, through Studio's own
   // play / pause button so its state stays right. Playback that starts while
   // away (autoplay after loading, the next clip) is stopped as well.

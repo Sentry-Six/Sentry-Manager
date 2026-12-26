@@ -3,8 +3,9 @@
   "builds": [
     {
       "build": "next",
-      "title": "Clearer Encoder results for damaged files",
+      "title": "Encoder checks by folder, steadier helper PCs and clearer results for damaged files",
       "changes": [
+        { "type": "new", "text": "Choose Full or Quick checks for each Encoder folder, even when replacing originals. Every folder starts on Full." },
         { "type": "fixed", "text": "The Encoder now lists files with an invalid MP4 start under “Kept as recorded” and explains why it left them unchanged." },
         { "type": "fixed", "text": "The Encoder no longer lets you retry an older conversion while another job is using the same footage folder." },
         { "type": "fixed", "text": "When a trusted helper PC sends back several clips, the server now limits how many it checks at once to reduce CPU and memory use." }

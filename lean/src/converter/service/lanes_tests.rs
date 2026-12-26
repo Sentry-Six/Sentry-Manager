@@ -1195,13 +1195,18 @@ fn retry_failed_does_not_start_the_next_part_again() {
     }
     let h = Harness::new(HarnessOptions { clips: 3, hold: false, verify_ok: true, clip_limit: Some(2), ..Default::default() });
     fs::write(h.ctl.join("fail-if"), "front.mp4").unwrap();
-    let first = h.service().start(&h.config(json!({}))).unwrap();
+    let modes = json!({"SavedClips":"full","RecentClips":"quick"});
+    let first = h.service().start(&h.config(json!({"verifyByGroup":modes}))).unwrap();
     let jobs = || h.service().list().unwrap();
     assert!(until(|| jobs().len() == 2 && jobs().iter().all(|j| ["completed", "failed"].contains(&j["state"].as_str().unwrap_or("")))), "the next part runs by itself");
     assert!(until(|| h.service().get(&first).unwrap()["moreAfter"].is_null()), "the first part no longer names it");
     fs::remove_file(h.ctl.join("fail-if")).unwrap();
     h.service().retry_failed(&first).unwrap();
     assert_eq!(results(&h.finish_job(&first)), vec!["completed:converted"; 2]);
+    for job in jobs() {
+        assert_eq!(job["config"]["verifyByGroup"], modes, "Retry and the next part keep each group's mode");
+        assert_eq!(job["config"]["verifyMode"], "full");
+    }
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(jobs().len(), 2, "the next part is not run again");
 }

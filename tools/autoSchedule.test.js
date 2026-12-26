@@ -88,9 +88,15 @@ test('daylight: the schedule goes without settings, unless the settings were cha
   assert.deepEqual([sent.length, sent[0].enabled, sent[0].intervalMinutes, 'config' in sent[0]], [1, true, 180, false]);
   // a setting changed: only that one changes, the vehicle's level, check, order and clips at once stay
   sent = await save({ turnOn: true, configs: [car('/a')], fields: { ...fields, codec: 'h265' } });
-  assert.deepEqual(sent[0].config, { ...car('/a'), codec: 'h265' });
-  sent = await save({ turnOn: true, configs: [car('/a')], fields: { ...fields, quality: 'small', verify: 'quick' } });
-  assert.deepEqual(sent[0].config, { ...car('/a'), qualityLevel: 'small', verifyMode: 'quick' });
+  assert.deepEqual(sent[0].config, { ...car('/a'), codec: 'h265', verifyByGroup: { SentryClips: 'full' } });
+  sent = await save({ turnOn: true, configs: [car('/a')], fields: { ...fields, quality: 'small', 'verify-SentryClips': 'quick' } });
+  assert.deepEqual(sent[0].config, { ...car('/a'), qualityLevel: 'small', verifyByGroup: { SentryClips: 'quick' } });
+  const mixed = car('/a', { includedGroups: ['SentryClips', 'OtherClips'], verifyByGroup: { SentryClips: 'full', OtherClips: 'quick' } });
+  const edits = { ...fields, group: mixed.includedGroups, 'verify-OtherClips': 'quick' };
+  sent = await save({ turnOn: true, configs: [mixed], fields: edits });
+  assert.equal('config' in sent[0], false);
+  sent = await save({ turnOn: true, configs: [mixed], fields: { ...edits, 'verify-OtherClips': 'full' } });
+  assert.deepEqual(sent[0].config.verifyByGroup, { SentryClips: 'full', OtherClips: 'full' });
   // a custom bitrate and a folder of its own are kept, and Smallest too
   const { qualityLevel, ...noLevel } = car('/a', { outputMode: 'separate', destinationRoot: '/out/mine', replacementConfirmed: false, networkMode: 'auto' });
   for (const size of [{ profileId: 'custom', bitrateKbps: 4000 }, { codec: 'h265', profileId: 'smallest' }]) {
@@ -99,7 +105,7 @@ test('daylight: the schedule goes without settings, unless the settings were cha
     sent = await save({ turnOn: true, configs: [mine], fields: shown });
     assert.deepEqual([sent.length, 'config' in sent[0]], [1, false], mine.profileId);
     sent = await save({ turnOn: true, configs: [mine], fields: { ...shown, group: ['RecentClips', 'SentryClips'] } });
-    assert.deepEqual(sent[0].config, { ...mine, includedGroups: ['RecentClips', 'SentryClips'] });
+    assert.deepEqual(sent[0].config, { ...mine, includedGroups: ['RecentClips', 'SentryClips'], verifyByGroup: { SentryClips: 'full', RecentClips: 'full' } });
   }
   // a vehicle that is not automatic yet goes by the form
   sent = await save({ turnOn: true, configs: [], fields });

@@ -44,12 +44,6 @@ html[data-embed="encoder"] #converterChooseSource {
 }
 .converter-path-control .sm-vehicle-select { flex: none; margin-left: 8px; }
 
-/* Verification can never be Off in Sentry Manager (insurance); the shim
-   removes the option and the server upgrades Off to Quick. */
-#converterVerifyMode option[value="off"] {
-  display: none !important;
-}
-
 /* Desktop-only features: the server always runs, so there is no tray icon
    or start-at-sign-in for automatic conversion. */
 [data-web-hidden],

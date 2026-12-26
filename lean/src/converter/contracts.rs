@@ -25,7 +25,7 @@ pub fn smallest_maxrate(source_bytes: f64, duration_seconds: f64) -> Option<u64>
 }
 pub const QUALITY_LEVELS: [&str; 3] = ["high", "balanced", "small"];
 pub const VERIFY_MODES: [&str; 3] = ["off", "quick", "full"];
-pub const DEFAULT_VERIFY_MODE: &str = "quick";
+pub const DEFAULT_VERIFY_MODE: &str = "full";
 pub const CUSTOM_BITRATE_KBPS_MIN: i64 = 250;
 pub const CUSTOM_BITRATE_KBPS_MAX: i64 = 100_000;
 pub const CONCURRENCY_MIN: i64 = 1;
@@ -74,16 +74,29 @@ pub fn is_valid_verify_mode(m: &str) -> bool {
     VERIFY_MODES.contains(&m)
 }
 
-/// effectiveVerifyMode(config): replacing originals always decodes the whole replacement
-/// first, since the original is deleted once it is saved (Quick never decodes a picture).
-pub fn effective_verify_mode(verify_mode: Option<&str>, output_mode: Option<&str>) -> &'static str {
-    if output_mode == Some("replace") {
-        return "full";
+pub fn valid_group_verification(value: &serde_json::Value) -> bool {
+    value.as_object().is_some_and(|m| m.iter().all(|(group, mode)| {
+        (GROUPS.contains(&group.as_str()) || group == super::scanner::OTHER) && (mode == "full" || mode == "quick")
+    }))
+}
+
+/// Only an explicit group choice can opt out of Full for replacement. Older
+/// Replace jobs often *stored* quick even though the worker always ran Full.
+/// The scanner records Other as null. A missing or unknown group is not Other.
+pub fn effective_verify_mode(config: &serde_json::Value, group: Option<&serde_json::Value>) -> &'static str {
+    use serde_json::Value;
+    let key = match group {
+        Some(Value::Null) => super::scanner::OTHER,
+        Some(Value::String(s)) if GROUPS.contains(&s.as_str()) || s == super::scanner::OTHER => s,
+        _ => return DEFAULT_VERIFY_MODE,
+    };
+    if let Some(modes) = config.get("verifyByGroup") {
+        return if modes[key] == "quick" { "quick" } else { DEFAULT_VERIFY_MODE };
     }
-    match verify_mode {
-        Some("off") => "off",
-        Some("quick") => "quick",
-        _ => "full",
+    match (config["outputMode"].as_str(), config["verifyMode"].as_str()) {
+        (Some("separate"), Some("off")) => "off",
+        (Some("separate"), Some("quick")) => "quick",
+        _ => DEFAULT_VERIFY_MODE,
     }
 }
 
@@ -368,17 +381,42 @@ mod tests {
     }
 
     #[test]
+    fn group_verification_requires_an_explicit_quick_choice_for_replacement() {
+        use serde_json::{json, Value};
+        let mode = |c: &Value, g: Value| effective_verify_mode(c, Some(&g));
+        for output in ["separate", "replace"] {
+            let mut c = json!({"outputMode":output});
+            for group in ["SavedClips", "SentryClips", "RecentClips", "OtherClips"] {
+                assert_eq!(mode(&c, json!(group)), "full");
+            }
+            for old in ["full", "quick", "off"] {
+                c["verifyMode"] = json!(old);
+                assert_eq!(mode(&c, Value::Null), if output == "replace" { "full" } else { old });
+            }
+            c["verifyMode"] = json!("quick");
+            c["verifyByGroup"] = json!({"SavedClips":"full","RecentClips":"quick","OtherClips":"quick"});
+            assert_eq!(mode(&c, json!("SavedClips")), "full");
+            assert_eq!(mode(&c, json!("SentryClips")), "full");
+            assert_eq!(mode(&c, json!("RecentClips")), "quick");
+            assert_eq!(mode(&c, Value::Null), "quick");
+            assert_eq!(mode(&c, json!("OtherClips")), "quick");
+            assert_eq!(mode(&c, json!("Unknown")), "full");
+            assert_eq!(effective_verify_mode(&c, None), "full");
+            c["verifyByGroup"] = json!({"SentryClips":"quick","SavedClips":"quick","RecentClips":"off"});
+            assert_eq!(mode(&c, json!("SentryClips")), "quick");
+            assert_eq!(mode(&c, json!("SavedClips")), "quick");
+            assert_eq!(mode(&c, json!("RecentClips")), "full");
+            assert_eq!(mode(&c, Value::Null), "full");
+        }
+    }
+
+    #[test]
     fn sizes_and_ids() {
         assert_eq!(target_output_bytes(1000, "balanced"), 800.0);
         assert!(is_within_profile(1000, 820, "balanced"));
         assert!(!is_within_profile(1000, 821, "balanced"));
         assert!(is_within_profile(1000, 1, "aggressive"));
         assert!(!has_size_target("custom") && !has_size_target("quality") && !has_size_target("smallest") && has_size_target("balanced"));
-        assert_eq!(effective_verify_mode(Some("off"), Some("replace")), "full");
-        assert_eq!(effective_verify_mode(Some("quick"), Some("replace")), "full");
-        assert_eq!(effective_verify_mode(Some("quick"), Some("separate")), "quick");
-        assert_eq!(effective_verify_mode(Some("off"), Some("separate")), "off");
-        assert_eq!(effective_verify_mode(None, None), "full");
         assert!(is_device_id("cpu") && is_device_id("pci:0000:01:00.0") && is_device_id("node:abcdef012345") && is_device_id("node:abcdef012345@cpu"));
         assert!(!is_device_id("pci:0000:01:00.8") && !is_device_id("node:ABCDEF012345") && !is_device_id("node:abcdef012345@") && !is_device_id("gpu"));
         assert_eq!(node_key_of("node:abcdef012345@pci:0000:01:00.0"), Some("node:abcdef012345"));

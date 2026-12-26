@@ -24,7 +24,7 @@ const PHASES = [['inspect', 'Inspect'], ['source', 'Read source'], ['timeline', 
 
 // (what was saved over the defaults: the Nodes page may have saved only a lane)
 const form = Object.assign({
-  codec: 'h265', profileId: 'balanced', qualityLevel: 'balanced', bitrateKbps: 2500, keepOffTarget: false, keepLarger: false, outputMode: 'replace', verifyMode: 'quick',
+  codec: 'h265', profileId: 'balanced', qualityLevel: 'balanced', bitrateKbps: 2500, keepOffTarget: false, keepLarger: false, outputMode: 'replace', verifyByGroup: {},
   groups: ['SavedClips', 'SentryClips', 'RecentClips'], included: ['RecentClips', 'SavedClips', 'SentryClips'], networkMode: 'auto', concurrency: 2, lanes: {}, dest: {}
 }, store.get('enc-form', {}));
 const saveForm = () => store.set('enc-form', form);
@@ -133,7 +133,7 @@ export default {
       const lanes = Array.isArray(cfg.lanes) && cfg.lanes.length ? cfg.lanes : null;
       const prog = snap.progress || {};
       const since = pausedLine(snap, clockPref.h24);
-      const headHtml = `<p class="muted small">${esc(veh?.name || cfg.sourceRoot || '')} · ${esc(CODEC[cfg.codec] || cfg.codec || '')} · ${esc((PROFILES.find((x) => x[0] === cfg.profileId) || [])[1] || (cfg.profileId === 'smallest' ? 'Smallest (CPU only)' : cfg.profileId) || '')}${cfg.qualityLevel ? ` (${esc(cfg.qualityLevel)})` : ''} · ${cfg.outputMode === 'replace' ? 'replacing originals' : 'separate folder'} · verify ${esc(cfg.outputMode === 'replace' ? 'full' : cfg.verifyMode || 'full')}${cfg.autoConvert ? ' · automatic' : ''}</p>
+      const headHtml = `<p class="muted small">${esc(veh?.name || cfg.sourceRoot || '')} · ${esc(CODEC[cfg.codec] || cfg.codec || '')} · ${esc((PROFILES.find((x) => x[0] === cfg.profileId) || [])[1] || (cfg.profileId === 'smallest' ? 'Smallest (CPU only)' : cfg.profileId) || '')}${cfg.qualityLevel ? ` (${esc(cfg.qualityLevel)})` : ''} · ${cfg.outputMode === 'replace' ? 'replacing originals' : 'separate folder'} · verify ${esc(window.SentryVehicleEncoding.verifyWords(cfg))}${cfg.autoConvert ? ' · automatic' : ''}</p>
         <h2 style="font-size:30px;font-weight:250;margin:6px 0 ${since ? 6 : 16}px">${esc(recovery ? (snap.startupRecovering ? 'Recovering the job' : 'A clip needs attention') : STATE_TEXT[snap.state] || snap.state)}</h2>${since ? `<p class="small" data-paused style="color:var(--warn);margin:0 0 16px">${esc(since)}</p>` : ''}`;
       const statsHtml = `        <div class="enc-stats">
           <div class="stat"><span class="stat-label">Clips</span><span class="stat-val">${c.done} / ${c.total}</span>${meter(c.fraction * 100)}</div>
@@ -259,7 +259,7 @@ export default {
       const v = veh();
       if (!v) throw new Error('Add a vehicle first.');
       const replace = form.outputMode === 'replace';
-      const included = GROUPS.map(([g]) => g).filter((g) => form.included.includes(g));
+      const included = [...GROUPS.map(([g]) => g), 'OtherClips'].filter((g) => form.included.includes(g));
       if (!included.length) throw new Error('Pick at least one kind of clip.');
       const cfg = {
         sourceRoot: footageRoot(v),
@@ -271,7 +271,7 @@ export default {
         includedGroups: included,
         groupOrder: [...form.groups],
         replacementConfirmed: replace ? confirmed : false,
-        verifyMode: replace ? 'full' : form.verifyMode
+        ...window.SentryVehicleEncoding.verification({ ...form, includedGroups: included })
       };
       if (!replace && !cfg.destinationRoot) throw new Error('Choose a folder for the converted copies.');
       if (form.profileId === 'custom') cfg.bitrateKbps = Math.round(Number(form.bitrateKbps));
@@ -326,12 +326,13 @@ export default {
           ${replace ? `<label class="check note warn" style="padding:6px 14px"><input type="checkbox" id="f-confirm"${confirmed ? ' checked' : ''}> I understand the originals of ${esc(v.name)} are replaced by the verified, smaller files.</label>`
             : `<div class="row" style="align-items:flex-end"><label class="field" style="flex:1;min-width:220px">Folder for the copies<input class="input mono" id="f-dest" value="${esc(destFor(v))}" autocomplete="off" spellcheck="false"></label><button class="btn" type="button" id="f-browse">${icon('folder')} Browse</button></div>`}
           <div class="form">
-            <div class="field">Verify<div class="seg big" role="group" aria-label="Verify">${[['quick', 'Quick'], ['full', 'Full (decode every frame)']].map(([k, l]) => `<button type="button" data-f="verifyMode" data-v="${k}" aria-pressed="${(form.outputMode === 'replace' ? 'full' : form.verifyMode) === k}">${l}</button>`).join('')}</div>${form.outputMode === 'replace' ? '<p class="muted small">Replacing originals always uses Full.</p>' : ''}</div>
             ${multiDevice() ? '' : `<div class="field">Conversions at once<div class="stepper" role="group" aria-label="Conversions at once"><button class="btn ghost" type="button" data-fc="-1" aria-label="Fewer">−</button><output id="f-conc">${form.concurrency}</output><button class="btn ghost" type="button" data-fc="1" aria-label="More">+</button></div></div>`}
           </div>
           ${multiDevice() ? `<div class="field">Conversions at once, per device<div class="lane-list">${laneSteppers([], false)}</div></div>` : ''}
           <p class="muted small cpu-limit" id="f-cpulimit" role="status" hidden></p>
-          <div class="field">Clips, in this order<ol class="order">${form.groups.map((g, i) => `<li><label class="check"><input type="checkbox" data-group="${g}"${form.included.includes(g) ? ' checked' : ''}> ${esc(GROUPS.find((x) => x[0] === g)[1])}</label><button class="btn ghost icon" type="button" data-up="${i}" aria-label="Move ${esc(GROUPS.find((x) => x[0] === g)[1])} up"${i ? '' : ' disabled'}>${icon('up')}</button></li>`).join('')}</ol></div>
+          <div class="field">Clips, in this order<ol class="order">${form.groups.map((g, i) => `<li><label class="check"><input type="checkbox" data-group="${g}"${form.included.includes(g) ? ' checked' : ''}> ${esc(GROUPS.find((x) => x[0] === g)[1])}</label><button class="btn ghost icon" type="button" data-up="${i}" aria-label="Move ${esc(GROUPS.find((x) => x[0] === g)[1])} up"${i ? '' : ' disabled'}>${icon('up')}</button></li>`).join('')}</ol>
+            <label class="check"><input type="checkbox" data-group="OtherClips"${form.included.includes('OtherClips') ? ' checked' : ''}> Other folders</label></div>
+          <div class="field">Verification${window.SentryVehicleEncoding.verifyControls({ ...form, includedGroups: form.included })}</div>
           <details class="more-info"><summary>Network</summary><div class="seg big" role="group" aria-label="Network mode" style="margin-top:6px">${[['auto', 'Automatic'], ['staging', 'Copy to the server first'], ['direct', 'Read in place']].map(([k, l]) => `<button type="button" data-f="networkMode" data-v="${k}" aria-pressed="${form.networkMode === k}">${l}</button>`).join('')}</div></details>
           <p class="err" id="start-err" role="alert"></p>
           <div class="actions"><button class="btn primary" type="submit" id="f-start"${busy ? ' disabled' : ''}>${icon('play')} Start converting ${esc(v.name)}</button></div>
@@ -351,7 +352,7 @@ export default {
         onLoad: (c) => {
           const f = window.SentryVehicleEncoding.formFields(c, form);
           Object.assign(form, {
-            codec: f.codec, profileId: f.profileId, outputMode: f.outputMode, verifyMode: f.verifyMode, keepOffTarget: f.keepOffTarget, keepLarger: f.keepLarger,
+            codec: f.codec, profileId: f.profileId, outputMode: f.outputMode, verifyByGroup: f.verifyByGroup, keepOffTarget: f.keepOffTarget, keepLarger: f.keepLarger,
             included: f.groups, ...(f.groupOrder ? { groups: f.groupOrder } : {}), ...(f.bitrateKbps ? { bitrateKbps: f.bitrateKbps } : {}),
             ...(f.qualityLevel ? { qualityLevel: f.qualityLevel } : {}), ...(f.lanes ? { lanes: f.lanes } : { concurrency: f.concurrency })
           });
@@ -381,7 +382,7 @@ export default {
       const autoNow = whyNow();
       panel.innerHTML = `<div class="panel-head"><h2>Automatic conversion</h2><span class="chip ${s.enabled ? 'green' : ''}">${s.enabled ? 'On' : 'Off'}</span></div>
         <p class="lead">New footage is converted by itself, with the settings above, for the vehicles you turn on here.</p>
-        ${(s.configs || []).length ? `<ul class="list" style="margin-top:14px">${s.configs.map((c) => `<li class="attn"><div><b>${esc(name(c.sourceRoot))}</b><br><span class="muted small">${esc(CODEC[c.codec] || c.codec)} · ${esc(window.SentryVehicleEncoding.sizeWords(c, { short: true }))} · ${c.outputMode === 'replace' ? 'replace originals' : 'separate folder'}${st.activeSource === c.sourceRoot ? ' · converting now' : ''}</span></div><button class="btn sm" type="button" data-auto-remove="${esc(c.sourceRoot)}">Remove</button></li>`).join('')}</ul>` : '<p class="muted small" style="margin-top:10px">No vehicle is converted automatically.</p>'}
+        ${(s.configs || []).length ? `<ul class="list" style="margin-top:14px">${s.configs.map((c) => `<li class="attn"><div><b>${esc(name(c.sourceRoot))}</b><br><span class="muted small">${esc(CODEC[c.codec] || c.codec)} · ${esc(window.SentryVehicleEncoding.sizeWords(c, { short: true }))} · ${c.outputMode === 'replace' ? 'replace originals' : 'separate folder'} · verify ${esc(window.SentryVehicleEncoding.verifyWords(c))}${st.activeSource === c.sourceRoot ? ' · converting now' : ''}</span></div><button class="btn sm" type="button" data-auto-remove="${esc(c.sourceRoot)}">Remove</button></li>`).join('')}</ul>` : '<p class="muted small" style="margin-top:10px">No vehicle is converted automatically.</p>'}
         <div class="form" style="margin-top:16px">
           <label class="field">How often<select class="input" id="a-int">${INTERVALS.map(([m, l]) => `<option value="${m}"${s.intervalMinutes === m ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
           <label class="field">When<select class="input" id="a-win"><option value="any"${winMode === 'any' ? ' selected' : ''}>Any time</option><option value="offpeak"${winMode === 'offpeak' ? ' selected' : ''}>Off-peak electricity hours</option><option value="hours"${winMode === 'hours' ? ' selected' : ''}>Between set hours</option></select></label>
@@ -636,9 +637,10 @@ export default {
       if (t.id === 'f-keeplarger') { form.keepLarger = t.checked; saveForm(); return; }
       if (t.id === 'f-dest') { form.dest[veh().id] = t.value.trim(); saveForm(); return; }
       if (t.id === 'f-bitrate') { form.bitrateKbps = Number(t.value); saveForm(); return; }
-      if (t.matches('[data-group]')) {
+      if (t.matches('[data-group], [data-verify-group]')) {
         const g = t.dataset.group;
-        form.included = t.checked ? [...new Set([...form.included, g])] : form.included.filter((x) => x !== g);
+        if (g) form.included = t.checked ? [...new Set([...form.included, g])] : form.included.filter((x) => x !== g);
+        form.verifyByGroup = window.SentryVehicleEncoding.updateVerification(t.form, form.included, form.outputMode);
         saveForm();
         return;
       }
@@ -703,7 +705,7 @@ export default {
       const codecs = [$('#b-h265', body)?.checked && 'h265', $('#b-av1', body)?.checked && 'av1'].filter(Boolean);
       if (!codecs.length) { toast('Pick H.265, AV1 or both.', 'bad'); return; }
       const v = veh();
-      const req = { codecs, sourceRoot: v ? footageRoot(v) : null, profileId: form.profileId, verifyMode: form.verifyMode };
+      const req = { codecs, sourceRoot: v ? footageRoot(v) : null, profileId: form.profileId, verifyMode: 'full' };
       if (form.profileId === 'custom') req.bitrateKbps = Math.round(Number(form.bitrateKbps));
       if (form.profileId === 'quality') req.qualityLevel = form.qualityLevel;
       bench = { running: true, progress: null, result: null, error: null };

@@ -460,13 +460,31 @@ test('a new guided config sends the complete replacement payload and round-trips
     sourceRoot: '/footage/car-a', destinationRoot: null, codec: 'h265', profileId: 'aggressive',
     outputMode: 'replace', replacementConfirmed: true, includedGroups: groups, groupOrder: groups,
     keepRecent: { days: 30, zone: 'America/New_York' }, keepOffTarget: true,
-    verifyMode: 'quick', networkMode: 'auto', concurrency: 1,
+    verifyMode: 'full', verifyByGroup: { SavedClips: 'full', SentryClips: 'full', RecentClips: 'full' },
+    networkMode: 'auto', concurrency: 1,
   });
   assert.deepEqual(model.fromSaved(config, model.toAutoSettings(choice(), 'Europe/London')), {
     keep: 30, level: 'med', when: 'night', hour: 2, weekday: 0, day: 1,
     offPeak: false, catchUp: true, order: groups,
-    included: { SavedClips: true, SentryClips: true, RecentClips: true }, other: false,
+    included: { SavedClips: true, SentryClips: true, RecentClips: true }, other: false, verifyByGroup: {},
   });
+});
+
+test('guided settings remember group checks through Expert, reordering and old Replace settings', () => {
+  const legacy = { ...simple, verifyMode: 'quick', includedGroups: [...groups, 'OtherClips'] };
+  const edited = model.fromSaved(legacy);
+  assert.deepEqual(edited.verifyByGroup, {});
+  edited.verifyByGroup.RecentClips = 'quick';
+  edited.verifyByGroup.OtherClips = 'quick';
+  edited.order.reverse();
+  for (const level of ['std', 'custom']) {
+    const c = model.toVehicleConfig({ ...edited, level }, vehicle, legacy);
+    assert.equal(c.verifyMode, 'full');
+    assert.deepEqual(c.verifyByGroup, { SavedClips: 'full', SentryClips: 'full', RecentClips: 'quick', OtherClips: 'quick' });
+    assert.deepEqual(model.fromSaved(c).verifyByGroup, edited.verifyByGroup);
+  }
+  const separate = model.fromSaved({ ...legacy, outputMode: 'separate' });
+  assert.equal(separate.verifyByGroup.SentryClips, 'quick');
 });
 
 test('clips in other folders are only shrunk when Other is switched on, and a setup without groups shows it on', () => {
@@ -532,7 +550,7 @@ test('Keep my Expert settings changes only the keep window and groups', () => {
     SavedClips: true, SentryClips: false, RecentClips: false,
   } });
   assert.deepEqual(model.toVehicleConfig(selected, vehicle, existing), {
-    ...existing, keepRecent: null, includedGroups: ['SavedClips'], groupOrder: groups,
+    ...existing, keepRecent: null, includedGroups: ['SavedClips'], groupOrder: groups, verifyByGroup: { SavedClips: 'full' },
   });
 });
 

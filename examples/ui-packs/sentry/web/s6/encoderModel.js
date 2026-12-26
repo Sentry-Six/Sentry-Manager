@@ -298,6 +298,7 @@ export const DEFAULTS = {
   included: { SavedClips: true, SentryClips: true, RecentClips: true },
   // clips in no Tesla clip folder (an app's imports, a hand-made copy): left alone unless chosen
   other: false,
+  verifyByGroup: {},
 };
 
 export function levelOf(config) {
@@ -322,7 +323,7 @@ export function levelOf(config) {
 const CONFIG_FIELDS = new Set([
   'sourceRoot', 'destinationRoot', 'codec', 'profileId', 'networkMode', 'outputMode',
   'includedGroups', 'replacementConfirmed', 'groupOrder', 'concurrency', 'bitrateKbps',
-  'qualityLevel', 'verifyMode', 'lanes', 'keepOffTarget', 'keepLarger', 'keepRecent',
+  'qualityLevel', 'lanes', 'keepOffTarget', 'keepLarger', 'keepRecent',
 ]);
 
 /** Pass the result as { config } to saveVehicle, or alongside shared settings to setAuto. */
@@ -330,15 +331,17 @@ export function toVehicleConfig(choice, vehicle, existing) {
   const writable = Object.fromEntries(
     Object.entries(existing || {}).filter(([key]) => CONFIG_FIELDS.has(key)),
   );
+  const includedGroups = [...choice.order.filter((group) => choice.included[group]), ...(choice.other ? ['OtherClips'] : [])];
   const selected = {
-    includedGroups: [...choice.order.filter((group) => choice.included[group]), ...(choice.other ? ['OtherClips'] : [])],
+    includedGroups,
+    verifyMode: 'full',
+    verifyByGroup: Object.fromEntries(includedGroups.map((g) => [g, choice.verifyByGroup?.[g] === 'quick' ? 'quick' : 'full'])),
     groupOrder: [...choice.order],
     keepRecent: choice.keep == null ? null : { days: choice.keep, zone: vehicle.timezone },
   };
   // Keeping Expert is explicit: even its output mode and larger-result policy stay intact.
   if (choice.level === 'custom') return { ...writable, ...selected };
   const config = {
-    verifyMode: 'quick',
     networkMode: 'auto',
     concurrency: 1,
     ...writable,
@@ -398,7 +401,7 @@ export function toAutoSettings(choice, browserZone, existingSettings = {}, { sch
 
 /** Missing keepRecent means no keep window. Unsupported timing remains an Expert choice. */
 export function fromSaved(config, settings) {
-  const choice = { ...DEFAULTS, order: [...DEFAULTS.order], included: { ...DEFAULTS.included } };
+  const choice = { ...DEFAULTS, verifyByGroup: {}, order: [...DEFAULTS.order], included: { ...DEFAULTS.included } };
   if (config) {
     choice.keep = config.keepRecent?.days ?? null;
     choice.level = levelOf(config);
@@ -409,6 +412,13 @@ export function fromSaved(config, settings) {
     );
     // (a setup that never chose groups converts every folder: Other included)
     choice.other = !config.includedGroups || config.includedGroups.includes('OtherClips');
+    // Legacy Replace always ran Full, even if its saved scalar said Quick.
+    for (const g of [...included, ...(choice.other ? ['OtherClips'] : [])]) {
+      const quick = config.verifyByGroup === undefined
+        ? config.outputMode === 'separate' && config.verifyMode === 'quick'
+        : config.verifyByGroup?.[g] === 'quick';
+      if (quick) choice.verifyByGroup[g] = 'quick';
+    }
   }
   if (settings) {
     const schedule = settings.schedule;

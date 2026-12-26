@@ -88,6 +88,7 @@
                 </div>
             </header>
 
+            <p id="converterJobVerification" class="converter-disclosure converter-job-verification" hidden></p>
             <ol class="converter-pipeline" id="converterPipeline" data-current-phase="idle" aria-label="Conversion pipeline" data-i18n="ui.converter.pipelineLabel" data-i18n-attr="aria-label">
                 <li class="converter-pipeline-stage" data-converter-phase="discover">
                     <span class="converter-stage-index">01</span>
@@ -262,13 +263,32 @@
 
                     <fieldset class="converter-fieldset">
                         <legend data-i18n="ui.converter.verification">Verification</legend>
-                        <select id="converterVerifyMode" class="converter-select" aria-describedby="converterVerifyHint" aria-label="Verification" data-i18n="ui.converter.verification" data-i18n-attr="aria-label">
-                            <option value="off" data-i18n="ui.converter.verifyOff">Off — fastest, no checks of the converted video</option>
-                            <option value="quick" selected data-i18n="ui.converter.verifyQuick">Quick — checks streams, length, frames and telemetry against the original (recommended)</option>
-                            <option value="full" data-i18n="ui.converter.verifyFull">Full — also decodes every frame (slowest)</option>
-                        </select>
-                        <p id="converterVerifyHint" class="converter-disclosure" data-i18n="ui.converter.verifyHint">Full decoding is most of the verification time — run the benchmark to see the difference on this computer. Replacing originals always uses Full.</p>
-                        <p id="converterVerifyReplaceNote" class="converter-disclosure converter-verify-note" hidden data-i18n="ui.converter.verifyReplaceNote">While replacing originals every clip is fully decoded before its original is removed, so Full is used.</p>
+                        <label class="converter-verify-row"><span>SavedClips</span>
+                            <select class="converter-select" data-converter-verify="SavedClips" aria-describedby="converterVerifyHint">
+                                <option value="full" data-i18n="ui.converter.verifyLabelFull">Full</option>
+                                <option value="quick" data-i18n="ui.converter.verifyLabelQuick">Quick</option>
+                            </select>
+                        </label>
+                        <label class="converter-verify-row"><span>SentryClips</span>
+                            <select class="converter-select" data-converter-verify="SentryClips" aria-describedby="converterVerifyHint">
+                                <option value="full" data-i18n="ui.converter.verifyLabelFull">Full</option>
+                                <option value="quick" data-i18n="ui.converter.verifyLabelQuick">Quick</option>
+                            </select>
+                        </label>
+                        <label class="converter-verify-row"><span>RecentClips</span>
+                            <select class="converter-select" data-converter-verify="RecentClips" aria-describedby="converterVerifyHint">
+                                <option value="full" data-i18n="ui.converter.verifyLabelFull">Full</option>
+                                <option value="quick" data-i18n="ui.converter.verifyLabelQuick">Quick</option>
+                            </select>
+                        </label>
+                        <label class="converter-verify-row" hidden><span>Other folders</span>
+                            <select class="converter-select" data-converter-verify="OtherClips" aria-describedby="converterVerifyHint">
+                                <option value="full" data-i18n="ui.converter.verifyLabelFull">Full</option>
+                                <option value="quick" data-i18n="ui.converter.verifyLabelQuick">Quick</option>
+                            </select>
+                        </label>
+                        <p id="converterVerifyHint" class="converter-disclosure" data-i18n="ui.converter.verifyHint">Quick compares streams, length, frame count, size and driving data. Full also decodes every frame.</p>
+                        <p id="converterVerifyReplaceNote" class="converter-disclosure converter-verify-note" role="alert" hidden data-i18n="ui.converter.verifyReplaceNote">For groups set to Quick, the Encoder deletes the original after the lighter check. A damaged frame could go unnoticed.</p>
                     </fieldset>
 
                     <fieldset class="converter-fieldset converter-output-fieldset">

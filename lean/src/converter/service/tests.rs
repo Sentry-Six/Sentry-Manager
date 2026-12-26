@@ -295,7 +295,7 @@ fn conversions_as_node_runs_them() {
         let ran = ffmpeg_calls(&fixtures().ffmpeg, &rust_base);
         let encodes = ran.iter().filter(|c| c.windows(2).any(|w| w[0] == "-i" && w[1].starts_with("<base>/")) && c.iter().any(|a| a == "libx265")).count();
         assert_eq!(encodes, names.len(), "{mode} {network}: every clip's encode recorded: {ran:?}");
-        // Replacing originals always runs Full verification (every frame decoded) before the
+        // Legacy Replace jobs without a group choice still run Full before the
         // swap, which Node's quick-verified reference runs never did: one decode per clip,
         // left out of the comparison with Node's runs below.
         // (other tests share the recording ffmpeg: count this job's own decodes only)
@@ -483,7 +483,10 @@ fn network_share_worker_retries_a_busy_clip_once_then_leaves_it_for_the_next_run
             Ok(())
         }));
         let converter = open(&base, fixtures().ffmpeg.to_str().unwrap(), "ffprobe", None);
-        let config = config(&base, "replace", "direct", 1);
+        let mut config = config(&base, "replace", "direct", 1);
+        if retry_same_job {
+            config["verifyByGroup"] = json!({"SentryClips":"quick","SavedClips":"full"});
+        }
         let id = converter.service.start(&config).unwrap();
         let job = converter.service.when_idle(&id).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2, "{job}");
@@ -497,7 +500,13 @@ fn network_share_worker_retries_a_busy_clip_once_then_leaves_it_for_the_next_run
                 converter.service.retry_temporary(&id).unwrap();
                 id.clone()
             } else { converter.service.start(&config).unwrap() };
-            assert_eq!(converter.service.when_idle(&next).unwrap()["items"][0]["state"], "completed");
+            let retried = converter.service.when_idle(&next).unwrap();
+            assert_eq!(retried["items"][0]["state"], "completed");
+            if retry_same_job {
+                assert_eq!(retried["config"]["verifyByGroup"], config["verifyByGroup"]);
+                assert_eq!(retried["config"]["verifyMode"], "full");
+                assert_eq!(full_decodes(&base), 0, "the retry still used Quick");
+            }
         } else {
             assert_eq!(job["items"][0]["state"], "completed");
         }
@@ -721,7 +730,7 @@ fn crash_child_entry() {
     } else {
         "ffmpeg".into()
     };
-    let ffprobe = if point == "verify" { wrapper(&base, "ffprobe", "case \"$*\" in *sentry-six-verification-*) kill -9 $PPID; exit 1;; esac") } else { "ffprobe".into() };
+    let ffprobe = if point == "verify" || point == "verify-groups" { wrapper(&base, "ffprobe", "case \"$*\" in *sentry-six-verification-*) kill -9 $PPID; exit 1;; esac") } else { "ffprobe".into() };
     let no_links = std::env::var("LEAN_CRASH_NOLINKS").is_ok_and(|v| v == "1");
     let p2 = point.clone();
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -762,7 +771,12 @@ fn crash_child_entry() {
     }));
     let c = open(&base, &ffmpeg, &ffprobe, Some(Arc::new(Point(point.clone()))));
     c.start().unwrap();
-    let id = c.service.start(&config(&base, &mode, &network, concurrency)).unwrap();
+    let mut cfg = config(&base, &mode, &network, concurrency);
+    if point == "verify-groups" {
+        cfg["verifyByGroup"] = json!({"SentryClips":"quick","RecentClips":"full","OtherClips":"quick"});
+        cfg["includedGroups"].as_array_mut().unwrap().push(json!("OtherClips"));
+    }
+    let id = c.service.start(&cfg).unwrap();
     if point == "lowered" {
         // several encoding at once, then fewer at once (one), then the stop
         while c.service.active_encodes().len() < concurrency as usize {
@@ -788,6 +802,42 @@ fn crash(base: &Path, point: &str, mode: &str, network: &str, concurrency: usize
         .env("LEAN_CRASH_NOLINKS", if no_links { "1" } else { "" })
         .output()
         .unwrap()
+}
+
+fn full_decodes(base: &Path) -> usize {
+    ffmpeg_calls(&fixtures().ffmpeg, base).iter().filter(|c| {
+        c.windows(2).any(|w| w[0] == "-err_detect" && w[1] == "explode") &&
+        c.windows(2).any(|w| w[0] == "-i" && w[1].starts_with("<base>/"))
+    }).count()
+}
+
+#[test]
+fn group_verification_recovers_mid_verify_and_decodes_only_full_clips() {
+    use std::os::unix::process::ExitStatusExt;
+    assert!(available());
+    let base = make_base("verify-groups", 1);
+    for (i, group) in ["RecentClips", "SavedClips", "Imported"].iter().enumerate() {
+        let folder = base.join("footage/TeslaCam").join(group);
+        fs::create_dir_all(&folder).unwrap();
+        fs::copy(&fixtures().clip, folder.join(clip_name(i + 1))).unwrap();
+    }
+    let died = crash(&base, "verify-groups", "replace", "direct", 1, false);
+    assert_eq!(died.status.signal(), Some(libc::SIGKILL), "{}", String::from_utf8_lossy(&died.stderr));
+    let c = open(&base, fixtures().ffmpeg.to_str().unwrap(), "ffprobe", None);
+    let job = c.store.list().unwrap().remove(0);
+    assert_eq!(job.config()["verifyMode"], "full");
+    assert_eq!(job.config()["verifyByGroup"]["SentryClips"], "quick");
+    c.start().unwrap();
+    // Startup relaunches the interrupted work on a background thread.
+    assert!(until(|| c.service.get(job.id()).is_ok_and(|m| m["state"] == "completed"), 30_000));
+    let after = c.service.when_idle(job.id()).unwrap();
+    assert_eq!(after["state"], "completed", "{after}");
+    let clips = after["items"].as_array().unwrap();
+    assert_eq!(clips.len(), 4);
+    assert!(clips.iter().all(|i| i["state"] == "completed"), "{after}");
+    assert_eq!(full_decodes(&base), 2, "Recent and the unconfigured Saved group");
+    c.shutdown();
+    remove_base(&base);
 }
 
 fn crash_and_recover(point: &str, mode: &str, network: &str, concurrency: usize) {

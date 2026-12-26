@@ -16,7 +16,8 @@
   const CODECS = [['h265', 'H.265'], ['av1', 'AV1']];
   const SIZE_PROFILES = [['conservative', 'High quality', 5], ['balanced', 'Balanced', 20], ['aggressive', 'Smaller', 50]];
   const QUALITY_LEVELS = [['high', 'High — keeps the most detail'], ['balanced', 'Balanced'], ['small', 'Small — smallest files']];
-  const VERIFY = [['quick', 'Quick', 'checks streams, length, frames and telemetry'], ['full', 'Full', 'also decodes every frame (slowest)'], ['off', 'Off', 'no checks (fastest)']];
+  const VERIFY_HINT = 'Quick compares streams, length, frame count, size and driving data. Full also decodes every frame.';
+  const VERIFY_WARNING = 'For groups set to Quick, the Encoder deletes the original after the lighter check. A damaged frame could go unnoticed.';
   const GROUPS = [['RecentClips', 'Recent drives'], ['SavedClips', 'Saved clips'], ['SentryClips', 'Sentry events']];
   const DEFAULT_ORDER = ['SavedClips', 'SentryClips', 'RecentClips'];
   // clips outside the three Tesla folders (imports, copies): only when chosen
@@ -77,11 +78,61 @@
     if (config.outputMode === 'replace') return short ? 'Replace' : 'Replace originals (each original is backed up until its copy is checked)';
     return short ? 'Separate' : `Separate folder: ${config.destinationRoot || '—'}`;
   }
-  function verifyWords(config, { short = false } = {}) {
-    // replacing originals always uses Full
-    const mode = config.outputMode === 'replace' ? 'full' : (config.verifyMode || 'full');
-    const v = VERIFY.find((x) => x[0] === mode) || VERIFY[1];
-    return short ? v[1] : `${v[1]} — ${v[2]}`;
+  const VERIFY_GROUPS = [...DEFAULT_ORDER, OTHER];
+  const verifyName = (g) => g === OTHER ? OTHER_LABEL : g.replace('Clips', ' clips');
+
+  // Match contracts::effective_verify_mode. Older Replace jobs could say
+  // "quick" on disk, but their worker always decoded every frame.
+  function verifyFor(config, group) {
+    if (!VERIFY_GROUPS.includes(group)) return 'full';
+    if (config?.verifyByGroup !== undefined) return config.verifyByGroup?.[group] === 'quick' ? 'quick' : 'full';
+    if (config?.outputMode === 'separate' && ['quick', 'off'].includes(config.verifyMode)) return config.verifyMode;
+    return 'full';
+  }
+  function verification(config = {}) {
+    const groups = config.includedGroups || DEFAULT_ORDER;
+    const verifyByGroup = Object.fromEntries(VERIFY_GROUPS.filter((g) => groups.includes(g))
+      .map((g) => [g, verifyFor(config, g) === 'quick' ? 'quick' : 'full']));
+    return { verifyMode: 'full', verifyByGroup };
+  }
+  function verifyWords(config = {}) {
+    const names = { full: 'Full', quick: 'Quick', off: 'Off' };
+    const groups = VERIFY_GROUPS.filter((g) => (config.includedGroups || DEFAULT_ORDER).includes(g));
+    const modes = groups.map((g) => verifyFor(config, g));
+    if (new Set(modes).size <= 1) return names[modes[0]] || 'Full';
+    return groups.map((g, i) => `${verifyName(g)} · ${names[modes[i]]}`).join(', ');
+  }
+  function verifyWarning(config) {
+    return config.outputMode === 'replace' && Object.values(verification(config).verifyByGroup).includes('quick') ? VERIFY_WARNING : '';
+  }
+  function verifyControls(config, inputClass = 'input') {
+    const { verifyByGroup } = verification(config);
+    return `<div data-verification role="group" aria-label="Verification">
+      ${VERIFY_GROUPS.map((g) => `<div data-verify-row="${g}"${g in verifyByGroup ? '' : ' hidden'}>
+        <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:6px 0">${verifyName(g)}
+          <select class="${esc(inputClass)}" style="width:auto;min-width:7em" name="verify-${g}" data-verify-group="${g}">
+            <option value="full">Full</option><option value="quick"${verifyByGroup[g] === 'quick' ? ' selected' : ''}>Quick</option>
+          </select>
+        </label></div>`).join('')}
+      <p style="font-size:.9em;margin:6px 0">${VERIFY_HINT}</p>
+      <p data-verify-warning role="alert" style="color:inherit;font-weight:600;border-left:3px solid #e99b34;padding-left:10px;margin:8px 0"${verifyWarning(config) ? '' : ' hidden'}>${VERIFY_WARNING}</p>
+    </div>`;
+  }
+  function readVerification(fd, includedGroups) {
+    return verification({ includedGroups, verifyByGroup: Object.fromEntries(VERIFY_GROUPS.map((g) => [g, fd.get(`verify-${g}`)])) });
+  }
+  function updateVerification(form, includedGroups, outputMode) {
+    const verifyByGroup = {};
+    for (const select of form.querySelectorAll('[data-verify-group]')) {
+      const g = select.dataset.verifyGroup;
+      const included = includedGroups.includes(g);
+      select.closest('[data-verify-row]').hidden = !included;
+      if (!included) select.value = 'full';
+      else verifyByGroup[g] = select.value;
+    }
+    const warning = form.querySelector('[data-verify-warning]');
+    if (warning) warning.hidden = !verifyWarning({ includedGroups, outputMode, verifyByGroup });
+    return verifyByGroup;
   }
   function groupsWords(config) {
     const included = new Set(config.includedGroups || []);
@@ -128,9 +179,9 @@
       ['Devices', devicesWords(c, devices)], ['Automatic conversion', autoWords(entry, settings)]);
     return rows;
   }
-  /** "H.265 · Balanced · Replace · Quick" */
+  /** One line for the saved settings banner. */
   function summary(config) {
-    return [codecWords(config), sizeWords(config, { short: true }), outputWords(config, { short: true }), verifyWords(config, { short: true })].join(' · ');
+    return [codecWords(config), sizeWords(config, { short: true }), outputWords(config, { short: true }), verifyWords(config)].join(' · ');
   }
   /** A folder's saved settings: { config, automatic } or null. */
   function savedFor(state, folder) {
@@ -146,7 +197,7 @@
       const lanes = Array.isArray(c.lanes) ? c.lanes : null;
       const atOnce = !lanes ? c.concurrency : c.profileId === 'smallest' ? lanes.reduce((n, l) => n + l.concurrency, 0) : lanes.map((l) => `${l.device} ${l.concurrency}`).sort();
       return JSON.stringify([c.codec, c.profileId, c.bitrateKbps || 0, c.qualityLevel || '', c.keepOffTarget === true, c.keepLarger === true,
-        c.outputMode, c.destinationRoot || '', c.verifyMode || 'quick', [...(c.includedGroups || [])].sort(), c.groupOrder || DEFAULT_ORDER, atOnce]);
+        c.outputMode, c.destinationRoot || '', verification(c).verifyByGroup, [...(c.includedGroups || [])].sort(), c.groupOrder || DEFAULT_ORDER, atOnce]);
     };
     return key(a) === key(b);
   }
@@ -225,7 +276,7 @@
     return {
       sourceRoot: folder, destinationRoot: null, codec: 'h265', profileId: 'balanced', networkMode: 'auto',
       outputMode: replaceOk ? 'replace' : 'separate', includedGroups: GROUPS.map((g) => g[0]), groupOrder: [...DEFAULT_ORDER],
-      replacementConfirmed: false, concurrency: 5, verifyMode: 'quick'
+      replacementConfirmed: false, concurrency: 5, verifyMode: 'full'
     };
   }
 
@@ -374,13 +425,12 @@
             <label class="${k.field} ve-field" data-ve-show="separate"${c.outputMode === 'replace' ? ' hidden' : ''}><span>Separate folder (on a vehicle share or an output folder)</span><input class="${k.input}" name="destinationRoot" autocomplete="off" spellcheck="false" value="${esc(c.destinationRoot || '')}" placeholder="/output/${esc(v.name)}"></label>
             <label class="${k.check}" data-ve-show="replace"${c.outputMode === 'replace' ? '' : ' hidden'}><input type="checkbox" name="replacementConfirmed"${c.outputMode === 'replace' && c.replacementConfirmed === true ? ' checked' : ''}> I understand the originals are replaced (each is backed up until its converted copy passes the checks)</label>
           </fieldset>
-          <fieldset><legend>Verify</legend><div class="ve-choices">${VERIFY.map(([id, t]) => radio('verifyMode', id, t, (c.verifyMode || 'quick') === id)).join('')}</div>
-            <p class="ve-hint">Replacing originals always uses Full.</p></fieldset>
           <fieldset><legend>Clip groups and order</legend>
             <ol class="ve-order">${order.map((g, i) => `<li data-ve-group="${g}"><label class="${k.check}"><input type="checkbox" name="group" value="${g}"${included.has(g) ? ' checked' : ''}> ${esc(label(GROUPS, g))}</label><span></span>
               <button type="button" class="${k.btn}" data-ve-up="${g}"${i === 0 ? ' disabled' : ''} aria-label="Earlier">↑</button><button type="button" class="${k.btn}" data-ve-down="${g}"${i === 2 ? ' disabled' : ''} aria-label="Later">↓</button></li>`).join('')}</ol>
             <label class="${k.check}"><input type="checkbox" name="group" value="${OTHER}"${included.has(OTHER) ? ' checked' : ''}> ${OTHER_LABEL}</label>
             <p class="ve-hint">Converted in this order. Other folders (imports, copies) come last, and only when ticked.</p></fieldset>
+          <fieldset><legend>Verification</legend>${verifyControls(c, k.input)}</fieldset>
           <fieldset><legend>Devices</legend>
             ${lanes ? `<div data-ve-show="lanes"${sizeValue === 'smallest' ? ' hidden' : ''}><p>${esc(devicesWords(c, devices))}</p><p class="ve-hint">Which GPUs, CPU and nodes convert, and how many clips each converts at once, are set in the Encoder under Parallel conversions. Saving here keeps them.</p></div>` : ''}
             <div data-ve-show="count"${lanes && sizeValue !== 'smallest' ? ' hidden' : ''}><label class="${k.field} ve-field"><span>Clips at once</span><input class="${k.input}" type="number" name="concurrency" min="1" max="64" inputmode="numeric" value="${Number(c.concurrency) || 1}"></label><p class="ve-hint" data-ve-show="notsmallest"${sizeValue === 'smallest' ? ' hidden' : ''}>On this server’s default device. To use several GPUs or nodes, set them in the Encoder under Parallel conversions.</p></div>
@@ -415,8 +465,8 @@
       c.outputMode = fd.get('outputMode') || 'separate';
       c.destinationRoot = String(fd.get('destinationRoot') ?? c.destinationRoot ?? '').trim() || null;
       c.replacementConfirmed = fd.get('replacementConfirmed') === 'on';
-      c.verifyMode = fd.get('verifyMode') || 'quick';
       c.includedGroups = fd.getAll('group');
+      Object.assign(c, readVerification(fd, c.includedGroups));
       if (fd.has('concurrency')) c.concurrency = Number(fd.get('concurrency'));
       c._automatic = fd.get('automatic') === 'on';
       c._schedule = { intervalMinutes: Number(fd.get('intervalMinutes')) || 60, mode: fd.get('window') || 'any', startHour: Number(fd.get('startHour')), endHour: Number(fd.get('endHour')) };
@@ -434,7 +484,7 @@
         sourceRoot: folder, destinationRoot: c.outputMode === 'replace' ? null : c.destinationRoot, codec: c.codec, profileId: c.profileId,
         networkMode: c.networkMode || 'auto', outputMode: c.outputMode, includedGroups: [...GROUPS.map((g) => g[0]), OTHER].filter((g) => c.includedGroups.includes(g)),
         groupOrder: [...(c.groupOrder || DEFAULT_ORDER)], replacementConfirmed: c.outputMode === 'replace' && c.replacementConfirmed === true,
-        verifyMode: c.verifyMode
+        ...verification(c)
       };
       if (c.profileId === 'custom') out.bitrateKbps = Math.round(Number(c._bitrate ?? (c.bitrateKbps / 1000)) * 1000);
       if (c.profileId === 'quality') out.qualityLevel = c.qualityLevel;
@@ -485,8 +535,7 @@
       const replace = fd.get('outputMode') === 'replace';
       show('replace', replace);
       show('separate', !replace);
-      for (const x of form.querySelectorAll('input[name=verifyMode]')) x.disabled = replace && x.value !== 'full';
-      if (replace) form.querySelector('input[name=verifyMode][value=full]').checked = true;
+      updateVerification(form, fd.getAll('group'), fd.get('outputMode'));
       show('automatic', fd.get('automatic') === 'on');
       show('hours', fd.get('window') === 'hours');
     }
@@ -510,7 +559,7 @@
       if (c.outputMode === 'replace') {
         if (!replaceOk) return fail(form, ERRORS.REPLACEMENT_UNAVAILABLE);
         if (!c.replacementConfirmed) return fail(form, ERRORS.REPLACEMENT_CONFIRMATION_REQUIRED);
-        if (!(await confirmFn(`Replace originals in ${v.name}’s footage? Each original is backed up first, and a failed replacement restores that backup.`))) return fail(form, ERRORS.REPLACEMENT_CONFIRMATION_REQUIRED);
+        if (!(await confirmFn(`Replace originals in ${v.name}’s footage? Each original is backed up first, and a failed replacement restores that backup.${verifyWarning(c) ? `\n\n${verifyWarning(c)}` : ''}`))) return fail(form, ERRORS.REPLACEMENT_CONFIRMATION_REQUIRED);
       }
       const sch = c._schedule;
       const schedule = { intervalMinutes: sch.intervalMinutes, window: sch.mode === 'off-peak' ? { follow: 'off-peak' } : sch.mode === 'hours' ? { startHour: sch.startHour, endHour: sch.endHour } : null };
@@ -637,7 +686,7 @@
    */
   function formFields(c, current = {}) {
     return {
-      codec: c.codec, profileId: c.profileId, outputMode: c.outputMode, verifyMode: c.verifyMode === 'full' ? 'full' : 'quick',
+      codec: c.codec, profileId: c.profileId, outputMode: c.outputMode, ...verification(c),
       keepOffTarget: c.keepOffTarget === true, keepLarger: c.keepLarger === true, groups: [...(c.includedGroups || [])],
       ...(c.bitrateKbps ? { bitrateKbps: c.bitrateKbps } : {}), ...(c.qualityLevel ? { qualityLevel: c.qualityLevel } : {}),
       ...(Array.isArray(c.groupOrder) && c.groupOrder.length === 3 ? { groupOrder: [...c.groupOrder] } : {}),
@@ -679,7 +728,7 @@
     return changed ? next : null;
   }
 
-  const api = { formFields, withNodeCounts, sizeWords, devicesWords, describe, summary, sameSettings, scheduleChanged, savedFor, unusedFolders, save, remove, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
+  const api = { verification, verifyControls, verifyWords, verifyWarning, readVerification, updateVerification, formFields, withNodeCounts, sizeWords, devicesWords, describe, summary, sameSettings, scheduleChanged, savedFor, unusedFolders, save, remove, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
   root.SentryVehicleEncoding = api;
   if (typeof module === 'object' && module && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

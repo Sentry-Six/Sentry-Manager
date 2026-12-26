@@ -132,6 +132,9 @@ pub fn normalize_configs(value: &Value) -> Vec<Value> {
         }
         let mut copy = c.as_object().unwrap().clone();
         copy.shift_remove("deviceSettingsSource");
+        if copy.contains_key("verifyByGroup") {
+            copy.insert("verifyMode".into(), json!(super::contracts::DEFAULT_VERIFY_MODE));
+        }
         if copy.get("keepOffTarget") != Some(&json!(true)) {
             copy.shift_remove("keepOffTarget");
         }
@@ -2569,6 +2572,28 @@ impl Auto {
         }
     }
 
+    /// A legacy editor can send a single Quick for the whole folder. Allow it
+    /// only where both the saved choice and the old UI allow Quick. A legacy
+    /// Replace, or an explicit Full, means Full everywhere. Keep an empty map
+    /// in that case so a later legacy save cannot silently undo it.
+    pub(super) fn protect_group_verification(&self, config: &mut Map<String, Value>) {
+        if config.get("verifyByGroup").is_some() { return; }
+        let Some(root) = config.get("sourceRoot").and_then(Value::as_str) else { return };
+        let s = self.lock();
+        let stored = s.settings["configs"].as_array().into_iter().flatten().chain(&s.saved)
+            .find(|c| c["sourceRoot"] == root);
+        if let Some(modes) = stored.and_then(|c| c.get("verifyByGroup")) {
+            let allowed = if config.get("outputMode").and_then(Value::as_str) == Some("separate")
+                && config.get("verifyMode").and_then(Value::as_str) == Some("quick") {
+                modes.clone()
+            } else {
+                json!({})
+            };
+            config.insert("verifyByGroup".into(), allowed);
+            config.insert("verifyMode".into(), json!(super::contracts::DEFAULT_VERIFY_MODE));
+        }
+    }
+
     /// configure(next): the shared schedule and window, plus one vehicle's folder
     pub fn configure(self: &Arc<Self>, next: &Value) -> Result<Value, String> {
         self.configure_locked(next, self.settings_edit.lock().unwrap())
@@ -2581,6 +2606,7 @@ impl Auto {
             configs = a.clone();
         } else if next.get("enabled") == Some(&json!(true)) && next.get("config").is_some_and(is_config) {
             let mut sent = next["config"].as_object().unwrap().clone();
+            self.protect_group_verification(&mut sent);
             sent.shift_remove("nodesOff");
             let root = sent["sourceRoot"].clone();
             let off = self.nodes_off_for(&with_valid_lanes(&Value::Object(sent.clone()))["lanes"]).unwrap_or_else(|| {
@@ -3164,6 +3190,7 @@ impl Auto {
             return Err("TOO_MANY_AUTO_SOURCES".into());
         }
         let mut sent = config.as_object().unwrap().clone();
+        self.protect_group_verification(&mut sent);
         sent.shift_remove("nodesOff");
         inherit_keep_recent(&mut sent, saved.iter().find(|c| c["sourceRoot"] == config["sourceRoot"]));
         let mut list: Vec<Value> = saved.into_iter().filter(|c| c["sourceRoot"] != config["sourceRoot"]).collect();

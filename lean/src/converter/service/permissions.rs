@@ -47,6 +47,12 @@ impl Service {
                 || super::super::auto_convert::setup_key(page.config()) != super::super::auto_convert::setup_key(config) {
                 continue;
             }
+            // A later automatic run can use different verification settings.
+            // Never reopen an older Quick job to do work now requested as Full.
+            if config["autoConvert"] == true && (page.config().get("verifyByGroup") != config.get("verifyByGroup")
+                || page.config()["verifyMode"] != config["verifyMode"]) {
+                continue;
+            }
             let waits = page.items.iter().filter(|i| folder_wait(i)).cloned().collect::<Vec<_>>();
             if !waits.is_empty() {
                 parts.push(FolderPart { id: id.to_owned(), run: owner.to_owned(), config: page.config().clone(), waits });
