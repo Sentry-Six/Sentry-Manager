@@ -1263,6 +1263,7 @@ impl Bridge {
                 let Some(auto) = self.extras().auto else { return fail("AUTO_UNAVAILABLE") };
                 let Some(m) = p.and_then(Value::as_object).filter(|m| m.len() == 1 && m.contains_key("config")) else { return fail("INVALID_REQUEST") };
                 let config = validate_start_config(m.get("config"), &replacement)?;
+                self.not_on_a_read_only_folder(&config)?;
                 self.auto_answer(&auto, &auto.save_vehicle(&config).map_err(code_err)?)
             }
             "forgetVehicle" => {
@@ -1681,12 +1682,20 @@ mod tests {
             "sourceRoot": base.join("allowed/src"), "destinationRoot": null, "codec": "h265", "profileId": "balanced", "networkMode": "direct",
             "outputMode": "replace", "includedGroups": ["RecentClips"], "replacementConfirmed": true, "concurrency": 1
         });
-        assert_eq!(bridge.invoke("start", Some(config.clone()), None), json!({ "ok": false, "error": { "code": "SOURCE_READ_ONLY", "retryable": false } }));
+        let scanner: Arc<super::super::auto_convert::Scanner> = Arc::new(|_c: &Value, _a: &std::sync::atomic::AtomicBool, _out: &mut dyn FnMut(Value) -> bool| Ok(()));
+        let mut o = super::super::auto_convert::AutoOptions::new(service.clone(), scanner, base.clone());
+        o.timer = false;
+        bridge.set_extras(Extras { devices: None, auto: Some(super::super::auto_convert::Auto::new(o)), benchmark: None });
+        // (saved settings too: an automatic run would use them)
+        for (name, payload) in [("start", config.clone()), ("saveVehicle", json!({ "config": config })), ("setAuto", set_auto_payload(config.clone()))] {
+            assert_eq!(bridge.invoke(name, Some(payload), None), json!({ "ok": false, "error": { "code": "SOURCE_READ_ONLY", "retryable": false } }), "{name}");
+        }
         assert!(service.0.lock().unwrap().1.is_empty(), "no job was made");
         // copies to another folder need no write beside the originals
         config["outputMode"] = json!("separate");
         config["destinationRoot"] = json!(base.join("allowed/out"));
         config["replacementConfirmed"] = json!(false);
+        assert_eq!(bridge.invoke("saveVehicle", Some(json!({ "config": config })), None)["ok"], true);
         assert_eq!(bridge.invoke("start", Some(config), None)["ok"], true);
         let _ = std::fs::remove_dir_all(&base);
     }

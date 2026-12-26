@@ -581,6 +581,12 @@ body.converter-mode #driveList {
     background: var(--accent-solid-hover);
 }
 
+#converterSaveVehicle {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
 .converter-button-danger:hover:not(:disabled) {
     border-color: rgba(248, 113, 113, 0.55);
     color: var(--error-color);

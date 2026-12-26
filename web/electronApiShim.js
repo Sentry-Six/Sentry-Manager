@@ -368,6 +368,7 @@
       return invoke('chooseFolder', { purpose, defaultPath: chosen });
     },
     startConverter: (config) => invoke('start', config),
+    saveConverterVehicle: (config) => invoke('saveVehicle', { config }),
     getCurrentConverterJob: currentConverterJob,
     pauseConverter: (jobId) => invoke('pause', { jobId }),
     setConverterConcurrency: (jobId, concurrency) => invoke('setConcurrency', { jobId, concurrency }),
@@ -790,7 +791,9 @@
     // the picked vehicle's saved settings in one line (vehicleEncoding.js),
     // with "Load these": nothing typed here is replaced unless asked
     let savedLib = null;
-    const showSaved = async (folder) => {
+    let touched = false;
+    for (const type of ['pointerdown', 'keydown']) window.addEventListener(type, () => { touched = true; }, { once: true, capture: true });
+    const showSaved = async (folder, open) => {
       try {
         savedLib ||= new Promise((resolve, reject) => {
           const script = document.createElement('script');
@@ -814,8 +817,11 @@
           folder, name: v?.name, href: '/#/policies/per-car', target: '_top', classes: { btn: 'converter-button' },
           onLoad: (config) => window.dispatchEvent(new CustomEvent('sentry:converter-load', { detail: { config: { ...config, sourceRoot: folder } } }))
         });
+        // (never over what was chosen meanwhile, or a job's settings)
+        if (open && !touched && !(await busy()) && input.value === folder) host.querySelector('[data-ve-load]')?.click();
       } catch (_) { /* the line is extra */ }
     };
+    window.addEventListener('sentry:converter-saved', () => showSaved(sourceInput()?.value));
     const useSource = async (folder) => {
       if (!ready) {
         handedOver = folder;
@@ -859,7 +865,7 @@
         if (!input.value && current) setSource(footageOf(current));
         preferReplace();
       }
-      showSaved(input.value);
+      await showSaved(input.value, true); // the page opens with the vehicle's saved settings
     }
     window.addEventListener('sentry:converter-ready', (e) => {
       if (typeof e.detail?.jobState === 'function') jobState = async () => e.detail.jobState();
