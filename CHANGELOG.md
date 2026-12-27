@@ -6,9 +6,9 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
-## Next build (waiting): Encoder checks by folder, a Save button per car, faster saves and clearer NAS errors
+## Build 54: Encoder checks by folder, a Save button per car, faster saves and clearer NAS errors
 
-_On `release/next-update`, not published yet. It gets its build number when it is._
+_December 27, 2026_
 
 ### New
 

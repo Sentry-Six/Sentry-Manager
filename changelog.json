@@ -2,7 +2,9 @@
   "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
   "builds": [
     {
-      "build": "next",
+      "build": 54,
+      "date": "2026-12-27",
+      "commit": "1f12264833416f743a66e7b9360aec093e3d39a5",
       "title": "Encoder checks by folder, a Save button per car, faster saves and clearer NAS errors",
       "changes": [
         { "type": "new", "text": "Choose Full or Quick checks for each Encoder folder, even when replacing originals. Every folder starts on Full." },
