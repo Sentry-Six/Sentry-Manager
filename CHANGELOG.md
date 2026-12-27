@@ -6,16 +6,22 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
-## Next build (waiting): Encoder checks by folder, steadier helper PCs and clearer results for damaged files
+## Next build (waiting): Encoder checks by folder, a Save button per car, faster saves and clearer NAS errors
 
 _On `release/next-update`, not published yet. It gets its build number when it is._
 
 ### New
 
 - Choose Full or Quick checks for each Encoder folder, even when replacing originals. Every folder starts on Full.
+- The Encoder has a Save button for each car, and opens with the settings you saved.
+
+### Improved
+
+- The Encoder saves converted clips faster, most of all on hard disks.
 
 ### Fixed
 
+- The Encoder notices when a NAS refuses writing before it converts a clip, names the folders and says to check their permissions.
 - The Encoder now lists files with an invalid MP4 start under “Kept as recorded” and explains why it left them unchanged.
 - The Encoder no longer lets you retry an older conversion while another job is using the same footage folder.
 - When a trusted helper PC sends back several clips, the server now limits how many it checks at once to reduce CPU and memory use.
