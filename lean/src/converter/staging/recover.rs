@@ -128,7 +128,7 @@ impl Tx {
         let persisted = paths.get("publicationSnapshot").filter(|p| same_path(p, &artifact.path)).map(|_| artifact.clone());
         self.assert_replacement_names(&source, &candidate, &backup, &job, &item, &arts, op.codec.as_deref())?;
         let _held = self.hold(&[&source, &backup]);
-        self.check_replacement_storage(&job, &source)?;
+        self.check_replacement_storage(&job, &source_root, &source)?;
         if persisted.is_some() && !arts.contains_key("publicationSnapshot") {
             return Err(txe("INVALID_PUBLICATION_ARTIFACT"));
         }
@@ -212,13 +212,13 @@ impl Tx {
                 if arts.contains_key("replacementCandidate") {
                     self.complete_recovered_copy(op, &artifact, &candidate, "replacementCandidate", "recovery-candidate", &paths, &mut arts, "PUBLICATION_ARTIFACT_CHANGED")?;
                     access::copy(&access::open(&source)?, &access::open(&candidate)?)?;
-                    if self.link_backup_aside(&source, &backup, &expected, Some(&record_link))? {
+                    if self.link_backup_aside(&source_root, &source, &backup, &expected, Some(&record_link))? {
                         let linked = exact_lstat(&backup)?;
                         let n = arts["replacementBackup"].nonce.clone();
                         arts.insert("replacementBackup".into(), artifact_metadata(&backup, &n, ArtifactState::Owned, Some(&linked), Some(&expected.sha256), expected.size, None));
                         let record = |method: &str, dispute: Option<&str>| persist(op, Snap::new(&paths, &arts)
                             .phase(ReplacementPhase::OriginalBackedUp).artifact(pa).method(method, dispute));
-                        if let Err(e) = self.replace_over_original(&job, &candidate, &source, &backup, &arts["replacementCandidate"].expected(), false, &expected, Some(&|| withdrawn(None)), &record) {
+                        if let Err(e) = self.replace_over_original(&job, &source_root, &candidate, &source, &backup, &arts["replacementCandidate"].expected(), false, &expected, Some(&|| withdrawn(None)), &record) {
                             if e.code == "MANUAL_INTERVENTION" { return Err(e); }
                             if self.drop_backup_alias(&source, &backup, arts.get("replacementBackup"), None).unwrap_or(false) {
                                 let n = arts["replacementBackup"].nonce.clone();
@@ -703,7 +703,7 @@ impl Tx {
                 if !same_path(&expected, &target) {
                     return Err(unsafe_path("cleanup-owned", &target, format!("{field}: name differs from the recorded replacement name")));
                 }
-                self.check_replacement_storage(&job, src)?;
+                self.check_replacement_storage(&job, root, src)?;
             }
             let res = if field == "destinationPartial" || field == "replacementCandidate" {
                 self.bind_relocated_copy(op, &target, field, &paths, &mut arts, artifact.as_ref(), "UNSAFE_OWNED_PATH")?;

@@ -33,21 +33,22 @@ pub(super) fn assess(config: &Value) -> Option<StorageNotice> {
         return None;
     }
     let root = Path::new(config["sourceRoot"].as_str()?);
-    if fs::canonicalize(root).ok()? != root {
-        return Some(blocked(root, CHECK));
-    }
-    let Some(dirs) = Table::read().and_then(|t| t.replacement_probe_dirs(root)) else {
+    // Mount points are reported under the real root. Walk their relative
+    // paths from the selected root, just as for an individual clip.
+    let real = fs::canonicalize(root).ok()?;
+    let Some(dirs) = Table::read().and_then(|t| t.replacement_probe_dirs(&real)) else {
         return Some(blocked(root, "The app could not check which storage holds the originals."));
     };
     let mut passed = false;
     for dir in dirs {
-        let Ok(relative) = dir.strip_prefix(root) else {
+        let Ok(relative) = dir.strip_prefix(&real) else {
             return Some(blocked(root, CHECK));
         };
         if !selected_for_probe(config, relative, false) {
             continue;
         }
-        if let Err(reason) = trial(&dir) {
+        let dir = root.join(relative);
+        if let Err(reason) = probe_dir(root, &dir).map_err(unfinished).and_then(|pin| trial(&pin)) {
             return Some(blocked(&dir, reason));
         }
         passed = true;
@@ -74,26 +75,30 @@ static WRITE_TRIAL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| fo
 // Bound the records per lock. An unrecorded name is always left alone.
 static TURNS: [Mutex<BTreeMap<PathBuf, fs::Metadata>>; 16] = [const { Mutex::new(BTreeMap::new()) }; 16];
 
-// The selected folder itself may have been exchanged for a link since discovery.
-// Walk even its ancestors without following links, then work through the descriptor.
-fn probe_dir(dir: &Path) -> io::Result<File> {
-    if !dir.is_absolute() || dir.components().any(|part| part == std::path::Component::ParentDir) {
+// Follow the selected root, then pin each child without following links.
+// A folder below the root may have been exchanged since discovery.
+fn probe_dir(root: &Path, dir: &Path) -> io::Result<File> {
+    if !root.is_absolute() || !dir.starts_with(root) || dir.components().any(|part| part == std::path::Component::ParentDir) {
         return Err(crate::footage::safe_fs::escape(dir));
     }
-    crate::footage::safe_fs::open_dir_inside(Path::new("/"), dir, false).map(File::from)
+    crate::footage::safe_fs::open_dir_inside(root, dir, false).map(File::from)
 }
 
 /// Makes and removes an empty file in `dir`, on the mounts whose own permission bits do
 /// not say what the server behind them allows. Never backdate the folder: a clip
 /// may have arrived at any point during the trial, including during cleanup.
-pub(super) fn write_trial(dir: &Path) -> io::Result<()> {
-    if Table::read().and_then(|t| t.replacement_mount(dir)) != Some(ReplacementFs::NeedsCheck) {
+pub(super) fn write_trial(root: &Path, dir: &Path) -> io::Result<()> {
+    // Resolve only the root for mount lookup and serialize aliases of the
+    // same folder together. Never canonicalize away a link below the root.
+    let relative = dir.strip_prefix(root).map_err(|_| crate::footage::safe_fs::escape(dir))?;
+    let real = fs::canonicalize(root)?.join(relative);
+    if Table::read().and_then(|t| t.replacement_mount(&real)) != Some(ReplacementFs::NeedsCheck) {
         return Ok(());
     }
     let mut turn = std::hash::DefaultHasher::new();
-    std::hash::Hash::hash(dir, &mut turn);
+    std::hash::Hash::hash(&real, &mut turn);
     let mut leftovers = TURNS[std::hash::Hasher::finish(&turn) as usize % TURNS.len()].lock().unwrap_or_else(|e| e.into_inner());
-    let parent = probe_dir(dir)?;
+    let parent = probe_dir(root, dir)?;
     let path = fd_path(&parent).join(&*WRITE_TRIAL);
     owned::test_hook("write-trial", dir, &path)?;
     let create = || File::options().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path);
@@ -111,7 +116,7 @@ pub(super) fn write_trial(dir: &Path) -> io::Result<()> {
     };
     let file = match create() {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let Some(old) = leftovers.get(dir) else { return Err(e) };
+            let Some(old) = leftovers.get(&real) else { return Err(e) };
             remove(old)?;
             create()
         }
@@ -119,13 +124,13 @@ pub(super) fn write_trial(dir: &Path) -> io::Result<()> {
         ok => ok,
     };
     // The previous probe was removed or its name was already vacant.
-    leftovers.remove(dir);
+    leftovers.remove(&real);
     let file = file?;
     let created = file.metadata()?;
     drop(file);
     let result = remove(&created);
     if result.is_err() && leftovers.len() < 1024 {
-        leftovers.insert(dir.to_owned(), created);
+        leftovers.insert(real, created);
     }
     result
 }
@@ -145,16 +150,19 @@ fn dir_file(p: &Path) -> io::Result<File> {
 pub(super) struct CheckedMounts(Mutex<HashMap<(String, u64), File>>, Mutex<HashMap<u64, (File, bool)>>);
 
 impl CheckedMounts {
-    pub(super) fn check(&self, job: &str, dir: &Path) -> Result<(), StorageNotice> {
+    pub(super) fn check(&self, job: &str, root: &Path, dir: &Path) -> Result<(), StorageNotice> {
         use super::mount_place::mnt_id;
+        // A cached mount capability says nothing about the next clip's path.
         let id = mnt_id(dir);
+        let pin = probe_dir(root, dir).map_err(|e| blocked(dir, unfinished(e)))?;
+        if id.is_some() && mnt_id(&fd_path(&pin)) != id { return Err(blocked(dir, CHECK)); }
         let key = id.map(|id| (job.to_owned(), id));
         if key.as_ref().is_some_and(|k| self.0.lock().unwrap().contains_key(k)) {
             return Ok(());
         }
-        let pin = trial(dir).map_err(|reason| blocked(dir, reason))?;
+        trial(&pin).map_err(|reason| blocked(dir, reason))?;
         if let Some(key) = key {
-            if mnt_id(&fd_path(&pin)) != id || mnt_id(dir) != id {
+            if mnt_id(dir) != id {
                 return Err(blocked(dir, CHECK));
             }
             let mut checked = self.0.lock().unwrap();
@@ -166,10 +174,12 @@ impl CheckedMounts {
         Ok(())
     }
 
-    pub(super) fn exchange(&self, dir: &Path) -> bool {
+    pub(super) fn exchange(&self, root: &Path, dir: &Path) -> bool {
         let Some(id) = super::mount_place::mnt_id(dir) else { return false };
+        let Ok(pin) = probe_dir(root, dir) else { return false };
+        if super::mount_place::mnt_id(&fd_path(&pin)) != Some(id) { return false; }
         if let Some((_, supported)) = self.1.lock().unwrap().get(&id) { return *supported; }
-        let Ok((pin, supported)) = scratch_trial(dir, |folder, tokens| {
+        let Ok(supported) = scratch_trial(&pin, |folder, tokens| {
             let a = folder.join("original");
             let b = folder.join("candidate");
             let first = create(&a, &tokens[0]).map_err(|_| CHECK)?;
@@ -183,7 +193,7 @@ impl CheckedMounts {
             Ok(verified(&backup, &first, 2) && owned::exchange(&a, &b).is_ok()
                 && verified(&a, &second, 1) && verified(&b, &first, 2) && verified(&backup, &first, 2))
         }) else { return false };
-        if super::mount_place::mnt_id(&fd_path(&pin)) != Some(id) || super::mount_place::mnt_id(dir) != Some(id) { return false; }
+        if super::mount_place::mnt_id(dir) != Some(id) { return false; }
         let mut entries = self.1.lock().unwrap();
         if entries.len() >= 64 { entries.clear(); }
         entries.insert(id, (pin, supported));
@@ -226,16 +236,14 @@ fn remember_barrier(parent: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn trial(dir: &Path) -> Result<File, &'static str> {
-    let (parent, ()) = scratch_trial(dir, exercise)?;
-    remember_barrier(&parent).map_err(unfinished)?;
-    Ok(parent)
+fn trial(parent: &File) -> Result<(), &'static str> {
+    scratch_trial(parent, exercise)?;
+    remember_barrier(parent).map_err(unfinished)
 }
 
-fn scratch_trial<T>(dir: &Path, test: impl FnOnce(&Path, &[String; 2]) -> Result<T, &'static str>) -> Result<(File, T), &'static str> {
-    let parent = probe_dir(dir).map_err(unfinished)?;
+fn scratch_trial<T>(parent: &File, test: impl FnOnce(&Path, &[String; 2]) -> Result<T, &'static str>) -> Result<T, &'static str> {
     let uuid = || jobstore::random_uuid().map_err(|_| CHECK);
-    let path = fd_path(&parent).join(format!(".sentry-replace-check-{}", uuid()?));
+    let path = fd_path(parent).join(format!(".sentry-replace-check-{}", uuid()?));
     let tokens = [uuid()?, uuid()?];
     fs::DirBuilder::new().mode(0o700).create(&path).map_err(unfinished)?;
     let folder = dir_file(&path).map_err(|_| CHECK)?;
@@ -252,7 +260,7 @@ fn scratch_trial<T>(dir: &Path, test: impl FnOnce(&Path, &[String; 2]) -> Result
         return Err(CHECK);
     }
     fs::remove_dir(&path).map_err(unfinished)?;
-    Ok((parent, result?))
+    result
 }
 
 fn clean_token(path: &Path, tokens: &[String; 2]) -> io::Result<()> {
@@ -358,6 +366,32 @@ mod tests {
     use crate::converter::{mount_place::TestShare, testutil::tempdir};
 
     #[test]
+    fn replacement_probes_refuse_linked_children_even_on_a_checked_mount() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("car");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(outside.join("event")).unwrap();
+        let link = root.join("SavedClips");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let _share = TestShare::new(temp.path());
+        let _serial = owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let checked = CheckedMounts::default();
+        let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for dir in [link.clone(), link.join("event")] {
+            let outside_dir = File::open(&dir).unwrap();
+            outside_dir.set_times(fs::FileTimes::new().set_modified(date)).unwrap();
+            assert!(write_trial(&root, &dir).is_err());
+            assert!(checked.check("fresh", &root, &dir).is_err());
+            assert!(!checked.exchange(&root, &dir));
+            checked.check("known", &root, &root).unwrap();
+            assert!(checked.check("known", &root, &dir).is_err());
+            // Creating and removing a probe would still change the folder's mtime.
+            assert_eq!(outside_dir.metadata().unwrap().modified().unwrap(), date);
+        }
+    }
+
+    #[test]
     fn write_trial_leaves_foreign_entries_at_the_shared_name_alone() {
         let temp = tempdir().unwrap();
         let dir = temp.path();
@@ -375,7 +409,7 @@ mod tests {
                 _ => fs::create_dir(&path).unwrap(),
             }
             let before = fs::symlink_metadata(&path).unwrap();
-            assert!(write_trial(dir).is_err(), "{kind}");
+            assert!(write_trial(dir, dir).is_err(), "{kind}");
             assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), before.ino(), "{kind}");
             if kind == "data" { assert_eq!(fs::read(&path).unwrap(), b"keep me"); }
             if before.is_dir() { fs::remove_dir(&path).unwrap(); } else { fs::remove_file(&path).unwrap(); }
@@ -412,12 +446,12 @@ mod tests {
             }
             Ok(())
         }));
-        let result = write_trial(dir);
+        let result = write_trial(dir, dir);
         *owned::TEST_HOOK.write().unwrap() = None;
         if swap {
             assert!(result.is_err() && path.exists() && dir.join("moved").exists());
             let substitute = fs::metadata(&path).unwrap().ino();
-            assert!(write_trial(dir).is_err(), "retry must recognize the changed inode even though it is empty");
+            assert!(write_trial(dir, dir).is_err(), "retry must recognize the changed inode even though it is empty");
             assert_eq!(fs::metadata(&path).unwrap().ino(), substitute);
         } else {
             result.unwrap();

@@ -470,7 +470,7 @@ fn restart_replacement(env: &Env, at: &str) -> String {
     let rec = env.recorder();
     let mut fresh = Tx::new(Options { temp_root: env.temp_root.clone(), chunk_size: 16 * 1024, max_active_leases: 4, before_replace_original: None, replacement_free_space: Some(Box::new(|_| Ok(u64::MAX / 4))) }, env.registry.clone()).unwrap();
     fresh.read_mounts = env.tx.read_mounts;
-    if !env.tx.checked_mounts.exchange(&env.footage) { fresh.checked_mounts.emulate_no_exchange(&env.footage); }
+    if !env.tx.checked_mounts.exchange(&env.footage, &env.footage) { fresh.checked_mounts.emulate_no_exchange(&env.footage); }
     let outcome: &str = match (phase.clone(), artifact.clone()) {
         (None, _) => {
             // not yet replacing: the clip's leftovers go and it is converted again
@@ -762,13 +762,13 @@ fn replace_over_original_names_the_name_that_is_no_longer_the_original() {
     // the backup name is a different file, not a second link of the original
     fs::write(&backup, &env.original).unwrap();
     let b = fs::metadata(&backup).unwrap();
-    let d = refusal(env.tx.replace_over_original("job", &cand, &env.source, &backup, &ec, false, &env.expected, None, &|_, _| Ok(())).err().expect("refused"));
+    let d = refusal(env.tx.replace_over_original("job", &s(&env.footage), &cand, &env.source, &backup, &ec, false, &env.expected, None, &|_, _| Ok(())).err().expect("refused"));
     assert_eq!(d, format!("replace-over-original: replace-over before rename: backup name lstat: dev:ino {}:{} != {}:{}", b.dev(), b.ino(), env.expected.device, env.expected.inode));
     // a candidate whose recorded time is not its time now (identity-only)
     fs::remove_file(&backup).unwrap();
     fs::hard_link(&env.source, &backup).unwrap();
     let stale = Expected { mtime_ns: Some("11".into()), ..ec.clone() };
-    let d = refusal(env.tx.replace_over_original("job", &cand, &env.source, &backup, &stale, true, &env.expected, None, &|_, _| Ok(())).err().expect("refused"));
+    let d = refusal(env.tx.replace_over_original("job", &s(&env.footage), &cand, &env.source, &backup, &stale, true, &env.expected, None, &|_, _| Ok(())).err().expect("refused"));
     assert!(d.starts_with("replace-over-original: replace-over candidate: identity-only: mtime_ns ") && d.ends_with(" != 11"), "{d}");
     assert_eq!(fs::read(&env.source).unwrap(), env.original, "nothing was replaced");
 }
@@ -967,7 +967,7 @@ fn folder_scope_publication_syscalls_report_a_denied_directory() {
     let backup = s(&env.footage.join("backup.mp4"));
     fs::set_permissions(&env.footage, fs::Permissions::from_mode(0o555)).unwrap();
     let copy = env.tx.promote_no_replace(&candidate, &destination, "DESTINATION_COLLISION", Some(&expected), true, false).unwrap_err();
-    let replace = env.tx.link_backup_aside(&env.source, &backup, &env.expected, None).unwrap_err();
+    let replace = env.tx.link_backup_aside(&s(&env.footage), &env.source, &backup, &env.expected, None).unwrap_err();
     assert_eq!((copy.code.as_str(), replace.code.as_str()), ("FOLDER_NOT_WRITABLE", "FOLDER_NOT_WRITABLE"));
     assert!(!Path::new(&destination).exists() && !Path::new(&backup).exists());
     assert_eq!(fs::read(&env.source).unwrap(), env.original);

@@ -18,6 +18,26 @@ fn network_env(tag: &str) -> Env {
     env
 }
 
+#[test]
+fn network_share_checks_a_replace_clip_through_a_linked_source_root() {
+    let env = network_env("linked-root");
+    let root = env.root.join("car");
+    std::os::unix::fs::symlink(&env.footage, &root).unwrap();
+    let source = root.join(Path::new(&env.source).file_name().unwrap());
+    let probed = Arc::new(AtomicBool::new(false));
+    let seen = probed.clone();
+    with_hook(
+        Arc::new(move |step, _, _| {
+            if step == "probe-reopen" { seen.store(true, Ordering::SeqCst); }
+            Ok(())
+        }),
+        || env.tx.check_replacement_storage(JOB, &s(&root), &s(&source)).unwrap(),
+    );
+    assert!(probed.load(Ordering::SeqCst));
+    assert_eq!(fs::read(&source).unwrap(), env.original);
+    assert_eq!(env.names().len(), 1);
+}
+
 fn as_nfs(f: impl FnOnce()) {
     struct Restore;
     impl Drop for Restore {

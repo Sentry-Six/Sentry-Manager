@@ -329,6 +329,42 @@ fn conversions_as_node_runs_them() {
 }
 
 #[test]
+fn network_share_replaces_a_clip_selected_through_a_linked_root() {
+    use crate::converter::{ctx::ConverterCtx, folder_access, ipc, mount_place::TestShare, owned};
+    struct Folders(PathBuf);
+    impl ConverterCtx for Folders {
+        fn data_path(&self) -> PathBuf { self.0.join("data") }
+        fn temp_path(&self) -> PathBuf { self.0.join("temp") }
+        fn resolve_path(&self, path: &str, must_exist: bool) -> Option<String> {
+            let guard = crate::viewer::studio::Guard { roots: vec![self.0.join("car")], deny: vec![] };
+            guard.resolve_with(path, must_exist).map(|p| p.to_string_lossy().into_owned())
+        }
+    }
+    let _serial = owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let base = make_base("linked-root", 1);
+    let mut config = config(&base, "replace", "direct", 1);
+    let real = Path::new(config["sourceRoot"].as_str().unwrap());
+    let _share = TestShare::new(real);
+    std::os::unix::fs::symlink(real, base.join("car")).unwrap();
+    config["sourceRoot"] = json!(base.join("car"));
+    let report = folder_access::assess(&config);
+    assert!(report.storage.as_ref().is_some_and(|s| !s.blocked), "{report:?}");
+    // The bridge resolves allowed roots before the worker records its clip paths.
+    let converter = open(&base, fixtures().ffmpeg.to_str().unwrap(), "ffprobe", None);
+    let bridge = ipc::Bridge::new(Arc::new(converter.service.clone()), Arc::new(Folders(base.clone())),
+        ipc::capabilities(&json!({"replacement":"available"})));
+    let answer = bridge.invoke("start", Some(config), None);
+    assert_eq!(answer["ok"], true, "{answer}");
+    let job = converter.service.when_idle(answer["value"]["jobId"].as_str().unwrap()).unwrap();
+    assert_eq!(job["folderWarning"]["storage"]["blocked"], false);
+    assert_eq!(job["items"][0]["state"], "completed", "{job}");
+    assert_eq!(codec_of(&output_of(&base, "replace", &clip_name(0))), "hevc");
+    assert!(leftovers(&base).is_empty());
+    converter.service.shutdown();
+    remove_base(&base);
+}
+
+#[test]
 fn network_share_admission_uses_scratch_files_before_creating_a_job() {
     use crate::converter::{mount_place::TestShare, owned};
     let _serial = owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());

@@ -512,7 +512,7 @@ impl Tx {
         let persisted = paths.get("publicationSnapshot").filter(|p| same_path(p, &artifact.path)).map(|_| artifact.clone());
         self.assert_replacement_names(&source, &candidate, &backup, &validate_id(&op.job_id)?, &validate_id(&op.item_id)?, &arts, op.codec.as_deref())?;
         let _held = self.hold(&[&source, &backup]);
-        self.check_replacement_storage(&op.job_id, &source)?;
+        self.check_replacement_storage(&op.job_id, &source_root, &source)?;
         let r = (|| -> R<Saved> {
             if let Some(a) = &persisted {
                 self.validate_publication(a, Validate::Reconcile(a))?;
@@ -704,7 +704,7 @@ impl Tx {
         let artifact = norm_artifact(op.publication_artifact.as_ref())?;
         let expected = validate_source_authority(op.expected_source.as_ref())?;
         let (source, source_root, real_root) = self.assert_source_contained(op.source.as_deref(), op.source_root.as_deref())?;
-        self.check_replacement_storage(&job, &source)?;
+        self.check_replacement_storage(&job, &source_root, &source)?;
         let recorded = self.assert_source_identity(&source, &expected)?;
         let original = access::open(&source)?;
         if !same_identity(&original.metadata()?, &recorded) { return Err(txe("SOURCE_CHANGED")); }
@@ -793,7 +793,7 @@ impl Tx {
         let candidate = p.owned_paths["replacementCandidate"].clone();
         let _held = self.hold(&[source, backup, &candidate]);
         self.assert_source_contained(Some(source), Some(source_root))?;
-        self.check_replacement_storage(&p.job_id, source)?;
+        self.check_replacement_storage(&p.job_id, source_root, source)?;
         self.check_journal_space(&p.job_id)?;
         let mut paths = p.owned_paths.clone();
         paths.insert("replacementBackup".into(), backup.clone());
@@ -827,14 +827,14 @@ impl Tx {
             let original = expected.expected();
             let record_link = || BackupReceipt::record_link(artifact, backup, &p.backup_nonce, &original);
             let withdrawn = |file: Option<&File>| BackupReceipt::record_displaced(artifact, backup, &p.backup_nonce, &original, file);
-            if self.link_backup_aside(source, backup, &expected, Some(&record_link))? {
+            if self.link_backup_aside(source_root, source, backup, &expected, Some(&record_link))? {
                 let (rec, mt) = self.backup_record(backup, &p.backup_nonce, true, &expected, proven_backup.as_deref())?;
                 arts.insert("replacementBackup".into(), rec);
                 backup_mtime = mt;
                 let record = |method: &str, dispute: Option<&str>| persist(op, Snap::new(&paths, &arts)
                     .phase(ReplacementPhase::OriginalBackedUp).artifact(Some(artifact)).method(method, dispute));
                 let ec = quick.clone().unwrap_or_else(|| arts["replacementCandidate"].expected());
-                if let Err(e) = self.replace_over_original(&p.job_id, &candidate, source, backup, &ec, quick.is_some(), &expected, Some(&|| withdrawn(None)), &record) {
+                if let Err(e) = self.replace_over_original(&p.job_id, source_root, &candidate, source, backup, &ec, quick.is_some(), &expected, Some(&|| withdrawn(None)), &record) {
                     if e.code == "MANUAL_INTERVENTION" { return Err(e); }
                     // still the original at its name: only the backup name goes
                     if self.drop_backup_alias(source, backup, arts.get("replacementBackup"), None).unwrap_or(false) {

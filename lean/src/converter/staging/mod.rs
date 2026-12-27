@@ -1300,7 +1300,7 @@ impl Tx {
                 let f = fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(target).map_err(|e| {
                     if super::folder_access::denied(&e) {
                         let dir=Path::new(target).parent().unwrap_or(Path::new(target));
-                        let _=super::folder_access::try_write(dir);
+                        let _=super::folder_access::try_write_canonical(dir);
                         let mut failure=txe("FOLDER_NOT_WRITABLE");
                         failure.detail=Some(format!("{}: {e}",super::folder_access::folder_detail(dir)));
                         failure
@@ -1450,7 +1450,7 @@ impl Tx {
 
     fn publication_denial(target: &str, error: &io::Error) -> Option<TxError> {
         let dir = Path::new(target).parent()?;
-        if !super::folder_access::denied(error) || !super::folder_access::try_write(dir).is_err_and(|e| super::folder_access::denied(&e)) {
+        if !super::folder_access::denied(error) || !super::folder_access::try_write_canonical(dir).is_err_and(|e| super::folder_access::denied(&e)) {
             return None;
         }
         let mut failure = txe("FOLDER_NOT_WRITABLE");
@@ -1729,12 +1729,13 @@ impl Tx {
 
     pub(super) fn finish_storage_checks(&self, job: &str) { self.checked_mounts.finish(job); }
 
-    fn check_replacement_storage(&self, job: &str, source: &str) -> R<()> {
+    fn check_replacement_storage(&self, job: &str, source_root: &str, source: &str) -> R<()> {
+        let root = Path::new(source_root);
         let dir = dirname(source);
         sync_directory(&dir).map_err(|_| txe("REPLACEMENT_STORAGE_UNSAFE"))?;
         if self.replacement_mount(&dir) != ReplacementFs::NeedsCheck { return Ok(()); }
-        self.checked_mounts.check(job, &dir).map_err(|notice| {
-            let refused = super::folder_access::try_write(&dir).is_err_and(|e| super::folder_access::denied(&e));
+        self.checked_mounts.check(job, root, &dir).map_err(|notice| {
+            let refused = super::folder_access::try_write(root, &dir).is_err_and(|e| super::folder_access::denied(&e));
             TxError { detail: Some(notice.message), ..txe(if refused { "FOLDER_NOT_WRITABLE" } else { "REPLACEMENT_STORAGE_UNSAFE" }) }
         })
     }
@@ -1746,9 +1747,9 @@ impl Tx {
     /// An occupied name on a merged share can hide an entry on another branch.
     /// Use it only when this mount demonstrated two-way exchange. Otherwise
     /// move the original aside and publish into its vacant name.
-    fn link_backup_aside(&self, source: &str, backup: &str, e: &SourceAuthority, after_link: Option<&dyn Fn()>) -> R<bool> {
+    fn link_backup_aside(&self, source_root: &str, source: &str, backup: &str, e: &SourceAuthority, after_link: Option<&dyn Fn()>) -> R<bool> {
         let dir = dirname(source);
-        if self.replacement_mount(&dir) != ReplacementFs::Local && !self.checked_mounts.exchange(&dir) {
+        if self.replacement_mount(&dir) != ReplacementFs::Local && !self.checked_mounts.exchange(Path::new(source_root), &dir) {
             return Ok(false);
         }
         let r = owned::link_backup_recording(Path::new(source), Path::new(backup), &e.expected(), false, after_link).map_err(|err| {
@@ -1774,12 +1775,12 @@ impl Tx {
 
     /// Record the selected operation before either name changes. A successful exchange
     /// with a disputed result leaves the three names and their journal for inspection.
-    fn replace_over_original(&self, job: &str, candidate: &str, source: &str, backup: &str, expected_candidate: &Expected, identity_only: bool,
+    fn replace_over_original(&self, job: &str, source_root: &str, candidate: &str, source: &str, backup: &str, expected_candidate: &Expected, identity_only: bool,
         e: &SourceAuthority, withdrawn: Option<&dyn Fn()>, record: &dyn Fn(&str, Option<&str>) -> R<()>) -> R<()> {
         let ec = self.expected_at(candidate, expected_candidate, "PUBLICATION_ARTIFACT_CHANGED")?;
         let original = e.expected();
         let dir = dirname(source);
-        let mut use_exchange = self.checked_mounts.exchange(&dir);
+        let mut use_exchange = self.checked_mounts.exchange(Path::new(source_root), &dir);
         let (c, s, b) = (Path::new(candidate), Path::new(source), Path::new(backup));
         loop {
             let method = if use_exchange { "exchange" } else if self.replacement_mount(&dir) == ReplacementFs::Local { "rename-over" } else { "move-aside" };
