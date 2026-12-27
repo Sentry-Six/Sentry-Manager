@@ -1360,6 +1360,7 @@ function createFootageConverterController(options = {}) {
     // settings loaded before the devices were known: their rows are filled then, and sent till then
     let lanesToCome = null;
     let devicesAsked = false;
+    const pendingLanes = () => lanesToCome?.sourceRoot === currentSource() ? lanesToCome : null;
 
     // Asked at start, without holding up the page: with two or more GPUs the
     // rows replace the single number. Asked again (`again`) when the page is
@@ -1390,17 +1391,21 @@ function createFootageConverterController(options = {}) {
         defaultDevices = answer.defaultDevices && typeof answer.defaultDevices === 'object'
             ? Object.fromEntries(Object.keys(CODEC_LABELS).map((codec) => [codec, known(answer.defaultDevices[codec])]))
             : null;
-        // first time: the default GPU gets the single number, the rest Off
-        // (a whole-node number saved before is its default device's now)
-        let stored = storedLanes();
+        // A refresh rebuilds the controls. Keep the numbers already loaded or edited
+        // by device id, except for a new "Use N at once" choice on that node.
+        const keepRows = again && !lanesUntouched && (!jobActive() || requestedLanes !== null);
+        const stored = storedLanes();
         const set = withNodeCounts('studio', stored && Object.fromEntries(stored), laneDevices, { storage });
         if (set) {
-            stored = new Map(Object.entries(set));
             try { storage?.setItem?.(LANES_STORAGE_KEY, JSON.stringify(set)); } catch (_) { /* preference only */ }
         }
-        const remembered = stored && laneDevices.some((device) => storedFor(stored, device) !== undefined);
-        if (remembered) for (const device of laneDevices) laneCounts.set(device.id, storedFor(stored, device) ?? 0);
-        else firstTimeLanes();
+        const saved = set ? new Map(Object.entries(set)) : stored;
+        const remembered = keepRows || laneDevices.some((device) => storedFor(saved, device) !== undefined);
+        if (!remembered) firstTimeLanes();
+        else for (const device of laneDevices) {
+            const count = storedFor(saved, device);
+            if (!keepRows || count !== storedFor(stored, device)) laneCounts.set(device.id, count ?? 0);
+        }
         lanesUntouched = !remembered;
         buildLanes();
         updateRowsShown();
@@ -1409,9 +1414,12 @@ function createFootageConverterController(options = {}) {
             setText(elements.benchmarkIntro, message('benchmarkIntroLanes', BENCHMARK_INTRO_LANES));
         }
         renderLanes();
-        // (again: the running job's rows, not the remembered ones)
-        const loaded = jobActive() ? null : lanesToCome;
-        if (loaded || snapshot?.config) syncLanes(loaded || snapshot.config, { force: again && jobActive() });
+        // Only an active job can supersede the form on refresh, once live edits land.
+        if (jobActive() && !keepRows) syncLanes(snapshot.config, { force: again });
+        else if (!again) {
+            const loaded = pendingLanes() || snapshot?.config;
+            if (loaded && loaded.sourceRoot === currentSource()) syncLanes(loaded);
+        }
         return undefined;
     }
 
@@ -2514,8 +2522,9 @@ function createFootageConverterController(options = {}) {
         // { concurrency } as always, or with several GPUs { concurrency, lanes }
         const parallel = rowsShown() ? lanesConfig() : { concurrency: selectedConcurrency() };
         const codec = selected(elements.codecOptions, 'converterCodec', 'h265');
-        if (!rowsShown() && lanesToCome?.lanes && profileId !== 'smallest' && lanesToCome.codec === codec
-            && lanesToCome.concurrency === parallel.concurrency) parallel.lanes = lanesToCome.lanes;
+        const pending = pendingLanes();
+        if (!rowsShown() && pending?.lanes && profileId !== 'smallest' && pending.codec === codec
+            && pending.concurrency === parallel.concurrency) parallel.lanes = pending.lanes;
         return {
             sourceRoot,
             destinationRoot: outputMode === 'replace' ? null : destinationRoot,

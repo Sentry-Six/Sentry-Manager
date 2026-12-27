@@ -79,52 +79,92 @@ test('the page opens with the saved settings, never over what was chosen meanwhi
   }
 });
 
-test('saved GPU rows are kept when the devices answer after the settings', async () => {
+test('Save for car keeps the GPU rows for the selected vehicle', async (t) => {
   const { createFootageConverterController } = await studio();
   const encoders = { h265: 'hevc', av1: 'av1' };
   const gpus = (...ids) => ok({ devices: ids.map((id) => ({ id, kind: 'gpu', name: id, encoders })), defaultDevice: 'a' });
   const config = (concurrency, lanes) => ({ sourceRoot: '/car', codec: 'h265', profileId: 'balanced', outputMode: 'separate', destinationRoot: '/out', includedGroups: ['SentryClips'], concurrency, lanes });
   const both = [{ device: 'a', concurrency: 1 }, { device: 'b', concurrency: 2 }];
-  // before the devices are known, once they are, with one GPU only, and after another number or codec was set by hand
-  for (const [found, change, before, after] of [
-    [gpus('a', 'b'), null, { concurrency: 3, lanes: both }, { concurrency: 3, lanes: both }],
-    [gpus('a'), null, { concurrency: 3, lanes: both }, { concurrency: 3, lanes: undefined }],
-    [gpus('a', 'b'), (e) => { e.converterConcurrency.value = '4'; }, { concurrency: 4, lanes: undefined }, { concurrency: 3, lanes: both }],
-    [gpus('a', 'b'), (_e, codecs) => { codecs[0].checked = false; codecs[1].checked = true; }, { concurrency: 3, lanes: undefined }, { concurrency: 3, lanes: both }]
-  ]) {
+  async function withPage(check, { running = false } = {}) {
     const heard = {};
     globalThis.addEventListener = (type, fn) => { heard[type] = fn; };
     const ownerDocument = { createElement: () => element() };
-    const element = () => ({
+    const element = () => control({
       ownerDocument, children: [], attributes: {}, textContent: '', append(...nodes) { this.children.push(...nodes); },
-      replaceChildren(...nodes) { this.children = nodes; }, setAttribute(key, value) { this.attributes[key] = value; }, addEventListener() {}
+      replaceChildren(...nodes) { this.children = nodes; }, setAttribute(key, value) { this.attributes[key] = value; }
     });
     const elements = {
       converterLanes: element(), converterSaveVehicle: control(), converterConcurrency: control({ value: '5' }),
       converterSourcePath: control({ value: '/car' }), converterDestinationPath: control({ value: '' })
     };
-    const groups = [control({ dataset: { converterGroup: 'SentryClips' } })], saved = [];
+    const groups = [control({ dataset: { converterGroup: 'SentryClips' } })];
+    let saved;
     const codecs = ['h265', 'av1'].map((converterCodec) => control({ dataset: { converterCodec } }));
     let answer;
     const devices = new Promise((resolve) => { answer = resolve; });
-    const job = { id: 'job', revision: 1, state: 'completed', createdAt: 1, updatedAt: 2, items: [], config: config(5, [{ device: 'a', concurrency: 5 }]) };
+    const job = { id: 'job', revision: 1, state: running ? 'encoding' : 'completed', createdAt: 1, updatedAt: 2, items: [],
+      config: running ? config(3, both) : config(5, [{ device: 'a', concurrency: 5 }]) };
+    let finishEdit;
+    const editing = new Promise((resolve) => { finishEdit = resolve; });
     const c = createFootageConverterController({
       root: { querySelector: (sel) => elements[sel.slice(1)] || null, querySelectorAll: (sel) => ({ '[data-converter-group]': groups, '[data-converter-codec]': codecs })[sel] || [] },
       api: {
         getConverterDevices: () => devices, getConverterCapabilities: async () => ok({}), getCurrentConverterJob: async () => ok(job),
-        saveConverterVehicle: async (sent) => { saved.push({ concurrency: sent.concurrency, lanes: sent.lanes }); return ok({}); }
+        setConverterLanes: () => editing,
+        saveConverterVehicle: async (sent) => { saved = sent; return ok({}); }
       },
       storage: null, autoPollMs: 0
     });
     try {
       await c.init();
       heard['sentry:converter-load']({ detail: { config: config(3, both) } });
-      change?.(elements, codecs);
-      await elements.converterSaveVehicle.heard.click();
-      answer(found);
-      await new Promise(setImmediate);
-      await elements.converterSaveVehicle.heard.click();
-      assert.deepEqual(saved, [before, after]);
-    } finally { c.destroy(); delete globalThis.addEventListener; }
+      await check({
+        elements, codecs, refresh: c.refreshDevices,
+        increase: (id) => {
+          const row = elements.converterLanes.children.find((el) => el.attributes['data-device'] === id);
+          row.children[1].children.find((el) => el.attributes['data-step'] === '1').heard.click();
+        },
+        found: async (list = gpus('a', 'b')) => { answer(list); await new Promise(setImmediate); },
+        save: async () => {
+          saved = null;
+          await elements.converterSaveVehicle.heard.click();
+          assert.equal(saved.sourceRoot, elements.converterSourcePath.value);
+          return { concurrency: saved.concurrency, lanes: saved.lanes };
+        }
+      });
+    } finally { finishEdit(ok(null)); c.destroy(); delete globalThis.addEventListener; }
+  }
+  await t.test('devices answer after the settings', async () => {
+    for (const [list, change, before, after] of [
+      [gpus('a', 'b'), null, { concurrency: 3, lanes: both }, { concurrency: 3, lanes: both }],
+      [gpus('a'), null, { concurrency: 3, lanes: both }, { concurrency: 3, lanes: undefined }],
+      [gpus('a', 'b'), (e) => { e.converterConcurrency.value = '4'; }, { concurrency: 4, lanes: undefined }, { concurrency: 3, lanes: both }],
+      [gpus('a', 'b'), (_e, codecs) => { codecs[0].checked = false; codecs[1].checked = true; }, { concurrency: 3, lanes: undefined }, { concurrency: 3, lanes: both }]
+    ]) {
+      await withPage(async ({ elements, codecs, save, found }) => {
+        change?.(elements, codecs);
+        assert.deepEqual(await save(), before);
+        await found(list);
+        assert.deepEqual(await save(), after);
+      });
+    }
+  });
+  await t.test('switching cars discards hidden assignments before and after devices answer', () => withPage(async ({ elements, save, found }) => {
+    elements.converterSourcePath.value = '/other';
+    elements.converterSourcePath.heard.input();
+    assert.deepEqual(await save(), { concurrency: 3, lanes: undefined });
+    await found();
+    assert.equal((await save()).lanes, undefined);
+  }));
+  for (const kind of ['loaded', 'edited', 'being edited during a job']) {
+    await t.test(`refresh keeps GPU rows ${kind}`, () => withPage(async ({ increase, save, found, refresh }) => {
+      await found();
+      const edit = kind !== 'loaded';
+      if (edit) increase('b');
+      const expected = edit ? { concurrency: 4, lanes: [both[0], { device: 'b', concurrency: 3 }] } : { concurrency: 3, lanes: both };
+      assert.deepEqual(await save(), expected);
+      await refresh();
+      assert.deepEqual(await save(), expected);
+    }, { running: kind === 'being edited during a job' }));
   }
 });
