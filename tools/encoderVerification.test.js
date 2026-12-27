@@ -87,7 +87,7 @@ for (const [pack, folder, fn] of [
   });
 }
 
-test('Studio sends the same per-folder checks for manual and automatic jobs and describes the job snapshot', async () => {
+test('Studio confirms Quick replacement for Save for car, manual and automatic jobs and describes the job snapshot', async () => {
   const { createFootageConverterController } = await import('../src/renderer/scripts/features/footageConverter.js');
   const control = (extra = {}) => ({ heard: {}, addEventListener(type, fn) { this.heard[type] = fn; }, ...extra });
   const groups = includedGroups.map((g) => control({ dataset: { converterGroup: g }, checked: true }));
@@ -95,7 +95,7 @@ test('Studio sends the same per-folder checks for manual and automatic jobs and 
   const outputs = ['replace', 'separate'].map((mode) => control({ dataset: { converterOutput: mode }, checked: mode === 'replace' }));
   const elements = {
     converterSourcePath: control({ value: '/car' }), converterReplacementConfirmation: control({ checked: true }),
-    converterAutoSave: control(), converterAutoEnabled: control(), converterStart: control(),
+    converterAutoSave: control(), converterAutoEnabled: control(), converterStart: control(), converterSaveVehicle: control(),
     converterVerifyReplaceNote: control({ textContent: warning }), converterJobVerification: control()
   };
   const root = { querySelector: (sel) => elements[sel.slice(1)] || null, querySelectorAll: (sel) => ({
@@ -106,6 +106,7 @@ test('Studio sends the same per-folder checks for manual and automatic jobs and 
   const api = {
     getConverterCapabilities: async () => ok({ replacement: 'available' }), getCurrentConverterJob: async () => ok(null),
     getConverterAuto: async () => ok({ settings: { configs: [] } }),
+    saveConverterVehicle: async (config) => { sent.push(config); return ok({}); },
     setConverterAuto: async (s) => { sent.push(s.config); return ok({ settings: { configs: [s.config] } }); },
     startConverter: async (c) => { sent.push(c); return ok({ jobId: 'demo' }); }
   };
@@ -117,17 +118,19 @@ test('Studio sends the same per-folder checks for manual and automatic jobs and 
     checks[2].value = checks[3].value = 'quick';
     checks[2].heard.change();
     assert.equal(elements.converterVerifyReplaceNote.hidden, false);
+    await elements.converterSaveVehicle.heard.click();
+    assert.equal(asked.length, 1);
     elements.converterAutoEnabled.checked = true;
     elements.converterAutoEnabled.heard.change();
     await elements.converterAutoSave.heard.click();
     await new Promise(setImmediate);
     await elements.converterStart.heard.click();
-    assert.equal(sent.length, 2);
+    assert.equal(sent.length, 3);
     for (const payload of sent) {
       assert.deepEqual(payload.verifyByGroup, verifyByGroup);
       assert.equal(payload.verifyMode, 'full');
     }
-    assert.equal(asked.length, 2);
+    assert.equal(asked.length, 3);
     assert.ok(asked.every((text) => text.includes(warning)));
     assert.match(elements.converterJobVerification.textContent, /SavedClips · Full.*RecentClips · Quick.*Other folders · Quick/);
     checks[2].value = 'full';

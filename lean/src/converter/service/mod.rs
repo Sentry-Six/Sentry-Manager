@@ -1559,7 +1559,7 @@ impl Service {
         let job = contracts::effective_verify_mode(config, group);
         if job == "full" || config["autoConvert"] != true { return job; }
         let Some(auto) = self.0.o.auto.get() else { return contracts::DEFAULT_VERIFY_MODE };
-        match auto.saved_verification(&config["sourceRoot"], group) {
+        match auto.saved_verification(config, group) {
             "off" => job,
             current => current,
         }

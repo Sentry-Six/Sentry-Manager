@@ -756,11 +756,13 @@ impl Auto {
     }
 
     /// A removed automatic setup can still be saved for the vehicle and
-    /// its job retried. Never borrow another vehicle's settings.
-    pub(super) fn saved_verification(&self, root: &Value, group: Option<&Value>) -> &'static str {
+    /// its job retried. A Quick choice for copies never authorizes replacing
+    /// originals. A different output mode gets the same Full fallback as a missing setup.
+    pub(super) fn saved_verification(&self, job: &Value, group: Option<&Value>) -> &'static str {
         let s = self.lock();
         s.settings["configs"].as_array().into_iter().flatten().chain(&s.saved)
-            .find(|c| c["sourceRoot"] == *root)
+            .find(|c| c["sourceRoot"] == job["sourceRoot"])
+            .filter(|c| c["outputMode"] == job["outputMode"])
             .map_or(super::contracts::DEFAULT_VERIFY_MODE, |c| super::contracts::effective_verify_mode(c, group))
     }
 

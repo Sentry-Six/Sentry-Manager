@@ -974,6 +974,32 @@ fn automatic_verification_keeps_a_quick_result_when_full_is_saved_before_replace
 }
 
 #[test]
+fn automatic_verification_separate_save_cannot_authorize_quick_replacement() {
+    let base = make_base("auto-output", 0);
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    let mut replace = config(&base, "replace", "direct", 1);
+    replace["verifyByGroup"] = json!({"RecentClips":"quick"});
+    c.auto.configure(&scheduled(&replace)).unwrap();
+    let mut job = replace.clone();
+    job["autoConvert"] = json!(true);
+    let check = || c.service.verification_mode(&job, &json!({"group":"RecentClips"}));
+    assert_eq!(check(), "quick");
+
+    replace["verifyByGroup"]["RecentClips"] = json!("full");
+    c.auto.save_vehicle(&replace).unwrap();
+    assert_eq!(check(), "full");
+    let mut copies = config(&base, "separate", "direct", 1);
+    copies["verifyByGroup"] = job["verifyByGroup"].clone();
+    c.auto.save_vehicle(&copies).unwrap();
+    assert_eq!(check(), "full", "the old job's Quick was saved for copies only");
+    replace["verifyByGroup"]["RecentClips"] = json!("quick");
+    c.auto.save_vehicle(&replace).unwrap();
+    assert_eq!(check(), "quick", "a confirmed Replace choice still applies");
+    c.shutdown();
+    remove_base(&base);
+}
+
+#[test]
 fn automatic_verification_keeps_the_stricter_choice_for_this_root_and_group() {
     let base = make_base("auto-checks", 0);
     let c = open(&base, "ffmpeg", "ffprobe", None);
