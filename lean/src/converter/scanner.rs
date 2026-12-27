@@ -549,7 +549,7 @@ impl Lister<'_> {
         }
         let mut next = vec![];
         for (name, t) in named {
-            if !t.is_dir() || name.starts_with('.') { continue; }
+            if !t.is_dir() || crate::footage::should_skip_dir(&name) { continue; }
             let child = job.dir.join(&name);
             let child_group = job.group.or_else(|| canonical_group(&name));
             if child_group.is_some_and(|g| !self.included.contains(&g)) { continue; }

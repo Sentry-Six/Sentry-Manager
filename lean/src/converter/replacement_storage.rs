@@ -1,11 +1,11 @@
 //! Exercise the replacement sequence on private bytes, using the same
 //! no-replace and guarded removal operations as the worker. A trial has no
 //! authority over an existing clip or a file left by an earlier trial.
-use super::{folder_access::denied, jobstore, mount_place::{ReplacementFs, Table}, owned, scanner};
+use super::{folder_access::{denied, selected_for_probe}, jobstore, mount_place::{ReplacementFs, Table}, owned};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{self, Read, Write},
     os::{
@@ -32,21 +32,19 @@ pub(super) fn assess(config: &Value) -> Option<StorageNotice> {
     if config["outputMode"] != "replace" {
         return None;
     }
-    let root = fs::canonicalize(config["sourceRoot"].as_str()?).ok()?;
-    let Some(dirs) = Table::read().and_then(|t| t.replacement_probe_dirs(&root)) else {
-        return Some(blocked(&root, "The app could not check which storage holds the originals."));
+    let root = Path::new(config["sourceRoot"].as_str()?);
+    if fs::canonicalize(root).ok()? != root {
+        return Some(blocked(root, CHECK));
+    }
+    let Some(dirs) = Table::read().and_then(|t| t.replacement_probe_dirs(root)) else {
+        return Some(blocked(root, "The app could not check which storage holds the originals."));
     };
     let mut passed = false;
     for dir in dirs {
-        let Ok(relative) = dir.strip_prefix(&root) else {
-            return Some(blocked(&root, CHECK));
+        let Ok(relative) = dir.strip_prefix(root) else {
+            return Some(blocked(root, CHECK));
         };
-        if relative.iter().any(|n| n.as_encoded_bytes().starts_with(b".")) {
-            continue;
-        }
-        let group =
-            root.file_name().into_iter().chain(relative.iter()).find_map(|n| scanner::canonical_group(&n.to_string_lossy()));
-        if group.is_some_and(|g| config["includedGroups"].as_array().is_some_and(|groups| !groups.iter().any(|v| v == g))) {
+        if !selected_for_probe(config, relative, false) {
             continue;
         }
         if let Err(reason) = trial(&dir) {
@@ -72,31 +70,62 @@ fn unfinished(error: io::Error) -> &'static str {
 // The same name for every trial of this process (one at a time in a folder), so an account
 // that may create files but not delete them is left with one of them, not one per trial.
 static WRITE_TRIAL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!(".sentry-write-check-{}-{}", std::process::id(), owned::random_hex(8)));
-static TURNS: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
+// Only a failed removal in this process can authorize a retry at an occupied name.
+// Bound the records per lock. An unrecorded name is always left alone.
+static TURNS: [Mutex<BTreeMap<PathBuf, fs::Metadata>>; 16] = [const { Mutex::new(BTreeMap::new()) }; 16];
+
+// The selected folder itself may have been exchanged for a link since discovery.
+// Walk even its ancestors without following links, then work through the descriptor.
+fn probe_dir(dir: &Path) -> io::Result<File> {
+    if !dir.is_absolute() || dir.components().any(|part| part == std::path::Component::ParentDir) {
+        return Err(crate::footage::safe_fs::escape(dir));
+    }
+    crate::footage::safe_fs::open_dir_inside(Path::new("/"), dir, false).map(File::from)
+}
 
 /// Makes and removes an empty file in `dir`, on the mounts whose own permission bits do
-/// not say what the server behind them allows. The folder keeps its date where it can.
+/// not say what the server behind them allows. Never backdate the folder: a clip
+/// may have arrived at any point during the trial, including during cleanup.
 pub(super) fn write_trial(dir: &Path) -> io::Result<()> {
-    let real = fs::canonicalize(dir)?;
-    if Table::read().and_then(|t| t.replacement_mount(&real)) != Some(ReplacementFs::NeedsCheck) {
+    if Table::read().and_then(|t| t.replacement_mount(dir)) != Some(ReplacementFs::NeedsCheck) {
         return Ok(());
     }
     let mut turn = std::hash::DefaultHasher::new();
-    std::hash::Hash::hash(&real, &mut turn);
-    let _turn = TURNS[std::hash::Hasher::finish(&turn) as usize % TURNS.len()].lock().unwrap_or_else(|e| e.into_inner());
-    let parent = dir_file(&real)?;
-    let date = parent.metadata().and_then(|m| m.modified());
+    std::hash::Hash::hash(dir, &mut turn);
+    let mut leftovers = TURNS[std::hash::Hasher::finish(&turn) as usize % TURNS.len()].lock().unwrap_or_else(|e| e.into_inner());
+    let parent = probe_dir(dir)?;
     let path = fd_path(&parent).join(&*WRITE_TRIAL);
-    owned::test_hook("write-trial", &real, &path)?;
-    let create = || File::options().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map(drop);
-    let remove = || owned::test_hook("write-trial-remove", &real, &path).and_then(|_| fs::remove_file(&path));
-    let result = match create() {
-        // (an earlier trial's, whose removal was refused)
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => remove().and_then(|_| create()),
-        other => other,
-    }.and_then(|_| remove());
-    if let Ok(date) = date {
-        let _ = parent.set_times(fs::FileTimes::new().set_modified(date));
+    owned::test_hook("write-trial", dir, &path)?;
+    let create = || File::options().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path);
+    let remove = |expected: &fs::Metadata| {
+        // O_PATH | O_NOFOLLOW pins the recorded file without opening a symlink
+        // target or blocking on a FIFO. Check the name again just before unlink.
+        let _pin = owned::pin_same_file(&path, expected)?;
+        owned::test_hook("write-trial-remove", dir, &path)?;
+        let named = fs::symlink_metadata(&path)?;
+        if !named.is_file() || named.len() != 0 || named.nlink() != 1 || named.ino() == 0
+            || (named.dev(), named.ino()) != (expected.dev(), expected.ino()) {
+            return Err(io::Error::other("the write check file changed"));
+        }
+        fs::remove_file(&path)
+    };
+    let file = match create() {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let Some(old) = leftovers.get(dir) else { return Err(e) };
+            remove(old)?;
+            create()
+        }
+        Err(e) => return Err(e),
+        ok => ok,
+    };
+    // The previous probe was removed or its name was already vacant.
+    leftovers.remove(dir);
+    let file = file?;
+    let created = file.metadata()?;
+    drop(file);
+    let result = remove(&created);
+    if result.is_err() && leftovers.len() < 1024 {
+        leftovers.insert(dir.to_owned(), created);
     }
     result
 }
@@ -204,7 +233,7 @@ fn trial(dir: &Path) -> Result<File, &'static str> {
 }
 
 fn scratch_trial<T>(dir: &Path, test: impl FnOnce(&Path, &[String; 2]) -> Result<T, &'static str>) -> Result<(File, T), &'static str> {
-    let parent = dir_file(dir).map_err(unfinished)?;
+    let parent = probe_dir(dir).map_err(unfinished)?;
     let uuid = || jobstore::random_uuid().map_err(|_| CHECK);
     let path = fd_path(&parent).join(format!(".sentry-replace-check-{}", uuid()?));
     let tokens = [uuid()?, uuid()?];
@@ -321,4 +350,79 @@ fn exercise(dir: &Path, tokens: &[String; 2]) -> Result<(), &'static str> {
     }
     drop(reader);
     File::open(dir).and_then(|f| f.sync_all()).map_err(unfinished)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::converter::{mount_place::TestShare, testutil::tempdir};
+
+    #[test]
+    fn write_trial_leaves_foreign_entries_at_the_shared_name_alone() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let _share = TestShare::new(dir);
+        let _serial = owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let path = dir.join(&*WRITE_TRIAL);
+        let other = dir.join("other");
+        fs::write(&other, b"").unwrap();
+        for kind in ["data", "empty", "symlink", "hard link", "directory"] {
+            match kind {
+                "data" => fs::write(&path, b"keep me").unwrap(),
+                "empty" => fs::write(&path, b"").unwrap(),
+                "symlink" => std::os::unix::fs::symlink(&other, &path).unwrap(),
+                "hard link" => fs::hard_link(&other, &path).unwrap(),
+                _ => fs::create_dir(&path).unwrap(),
+            }
+            let before = fs::symlink_metadata(&path).unwrap();
+            assert!(write_trial(dir).is_err(), "{kind}");
+            assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), before.ino(), "{kind}");
+            if kind == "data" { assert_eq!(fs::read(&path).unwrap(), b"keep me"); }
+            if before.is_dir() { fs::remove_dir(&path).unwrap(); } else { fs::remove_file(&path).unwrap(); }
+        }
+    }
+
+    #[test]
+    fn write_trial_does_not_unlink_a_substitute() {
+        write_during_probe(true);
+    }
+
+    #[test]
+    fn write_trial_does_not_mask_an_arriving_clip() {
+        write_during_probe(false);
+    }
+
+    fn write_during_probe(swap: bool) {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let _share = TestShare::new(dir);
+        let _serial = owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let path = dir.join(&*WRITE_TRIAL);
+        let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        File::open(dir).unwrap().set_times(fs::FileTimes::new().set_modified(date)).unwrap();
+        let here = dir.to_owned();
+        *owned::TEST_HOOK.write().unwrap() = Some(std::sync::Arc::new(move |event, at, probe| {
+            if event == "write-trial-remove" && at == here {
+                if swap {
+                    fs::rename(probe, at.join("moved"))?;
+                    fs::write(probe, b"")?;
+                } else {
+                    fs::write(at.join("2026-12-01_10-00-00-front.mp4"), b"clip")?;
+                }
+            }
+            Ok(())
+        }));
+        let result = write_trial(dir);
+        *owned::TEST_HOOK.write().unwrap() = None;
+        if swap {
+            assert!(result.is_err() && path.exists() && dir.join("moved").exists());
+            let substitute = fs::metadata(&path).unwrap().ino();
+            assert!(write_trial(dir).is_err(), "retry must recognize the changed inode even though it is empty");
+            assert_eq!(fs::metadata(&path).unwrap().ino(), substitute);
+        } else {
+            result.unwrap();
+            assert_eq!(fs::read(dir.join("2026-12-01_10-00-00-front.mp4")).unwrap(), b"clip");
+            assert_ne!(fs::metadata(dir).unwrap().modified().unwrap(), date);
+        }
+    }
 }
