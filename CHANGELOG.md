@@ -6,9 +6,9 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
-## Next build (waiting): Changes from skittles' builds 193–195
+## Build 55: Changes from skittles' builds 193–195
 
-_On `release/next-update`, not published yet. It gets its build number when it is._
+_December 31, 2026_
 
 ### New
 
