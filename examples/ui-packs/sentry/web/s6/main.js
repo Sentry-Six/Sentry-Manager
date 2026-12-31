@@ -3,7 +3,7 @@ import { api, esc, sheet, act, toast, scope, offline, OFFLINE_TEXT, timeoutSigna
 import { icon } from './icons.js';
 import { showStudio, hideStudio } from './studio.js';
 import { notifications } from './pages/notifications.js';
-import { bellTone } from './status.js';
+import { activeJobs, bellTone } from './status.js';
 import { whatsNewAfterSignIn } from './whatsnew.js';
 let encoderExpert = false;
 try {
@@ -55,7 +55,9 @@ document.getElementById('more').onclick = (e) => {
     if (ev.target.closest('a')) close();
   };
 };
-document.getElementById('bell').onclick = act((e) => notifications(e.currentTarget, current));
+document.getElementById('bell').onclick = act((e) =>
+  notifications(e.currentTarget, current, openFor),
+);
 export function applyGlass() {
   document.documentElement.classList.toggle('no-glass', state.glass === 0);
   document.documentElement.style.setProperty('--lg-glass', String(state.glass / 50));
@@ -89,6 +91,12 @@ export function selectVehicle(id) {
   if (picker) picker.value = id;
   return true;
 }
+/** Opens a page for a vehicle (null: the one that is picked): the vehicle first, so the page is of the right car. */
+export function openFor(id, href) {
+  const picked = selectVehicle(id);
+  if (location.hash !== href) location.hash = href; // (that draws the page)
+  else if (picked) render(true);
+}
 export const pages = {};
 // quiet: a redraw after a live update; the page on screen stays until the new
 // one is ready, and stays as it is when the server can't be reached
@@ -119,7 +127,9 @@ export async function render(vehicleChanged = false, { quiet = false, focusExper
     history.replaceState(null, '', '#/' + aliases[route]);
     route = aliases[route];
     if (notes)
-      notifications(document.getElementById('bell'), current).catch((e) => toast(e.message, true));
+      notifications(document.getElementById('bell'), current, openFor).catch((e) =>
+        toast(e.message, true),
+      );
   }
   const [name, sub] = route.split('/'),
     q = new URLSearchParams((sub || name).split('?')[1] || ''),
@@ -190,6 +200,7 @@ export async function render(vehicleChanged = false, { quiet = false, focusExper
         state,
         current,
         render,
+        openFor,
         sub: route.split('/').slice(1).join('/'),
         alive: () => ticket === seq,
       })) || (() => {});
@@ -218,7 +229,6 @@ async function refresh() {
   ]);
   state.vehicles = v.vehicles || [];
   if (!current()) state.vehicleId = state.vehicles[0]?.id;
-  state.notes = n.notifications || [];
   state.h24 = !!s.appearance?.clock24;
   state.power = s.power || null;
   document.documentElement.classList.toggle('reduce-effects', !!s.appearance?.reduceEffects);
@@ -232,6 +242,11 @@ async function refresh() {
     history.replaceState(null, '', location.hash.split('?')[0]);
     render(true);
   });
+  showNotes(n.notifications || []);
+}
+/** The open alerts, on the bell. */
+function showNotes(notes) {
+  state.notes = notes;
   const bell = document.getElementById('bell'),
     tone = bellTone(state.notes),
     unread = state.notes.filter((n) => !n.readAt).length;
@@ -270,22 +285,73 @@ whatsNewAfterSignIn();
 // that is not the stream (signed out, too many connections, a proxy's 502
 // while the app restarts) closes it for good: it is opened again here, with
 // backoff, and the page catches up once on what was missed.
-function onChanged(topics) {
+// Behind another tab a change is only noted: nobody sees the redraw, and a conversion sends one
+// for every clip. Shown again, the page catches up on all of them in one go. The bell stays live.
+const missed = new Set();
+function heard(topics) {
   if (topics.includes('interface')) {
     location.reload();
     return;
   }
+  if (!document.hidden) {
+    onChanged(topics);
+    return;
+  }
+  for (const t of topics) missed.add(t);
+  if (topics.includes('notifications'))
+    api('/api/notifications?open=1')
+      .then((n) => showNotes(n.notifications || []))
+      .catch(() => {});
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !missed.size) return;
+  const topics = [...missed];
+  missed.clear(); // (before the redraw: what changes meanwhile is a change of its own)
+  onChanged(topics);
+});
+const onOverview = () => location.hash.startsWith('#/overview') || !location.hash;
+// The Overview shows the jobs. A long job sends news all the time: one redraw at a time, and
+// what came meanwhile is one more after it.
+let jobsDraw = null,
+  jobsAgain = false;
+function drawJobs() {
+  if (!onOverview()) return;
+  if (jobsDraw) {
+    jobsAgain = true;
+    return;
+  }
+  // A pause or resume can change the card without changing the number of jobs.
+  const read = async () => {
+    const { jobs } = await api('/api/jobs');
+    if (!onOverview()) return;
+    const id = current()?.id;
+    if (activeJobs(jobs, id) !== state.activeJobs || activeJobs(jobs, id, true) !== (state.pausedJobs ?? 0)) {
+      await render(false, { quiet: true });
+    }
+  };
+  // (not answered: the next update tries again)
+  jobsDraw = read().catch(() => {}).finally(() => {
+    jobsDraw = null;
+    if (!jobsAgain) return;
+    jobsAgain = false;
+    drawJobs();
+  });
+}
+function onChanged(topics) {
   // a share's status changes come as 'vehicles'
-  if (topics.some((t) => ['inventory', 'notifications', 'vehicles'].includes(t)))
+  if (topics.some((t) => ['inventory', 'notifications', 'vehicles'].includes(t))) {
     refresh()
       .then(() => {
         window.dispatchEvent(new CustomEvent('s6:changed', { detail: topics }));
-        if (location.hash.startsWith('#/overview') || !location.hash) render(false, { quiet: true });
+        if (onOverview()) render(false, { quiet: true });
       })
       // a live update the server could not answer: the next one tries again
       .catch((e) => offline(e) || toast(e.message, true));
+    return;
+  }
   // (the Recycle Bin page reads its list again)
-  else if (topics.includes('bin')) window.dispatchEvent(new CustomEvent('s6:changed', { detail: topics }));
+  if (topics.includes('bin')) window.dispatchEvent(new CustomEvent('s6:changed', { detail: topics }));
+  if (topics.includes('jobs')) drawJobs();
 }
 let eventsRetry = 1000;
 // The server keeps no replay: after every reconnect (the browser's own or the
@@ -295,7 +361,11 @@ function connectEvents() {
   const events = new EventSource('/api/events');
   events.addEventListener('open', () => {
     eventsRetry = 1000;
-    if (eventsOpened) onChanged(['inventory', 'notifications', 'vehicles', 'bin']);
+    if (eventsOpened) {
+      heard(['inventory', 'notifications', 'vehicles', 'bin', 'jobs']);
+      // (web/critical.js looks whether the server was updated meanwhile)
+      window.dispatchEvent(new Event('sentry-live-again'));
+    }
     eventsOpened = true;
   });
   events.addEventListener('error', () => {
@@ -319,7 +389,7 @@ function connectEvents() {
     } catch {
       return;
     }
-    onChanged(topics);
+    heard(topics);
   });
 }
 connectEvents();
@@ -327,7 +397,7 @@ connectEvents();
 function fitUnderBarsSoon() {
   requestAnimationFrame(() => {
     let top = 0;
-    for (const id of ['sentry-critical-update', 'sentry-health-bar']) {
+    for (const id of ['sentry-critical-update', 'sentry-health-bar', 'sentry-app-updated']) {
       const el = document.getElementById(id);
       if (el && !el.hidden) top = Math.max(top, el.getBoundingClientRect().bottom);
     }

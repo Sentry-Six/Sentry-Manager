@@ -310,6 +310,10 @@ pub trait OpsCtx: Send + Sync + 'static {
     fn proxies_left_out(&self) -> Vec<String> {
         Vec::new()
     }
+    /// TRUST_PROXY without TRUSTED_PROXIES: every address on the local network counts as the proxy
+    fn any_local_proxy(&self) -> bool {
+        false
+    }
 }
 
 /// One log line (log.js).

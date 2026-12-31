@@ -261,9 +261,11 @@ On Windows, open the app at `https://localhost:9000` on the PC itself.
    **Password**, **Confirm password** and the **Setup code**. Enter a user
    name (letters, numbers and `. _ @ -`), a password of **at least 8
    characters** twice, and the code (dashes and small letters are fine).
-   Write the user name and password down: there is no "forgot password"
-   (the only way back in is [Start over](#start-over-completely), which
-   resets the account and settings).
+   Save the user name and password somewhere safe. There is no "forgot
+   password" option. Another admin can remove your account and add it again
+   with a new password ([Accounts](security.md#accounts-and-roles)). If
+   you're the only admin, [Start over](#start-over-completely) resets the
+   account and settings.
    This build has no reports receiver. Settings → Help & feedback shows that reporting is off.
 
    ![The first-start page](images/guide/first-start.png)
@@ -436,6 +438,8 @@ dataset instead.)
 
 **Settings → Updates** shows when a new version is out. It never installs
 anything itself. A new version only appears when the project releases one.
+The steps below are on that page too, with a **Copy** button for each
+command (also for Synology, TrueNAS and Windows).
 
 Linux, Synology (with `sudo`), Unraid and Windows, in the install folder:
 
@@ -446,7 +450,9 @@ docker compose up -d
 
 **You should see** the image downloaded and the container *Recreated*/*Started*.
 Your account, settings, footage and Recycle Bin stay. Updating during a
-conversion is fine: it carries on by itself afterwards.
+conversion is fine: it carries on by itself afterwards. A page that was open
+all the while shows a blue bar, *Sentry Manager was updated*: press
+**Reload** when it suits you.
 
 TrueNAS: in *System → Shell* run (with `sudo`: the shell is not root, and
 it asks for your TrueNAS password)
@@ -490,8 +496,9 @@ Everything is optional; the web page does all the setup. If you do use a
   be there.
 - **`PUID` and `PGID` must not be `0`** (root): the app is built to run
   as an ordinary user.
-- **`TZ`** sets the server's time zone (log times, when policies run), for
-  example `TZ=America/Chicago`. Without it the server uses UTC.
+- **`TZ`** sets the server's time zone (log times, when policies run, the
+  hours of automatic conversion), for example `TZ=America/Chicago`. Without
+  it the server uses UTC. The pages show the server's time beside those hours.
 - **Don't set `PORT`** in `.env`. The compose file always maps port 9000; to
   use another port, change the **left** number in `docker-compose.yml`
   (`"9010:9000"`), not `PORT`.
@@ -583,7 +590,7 @@ The **Test connection** button explains the problem. What each one means:
 | error **112**, *unreachable, or it does not speak SMB 3* | Check the IP address; on the NAS set the minimum SMB version to SMB 3. |
 | error **2**, *share was not found* | The share name is wrong. It must look like `//192.168.1.50/TeslaCam`. |
 | *Could not reach the SMB server* | Wrong IP, NAS off, or port 445 blocked between the server and the NAS. |
-| *Could not resolve the server name* | Use the NAS's IP address instead of its name. |
+| *Could not resolve the server name* | Use the NAS's IP address instead of its name in the Share field, like `//192.168.1.10/TeslaCam`. |
 | *not allowed to mount* | The `cap_add` lines in `docker-compose.yml` were removed. Download the file again. Started with `docker run`: add `--cap-add SYS_ADMIN --cap-add DAC_READ_SEARCH --security-opt apparmor:unconfined`. |
 
 ### Fedora, RHEL and other SELinux systems

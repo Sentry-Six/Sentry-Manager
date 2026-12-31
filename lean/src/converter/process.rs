@@ -65,14 +65,19 @@ impl Default for BoundedRunner {
     }
 }
 
-/// validateProcessRequest
+/// The converter's tools run below the threads that answer the pages and the previews someone waits
+/// for, and above exports and background work (10): a conversion runs for days and takes every CPU
+/// nobody else wants, so on an idle server it is as fast as before.
+pub const TOOL_NICE: i32 = 5;
+
 /// The tool ends with the app: should the app die without a chance to stop it (killed, out of
 /// memory), the kernel kills it, so after the restart no leftover encode holds the GPU's sessions,
 /// the CPU or temporary space while the job resumes. Only for a child the spawning thread waits on
-/// until it ends: the signal comes when that thread ends.
+/// until it ends: the signal comes when that thread ends. It also runs at TOOL_NICE, with every
+/// thread it starts.
 pub fn end_with_app(cmd: &mut Command) {
-    // SAFETY: getpid before the fork; in the child only prctl, getppid and kill, which are
-    // async-signal-safe
+    // SAFETY: getpid before the fork; in the child only prctl, getppid, kill, getpriority and
+    // setpriority, which are plain system calls
     let app = unsafe { libc::getpid() };
     unsafe {
         cmd.pre_exec(move || {
@@ -82,6 +87,11 @@ pub fn end_with_app(cmd: &mut Command) {
             // (the app already gone between the fork and the prctl)
             if libc::getppid() != app {
                 libc::kill(libc::getpid(), libc::SIGKILL);
+            }
+            // (only ever lowered: one started from background work stays as low as that is; one
+            // that cannot be lowered runs as it is)
+            if libc::getpriority(libc::PRIO_PROCESS, 0) < TOOL_NICE {
+                libc::setpriority(libc::PRIO_PROCESS, 0, TOOL_NICE);
             }
             Ok(())
         });
@@ -367,6 +377,23 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(st.signal(), Some(libc::SIGKILL));
         assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_tool_runs_below_the_pages_and_above_background_work() {
+        let r = BoundedRunner::default();
+        // (field 19 of /proc/self/stat is the nice value: of the shell itself, which reads it)
+        let nice = |r: &BoundedRunner| r.run("sh", &s(&["-c", "read -r line < /proc/$$/stat; set -- ${line##*) }; shift 16; echo $1"]), &RunOptions::default()).unwrap().stdout.trim().parse::<i32>().unwrap();
+        // SAFETY: a plain system call about this thread
+        let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        assert_eq!(nice(&r), own.max(TOOL_NICE));
+        // started from a thread of background work: never raised over it
+        let low = std::thread::spawn(move || {
+            // SAFETY: as above
+            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 12) };
+            nice(&BoundedRunner::default())
+        });
+        assert_eq!(low.join().unwrap(), own.max(12));
     }
 
     #[test]

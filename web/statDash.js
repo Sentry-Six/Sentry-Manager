@@ -975,18 +975,19 @@ function recordAt(recs, ms) {
   }
   return Math.abs(recs[lo].t - ms) > STALE_MS ? null : recs[lo];
 }
-/** The front camera's file for the clip the cameras show (from any camera's address). */
+/** The front camera's file for the clip the cameras show; without one, the first camera's that is there (never a made-up name). */
 function frontPathOf(videos) {
+  let first = null;
   for (const v of videos) {
-    const src = v?.currentSrc || v?.getAttribute?.('src') || '';
-    const m = /[?&]path=([^&]+)/.exec(src);
+    // (the src now: currentSrc still names the clip before on a camera this clip does not have)
+    const m = /[?&]path=([^&]+)/.exec(v?.getAttribute?.('src') || '');
     if (!m) continue;
     let p;
     try { p = decodeURIComponent(m[1]); } catch { continue; }
-    const front = p.replace(/-(front|back|left_repeater|right_repeater|left_pillar|right_pillar)\.mp4$/i, '-front.mp4');
-    if (front !== p || /-front\.mp4$/i.test(p)) return front;
+    if (/-front\.mp4$/i.test(p)) return p;
+    if (!first && /-(back|left_repeater|right_repeater|left_pillar|right_pillar)\.mp4$/i.test(p)) first = p;
   }
-  return null;
+  return first;
 }
 
 // ---- saved dashboards (per account, on the server)
@@ -1352,6 +1353,7 @@ export function attachStatDash({ stage, videos = () => [], main = () => null, ov
   // the cameras, the List under the bar) until it is moved: no spot is made up for it.
   const screenKind = () => ((globalThis.innerWidth ?? 1000) < 700 ? 'narrow' : 'wide');
   let fsSpots = {}; // where a box was moved to in this fullscreen (not kept: see keepFloat)
+  let hostDrawn = null; // the fullscreen element the boxes were last put in (or null: the page)
   const loose = new Set(); // a box just pulled out, floating before its spot is kept
   const spotOf = (field) => (fsHost() && fsSpots[field]) || board?.[field]?.[screenKind()] || null;
   const floatsNow = (field, node) => Boolean(spotOf(field)) || loose.has(node);
@@ -1361,13 +1363,17 @@ export function attachStatDash({ stage, videos = () => [], main = () => null, ov
   // (not the page's body), and when the cameras themselves are fullscreen (the
   // stage), the bar goes over them and the docked List floats over them too.
   // (the whole page full screen is the page as it is: laid out as in a window that size)
+  // (a page's own full screen, where the browser has none or refuses it: its .theater fills the
+  // window over the page, and is treated the same)
   const fsHost = () => {
-    const f = globalThis.document?.fullscreenElement || globalThis.document?.webkitFullscreenElement || null;
-    return f && f !== document.documentElement && f !== document.body && (f === stage || f.contains?.(stage)) ? f : null;
+    const real = globalThis.document?.fullscreenElement || globalThis.document?.webkitFullscreenElement || null;
+    const f = real && real !== document.documentElement && real !== document.body ? real : stage.closest?.('.theater') || null;
+    return f && (f === stage || f.contains?.(stage)) ? f : null;
   };
   const floatHost = () => fsHost() || document.body;
   const stageFull = () => fsHost() === stage;
   function place() {
+    hostDrawn = fsHost();
     el.classList.toggle('sd-tight', tight);
     const where = whereNow() === 'below' && stageFull() ? 'over' : whereNow();
     el.classList.toggle('over', where === 'over');
@@ -1506,7 +1512,7 @@ export function attachStatDash({ stage, videos = () => [], main = () => null, ov
     }
     return null;
   };
-  const ours = (n) => Boolean(n?.closest?.('.sentry-sd, .sentry-x-steps, .sentry-x-resume, #sentry-critical-update, #sentry-health-bar'));
+  const ours = (n) => Boolean(n?.closest?.('.sentry-sd, .sentry-x-steps, .sentry-x-resume, #sentry-critical-update, #sentry-health-bar, #sentry-app-updated'));
   /** Bars fixed along the window's bottom: how far up they reach (px) and the lowest z-index among them. */
   function bottomBars() {
     const H = winH();
@@ -1704,6 +1710,8 @@ export function attachStatDash({ stage, videos = () => [], main = () => null, ov
   const relayout = () => {
     reflowRaf = 0;
     if (!alive || held || !board) return;
+    // (into a page's .theater or out of it: no event says so, only the new size; place() notes the new host)
+    if (hostDrawn !== fsHost()) { onFullscreen(); return; }
     if (kindDrawn !== screenKind()) { loose.clear(); draw(); } else applyFloat();
   };
   const onResize = () => { if (!reflowRaf && board) reflowRaf = requestAnimationFrame(relayout); };
@@ -1717,7 +1725,7 @@ export function attachStatDash({ stage, videos = () => [], main = () => null, ov
   for (const type of ['fullscreenchange', 'webkitfullscreenchange']) document.addEventListener?.(type, onFullscreen);
   // the page grows as it loads (a box kept low on the page waits for it) or shrinks: put them back
   const reflow = () => {
-    if (reflowRaf || !board || !(floating(el) || floating(panel) || el.classList.contains('sized'))) return;
+    if (reflowRaf || !board || !(floating(el) || floating(panel) || el.classList.contains('sized') || hostDrawn !== fsHost())) return;
     reflowRaf = requestAnimationFrame(relayout);
   };
   const pageWatch = globalThis.ResizeObserver ? new ResizeObserver(reflow) : null;
@@ -2051,7 +2059,8 @@ export function attachStatDash({ stage, videos = () => [], main = () => null, ov
   function tick(force = false) {
     if (!alive) return;
     const m = main();
-    const path = frontPathOf([m, ...videos()].filter(Boolean));
+    // (the large camera last: which file is read does not change with it)
+    const path = frontPathOf([...videos(), m].filter(Boolean));
     if (path && path !== recsFor) {
       recsFor = path;
       recs = null;
@@ -2235,6 +2244,8 @@ export function attachStatDash({ stage, videos = () => [], main = () => null, ov
     W.removeEventListener?.('pointercancel', endGesture, true);
     g.node.classList.remove('moving');
     g.node.classList.remove('sizing');
+    // (full screen began or ended during the drag: where it was let go means nothing here)
+    if (g.moved && alive && hostDrawn !== fsHost()) { onFullscreen(); return; }
     if (g.kind === 'move' && g.moved) { const p = pageXY(g.node); keepFloat(p.left, p.top, g.node); }
     if (g.kind === 'size' && g.moved) {
       const r = rectOf(g.node);

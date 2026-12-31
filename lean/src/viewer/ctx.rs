@@ -66,14 +66,24 @@ pub trait Ctx: Send + Sync + 'static {
     fn log_error(&self, line: &str) {
         eprintln!("{line}");
     }
-    /// a conversion or the benchmark runs (index.js speedIndexBusy): background reading waits
+    /// a conversion or the benchmark runs (index.js speedIndexBusy): background reading waits,
+    /// but for the newest days' speeds
     fn busy(&self) -> bool {
+        false
+    }
+    /// a conversion works on this clip right now (its file may be replaced any moment)
+    fn in_hand(&self, _root: &std::path::Path, _rel: &str) -> bool {
         false
     }
     /// None when the caller may use an admin route, else the refusal (status, message);
     /// core's accounts and access rules decide (there is one local admin until then)
     fn refuse_admin(&self, _headers: &axum::http::HeaderMap) -> Option<(u16, String)> {
         None
+    }
+    /// the caller may only watch footage here: a watch-only account, or an admin away from home
+    /// where admin pages are for the home network only
+    fn watch_only(&self) -> bool {
+        false
     }
     /// who made a change, for an audit line (index.js by(req, user))
     fn who(&self) -> String {

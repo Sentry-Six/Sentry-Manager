@@ -437,13 +437,18 @@ impl Stats {
     // ---- saved history (graphs, energy and data used survive a restart)
     fn load(&self, e: &mut Engine) {
         let Some(file) = &self.file else { return };
+        // (what is there but no history, as after a power cut: put aside, the next save goes over it)
+        let mut damaged = false;
         let r: Result<Option<Value>, String> = (|| {
             let m = std::fs::metadata(file).map_err(|err| if err.kind() == std::io::ErrorKind::NotFound { String::new() } else { err.to_string() })?;
             if m.len() > MAX_FILE_BYTES {
                 return Err("file too large".into());
             }
-            let text = std::fs::read_to_string(file).map_err(|err| err.to_string())?;
-            serde_json::from_str::<Value>(&text).map(Some).map_err(|err| err.to_string())
+            let bytes = std::fs::read(file).map_err(|err| err.to_string())?;
+            serde_json::from_slice::<Value>(&bytes).map(Some).map_err(|err| {
+                damaged = true;
+                err.to_string()
+            })
         })();
         match r {
             Ok(Some(d)) if d.get("v") == Some(&json!(1)) => {
@@ -455,7 +460,11 @@ impl Stats {
             }
             Ok(_) => {}
             Err(m) if m.is_empty() => {}
-            Err(m) => self.warn_once(e, "load", &format!("Server stats: could not read {} ({m}); starting a new history.", file.display())),
+            Err(m) => {
+                let aside = PathBuf::from(format!("{}.damaged", file.display()));
+                let kept = if damaged && std::fs::rename(file, &aside).is_ok() { format!(" The damaged file is kept as {}.", aside.display()) } else { String::new() };
+                self.warn_once(e, "load", &format!("Server stats: could not read {} ({m}); starting a new history.{kept}", file.display()));
+            }
         }
     }
 
@@ -471,7 +480,13 @@ impl Stats {
             use std::os::unix::fs::OpenOptionsExt;
             let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
             f.write_all(body.to_string().as_bytes())?;
-            std::fs::rename(&tmp, file)
+            // (on the disk before it gets its name: a power cut never leaves an empty file under it)
+            crate::can::util::sync_file(&f)?;
+            std::fs::rename(&tmp, file)?;
+            if let Some(d) = file.parent() {
+                crate::can::util::sync_dir(d);
+            }
+            Ok(())
         })();
         match r {
             Ok(()) => e.dirty = false,

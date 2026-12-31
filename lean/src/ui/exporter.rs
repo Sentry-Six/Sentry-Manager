@@ -42,6 +42,11 @@ const KEEP_MS: f64 = 24.0 * 3600.0 * 1000.0;
 const KEEP_FILES: usize = 10;
 /// Finished, failed, cancelled and expired exports listed at most (the newest)
 const KEEP_LISTED: usize = 50;
+/// Exports waiting or running at most: of one account, and of all of them together
+const MAX_OPEN_EACH: usize = 10;
+const MAX_OPEN_ALL: usize = 30;
+/// Exports leave this much of the disk free for the server's own data (less on a small disk: kept_free)
+const KEEP_FREE: f64 = 1e9;
 /// This much of a video is rendered before its size is judged against the disk's room.
 const ROOM_CHECK_SECONDS: f64 = 60.0;
 /// What the time not rendered yet takes at the least, of the size so far: the
@@ -117,11 +122,17 @@ pub struct Clip {
     pub files: Vec<(String, String)>,
     pub from: f64,
     pub to: f64,
+    /// How many seconds before its name it starts (the car names some clips late)
+    pub late: u32,
 }
 
 impl Clip {
     pub fn file(&self, cam: &str) -> Option<&str> {
         self.files.iter().find(|(c, _)| c == cam).map(|(_, p)| p.as_str())
+    }
+    /// The date and time this many seconds into the clip.
+    fn time_at(&self, seconds: f64, clock24: bool) -> String {
+        wall_at(&self.key, seconds - self.late as f64, clock24)
     }
 }
 
@@ -168,7 +179,7 @@ pub fn normalize(body: &Value) -> Result<Request, ExportError> {
         if !from.is_finite() || !to.is_finite() || from < 0.0 || to > 600.0 || to - from < 0.5 {
             return e(format!("The clip at {} has no time to export.", wall_at(&key, 0.0, false)));
         }
-        out.push(Clip { key, files, from, to });
+        out.push(Clip { key, files, from, to, late: 0 });
     }
     let seconds: f64 = out.iter().map(|c| c.to - c.from).sum();
     if seconds > MAX_SECONDS {
@@ -275,7 +286,7 @@ pub fn overlay_ass(clip: &Clip, speeds: Option<&[Option<f64>]>, units: &str, clo
                 let mps = if units == "kmh" { 3.6 } else { 2.23694 };
                 format!("   {} {}", n(js::round(v.abs() * mps)), if units == "mph" { "mph" } else { "km/h" })
             });
-            lines.push(format!("Dialogue: 0,{},{},Bar,,0,0,0,,{}{}", ass_time(a), ass_time(b), ass_escape(&wall_at(&clip.key, sec, clock24)), ass_escape(&speed)));
+            lines.push(format!("Dialogue: 0,{},{},Bar,,0,0,0,,{}{}", ass_time(a), ass_time(b), ass_escape(&clip.time_at(sec, clock24)), ass_escape(&speed)));
         }
         sec += 1.0;
     }
@@ -424,10 +435,34 @@ fn room_taken(bytes: f64, seconds: f64, total: f64, later: f64, share: f64) -> f
     }
 }
 
-/// NO_ROOM (or "NO_ROOM:<bytes it takes>") in plain words; free: what the disk has once the unfinished videos are gone.
-fn room_error(e: &str, free: Option<f64>) -> String {
+/// What exports leave free on a disk of this size.
+fn kept_free(total: f64) -> f64 {
+    KEEP_FREE.min(total * 0.02)
+}
+
+/// Bytes free for this process on dir's disk, and how many of them exports leave free. None when it cannot be told.
+fn disk_room(dir: &Path) -> Option<(f64, f64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 || s.f_blocks == 0 {
+        return None;
+    }
+    let block = s.f_frsize as f64;
+    Some((s.f_bavail as f64 * block, kept_free(s.f_blocks as f64 * block)))
+}
+
+/// NO_ROOM (or "NO_ROOM:<bytes it takes>") in plain words; room: what the disk has once the
+/// unfinished videos are gone, and what exports leave free of it.
+fn room_error(e: &str, room: Option<(f64, f64)>) -> String {
     let need = e.strip_prefix(NO_ROOM).and_then(|r| r.strip_prefix(':')).and_then(|n| n.parse::<f64>().ok());
-    let free = free.map(|f| mb(f as u64));
+    if let (Some(n), Some((free, kept))) = (need, room) {
+        // (it would fit, but not beside what the server needs)
+        if n <= free {
+            return format!("not enough room on the disk with the server's data folder. {} is free there, and {} must stay free for the server itself. Free some space there, or choose a shorter stretch.", mb(free as u64), mb(kept as u64));
+        }
+    }
+    let free = room.map(|(f, _)| mb(f as u64));
     let what = match (need, free) {
         (Some(n), Some(f)) => format!("not enough room on the disk with the server's data folder. This export needs about {} there while it is made, and {f} is free", mb(n as u64)),
         (Some(n), None) => format!("not enough room on the disk with the server's data folder. This export needs about {} there while it is made", mb(n as u64)),
@@ -443,6 +478,8 @@ fn now_ms() -> f64 {
 
 struct Export {
     id: String,
+    /// The account that asked for it (not known for one from before a restart)
+    by: Option<String>,
     vehicle_id: String,
     req: Request,
     state: String,
@@ -625,7 +662,7 @@ fn finished_export(dir: &Path, id: &str, names: &[String]) -> Option<Export> {
     let seconds = js::finite(r.get("seconds")).unwrap_or(0.0);
     let passes = files.len().max(1) as f64;
     Some(Export {
-        id: id.to_string(), vehicle_id: text(&r, "vehicleId"), req: Request { clips: Vec::new(), camera, units: "mph".into(), seconds, privacy: false },
+        id: id.to_string(), by: None, vehicle_id: text(&r, "vehicleId"), req: Request { clips: Vec::new(), camera, units: "mph".into(), seconds, privacy: false },
         state: "done".into(), done_seconds: seconds * passes, name: text(&r, "name"), title: text(&r, "title"), file,
         created_at: js::finite(r.get("createdAt")).unwrap_or(finished_at), finished_at: Some(finished_at), job_id: r.get("jobId").cloned().unwrap_or(Value::Null), error: None,
         notes: r.get("notes").and_then(Value::as_array).map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()).unwrap_or_default(),
@@ -742,6 +779,11 @@ pub struct Exporter {
     all: Mutex<Vec<Shared>>,
     queue: Mutex<VecDeque<Shared>>,
     running: Mutex<Option<Shared>>,
+    /// Held from counting the exports there are until a new one is among them
+    starting: Mutex<()>,
+    /// The disk's room (free, kept free) a test pretends
+    #[cfg(test)]
+    room: Mutex<Option<(f64, f64)>>,
 }
 
 impl Exporter {
@@ -749,7 +791,32 @@ impl Exporter {
         let ffprobe = cfg.ffprobe.clone().unwrap_or_else(|| if cfg.ffmpeg.ends_with("ffmpeg") { format!("{}ffprobe", &cfg.ffmpeg[..cfg.ffmpeg.len() - 6]) } else { "ffprobe".into() });
         // (what was finished before a restart is still there to download)
         let all: Vec<Shared> = load_finished(&cfg.dir).into_iter().map(|x| Arc::new(Mutex::new(x))).collect();
-        Arc::new(Exporter { cfg, ffprobe, ctx, chosen: Mutex::new(None), all: Mutex::new(all), queue: Mutex::new(VecDeque::new()), running: Mutex::new(None) })
+        Arc::new(Exporter {
+            cfg,
+            ffprobe,
+            ctx,
+            chosen: Mutex::new(None),
+            all: Mutex::new(all),
+            queue: Mutex::new(VecDeque::new()),
+            running: Mutex::new(None),
+            starting: Mutex::new(()),
+            #[cfg(test)]
+            room: Mutex::new(None),
+        })
+    }
+
+    /// disk_room of the exports folder.
+    fn room(&self) -> Option<(f64, f64)> {
+        #[cfg(test)]
+        let pretended = *self.room.lock().unwrap();
+        #[cfg(not(test))]
+        let pretended: Option<(f64, f64)> = None;
+        pretended.or_else(|| disk_room(&self.cfg.dir))
+    }
+
+    /// Whether the disk has less than `need` bytes beside what exports leave free (false when it cannot be told).
+    fn too_full(&self, need: f64) -> bool {
+        self.room().is_some_and(|(free, kept)| free - kept < need)
     }
 
     /// The clock written on an export: one that cannot be read is logged, and 12-hour then.
@@ -861,8 +928,9 @@ impl Exporter {
     }
 
     /// Check a request, queue the export and return it (its job shows the progress).
-    /// Err((400, refusal)), or Err((500, what failed)) when its job could not be kept.
-    pub fn start(self: &Arc<Self>, vehicle: &VehicleRef, body: &Value) -> Result<Value, (u16, String)> {
+    /// `by` is the account that asks. Err((400, refusal)), Err((429, refusal)) when too many are
+    /// waiting already, or Err((500, what failed)) when its job could not be kept.
+    pub fn start(self: &Arc<Self>, vehicle: &VehicleRef, by: Option<&str>, body: &Value) -> Result<Value, (u16, String)> {
         let mut req = normalize(body).map_err(|e| (400, e.0))?;
         let c24 = self.clock24();
         let camera = req.camera.clone();
@@ -871,8 +939,8 @@ impl Exporter {
         // listed it is left out of the export, with a note
         let mut clips: Vec<Clip> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
+        let late_by = self.ctx.late_starts(&vehicle.id);
         for clip in &req.clips {
-            let at: String = wall_at(&clip.key, 0.0, c24).chars().skip(11).collect();
             let mut files: Vec<(String, String)> = Vec::new();
             let mut lost: Vec<&str> = Vec::new();
             for (cam, p) in &clip.files {
@@ -882,8 +950,11 @@ impl Exporter {
                     _ => return Err((400, format!("The {} file of the clip at {} is not in {}'s footage.", cam_name(cam), wall_at(&clip.key, 0.0, false), vehicle.name))),
                 }
             }
+            let late = files.first().map_or(0, |(_, f)| late_by(Path::new(f)));
+            let clip = Clip { key: clip.key.clone(), files, from: clip.from, to: clip.to, late };
+            let at: String = clip.time_at(0.0, c24).chars().skip(11).collect();
             lost.retain(|c| asked(c));
-            if lost.is_empty() || files.iter().any(|(c, _)| asked(c)) {
+            if lost.is_empty() || clip.files.iter().any(|(c, _)| asked(c)) {
                 notes.extend(lost.iter().map(|c| format!("{} at {at} is no longer there (black)", cam_name(c))));
             } else if camera == "each" {
                 // (black in every camera's video, so they stay in step)
@@ -892,7 +963,7 @@ impl Exporter {
                 notes.push(format!("the clip at {at} is no longer there (left out)"));
                 continue;
             }
-            clips.push(Clip { key: clip.key.clone(), files, from: clip.from, to: clip.to });
+            clips.push(clip);
         }
         if !clips.iter().any(|c| c.files.iter().any(|(cam, _)| asked(cam))) {
             return Err((400, "This footage is no longer there. Reload the Viewer and choose the stretch again.".into()));
@@ -902,8 +973,8 @@ impl Exporter {
         let id = super::packs::random_hex(8);
         let first = &req.clips[0];
         let last = &req.clips[req.clips.len() - 1];
-        let from = wall_at(&first.key, first.from, c24);
-        let to: String = wall_at(&last.key, last.to, c24).chars().skip(11).collect();
+        let from = first.time_at(first.from, c24);
+        let to: String = last.time_at(last.to, c24).chars().skip(11).collect();
         let name: String = format!("Sentry {} {}.mp4", if req.privacy { "export" } else { &vehicle.name }, from.replace(':', "-")).chars().filter(|c| !matches!(c, '\\' | '/' | '"' | '<' | '>' | '|' | '?' | '*')).collect();
         let title = format!(
             "Export {}: {from} to {to}{}",
@@ -915,11 +986,28 @@ impl Exporter {
             }
         );
         let passes = if req.camera == "each" { cams_of(&req.clips).len().max(1) as f64 } else { 1.0 };
+        let _starting = self.starting.lock().unwrap();
+        let (mut open, mut own) = (0, 0);
+        for x in self.all.lock().unwrap().iter() {
+            let g = x.lock().unwrap();
+            if !g.cancel && matches!(g.state.as_str(), "waiting" | "running") {
+                open += 1;
+                if g.by.as_deref() == by {
+                    own += 1;
+                }
+            }
+        }
+        if own >= MAX_OPEN_EACH {
+            return Err((429, format!("You already have {own} exports waiting or being made. Wait until one is done, or cancel one.")));
+        }
+        if open >= MAX_OPEN_ALL {
+            return Err((429, format!("{open} exports are already waiting or being made. Try again when some of them are done.")));
+        }
         let busy = self.running.lock().unwrap().is_some();
         // (no export without its Activity row: no made-up job id)
         let job_id = self.ctx.job_start(json!({ "type": "export", "vehicleId": vehicle.id, "title": title, "detail": if busy { "Waiting for the export before it…" } else { "Starting…" } })).map_err(|e| (500, e))?;
         let x = Arc::new(Mutex::new(Export {
-            id: id.clone(), vehicle_id: vehicle.id.clone(), req, state: "waiting".into(), done_seconds: 0.0, name, title,
+            id: id.clone(), by: by.map(str::to_string), vehicle_id: vehicle.id.clone(), req, state: "waiting".into(), done_seconds: 0.0, name, title,
             file: self.cfg.dir.join(format!("{id}.mp4")), created_at: now_ms(), finished_at: None, job_id, error: None, notes, bytes: 0, cancel: false, pid: None, encoder: None,
             passes, files: Vec::new(), made: 0.0, probes: HashMap::new(),
         }));
@@ -1022,14 +1110,8 @@ impl Exporter {
                 }
             }
         }
+        self.keep_newest();
         let all = self.all.lock().unwrap().clone();
-        let mut done: Vec<&Shared> = all.iter().filter(|x| x.lock().unwrap().state == "done").collect();
-        done.sort_by(|a, b| b.lock().unwrap().finished_at.unwrap_or(0.0).partial_cmp(&a.lock().unwrap().finished_at.unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal));
-        for x in done.iter().skip(KEEP_FILES) {
-            let mut g = x.lock().unwrap();
-            remove_files(&g);
-            g.state = "expired".into();
-        }
         for x in &all {
             let mut g = x.lock().unwrap();
             if g.state == "done" && now - g.finished_at.unwrap_or(0.0) > KEEP_MS {
@@ -1040,6 +1122,25 @@ impl Exporter {
         drop(all);
         trim_list(&mut self.all.lock().unwrap(), now);
         Ok(())
+    }
+
+    /// Only the newest KEEP_FILES finished exports keep their files.
+    fn keep_newest(&self) {
+        let all = self.all.lock().unwrap().clone();
+        // (one lock at a time: this runs after each export and hourly, maybe at the same moment)
+        let mut done: Vec<(f64, &Shared)> = all
+            .iter()
+            .filter_map(|x| {
+                let g = x.lock().unwrap();
+                (g.state == "done").then(|| (g.finished_at.unwrap_or(0.0), x))
+            })
+            .collect();
+        done.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (_, x) in done.iter().skip(KEEP_FILES) {
+            let mut g = x.lock().unwrap();
+            remove_files(&g);
+            g.state = "expired".into();
+        }
     }
 
     fn try_encoder(&self, name: &str) -> bool {
@@ -1160,8 +1261,8 @@ impl Exporter {
             };
             // the speeds come from the front camera, whichever camera is drawn
             let speed_file = clip.file("front").or_else(|| clip.files.first().map(|f| f.1.as_str())).map(str::to_string);
-            let key = clip.key.clone();
-            let at = || wall_at(&key, 0.0, self.clock24()).chars().skip(11).collect::<String>();
+            let asked = clip.clone();
+            let at = || asked.time_at(0.0, self.clock24()).chars().skip(11).collect::<String>();
             // a damaged camera file shows as a black tile; a clip with none that opens is left out
             // (in an "each" export it is black instead, so every camera's video keeps in step: each
             // camera's pass looks at all the clip's cameras, to end the clip at the same moment)
@@ -1244,11 +1345,12 @@ impl Exporter {
             // the rest won't fit: say so now, not after the whole render
             made_bytes += std::fs::metadata(work.join(&out_name)).map_or(0.0, |m| m.len() as f64);
             made_seconds += clip.to - clip.from;
-            if made_seconds >= ROOM_CHECK_SECONDS {
-                let more = room_taken(made_bytes, made_seconds, total, later, ROOM_LEAST) - made_bytes;
-                if crate::can::util::free_bytes(work).is_some_and(|free| free < more) {
-                    return Err(format!("{NO_ROOM}:{}", (finished + room_taken(made_bytes, made_seconds, total, later, 1.0)).round()));
-                }
+            let early = made_seconds < ROOM_CHECK_SECONDS;
+            // (too early to guess the rest: at least what is made so far is there twice while it is joined)
+            let more = if early { made_bytes } else { room_taken(made_bytes, made_seconds, total, later, ROOM_LEAST) - made_bytes };
+            if self.too_full(more) {
+                let need = if early { 2.0 * made_bytes } else { room_taken(made_bytes, made_seconds, total, later, 1.0) };
+                return Err(format!("{NO_ROOM}:{}", (finished + need).round()));
             }
             parts.push(out_name);
         }
@@ -1260,6 +1362,7 @@ impl Exporter {
     fn run(self: Arc<Self>, mut x: Shared) {
         loop {
             self.run_one(&x);
+            self.keep_newest();
             let next = {
                 let mut running = self.running.lock().unwrap();
                 let next = self.queue.lock().unwrap().pop_front();
@@ -1351,6 +1454,9 @@ impl Exporter {
         let res = (|| -> Result<(), String> {
             self.ctx.job_update(&job_id, json!({ "status": "running", "detail": "Starting…" }));
             std::fs::create_dir_all(&work).map_err(io_error)?;
+            if self.too_full(0.0) {
+                return Err(format!("{NO_ROOM}:0"));
+            }
             // (the notes it starts with: files that were gone already)
             let (clips, camera, name, mut notes) = {
                 let g = x.lock().unwrap();
@@ -1443,7 +1549,7 @@ impl Exporter {
                 g.files.clear();
             }
             let _ = std::fs::remove_dir_all(&work);
-            let e = if e.starts_with(NO_ROOM) { room_error(&e, crate::can::util::free_bytes(&self.cfg.dir)) } else { e };
+            let e = if e.starts_with(NO_ROOM) { room_error(&e, self.room()) } else { e };
             let mut g = x.lock().unwrap();
             g.finished_at = Some(now_ms());
             if g.cancel {
@@ -1522,7 +1628,7 @@ mod tests {
     fn export(state: &str, finished_at: Option<f64>) -> Shared {
         let req = normalize(&json!({ "clips": [clip("2026-10-01_10-00-00", 0.0, 10.0, &["front"])] })).unwrap();
         Arc::new(Mutex::new(Export {
-            id: random_id(), vehicle_id: "v".into(), req, state: state.into(), done_seconds: 0.0, name: String::new(), title: String::new(), file: PathBuf::from("/nonexistent/x.mp4"),
+            id: random_id(), by: None, vehicle_id: "v".into(), req, state: state.into(), done_seconds: 0.0, name: String::new(), title: String::new(), file: PathBuf::from("/nonexistent/x.mp4"),
             created_at: finished_at.unwrap_or(0.0), finished_at, job_id: Value::Null, error: None, notes: Vec::new(), bytes: 0, cancel: false, pid: None, encoder: None, passes: 1.0, files: Vec::new(), made: 0.0, probes: HashMap::new(),
         }))
     }
@@ -1646,6 +1752,9 @@ mod tests {
         fn speeds_for(&self, _: &Path) -> Option<Vec<Option<f64>>> {
             None
         }
+        fn late_starts(&self, _: &str) -> Box<dyn Fn(&Path) -> u32> {
+            Box::new(|p: &Path| if p.to_string_lossy().contains(LATE) { 25 } else { 0 })
+        }
         fn viewer_car_data(&self) -> Result<Value, String> {
             Ok(Value::Null)
         }
@@ -1713,7 +1822,7 @@ mod tests {
         }
         /// Start it and wait until it has ended.
         fn run(&self, e: &Arc<Exporter>, body: Value) -> Value {
-            let id = e.start(&car(), &body).unwrap()["id"].as_str().unwrap().to_string();
+            let id = e.start(&car(), None, &body).unwrap()["id"].as_str().unwrap().to_string();
             let until = std::time::Instant::now() + Duration::from_secs(60);
             loop {
                 let x = e.get(&id).unwrap();
@@ -1744,6 +1853,8 @@ mod tests {
 
     const KEY: &str = "2026-11-03_10-00-00";
     const NEXT: &str = "2026-11-03_10-01-00";
+    /// A clip the car named 25 seconds late
+    const LATE: &str = "2026-11-03_13-00-51";
 
     #[test]
     fn finished_exports_are_still_there_after_a_restart() {
@@ -1782,6 +1893,21 @@ mod tests {
         e.tidy().unwrap();
         assert!(!file.0.exists() && !record_file(&file.0).exists());
         assert!(exports.join(format!("{}.json", id_of(&each))).exists());
+    }
+
+    #[test]
+    fn a_clip_named_late_shows_the_time_it_was_recorded() {
+        let b = Bench::new();
+        b.ffmpeg_and("case \"$out\" in part-*.mp4) cat part-*.ass > \"$dir/drawn.ass\";; esac");
+        let e = b.exporter();
+        let x = b.run(&e, json!({ "clips": [b.clip(LATE, 4.0, 60.0, &[("front", "60"), ("back", "30")])] }));
+        assert_eq!(x["state"], "done", "{x}");
+        assert_eq!(x["name"], "Sentry Car 2026-11-03 1-00-30 PM.mp4");
+        assert_eq!(x["title"], "Export Car: 2026-11-03 1:00:30 PM to 1:01:26 PM");
+        assert_eq!(notes_of(&x), ["Rear at 1:00:26 PM ends early (black after that)"]);
+        assert!(b.parts()[0].contains(&format!("{LATE}-front.mp4")), "the file keeps its name");
+        let drawn = std::fs::read_to_string(b.dir.join("drawn.ass")).unwrap();
+        assert!(drawn.contains(",,2026-11-03 1:00:30 PM") && drawn.contains(",,2026-11-03 1:01:25 PM") && !drawn.contains("1:01:26 PM"), "{drawn}");
     }
 
     #[test]
@@ -1914,10 +2040,10 @@ mod tests {
         assert_eq!(x["seconds"], 10);
         assert_eq!(notes_of(&x), ["Front at 10:00:00 AM is no longer there (black)", "the clip at 10:01:00 AM is no longer there (left out)"]);
         std::fs::remove_file(path(0, "back")).unwrap();
-        let (status, why) = e.start(&car(), &body).unwrap_err();
+        let (status, why) = e.start(&car(), None, &body).unwrap_err();
         assert!(status == 400 && why.contains("no longer there"), "{why}");
         for bad in ["/nowhere/at/all.mp4".to_string(), format!("{}/x/../y.mp4", b.dir.join("footage").display()), b.dir.join("ffmpeg").to_string_lossy().into_owned()] {
-            let (status, why) = e.start(&car(), &json!({ "clips": [{ "key": KEY, "from": 0, "to": 5, "files": { "front": bad } }] })).unwrap_err();
+            let (status, why) = e.start(&car(), None, &json!({ "clips": [{ "key": KEY, "from": 0, "to": 5, "files": { "front": bad } }] })).unwrap_err();
             assert!(status == 400 && why.contains("is not in Car's footage"), "{why}");
         }
     }
@@ -1937,6 +2063,59 @@ mod tests {
         assert_eq!(e.file(&id_of(&x), None), None);
         let left: Vec<String> = std::fs::read_dir(b.dir.join("exports")).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with(".work")).collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn an_account_can_only_have_so_many_waiting_and_the_newest_files_stay() {
+        let b = Bench::new();
+        // every export stays where it is until the file goes
+        let hold = b.dir.join("hold");
+        std::fs::write(&hold, "").unwrap();
+        b.ffmpeg_and("while [ -e \"$dir/hold\" ]; do sleep 0.05; done");
+        let e = b.exporter();
+        let body = json!({ "clips": [b.clip(KEY, 0.0, 10.0, &[("front", "60")])] });
+        let ids: Vec<String> = (0..MAX_OPEN_EACH).map(|_| id_of(&e.start(&car(), Some("kid"), &body).unwrap())).collect();
+        let (status, why) = e.start(&car(), Some("kid"), &body).unwrap_err();
+        assert!(status == 429 && why.contains("cancel one"), "{why}");
+        assert!(e.start(&car(), Some("owner"), &body).is_ok(), "another account's is taken");
+        assert!(e.cancel(&ids[MAX_OPEN_EACH - 1]));
+        assert!(e.start(&car(), Some("kid"), &body).is_ok(), "a cancel frees a place");
+        for i in 0..(MAX_OPEN_ALL - MAX_OPEN_EACH - 1) {
+            e.start(&car(), Some(&format!("other {}", i / 5)), &body).unwrap();
+        }
+        let (status, why) = e.start(&car(), Some("new"), &body).unwrap_err();
+        assert!(status == 429 && why.contains("Try again"), "{why}");
+        // all are made, and only the newest files are left without a tidy
+        std::fs::remove_file(&hold).unwrap();
+        let count = |state: &str| e.list(None).iter().filter(|x| x["state"] == state).count();
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while count("done") != KEEP_FILES || count("expired") != MAX_OPEN_ALL - KEEP_FILES {
+            assert!(std::time::Instant::now() < until, "{:?}", e.list(None));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let videos = std::fs::read_dir(b.dir.join("exports")).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().ends_with(".mp4")).count();
+        assert_eq!(videos, KEEP_FILES);
+    }
+
+    #[test]
+    fn an_export_leaves_room_for_the_server() {
+        let b = Bench::new();
+        let e = b.exporter();
+        let body = json!({ "clips": [b.clip(KEY, 0.0, 20.0, &[("front", "60")])] });
+        // too little before it starts, and too little once its first part is there
+        for (free, parts) in [(500e6, 0), (1e9 + 3.0, 1)] {
+            *e.room.lock().unwrap() = Some((free, 1e9));
+            let x = b.run(&e, body.clone());
+            assert_eq!(x["state"], "failed", "{x}");
+            assert!(x["error"].as_str().unwrap().contains("must stay free for the server itself"), "{x}");
+            assert_eq!(b.parts().len(), parts);
+            let left = std::fs::read_dir(b.dir.join("exports")).unwrap().flatten().filter(|f| !f.file_name().to_string_lossy().ends_with(".work")).count();
+            assert_eq!(left, 0);
+        }
+        *e.room.lock().unwrap() = Some((2e9, 1e9));
+        let x = b.run(&e, body);
+        assert_eq!(x["state"], "done", "{x}");
+        assert_eq!((kept_free(500e9), kept_free(10e9)), (1e9, 200e6), "a small disk keeps less");
     }
 
     #[test]
@@ -1991,9 +2170,9 @@ mod tests {
         assert_eq!(room_taken(20e6, 60.0, 600.0, 5.0, 1.0).round(), 1400e6);
         // a bright first minute of a half hour that is dark after it is not stopped with 600 MB free
         assert!(room_taken(20e6, 60.0, 1800.0, 0.0, ROOM_LEAST) < 600e6);
-        let full = room_error(NO_ROOM, Some(12e6));
+        let full = room_error(NO_ROOM, Some((12e6, 1e9)));
         assert!(full.contains("data folder is full (12 MB free") && !full.contains("os error") && full.ends_with("stretch."), "{full}");
-        let short = room_error(&format!("{NO_ROOM}:1200000000"), Some(300e6));
+        let short = room_error(&format!("{NO_ROOM}:1200000000"), Some((300e6, 1e9)));
         assert!(short.contains("needs about 1.2 GB there while it is made, and 300 MB is free."), "{short}");
     }
 

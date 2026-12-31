@@ -36,7 +36,7 @@ pub const UI_COOKIE: &str = "sm_ui_original";
 const ENCODER_PAGE: &str = "/studio/encoder.html";
 const PREFETCH_WINDOW_MS: u64 = 2000;
 const LOGIN_PAGES: [&str; 3] = ["login.html", "login-code.html", "login-two-factor.html"];
-const PUBLIC_STATIC: [&str; 8] = ["/web/s6/login.css", "/login", "/web/login.js", "/web/shell.css", "/web/icon.png", "/login/code", "/web/login-code.js", "/web/login-two-factor.js"];
+const PUBLIC_STATIC: [&str; 9] = ["/web/s6/login.css", "/login", "/web/login.js", "/web/shell.css", "/web/icon.png", "/login/code", "/web/login-code.js", "/web/login-two-factor.js", "/web/qr.js"];
 
 // (the security headers, CSP and /healthz are core's: core/http.rs security_headers, core/server.rs)
 
@@ -500,7 +500,8 @@ impl Ui {
         if status >= 500 {
             return self.internal(req, &msg);
         }
-        error(&req.headers, StatusCode::BAD_REQUEST, &msg)
+        // (429: too many exports waiting)
+        error(&req.headers, if status == 429 { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_REQUEST }, &msg)
     }
 
     /// PUT /api/dashboards: the account's dashboards, or with { active } alone only which one is
@@ -719,7 +720,7 @@ impl Ui {
             }
             ("POST", ["vehicles", _, "exports"]) => {
                 let Some(v) = self.ctx.vehicle(&param(1).unwrap()) else { return Some(error(h, StatusCode::NOT_FOUND, "No such vehicle.")) };
-                match self.exporter.start(&v, body.as_ref().unwrap_or(&Value::Null)) {
+                match self.exporter.start(&v, Some(user.as_str()), body.as_ref().unwrap_or(&Value::Null)) {
                     Ok(x) => ok(x),
                     Err(e) => self.not_done(req, e),
                 }
@@ -728,7 +729,7 @@ impl Ui {
                 let b = body.clone().unwrap_or(Value::Null);
                 let owner = exporter::first_file(&b).and_then(|f| self.ctx.resolve_footage(&f));
                 let Some((_, v)) = owner else { return Some(bad("These clips are not in any vehicle's footage.")) };
-                match self.exporter.start(&v, &b) {
+                match self.exporter.start(&v, Some(user.as_str()), &b) {
                     Ok(x) => ok(x),
                     Err(e) => self.not_done(req, e),
                 }

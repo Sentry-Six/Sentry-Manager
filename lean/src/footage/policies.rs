@@ -492,6 +492,7 @@ fn undated(app: &App, vid: &str, items: &[super::mdb::BinItem], now_ms: f64) -> 
     Ok(met)
 }
 
+/// Run the confirmed rule and report the number of bin items deleted and failed.
 pub fn run(app: &Arc<App>, vid: &str, expect: Option<&Value>) -> Res<Value> {
     run_policy(app, vid, expect, false)
 }
@@ -506,18 +507,10 @@ fn run_policy(app: &Arc<App>, vid: &str, expect: Option<&Value>, scheduled: bool
     if inv.kept > 0 || inv.error_count > 0 {
         return Err(Fail::new(503, "Part of the footage could not be read, so the cleanup waits until it can."));
     }
-    // A full share cannot accept a move, but can still free space
-    // under the current expiry rule. Other write failures block both.
-    if app.vehicles.share(vid).is_some_and(|s| !s.is_writable() && s.can_delete()) {
-        if let Some(days) = policy["binDays"].as_f64() {
-            purge(app, vid, days, js::now(), scheduled, || {
-                let current = get(app, vid)?;
-                Ok(current["revision"] == policy["revision"] && rule_key(&current) == rule_key(&policy)
-                    && (!scheduled || current["enabled"] == true))
-            })?;
-        }
+    let vehicle = app.vehicles.try_get(vid)?.ok_or_else(|| Fail::new(404, "No such vehicle."))?;
+    if inv.root != vehicle.source_key() {
+        return Err(Fail::new(409, "The footage folder changed and has not been scanned yet."));
     }
-    let (vehicle, _, _) = super::bin::ready(app, vid)?;
     let mut candidates: Vec<_> = inv.recordings.iter().filter(|r| !r.protected).collect();
     candidates.sort_by(|a, b| a.start_key.cmp(&b.start_key));
     let total: u64 = inv.recordings.iter().map(|r| r.bytes).sum();
@@ -536,6 +529,14 @@ fn run_policy(app: &Arc<App>, vid: &str, expect: Option<&Value>, scheduled: bool
         return Err(changed());
     }
     let ids = candidates.into_iter().filter(|r| deficit > 0 || plan.required.contains(&r.id)).map(|r| r.id.clone()).collect::<Vec<_>>();
+    // A full share cannot accept a move, but can still free space under the
+    // current expiry rule. An expiry-only run reports each refused delete
+    // through purge, which rechecks the rule and write access under the lock.
+    if !ids.is_empty() && app.vehicles.share(vid).is_some_and(|s| !s.is_writable() && s.can_delete()) {
+        if let Some(days) = policy["binDays"].as_f64() {
+            purge(app, vid, days, js::now(), scheduled, || plan.current(app, vid))?;
+        }
+    }
     let result = if ids.is_empty() { super::bin::Trashed::default() } else { super::bin::trash_policy(app, vid, &ids, &mut plan)? };
     let present: HashSet<_> = inv.recordings.iter().map(|r| r.id.as_str()).collect();
     plan.blocked.retain(|id, _| present.contains(id.as_str()));
@@ -574,6 +575,8 @@ fn run_policy(app: &Arc<App>, vid: &str, expect: Option<&Value>, scheduled: bool
     }
     let mut out = result.json();
     if last["binWaits"] == true { out["binWaits"] = json!(true); }
+    out["emptied"] = json!(last["emptied"].as_u64().unwrap_or(0));
+    out["binFailed"] = json!(last["failedDeletes"].as_u64().unwrap_or(0));
     out["lastResult"] = last;
     Ok(out)
 }
@@ -663,6 +666,16 @@ fn due(p: &Value, now: chrono::DateTime<chrono::Local>) -> bool {
     }
     let yesterday = today - Duration::days(1);
     at("lastTryAt").is_some_and(|t| t >= yesterday) && open_since(yesterday)
+}
+
+/// The server's every minute: `tick`, and the open pages told only when a policy ran (a run changes
+/// the vehicle's state too, its error if it met unreachable footage). Told at every minute, each
+/// open page would load everything again all day long for nothing.
+pub fn minute(app: &Arc<App>, now: chrono::DateTime<chrono::Local>) {
+    if tick(app, now) {
+        app.core.announce("inventory");
+        app.core.announce("bin");
+    }
 }
 
 /// Called every minute: run the policies whose time has come (the server's local time, as Node).
@@ -838,6 +851,22 @@ mod tests {
         assert!(tick(&f.app, now), "the day's run");
         assert_eq!(f.logged("its last run was not noted"), 1);
         assert!(!tick(&f.app, now), "not again at the next minute");
+    }
+
+    #[test]
+    fn the_pages_are_told_of_a_cleanup_that_ran_and_not_at_every_minute() {
+        let f = with_a_clip("policy-minute");
+        let told = |topic: &str| f.core.topics.lock().unwrap().iter().filter(|t| *t == topic).count();
+        let now = chrono::Local::now();
+        f.core.topics.lock().unwrap().clear();
+        minute(&f.app, now);
+        assert_eq!(told("bin"), 0, "no policy is due");
+        on_since_long(&f, json!({ "keepDays": { "Recent": 30 } }));
+        minute(&f.app, now);
+        // (a scan's codec reads may tell of the inventory too)
+        assert!(told("bin") == 1 && told("inventory") >= 1);
+        minute(&f.app, now);
+        assert_eq!(told("bin"), 1, "ran already today");
     }
 
     /// A policy with `rule`, on at 00:00 as a server from before ARMED kept it: due now.
@@ -1159,7 +1188,9 @@ mod tests {
         assert_eq!(f.kept("policy:gone"), None);
         // emptying stops at the next item once the rule changed
         old_item(&f);
-        assert_eq!(purge(&f.app, "car", 7.0, js::now(), false, || Ok(false)).unwrap().0, 0);
+        let (deleted, bytes, stop) = purge(&f.app, "car", 7.0, js::now(), false, || Ok(false)).unwrap();
+        assert_eq!((deleted, bytes), (0, 0));
+        assert!(matches!(stop, Some(PurgeStop::RuleChanged)));
         assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_some());
         assert_eq!(empty_old(&f.app, "car", 7.0, js::now()).unwrap().0, 1);
     }
@@ -1175,6 +1206,23 @@ mod tests {
         assert_eq!((&out["restored"], &out["protected"]), (&json!(1), &json!(true)));
         assert!(run(&f.app, "car", None).unwrap()["moved"].as_array().unwrap().is_empty());
         assert!(f.dir.join(CLIP).exists(), "not moved back");
+    }
+
+    #[test]
+    fn a_run_says_how_many_old_bin_items_were_deleted_and_could_not_be() {
+        let f = with_a_clip("policy-bin-failed");
+        let told = |v: Value| (v["moved"].as_array().unwrap().len(), v["emptied"].clone(), v["binFailed"].clone());
+        on_since_long(&f, json!({}));
+        assert_eq!(told(run(&f.app, "car", None).unwrap()), (0, json!(0), json!(0)), "the bin is not emptied by this rule");
+        on_since_long(&f, json!({ "binDays": 7 }));
+        old_item(&f);
+        let writable = |on: bool| f.app.vehicles.share("car").unwrap().set_state(|s| s.writable = Some(on));
+        writable(false);
+        assert_eq!(told(run(&f.app, "car", None).unwrap()), (0, json!(0), json!(1)));
+        assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_some(), "still listed");
+        writable(true);
+        assert_eq!(told(run(&f.app, "car", None).unwrap()), (0, json!(1), json!(0)));
+        assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_none());
     }
 
     #[test]

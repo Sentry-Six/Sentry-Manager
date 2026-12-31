@@ -131,6 +131,22 @@ impl Entry {
         }
     }
 
+    /// the file's size and time, the clip in it being the same (converted in place)
+    pub fn restamp(&mut self, new_size: f64, new_mtime: f64) {
+        match self {
+            Entry::Clip { size, mtime, .. } => {
+                *size = new_size;
+                *mtime = new_mtime;
+            }
+            Entry::Raw(v) => {
+                if let Some(a) = v.as_array_mut().filter(|a| a.len() >= 2) {
+                    a[0] = num(new_size);
+                    a[1] = num(new_mtime);
+                }
+            }
+        }
+    }
+
     /// read in full: speeds and summary (or their nulls) are there
     pub fn complete(&self) -> bool {
         match self {

@@ -242,7 +242,8 @@ test('aurora Viewer: with a damaged front clip the next camera starts the clip a
   const vids = { front: new Video(), back: new Video() };
   const did = { released: 0, played: 0 };
   const page = new Function('vids', 'did', `
-    const CAMS = ['front', 'back']; const NAMES = {}; const opts = { speed: 1 }; const dead = false; let playing = true; let index = 0; let master = null;
+    const document = { hidden: false, pictureInPictureElement: null };
+    const CAMS = ['front', 'back']; const NAMES = {}; const opts = { speed: 1 }; const dead = false; let playing = true; let index = 0; let master = null; const focus = null;
     const clips = [{ key: 'a', cams: { front: 'f', back: 'b' } }]; const durations = [60];
     const camEl = () => ({ classList: { add() {}, remove() {} } }); const note = () => {}; const media = String; const wall = String; const toast = () => {};
     const fin = (n) => typeof n === 'number' && Number.isFinite(n);
@@ -317,4 +318,22 @@ test('a recording of the day that fails once is asked again; one that keeps fail
   assert.deepEqual(await day({ fails: { b: 9 }, status: 404, again: [rows[0], rows[2]] }), { ids: 'ac', of: 2, missing: 0, listed: 1 });
   await assert.rejects(day({ fails: { a: 9, b: 9, c: 9 } }), /no/);
   assert.match(missingText(1, 3), /^1 of 3 recordings could not be loaded/);
+});
+
+test('how late a clip is named stays with the copy that plays', async () => {
+  const { inOrder, lateOf } = await load();
+  const at = Date.UTC(2026, 11, 12, 20, 9, 30);
+  const late = { ...clip(9, 'recent', 4), lateS: 25 };
+  for (const order of [0, 1]) {
+    // the Recent copy plays under the saved one's name and event
+    let two = [late, clip(9, 'saved', 2, at)];
+    let [c] = inOrder(order ? two.reverse() : two);
+    assert.deepEqual([c.rec, c.files.front, c.lateS], ['saved', 'recent/9-front', 25]);
+    // the saved copy plays: not late
+    two = [{ ...late, files: { front: 'recent/9-front' } }, clip(9, 'saved', 4, at)];
+    [c] = inOrder(order ? two.reverse() : two);
+    assert.deepEqual([c.files.front, 'lateS' in c], ['saved/9-front', false]);
+  }
+  const all = inOrder([clip(8, 'recent'), late]);
+  assert.deepEqual([lateOf(all, late.key), lateOf(all, all[0].key), lateOf(all, 'elsewhere')], [25, 0, 0]);
 });

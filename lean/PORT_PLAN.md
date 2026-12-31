@@ -1220,6 +1220,29 @@ Accepted by the owner (2026-11-18), after the run on the real archive
   `manager-YYYY-MM-DD-HHMMSS.db` (so a copy made after a mistake never
   replaces the one from before it), and the list can hold two of one day.
 
+From the speed work (2026-12), for the owner to confirm before publishing:
+
+- core: the open pages are told only of real changes (`GET /api/events`).
+  Node told them of the vehicles and the notifications at each share check
+  and of the Recycle Bin every minute, changed or not. A quiet minute brings
+  nothing now, and `notifications` comes with the action that changes them
+  (marking them read, a conversion with failed clips).
+- ui: the `bytes` of each pack in `/api/ui-packs` follow every change of the
+  interface pages.
+- footage: a day's `minutes` in `/api/vehicles/:id/days` are the minutes of
+  that day with footage, each once: the sum of its rows in
+  `/api/vehicles/:id/hours`. Node added up its recordings' minutes, so one
+  kept in Recent and in an event counted twice, and what a drive had after
+  midnight counted for the day before. A recording's own `minutes` and the
+  vehicle's totals are as they were. `/api/vehicles/:id/recordings` with a
+  `date` answers the same number as `dayMinutes`, a new field.
+- footage and viewer: the car names some RecentClips clips up to a minute
+  later than they start (`src/viewer/clip_starts.rs`). Such a file in
+  `/api/vehicles/:id/recordings/:rid` has `lateS`, how many seconds late, a
+  new field; the hour rows, the days' minutes and the archive gaps count its
+  minutes from where it starts. Names, recordings and their ids, and the day
+  a clip is filed under are as they were.
+
 Proposed (2026-11-18), needs the owner's OK:
 
 - converter, replace mode on an SMB (cifs) share: this server completes it,

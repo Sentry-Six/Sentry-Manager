@@ -315,7 +315,7 @@ impl Tx {
             final_verified = true;
             let pending = vec!["destinationPartial".to_string()];
             persist(op, Snap::new(&paths, &arts).step("asset-complete-cleanup-pending").pending(&pending))?;
-            Ok(Saved { final_path: dest.clone(), output_bytes: copied.size, phase: None, owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: pending })
+            Ok(Saved { final_path: dest.clone(), output_bytes: copied.size, replacement: None, phase: None, owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: pending })
         })();
         let Err(mut error) = r else { return r };
         if final_created && !final_verified {
@@ -352,7 +352,7 @@ impl Tx {
         if final_created && final_verified && error.tx {
             arts.get_mut("destinationPartial").unwrap().state = ArtifactState::CleanupPending;
             error.cleanup_pending = Some(vec!["destinationPartial".into()]);
-            error.valid_final = Some(Box::new(Saved { final_path: dest.clone(), output_bytes: arts["destinationPartial"].size.unwrap_or(0), phase: None, owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: vec!["destinationPartial".into()] }));
+            error.valid_final = Some(Box::new(Saved { final_path: dest.clone(), output_bytes: arts["destinationPartial"].size.unwrap_or(0), replacement: None, phase: None, owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: vec!["destinationPartial".into()] }));
         }
         Err(if error.tx { error } else { txe("DESTINATION_WRITE_FAILED") })
     }
@@ -446,7 +446,7 @@ impl Tx {
             }
             let step = if pending.is_empty() { "separate-complete" } else { "separate-complete-cleanup-pending" };
             persist(op, Snap::new(&paths, &arts).step(step).artifact(Some(&artifact)).pending(&pending))?;
-            Ok(Saved { final_path: dest.clone(), output_bytes: artifact.size, phase: None, owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: pending.clone() })
+            Ok(Saved { final_path: dest.clone(), output_bytes: artifact.size, replacement: None, phase: None, owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: pending.clone() })
         })();
         let Err(mut error) = r else { return r };
         let mut failed: Vec<String> = Vec::new();
@@ -496,7 +496,7 @@ impl Tx {
                     all.push(k);
                 }
             }
-            error.valid_final = Some(Box::new(Saved { final_path: dest.clone(), output_bytes: artifact.size, phase: None, owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: all }));
+            error.valid_final = Some(Box::new(Saved { final_path: dest.clone(), output_bytes: artifact.size, replacement: None, phase: None, owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: all }));
         }
         Err(if error.tx { error } else { txe("DESTINATION_WRITE_FAILED") })
     }
@@ -642,7 +642,7 @@ impl Tx {
             }
             let pending = cleanup_pending_of(&arts);
             persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::BackupRestored).artifact(persisted.as_ref()).pending(&pending))?;
-            Ok(Saved { final_path: source.clone(), output_bytes: 0, phase: Some(ReplacementPhase::BackupRestored), owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: pending })
+            Ok(Saved { final_path: source.clone(), output_bytes: 0, replacement: None, phase: Some(ReplacementPhase::BackupRestored), owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: pending })
         })();
         r.map_err(|_| {
             let pending = cleanup_pending_of(&arts);
@@ -801,6 +801,7 @@ impl Tx {
         arts.insert("replacementBackup".into(), artifact_metadata(backup, &p.backup_nonce, ArtifactState::Intent, None, None, 0, None));
         persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::CandidateWritten).artifact(Some(artifact)).method("move-aside", None))?;
         let mut backup_deleted = false;
+        let mut replacement = None;
         let r = (|| -> R<Saved> {
             // still the same original, and the same complete copy beside it
             let src = self.assert_source_identity(source, &expected)?;
@@ -868,7 +869,8 @@ impl Tx {
             // the clip now at the original's name is read in full before the original goes
             // (as a separate-folder publication and recovery always do)
             let on_disk = quick.as_ref().filter(|_| mount == ReplacementFs::Local);
-            self.read_exact_file(source, Some(artifact.size), Some(&artifact.sha256), "FINAL_VALIDATION_FAILED", None, on_disk)?;
+            let verified = self.read_exact_file(source, Some(artifact.size), Some(&artifact.sha256), "FINAL_VALIDATION_FAILED", None, on_disk)?;
+            replacement = Some(crate::scanner::ClipIdentity::of(&verified.stat));
             if op.verify_readable.is_some_and(|v| !v(Path::new(source))) { return Err(txe("FINAL_VALIDATION_FAILED")); }
             persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::FinalValidated).artifact(Some(artifact)))?;
             let ef = if source_removed { arts.get("replacementCandidate").cloned() } else { None };
@@ -897,7 +899,7 @@ impl Tx {
                 paths.shift_remove("replacementCandidate");
                 arts.shift_remove("replacementCandidate");
             }
-            Ok(Saved { final_path: source.clone(), output_bytes: artifact.size, phase: Some(ReplacementPhase::BackupDeleted), owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: pending })
+            Ok(Saved { final_path: source.clone(), output_bytes: artifact.size, replacement, phase: Some(ReplacementPhase::BackupDeleted), owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: pending })
         })();
         let Err(error) = r else { return r };
         if error.code == "MANUAL_INTERVENTION" { return Err(error); }
@@ -934,7 +936,7 @@ impl Tx {
             return Err(f);
         }
         let mut f = if error.tx { error } else { txe("REPLACEMENT_FAILED") };
-        f.valid_final = Some(Box::new(Saved { final_path: source.clone(), output_bytes: artifact.size, phase: Some(ReplacementPhase::BackupDeleted), owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: cleanup_pending_of(&arts) }));
+        f.valid_final = Some(Box::new(Saved { final_path: source.clone(), output_bytes: artifact.size, replacement, phase: Some(ReplacementPhase::BackupDeleted), owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: cleanup_pending_of(&arts) }));
         Err(f)
     }
 
@@ -1042,7 +1044,7 @@ impl Tx {
             arts.get_mut("destinationPartial").unwrap().state = ArtifactState::CleanupPending;
             pending.push("destinationPartial".into());
         }
-        Ok(Saved { final_path: p.destination.clone(), output_bytes: p.artifact.size, phase: None, owned_paths: paths, owned_artifacts: arts, cleanup_pending: pending })
+        Ok(Saved { final_path: p.destination.clone(), output_bytes: p.artifact.size, replacement: None, phase: None, owned_paths: paths, owned_artifacts: arts, cleanup_pending: pending })
     }
 }
 

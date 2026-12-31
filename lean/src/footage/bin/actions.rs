@@ -269,7 +269,6 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
             .lock()
             .unwrap()
             .retain(|(s, r)| !(s == &v.source_key() && paths.contains(r)));
-        lock.restores.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let detail = format!("{} file(s) restored, {remaining} remaining", paths.len());
         if let Ok(job) = app.core.job_start("restore", Some(&vid), &format!("Restore {}", item.label)) {
             app.core
@@ -283,6 +282,7 @@ pub fn restore_as(app: &Arc<App>, id: &str, alternate: bool) -> Res<Value> {
         Ok(out)
     });
     // A checkpoint can fail after the file reached Footage. Scan even on that error.
+    app.footage.scan_lock(&vid).restores.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let a = app.clone();
     std::thread::spawn(move || {
         let _ = a.scan_fresh(&vid, false);
@@ -482,7 +482,7 @@ pub(super) fn delete_locked(app: &App, vid: &str, id: &str, expiry: bool) -> Res
     }
     prune_bin(&root, &item.files);
     let kept = unlist(app, id);
-    if let Err(e) = super::super::deleted_clips::add(app.core.db(), vid, &removed, super::super::js::now()) {
+    if let Err(e) = note_deleted(app, &item, &removed) {
         log(app, Level::Warn, &format!("Could not record deleted clips: {e}"));
     }
     let mut deleted = item.clone();

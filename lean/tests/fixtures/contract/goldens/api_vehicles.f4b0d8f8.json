@@ -160,7 +160,7 @@
             "share": null,
             "source": null,
             "totalBytes": "<bytes>",
-            "warning": "Nothing is mounted at {root:contract-car}, so the manager is looking at the container's own disk. Set SMB_SHARE or add a volume for {root:contract-car}.",
+            "warning": "Nothing is mounted at {root:contract-car}, so the manager is looking at the container's own disk. Add the folder as a volume in docker-compose.yml (- /path/to/TeslaCam:{root:contract-car}), or edit the vehicle in Settings and choose SMB share.",
             "writable": true,
             "writeCheckedAt": "<time>"
           },

@@ -2,6 +2,7 @@ import { ownedRender } from '../core.js';
 import { esc, act } from '../core.js';
 import { icon } from '../icons.js';
 import { size, ago, plural } from '../format.js';
+import { shareTrouble } from '../status.js';
 import { forms } from './settings/forms.js';
 // the built-in interfaces with a picture in web/s6/previews (an uploaded pack gets the drawn one)
 const PREVIEWS = ['sentry', 'aurora', 'daylight', 'flux', 'horizon'];
@@ -148,7 +149,7 @@ async function renderPage(el, ctx) {
       box.innerHTML = `<div class="card">${esc(loadError || 'This page is not available to this account.')} <a href="#/settings/account">Open Account</a>${loadError ? '<div class="form-actions"><button class="btn solid" data-again>Try again</button></div>' : ''}</div>`;
       box.querySelector('[data-again]')?.addEventListener('click', () => ctx.render());
     } else if (key === 'vehicles') {
-      box.innerHTML = `<div class="card"><div class="row"><h2 class="grow">Vehicles</h2><a class="btn" href="#/settings/vehicle-new">Add vehicle</a></div>${state.vehicles.map((v) => `<div class="health-check row"><div class="grow"><b>${esc(v.name)}</b><p>${esc(v.timezone)} · ${v.share?.healthy ? (v.share.writable === false ? (v.share.full ? 'Full: empty the Recycle Bin or free some space' : 'Read-only') : 'Connected') : 'Unavailable'}</p><p>${esc(v.source.type === 'smb' ? v.source.share : v.source.path)}</p></div><a href="#/settings/vehicle/${encodeURIComponent(v.id)}">Edit</a></div>`).join('') || '<p>Add the car and the folder where its footage arrives.</p>'}${editing ? f.vehicleForm(editing === 'new' ? null : state.vehicles.find((v) => v.id === editing)) : ''}</div>`;
+      box.innerHTML = `<div class="card"><div class="row"><h2 class="grow">Vehicles</h2><a class="btn" href="#/settings/vehicle-new">Add vehicle</a></div>${state.vehicles.map((v) => `<div class="health-check row"><div class="grow"><b>${esc(v.name)}</b><p>${esc(v.timezone)} · ${v.share?.healthy ? (v.share.writable === false ? (v.share.full ? 'Full: empty the Recycle Bin or free some space' : 'Read-only') : 'Connected') : 'Unavailable'}</p>${(!v.share?.healthy || (v.share.writable === false && !v.share.full)) && shareTrouble(v.share) ? `<p class="${v.share.healthy ? 'warn' : 'bad'}">${esc(shareTrouble(v.share))}</p>` : ''}<p>${esc(v.source.type === 'smb' ? v.source.share : v.source.path)}</p></div><a href="#/settings/vehicle/${encodeURIComponent(v.id)}">Edit</a></div>`).join('') || '<p>Add the car and the folder where its footage arrives.</p>'}${editing ? f.vehicleForm(editing === 'new' ? null : state.vehicles.find((v) => v.id === editing)) : ''}</div>`;
       f.wireSettings(editing);
     } else if (key === 'account') {
       box.innerHTML =
@@ -177,7 +178,9 @@ async function renderPage(el, ctx) {
         destroy: await (await ctx.scope.wait(import('./settings/helpers.js'))).render(box, ctx),
       };
     else if (key === 'updates') {
-      box.innerHTML = f.updatesCard(upd, await ctx.scope.wait(import('/web/buildLabel.js')));
+      const bl = await ctx.scope.wait(import('/web/buildLabel.js'));
+      box.innerHTML = f.updatesCard(upd, bl);
+      bl.wireUpdateHow(box);
       f.wireSettings(null);
       if (admin && upd.enabled && Date.now() - (upd.checkedAt || 0) > STALE_UPDATE_MS && Date.now() - lastFreshCheck > 60000) {
         lastFreshCheck = Date.now();
@@ -261,6 +264,7 @@ async function renderPage(el, ctx) {
       if (ctx.alive()) {
         shared = window.SentryVehicleEncoding.mount(box.querySelector('[data-shared]'), {
           scope: ctx.scope,
+          h24: () => state.h24,
           classes: {
             card: 'card',
             btn: 'btn',

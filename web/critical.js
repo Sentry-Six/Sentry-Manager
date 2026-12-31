@@ -7,6 +7,12 @@
 // (CRITICAL_UPDATE.txt when it was built) and is not installed yet, a red bar
 // sits at the very top of the page. It cannot be closed: it goes away by
 // itself once the update is installed.
+//
+// The same answer names the running build. When it is another one than when the page was
+// opened, the server was updated meanwhile and this page is still the old app: a slim bar
+// says so, with a Reload button (never by itself: someone may be watching or typing). An
+// interface whose live connection comes back asks at once with
+// window.dispatchEvent(new Event('sentry-live-again')).
 (() => {
   // a page shown inside another page (the Encoder tab) leaves it to the outer one
   try {
@@ -127,6 +133,70 @@
     document.documentElement.style.removeProperty('--critical-update-bar');
   }
 
+  // ---- the server was updated while this page was open
+  const NEW = 'sentry-app-updated';
+  const newCss = `
+#${NEW}{position:relative;z-index:2147483645;box-sizing:border-box;margin:0;display:flex;gap:8px 10px;align-items:center;flex-wrap:wrap;
+  padding:8px max(14px,env(safe-area-inset-right)) 8px max(14px,env(safe-area-inset-left));background:#17406d;color:#fff;
+  font:500 14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;border-bottom:2px solid #7fb8f0;color-scheme:dark}
+#${NEW} *{box-sizing:border-box;color:inherit;font-family:inherit;letter-spacing:normal;text-transform:none}
+#${NEW} span{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}
+#${NEW} button{all:unset;cursor:pointer;font-weight:700;padding:4px 10px;border-radius:6px;border:1px solid rgba(255,255,255,.6)}
+#${NEW} button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+@media (pointer:coarse){#${NEW} button{padding:8px 12px}}
+@media print{#${NEW}{display:none}}`;
+  let opened = null; // the build this page came with: { build, sha }
+  let newBar = null;
+  let closedFor = ''; // the build its bar was closed for
+  const root = document.documentElement;
+  const another = (a, b) => (a.build && b.build ? a.build !== b.build : Boolean(a.sha && b.sha) && a.sha !== b.sha);
+  function noteBuild(current) {
+    const now = { build: String(current?.build || ''), sha: String(current?.sha || '') };
+    if (!now.build && !now.sha) return; // (a copy built from source has neither: nothing to compare)
+    if (!opened) opened = now;
+    else if (!another(opened, now)) hideNew();
+    else if (closedFor !== (now.build || now.sha)) showNew(now);
+  }
+  function fitNew() {
+    if (newBar?.isConnected) root.style.setProperty('--app-updated-bar', `${Math.ceil(newBar.getBoundingClientRect().height)}px`);
+  }
+  function hideNew() {
+    newBar?.remove();
+    newBar = null;
+    root.classList.remove('has-app-updated');
+    root.style.removeProperty('--app-updated-bar');
+  }
+  function showNew(now) {
+    const words = `Sentry Manager was updated${now.build ? ` to Build ${now.build}` : ''}. Reload this page to use it.`;
+    if (newBar?.isConnected && newBar.firstChild.textContent === words) return;
+    hideNew();
+    if (!document.getElementById(`${NEW}-css`)) {
+      const style = document.createElement('style');
+      style.id = `${NEW}-css`;
+      style.textContent = newCss;
+      document.head.appendChild(style);
+    }
+    newBar = document.createElement('div');
+    newBar.id = NEW;
+    newBar.setAttribute('role', 'status');
+    const text = document.createElement('span');
+    text.textContent = words;
+    const button = (label, run) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      b.addEventListener('click', run);
+      return b;
+    };
+    const close = button('Close', () => { closedFor = now.build || now.sha; hideNew(); });
+    close.setAttribute('aria-label', 'Close this bar for now');
+    newBar.append(text, button('Reload', () => location.reload()), close);
+    // (in the page, under the red bar's spacer: it scrolls away and covers nothing)
+    if (spacer?.isConnected) spacer.after(newBar); else document.body.prepend(newBar);
+    root.classList.add('has-app-updated');
+    fitNew();
+  }
+
   async function check() {
     try {
       const res = await fetch('/api/updates', { credentials: 'same-origin', headers: { 'X-Requested-With': 'sentry-six-manager' }, cache: 'no-store' });
@@ -134,6 +204,7 @@
       const st = await res.json();
       if (st && st.critical && typeof st.critical.reason === 'string') show({ ...st.critical, build: st.latest && st.latest.build });
       else hide();
+      noteBuild(st?.current);
     } catch {
       // offline or signed out: try again later
     }
@@ -142,6 +213,8 @@
   function start() {
     check();
     setInterval(check, RECHECK_MS);
+    window.addEventListener('sentry-live-again', check);
+    window.addEventListener('resize', fitNew);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
     window.addEventListener('resize', fit);
     // on phones it shrinks to a slim bar while scrolling (still there); a tap opens it again

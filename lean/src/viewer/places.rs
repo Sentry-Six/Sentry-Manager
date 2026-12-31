@@ -8,7 +8,11 @@ use super::js::{self, num};
 use crate::inventory::Recording;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+
+/// How many event.json files of a page of recordings are read at once.
+const READS_AT_ONCE: usize = 8;
 
 pub const DEFAULT_RADIUS: f64 = 200.0;
 pub const MIN_RADIUS: f64 = 50.0;
@@ -260,6 +264,46 @@ impl EventSpots {
 }
 
 impl EventSpots {
+    /// Where each event of a page of recordings was (None for the others), in the page's order.
+    /// Those not read before are read at most READS_AT_ONCE at a time: after a restart that is
+    /// every event of the page, each a few round trips to the share.
+    pub fn positions(&self, ctx: &dyn Ctx, vid: &str, files: Option<&Files>, page: &[&Recording]) -> Vec<Option<(f64, f64)>> {
+        let read = |i: usize| self.get(ctx, vid, files, page[i]).and_then(|s| s.pos);
+        let mut out = vec![None; page.len()];
+        let mut unread = Vec::new();
+        for (i, rec) in page.iter().enumerate().filter(|(_, r)| r.event_id.is_some()) {
+            match files {
+                Some(f) if rec.event_json().is_some_and(|rel| f.get(rel).is_some()) && self.known(vid, f, rec).is_none() => unread.push(i),
+                _ => out[i] = read(i),
+            }
+        }
+        if unread.len() <= 2 {
+            for i in unread {
+                out[i] = read(i);
+            }
+            return out;
+        }
+        let next = AtomicUsize::new(0);
+        let found: Vec<(usize, Option<(f64, f64)>)> = std::thread::scope(|s| {
+            let readers: Vec<_> = (0..unread.len().min(READS_AT_ONCE))
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut mine = Vec::new();
+                        while let Some(&i) = unread.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            mine.push((i, read(i)));
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            readers.into_iter().flat_map(|r| r.join().unwrap_or_default()).collect()
+        });
+        for (i, pos) in found {
+            out[i] = pos;
+        }
+        out
+    }
+
     /// What a page before this one read of an event's event.json, while the file is the same:
     /// nothing is read from the share.
     pub fn known(&self, vid: &str, files: &Files, rec: &Recording) -> Option<Map<String, Value>> {

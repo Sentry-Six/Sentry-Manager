@@ -18,7 +18,9 @@
 // map list every clip recorded near that spot (any day, any vehicle; from
 // the speed index's GPS points, /api/places/near), and picking one calls
 // onPlaceClip({ vehicle, day, clip, second, path }) so the pack opens it.
-// `clock("HH-MM-SS")` formats the times as the pack does.
+// `clock("HH-MM-SS")` formats the times as the pack does, and
+// `lateOf(clip, result)` says how many seconds a clip it knows began before
+// its name (the car names some late).
 //
 // Marks (Settings > Places): `setMarks([{ id, kind: 'place' | 'sugg' |
 // 'draft', lat, lon, label, draggable }], { onPick, onDrag })` draws labelled
@@ -50,8 +52,12 @@ function loadMapLib() {
       link.href = '/studio/vendor/maplibre/maplibre-gl.css';
       document.head.appendChild(link);
     }
-    mapLib = import('/studio/scripts/ui/mapGl.js').then((m) => {
+    mapLib = import('/studio/scripts/ui/mapGl.js').then(async (m) => {
+      await m.loadMapLib?.(); // (mapGl.js fetches MapLibre itself only when asked)
       ({ createMap, htmlMarker, drawRoute, boundsOf, fitTo, centreOn, toLngLat, toRasterZoom, setOverlay } = m);
+    }).catch((err) => {
+      mapLib = null; // (a dropped connection: the next one that needs the map asks again)
+      throw err;
     });
   }
   return mapLib;
@@ -60,6 +66,8 @@ function loadMapLib() {
 const P = () => self.MapProviders;
 const AUTOPILOT = '#22c55e';
 const MANUAL = '#3b82f6';
+// the drive's line is drawn again at most this often while its clips arrive
+const REDRAW_MS = 700;
 
 const ICON = {
   centre: '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm8.94 3A9 9 0 0 0 13 3.06V1h-2v2.06A9 9 0 0 0 3.06 11H1v2h2.06A9 9 0 0 0 11 20.94V23h2v-2.06A9 9 0 0 0 20.94 13H23v-2h-2.06zM12 19a7 7 0 1 1 0-14 7 7 0 0 1 0 14z"/></svg>',
@@ -245,6 +253,7 @@ function buildViewerMap(container, opts = {}) {
   let placed = false; // the camera has been put on the drive once
   const routes = new Map(); // key -> points
   let route = null;
+  let redraw = null; // the timer of the next drawing of the line
   let destroyed = false;
 
   function applyLabels() {
@@ -290,9 +299,11 @@ function buildViewerMap(container, opts = {}) {
 
   function drawAllRoutes() {
     const all = [...routes.entries()].sort(([a], [b]) => String(a).localeCompare(String(b))).flatMap(([, pts]) => pts);
-    route?.remove();
-    route = null;
-    if (all.length < 2) return;
+    if (all.length < 2) {
+      route?.remove();
+      route = null;
+      return;
+    }
     const segments = [];
     let cur = null;
     for (const p of all) {
@@ -304,8 +315,21 @@ function buildViewerMap(container, opts = {}) {
       }
       cur.coords.push([p.lat, p.lon]);
     }
+    // (a line that is there already gets the new points, not a new layer)
     route = drawRoute(map, 'sx-route', segments);
     if (!placed && !last) fitTo(map, boundsOf(all), { padding: 24, maxZoom: 16 });
+  }
+
+  // One more clip's points: the first line at once, then all that came since in
+  // one go (a day is hundreds of clips, and each drawing is the whole line)
+  function routeChanged() {
+    if (redraw !== null) return;
+    if (!route) { drawAllRoutes(); return; }
+    redraw = setTimeout(() => { redraw = null; drawAllRoutes(); }, REDRAW_MS);
+  }
+  function dropRedraw() {
+    clearTimeout(redraw);
+    redraw = null;
   }
 
   function showNote() {
@@ -490,7 +514,7 @@ function buildViewerMap(container, opts = {}) {
     }
     const ol = document.createElement('ol');
     ol.innerHTML = list.map((x, i) => {
-      const at = timeAfter(x.clip, x.second);
+      const at = timeAfter(x.clip, x.second, opts.lateOf?.(x.clip, x) || 0);
       return `<li><button type="button" data-i="${i}"><b>${esc(dayText(x.day))}</b> ${esc(at ? clock(at) : x.clip)}<span>${vehiclesShown ? `${esc(x.vehicleName)} · ` : ''}${x.metres} m</span></button></li>`;
     }).join('');
     ol.addEventListener('click', (e) => {
@@ -515,10 +539,11 @@ function buildViewerMap(container, opts = {}) {
     addRoute(key, records) {
       const pts = (records || []).filter(hasFix).map((r) => ({ lat: r.lat, lon: r.lon, ap: engaged(r) }));
       routes.set(key, pts);
-      drawAllRoutes();
+      routeChanged();
       showNote();
     },
     clearRoute() {
+      dropRedraw();
       routes.clear();
       drawAllRoutes();
       placed = false;
@@ -572,6 +597,7 @@ function buildViewerMap(container, opts = {}) {
     resize() { map.resize(); },
     destroy() {
       destroyed = true;
+      dropRedraw();
       try { map.remove(); } catch { /* gone */ }
       container.innerHTML = '';
     }

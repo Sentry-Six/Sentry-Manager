@@ -65,8 +65,9 @@ export async function render(ctx) {
   };
   const clear = async () => {
     const body = { vehicle: filter || null };
+    const active = () => ctx.alive() && filter === body.vehicle;
     let preview;
-    try { preview = await api('/api/jobs/clear', { body: { ...body, preview: true } }); } catch (err) { return fail(err); }
+    try { preview = await api('/api/jobs/clear', { body: { ...body, preview: true }, previewWhile: active }); } catch (err) { return fail(err); }
     if (!preview.jobs) return toast('Nothing to clear. Running, waiting and paused jobs always stay.');
     const v = filter ? vehicleById(filter) : null;
     if (!(await confirmDialog({ title: 'Clear finished activity?', body: `<p>${plural(preview.jobs, 'finished job')}${v ? ` of ${esc(v.name)}` : ''} will leave this list. Running, waiting and paused ones stay.</p><p class="muted">Only the list changes: footage, converted files and anything a paused conversion needs are left alone.</p>`, ok: 'Clear' }))) return undefined;

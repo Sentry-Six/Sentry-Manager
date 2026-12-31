@@ -84,3 +84,42 @@ test('an item whose files are elsewhere can come off the list, only after a ques
 test('the size of All days is the server\'s sum', () => {
   for (const d of ['flux/web/flux', 'horizon/web/hz']) assert.match(read(`examples/ui-packs/${d}/pages/footage.js`), /sum: '1'/, d);
 });
+
+test('Undo puts back the very bin items the move made, and says what stayed', async () => {
+  const { undoMove } = await load();
+  const recs = [{ id: 'a', category: 'Recent', start: '2026-11-01 08:00:00' }, { id: 'b', category: 'Sentry', start: '2026-11-01 09:00:00' }, { id: 'c', category: 'Saved', start: null }];
+  const items = [
+    { id: 'old', label: 'Recent 2026-11-01 08:00:00', trashedAt: 1 }, { id: 'new', label: 'Recent 2026-11-01 08:00:00', trashedAt: 9 },
+    { id: 'ev', label: 'Sentry 2026-11-01 09:00:00', trashedAt: 9 }, { id: 'kept', label: 'Saved', trashedAt: 9 }
+  ];
+  const asked = [];
+  const server = (restore) => async (url, o) => {
+    if (!o) return { items };
+    const id = url.split('/')[3];
+    asked.push(id);
+    return restore(id);
+  };
+  assert.deepEqual(await undoMove('car', recs, ['new', 'ev'], server(() => ({ restored: 2 }))), { ok: true, text: 'Put back where it was.' });
+  assert.deepEqual(asked.splice(0).sort(), ['ev', 'new'], 'not the older one, not the one that did not move');
+  const part = await undoMove('car', recs, ['new', 'ev'], server((id) => {
+    if (id === 'ev') throw new Error('the share is away');
+    return { restored: 2, conflicts: 1, protected: true };
+  }));
+  assert.equal(part.ok, false);
+  assert.match(part.text, /^Put back 2 files\. 1 file could not be, because .*1 recording could not be restored: the share is away\. The rest is still in the Recycle Bin\. What came back is protected now/);
+  asked.length = 0;
+  // two of one name moved one after the other: the one asked for, not the newest
+  await undoMove('car', recs, ['new2'], async (url, o) => (o ? (asked.push(url.split('/')[3]), { restored: 1 }) : { items: [...items, { ...items[1], id: 'new2', trashedAt: 8 }] }));
+  assert.deepEqual(asked, ['new2']);
+  // it is gone from the bin: an older one of its name stays there
+  asked.length = 0;
+  assert.match((await undoMove('car', recs, ['gone'], server(() => ({ restored: 1 })))).text, /not in the Recycle Bin any more/);
+  assert.deepEqual(asked, []);
+  assert.match((await undoMove('car', recs, ['a'], async () => ({ items: [] }))).text, /not in the Recycle Bin any more/);
+  assert.match((await undoMove('car', recs, ['a'], async () => { throw new Error('no answer'); })).text, /no answer\. It is still in the Recycle Bin/);
+  assert.equal(await undoMove('car', recs, ['a'], async () => { throw Object.assign(new Error('x'), { status: 401 }); }), null);
+  assert.equal(await undoMove('car', recs, ['a'], async () => { throw new Error('Signed out'); }), null, 'the classic pages\' words for it');
+  assert.match((await undoMove('car', recs, ['a'], async () => { throw new Error('No answer.'); })).text, /: No answer\. It is/);
+  // one of the two was deleted for good meanwhile
+  assert.deepEqual(await undoMove('car', recs, ['new', 'ev'], async (url, o) => (o ? { restored: 2 } : { items: items.slice(0, 2) })), { ok: false, text: 'Put back 2 files. 1 recording was not in the Recycle Bin any more.' });
+});

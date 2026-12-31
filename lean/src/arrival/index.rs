@@ -200,7 +200,18 @@ impl Files {
     pub fn write_snapshot(&self, vid: &str, idx: &mut Index) -> std::io::Result<()> {
         let target = self.snapshot(vid);
         let tmp = PathBuf::from(format!("{}.tmp-{}", target.display(), random_hex(4)));
-        let r = fs::write(&tmp, to_snapshot(&idx.files).to_string()).and_then(|_| fs::rename(&tmp, &target));
+        // (on the disk before the journal goes: a power cut never leaves neither)
+        let put = || -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(to_snapshot(&idx.files).to_string().as_bytes())?;
+            crate::can::util::sync_file(&f)?;
+            fs::rename(&tmp, &target)?;
+            if let Some(d) = target.parent() {
+                crate::can::util::sync_dir(d);
+            }
+            Ok(())
+        };
+        let r = put();
         if let Err(e) = r {
             let _ = fs::remove_file(&tmp);
             return Err(e);

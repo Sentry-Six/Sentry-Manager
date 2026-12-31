@@ -12,6 +12,7 @@ use super::ctx::{Level, NodesCtx, WorkerRuntime};
 use super::{base64url, cert_fingerprint, hex, hmac_hex, is_local_device, js_text, new_pairing_code, normalize_code, pair_text, peer_str, peer_text, random_bytes, safe_int, same_hex, sha256_hex};
 use crate::converter::contracts::QUALITY_LEVELS;
 use crate::converter::planner::{self, Device, EncodeArgs, Selected};
+use crate::converter::service::lanes::TierFails;
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -223,6 +224,22 @@ pub struct Attempt {
     pub hold_frames: i64,
 }
 
+impl Attempt {
+    /// Its frames stay on the GPU from the decoder to the encoder (nothing copied to memory and back)
+    pub fn on_gpu(&self) -> bool {
+        self.decode.iter().any(|a| a == "-hwaccel_output_format")
+    }
+
+    /// Its device and encoder, as NodeWorker counts their failures
+    fn gpu_key(&self) -> String {
+        on_gpu_key(&self.encoder, self.device.as_ref())
+    }
+}
+
+fn on_gpu_key(encoder: &str, device: Option<&Device>) -> String {
+    format!("{}|{encoder}", device.map_or("", |d| d.id.as_str()))
+}
+
 pub type Spawn = Arc<dyn Fn(&str, &[String]) -> io::Result<Child> + Send + Sync>;
 
 pub struct WorkerOptions {
@@ -245,6 +262,8 @@ struct Inner {
     saving: Mutex<()>,
     known: Mutex<HashMap<String, Option<String>>>,
     hardware: Mutex<Option<(i64, Option<String>, Value)>>,
+    /// encodes that kept their frames on the GPU and failed, per device and encoder
+    on_gpu_fails: TierFails,
     closed: AtomicBool,
 }
 
@@ -460,6 +479,7 @@ impl NodeWorker {
             saving: Mutex::new(()),
             known: Mutex::new(HashMap::new()),
             hardware: Mutex::new(None),
+            on_gpu_fails: TierFails::default(),
             closed: AtomicBool::new(false),
         });
         // finished or failed jobs the main never collected, and orphans
@@ -893,7 +913,7 @@ impl NodeWorker {
         let platform = rt.platform();
         let with_hold = |list: Vec<(String, Option<Device>, Vec<String>)>| list.into_iter().map(|(encoder, device, decode)| Attempt { encoder, device, decode, hold_frames }).collect();
         if let Some(id) = device_id {
-            return self.device_attempts(&*rt, codec, id, &platform).map(with_hold);
+            return self.device_attempts(&*rt, codec, id, &platform, hold_frames).map(with_hold);
         }
         let use_ = self.settings()?.use_;
         let mut list = Vec::new();
@@ -901,11 +921,7 @@ impl NodeWorker {
         let gpu = selected.as_ref().is_some_and(|s| s.hardware);
         if gpu {
             let s = selected.unwrap();
-            let accel = planner::decode_accel_args(&s.codec, &platform, None, false, s.device.as_ref()).map_err(plain_err)?;
-            if let Some(a) = accel {
-                list.push((s.codec.clone(), s.device.clone(), a));
-            }
-            list.push((s.codec.clone(), s.device.clone(), vec![]));
+            list = self.gpu_attempts(&s, &platform, hold_frames)?;
         }
         if !gpu || use_ == "gpu-cpu" {
             let cpu = rt.cpu_encoder(codec).map_err(plain_err)?;
@@ -914,7 +930,21 @@ impl NodeWorker {
         Ok(with_hold(list))
     }
 
-    fn device_attempts(&self, rt: &dyn WorkerRuntime, codec: &str, device_id: &str, platform: &str) -> Result<Vec<(String, Option<Device>, Vec<String>)>, WorkerError> {
+    /// A GPU encoder's attempts: the frames kept on the GPU where it can (as the main server does),
+    /// then GPU decode through memory, then CPU decode.
+    fn gpu_attempts(&self, s: &Selected, platform: &str, hold_frames: i64) -> Result<Vec<(String, Option<Device>, Vec<String>)>, WorkerError> {
+        let mut decodes = Vec::new();
+        // (a held lead-in is made of frames in memory)
+        if hold_frames == 0 {
+            let kept = planner::decode_accel_args(&s.codec, platform, None, true, s.device.as_ref()).map_err(plain_err)?;
+            decodes.extend(kept.filter(|_| self.0.on_gpu_fails.offered(&on_gpu_key(&s.codec, s.device.as_ref()), self.now())));
+        }
+        decodes.extend(planner::decode_accel_args(&s.codec, platform, None, false, s.device.as_ref()).map_err(plain_err)?);
+        decodes.push(vec![]);
+        Ok(decodes.into_iter().map(|d| (s.codec.clone(), s.device.clone(), d)).collect())
+    }
+
+    fn device_attempts(&self, rt: &dyn WorkerRuntime, codec: &str, device_id: &str, platform: &str, hold_frames: i64) -> Result<Vec<(String, Option<Device>, Vec<String>)>, WorkerError> {
         if device_id == "cpu" {
             let cpu = rt.cpu_encoder(codec).map_err(plain_err)?;
             return Ok(vec![(cpu.codec, None, vec![])]);
@@ -924,12 +954,7 @@ impl NodeWorker {
         let Some(selected) = rt.select_encoder_for(codec, &listed.device, true) else { return Err(status_err(400, "No such device here.")) };
         let selected = selected.map_err(plain_err)?;
         let Some(s) = selected.filter(|s| s.hardware) else { return Err(plain_err(format!("{} cannot encode {codec}", listed.name))) };
-        let mut list = Vec::new();
-        if let Some(a) = planner::decode_accel_args(&s.codec, platform, None, false, s.device.as_ref()).map_err(plain_err)? {
-            list.push((s.codec.clone(), s.device.clone(), a));
-        }
-        list.push((s.codec.clone(), s.device.clone(), vec![]));
-        Ok(list)
+        self.gpu_attempts(&s, platform, hold_frames)
     }
 
     /// runFfmpeg: Ok(true) when the encode finished, Ok(false) when it failed
@@ -945,6 +970,7 @@ impl NodeWorker {
             quality: s.quality.as_deref(),
             device: attempt.device.as_ref(),
             hold_frames: attempt.hold_frames.max(0),
+            hw_frames: attempt.on_gpu(),
             ..Default::default()
         })?;
         let (input, output, input_bytes, main_name) = {
@@ -1108,6 +1134,8 @@ impl NodeWorker {
         };
         let result: Result<(), String> = (|| {
             let attempts = self.attempts(&settings.codec, settings.hold_frames, settings.device.as_deref()).map_err(|e| e.message)?;
+            // the device and encoder whose attempt with the frames kept on the GPU failed for this clip
+            let mut failed_on_gpu: Option<String> = None;
             for attempt in attempts {
                 if job.stopped.load(Ordering::SeqCst) {
                     return Ok(());
@@ -1117,6 +1145,13 @@ impl NodeWorker {
                     return Ok(());
                 }
                 if self.run_ffmpeg(job, &attempt, &settings)? {
+                    // (it only counts when the same GPU then encoded the clip another way: a clip
+                    // nothing can encode is not the GPU's fault, and a stopped one counts for nothing)
+                    if attempt.on_gpu() {
+                        self.0.on_gpu_fails.worked(&attempt.gpu_key());
+                    } else if let Some(key) = failed_on_gpu.take().filter(|k| *k == attempt.gpu_key()) {
+                        self.0.on_gpu_fails.failed(key, self.now());
+                    }
                     let size = std::fs::metadata(&output).map_err(|e| e.to_string())?.len();
                     let mut d = job.d.lock().unwrap();
                     d.output_bytes = Some(size);
@@ -1125,6 +1160,9 @@ impl NodeWorker {
                     drop(d);
                     let _ = std::fs::remove_file(&input);
                     return Ok(());
+                }
+                if attempt.on_gpu() {
+                    failed_on_gpu = Some(attempt.gpu_key());
                 }
             }
             Err("every encoder failed".into())

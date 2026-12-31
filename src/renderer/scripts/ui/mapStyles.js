@@ -48,6 +48,14 @@ function loadSettings() {
     return settingLoadPromise;
 }
 
+/**
+ * Read the saved map choices before there is a map (it is made for the first
+ * clip with GPS), so Settings shows them and the map starts in them.
+ */
+export function loadMapChoices() {
+    return loadSettings();
+}
+
 /** Whether map labels are currently enabled (resolved setting, or default). */
 export function getMapLabelsEnabled() {
     return labelsEnabled === null ? registry().DEFAULT_LABELS_ENABLED : labelsEnabled;

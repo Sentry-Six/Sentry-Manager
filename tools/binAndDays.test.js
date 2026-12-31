@@ -58,6 +58,14 @@ test('Run now says what it deletes for good', async () => {
   // a run that left old items waiting does not say they were cleared
   assert.match(ranText(0, 7, true), /Nothing was deleted from the Recycle Bin yet/);
   assert.equal(ranText(2, 7, true), '2 recordings moved to the Recycle Bin.');
+  // the run's own counts, from a server that sends them
+  const failed = ranText(0, 7, undefined, { emptied: 0, binFailed: 1 });
+  assert.match(failed, /1 old item in the Recycle Bin could not be deleted/);
+  assert.doesNotMatch(failed, /were cleared|deleted from the Recycle Bin for good/);
+  assert.equal(ranText(0, 7, undefined, { emptied: 3 }), '3 old items deleted from the Recycle Bin for good.');
+  assert.match(ranText(2, 7, undefined, { emptied: 3, binFailed: 1 }), /^2 recordings moved .* 3 old items deleted .* 1 old item in the Recycle Bin could not/);
+  assert.match(ranText(0, 7, undefined, { emptied: 0 }), /^Nothing to move/);
+  assert.equal(ranText(0, 7, undefined, {}), ranText(0, 7), 'an older server');
 });
 
 test('a cleanup policy that has not run yet says when it first does, in every interface', async () => {
@@ -96,7 +104,7 @@ test('every interface uses those words', () => {
     assert.doesNotMatch(bin, /deleted (by itself|automatically|on its own)/, dir);
     const policies = read(`${PACKS}/${dir}/pages/policies.js`);
     assert.match(policies, /emptyLine\(bin\)/, dir);
-    assert.match(policies, /bin, out\.binWaits\)/, dir);
+    assert.match(policies, /bin, out\.binWaits(, out)?\)/, dir);
     assert.match(policies, /binWaits \? BIN_WAITS/, dir);
     assert.match(policies, /recordings && !bin|!n && !bin/, `${dir}: a run that only empties the bin still runs`);
   }
@@ -108,30 +116,31 @@ test('every interface uses those words', () => {
 
 // ---------- Recycle Bin: whose list, whose deletion ----------
 async function binPage(pack) {
-  const part = () => ({ on: {}, addEventListener(t, f) { this.on[t] = f; }, innerHTML: '', textContent: '', className: '', disabled: false, hidden: false, checked: false });
+  const part = () => ({ on: {}, addEventListener(t, f) { this.on[t] = f; }, style: {}, closest: () => part(), innerHTML: '', textContent: '', className: '', disabled: false, hidden: false, checked: false });
   const parts = new Map();
   const el = { innerHTML: '', querySelector(s) { if (!parts.has(s)) parts.set(s, part()); return parts.get(s); } };
   const cars = [{ id: 'a', name: 'Car A' }, { id: 'b', name: 'Car B' }];
-  const t = { cur: cars[0], posts: [], asked: [], answers: {}, el };
+  const t = { cur: cars[0], cars, posts: [], asked: [], answers: {}, el };
   const api = async (url, opts) => {
-    if (opts?.body) { t.posts.push([url, opts.body]); return { deleted: 1, bytes: 1, failed: 0 }; }
+    if (opts?.body) { t.posts.push([url, opts.body]); await t.posted?.(); return { deleted: 1, bytes: 1, failed: 0 }; }
     if (/\/policy$/.test(url)) return { policy: { enabled: true, binDays: 7 } };
     const id = new URLSearchParams(url.split('?')[1]).get('vehicle');
     return t.answers[id] ? t.answers[id]() : { items: [{ id: `item-${id}`, label: `rec-${id}`, bytes: 1, files: [], reason: 'user' }] };
   };
   const text = (x) => String(x);
   const none = () => '';
-  const confirm = async (q) => { t.asked.push(q.body); return true; };
+  const confirm = async (q) => { t.asked.push(q.body); await t.during?.(); return !t.no; };
   const run = async (btn, fn) => fn();
+  const kept = { get: (key, first) => first, set() {} };
   const core = {
-    h: text, esc: text, ico: none, icon: none, api, app: { vehicles: cars }, state: { vehicles: cars }, car: () => t.cur, current: () => t.cur,
+    local: kept, store: kept, h: text, esc: text, ico: none, icon: none, api, app: { vehicles: cars, admin: true }, state: { vehicles: cars, admin: true }, car: () => t.cur, current: () => t.cur,
     size: text, bytes: text, count: (n, w) => `${n} ${w}`, plural: (n, w) => `${n} ${w}`, stampFull: none, isoish: none, toast() {},
     ask: confirm, confirmDialog: confirm, act: run, busy: run, segs: none, onSegs() {}, pill: none, loadCars: async () => {}, loadVehicles: async () => {},
     debounce: (f) => f, blank: (a, b = '') => a + b, paint(node, html) { node.innerHTML = html; }, liveDraw(region, draw) { draw(); }
   };
   const ui = { seg: none, wireSeg() {}, empty: (a, b = '') => a + b, chip: none };
   const key = `binPage_${pack}_${Math.random().toString(36).slice(2)}`;
-  globalThis[key] = { '/web/binResults.js': await import('../web/binResults.js'), '../core.js': core, '../ui.js': ui, '/web/cleanupNotes.js': await notes(), '/web/footageDays.js': await import(pathToFileURL(path.join(ROOT, 'web/footageDays.js')).href) };
+  globalThis[key] = { '/web/binResults.js': { ...await import('../web/binResults.js'), describeRows() {} }, '../core.js': core, '../ui.js': ui, '/web/cleanupNotes.js': await notes(), '/web/footageDays.js': await import(pathToFileURL(path.join(ROOT, 'web/footageDays.js')).href) };
   const file = pack === 'horizon' ? `${PACKS}/horizon/web/hz/pages/bin.js` : `${PACKS}/flux/web/flux/pages/bin.js`;
   const src = read(file).replace(/^import (\{[^}]*\}) from '([^']+)';$/gm, (_, names, from) => `const ${names} = globalThis.${key}['${from}'];`);
   const page = (await import(`data:text/javascript;base64,${Buffer.from(src).toString('base64')}`)).default;
@@ -141,6 +150,15 @@ async function binPage(pack) {
   t.list = () => el.querySelector(list).innerHTML;
   t.empty = el.querySelector(empty);
   t.note = () => el.querySelector(note).textContent;
+  const [sub, del, restore, filter] = pack === 'horizon' ? ['#b-sub', '#b-del', '#b-restore', '#b-q'] : ['#bin-sub', '#bin-del-sel', '#bin-restore-sel', '#bin-text'];
+  t.sub = () => el.querySelector(sub).textContent;
+  t.del = el.querySelector(del);
+  t.restore = el.querySelector(restore);
+  t.filter = (value) => el.querySelector(filter).on.input({ target: { value } });
+  t.tick = (id) => el.querySelector(list).on.click({ target: {
+    id: '', checked: true, matches: () => true,
+    closest: (s) => (s === 'li[data-id]' || s === 'tr[data-item]' ? { dataset: { id, item: id } } : null)
+  } });
   return t;
 }
 
@@ -172,6 +190,19 @@ for (const pack of ['horizon', 'flux']) {
     assert.deepEqual(t.posts, [['/api/bin/empty', { confirm: true, vehicle: 'b', ids: ['item-b'] }]]);
   });
 
+  test(`${pack}: Empty deletes only what its question counted`, async () => {
+    const t = await binPage(pack);
+    const item = (id) => ({ id, label: id, bytes: 1, files: [], reason: 'user' });
+    t.during = async () => {
+      t.answers.a = () => ({ items: [item('item-a'), item('item-new')] });
+      t.m.onTopics(['bin']);
+      await tick();
+    };
+    await t.empty.onclick();
+    assert.match(t.list(), /item-new/);
+    assert.deepEqual(t.posts, [['/api/bin/empty', { confirm: true, vehicle: 'a', ids: ['item-a'] }]]);
+  });
+
   test(`${pack}: a late answer never replaces the newer list`, async () => {
     const t = await binPage(pack);
     const b = later();
@@ -183,6 +214,69 @@ for (const pack of ['horizon', 'flux']) {
     await tick();
     assert.match(t.list(), /rec-a/);
     assert.doesNotMatch(t.list(), /rec-b/);
+  });
+}
+
+for (const pack of ['horizon', 'flux']) {
+  const item = (id, bytes = 1) => ({ id, label: id, bytes, fileCount: 2, conflict: id === 'c', reason: 'user' });
+  const filled = async (ids) => {
+    const t = await binPage(pack);
+    t.reads = 0;
+    t.answers.a = () => { t.reads++; return { items: ids.map((id, i) => item(id, i + 1)) }; };
+    t.m.onTopics(['bin']);
+    await tick();
+    t.reads = 0;
+    return t;
+  };
+
+  test(`${pack}: Delete selected forever sends the ticked items only, and names those the filter hides`, async () => {
+    const t = await filled(['a', 'b', 'c', 'd', 'e']);
+    assert.match(t.list(), /2 file/);
+    assert.equal(t.list().match(/name (is )?taken/g).length, 1, 'the brief list says which has a conflict');
+    // nothing ticked: no request, which without a list would mean the whole bin
+    assert.equal(t.del.disabled, true);
+    await t.del.onclick();
+    assert.deepEqual([t.posts, t.asked], [[], []]);
+    await t.tick('b');
+    await t.tick('d');
+    assert.equal(t.del.disabled, false);
+    assert.match(t.sub(), /2 selected \(6\)/);
+    t.no = true;
+    await t.del.onclick();
+    assert.match(t.asked[0], /2 item[^]*>6<[^]*Car A[^]*cannot be undone/);
+    assert.doesNotMatch(t.asked[0], /not shown/);
+    assert.deepEqual(t.posts, [], 'Cancel');
+    t.no = false;
+    t.filter('b');
+    t.during = async () => {
+      t.answers.a = () => ({ items: ['a', 'b', 'c', 'd', 'e', 'new'].map((id) => item(id)) });
+      t.m.onTopics(['bin']);
+      await tick();
+    };
+    await t.del.onclick();
+    assert.match(t.asked[1], /1 of these is not shown now/);
+    assert.deepEqual(t.posts, [['/api/bin/empty', { confirm: true, vehicle: 'a', ids: ['b', 'd'] }]]);
+  });
+
+  test(`${pack}: Restore selected reads the list once, after the last item`, async () => {
+    const t = await filled(['a', 'b', 'c']);
+    for (const id of ['a', 'b', 'c']) await t.tick(id);
+    t.posted = async () => { t.m.onTopics(['bin']); await tick(); };
+    await t.restore.onclick({ currentTarget: null });
+    assert.deepEqual([t.posts.length, t.reads], [3, 1]);
+    t.m.onTopics(['bin']);
+    await tick();
+    assert.equal(t.reads, 2, 'a later change is followed again');
+  });
+
+  test(`${pack}: an empty list says what other vehicles have`, async () => {
+    const t = await filled([]);
+    assert.match(t.list(), /The Recycle Bin is empty\./);
+    t.cars[1].binItems = 12;
+    t.m.onTopics(['bin']);
+    await tick();
+    assert.match(t.list(), /Nothing here for Car A\. 12 item of other vehicles\.[^]*data-every/);
+    assert.match(read(`${PACKS}/${pack === 'horizon' ? 'horizon/web/hz' : 'flux/web/flux'}/pages/bin.js`), /\.set\('bin[.:]scope', x\)/);
   });
 }
 

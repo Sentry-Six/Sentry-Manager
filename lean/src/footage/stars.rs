@@ -252,7 +252,8 @@ fn hand_over(rest: &mut [Value], vid: &str, files: &[String], recordings: &[Reco
     }
 }
 
-/// DELETE /api/stars/:id
+/// DELETE /api/stars/:id. `unprotected`: true when a recording lost its protection with the star,
+/// so the page can say so.
 pub fn remove(app: &App, who: &Caller, id: &str) -> Res<Value> {
     let (star, rest) = {
         let _edit = crate::setting_edit();
@@ -277,6 +278,7 @@ pub fn remove(app: &App, who: &Caller, id: &str) -> Res<Value> {
     let has_files = star.get(FILES).is_some();
     let ids = if has_files { Vec::new() } else { protected_ids(&star) };
     let files = protected_files(&star);
+    let mut unprotected = false;
     if (!ids.is_empty() || !files.is_empty()) && who.admin_here {
         let vid = star.get("vehicle").map(js::string).unwrap_or_default();
         let others: Vec<&Value> = rest.iter().filter(|x| x.get("vehicle").map(js::string).as_deref() == Some(vid.as_str())).collect();
@@ -294,9 +296,18 @@ pub fn remove(app: &App, who: &Caller, id: &str) -> Res<Value> {
             super::bin::set_protected(app, &vid, &rels, false)?;
             app.rebuild(&vid, None);
             app.core.announce("inventory");
+            // (only one that was protected and is not any more: not one kept by hand, by another
+            // star, or by a vehicle on the same share)
+            let was: std::collections::HashSet<&str> =
+                recordings.iter().filter(|r| r.protected).flat_map(|r| r.files().map(|(f, _)| f)).filter(|f| rels.binary_search_by(|x| x.as_str().cmp(f)).is_ok()).collect();
+            unprotected = app.state_of(&vid).is_some_and(|s| s.recordings.iter().any(|r| !r.protected && r.files().any(|(f, _)| was.contains(f))));
         }
     }
-    Ok(json!({ "ok": true }))
+    let mut out = json!({ "ok": true });
+    if unprotected {
+        out["unprotected"] = json!(true);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -369,7 +380,7 @@ mod tests {
         assert!(protected_of(&f).iter().all(|x| x.1), "the drive and the event both protected: {:?}", protected_of(&f));
         let id = star["star"]["id"].as_str().unwrap().to_string();
         // a watch-only account removes the star but not the protection
-        remove(&f.app, &viewer, &id).unwrap();
+        assert_eq!(remove(&f.app, &viewer, &id).unwrap(), json!({ "ok": true }));
         assert!(protected_of(&f).iter().all(|x| x.1));
 
         // an admin's removal unprotects what the star protected
@@ -381,7 +392,7 @@ mod tests {
         }
         f.app.scan_now("car", false).unwrap();
         let star = add(&f.app, &admin, &json!({ "vehicle": "car", "clip": "2025-03-01_08-00-00", "second": 3 })).unwrap();
-        remove(&f.app, &admin, star["star"]["id"].as_str().unwrap()).unwrap();
+        assert_eq!(remove(&f.app, &admin, star["star"]["id"].as_str().unwrap()).unwrap(), json!({ "ok": true, "unprotected": true }), "the page is told");
         assert!(protected_of(&f).iter().all(|x| !x.1), "{:?}", protected_of(&f));
 
         // protected by hand after the star: removing the star keeps it protected
@@ -447,7 +458,8 @@ mod tests {
         let recs = f.app.state_of("car").unwrap().recordings.to_vec();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].id, first);
-        remove(&f.app, &admin, star["star"]["id"].as_str().unwrap()).unwrap();
+        let out = remove(&f.app, &admin, star["star"]["id"].as_str().unwrap()).unwrap();
+        assert_eq!(out, json!({ "ok": true }), "the recording is still protected, by hand");
         let p = f.app.core.db().protected_set("car").unwrap();
         assert!(p.contains("RecentClips/2025-03-01_08-03-00-front.mp4"), "kept protected by hand: {p:?}");
         assert!(!p.contains("RecentClips/2025-03-01_08-00-00-front.mp4"), "{p:?}");
@@ -475,7 +487,8 @@ mod tests {
                     .collect();
                 for (done, i) in order.iter().enumerate() {
                     assert!(f.app.state_of("car").unwrap().recordings[0].protected, "{order:?}: a star is left after {done}");
-                    remove(&f.app, &admin, &ids[*i]).unwrap();
+                    let out = remove(&f.app, &admin, &ids[*i]).unwrap();
+                    assert_eq!(out["unprotected"] == json!(true), !by_hand && done + 1 == order.len(), "{order:?}, by hand: {by_hand}: only the last star's removal");
                 }
                 assert_eq!(f.app.core.db().protected_set("car").unwrap().len(), if by_hand { 3 } else { 0 }, "{order:?}, by hand: {by_hand}");
             }

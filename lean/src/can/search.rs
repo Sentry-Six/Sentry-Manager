@@ -80,25 +80,26 @@ pub fn clip_stamps<'a>(clip_rels: impl Iterator<Item = &'a str>) -> Vec<String> 
     set
 }
 
-/// footageAt: the clip covering a moment, or null.
-pub fn footage_at(stamps: Option<&[String]>, ms: f64, zone: &str) -> Value {
+/// footageAt: the clip covering a moment, or null. `late`: how many seconds later than it starts
+/// the clip of a stamp is named (up to a minute); its seconds count from where it starts.
+pub fn footage_at(stamps: Option<&[String]>, ms: f64, zone: &str, late: &dyn Fn(&str) -> Option<u32>) -> Value {
     let Some(stamps) = stamps.filter(|s| !s.is_empty()) else { return Value::Null };
     if !ms.is_finite() {
         return Value::Null;
     }
     let key = local_key(ms, zone);
+    let Some(at) = key_seconds(&key) else { return Value::Null };
     let best = stamps.partition_point(|s| s.as_str() <= key.as_str());
-    if best == 0 {
-        return Value::Null;
+    // how far into the clip of a stamp it is
+    let into = |st: &str| key_seconds(st).map(|s| at - s + late(st).unwrap_or(0) as f64);
+    let mut found = best.checked_sub(1).and_then(|i| Some((&stamps[i], into(&stamps[i])?)));
+    // (one named after this moment may have begun before it: the clip that began last has it)
+    for st in stamps[best..].iter().take_while(|st| key_seconds(st).is_some_and(|s| s - at < 60.0)) {
+        if let Some(second) = into(st).filter(|s| *s >= 0.0 && found.is_none_or(|f| *s < f.1)) {
+            found = Some((st, second));
+        }
     }
-    let st = &stamps[best - 1];
-    let second = match (key_seconds(&key), key_seconds(st)) {
-        (Some(a), Some(b)) => a - b,
-        _ => f64::NAN,
-    };
-    if !(second >= 0.0 && second < 62.0) {
-        return Value::Null;
-    }
+    let Some((st, second)) = found.filter(|f| f.1 >= 0.0 && f.1 < 62.0) else { return Value::Null };
     json!({ "at": n(ms), "localTime": local_time(ms, zone), "day": &st[..10], "clip": st, "second": n(second.floor()) })
 }
 
@@ -473,12 +474,8 @@ impl CanSearch {
             }
             let mut pts: Vec<(f64, f64)> = Vec::new();
             for key in ks {
-                if let Some(m) = format::read_minute_file(&self.file_of(key, *t)) {
-                    if let Some(p) = m.signals.get(&st.name) {
-                        for (ms, v) in p {
-                            pts.push((t + ms, *v));
-                        }
-                    }
+                if let Some(p) = format::read_minute_signal(&self.file_of(key, *t), &st.name) {
+                    pts.extend(p.into_iter().map(|(ms, v)| (t + ms, v)));
                 }
             }
             if ks.len() > 1 {
@@ -812,6 +809,32 @@ impl SearchQueue {
     pub fn size(&self) -> usize {
         let st = self.st.lock().unwrap();
         st.queue.len() + usize::from(st.running.is_some())
+    }
+}
+
+#[cfg(test)]
+mod footage_tests {
+    use super::*;
+
+    #[test]
+    fn a_moment_is_in_the_clip_that_began_last_also_when_it_is_named_late() {
+        let stamps = ["12-59-21", "13-00-51", "13-01-26"].map(|t| format!("2026-11-10_{t}"));
+        let at = |time: (i64, i64, i64), late: &dyn Fn(&str) -> Option<u32>| {
+            let f = footage_at(Some(&stamps), tz::utc_ms(2026, 11, 10, time.0, time.1, time.2) as f64, "UTC", late);
+            f["clip"].as_str().map(|c| (c[11..].to_string(), f["second"].as_f64().unwrap()))
+        };
+        let of = |clip: &str, second: f64| Some((clip.to_string(), second));
+        // (13:00:51 began at 13:00:26)
+        let late = |st: &str| st.ends_with("13-00-51").then_some(25);
+        assert_eq!(at((13, 0, 40), &late), of("13-00-51", 14.0));
+        assert_eq!(at((13, 1, 20), &late), of("13-00-51", 54.0));
+        assert_eq!(at((13, 1, 30), &late), of("13-01-26", 4.0));
+        assert_eq!(at((13, 0, 10), &late), of("12-59-21", 49.0));
+        assert_eq!(at((13, 0, 24), &late), None);
+        // by the names alone
+        assert_eq!(at((13, 0, 40), &|_| None), None);
+        assert_eq!(at((13, 1, 20), &|_| None), of("13-00-51", 29.0));
+        assert_eq!(at((12, 59, 0), &|_| None), None);
     }
 }
 

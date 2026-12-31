@@ -1,11 +1,11 @@
 {
   "generatedFrom": "Originally tools/contract/routes.js (former Node source); new Rust routes maintained by hand with lean/src/wire/routes.rs. See tools/contract/README.md.",
   "totals": {
-    "serverRoutes": 203,
-    "serverRouterRoutes": 183,
+    "serverRoutes": 204,
+    "serverRouterRoutes": 184,
     "serverInlineRoutes": 20,
-    "serverApiRoutes": 194,
-    "serverDistinctApiPaths": 168,
+    "serverApiRoutes": 195,
+    "serverDistinctApiPaths": 169,
     "byAccess": {
       "admin": 102,
       "can-now-token": 2,
@@ -13,13 +13,13 @@
       "metrics-token": 1,
       "node-token": 6,
       "public": 7,
-      "signed-in": 82
+      "signed-in": 83
     },
-    "uiCallSites": 821,
-    "uiDistinctCalls": 214,
+    "uiCallSites": 822,
+    "uiDistinctCalls": 215,
     "uiCallSitesBySource": {
       "aurora": 107,
-      "built-in": 250,
+      "built-in": 251,
       "daylight": 113,
       "flux": 116,
       "horizon": 113,
@@ -2685,7 +2685,8 @@
       "kind": "router",
       "response": "json",
       "query": [
-        "vehicle"
+        "vehicle",
+        "brief"
       ],
       "source": "server/index.js:3680",
       "callSites": 7,
@@ -2697,7 +2698,7 @@
         "horizon",
         "sentry"
       ],
-      "contract": "Each item includes held, locations, binDays and scheduled. File entries expose location, optional conflict, claimRel, restoreTo and copyTo paths, and proofPending while an unstable-inode member awaits its landed SHA-256."
+      "contract": "With brief=1, fileCount and conflict summarize files. The full list includes held, locations, binDays and scheduled. File entries expose location, optional conflict, claimRel, restoreTo and copyTo paths, and proofPending while an unstable-inode member awaits its landed SHA-256."
     },
     {
       "method": "POST",
@@ -2825,7 +2826,7 @@
         "horizon",
         "sentry"
       ],
-      "contract": "Pass the confirmed policy in expect, including revision. lastResult includes blocked, partial, overLimitBytes, failedDeletes and logical bytes removed when applicable."
+      "contract": "Pass the rule from the preview and the revision returned by the save in expect. lastResult includes blocked, partial, overLimitBytes, failedDeletes and logical bytes removed when applicable."
     },
     {
       "method": "GET",
@@ -3223,7 +3224,25 @@
       "callSites": 2,
       "calledFrom": [
         "built-in"
-      ]
+      ],
+      "contract": "Optional day (YYYY-MM-DD) limits a listing to one day. With daysOnly=true and no day, return folders and a sample clip for each day. lateS is the number of seconds the clip name is ahead of its start."
+    },
+    {
+      "method": "POST",
+      "path": "/api/studio/durations",
+      "area": "Viewer, clip ranges, telemetry and speed",
+      "auth": "session",
+      "access": "signed-in",
+      "confirmPassword": false,
+      "kind": "router",
+      "response": "json",
+      "query": [],
+      "source": "lean/src/viewer/studio.rs:durations_route",
+      "callSites": 1,
+      "calledFrom": [
+        "built-in"
+      ],
+      "contract": "Accepts up to 400 paths. Returns durations in seconds in request order, with null for an unavailable length."
     },
     {
       "method": "POST",
@@ -9563,6 +9582,14 @@
       "source": "web/electronApiShim.js:196",
       "how": "post",
       "route": "POST /api/studio/readDir"
+    },
+    {
+      "method": "POST",
+      "path": "/api/studio/durations",
+      "raw": "/api/studio/durations",
+      "source": "web/electronApiShim.js:345",
+      "how": "post",
+      "route": "POST /api/studio/durations"
     },
     {
       "method": "POST",

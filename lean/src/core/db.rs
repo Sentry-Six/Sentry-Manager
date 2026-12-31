@@ -487,9 +487,24 @@ impl Db {
         Ok(())
     }
 
-    /// A user and the settings that go with it (its account record), kept together or not at all.
+    /// A new password for an account that still has the one checked (its hash), with every session
+    /// of it ended, together or not at all. False when the account is gone or its password was
+    /// changed meanwhile: nothing is written (never the account made again).
+    pub fn change_password(&self, username: &str, checked: &str, salt: &str, hash: &str) -> DbResult<bool> {
+        Ok(self.tx(|c| {
+            if c.execute("UPDATE users SET salt = ?, hash = ? WHERE username = ? AND hash = ?", params![salt, hash, username, checked])? == 0 {
+                return Ok(false);
+            }
+            c.execute("DELETE FROM sessions WHERE username = ?", [username])?;
+            Ok(true)
+        })?)
+    }
+
+    /// A new user and the settings that go with it (its account record), kept together or not at
+    /// all. A session left under that name (of an account removed before) never becomes its own.
     pub fn put_user_with(&self, username: &str, salt: &str, hash: &str, settings: &[(&str, &Value)]) -> DbResult<()> {
         self.tx(|c| {
+            c.execute("DELETE FROM sessions WHERE username = ?", [username])?;
             put_user_on(c, username, salt, hash)?;
             for (k, v) in settings {
                 set_on(c, k, v)?;
@@ -499,6 +514,20 @@ impl Db {
         Ok(())
     }
 
+    /// A session for an account whose password was checked against `hash`: kept only while the
+    /// account is there and still has that password. False when not (nothing is written).
+    pub fn add_session_for(&self, token_hash: &str, username: &str, hash: &str, expires_at: i64, agent: Option<&str>, ip: Option<&str>) -> DbResult<bool> {
+        let now = now_ms();
+        let n = self.conn().execute(
+            "INSERT INTO sessions (token_hash, username, created_at, expires_at, agent, ip, seen_at)
+      SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM users WHERE username = ? AND hash = ?)",
+            params![token_hash, username, now, expires_at, agent, ip, now, username, hash],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// (tests) A session as it is, whether or not its account is there.
+    #[cfg(test)]
     pub fn add_session(&self, token_hash: &str, username: &str, expires_at: i64, agent: Option<&str>, ip: Option<&str>) -> DbResult<()> {
         let now = now_ms();
         self.conn().execute(
@@ -557,10 +586,23 @@ impl Db {
         Ok(())
     }
 
+    /// A session in force: one whose account is gone is none.
     pub fn get_session(&self, token_hash: &str) -> DbResult<Option<Session>> {
         let c = self.reader();
-        let mut s = c.prepare_cached("SELECT * FROM sessions WHERE token_hash = ? AND expires_at > ?")?;
+        let mut s = c.prepare_cached("SELECT * FROM sessions WHERE token_hash = ? AND expires_at > ? AND EXISTS (SELECT 1 FROM users WHERE users.username = sessions.username)")?;
         Ok(one(s.query_row(params![token_hash, now_ms()], session_row))?)
+    }
+
+    /// The user of a session in force and its account record (None: none kept), read in one step:
+    /// never the user from before a removal with the record from after it.
+    pub fn session_account(&self, token_hash: &str) -> DbResult<Option<(String, Option<Value>)>> {
+        let c = self.reader();
+        let mut s = c.prepare_cached(
+            "SELECT s.username, (SELECT value FROM settings WHERE key = 'account:' || s.username) FROM sessions s
+      WHERE s.token_hash = ? AND s.expires_at > ? AND EXISTS (SELECT 1 FROM users u WHERE u.username = s.username)",
+        )?;
+        let row = one(s.query_row(params![token_hash, now_ms()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))))?;
+        Ok(row.map(|(user, record)| (user, record.and_then(|t| parse(&t)))))
     }
 
     pub fn delete_session(&self, token_hash: &str) -> DbResult<()> {
@@ -573,8 +615,9 @@ impl Db {
         Ok(())
     }
 
+    /// Sessions that ended, and those whose account is gone.
     pub fn prune_sessions(&self) -> DbResult<()> {
-        self.conn().execute("DELETE FROM sessions WHERE expires_at <= ?", [now_ms()])?;
+        self.conn().execute("DELETE FROM sessions WHERE expires_at <= ? OR username NOT IN (SELECT username FROM users)", [now_ms()])?;
         Ok(())
     }
 
@@ -1149,6 +1192,37 @@ mod tests {
         assert_eq!(db.conn().query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         db.delete_user("a").unwrap();
         assert!(db.get_session("t1").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_session_counts_only_while_its_account_is_there() {
+        let db = Db::memory().unwrap();
+        db.add_session("left", "a", now_ms() + 60_000, None, None).unwrap();
+        assert!(db.get_session("left").unwrap().is_none() && db.session_account("left").unwrap().is_none());
+        // an account made of that name does not take the session over
+        db.put_user_with("a", "s", "h", &[("account:a", &json!({ "role": "viewer" }))]).unwrap();
+        assert!(db.get_session("left").unwrap().is_none());
+        assert!(db.add_session_for("t1", "a", "h", now_ms() + 60_000, None, None).unwrap());
+        assert_eq!(db.session_account("t1").unwrap(), Some(("a".to_string(), Some(json!({ "role": "viewer" })))));
+        assert!(!db.add_session_for("t2", "a", "another", now_ms() + 60_000, None, None).unwrap(), "the password was changed");
+        // a start clears what is left of accounts that are gone, and nothing else
+        db.add_session("left", "gone", now_ms() + 60_000, None, None).unwrap();
+        db.prune_sessions().unwrap();
+        assert_eq!(db.conn().query_row("SELECT group_concat(token_hash) FROM sessions", [], |r| r.get::<_, String>(0)).unwrap(), "t1");
+    }
+
+    #[test]
+    fn a_password_change_needs_the_account_with_the_password_that_was_checked() {
+        let db = Db::memory().unwrap();
+        db.put_user("a", "s", "h").unwrap();
+        assert!(db.add_session_for("t1", "a", "h", now_ms() + 60_000, None, None).unwrap());
+        assert!(!db.change_password("a", "older", "s2", "h2").unwrap());
+        assert!(db.get_session("t1").unwrap().is_some(), "nothing changed");
+        assert!(db.change_password("a", "h", "s2", "h2").unwrap());
+        assert!(db.get_session("t1").unwrap().is_none(), "every session ends with it");
+        db.delete_user("a").unwrap();
+        assert!(!db.change_password("a", "h2", "s3", "h3").unwrap());
+        assert!(db.list_users().unwrap().is_empty(), "a removed account is not made again");
     }
 
     /// A manager.db file of its own (the folder goes when the test is done).

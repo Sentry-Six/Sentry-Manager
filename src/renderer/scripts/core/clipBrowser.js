@@ -20,6 +20,21 @@ let selectDayCollection = null;
 let formatEventReason = null;
 let getBaseFolderPath = null;
 let onClipDeleted = null;
+let canDeleteClips = null; // null until the server confirms the role
+let accessRequest = 0;
+
+async function deleteAccess() {
+    const api = window.electronAPI;
+    // Desktop uses its local folder permissions. Manager checks the signed-in account.
+    if (!api?.getFootageDeleteAccess) return api?.deleteFolder ? { name: '' } : null;
+    const request = ++accessRequest;
+    const access = await api.getFootageDeleteAccess().catch(() => undefined);
+    if (request !== accessRequest) return null;
+    const wasAllowed = Boolean(canDeleteClips);
+    canDeleteClips = access === undefined ? null : Boolean(access);
+    if (wasAllowed !== Boolean(canDeleteClips)) renderClipList();
+    return access;
+}
 
 /**
  * Initialize the clip browser module with dependencies.
@@ -34,6 +49,12 @@ export function initClipBrowser(deps) {
     formatEventReason = deps.formatEventReason;
     getBaseFolderPath = deps.getBaseFolderPath;
     onClipDeleted = deps.onClipDeleted;
+    if (window.electronAPI?.getFootageDeleteAccess) {
+        window.electronAPI.on('viewer-ready', () => {
+            if (canDeleteClips === null) deleteAccess();
+        });
+        deleteAccess();
+    } else canDeleteClips = Boolean(window.electronAPI?.deleteFolder);
 }
 
 /**
@@ -190,8 +211,7 @@ export function createClipItem(coll, title, typeClass) {
         reasonBadge = `<span class="badge reason-icon ${alertClass}" title="${escapeHtml(eventMeta.reason)}">${escapeHtml(reasonLabel)}</span>`;
     }
     
-    // Only show delete button if we have a folder path (Electron mode)
-    const deleteBtn = folderPath ? `
+    const deleteBtn = folderPath && canDeleteClips ? `
         <button class="clip-delete-btn" title="${escapeHtml(t('ui.clipBrowser.deleteClip'))}" data-folderpath="${escapeHtml(folderPath)}">
             <span class="material-symbols-outlined mi-sm">delete</span>
         </button>
@@ -220,12 +240,13 @@ export function createClipItem(coll, title, typeClass) {
     // Add click handler for delete button
     const deleteBtnEl = item.querySelector('.clip-delete-btn');
     if (deleteBtnEl) {
-        deleteBtnEl.onclick = (e) => {
+        deleteBtnEl.onclick = async (e) => {
             e.stopPropagation();
-            const path = deleteBtnEl.dataset.folderpath;
-            if (path) {
-                showDeleteConfirmModal(path, coll.id, deletionDay(coll, path));
-            }
+            const shown = dayFilter?.value;
+            const active = () => item.isConnected && dayFilter?.value === shown && !window.electronAPI?.viewerAway;
+            const target = { folderPath, collectionId: coll.id, day: deletionDay(coll, folderPath), active };
+            const access = await deleteAccess();
+            if (access && active()) showDeleteConfirmModal({ ...target, name: access.name });
         };
     }
 
@@ -351,10 +372,20 @@ export function parseTimestampKeyToEpochMs(timestampKey) {
 }
 
 /**
+ * When a clip starts, in epoch ms: the time of its name, less the seconds the car named it
+ * late (lateS, told by the server); null without a time.
+ */
+export function groupStartMs(group) {
+    const ms = parseTimestampKeyToEpochMs(group?.timestampKey);
+    return ms === null ? null : ms - (group.lateS || 0) * 1000;
+}
+
+/**
  * Show delete confirmation modal (Step 1)
  * day: only that day's recordings of the folder are deleted (see deletionDay)
  */
-function showDeleteConfirmModal(folderPath, collectionId, day = null) {
+function showDeleteConfirmModal(target) {
+    const { folderPath, day, name, active } = target;
     // Remove existing modal if any
     const existingModal = document.getElementById('deleteConfirmModal');
     if (existingModal) existingModal.remove();
@@ -366,7 +397,7 @@ function showDeleteConfirmModal(folderPath, collectionId, day = null) {
         <div class="modal-content delete-confirm-modal">
             <div class="modal-header">
                 <span class="material-symbols-outlined mi-lg">delete</span>
-                <h2>${escapeHtml(t('ui.clipBrowser.deleteConfirmTitle'))}</h2>
+                <h2>${escapeHtml(t('ui.clipBrowser.deleteConfirmTitle'))}${name ? ` · ${escapeHtml(name)}` : ''}</h2>
                 <button id="closeDeleteModal" class="modal-close">&times;</button>
             </div>
             <div class="modal-body modal-body-padded">
@@ -400,16 +431,18 @@ function showDeleteConfirmModal(folderPath, collectionId, day = null) {
     modal.onclick = (e) => { if (e.target === modal) closeModal(); };
     
     // First confirmation - show second confirmation modal
-    document.getElementById('confirmDeleteBtn').onclick = () => {
+    document.getElementById('confirmDeleteBtn').onclick = async () => {
+        const access = await deleteAccess();
+        if (!modal.isConnected) return;
         closeModal();
-        showFinalDeleteConfirmModal(folderPath, collectionId, day);
+        if (access && active()) showFinalDeleteConfirmModal(target);
     };
 }
 
 /**
  * Show final delete confirmation modal (Step 2 - "Are you sure?")
  */
-function showFinalDeleteConfirmModal(folderPath, collectionId, day = null) {
+function showFinalDeleteConfirmModal({ folderPath, collectionId, day, name, active: stillHere }) {
     const modal = document.createElement('div');
     modal.id = 'deleteConfirmModal';
     modal.className = 'modal';
@@ -417,7 +450,7 @@ function showFinalDeleteConfirmModal(folderPath, collectionId, day = null) {
         <div class="modal-content delete-confirm-modal">
             <div class="modal-header">
                 <span class="material-symbols-outlined mi-lg">error</span>
-                <h2>${escapeHtml(t('ui.clipBrowser.deleteFinalConfirmTitle'))}</h2>
+                <h2>${escapeHtml(t('ui.clipBrowser.deleteFinalConfirmTitle'))}${name ? ` · ${escapeHtml(name)}` : ''}</h2>
                 <button id="closeDeleteModal" class="modal-close">&times;</button>
             </div>
             <div class="modal-body modal-body-padded">
@@ -447,7 +480,9 @@ function showFinalDeleteConfirmModal(folderPath, collectionId, day = null) {
     
     document.getElementById('confirmDeleteBtn').onclick = async () => {
         const confirmBtn = document.getElementById('confirmDeleteBtn');
+        if (confirmBtn.disabled) return;
         confirmBtn.disabled = true;
+        if (!await deleteAccess() || !modal.isConnected || !stillHere()) return closeModal();
         confirmBtn.innerHTML = `
             <svg class="spinner" viewBox="0 0 24 24" width="14" height="14" style="margin-right: 6px;">
                 <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" fill="none" stroke-dasharray="31.4 31.4" stroke-linecap="round"/>

@@ -17,6 +17,18 @@ const DAY_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 pub const KEEP_UNSEEN_DAYS: i64 = 30;
 pub const MAX_ENTRIES: usize = 250_000;
 pub const FLUSH_DELAY_MS: u64 = 5_000;
+/// The longest a change waits for its write, and the sizes between which the wait grows to it
+pub const FLUSH_DELAY_MAX_MS: u64 = 10 * 60_000;
+const SMALL_INDEX: u64 = 2_000;
+const BIG_INDEX: u64 = 20_000;
+
+/// How long a change waits for its write. Every write is the whole file, so a big index is
+/// written less often: after nearly every converted clip it was hundreds of GB over a long
+/// conversion. What a crash loses is only read from the clips again.
+fn flush_delay(base: u64, entries: usize) -> u64 {
+    let over = (entries as u64).clamp(SMALL_INDEX, BIG_INDEX) - SMALL_INDEX;
+    base + FLUSH_DELAY_MAX_MS.saturating_sub(base) * over / (BIG_INDEX - SMALL_INDEX)
+}
 
 fn is_codec(c: &str) -> bool {
     c == "h265" || c == "av1"
@@ -179,7 +191,8 @@ impl ConvertedIndex {
         true
     }
 
-    /// batched: a run that records thousands of clips writes every few seconds
+    /// batched: a run that records thousands of clips writes every few seconds, a big index
+    /// every few minutes (flush and close do not wait for it)
     fn schedule(self: &Arc<Self>) {
         let delay = {
             let mut s = self.lock();
@@ -187,7 +200,7 @@ impl ConvertedIndex {
                 return;
             }
             s.scheduled = true;
-            self.o.flush_delay_ms.max(s.last_write_ms * 10)
+            flush_delay(self.o.flush_delay_ms, s.entries.len()).max(s.last_write_ms * 10)
         };
         let me = Arc::downgrade(self);
         std::thread::spawn(move || {
@@ -374,6 +387,36 @@ mod tests {
         assert_eq!(re.load(), 3);
         let got: Vec<Option<String>> = (0..5).map(|n| re.has(&clip(&format!("{n}.mp4"), json!({})))).collect();
         assert_eq!(got, vec![None, None, Some("h265".into()), Some("h265".into()), Some("h265".into())]);
+    }
+
+    #[test]
+    fn a_big_index_is_written_seldom_and_whole_when_it_closes() {
+        assert_eq!(flush_delay(FLUSH_DELAY_MS, 0), FLUSH_DELAY_MS);
+        assert_eq!(flush_delay(FLUSH_DELAY_MS, 2_000), FLUSH_DELAY_MS);
+        let half = flush_delay(FLUSH_DELAY_MS, 11_000);
+        assert!(half > 4 * 60_000 && half < 6 * 60_000, "{half}");
+        assert_eq!((flush_delay(FLUSH_DELAY_MS, 20_000), flush_delay(FLUSH_DELAY_MS, 100_000)), (FLUSH_DELAY_MAX_MS, FLUSH_DELAY_MAX_MS));
+        let d = crate::converter::testutil::tempdir().unwrap();
+        let file = d.path().join("i.json");
+        {
+            let seen = (Options::new(file.clone()).now)() / DAY;
+            let entries: Map<String, Value> = (0..20_000).map(|n| (format!("/footage/TeslaCam/{n}.mp4"), json!([1, 2, null, "h265", seen.floor() as i64]))).collect();
+            std::fs::write(&file, json!({ "v": VERSION, "entries": entries }).to_string()).unwrap();
+        }
+        let index = idx(&file, None, 10, MAX_ENTRIES);
+        assert_eq!(index.load(), 20_000);
+        for n in 0..10 {
+            index.add(&clip(&format!("{n}.mp4"), json!({})), "h265");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(index.writes(), 0, "not after every clip");
+        assert!(index.flush());
+        assert_eq!(index.writes(), 1, "a flush asked for does not wait");
+        index.add(&clip("last.mp4", json!({})), "h265");
+        index.close();
+        assert_eq!(index.writes(), 2);
+        let re = idx(&file, None, 60_000, MAX_ENTRIES);
+        assert_eq!(re.load(), 20_011);
     }
 
     #[test]

@@ -14,7 +14,7 @@ const localRequire = createRequire(file);
 const routes = localRequire('../../lean/tests/fixtures/contract/routes.json').routes;
 
 test('frozen: built-in pack sizes follow assets while metadata and uploaded sizes stay exact', () => {
-  const { machine } = localRequire('./frozen');
+  const { machine, accepted } = localRequire('./frozen');
   const route = 'GET /api/ui-packs';
   const before = {body:{packs:[{id:'sentry',builtin:true,bytes:634132,files:39},{id:'uploaded',builtin:false,bytes:1200,files:2}]}};
   const after = structuredClone(before);
@@ -30,6 +30,10 @@ test('frozen: built-in pack sizes follow assets while metadata and uploaded size
   assert.notDeepEqual(machine(before,route),machine(metadata,route));
   const uploaded=structuredClone(after);uploaded.body.packs[1].bytes++;
   assert.notDeepEqual(machine(before,route),machine(uploaded,route));
+  // The final acceptance filter must not undo the comparison above.
+  const diff = { path: 'body.packs[1].bytes', golden: 1200, actual: 1201 };
+  assert.equal(accepted(route, route, diff, { normalized: true }), false);
+  for (const actual of [0, -1, undefined, '1201']) assert.equal(accepted(route, route, { ...diff, actual }), false);
   assert.notDeepEqual(machine(before,'GET /api/vehicles'),machine(after,'GET /api/vehicles'));
 });
 

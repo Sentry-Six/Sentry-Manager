@@ -82,9 +82,13 @@ a malicious video on a share cannot become root or read the certificate
 authority's key.
 
 **Restoring a database snapshot** never signs a device in again: one signed
-out since the snapshot was made (a lost phone) stays signed out. Accounts and
-passwords are those of the snapshot's day, so change a password again that you
-changed since.
+out since the snapshot was made (a lost phone) stays signed out. Two-step
+sign-in and its recovery codes, the security rules and the bans stay as they
+were just before the restore, and a helper server removed since stays removed.
+Accounts, their roles and passwords are those of the snapshot's day: change a
+password again that you changed since, and check who is an admin. When the
+database it replaces cannot be read, all of this is as in the snapshot, and the
+log names what to check.
 
 **An audit trail.** Sign-ins, password confirmations, vehicle changes,
 certificate names, permanent deletions, Clear jobs and clearing the logs
@@ -184,6 +188,8 @@ address per request:
   neither is left out, with a warning in the log and in Settings > Health;
   when none is left, no proxy is trusted. Until it is corrected, visitors who come
   through a local proxy that is not listed do not count as the home network.
+  While it is not set at all, Settings > Health warns that any device on the
+  local network could pose as the proxy.
 
 **The home network** is loopback, the private ranges `10.0.0.0/8`,
 `172.16.0.0/12` and `192.168.0.0/16`, link-local `169.254.0.0/16` and
@@ -211,8 +217,21 @@ kept in the database (at most 2,000) and survive restarts.
 **Addresses on the home network are never banned** while *Never ban
 addresses on the home network* is ticked (the default), so you cannot lock
 yourself out at home. The slow-down after a few wrong passwords (it doubles
-from 30 s up to 15 minutes, per address and per account from that address)
-stays in front of the bans.
+from 30 s up to 15 minutes, per address and per account from that address,
+an IPv6 address by its /64 here too) stays in front of the bans.
+
+**Authenticator and recovery codes have separate limits.** For each kind of
+code, the wait starts after 5 wrong tries from one address for the same
+account, or 10 across all addresses. It starts at 30 seconds and doubles up
+to 15 minutes. During a wait for authenticator codes you can still use a
+recovery code on the same device. Address bans still apply. After 10 wrong
+authenticator codes an alert warns you that someone knew the password.
+Change it if that was not you.
+
+Requests without a session (sign-in, codes, setup) may send at most 16 KB,
+within 15 s, 32 at once from one address. When more than half of the web
+port's connections are taken, one address gets 64 of them at most; a trusted
+proxy is not limited.
 
 Settings → Security lists the banned addresses with when, why and until
 when, and **Unban** lets one in again. Every ban and unban is an `[audit]`
@@ -245,7 +264,8 @@ Both off by default:
   refused with a message saying so. What any account may do (exports,
   starred moments, your own password and two-step sign-in, signing out
   devices) still works. Turning the rule off again also needs the home
-  network.
+  network. One account can have 10 exports waiting or being made, all accounts
+  together 30, and exports always leave some room on the server's disk.
 - **Settings and the other admin pages only from the home network.**
   Stricter: from outside, admin accounts are watch-only (footage, the
   Viewer, maps, exports, starred moments), as if they were a watch-only
@@ -253,6 +273,11 @@ Both off by default:
 
 Changing any of these rules needs your password again, and is an `[audit]`
 line with what changed.
+
+### What watch-only accounts can open
+
+In the vehicles' folders, watch-only accounts can list and open only videos
+and Tesla's event files. Anything else kept there is for admins only.
 
 ## Let's Encrypt certificates (built in)
 
@@ -324,7 +349,9 @@ With the Cloudflare proxy (orange cloud) in front:
   `https://` and the check is answered there as well.
 - **Or skip Let's Encrypt:** create a Cloudflare **Origin Certificate**
   (SSL/TLS → Origin Server), save it and its key in a folder you mount, and
-  set `TLS_CERT_FILE` and `TLS_KEY_FILE` instead of `TLS_ACME_DOMAIN`, with
+  set `TLS_CERT_FILE` and `TLS_KEY_FILE` instead of `TLS_ACME_DOMAIN` (a
+  folder of its own, mounted read-only, not one in `/data`: the web app can
+  change what is in there), with
   Full (strict). Only Cloudflare trusts that certificate, so the server is
   then reachable only through Cloudflare.
 - Cloudflare only proxies certain ports (here 80 and 443), so the device
@@ -343,15 +370,24 @@ convert or change settings, and cannot read the logs, snapshots or support
 bundle. There is always at least one admin. Adding, changing or removing an
 account asks for your password again.
 
+Someone who forgot their password or lost the phone: remove their account,
+then add it again with the same name, a new password and the same role. Only
+its Viewer dashboards and which alerts it has read are lost.
+
+Your own password is changed in **Settings → Account**.
+
 ## Two-step sign-in
 
 Turned on per account on the Account page: an authenticator app on your phone
 (Google Authenticator, Microsoft Authenticator, 1Password, Bitwarden, Aegis…)
-gets a setup key (typed in, or opened in the app with the link on a phone),
+gets a setup key (scanned as a QR code, typed in, or opened in the app with
+the link on a phone),
 and from then on signing in asks for its 6-digit code after the password, on
 a page every interface uses. Each code works once. Ten one-time recovery
 codes are shown when it is turned on: keep them, for when the phone is lost.
-Nothing is sent anywhere: the app makes the codes itself from the key.
+To sign in with one, press **Use a recovery code instead** on the code page.
+Nothing is sent anywhere: the app makes the codes itself from the key, and the
+page draws the QR code itself.
 
 ## Signed-in devices
 
@@ -403,8 +439,9 @@ For your own monitoring (Prometheus, Grafana, Home Assistant): Health →
 *Metrics* turns on `/metrics` on the same address and port (no new port is
 opened) and makes a token, shown once. Without the token it answers 401; while
 off, 404. It gives numbers only (free space, footage size, shares up or down,
-the Recycle Bin, conversions, open alerts), no paths or names. *Turn off*
-ends it and the token.
+the Recycle Bin, conversions, open alerts) and no paths. Each vehicle is
+labelled with its id, which is made from the name it was first given and stays
+the same when you rename it. *Turn off* ends it and the token.
 
 ## Which alerts you get
 

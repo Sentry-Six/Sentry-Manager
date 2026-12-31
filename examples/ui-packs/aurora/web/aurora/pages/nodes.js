@@ -75,6 +75,8 @@ export default {
       try { d = await load(); } catch (err) {
         if (dead) return;
         body.innerHTML = `<div class="note bad"><p>${esc(err.message)}</p><button class="btn sm" type="button" data-nodes-retry>Try again</button></div>`;
+        clearTimeout(timer);
+        timer = setTimeout(follow, 6000); // (asked again: the server may only be restarting)
         return;
       }
       if (dead) return;

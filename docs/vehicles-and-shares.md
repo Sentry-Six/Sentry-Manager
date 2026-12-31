@@ -9,6 +9,9 @@ Each vehicle has one footage source:
 - a **folder** you mount into the container yourself, below `/footage` (for
   example `- /volume1/TeslaCam:/footage/car`).
 
+Keep only footage in a vehicle's folder. Watch-only accounts see just the
+videos and Tesla's event files there, but admins can open anything in it.
+
 Two vehicles can't use the same folder or share, or one inside the other: each
 would count the other's footage and clean it up by its own policy. If two of
 yours already do (older versions let you add a share twice), what is protected

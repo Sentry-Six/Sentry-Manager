@@ -514,7 +514,7 @@ impl Ops {
         let results = self.health.last().unwrap_or_else(|| self.run_health());
         let system = ctx.system_summary(true);
         let pretty = |v: &Value| super::js_pretty(v);
-        let logs = lines.iter().map(|l| format!("{} {:<5} [{}] {}", super::js::iso(l.at), l.level.name().to_uppercase(), l.scope, l.message)).collect::<Vec<_>>().join("\n");
+        let logs = lines.iter().map(bundle_line).collect::<Vec<_>>().join("\n");
         let files: Vec<(&str, Vec<u8>)> = vec![
             ("README.txt", b"Sentry Manager support bundle.\nsystem.json: version, GPUs, converter, shares (no paths or names).\nhealth.json: Settings > Health checks.\nlogs.txt: the last 7 days of logs.\nbroken-clips.txt: every clip the footage check found that will not play.\nPasswords are masked in logs; footage paths, share names, vehicle names, IP addresses and e-mail addresses are replaced with <placeholders>.\n".to_vec()),
             ("system.json", scrub(&pretty(&system)).into_bytes()),
@@ -543,11 +543,18 @@ pub(super) fn bundle_clip(rel: &str) -> String {
     out.join("/")
 }
 
+/// A log line for the support bundle, before its names are replaced (one of them could be a word
+/// of the line about a failed sign-in).
+fn bundle_line(l: &super::ctx::LogLine) -> String {
+    format!("{} {:<5} [{}] {}", super::js::iso(l.at), l.level.name().to_uppercase(), l.scope, super::reports::scrub::typed_names(&l.message))
+}
+
 /// (text, placeholder, whole words only)
 type Swap = (String, String, bool);
 
 /// The shares, share users, folders and vehicle names the log lines themselves give: those of a
-/// vehicle changed or removed since, or of a share only tested, are in no list any more.
+/// vehicle changed or removed since, or of a share only tested, are in no list any more. The same
+/// from the titles of jobs, and for paired nodes.
 fn former_names<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Swap> {
     use super::stats::util::re;
     let mut out: Vec<Swap> = Vec::new();
@@ -581,6 +588,21 @@ fn former_names<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Swap> {
                 add("folder", re!(r"(?:^|changed: |added, |untouched\), )folder (/.+?)(?:, new password: |: |$)").group(part, 1), false);
             }
         }
+        // jobs' titles: a scan and an export
+        if line.starts_with("Refresh inventory of ") {
+            add("vehicle", re!(r"^Refresh inventory of (.+)$").group(line, 1), true);
+        }
+        if line.starts_with("Export ") {
+            add("vehicle", re!(r"^Export (.+?): [0-9]{4}-[0-9]{2}-[0-9]{2}").group(line, 1), true);
+        }
+        if line.starts_with("Node ") {
+            if let Some(c) = re!(r#"^Node "(.+?)" (?:paired at|removed: |renamed "(.+)": )"#).caps(line) {
+                add("node", c[1].clone(), true);
+                add("node", c[2].clone(), true);
+            } else {
+                add("node", re!(r"^Node ([^:]+): ").group(line, 1).filter(|n| !n.contains(" address changed from ") && !n.ends_with(" trusted") && !n.ends_with(" converts first for") && !n.ends_with(" clips at once")), true);
+            }
+        }
         // the other lines that name a vehicle: one renamed or removed may be in these alone
         if line.contains(" recording") {
             add("vehicle", re!(r"^(.+?): [0-9]+ recording(?:s, |\(s\) )").group(line, 1), true);
@@ -611,6 +633,11 @@ fn former_names<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Swap> {
         }
     }
     out
+}
+
+/// The same as texts alone, for an anonymous report.
+pub(super) fn former_texts<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    former_names(lines).into_iter().map(|s| s.0).collect()
 }
 
 /// The support bundle's first pass: each footage path, share, user and vehicle
@@ -915,6 +942,29 @@ mod tests {
         }
         for kept in ["Mounting <former-share-1> at /mnt/x (SMB 3.1.1, encrypted, user <former-share-user-2>)", "SMB connection test of <former-share-", "https://github.com/a/b and /data//cache/x", "/TeslaCam and <share>"] {
             assert!(out.contains(kept), "{kept}: {out}");
+        }
+    }
+
+    #[test]
+    fn the_support_bundle_hides_what_was_typed_at_a_failed_sign_in() {
+        let line = |m: &str| crate::ops::ctx::LogLine { at: 0, level: Level::Warn, scope: "audit".into(), message: m.into() };
+        // (a vehicle named as a word of the line changes nothing)
+        let swap = bundle_swaps(vec![("Sign".into(), "<vehicle-1>".into(), true)]);
+        let out = bundle_patterns(&swap(&[line("Sign-in failed for \"hunt\"er2\" from 10.0.0.2"), line("Signed in: bob from 10.0.0.2")].iter().map(bundle_line).collect::<Vec<_>>().join("\n")));
+        assert!(!out.contains("hunt") && !out.contains("er2"), "{out}");
+        assert!(out.contains("-in failed for \"[removed]\" from <ip>") && out.contains("Signed in: bob from <ip>"), "{out}");
+    }
+
+    #[test]
+    fn former_names_of_nodes_and_in_the_titles_of_jobs() {
+        let of = |l: &str| former_texts(std::iter::once(l));
+        assert_eq!(of("Refresh inventory of Kevins Tesla"), ["Kevins Tesla"]);
+        assert_eq!(of("Export Kevins Tesla: 2026-11-01 10:00 to 10:05"), ["Kevins Tesla"]);
+        assert_eq!(of("Node Attic-PC: it did not answer"), ["Attic-PC"]);
+        assert_eq!(of("Node \"Attic-PC\" renamed \"Garage\": me from 10.0.0.2"), ["Attic-PC", "Garage"]);
+        assert_eq!(of("Node \"Attic-PC\" removed: me from 10.0.0.2"), ["Attic-PC"]);
+        for none in ["Node n1 address changed from a:1 to b:1: me from 10.0.0.2", "Node n1 set to 2 clips at once: me from 10.0.0.2", "Export 12: the GPU encoder (x) failed (y)"] {
+            assert!(of(none).is_empty(), "{none}: {:?}", of(none));
         }
     }
 

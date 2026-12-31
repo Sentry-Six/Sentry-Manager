@@ -396,6 +396,26 @@ footer {
   padding: 14px;
   margin: 10px;
 }
+/* one with a button (Undo): the button keeps its size, under the words when they need the room */
+.toast:has(> button) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.toast > button {
+  flex: none;
+  min-height: 40px;
+}
+.note-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.note-actions:empty {
+  display: none;
+}
 #toasts {
   position: fixed;
   bottom: 90px;
@@ -1639,6 +1659,7 @@ pre {
   overflow-wrap: anywhere;
 }
 #sentry-critical-update,
+#sentry-app-updated,
 #sentry-health-bar {
   font-family: Inter, system-ui, sans-serif !important;
   border-bottom: 1px solid var(--border) !important;
@@ -1694,6 +1715,7 @@ pre {
 .no-glass .nd-tile,
 .no-glass .sul-car,
 .no-glass #sentry-critical-update,
+.no-glass #sentry-app-updated,
 .no-glass #sentry-health-bar {
   backdrop-filter: none !important;
 }

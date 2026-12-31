@@ -29,6 +29,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const RECENT_MS: f64 = 2.0 * 3600.0 * 1000.0;
 const STAT_BATCH: usize = 64;
 
+/// One version of a clip, passed between the converter and the cache callbacks.
+/// A different file can have exactly the same length and modification time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClipIdentity {
+    pub size: u64,
+    dev: u64,
+    ino: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl ClipIdentity {
+    pub fn of(m: &std::fs::Metadata) -> Self {
+        Self { size: m.len(), dev: m.dev(), ino: m.ino(), modified: (m.mtime(), m.mtime_nsec()), changed: (m.ctime(), m.ctime_nsec()) }
+    }
+
+    pub fn at(&self, path: &Path) -> Option<std::fs::Metadata> {
+        std::fs::symlink_metadata(path).ok().filter(|m| m.is_file() && Self::of(m) == *self)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FileEntry {
     pub identity: Option<Arc<super::bin_journal::Proof>>,

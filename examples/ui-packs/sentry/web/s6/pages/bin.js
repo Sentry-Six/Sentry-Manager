@@ -1,4 +1,4 @@
-import { describeRows, deleteVerification, restoreItem, restoreResult } from '/web/binResults.js';
+import { describeRows, deleteVerification, emptyResult, restoreItem, restoreResult } from '/web/binResults.js';
 import { ownedRender, scope } from '../core.js';
 import { esc, act, sheet, api as send, toast as say } from '../core.js';
 import { binNote, expiresIn } from '../bin.js';
@@ -6,7 +6,6 @@ import { binView } from '../binView.js';
 import { createSelection, longPress } from '../selection.js';
 import { plural, dayLabel, timeLabel, dayKey, size } from '../format.js';
 import { icon } from '../icons.js';
-import { KEPT_SAFE } from '/web/cleanupNotes.js';
 import { filesElsewhere, offTheList } from '/web/footageDays.js';
 async function renderPage(el, ctx) {
   const { api, confirmDialog, toast } = ctx.scope;
@@ -34,8 +33,13 @@ async function renderPage(el, ctx) {
     stale = false;
   async function load() {
     const mine = ++asked;
+    // Brief rows omit the paths needed to explain a hold. Keep both reads in the same vehicle scope.
+    const brief = '/api/bin?brief=1&vehicle=' + encodeURIComponent(v.id);
+    const list = api(brief).then(out => out.items?.some(i => i.held && !i.files)
+      ? api(brief.replace('brief=1', 'brief=0'))
+      : out);
     const [b, p] = await Promise.all([
-      api('/api/bin?vehicle=' + encodeURIComponent(v.id)),
+      list,
       api('/api/vehicles/' + encodeURIComponent(v.id) + '/policy'),
     ]);
     if (!valid() || mine !== asked) return;
@@ -62,20 +66,24 @@ async function renderPage(el, ctx) {
   };
   // Empty is one request the server finishes by itself, also when this page is left
   async function empty() {
-    if (!admin || busy || !valid()) return;
+    if (!admin || busy || !valid() || !items.length) return;
     cancel();
     const total = items.reduce((n, i) => n + i.bytes, 0);
+    // (only what the question names: an item that arrives later stays)
+    const ids = items.map((i) => i.id);
+    const hidden = reason ? items.filter(i => i.reason !== reason).length : 0;
     const question = scope(() => [current()?.id], { signal: ctx.scope.signal, alive: valid });
     pending = question;
     const yes = await confirmDialog({
       signal: question.signal,
       title: 'Empty the Recycle Bin?',
-      body: `<p>${plural(items.length, 'item')} (${size(total)}) will be permanently deleted. This cannot be undone.</p>`,
+      body: `<p>${plural(items.length, 'item')} (${size(total)}) for ${esc(v.name)} will be permanently deleted. This cannot be undone.</p>${hidden ? `<p>Your filter hides ${hidden.toLocaleString()} of these items. Empty deletes them too.</p>` : ''}`,
       ok: 'Empty Recycle Bin',
       danger: true,
     });
+    const confirmed = yes && question.alive();
     question.abort();
-    if (!yes || !valid()) {
+    if (!confirmed) {
       if (stale) refresh();
       return;
     }
@@ -89,8 +97,8 @@ async function renderPage(el, ctx) {
     outcome = 'Deleting… The server finishes this by itself, also when you leave this page.';
     draw();
     try {
-      const out = await send('/api/bin/empty', { body: { confirm: true, vehicle: v.id } });
-      outcome = `Deleted ${plural(out.deleted, 'item')} (${size(out.bytes)})${out.failed ? `; ${Number(out.failed).toLocaleString()} could not be deleted` : ''}.`;
+      const out = await send('/api/bin/empty', { body: { confirm: true, vehicle: v.id, ids } });
+      outcome = emptyResult(out, size);
       say(outcome, out.failed > 0);
     } catch (e) {
       outcome = '';
@@ -106,7 +114,10 @@ async function renderPage(el, ctx) {
     }
   }
   async function run(ids, action) {
-    if (!admin || busy || !valid()) return;
+    if (!admin || busy || !valid() || !ids.length) return;
+    const chosen = new Set(ids);
+    const rows = items.filter((i) => chosen.has(i.id));
+    if (rows.length !== ids.length) return;
     cancel();
     const controller = scope(() => [current()?.id, reason, selection.generation()], {
       signal: ctx.scope.signal,
@@ -119,7 +130,7 @@ async function renderPage(el, ctx) {
       !(await confirmDialog({
         signal: controller.signal,
         title: 'Delete forever?',
-        body: `<p>${plural(ids.length, 'item')} will be permanently deleted. This cannot be undone.</p>`,
+        body: `<p>${plural(ids.length, 'item')} (${size(rows.reduce((n, i) => n + i.bytes, 0))}) will be permanently deleted. This cannot be undone.</p>`,
         ok: 'Delete forever',
         danger: true,
       }))
@@ -134,7 +145,6 @@ async function renderPage(el, ctx) {
     progress = { action, total: ids.length, at: 0 };
     draw();
     let completed = 0;
-    let safe = '';
     const failures = [];
     const restores = [];
     const deletes = [];
@@ -149,17 +159,17 @@ async function renderPage(el, ctx) {
             ? await restoreItem(api, id, { single: ids.length === 1, signal: controller.signal })
             : await api('/api/bin/' + encodeURIComponent(id) + '/delete', { body: { confirm: true }, signal: controller.signal });
           if (!active()) break;
-          if (action === 'restore' && result.protected) safe = KEPT_SAFE;
           if (action === 'restore') restores.push(result);
           else deletes.push(result);
-          if (!result.remaining && !result.conflicts && !result.failed && !result.missing) {
+          if (!result.remaining && !result.conflicts && !result.failed && !result.missing && !result.accessErrors && !result.error) {
             completed++;
             items = items.filter((item) => item.id !== id);
           }
         } catch (e) {
           if (!active()) break;
           failures.push(e.message);
-          if (action === 'delete' && filesElsewhere(e)) elsewhere.push(items.find((i) => i.id === id));
+          if (action === 'restore') continue;
+          if (filesElsewhere(e)) elsewhere.push(items.find((i) => i.id === id));
           break;
         }
       }
@@ -169,17 +179,22 @@ async function renderPage(el, ctx) {
       if (valid()) {
         selection.clear();
         draw(); // Retain successful removals even if the subsequent GET fails.
+        let refreshError = '';
         try {
           await load();
         } catch (e) {
-          if (valid()) failures.push('Could not refresh: ' + e.message);
+          refreshError = ' Could not refresh: ' + e.message;
         }
         if (valid()) {
           busy = false;
-          outcome = action === 'restore' ? restoreResult(restores).text : `Deleted ${completed} of ${ids.length} items.` + deleteVerification(deletes);
-          if (failures.length) outcome += ' Stopped: ' + failures.join('. ');
+          const restored = action === 'restore' ? restoreResult(restores) : null;
+          outcome = restored ? restored.text : `Deleted ${completed} of ${ids.length} items.` + deleteVerification(deletes);
+          const failed = restores.length + failures.length - (restored ? completed : 0);
+          if (restored && failed) outcome += ` ${plural(failed, 'item')} failed.`;
+          if (failures.length) outcome += (restored ? ' ' : ' Stopped: ') + [...new Set(failures)].join('. ');
+          outcome += refreshError;
           draw();
-          toast(outcome, failures.length > 0 || restores.some(r => r.remaining));
+          toast(outcome, failed > 0 || !!refreshError || !!restored?.bad);
           if (elsewhere[0] && ids.length === 1) {
             try {
               if (await offTheList(elsewhere[0].id, esc(elsewhere[0].label), api, confirmDialog)) {
@@ -219,7 +234,7 @@ async function renderPage(el, ctx) {
     // nothing left to select: leave selection mode with the last item
     if (!items.length && selecting) { selecting = false; selection.clear(); }
     const view = binView({ count: items.length, visible: visible.length, reason, busy: !!progress });
-    el.innerHTML = `${view.toolbar ? `<div class="toolbar"><span class="grow"></span>${selecting ? `<button data-all>Select all</button><b>${selection.count().toLocaleString()} selected</b>` : ''}${admin && items.length ? `<button data-select>${selecting ? 'Done' : 'Select'}</button>` : ''}</div>` : ''}${view.summary ? `<section class="card"><div class="number">${plural(items.length, 'item')} · ${size(total)}</div><p>File sizes are shown before deletion. Available space is measured separately.</p>${admin ? `<div class="row"><button data-restore-all ${busy ? 'disabled' : ''}>Restore all</button><button class="danger" data-empty ${busy ? 'disabled' : ''}>Empty Recycle Bin</button></div>` : ''}${progress ? `<div role="status" aria-live="polite"><p>${progress.action === 'restore' ? 'Restoring' : 'Deleting'} ${progress.at.toLocaleString()} of ${progress.total.toLocaleString()}…</p><progress value="${progress.at - 1}" max="${progress.total.toLocaleString()}"></progress></div>` : outcome ? `<p role="status">${esc(outcome)}</p>` : ''}</section>` : `<div class="empty"><h2>The Recycle Bin is empty</h2>${outcome ? `<p role="status">${esc(outcome)}</p>` : `<p>Footage you remove lands here. You can restore it until it is deleted for good.</p><p>${esc(binNote(policy))}</p>`}</div>`}${view.filters ? `<div class="segments bin-segments">${[
+    el.innerHTML = `${view.toolbar ? `<div class="toolbar"><span class="grow"></span>${selecting ? `<button data-all>Select all</button><b>${selection.count().toLocaleString()} selected</b>` : ''}${admin && items.length ? `<button data-select>${selecting ? 'Done' : 'Select'}</button>` : ''}</div>` : ''}${view.summary ? `<section class="card"><div class="number">${plural(items.length, 'item')} · ${size(total)}</div><p>File sizes are shown before deletion. Available space is measured separately.</p>${admin ? `<div class="row"><button data-restore-all ${busy ? 'disabled' : ''}>Restore all</button><button class="danger" data-empty ${busy ? 'disabled' : ''}>Empty Recycle Bin</button></div>` : ''}${progress ? `<div role="status" aria-live="polite"><p>${progress.action === 'restore' ? 'Restoring' : 'Deleting'} ${progress.at.toLocaleString()} of ${progress.total.toLocaleString()}…</p><progress value="${progress.at - 1}" max="${progress.total}"></progress></div>` : outcome ? `<p role="status">${esc(outcome)}</p>` : ''}</section>` : `<div class="empty"><h2>The Recycle Bin is empty</h2>${outcome ? `<p role="status">${esc(outcome)}</p>` : `<p>Footage you remove lands here. You can restore it until it is deleted for good.</p><p>${esc(binNote(policy))}</p>`}</div>`}${view.filters ? `<div class="segments bin-segments">${[
       ['', 'All'],
       ['manual', 'Moved by you'],
       ['policy', 'Cleanup rules'],

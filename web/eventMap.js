@@ -9,6 +9,7 @@
 //   });
 
 import { createViewerMap } from '/web/viewerMap.js';
+import { reasonText } from '/web/eventWords.js';
 
 const STYLE = `
 .sentry-em.em-ro [data-rename],.sentry-em.em-ro [data-remove]{display:none}
@@ -33,12 +34,6 @@ const STYLE = `
 `;
 const COLOR = { Sentry: '#ff5d5d', Saved: '#3ddc84' };
 const esc = (t) => String(t ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const REASON = {
-  sentry_aware_object_detection: 'Something moved near the car', sentry_aware_accel: 'The car was bumped or moved',
-  sentry_locked_handle_pulls: 'A door handle was pulled', user_interaction_dashcam_icon_tapped: 'Saved from the screen',
-  user_interaction_honk: 'Saved with the horn', user_interaction_dashcam_launcher_action_tapped: 'Saved from the screen'
-};
-const reasonText = (r) => (r ? REASON[r] || String(r).replace(/_/g, ' ') : '');
 const H = { 'Content-Type': 'application/json', 'X-Requested-With': 'sentry-six-manager' };
 
 export function createEventMapPage(el, { vehicleId, vehicleName = '', openEvent = () => {}, dark = true } = {}) {

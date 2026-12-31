@@ -1089,7 +1089,7 @@ mod channel_tests {
         h.previews.progress = Arc::new(move |e| { if let Some(b) = weak.upgrade() { b.preview_progress(e); } });
         bridge.mount_previews(Arc::new(h.previews.clone()));
         let stream = Arc::new(Mutex::new(String::new())); let sink = stream.clone();
-        let alive = bridge.attach_events("preview-test", Box::new(move |text| { sink.lock().unwrap().push_str(text); true }));
+        let alive = bridge.attach_events("preview-test", Box::new(move |text| { sink.lock().unwrap().push_str(text); true }), Box::new(|| true));
         assert_eq!(bridge.invoke("subscribeProgress", None, Some("preview-test"))["ok"], true);
         let answer = bridge.invoke("previewStart", Some(json!({"vehicleId":"car", "levels":["med"]})), None);
         assert_eq!(answer["ok"], true); let id = answer["value"].clone();

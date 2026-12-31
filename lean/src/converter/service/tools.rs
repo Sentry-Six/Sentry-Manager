@@ -362,7 +362,7 @@ impl Tools for RealTools {
     fn verify(&self, r: &VerifyRequest) -> Verdict {
         let codec = match codec_of(r.codec) {
             Ok(c) => c,
-            Err(_) => return Verdict { ok: false, reason: Some("verification-failed"), retryable: false, source_bytes: None, output_bytes: None, details: Value::Null, publication_artifact: None },
+            Err(_) => return Verdict { ok: false, reason: Some("verification-failed"), retryable: false, source_bytes: None, output_bytes: None, details: Value::Null, publication_artifact: None, same_seconds: false, same_frame_times: false },
         };
         let fallback = r.on_decode_accel_fallback.clone().map(|f| move || f());
         verifier::verify_candidate(&VerifyOptions {

@@ -43,7 +43,9 @@ Nothing is written on a share without a `.sentryusb/` folder at its root.
      for the vehicle of `abs`.
    - `busy_paths()`: the converter's processing items
      (`sourceRoot/relativePath` of items in state `processing` of active jobs).
-   - `idle()`: `!(converter running || benchmark)`.
+   - `idle()`: no conversion runs. While one does, only fresh arrivals (the last
+     48 hours) are read, at `rate_busy`; the others wait.
+   - `benchmarking()`: a speed test runs: nothing is read.
    - `older_of` / `set_older` / `forget_setting`: the `sentry-usb-record`
      setting (`(db.get('sentry-usb-record', {}) || {})[vid]?.older !== false`).
    - `day_in`: the default uses chrono-tz (as Intl's en-CA format).

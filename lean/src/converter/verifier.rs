@@ -71,6 +71,12 @@ pub struct Verdict {
     pub output_bytes: Option<u64>,
     pub details: Value,
     pub publication_artifact: Option<Artifact>,
+    /// every frame and telemetry record is in the same second of the converted clip as of the
+    /// original (same_seconds). Not in to_json: false only says that it was not proven
+    pub same_seconds: bool,
+    /// same_seconds, and every frame shown within a millisecond of its time in the original
+    /// (same_frame_times): what was lined up with the original's frames holds as it is
+    pub same_frame_times: bool,
 }
 
 impl Verdict {
@@ -90,7 +96,7 @@ impl Verdict {
 }
 
 fn failure(reason: &'static str, s: Option<u64>, o: Option<u64>, details: Value) -> Verdict {
-    Verdict { ok: false, reason: Some(reason), retryable: reason == R::PROFILE_SIZE, source_bytes: s, output_bytes: o, details, publication_artifact: None }
+    Verdict { ok: false, reason: Some(reason), retryable: reason == R::PROFILE_SIZE, source_bytes: s, output_bytes: o, details, publication_artifact: None, same_seconds: false, same_frame_times: false }
 }
 
 /// The two runners and paths the verifier uses, and everything an
@@ -823,6 +829,40 @@ fn frame_timing_mismatch(src: &[(i64, i64)], out: &[(i64, i64)]) -> Option<Value
     None
 }
 
+/// Whether each frame of the original, with its telemetry, is shown in the same second of the
+/// converted clip, so what was read of the original a second at a time holds for it too (an encode
+/// may move a frame a little, to its frame rate's grid). No for a clip with frames left out or a
+/// lead-in, and for one whose telemetry is matched by time (map_to_output's ordinal rule).
+fn same_seconds(src: &SourceAuthority, out: &[(i64, i64)]) -> bool {
+    let ss = &src.timeline.samples;
+    let n = out.len();
+    // (a last frame that lasts no time is not encoded: its record goes to the frame before it)
+    let whole = ss.len() == n || (ss.len() == n + 1 && ss[n].duration_us == 0);
+    if src.lead_in_frames > 0 || src.undecodable_frames > 0 || n <= 10 || !whole {
+        return false;
+    }
+    let mut shown: Vec<i64> = out.iter().map(|x| x.0).collect();
+    shown.sort_unstable();
+    let second = |us: i64| us.div_euclid(1_000_000);
+    ss[0].pts_us == shown[0] && ss.iter().enumerate().all(|(i, s)| second(s.pts_us) == second(shown[i.min(n - 1)]))
+}
+
+/// The most a frame may be moved for what was lined up with it to hold (same_frame_times), in us
+const SAME_FRAME_US: i64 = 1_000;
+
+/// same_seconds, and each frame shown at its own time of the original to within a millisecond:
+/// a frame may move anywhere in its second for the first, which is too much for an offset kept to
+/// a part of a millisecond.
+fn same_frame_times(src: &SourceAuthority, out: &[(i64, i64)]) -> bool {
+    if !same_seconds(src, out) {
+        return false;
+    }
+    let mut shown: Vec<i64> = out.iter().map(|x| x.0).collect();
+    shown.sort_unstable();
+    // (a last frame that lasts no time is not shown, so it has no time to compare)
+    src.timeline.samples.iter().zip(&shown).all(|(s, o)| (s.pts_us - o).abs() <= SAME_FRAME_US)
+}
+
 /// shownTimingMismatch: the first frame, in the order shown, whose time
 /// differs from the original's by more than 1 us (rounding between time scales)
 fn shown_timing_mismatch(src: &[(i64, i64)], out: &[(i64, i64)]) -> Option<Value> {
@@ -994,7 +1034,7 @@ fn verify_integrity_only(o: &VerifyOptions, profile_id: &str, sb: u64, ob: u64, 
         d.insert("larger".into(), json!(true));
         d.insert("largerBytes".into(), json!(ob - sb));
     }
-    Verdict { ok: true, reason: None, retryable: false, source_bytes: s, output_bytes: b, details: Value::Object(d), publication_artifact: None }
+    Verdict { ok: true, reason: None, retryable: false, source_bytes: s, output_bytes: b, details: Value::Object(d), publication_artifact: None, same_seconds: false, same_frame_times: false }
 }
 
 struct Inspected {
@@ -1201,6 +1241,8 @@ fn verify_owned_snapshot(o: &VerifyOptions, profile_id: &str, sb: u64, ob: u64, 
         off = off_target_details(sb, ob, profile_id, target.unwrap(), tol);
     }
     let al: Vec<usize> = ins.samples.iter().map(|s| s.fingerprints.len()).collect();
+    let same_frame_times = same_frame_times(&src, &out.samples);
+    let same_seconds = same_seconds(&src, &out.samples);
     let mut d = Map::new();
     d.insert("codec".into(), json!(ev.codec));
     d.insert("tag".into(), json!(ev.tag));
@@ -1233,7 +1275,7 @@ fn verify_owned_snapshot(o: &VerifyOptions, profile_id: &str, sb: u64, ob: u64, 
         d.insert("larger".into(), json!(true));
         d.insert("largerBytes".into(), json!(ob - sb));
     }
-    Verdict { ok: true, reason: None, retryable: false, source_bytes: s, output_bytes: b, details: Value::Object(d), publication_artifact: None }
+    Verdict { ok: true, reason: None, retryable: false, source_bytes: s, output_bytes: b, details: Value::Object(d), publication_artifact: None, same_seconds, same_frame_times }
 }
 
 fn cleanup_failure(snap: &mut Snapshot, v: Verdict) -> Verdict {
@@ -1408,6 +1450,53 @@ mod tests {
     fn without(bytes: &[u8], left_out: &[usize]) -> Vec<(i64, i64)> {
         let all = read_timing(bytes, &left_out.iter().copied().collect()).unwrap().samples;
         all.into_iter().enumerate().filter(|(i, _)| !left_out.contains(i)).map(|(_, s)| s).collect()
+    }
+
+    #[test]
+    fn a_clip_keeps_its_seconds_only_when_every_frame_is_in_the_second_it_was() {
+        let mut a = authority(&job_clip()).unwrap();
+        let out = a.timing.samples.clone();
+        assert!(same_seconds(&a, &out));
+        let moved = |i: usize, by: i64| {
+            let mut o = out.clone();
+            o[i].0 += by;
+            o
+        };
+        assert!(same_seconds(&a, &moved(3, 1)), "moved within its second");
+        assert!(!same_seconds(&a, &moved(23, 2_000_000)), "in another second");
+        assert!(!same_seconds(&a, &moved(0, 1)), "not from the same start");
+        assert!(!same_seconds(&a, &out[..23]), "a frame missing");
+        assert!(!same_seconds(&a, &[]));
+        // the car's last frame can last no time: it is not encoded, its record is in the one before
+        a.timeline.samples[23].duration_us = 0;
+        a.timeline.samples[23].pts_us = out[22].0;
+        assert!(same_seconds(&a, &out[..23]));
+        a.timeline.samples[23].pts_us += 2_000_000;
+        assert!(!same_seconds(&a, &out[..23]), "it began a second of its own");
+        // frames left out
+        let a = authority(&super::super::testutil::with_zero_length(&job_clip(), &[10])).unwrap();
+        assert!(!same_seconds(&a, &a.expected));
+    }
+
+    #[test]
+    fn a_clip_keeps_its_frame_times_only_when_no_frame_moved_by_more_than_a_millisecond() {
+        let mut a = authority(&job_clip()).unwrap();
+        let out = a.timing.samples.clone();
+        let moved = |i: usize, by: i64| {
+            let mut o = out.clone();
+            o[i].0 += by;
+            o
+        };
+        assert!(same_frame_times(&a, &out));
+        assert!(same_frame_times(&a, &moved(3, 900)), "rounded to the encode's time scale");
+        let late = moved(3, 5_000);
+        assert!(same_seconds(&a, &late) && !same_frame_times(&a, &late), "within its second, but moved");
+        assert!(!same_frame_times(&a, &moved(3, -5_000)));
+        assert!(!same_frame_times(&a, &out[..23]) && !same_frame_times(&a, &[]));
+        // the car's last frame lasts no time: the ones shown are compared
+        a.timeline.samples[23].duration_us = 0;
+        a.timeline.samples[23].pts_us = out[22].0;
+        assert!(same_frame_times(&a, &out[..23]));
     }
 
     #[test]

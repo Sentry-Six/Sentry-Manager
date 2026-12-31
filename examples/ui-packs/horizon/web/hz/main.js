@@ -199,9 +199,19 @@ async function render() {
     const left = tune.offsetLeft - (track.clientWidth - tune.offsetWidth) / 2;
     track.scrollTo({ left: Math.max(0, left), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   }
+  let mod;
   try {
-    const mod = await import(`./pages/${route}.js`);
+    mod = await import(`./pages/${route}.js`);
+  } catch (err) {
     if (mine !== seq) return;
+    console.warn(err);
+    // (the browser keeps a module that failed to load as failed: only a reload fetches it again)
+    host.innerHTML = `<div class="blank hud"><p>This page could not load: ${h(err.message)}</p><button class="btn" type="button" data-reload>${ico('refresh')}Reload the page</button></div>`;
+    host.querySelector('[data-reload]').onclick = () => location.reload();
+    return;
+  }
+  if (mine !== seq) return;
+  try {
     const m = await mod.default.mount(host, { sub, params, go, status: (t) => { if (mine === seq) status(t); }, alive: () => mine === seq });
     if (mine !== seq) { m?.unmount?.(); return; }
     mounted = m || {};
@@ -235,9 +245,27 @@ let wait = 1000;
 // own, or the one below) catches up once on what was missed meanwhile
 let opened = false;
 const ALL_TOPICS = ['vehicles', 'inventory', 'notifications', 'bin', 'jobs'];
-async function onTopics(topics) {
+// Behind another tab a change is only noted: nobody sees the redraw, and a conversion sends one
+// for every clip. Shown again, the page catches up on all of them in one go. The alerts' count
+// stays live.
+const missed = new Set();
+async function heard(topics) {
   // every topic for the shared Viewer parts too (web/viewerExtras.js: "Car data in the Viewer")
   window.dispatchEvent(new CustomEvent('sentry:changed', { detail: { topics } }));
+  if (!document.hidden) {
+    await onTopics(topics);
+    return;
+  }
+  for (const t of topics) missed.add(t);
+  if (topics.includes('notifications')) await loadNotes().catch(() => {});
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !missed.size) return;
+  const topics = [...missed];
+  missed.clear(); // (before the redraw: what changes meanwhile is a change of its own)
+  onTopics(topics);
+});
+async function onTopics(topics) {
   if (topics.some((t) => ['vehicles', 'inventory', 'bin'].includes(t))) await loadCars().catch(() => {});
   if (topics.includes('notifications')) await loadNotes().catch(() => {});
   if (topics.includes('jobs')) refreshJobs();
@@ -250,7 +278,11 @@ function live() {
     dot.className = 'radio-live on';
     dot.title = 'Live updates: connected';
     wait = 1000;
-    if (opened) onTopics(ALL_TOPICS);
+    if (opened) {
+      heard(ALL_TOPICS);
+      // (the server may have been updated meanwhile: web/critical.js asks at once)
+      window.dispatchEvent(new Event('sentry-live-again'));
+    }
     opened = true;
   });
   es.addEventListener('error', () => {
@@ -265,7 +297,7 @@ function live() {
     let topics = [];
     try { ({ topics } = JSON.parse(e.data)); } catch { return; }
     if (topics.includes('interface')) { location.reload(); return; }
-    await onTopics(topics);
+    await heard(topics);
   });
 }
 

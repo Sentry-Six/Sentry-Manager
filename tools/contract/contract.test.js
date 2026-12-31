@@ -199,3 +199,29 @@ test('frozen: the host\'s own facts are kept as their type, nothing else', () =>
   assert.deepEqual(machine(limits(16869126144, 'a'), 'GET /api/settings/work-limits', false), machine(limits(16760344576, 'a'), 'GET /api/settings/work-limits', false));
   assert.notDeepEqual(machine(limits(16869126144, 'a'), 'GET /api/settings/work-limits', false), machine(limits(16869126144, 'b'), 'GET /api/settings/work-limits', false), 'what the memory decides still counts');
 });
+
+test('frozen: a quiet minute, and the topics that show now, are accepted as they are and no other way', () => {
+  const { accepted } = require('./frozen');
+  const { compareLive } = require('./live');
+  const R = 'GET /api/events';
+  const { answers } = JSON.parse(fs.readFileSync(path.join(REPO, 'lean', 'tests', 'fixtures', 'contract', 'live.json'), 'utf8'));
+  const frozen = answers.filter(([route]) => route === R);
+  /** The labels that still differ when the server answers `now` there. */
+  const left = (now) => {
+    const got = frozen.map(([route, label, value]) => [route, label, label in now ? now[label] : value]);
+    const { answers: differ } = compareLive(frozen, got).byRoute[R];
+    return differ.filter((a) => a.diffs.some((d) => !accepted(R, a.label, d))).map((a) => a.label.slice(R.length + 1));
+  };
+  const topics = (...list) => ({ status: 200, topics: list });
+  const now = { 'background (62 s)': [], 'notifications read': topics('notifications'), conversion: topics('jobs', 'notifications') };
+  assert.deepEqual(left(now), []);
+  // one that comes by itself again, an action that says nothing or more, and another action's
+  assert.deepEqual(left({ ...now, 'background (62 s)': ['bin'] }), ['background (62 s)']);
+  assert.deepEqual(left({ ...now, 'background (62 s)': ['notifications'] }), ['background (62 s)']);
+  assert.deepEqual(left({ ...now, conversion: topics('jobs', 'notifications', 'vehicles') }), ['conversion']);
+  assert.deepEqual(left({ ...now, 'notifications read': { status: 500, topics: ['notifications'] } }), ['notifications read']);
+  assert.deepEqual(left({ ...now, appearance: topics('vehicles') }), ['appearance']);
+  // (the others by their field alone)
+  assert.ok(accepted('GET /api/ui-packs', 'GET /api/ui-packs', { path: 'body.packs[2].bytes', golden: 1, actual: 2 }));
+  assert.ok(!accepted('GET /api/ui-packs', 'GET /api/ui-packs', { path: 'body.packs[2].files', golden: 1, actual: 2 }));
+});

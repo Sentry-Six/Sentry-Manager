@@ -8,8 +8,8 @@
 import { advancedEditorState, parseTileId } from './state.js';
 import { filePathToUrl } from '../../lib/utils.js';
 import { onePedalScale } from '../../core/seiExtractor.js';
-import { parseTimestampKeyToEpochMs } from '../../core/clipBrowser.js';
-import { translateMessage, showExportCompletePanel, openExportModal, setSimpleModalAeMode, wallMsToContiguousSec } from '../../features/exportVideo.js';
+import { groupStartMs } from '../../core/clipBrowser.js';
+import { translateMessage, showExportCompletePanel, openExportModal, setSimpleModalAeMode, markToSec } from '../../features/exportVideo.js';
 import { notify } from '../notifications.js';
 
 // Quality preset → reference canvas width in pixels.
@@ -95,18 +95,14 @@ export async function runAdvancedExport() {
     const totalSec = (nativeVideo.cumulativeStarts || []).slice(-1)[0] || 0;
     let startSec = advancedEditorState.playback.startSec || 0;
     let endSec   = advancedEditorState.playback.endSec || totalSec;
-    // Prefer the wall-clock marker anchors (immune to timeline re-probing) so the
-    // AE export locks to the marked frames and doesn't drift on long drives, just
-    // like the simple export. The AE inherits the simple-modal markers; only
-    // override when BOTH anchors resolve against the current timeline, else keep
-    // the playback window.
+    // Prefer the marked frames themselves (immune to timeline re-probing) so the
+    // AE export locks to them and doesn't drift on long drives, just like the
+    // simple export. The AE inherits the simple-modal markers; only override when
+    // BOTH marks are on the current timeline, else keep the playback window.
     {
-        const sWall = exportStateRef.startMarkerWallMs, eWall = exportStateRef.endMarkerWallMs;
-        if (sWall != null && eWall != null) {
-            const a = wallMsToContiguousSec(Math.min(sWall, eWall));
-            const b = wallMsToContiguousSec(Math.max(sWall, eWall));
-            if (a != null && b != null) { startSec = a; endSec = b; }
-        }
+        const a = markToSec(exportStateRef.startMark);
+        const b = markToSec(exportStateRef.endMark);
+        if (a != null && b != null) { startSec = Math.min(a, b); endSec = Math.max(a, b); }
     }
     const startTimeMs = Math.round(startSec * 1000);
     const endTimeMs   = Math.round(endSec   * 1000);
@@ -130,7 +126,7 @@ export async function runAdvancedExport() {
                 files[camera] = baseFolderPath + '/' + sub;
             }
         }
-        const timestamp = parseTimestampKeyToEpochMs(group.timestampKey);
+        const timestamp = groupStartMs(group);
         segments.push({
             index: i,
             durationSec,

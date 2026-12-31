@@ -69,6 +69,33 @@ export function decodeTelemetry(json) {
   return out.sort((a, b) => a.t - b.t);
 }
 
+/** The records for a clip's line on the map: every 8th and the last (a few points a second draw the same line).
+ * Asked with every=8 the server sends only those, and says so; an older one sends every record. */
+export function decodeRoute(json) {
+  const frames = Array.isArray(json?.frames) ? json.frames : [];
+  return decodeTelemetry({ frames: json?.every === 8 ? frames : frames.filter((_, n) => n % 8 === 0 || n === frames.length - 1) });
+}
+
+// Each clip's records are asked for once: the page asks for the next clip's while this one plays, so
+// its speed and gear are there when it starts. A few clips are kept; a failed read is asked again.
+const KEEP = 8;
+const kept = new Map(); // path -> a promise of its records
+/** A clip's records, decoded; [] when it has none. */
+export function telemetryFor(path) {
+  let got = kept.get(path);
+  if (got) kept.delete(path); // (put back below as the newest)
+  else {
+    got = fetch(`/api/telemetry?path=${encodeURIComponent(path)}`, { credentials: 'same-origin' }).then(async (res) => {
+      if (!res.ok) throw new Error(String(res.status));
+      return decodeTelemetry(await res.json());
+    });
+    got.catch(() => { if (kept.get(path) === got) kept.delete(path); });
+  }
+  kept.set(path, got);
+  if (kept.size > KEEP) kept.delete(kept.keys().next().value);
+  return got;
+}
+
 // A parked car records nothing: a record further away than this is not of this picture.
 const STALE_MS = 3000;
 /** The record shown at time ms (the last one at or before it); null where the car recorded none. */

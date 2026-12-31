@@ -8,13 +8,15 @@ import { formatTimeHMS } from '../ui/timeDisplay.js';
 import { initBlurZoneEditor, getNormalizedCoordinates, resetBlurZoneEditor, generateMaskImage, getCanvasDimensions } from '../ui/blurZoneEditor.js';
 import { filePathToUrl } from '../lib/utils.js';
 import { onePedalScale } from '../core/seiExtractor.js';
-import { parseTimestampKeyToEpochMs } from '../core/clipBrowser.js';
+import { groupStartMs } from '../core/clipBrowser.js';
 import { t, getCurrentLanguage, onLanguageChange } from '../lib/i18n.js';
 
 // Export state
 export const exportState = {
     startMarkerPct: null,
     endMarkerPct: null,
+    startMark: null, // { clip, second }: the frame marked, see markNow
+    endMark: null,
     isExporting: false,
     currentExportId: null,
     ffmpegAvailable: false,
@@ -639,58 +641,64 @@ function updateCameraCheckboxVisibility(availableCameras) {
     }
 }
 
-// Export markers are anchored to the wall-clock timestamp of the frame the user
-// picked, not to a % of the timeline. The timeline length changes when segment
-// durations are refined by background probing, so a stored % drifts; a wall-clock
-// is stable. pct/seconds are always re-derived from the wall-clock.
+// Export markers are kept as a clip and the second into it, not as a % of the
+// timeline (its length changes when segment durations are refined by background
+// probing) and not as a time of day (clips' names can overlap: the car names
+// some late). pct/seconds are always re-derived from the clip and second.
 
-/** Wall-clock (epoch ms) of the frame currently under the playhead, or null. */
-function markerWallMsNow() {
+/** The frame currently under the playhead as { clip, second }, or null. */
+function markNow() {
     const nv = getNativeVideo?.();
-    const groups = getState?.()?.collection?.active?.groups || [];
-    const segIdx = nv?.currentSegmentIdx || 0;
-    const segTs = parseTimestampKeyToEpochMs(groups[segIdx]?.timestampKey);
-    if (!segTs) return null;
-    return segTs + (nv?.master?.currentTime || 0) * 1000;
+    const group = getState?.()?.collection?.active?.groups?.[nv?.currentSegmentIdx || 0];
+    return group ? { clip: group.id, second: nv?.master?.currentTime || 0 } : null;
 }
 
-/** Map a wall-clock (epoch ms) to a contiguous timeline second, or null if it
- *  falls outside any segment (a recording gap). Uses the CURRENT timeline.
- *  Exported so the Advanced Editor export can anchor its range the same way. */
-export function wallMsToContiguousSec(wallMs) {
-    if (wallMs == null) return null;
+/** The frame at a % of the current timeline as { clip, second }, or null. */
+function markAtPct(pct) {
+    const groups = getState?.()?.collection?.active?.groups || [];
+    const cumStarts = getNativeVideo?.()?.cumulativeStarts || [];
+    if (!groups.length || cumStarts.length !== groups.length + 1) return null;
+    const sec = (pct / 100) * cumStarts[groups.length];
+    let i = 0;
+    while (i < groups.length - 1 && sec >= cumStarts[i + 1]) i++;
+    return { clip: groups[i].id, second: Math.max(0, sec - cumStarts[i]) };
+}
+
+/** Where a mark is on the current timeline, in seconds from its start, or null
+ *  if its clip is not on it. Exported so the Advanced Editor export can anchor
+ *  its range the same way. */
+export function markToSec(mark) {
+    if (!mark) return null;
     const nv = getNativeVideo?.();
     const groups = getState?.()?.collection?.active?.groups || [];
-    const cumStarts = nv?.cumulativeStarts || [];
-    const durs = nv?.segmentDurations || [];
-    for (let i = 0; i < groups.length; i++) {
-        const segTs = parseTimestampKeyToEpochMs(groups[i]?.timestampKey);
-        if (!segTs) continue;
-        const durMs = (durs[i] || 60) * 1000;
-        if (wallMs >= segTs && wallMs < segTs + durMs) {
-            return (cumStarts[i] || 0) + (wallMs - segTs) / 1000;
-        }
+    let i = groups.findIndex(g => g.id === mark.clip);
+    if (i < 0) {
+        // (the same minute from its other copy: an event's or Recent's)
+        const moment = (id) => String(id).split('/').pop();
+        const [key, again] = moment(mark.clip).split('~');
+        i = groups.findIndex(g => moment(g.id) === moment(mark.clip) || (g.keys?.includes(key) && Boolean(g.clockBack) === Boolean(again)));
     }
-    return null;
+    const start = nv?.cumulativeStarts?.[i];
+    if (start == null) return null;
+    return start + Math.min(mark.second, nv.segmentDurations?.[i] || 60);
 }
 
-/** Re-derive marker percentages from their wall-clock anchors against the current
- *  timeline. Call after the timeline is rebuilt (duration probe completes) so the
- *  markers stay locked to the frames the user picked. */
-export function recomputeMarkerPctsFromWallClock() {
+/** Put the markers where their frames are on the current timeline. Call after the
+ *  timeline is rebuilt (another day, hour or event is shown, or the duration probe
+ *  completes). When a marked clip is not on it any more, the markers are cleared. */
+export function placeExportMarks() {
+    if (exportState.startMarkerPct === null && exportState.endMarkerPct === null) return;
     const nv = getNativeVideo?.();
     const totalSec = nv?.cumulativeStarts?.[nv.cumulativeStarts.length - 1] || 0;
-    if (!totalSec) return;
-    let changed = false;
-    if (exportState.startMarkerWallMs != null) {
-        const c = wallMsToContiguousSec(exportState.startMarkerWallMs);
-        if (c != null) { exportState.startMarkerPct = (c / totalSec) * 100; changed = true; }
+    const start = markToSec(exportState.startMark);
+    const end = markToSec(exportState.endMark);
+    if (!totalSec || (exportState.startMarkerPct !== null && start === null) || (exportState.endMarkerPct !== null && end === null)) {
+        clearExportMarkers();
+        return;
     }
-    if (exportState.endMarkerWallMs != null) {
-        const c = wallMsToContiguousSec(exportState.endMarkerWallMs);
-        if (c != null) { exportState.endMarkerPct = (c / totalSec) * 100; changed = true; }
-    }
-    if (changed) updateExportMarkers();
+    if (start !== null) exportState.startMarkerPct = (start / totalSec) * 100;
+    if (end !== null) exportState.endMarkerPct = (end / totalSec) * 100;
+    updateExportMarkers();
 }
 
 /**
@@ -707,22 +715,22 @@ export function setExportMarker(type) {
     }
 
     const currentPct = parseFloat(progressBar?.value) || 0;
-    const currentWallMs = markerWallMsNow(); // stable anchor, immune to timeline re-probing
+    const currentMark = markNow() || markAtPct(currentPct); // stable anchor, immune to timeline re-probing
 
     if (type === 'start') {
         exportState.startMarkerPct = currentPct;
-        exportState.startMarkerWallMs = currentWallMs;
+        exportState.startMark = currentMark;
         if (exportState.endMarkerPct !== null && exportState.endMarkerPct <= currentPct) {
             exportState.endMarkerPct = null;
-            exportState.endMarkerWallMs = null;
+            exportState.endMark = null;
         }
         notify(t('ui.notifications.startMarkerSet'), { type: 'success' });
     } else {
         exportState.endMarkerPct = currentPct;
-        exportState.endMarkerWallMs = currentWallMs;
+        exportState.endMark = currentMark;
         if (exportState.startMarkerPct !== null && exportState.startMarkerPct >= currentPct) {
             exportState.startMarkerPct = null;
-            exportState.startMarkerWallMs = null;
+            exportState.startMark = null;
         }
         notify(t('ui.notifications.endMarkerSet'), { type: 'success' });
     }
@@ -813,10 +821,10 @@ function createMarkerElement(type) {
 function removeMarker(type) {
     if (type === 'start') {
         exportState.startMarkerPct = null;
-        exportState.startMarkerWallMs = null;
+        exportState.startMark = null;
     } else {
         exportState.endMarkerPct = null;
-        exportState.endMarkerWallMs = null;
+        exportState.endMark = null;
     }
     updateExportMarkers();
     updateExportButtonState();
@@ -843,8 +851,10 @@ function makeMarkerDraggable(marker, type) {
 
             if (type === 'start') {
                 exportState.startMarkerPct = pct;
+                exportState.startMark = markAtPct(pct);
             } else {
                 exportState.endMarkerPct = pct;
+                exportState.endMark = markAtPct(pct);
             }
 
             updateExportMarkers();
@@ -2025,21 +2035,12 @@ export async function startExport() {
     const startPct = exportState.startMarkerPct ?? 0;
     const endPct = exportState.endMarkerPct ?? 100;
 
-    let startTimeMs = (Math.min(startPct, endPct) / 100) * totalSec * 1000;
-    let endTimeMs = (Math.max(startPct, endPct) / 100) * totalSec * 1000;
-
-    // Prefer the wall-clock anchor (immune to timeline re-probing between marking
-    // and export) when both markers have one; fall back to the pct-based value.
-    {
-        const sWall = exportState.startMarkerWallMs, eWall = exportState.endMarkerWallMs;
-        if (sWall != null && eWall != null) {
-            const a = wallMsToContiguousSec(Math.min(sWall, eWall));
-            const b = wallMsToContiguousSec(Math.max(sWall, eWall));
-            if (a != null) startTimeMs = a * 1000;
-            if (b != null) endTimeMs = b * 1000;
-            console.log(`[EXPORT] marker range -> ${new Date(Math.min(sWall, eWall)).toLocaleTimeString()} .. ${new Date(Math.max(sWall, eWall)).toLocaleTimeString()} (startSec=${(startTimeMs / 1000).toFixed(1)}, endSec=${(endTimeMs / 1000).toFixed(1)})`);
-        }
-    }
+    // The marked frames themselves (immune to timeline re-probing between marking
+    // and export); the pct-based value for an end without a mark.
+    const markA = markToSec(exportState.startMark) ?? (startPct / 100) * totalSec;
+    const markB = markToSec(exportState.endMark) ?? (endPct / 100) * totalSec;
+    const startTimeMs = Math.min(markA, markB) * 1000;
+    const endTimeMs = Math.max(markA, markB) * 1000;
 
     // Coincident markers produce a zero-length export that FFmpeg either fails
     // on or writes as an empty file — catch it before any heavy work starts
@@ -2050,8 +2051,7 @@ export async function startExport() {
 
     // Calculate filename from the clip's actual start time (accounting for trim markers)
     const exportGroups = state.collection.active?.groups || [];
-    const firstTsKey = exportGroups[0]?.timestampKey || '';
-    const firstEpochMs = parseTimestampKeyToEpochMs(firstTsKey);
+    const firstEpochMs = groupStartMs(exportGroups[0]);
     if (firstEpochMs) {
         const clipStartDate = new Date(firstEpochMs + startTimeMs);
         const y = clipStartDate.getFullYear();
@@ -2285,7 +2285,7 @@ export async function startExport() {
         }
 
         // Parse timestamp from group's timestampKey for ASS dashboard overlay
-        const timestamp = parseTimestampKeyToEpochMs(group.timestampKey) || null;
+        const timestamp = groupStartMs(group);
 
         segments.push({
             index: i,
@@ -3156,8 +3156,8 @@ function _wireDetailButtons(listEl, emptyEl, layoutEl) {
 export function clearExportMarkers() {
     exportState.startMarkerPct = null;
     exportState.endMarkerPct = null;
-    exportState.startMarkerWallMs = null;
-    exportState.endMarkerWallMs = null;
+    exportState.startMark = null;
+    exportState.endMark = null;
     updateExportMarkers();
     updateExportButtonState();
 }

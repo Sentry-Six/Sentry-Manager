@@ -18,6 +18,12 @@ pub struct CoreOps {
     state: Arc<crate::core::AppState>,
 }
 
+/// A summary's days until its share is full; None when a policy keeps it from filling.
+fn days_left_of(summary: &Value) -> Option<f64> {
+    let s = &summary["storage"];
+    if s["capped"] == true { None } else { s["daysLeft"].as_f64() }
+}
+
 /// One vehicle as ops sees it, from the footage area.
 pub fn vehicle_info(srv: &Server, id: &str) -> Option<VehicleInfo> {
     let app = srv.app();
@@ -43,9 +49,9 @@ pub fn vehicle_info(srv: &Server, id: &str) -> Option<VehicleInfo> {
     });
     // (diagnostics: what manager.db could not give is unknown, not 0; logged once until it can)
     let summary = crate::footage::routes::vehicle_summary(app, &v);
-    let items = app.core.db().bin_items(Some(&v.id));
+    let bin = app.core.db().bin_totals(&v.id);
     let policy = crate::footage::policies::get(app, &v.id);
-    let unread = [summary.as_ref().err().map(|e| e.message.clone()), items.as_ref().err().map(|e| e.to_string()), policy.as_ref().err().map(|e| e.message.clone())].into_iter().flatten().next();
+    let unread = [summary.as_ref().err().map(|e| e.message.clone()), bin.as_ref().err().map(|e| e.to_string()), policy.as_ref().err().map(|e| e.message.clone())].into_iter().flatten().next();
     if app.footage.unread.first(&format!("diagnostics:{}", v.id), unread.is_some()) {
         srv.state.log.warn(format!("Diagnostics of {}: part of what manager.db keeps could not be read: {}", v.id, unread.unwrap_or_default()));
     }
@@ -65,11 +71,11 @@ pub fn vehicle_info(srv: &Server, id: &str) -> Option<VehicleInfo> {
         status,
         footage_bytes: totals.as_ref().and_then(|t| t["bytes"].as_f64()),
         recordings: totals.as_ref().and_then(|t| t["recordings"].as_f64()),
-        bin_bytes: items.as_ref().ok().map(|i| i.iter().map(|x| x.bytes).sum::<u64>() as f64),
-        days_left: summary.as_ref().ok().and_then(|s| s["storage"]["daysLeft"].as_f64()),
+        bin_bytes: bin.as_ref().ok().map(|(_, bytes)| *bytes as f64),
+        days_left: summary.as_ref().ok().and_then(days_left_of),
         policy: policy.unwrap_or(Value::Null),
         footage_minutes: totals.as_ref().and_then(|t| t["minutes"].as_f64()),
-        bin_items: items.as_ref().ok().map(|i| i.len() as f64),
+        bin_items: bin.as_ref().ok().map(|(items, _)| *items as f64),
     })
 }
 
@@ -384,6 +390,9 @@ impl OpsCtx for CoreOps {
         let c = &self.state.config;
         if c.trust_proxy { crate::core::client_addr::proxy_matcher(c.trusted_proxies.as_deref()).1 } else { Vec::new() }
     }
+    fn any_local_proxy(&self) -> bool {
+        self.state.config.trust_proxy && self.state.config.trusted_proxies.as_deref().is_none_or(|s| s.trim().is_empty())
+    }
     fn tls_mode(&self) -> String {
         self.state.config.tls_mode.clone()
     }
@@ -454,5 +463,17 @@ pub fn metrics(srv: &Arc<Server>, q: &RawReq) -> crate::core::http::Res {
     match ops.handle(&r) {
         Some(reply) => to_res(reply),
         None => crate::core::http::error_json(404, "Not found", None, ""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_share_a_policy_keeps_from_filling_has_no_days_until_full() {
+        assert_eq!(days_left_of(&json!({ "storage": { "daysLeft": 10, "capped": false } })), Some(10.0));
+        assert_eq!(days_left_of(&json!({ "storage": { "daysLeft": 10, "capped": true } })), None);
+        assert_eq!(days_left_of(&json!({ "storage": null })), None);
     }
 }

@@ -6,11 +6,12 @@
 //! (mirrorConverterJob), the space saved and the stats' job mark (ops).
 
 use super::Server;
-use crate::converter::ctx::ConverterCtx;
+use crate::converter::ctx::{ConverterCtx, ReplacedClip};
 use crate::converter::ipc::Bridge;
 use crate::converter::runtime::{Converter, RuntimeOptions};
 use crate::converter::service::ClipCounts;
 use crate::core::db::{JobUpdate, NewJob, NewNotification};
+use crate::core::events::{has_room, Owner};
 use crate::core::http::{error_json, send_json, ApiRaw, Res};
 use crate::core::{Ctx as CoreCtx, HttpError, Reply};
 use axum::body::Body;
@@ -18,6 +19,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 /// index.js CONVERTER_ACTIVE and encoderStats.js RUNNING
 pub const ACTIVE: [&str; 10] = ["discovering", "waiting", "staging", "encoding", "writing-telemetry", "verifying", "copying", "replacing", "paused", "paused_network"];
@@ -31,7 +33,10 @@ pub struct Conv {
     pub bridge: Arc<Bridge>,
     /// convertStats.js: the heartbeat's conversion speed per device
     pub convert_stats: crate::converter::stats::ConvertStats,
-    streams: Mutex<usize>,
+    /// whose live-update streams are open
+    streams: Mutex<Vec<Owner>>,
+    /// the Activity lines of the running jobs (mirrorConverterJob's mirroredLines)
+    lines: Arc<RowLines>,
     /// the jobs the converter knows: id -> state
     pub jobs: Mutex<HashMap<String, String>>,
     /// index.js converterJobs: each job's latest snapshot, slim (slimJob: its counts without its clips)
@@ -56,9 +61,163 @@ fn job_rev(revs: &Mutex<HashMap<String, JobRev>>, id: &str) -> JobRev {
     revs.lock().unwrap_or_else(|p| p.into_inner()).entry(id.to_string()).or_default().clone()
 }
 
+/// How often the pages are told of converted clips: nothing they list changes with one (a scan
+/// tells of that itself), only the space saved, and each time they load their lists again.
+const CLIPS_TOLD_EVERY: Duration = Duration::from_secs(60);
+
+/// Something told at most once in `every`: the first at once, those that come within it together
+/// at its end, so the last one is always told.
+struct Paced {
+    every: Duration,
+    /// when it was last told, and whether a later telling is on its way
+    st: Mutex<(Option<Instant>, bool)>,
+}
+
+impl Paced {
+    fn new(every: Duration) -> Arc<Paced> {
+        Arc::new(Paced { every, st: Mutex::new((None, false)) })
+    }
+
+    fn tell(self: &Arc<Self>, say: impl FnOnce() + Send + 'static) {
+        let wait = {
+            let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+            if st.1 {
+                return;
+            }
+            let wait = st.0.map_or(Duration::ZERO, |at| self.every.saturating_sub(at.elapsed()));
+            if wait.is_zero() {
+                st.0 = Some(Instant::now());
+            } else {
+                st.1 = true;
+            }
+            wait
+        };
+        if wait.is_zero() {
+            return say();
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            *me.st.lock().unwrap_or_else(|p| p.into_inner()) = (Some(Instant::now()), false);
+            say();
+        });
+    }
+}
+
+/// How often a running conversion's Activity line is written: it changes at every step of every
+/// clip, and each write makes every open page ask for the jobs again.
+const LINE_EVERY: Duration = Duration::from_secs(10);
+
+/// The text and its counts are always written together, even for a delayed update.
+#[derive(Clone, PartialEq)]
+struct ActivityLine {
+    detail: String,
+    result: Value,
+}
+
+/// A running conversion's Activity line.
+struct RowLine {
+    /// as last written, and when
+    last: ActivityLine,
+    at: Instant,
+    /// the pause it is in ("paused" or "paused_network"; "": none), and its failed clips
+    rest: String,
+    failed: u64,
+    /// a newer line that waits for its turn
+    newest: Option<ActivityLine>,
+    /// a later write is on its way
+    armed: bool,
+}
+
+/// The Activity lines of the running conversions, by job row.
+struct RowLines {
+    every: Duration,
+    rows: Mutex<HashMap<i64, RowLine>>,
+}
+
+impl RowLines {
+    fn new(every: Duration) -> Arc<RowLines> {
+        Arc::new(RowLines { every, rows: Mutex::new(HashMap::new()) })
+    }
+
+    fn rows(&self) -> std::sync::MutexGuard<'_, HashMap<i64, RowLine>> {
+        self.rows.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// `line` was written to row `job`
+    fn wrote(&self, job: i64, line: &ActivityLine, rest: &str, failed: u64) {
+        let mut rows = self.rows();
+        let armed = rows.get(&job).is_some_and(|l| l.armed);
+        rows.insert(job, RowLine { last: line.clone(), at: Instant::now(), rest: rest.to_string(), failed, newest: None, armed });
+    }
+
+    /// the row ended, or its line was not kept: the next one is written at once
+    fn forget(&self, job: i64) {
+        self.rows().remove(&job);
+    }
+
+    /// Row `job` is to show `line`: at once when the job goes into or out of a pause or another
+    /// clip failed, else at most once in `every`, the newest line last. The caller holds `turn`
+    /// (the job's snapshot lock), which the later write takes too: a job that ended meanwhile has
+    /// no line here any more, so its finished row is left alone. `write` answers whether it was kept.
+    fn show(self: &Arc<Self>, job: i64, line: ActivityLine, rest: &str, failed: u64, turn: JobRev, write: impl Fn(&ActivityLine) -> bool + Send + 'static) {
+        {
+            let mut rows = self.rows();
+            if let Some(l) = rows.get_mut(&job) {
+                if l.last == line {
+                    l.newest = None;
+                    return;
+                }
+                let since = l.at.elapsed();
+                if l.rest == rest && failed <= l.failed && since < self.every {
+                    l.newest = Some(line);
+                    if !std::mem::replace(&mut l.armed, true) {
+                        let (me, wait) = (self.clone(), self.every - since);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(wait);
+                            me.write_newest(job, &turn, &write);
+                        });
+                    }
+                    return;
+                }
+            }
+        }
+        self.wrote(job, &line, rest, failed);
+        if !write(&line) {
+            self.forget(job);
+        }
+    }
+
+    fn write_newest(&self, job: i64, turn: &JobRev, write: &dyn Fn(&ActivityLine) -> bool) {
+        let _turn = turn.lock().unwrap_or_else(|p| p.into_inner());
+        let line = {
+            let mut rows = self.rows();
+            let Some(l) = rows.get_mut(&job) else { return };
+            l.armed = false;
+            let Some(line) = l.newest.take() else { return };
+            l.last = line.clone();
+            l.at = Instant::now();
+            line
+        };
+        if !write(&line) {
+            self.forget(job);
+        }
+    }
+}
+
+/// The clips of a job in hand (`processing`), as absolute paths. Only theirs are read: a big
+/// job's clips are on disk, and this is asked for every recording deleted.
+fn in_hand(snap: &crate::converter::service::Snap) -> Vec<String> {
+    let root = snap.head().get("config").and_then(|c| c["sourceRoot"].as_str()).unwrap_or("");
+    let clips = (0..snap.len()).map(|n| snap.clip(n)).filter(|c| c.state_str() == "processing");
+    clips.filter_map(|c| c.str("relativePath")).map(|rel| std::path::Path::new(root).join(rel).to_string_lossy().into_owned()).collect()
+}
+
 pub struct CoreConverter {
     srv: Weak<Server>,
     state: Arc<crate::core::AppState>,
+    /// the pages told of converted clips
+    clips_told: Arc<Paced>,
 }
 
 impl Conv {
@@ -86,15 +245,8 @@ impl Conv {
         let ids: Vec<String> = self.jobs.lock().unwrap().iter().filter(|(_, st)| ACTIVE.contains(&st.as_str())).map(|(id, _)| id.clone()).collect();
         let mut out = Vec::new();
         for id in ids {
-            let job = self.runtime.service.get(&id).map_err(|_| "Encoder ownership could not be read.".to_string())?;
-            let root = job["config"]["sourceRoot"].as_str().unwrap_or("").to_string();
-            for it in job["items"].as_array().into_iter().flatten() {
-                if it["state"] == "processing" {
-                    if let Some(rel) = it["relativePath"].as_str() {
-                        out.push(std::path::Path::new(&root).join(rel).to_string_lossy().into_owned());
-                    }
-                }
-            }
+            let job = self.runtime.service.get_snap(&id).map_err(|_| "Encoder ownership could not be read.".to_string())?;
+            out.extend(in_hand(&job));
         }
         Ok(out)
     }
@@ -147,7 +299,34 @@ impl ConverterCtx for CoreConverter {
         if let Some(a) = self.srv.upgrade().and_then(|s| s.arrival().cloned()) {
             a.clip_converted(output_path);
         }
-        self.state.announce("inventory");
+        let state = Arc::downgrade(&self.state);
+        self.clips_told.tell(move || {
+            if let Some(state) = state.upgrade() {
+                state.announce("inventory");
+            }
+        });
+    }
+    fn clip_replaced(&self, clip: &ReplacedClip) {
+        let (viewer, srv, clip) = (crate::viewer::get().cloned(), self.srv.clone(), clip.clone());
+        // (it reads the share a little: never on the job's thread. Without a thread the clip is
+        // read again, as a new one)
+        let _ = std::thread::Builder::new().name("clip-replaced".into()).spawn(move || {
+            // (the picture first: a page may ask for it any moment)
+            if let Some(srv) = srv.upgrade() {
+                keep_picture(&srv.app().thumbnails, &clip);
+                if let Some(can) = srv.can() {
+                    can.sync.clip_replaced(std::path::Path::new(&clip.path), clip.old_size, clip.old_mtime_ms, clip.output, clip.same_frame_times);
+                }
+            }
+            let Some(viewer) = viewer else { return };
+            viewer.clip_replaced(&crate::viewer::ReplacedClip {
+                path: std::path::Path::new(&clip.path),
+                old_size: clip.old_size,
+                old_mtime_ms: clip.old_mtime_ms,
+                output: clip.output,
+                same_seconds: clip.same_seconds,
+            });
+        });
     }
     fn log_error(&self, line: &str) {
         self.state.logger.scope("converter").error(line);
@@ -155,6 +334,39 @@ impl ConverterCtx for CoreConverter {
     fn log_info(&self, line: &str) {
         self.state.logger.scope("converter").info(line);
     }
+}
+
+/// The card picture of a clip converted in place stays its picture (its first frames are the same
+/// ones), when the clip is the file the converter saved.
+fn keep_picture(thumbnails: &crate::thumbnails::Thumbnails, clip: &ReplacedClip) {
+    let Ok(real) = std::fs::canonicalize(&clip.path) else { return };
+    if clip.same_seconds && clip.output.at(std::path::Path::new(&clip.path)).is_some() {
+        thumbnails.carry_over(&real, clip.old_size, clip.old_mtime_ms);
+    }
+}
+
+/// Which clips of a vehicle the footage list read as H.264, each only as long as the file has the
+/// size and time it had then: an in-place conversion does not read their headers again. None when
+/// the list cannot be read.
+fn known_originals(catalog: &crate::catalog::Catalog, vehicle: &str, root: &std::path::Path) -> Option<crate::converter::service::KnownOriginal> {
+    use std::hash::BuildHasher;
+    // (the real path, as the converter finds its clips; kept as a number each, not as text: a car
+    // has up to 100,000 clips and more. Two paths with one number would need the same size and
+    // time as well)
+    let root = std::fs::canonicalize(root).ok()?;
+    let hasher = std::collections::hash_map::RandomState::new();
+    let mut known: HashMap<u64, (u64, f64)> = HashMap::new();
+    catalog
+        .each_codec(vehicle, |rel, size, mtime_ms, codec| {
+            if codec == Some("h264") {
+                known.insert(hasher.hash_one(&*root.join(rel).to_string_lossy()), (size, mtime_ms));
+            }
+        })
+        .ok()?;
+    Some(Arc::new(move |clip: &Value| {
+        let (Some(path), Some(size), Some(mtime_ms)) = (clip["sourcePath"].as_str(), clip["sourceBytes"].as_u64(), clip["mtimeMs"].as_f64()) else { return false };
+        known.get(&hasher.hash_one(path)) == Some(&(size, mtime_ms))
+    }))
 }
 
 /// The Recycle Bin, for an original a replace left beside its converted copy
@@ -673,7 +885,7 @@ fn fold_job_warnings(srv: &Server, conv: &Conv, jobs: &[Value]) -> Result<(), St
 
 /// index.js mirrorConverterJob: the job's line in Activity (jobs), its end, a notification for failed clips.
 #[allow(clippy::too_many_arguments)]
-fn mirror(srv: &Server, _conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v: Option<&crate::footage::vehicles::Vehicle>, clips: Option<&crate::converter::service::Snap>) {
+fn mirror(srv: &Server, conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v: Option<&crate::footage::vehicles::Vehicle>, clips: Option<&crate::converter::service::Snap>) {
     let state = &srv.state;
     let external = format!("converter:{id}");
     let (ok, skipped, failed) = counts(s);
@@ -717,7 +929,7 @@ fn mirror(srv: &Server, _conv: &Conv, s: &Value, id: &str, st: &str, src: &str, 
         if let Err(e) = state.db.set_job_idle(job.id, idle_ms(s, job.started_at, crate::core::db::now_ms())) {
             return failed_row("finished", e);
         }
-            let result = activity_result(s, &job.result, energy);
+        let result = activity_result(s, &job.result, energy);
         if let Err(e) = state.jobs.finish(job.id, Some(status), Some(detail), (result != job.result).then_some(result)) {
             return failed_row("finished", e);
         }
@@ -756,20 +968,34 @@ fn mirror(srv: &Server, _conv: &Conv, s: &Value, id: &str, st: &str, src: &str, 
     } else if !terminal && job.status != "running" {
         // (the same job running again, after Retry failed: its row is under way once more, and
         // its next end is told again)
-        let line = format!("{st}: {detail}");
-        if let Err(e) = state.jobs.update(job.id, JobUpdate { status: Some("running".into()), detail: Some(line), result: Some(activity_result(s, &job.result, None)), reopen: true, ..Default::default() }) {
+        let line = ActivityLine { detail: format!("{st}: {detail}"), result: activity_result(s, &job.result, None) };
+        if let Err(e) = state.jobs.update(job.id, JobUpdate { status: Some("running".into()), detail: Some(line.detail.clone()), result: Some(line.result.clone()), reopen: true, ..Default::default() }) {
             failed_row("reopened", e);
+        } else {
+            conv.lines.wrote(job.id, &line, pause_word(st), failed);
         }
     } else if !terminal {
-        let line = format!("{st}: {detail}");
-        let result = activity_result(s, &job.result, None);
-        let changed_result = (result != job.result).then_some(result);
-        if job.detail.as_ref() != Some(&line) || changed_result.is_some() {
-            if let Err(e) = state.jobs.update(job.id, JobUpdate { detail: Some(line), result: changed_result, ..Default::default() }) {
-                failed_row("updated", e);
+        let (state, row, id) = (Arc::downgrade(state), job.id, id.to_string());
+        let turn = job_rev(&conv.revs, &id);
+        // (one that is not kept is written again with the next snapshot)
+        let line = ActivityLine { detail: format!("{st}: {detail}"), result: activity_result(s, &job.result, None) };
+        conv.lines.show(row, line, pause_word(st), failed, turn, move |line| {
+            let Some(state) = state.upgrade() else { return true };
+            let kept = state.jobs.update(row, JobUpdate { detail: Some(line.detail.clone()), result: Some(line.result.clone()), ..Default::default() });
+            if let Err(e) = &kept {
+                state.logger.scope("converter").warn(format!("The Activity row of conversion {id} was not updated: {e}"));
             }
-        }
+            kept.is_ok()
+        });
     }
+    if terminal {
+        conv.lines.forget(job.id);
+    }
+}
+
+/// The pause a job's state is, "" for none ("waiting" is no pause: every clip goes through it)
+fn pause_word(st: &str) -> &str {
+    if st == "paused" || st == "paused_network" { st } else { "" }
 }
 
 /// " · 1.2 GB saved" of a job's Activity line. Copies in another folder free nothing, so a
@@ -890,7 +1116,7 @@ fn spawn_with_delay(srv: &Arc<Server>, delay: std::time::Duration) -> std::io::R
         .name("converter-start".into())
         .spawn(move || {
             let st = s.state.clone();
-            let ctx = Arc::new(CoreConverter { srv: Arc::downgrade(&s), state: st.clone() });
+            let ctx = Arc::new(CoreConverter { srv: Arc::downgrade(&s), state: st.clone(), clips_told: Paced::new(CLIPS_TOLD_EVERY) });
             let temp = ctx.temp_path();
             let _ = std::fs::create_dir_all(&temp);
             let temp = std::fs::canonicalize(&temp).unwrap_or(temp);
@@ -917,6 +1143,13 @@ fn spawn_with_delay(srv: &Arc<Server>, delay: std::time::Duration) -> std::io::R
                     if let Some(srv) = w.upgrade() {
                         with_clip_gate(srv.app(), path, f);
                     }
+                }));
+                // clips whose codec the footage list has already
+                let w = Arc::downgrade(&s);
+                o.known_originals = Some(Arc::new(move |config: &Value| {
+                    let srv = w.upgrade()?;
+                    let v = vehicle_of(&srv, config["sourceRoot"].as_str()?)?;
+                    known_originals(&srv.app().catalog, &v.id, &v.root)
                 }));
                 // a helper server being benchmarked: no automatic conversion starts or resumes meanwhile
                 let w = Arc::downgrade(&s);
@@ -992,7 +1225,8 @@ fn spawn_with_delay(srv: &Arc<Server>, delay: std::time::Duration) -> std::io::R
                 runtime,
                 bridge,
                 convert_stats: stats,
-                streams: Mutex::new(0),
+                streams: Mutex::new(Vec::new()),
+                lines: RowLines::new(LINE_EVERY),
                 jobs: Mutex::new(HashMap::new()),
                 snaps: Mutex::new(HashMap::new()),
                 listed: std::sync::atomic::AtomicBool::new(false),
@@ -1172,13 +1406,71 @@ fn clip_owner(app: &crate::app::App, path: &str) -> Result<Option<(crate::app::V
 fn with_clip_gate(app: &crate::app::App, path: &str, f: &mut dyn FnMut()) {
     match clip_owner(app, path) {
         Ok(Some((vehicle, _))) => {
-            let gate = app.footage.protect_gate(&vehicle.id);
-            let _shared = gate.read().unwrap_or_else(|e| e.into_inner());
+            // A writer on either spelling of the same share must wait for this swap.
+            let mut ids = vec![vehicle.id.clone()];
+            if vehicle.is_smb() {
+                let Ok(shares) = app.vehicles.sharing_paths(&vehicle.id) else { return };
+                ids.extend(shares.into_iter().map(|(id, ..)| id));
+                ids.sort_unstable();
+                ids.dedup();
+            }
+            let gates: Vec<_> = ids.iter().map(|id| app.footage.protect_gate(id)).collect();
+            let _shared: Vec<_> = gates.iter().map(|g| g.read().unwrap_or_else(|e| e.into_inner())).collect();
             f();
         }
         Ok(None) => f(),
         Err(()) => {} // the service keeps the original when the swap callback does not run
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recording_protection_follows_later_cameras_and_minutes_across_shared_roots() {
+    let c = crate::footage::testing::on_core("encoder-recordings");
+    let smb = |id: &str, share: &str| json!({"id":id,"name":id,"timezone":"UTC","source":{"type":"smb","share":share},"createdAt":0});
+    c.app.core.db().set("vehicles", &json!([smb("top", "//nas/cam"), smb("cam", "//NAS/Cam/Van")])).unwrap();
+    let root = c.dir.join("footage/cam");
+    std::fs::create_dir_all(root.join("RecentClips")).unwrap();
+    let front = "RecentClips/2026-11-20_10-00-00-front.mp4";
+    let back = "RecentClips/2026-11-20_10-00-00-back.mp4";
+    let next = "RecentClips/2026-11-20_10-01-00-front.mp4";
+    let last = "RecentClips/2026-11-20_10-02-30-front.mp4";
+    let other = "RecentClips/2026-11-20_10-04-01-front.mp4";
+    let held = |rel: &str| protected_clip(&c.app, root.join(rel).to_str().unwrap());
+    std::fs::write(root.join(front), b"first").unwrap();
+    c.app.scan_now("cam", false).unwrap();
+    assert!(!held(front));
+    crate::footage::bin::set_protected(&c.app, "cam", &[front.into()], true).unwrap();
+    let from_parent = c.dir.join("footage/top/van").join(back);
+    assert!(protected_clip(&c.app, from_parent.to_str().unwrap()), "the unscanned parent shares the protection");
+    for rel in [back, next, last, other] {
+        std::fs::write(root.join(rel), b"later").unwrap();
+    }
+    assert!(held(next), "wait for Footage if a new minute might join a protected drive");
+    let scan = c.app.scan_now("cam", false).unwrap();
+    assert_eq!(scan.recordings.len(), 2);
+    assert!(scan.recordings[1].protected);
+    assert!([front, back, next, last].into_iter().all(held));
+    assert!(!held(other));
+    crate::footage::bin::set_protected(&c.app, "cam", &[front.into()], false).unwrap();
+    c.app.rebuild("cam", None);
+    assert!(!held(last));
+    // Protect through the parent share after discovery, before Footage rebuilds.
+    let beside = format!("vAN/{}", front.to_lowercase());
+    crate::footage::bin::set_protected(&c.app, "top", &[beside.clone()], true).unwrap();
+    let mut checked = false;
+    with_clip_gate(&c.app, root.join(last).to_str().unwrap(), &mut || {
+        assert!(c.app.footage.protect_gate("top").try_write().is_err());
+        assert!(held(last));
+        checked = true;
+    });
+    assert!(checked);
+    c.app.rebuild("top", None);
+    assert!(c.app.state_of("cam").unwrap().recordings[1].protected);
+    assert!(held(front) && held(last) && !held(other));
+    crate::footage::bin::set_protected(&c.app, "top", &[beside], false).unwrap();
+    c.app.rebuild("top", None);
+    assert!(!held(front) && !held(last));
 }
 
 #[cfg(test)]
@@ -1212,25 +1504,11 @@ fn protected_clip(app: &crate::app::App, abs: &str) -> bool {
     let real = crate::footage::safe_fs::resolve(std::path::Path::new(abs));
     let Ok(rel) = real.strip_prefix(&root) else { return true };
     let rel = rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
-    let db = app.core.db();
-    db.is_protected(&v.id, &rel).unwrap_or(true) || event_folder(&rel).is_some_and(|dir| db.is_protected_under(&v.id, dir).unwrap_or(true))
+    crate::inventory::recording_protected(app, &v, &rel).unwrap_or(true)
 }
 
-/// The event folder of a Saved or Sentry clip (one recording, protected as a whole).
-/// The group folder may sit anywhere in the path (`TeslaCam/SavedClips/...`), as Footage reads it.
-fn event_folder(rel: &str) -> Option<&str> {
-    let parts: Vec<&str> = rel.split('/').collect();
-    let mut start = 0;
-    for (i, part) in parts.iter().enumerate() {
-        let group = part.eq_ignore_ascii_case("SavedClips") || part.eq_ignore_ascii_case("SentryClips");
-        // the group, then the event folder, then at least the clip's own name
-        if group && i + 2 < parts.len() {
-            return Some(&rel[..start + part.len() + 1 + parts[i + 1].len()]);
-        }
-        start += part.len() + 1;
-    }
-    None
-}
+#[cfg(test)]
+use crate::inventory::event_folder;
 
 /// POST /api/converter/invoke/:name
 pub fn invoke(srv: &Arc<Server>, c: &mut CoreCtx) -> Result<Reply, HttpError> {
@@ -1321,7 +1599,7 @@ mod startup_tests {
             assert_eq!(status["error"], code);
             assert_eq!(status.get("message"), message.map(Value::from).as_ref());
 
-            let stream = events(srv.clone(), ApiRaw { ctx: ctx(Method::GET, "/api/converter/events"), body: Body::empty() }).await;
+            let stream = events(srv.clone(), ApiRaw { ctx: ctx(Method::GET, "/api/converter/events"), body: Body::empty(), check: None }).await;
             assert_eq!(stream.status(), 503);
             let body: Value = serde_json::from_slice(&axum::body::to_bytes(stream.into_body(), 4096).await.unwrap()).unwrap();
             if failed {
@@ -1343,6 +1621,7 @@ struct Stream {
     conv: Arc<Conv>,
     client: String,
     alive: Arc<std::sync::atomic::AtomicBool>,
+    owner: Owner,
 }
 
 // A slow browser reconnects and fetches current state instead of retaining the job's
@@ -1372,7 +1651,10 @@ mod event_queue_bounds_tests {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.conv.bridge.detach(&self.client, &self.alive);
-        *self.conv.streams.lock().unwrap() -= 1;
+        let mut open = self.conv.streams.lock().unwrap();
+        if let Some(i) = open.iter().position(|o| *o == self.owner) {
+            open.swap_remove(i);
+        }
     }
 }
 
@@ -1412,9 +1694,71 @@ impl EventQueue {
         true
     }
 
+    /// Ends the stream: what is queued is still sent, nothing more is taken.
+    fn close(&self) {
+        *self.tx.lock().unwrap() = None;
+    }
+
     /// one update left the queue
     fn taken(&self, n: usize) {
         let _ = self.queued.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |q| Some(q.saturating_sub(n)));
+    }
+}
+
+#[cfg(test)]
+mod replaced_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn at(p: &std::path::Path) -> (u64, f64) {
+        let m = std::fs::metadata(p).unwrap();
+        (m.len(), crate::scanner::ms_of(m.mtime(), m.mtime_nsec()))
+    }
+
+    #[test]
+    fn a_clips_picture_is_kept_only_for_the_file_the_converter_saved() {
+        let d = crate::converter::testutil::tempdir().unwrap();
+        let (clip, log) = (d.path().join("a.mp4"), d.path().join("runs.log"));
+        std::fs::write(&clip, b"original").unwrap();
+        let real = std::fs::canonicalize(&clip).unwrap();
+        let t = crate::thumbnails::Thumbnails::new(d.path().join("cache"), crate::thumbnails::fake::ffmpeg(d.path(), &log), 1);
+        let was = t.for_clip(&real).unwrap().unwrap();
+        let old = at(&clip);
+        std::fs::write(&clip, b"conv").unwrap();
+        let told = |new_size: u64, same_seconds: bool| {
+            let mut output = crate::scanner::ClipIdentity::of(&std::fs::metadata(&clip).unwrap());
+            output.size = new_size;
+            ReplacedClip { path: clip.to_string_lossy().into_owned(), old_size: old.0, old_mtime_ms: old.1, output, same_seconds, same_frame_times: false }
+        };
+        keep_picture(&t, &told(5, true));
+        keep_picture(&t, &told(4, false));
+        assert!(was.exists(), "another file, or frames moved: made again when asked");
+        let stale = told(4, true);
+        std::fs::write(d.path().join("other"), b"xxxx").unwrap();
+        std::fs::rename(d.path().join("other"), &clip).unwrap();
+        keep_picture(&t, &stale);
+        assert!(was.exists(), "a different four-byte file cannot inherit the picture");
+        keep_picture(&t, &told(4, true));
+        assert!(!was.exists());
+        assert!(t.for_clip(&real).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_clip_is_a_known_original_only_as_the_footage_list_read_it() {
+        let d = crate::converter::testutil::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        let cat = crate::catalog::Catalog::open(&root.join("catalog.sqlite")).unwrap();
+        let row = |rel: &str, codec: Option<&str>| (rel.to_string(), 10u64, 1.5f64, codec.map(String::from));
+        cat.update_codecs("v1", &[row("TeslaCam/a.mp4", Some("h264")), row("TeslaCam/b.mp4", Some("h265")), row("TeslaCam/c.mp4", None)], &[]).unwrap();
+        let known = known_originals(&cat, "v1", &root).unwrap();
+        // (the job's folder may be one below the vehicle's: the clip's whole path counts)
+        let clip = |rel: &str, size: u64, mtime: f64| known(&json!({ "sourcePath": root.join(rel), "sourceBytes": size, "mtimeMs": mtime }));
+        assert!(clip("TeslaCam/a.mp4", 10, 1.5));
+        assert!(!clip("TeslaCam/a.mp4", 11, 1.5) && !clip("TeslaCam/a.mp4", 10, 2.0), "changed since");
+        assert!(!clip("TeslaCam/b.mp4", 10, 1.5) && !clip("TeslaCam/c.mp4", 10, 1.5) && !clip("TeslaCam/d.mp4", 10, 1.5));
+        assert!(known_originals(&cat, "v1", &root.join("gone")).is_none(), "every header is read then");
+        rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap().execute("DROP TABLE clip_codecs", []).unwrap();
+        assert!(known_originals(&cat, "v1", &root).is_none());
     }
 }
 
@@ -1435,6 +1779,16 @@ mod event_queue_tests {
     }
 
     #[test]
+    fn a_closed_queue_ends_the_stream() {
+        let (q, mut rx) = EventQueue::new(10);
+        assert!(q.push("1"));
+        q.close();
+        assert!(!q.push("2"));
+        assert_eq!(rx.try_recv().unwrap(), "1");
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
+    }
+
+    #[test]
     fn a_page_that_keeps_reading_keeps_its_stream() {
         let (q, mut rx) = EventQueue::new(10);
         for _ in 0..100 {
@@ -1447,7 +1801,33 @@ mod event_queue_tests {
     }
 }
 
-/// GET /api/converter/events?client=<id>: the live updates (Server-Sent Events).
+/// One live-update stream gzipped, each update flushed so it arrives at once. A big job's update
+/// is a list of 256 clips much alike (about 100 KB), which this makes small.
+struct Zipped(Option<flate2::write::GzEncoder<Vec<u8>>>);
+
+impl Zipped {
+    fn new(on: bool) -> Zipped {
+        Zipped(on.then(|| flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(4))))
+    }
+
+    /// one update as sent
+    fn update(&mut self, text: String) -> std::io::Result<Vec<u8>> {
+        use std::io::Write;
+        let Some(z) = &mut self.0 else { return Ok(text.into_bytes()) };
+        z.write_all(text.as_bytes())?;
+        z.flush()?;
+        Ok(std::mem::take(z.get_mut()))
+    }
+
+    /// what is left to send once there are no more updates
+    fn end(&mut self) -> Option<Vec<u8>> {
+        self.0.take().and_then(|z| z.finish().ok())
+    }
+}
+
+/// GET /api/converter/events?client=<id>: the live updates (Server-Sent Events). They end at a
+/// ping once the session is over, or its account is an admin no longer (or is one now: the page
+/// reconnects as what it is).
 pub async fn events(srv: Arc<Server>, a: ApiRaw) -> Res {
     let accept = a.ctx.accept_encoding().to_string();
     let Some(conv) = srv.converter().cloned() else {
@@ -1456,33 +1836,168 @@ pub async fn events(srv: Arc<Server>, a: ApiRaw) -> Res {
             None => error_json(503, "Converter is starting", None, &accept),
         };
     };
+    let Some(check) = a.check else { return error_json(401, "Sign in first.", None, &accept) };
+    let admin = {
+        let c = check.clone();
+        tokio::task::spawn_blocking(move || c.admin_here()).await.unwrap_or(None)
+    };
+    let owner = check.owner();
     {
-        let mut n = conv.streams.lock().unwrap();
-        if *n >= MAX_STREAMS {
+        let mut open = conv.streams.lock().unwrap();
+        if open.len() >= MAX_STREAMS || !has_room(open.iter(), &owner) {
             return error_json(503, "Too many open connections.", None, &accept);
         }
-        *n += 1;
+        open.push(owner.clone());
     }
     let client: String = a.ctx.query.get("client").map(|c| c.encode_utf16().take(64).collect::<Vec<u16>>()).map(|u| String::from_utf16_lossy(&u)).unwrap_or_default();
     let (queue, rx) = EventQueue::new(MAX_QUEUED_BYTES);
     queue.push("event: hello\ndata: {}\n\n");
     let q = queue.clone();
-    let alive = conv.bridge.attach_events(&client, Box::new(move |text: &str| q.push(text)));
-    let guard = Stream { conv, client, alive };
+    let end = queue.clone();
+    let still = move || {
+        // (a database that cannot be read ends no stream)
+        let same = admin.is_none() || check.admin_here().is_none_or(|now| admin == Some(now));
+        let on = same && check.still_on();
+        if !on {
+            end.close();
+        }
+        on
+    };
+    let alive = conv.bridge.attach_events(&client, Box::new(move |text: &str| q.push(text)), Box::new(still));
+    let guard = Stream { conv, client, alive, owner };
     // (the stream ends when the page goes: the receiver is dropped, the bridge forgets the client;
     // or when the page stops reading: the queue overflows, closes, and the page reconnects)
-    let body = futures_util::stream::unfold((rx, queue, guard), |(mut rx, queue, guard)| async move {
-        let text = rx.recv().await?;
-        queue.taken(text.len());
-        Some((Ok::<_, std::convert::Infallible>(bytes::Bytes::from(text)), (rx, queue, guard)))
+    let gzip = accept.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "gzip");
+    let body = futures_util::stream::unfold((rx, queue, guard, Zipped::new(gzip)), |(mut rx, queue, guard, mut zipped)| async move {
+        let sent = match rx.recv().await {
+            Some(text) => {
+                queue.taken(text.len());
+                zipped.update(text)
+            }
+            None => Ok(zipped.end()?),
+        };
+        Some((sent.map(bytes::Bytes::from), (rx, queue, guard, zipped)))
     });
-    axum::http::Response::builder()
+    let mut r = axum::http::Response::builder()
         .status(200)
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-store")
-        .header("x-accel-buffering", "no")
-        .body(Body::from_stream(body))
-        .unwrap()
+        .header("x-accel-buffering", "no");
+    if gzip {
+        r = r.header("content-encoding", "gzip").header("vary", "Accept-Encoding");
+    }
+    r.body(Body::from_stream(body)).unwrap()
+}
+
+#[cfg(test)]
+mod zipped_tests {
+    use super::*;
+
+    #[test]
+    fn every_update_is_whole_as_it_is_sent_and_the_same_again_is_small() {
+        use std::io::Read;
+        let clips: String = (0..256).map(|n| format!("{{\"id\":\"item-{n:06}\",\"mtimeMs\":{}}}", n * 7919)).collect();
+        let text = |n: usize| format!("event: converter:progress\ndata: {n} {clips}\n\n");
+        let mut z = Zipped::new(true);
+        let mut sent = Vec::new();
+        let mut want = String::new();
+        for n in 0..3 {
+            let part = z.update(text(n)).unwrap();
+            assert!(n == 0 || part.len() < text(n).len() / 10, "{} bytes", part.len());
+            sent.extend(part);
+            want.push_str(&text(n));
+            // (all of it can be read now, the stream not ended)
+            let mut got = vec![0; want.len()];
+            flate2::read::GzDecoder::new(&sent[..]).read_exact(&mut got).unwrap();
+            assert_eq!(String::from_utf8(got).unwrap(), want);
+        }
+        sent.extend(z.end().unwrap());
+        assert!(z.end().is_none());
+        let mut got = String::new();
+        flate2::read::GzDecoder::new(&sent[..]).read_to_string(&mut got).unwrap();
+        assert_eq!(got, want);
+        let mut plain = Zipped::new(false);
+        assert_eq!(plain.update(text(1)).unwrap(), text(1).into_bytes());
+        assert!(plain.end().is_none());
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    fn until(done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("not within 10 s");
+    }
+
+    #[test]
+    fn many_converted_clips_are_told_at_once_and_once_more_at_the_end() {
+        let told = Arc::new(AtomicUsize::new(0));
+        let every = Duration::from_millis(1500);
+        let p = Paced::new(every);
+        let clip = || {
+            let told = told.clone();
+            p.tell(move || {
+                told.fetch_add(1, SeqCst);
+            });
+        };
+        (0..100).for_each(|_| clip());
+        assert_eq!(told.load(SeqCst), 1, "the first at once");
+        until(|| told.load(SeqCst) == 2);
+        std::thread::sleep(every + Duration::from_millis(100));
+        assert_eq!(told.load(SeqCst), 2, "the others together");
+        clip();
+        assert_eq!(told.load(SeqCst), 3, "after a quiet time at once");
+    }
+
+    #[test]
+    fn a_running_jobs_line_is_written_seldom_its_pause_at_once_and_never_after_its_end() {
+        let every = Duration::from_millis(1500);
+        let lines = RowLines::new(every);
+        let turn: JobRev = Default::default();
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+        let keeps = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let show = |line: &str, rest: &str, failed: u64| {
+            let (w, k) = (written.clone(), keeps.clone());
+            let _held = turn.lock().unwrap();
+            let line = ActivityLine { detail: line.to_string(), result: json!({"detail":line}) };
+            lines.show(1, line, rest, failed, turn.clone(), move |l| {
+                assert_eq!(l.result["detail"], l.detail);
+                w.lock().unwrap().push(l.detail.clone());
+                k.load(SeqCst)
+            });
+        };
+        let all = || written.lock().unwrap().clone();
+        for n in 0..100 {
+            show(&format!("step {n}"), "", 0);
+        }
+        assert_eq!(all(), ["step 0"]);
+        until(|| all().len() == 2);
+        assert_eq!(all()[1], "step 99", "the newest line");
+        // into a pause, out of it, and another failed clip: at once
+        show("paused", "paused", 0);
+        show("on", "", 0);
+        show("one failed", "", 1);
+        assert_eq!(all()[2..], ["paused", "on", "one failed"]);
+        // a line that waits when the job ends is not written
+        show("late", "", 1);
+        lines.forget(1);
+        std::thread::sleep(every + Duration::from_millis(200));
+        assert_eq!(all().len(), 5);
+        // one that was not kept is written again
+        keeps.store(false, SeqCst);
+        show("a", "", 0);
+        keeps.store(true, SeqCst);
+        show("a", "", 0);
+        assert_eq!(all()[5..], ["a", "a"]);
+    }
 }
 
 /// Off-peak only: whether power is cheapest now. Rates that cannot be read are not "cheap now", so
@@ -1712,6 +2227,15 @@ mod slim_tests {
     //! A live snapshot is slimmed from its Snap as slim did from the whole snapshot.
     use super::*;
     use crate::converter::service::{snap_tests as jobs, Snap};
+
+    #[test]
+    fn the_clips_in_hand_are_those_the_whole_job_shows() {
+        let snap = Snap::of(&jobs::job("in-hand", 300));
+        let full = snap.to_value();
+        let want: Vec<String> = full["items"].as_array().unwrap().iter().filter(|i| i["state"] == "processing").map(|i| format!("/footage/TeslaCam/{}", i["relativePath"].as_str().unwrap())).collect();
+        assert_eq!(want.len(), 1);
+        assert_eq!(in_hand(&snap), want);
+    }
 
     fn reference_slim(s: &Value) -> Value {
         let mut out = s.clone();

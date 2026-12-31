@@ -8,7 +8,8 @@ import { resultText, errorWords } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
 import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
-import { h, ico, api, conv, app, car, carRoot, size, perSec, pc, fixed, count, span, stampFull, watt, wh, cash, ok, toast, ask, act, local, segs, onSegs, pill, bar, panelHead, bus, debounce, CLIENT, liveDraw, clockPref } from '../core.js';
+import { fillServerClock } from '/web/serverClock.js';
+import { h, ico, api, conv, app, car, carRoot, size, perSec, pc, fixed, count, span, stampFull, watt, wh, cash, ok, toast, ask, act, local, segs, onSegs, pill, bar, panelHead, bus, debounce, CLIENT, liveDraw, clockPref, wall } from '../core.js';
 import { dial, setDial, ring, setRing } from '../gauges.js';
 import { splitDevices, deviceLabel, laneValue, jobLanes, groupMemory, groupBodyId, wireGroups } from '../nodelanes.js';
 
@@ -56,6 +57,8 @@ const must = (r) => {
   if (r?.ok) return r.value;
   throw Object.assign(new Error(why(r?.error)), { code: r?.error?.code });
 };
+// a cancel that failed for the connection, the moment or the account: nothing is wrong with the job
+const NOT_THE_JOB = /^(NETWORK_ERROR|TIMEOUT|SIGNED_OUT|JOB_ACTIVE|SERVICE_SHUTDOWN|CANCELLED|CONVERTER_STARTING|HTTP_\d+)$|only watch|home network/i;
 const TONE = { encoding: 'cyan', discovering: 'mag', waiting: 'mag', staging: 'mag', verifying: 'cyan', copying: 'cyan', replacing: 'cyan', 'writing-telemetry': 'cyan', paused: 'org', paused_network: 'org', completed: 'grn', failed: 'red', cancelled: '' };
 const TACH = [60, 120, 240, 480, 960, 1920, 3840];
 
@@ -162,9 +165,14 @@ export default {
       const items = (snap.items || []).filter((i) => i.kind === 'video');
       const c = { total: items.length, completed: 0, skipped: 0, failed: 0, queued: 0, processing: 0 };
       for (const i of items) c[i.state] = (c[i.state] || 0) + 1;
-      if (snap.itemsTruncated && snap.itemStateCounts) {
-        const s = snap.itemStateCounts;
-        Object.assign(c, { total: snap.itemCount, completed: s.completed, skipped: s.skipped, failed: s.failed, queued: s.queued, processing: s.active });
+      // File totals also include thumbnails and event data. Use the full clip
+      // counts when the server has trimmed the list of individual rows.
+      const videos = snap.videoStateCounts;
+      if (videos) {
+        c.total = Object.values(videos).reduce((sum, n) => sum + n, 0);
+        for (const key of Object.keys(c)) {
+          if (key !== 'total') c[key] = videos[key === 'processing' ? 'active' : key] || 0;
+        }
       }
       c.done = c.completed + c.skipped + c.failed;
       return c;
@@ -188,8 +196,9 @@ export default {
     }
 
     // ---------- header ----------
+    let refused = null; // the job whose cancel the server refused: it can be set aside
     function drawHead() {
-      if (startupError) {
+      if (startupError?.code) {
         const failed = startupError.code === 'CONVERTER_FAILED';
         setHtml($('#e-state'), pill(failed ? 'failed' : 'starting', failed ? 'red' : 'org'));
         $('#e-sub').textContent = failed ? why(startupError) : 'The converter is starting…';
@@ -204,10 +213,10 @@ export default {
       $('#e-paused').hidden = !since;
       bus.emit('converter-state', s?.state || null);
       const jc = jobCar();
-      $('#e-sub').textContent = s ? `${jc?.name || s.config?.sourceRoot || ''} → ${String(s.config?.codec || '').toUpperCase()} · ${s.config?.outputMode === 'replace' ? 'replacing originals' : `copies in ${s.config?.destinationRoot}`} · verify ${window.SentryVehicleEncoding.verifyWords(s.config)}${s.config?.autoConvert ? ' · automatic' : ''} · started ${stampFull(s.createdAt)} · job ${s.id.slice(0, 8)}` : problem || 'The engine is off. Fill in the tune-up sheet to start a conversion.';
+      $('#e-sub').textContent = s ? `${jc?.name || s.config?.sourceRoot || ''} → ${String(s.config?.codec || '').toUpperCase()} · ${s.config?.outputMode === 'replace' ? 'replacing originals' : `copies in ${s.config?.destinationRoot}`} · verify ${s.config ? window.SentryVehicleEncoding.verifyWords(s.config) : 'unavailable'}${s.config?.autoConvert ? ' · automatic' : ''} · started ${stampFull(s.createdAt)} · job ${s.id.slice(0, 8)}` : problem || 'The engine is off. Fill in the tune-up sheet to start a conversion.';
       const recovery = recoveryText(s);
       if (recovery) {
-        $('#e-acts').innerHTML = `<p role="status">${h(recovery)}</p>`;
+        setHtml($('#e-acts'), `<p role="status">${h(recovery)}</p>`);
         $('#e-backup').replaceChildren();
         delete $('#e-backup').dataset.html;
         return;
@@ -219,7 +228,10 @@ export default {
       if (s && ACTIVE.has(s.state)) a.push(`<button class="btn danger" type="button" data-job="cancel">${ico('stop')}Cancel</button>`);
       if (s && !RUNNING.has(s.state) && c?.failed) a.push(`<button class="btn" type="button" data-job="retryFailed">${ico('refresh')}Retry failed</button>`);
       if (s && s.state === 'completed') a.push(`<button class="btn" type="button" data-job="dismissSummary">${ico('check')}Dismiss</button>`);
-      if (s && (s.state === 'paused' || s.state === 'paused_network' || s.recovery)) a.push(`<button class="btn ghost" type="button" data-job="discard">Set aside…</button>`);
+      // (one stopped while an original was being replaced is never cleared away)
+      const midSwap = s?.recovery || /^recovery.required$/i.test(s?.failure?.code || s?.error?.code || '');
+      if (s && (s.state === 'cancelled' || s.state === 'failed') && !midSwap) a.push(`<button class="btn" type="button" data-job="clear">${ico('check')}Clear</button>`);
+      if (s && (s.recovery || (ACTIVE.has(s.state) && refused === s.id))) a.push(`<button class="btn ghost" type="button" data-job="discard">Set aside…</button>`);
       setHtml($('#e-acts'), a.join(''));
       // leftover files of an earlier replace (redrawn only when they change: an open list stays open)
       const bc = backupCleanupHtml(s?.backupCleanup, h, 'backup-cleanup');
@@ -234,13 +246,19 @@ export default {
       if (b) jobAct(b.dataset.job, b);
     });
     async function jobAct(name, btn) {
-      if (!snap) return;
+      if (!snap || startupError?.code || recoveryText(snap)) return;
+      const { id } = snap;
       if (name === 'cancel' && !(await ask({ title: 'Cancel this conversion?', body: '<p>Clips already converted stay converted, the rest stay as they are. An original is never left half-replaced.</p>', yes: 'Cancel conversion', no: 'Keep going', danger: true }))) return;
       if (name === 'discard' && !(await ask({ title: 'Set this job aside?', body: '<p>Only for a job that can neither resume nor cancel. Its record stays on the server and the Encoder moves on.</p>', yes: 'Set aside', danger: true }))) return;
       await act(btn, async () => {
-        const out = must(await call(name, { jobId: snap.id }));
-        if (name === 'discard' || name === 'dismissSummary') { snap = name === 'discard' ? out : null; rev = -1; } else if (out?.id) take(out, true);
-        toast({ pause: 'Paused.', resume: 'Resumed.', cancel: 'Cancelled.', retryFailed: 'Retrying the failed clips.', dismissSummary: 'Dismissed.', discard: 'Set aside.' }[name]);
+        if (!alive || snap?.id !== id || startupError?.code || recoveryText(snap)) return;
+        const r = await call(name === 'clear' ? 'discard' : name, { jobId: id });
+        if (!alive || snap?.id !== id) return;
+        if (!r?.ok && name === 'cancel' && !NOT_THE_JOB.test(r?.error?.code || '')) { refused = id; drawAll(); }
+        const out = must(r);
+        // (discard and clear answer with the job that comes next, or none)
+        if (name === 'discard' || name === 'clear' || name === 'dismissSummary') { snap = name === 'dismissSummary' ? null : out; rev = -1; } else if (out?.id) take(out, true);
+        toast({ pause: 'Paused.', resume: 'Resumed.', cancel: 'Cancelled.', retryFailed: 'Retrying the failed clips.', dismissSummary: 'Dismissed.', discard: 'Set aside.', clear: 'Cleared.' }[name]);
         drawAll();
       });
     }
@@ -259,9 +277,12 @@ export default {
       setDial($('#e-tach'), fps, fps ? fixed(fps, 0) : '0', RUNNING.has(s?.state) ? 'frames / s' : !s && problem ? 'not shown' : 'engine off');
       const done = c ? c.done : 0;
       setRing(el, c?.total ? done / c.total : 0, c ? `${done}/${c.total}` : '0/0', c?.total ? `${pc((done / c.total) * 100)}${s?.discoveryComplete === false ? ' · still finding clips' : ''}` : problem ? 'not shown' : 'no job');
-      const elapsed = s ? ((RUNNING.has(s.state) ? Date.now() : s.updatedAt) - s.createdAt) : null;
+      // (working time only: a night-only job is paused most of the day)
+      const elapsed = s ? Math.max(0, (RUNNING.has(s.state) ? Date.now() : s.updatedAt) - s.createdAt - (s.pausedMs || 0)) : null;
       const left = c ? c.total - done : 0;
-      const per = done > 0 && elapsed ? elapsed / done : null;
+      // (skipped clips took no time, so they say nothing about the ones to come)
+      const made = c ? c.completed + c.failed : 0;
+      const per = made > 0 && elapsed ? elapsed / made : null;
       const eta = per && left > 0 && RUNNING.has(s?.state) ? per * left : null;
       const srcB = s?.counters?.sourceVideoBytes || 0;
       const outB = s?.counters?.outputVideoBytes || 0;
@@ -271,7 +292,7 @@ export default {
       const r = (label, value, sub, tone = '') => `<div class="rd ${tone}"><span class="rd-l">${h(label)}</span><b class="num">${value}</b><span class="rd-s">${h(sub)}</span></div>`;
       $('#e-read').innerHTML = [
         r('Speed', h(thr ? perSec(thr) : '—'), 'source read per second'),
-        r('Time left', h(eta ? span(eta) : '—'), elapsed ? `running ${span(elapsed)}` : 'not running'),
+        r('Time left', `${eta && s?.discoveryComplete === false ? '<span class="small faint">at least</span> ' : ''}${h(eta ? span(eta) : '—')}`, elapsed ? `running ${span(elapsed)}` : 'not running'),
         r(s?.config?.outputMode === 'separate' ? 'Copies smaller by' : 'Saved', h(size(s?.counters?.savedBytes)), srcB ? `${pc((1 - outB / srcB) * 100, 1)} smaller` : '—', 'grn'),
         r('Failed', c ? String(c.failed) : '—', c?.failed ? 'originals kept' : 'none', c?.failed ? 'red' : ''),
         r('Lanes', `${live?.encodingNow ?? enc?.workers?.length ?? 0}<span class="faint">/${conc}</span>`, `${live?.waitingOnNode || 0} clips waiting on nodes`),
@@ -371,13 +392,20 @@ export default {
       const order = { processing: 0, failed: 1, queued: 2, completed: 3, skipped: 4, cancelled: 5 };
       const list = items.filter((i) => pick(i) && (!q || `${i.relativePath} ${i.state} ${i.resultCode || ''} ${i.failure?.detail || ''}`.toLowerCase().includes(q)))
         .sort((a, b) => (order[a.state] ?? 9) - (order[b.state] ?? 9) || String(a.relativePath).localeCompare(String(b.relativePath)));
-      $('#e-itemn').textContent = `${list.length} shown of ${snap?.itemCount || items.length}${snap?.itemsTruncated ? ' (the server sends the newest 256)' : ''}`;
-      $('#e-items').innerHTML = `<thead><tr><th>Clip</th><th>Group</th><th>Camera</th><th>State</th><th class="r">In</th><th class="r">Out</th><th class="r">Smaller by</th><th class="r">Tries</th></tr></thead><tbody>
+      // (of a long job the server sends a part of the clips, and how many there are in each state)
+      const part = Boolean(snap?.itemsTruncated && snap.itemStateCounts);
+      const [key, word] = { active: ['active', ' active'], queued: ['queued', ' waiting'], done: ['completed', ' done'], failed: ['failed', ' failed'], skipped: ['skipped', ' skipped'] }[flt.state] || ['', ''];
+      const all = part && key ? snap.itemStateCounts[key] || 0 : snap?.itemCount || items.length;
+      const inAll = `${all.toLocaleString()}${word}`;
+      $('#e-itemn').textContent = !part ? `${list.length} shown of ${all}` : q ? `${list.length} found in the part of the list shown here (${inAll} in all)` : `${list.length} of ${inAll} shown`;
+      const none = !part || !all ? 'No clip matches.' : q ? 'No clip matches in the part of the list shown here.' : `${inAll}, but none of them is in the part of the list shown here.`;
+      // (a speed update comes twice a second and changes no row: the table is left alone then)
+      setHtml($('#e-items'), `<thead><tr><th>Clip</th><th>Group</th><th>Camera</th><th>State</th><th class="r">In</th><th class="r">Out</th><th class="r">Smaller by</th><th class="r">Tries</th></tr></thead><tbody>
         ${list.slice(0, 400).map((i) => {
           const [l, tone] = itemLabel(i);
           const saved = i.outputBytes && i.sourceBytes && i.kind === 'video' ? (1 - i.outputBytes / i.sourceBytes) * 100 : null;
           return `<tr><td data-label="Clip" class="mono small wrap-any">${h(String(i.relativePath || '').split('/').slice(-2).join('/'))}</td><td data-label="Group" class="small">${h(String(i.group || '').replace('Clips', ''))}</td><td data-label="Camera" class="small">${h(i.camera || i.assetType || '')}</td><td data-label="State">${pill(l, tone)}${whyBox(i)}</td><td data-label="In" class="r num">${size(i.sourceBytes)}</td><td data-label="Out" class="r num">${i.outputBytes ? size(i.outputBytes) : '—'}</td><td data-label="Smaller by" class="r num">${saved === null ? '—' : pc(saved, 1)}</td><td data-label="Tries" class="r num">${i.attempts ?? 0}</td></tr>`;
-        }).join('') || `<tr><td colspan="8" class="dim">${snap ? 'No clip matches.' : problem ? h(problem) : 'No conversion yet.'}</td></tr>`}</tbody>`;
+        }).join('') || `<tr><td colspan="8" class="dim">${snap ? h(none) : problem ? h(problem) : 'No conversion yet.'}</td></tr>`}</tbody>`);
     }
     onSegs(el, 'ist', (x) => { flt.state = x; drawItems(); });
     $('#e-iq').addEventListener('input', debounce((e) => { flt.q = e.target.value; drawItems(); }, 120));
@@ -580,6 +608,20 @@ export default {
 
     // ---------- automatic ----------
     let readWhy = () => '';
+    let readLine = () => ''; // the small line below: what it does now and when it checks next
+    /** The reason and the small line, written again; the form and what was typed in it stay. */
+    function showAuto() {
+      const line = $('#e-auto [data-auto-line]');
+      if (line && line.textContent !== readLine()) line.textContent = readLine();
+      const note = $('#e-auto [data-auto-why]');
+      const why = readWhy();
+      const text = why ? `${why}.` : '';
+      if (!note) return;
+      if (note.textContent !== text) note.textContent = text;
+      note.hidden = !text;
+    }
+    // the hours of the day in the chosen clock
+    const hourOptions = (chosen) => Array.from({ length: 24 }, (_, i) => `<option value="${i}"${i === chosen ? ' selected' : ''}>${h(wall(`${String(i).padStart(2, '0')}:00`, false))}</option>`).join('');
     const nameOfRoot = (root) => app.vehicles.find((x) => carRoot(x) === root || x.root === root)?.name || '';
     function drawAuto() {
       const box = $('#e-auto');
@@ -591,9 +633,17 @@ export default {
       const on = Boolean(s.enabled && mine);
       const w = s.window;
       const wm = !w ? 'none' : w.follow === 'off-peak' ? 'offpeak' : 'hours';
-      const as = auto.status || {};
-      const last = as.sources?.[src] || {};
-      const line = as.checking ? 'checking for new clips…' : as.activeJobId ? `converting ${as.activeSource === src ? 'this vehicle' : 'another vehicle'}` : as.pausedForWindow ? 'waiting for the time window' : last.error ? `last check failed: ${WHY[last.error] || last.error}` : Number.isSafeInteger(last.lastNewFiles) ? `${last.lastNewFiles} new clips at ${stampFull(last.lastCheckAt)}` : '';
+      const lineNow = () => {
+        const as = auto?.status || {};
+        const last = as.sources?.[src] || {};
+        const set = auto?.settings?.configs?.length || 0;
+        return [
+          as.checking ? 'checking for new clips…' : as.activeJobId ? `converting ${as.activeSource === src ? 'this vehicle' : 'another vehicle'}` : as.pausedForWindow ? 'waiting for the time window' : last.error ? `last check failed: ${(WHY[last.error] || errorWords(last.error)).replace(/\.$/, '')}` : Number.isSafeInteger(last.lastNewFiles) ? `${count(last.lastNewFiles, 'new clip')} at ${stampFull(last.lastCheckAt)}` : '',
+          as.nextCheckAt ? `next check ${stampFull(as.nextCheckAt)}` : '',
+          set ? `${count(set, 'vehicle')} set up` : ''
+        ].filter(Boolean).join(' · ');
+      };
+      readLine = lineNow;
       const whyNow = () => { const now = auto?.settings || {}; return now.enabled && (now.configs || []).some((c) => c.sourceRoot === src) ? autoWhy(auto, src, nameOfRoot) : ''; };
       readWhy = whyNow;
       const why = whyNow();
@@ -604,15 +654,19 @@ export default {
           <label class="chk span-all"><input type="checkbox" name="on"${on ? ' checked' : ''}> Convert ${h(veh?.name || 'this vehicle')}'s new clips automatically</label>
           <label class="fld">Check every<select class="in" name="interval">${[[15, '15 min'], [30, '30 min'], [60, '1 hour'], [180, '3 hours'], [360, '6 hours'], [720, '12 hours'], [1440, '24 hours']].map(([m, l]) => `<option value="${m}"${(s.intervalMinutes || 60) === m ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
           <label class="fld">When<select class="in" name="wmode"><option value="none"${wm === 'none' ? ' selected' : ''}>Any time</option><option value="hours"${wm === 'hours' ? ' selected' : ''}>Between hours</option><option value="offpeak"${wm === 'offpeak' ? ' selected' : ''}>Off-peak electricity</option></select></label>
-          <label class="fld" data-w${wm === 'hours' ? '' : ' hidden'}>From hour<input class="in num" type="number" inputmode="numeric" min="0" max="23" name="start" value="${w?.startHour ?? 1}"></label>
-          <label class="fld" data-w${wm === 'hours' ? '' : ' hidden'}>To hour<input class="in num" type="number" inputmode="numeric" min="0" max="23" name="end" value="${w?.endHour ?? 6}"></label>
+          <label class="fld" data-w${wm === 'hours' ? '' : ' hidden'}>From<select class="in" name="start">${hourOptions(w?.startHour ?? 1)}</select></label>
+          <label class="fld" data-w${wm === 'hours' ? '' : ' hidden'}>To<select class="in" name="end">${hourOptions(w?.endHour ?? 6)}</select></label>
+          <div class="span-all" data-w${wm === 'hours' ? '' : ' hidden'}><p class="small faint wrap-any" data-server-clock hidden></p></div>
           <label class="chk span-all"><input type="checkbox" name="hold"${s.holdManual ? ' checked' : ''}> Hold my own conversions to the window too</label>
           <label class="chk span-all"><input type="checkbox" name="keep"${s.keepRunning ? ' checked' : ''}> Keep running past the window until the job ends</label>
           <div class="row span-all"><button class="btn go" type="submit">Save automatic</button><button class="btn" type="button" id="e-autonow">${ico('refresh')}Check now</button></div>
         </form>
         <p class="small" style="margin-top:8px" data-auto-why${why ? '' : ' hidden'}>${why ? `${h(why)}.` : ''}</p>
-        <p class="small faint" style="margin-top:8px">${h(line)}${as.nextCheckAt ? ` · next check ${h(stampFull(as.nextCheckAt))}` : ''}${(s.configs || []).length ? ` · ${count((s.configs || []).length, 'vehicle')} set up` : ''}</p>`;
+        <p class="small faint" style="margin-top:8px" data-auto-line>${h(lineNow())}</p>`;
+      fillServerClock(box, { h24: () => clockPref.h24 });
       const f = $('#e-autof');
+      const formNow = () => [f.on.checked, f.interval.value, f.wmode.value, f.start.value, f.end.value, f.hold.checked, f.keep.checked].join();
+      const asDrawn = formNow();
       f.wmode.onchange = () => f.querySelectorAll('[data-w]').forEach((n) => { n.hidden = f.wmode.value !== 'hours'; });
       f.onsubmit = async (e) => {
         e.preventDefault();
@@ -634,26 +688,53 @@ export default {
           drawAuto();
         });
       };
-      $('#e-autonow').onclick = (e) => act(e.currentTarget, async () => { auto = must(await call('checkAutoNow')); toast(checkedNow(auto, src, nameOfRoot)); drawAuto(); });
+      $('#e-autonow').onclick = (e) => act(e.currentTarget, async () => {
+        auto = must(await call('checkAutoNow'));
+        const typed = formNow() !== asDrawn;
+        toast(`${checkedNow(auto, src, nameOfRoot)}${typed ? ' Your changes are not saved yet: press Save automatic.' : ''}`);
+        // (what was typed stays; an untouched form shows settings changed elsewhere)
+        if (!typed && JSON.stringify(auto.settings || {}) !== JSON.stringify(s)) drawAuto(); else showAuto();
+      });
     }
 
     // ---------- dyno run (benchmark) ----------
+    // a result's runs, one per codec; with two or more GPUs the server answers { devices: [{ device, codecs }] }
+    const benchRuns = (r) => (!r ? [] : r.devices ? r.devices.flatMap((d) => (d.codecs || []).map((c) => ({ ...c, device: d.device }))) : r.codecs || [r]);
+    // the device a run was made on, null when it is not listed now (only one of several GPUs is named by the server)
+    function testedOn(run) {
+      if (run.device?.id) return devices.find((d) => d.id === run.device.id) || null;
+      if (run.encoder && !run.encoder.hardware) return devices.find((d) => d.kind === 'cpu') || null;
+      const gpus = devices.filter((d) => d.kind !== 'cpu' && d.kind !== 'node');
+      const id = devAnswer?.defaultDevices?.[run.codec] || devAnswer?.defaultDevice;
+      return (gpus.length === 1 ? gpus[0] : gpus.find((d) => d.id === id)) || null;
+    }
+    function useLevel(run) {
+      const n = Number(run.best.level);
+      // (with several devices each has its own number, and only those are used)
+      const on = devices.length > 1 ? testedOn(run) : null;
+      if (devices.length > 1 && !on) { toast(`${run.device?.name || 'The device that was tested'} is not here right now, so nothing was changed.`, 'bad'); return; }
+      form.concurrency = n;
+      if (on) form.lanes[on.id] = n;
+      save();
+      drawForm();
+      toast(on ? `${on.name || on.id}: ${n} at once for new conversions.` : `Set to ${n} at once.`);
+    }
     function drawBench() {
       const b = bench;
       const p = b.progress;
-      const runs = b.result?.codecs || (b.result ? [b.result] : []);
+      const runs = benchRuns(b.result);
       $('#e-bench').innerHTML = `${panelHead(`${ico('tacho')}Dyno run (benchmark)`, b.running ? pill('running', 'cyan') : '')}
         <p class="small dim">Encodes copies of a few sample clips at 1, 2, 4… at once and suggests the fastest setting. Originals are only read.</p>
         <div class="row" style="margin-top:10px">${segs('bcodec', [['h265', 'H.265'], ['av1', 'AV1'], ['both', 'Both']], local.get('bcodec', 'h265'), 'Benchmark codec')}
           ${b.running ? `<button class="btn danger" type="button" id="e-bcancel">${ico('stop')}Stop</button>` : `<button class="btn" type="button" id="e-brun"${snap && ACTIVE.has(snap.state) ? ' disabled' : ''}>${ico('tacho')}Run the dyno</button>`}</div>
-        ${b.running ? `<div class="stack" style="margin-top:10px">${bar(p?.total ? ((p.index || 0) / p.total) * 100 : 4)}<span class="small mono">${h(p ? `${p.codec ? `${String(p.codec).toUpperCase()} · ` : ''}${p.step}${p.level ? ` · ${p.level} at once` : ''}${p.total ? ` · ${p.index}/${p.total}` : ''}` : 'starting…')}</span></div>` : ''}
-        ${runs.map((r) => `<div class="bench"><b>${h(String(r.codec || '').toUpperCase())}</b> <span class="small faint">${h(r.error ? why({ code: r.error }) : `${r.encoder?.codec || ''}${r.encoder?.hardware ? ' (hardware)' : ''} · ${r.clips} sample clips`)}</span>
+        ${b.running ? `<div class="stack" style="margin-top:10px">${bar(p?.total ? ((p.index || 0) / p.total) * 100 : 4)}<span class="small mono">${h(p ? `${p.device?.name ? `${p.device.name} · ` : ''}${p.codec ? `${String(p.codec).toUpperCase()} · ` : ''}${p.step}${p.level ? ` · ${p.level} at once` : ''}${p.total ? ` · ${p.index}/${p.total}` : ''}` : 'starting…')}</span></div>` : ''}
+        ${runs.map((r, i) => `<div class="bench"><b>${h([r.device?.name || r.device?.id, String(r.codec || '').toUpperCase()].filter(Boolean).join(' · '))}</b> <span class="small faint">${h(r.error ? why({ code: r.error }) : `${r.encoder?.codec || ''}${r.encoder?.hardware ? ' (hardware)' : ''} · ${r.clips} sample clips`)}</span>
           ${(r.results || []).length ? `<div class="tblwrap"><table class="tbl"><thead><tr><th>At once</th><th class="r">Clips/min</th><th class="r">fps</th><th class="r">Saved</th><th class="r">Time</th><th></th></tr></thead><tbody>${r.results.map((x) => `<tr class="${r.best?.level === x.level ? 'hi' : ''}"><td class="num">${h(x.level)}</td><td class="r num">${fixed(x.filesPerMinute, 1)}</td><td class="r num">${fixed(x.fps, 0)}</td><td class="r num">${ok(x.savedPercent) ? pc(x.savedPercent, 1) : '—'}</td><td class="r num">${h(x.seconds)} s</td><td>${x.ok ? (r.best?.level === x.level ? pill('best', 'grn') : '') : pill(`${x.failed} failed`, 'red')}</td></tr>`).join('')}</tbody></table></div>` : ''}
-          ${r.best ? `<button class="btn sm" type="button" data-use="${h(r.best.level)}">Use ${h(r.best.level)} at once</button>` : ''}</div>`).join('')}`;
+          ${r.best ? `<button class="btn sm" type="button" data-use="${i}">Use ${h(r.best.level)} at once</button>` : ''}</div>`).join('')}`;
       onSegs($('#e-bench'), 'bcodec', (x) => local.set('bcodec', x));
       $('#e-brun')?.addEventListener('click', runBench);
       $('#e-bcancel')?.addEventListener('click', async () => { await call('cancelBenchmark'); toast('Stopping the dyno run…'); });
-      el.querySelectorAll('[data-use]').forEach((x) => { x.onclick = () => { form.concurrency = Number(x.dataset.use); save(); drawForm(); toast(`Set to ${form.concurrency} at once.`); }; });
+      el.querySelectorAll('[data-use]').forEach((x) => { x.onclick = () => useLevel(runs[Number(x.dataset.use)]); });
     }
     async function runBench() {
       const veh = formCar();
@@ -668,27 +749,43 @@ export default {
     }
 
     // ---------- converter log ----------
+    // the lines the server sent last and their mark: with it, it answers { same: true } while nothing is new
+    let logged = null;
+    let logMark = '';
+    function drawLog() {
+      if (!logged) return;
+      liveDraw($('#e-log'), () => {
+        const all = $('#e-logall').checked;
+        const q = $('#e-logq').value.toLowerCase();
+        const lines = logged.filter((l) => (all || /converter|nodes|stats/.test(l.scope)) && (!q || `${l.scope} ${l.message}`.toLowerCase().includes(q)));
+        $('#e-logn').textContent = `${lines.length} lines`;
+        $('#e-log').innerHTML = lines.length ? lines.slice(0, 200).map((l) => `<div class="ll ${h(l.level)}"><span class="ll-t num">${h(stampFull(l.at))}</span><span class="ll-l">${h(l.level)}</span><span class="ll-s">${h(l.scope)}</span><span class="ll-m">${h(l.message)}</span></div>`).join('') : '<p class="small dim ll-empty">Nothing from the converter yet.</p>';
+      }, 'hz:e-log');
+    }
     async function loadLog() {
       try {
-        const all = $('#e-logall').checked;
-        const out = await api('/api/logs?level=all&limit=400', { timeout: 15000 });
-        const q = $('#e-logq').value.toLowerCase();
-        const lines = (out.lines || []).filter((l) => (all || /converter|nodes|stats/.test(l.scope)) && (!q || `${l.scope} ${l.message}`.toLowerCase().includes(q)));
-        liveDraw($('#e-log'), () => {
-          $('#e-logn').textContent = `${lines.length} lines`;
-          $('#e-log').innerHTML = lines.length ? lines.slice(0, 200).map((l) => `<div class="ll ${h(l.level)}"><span class="ll-t num">${h(stampFull(l.at))}</span><span class="ll-l">${h(l.level)}</span><span class="ll-s">${h(l.scope)}</span><span class="ll-m">${h(l.message)}</span></div>`).join('') : '<p class="small dim ll-empty">Nothing from the converter yet.</p>';
-        }, 'hz:e-log');
-      } catch (err) { liveDraw($('#e-log'), () => { $('#e-log').textContent = err.message; }, 'hz:e-log'); }
+        const out = await api(`/api/logs?level=all&limit=400&known=${encodeURIComponent(logMark)}`, { timeout: 15000 });
+        if (out.same) return;
+        logged = out.lines || [];
+        logMark = out.mark || '';
+        drawLog();
+      } catch (err) {
+        // (without the mark the next answer has the lines again, in place of this message)
+        logged = null;
+        logMark = '';
+        liveDraw($('#e-log'), () => { $('#e-log').textContent = err.message; }, 'hz:e-log');
+      }
     }
     $('#e-logref').onclick = loadLog;
-    $('#e-logall').onchange = loadLog;
-    $('#e-logq').addEventListener('input', debounce(loadLog, 200));
+    $('#e-logall').onchange = drawLog;
+    $('#e-logq').addEventListener('input', debounce(drawLog, 200));
 
     // ---------- live ----------
     function take(s, force = false) {
       if (!s || !s.id) return;
       if (snap && s.id === snap.id && !force && Number.isSafeInteger(s.revision) && s.revision < rev) return;
       if (snap && s.id === snap.id && !s.items && snap.items) s = { ...snap, ...s, items: snap.items, pause: s.pause };
+      startupError = null;
       snap = withKeptOriginals(s);
       rev = s.revision ?? rev;
     }
@@ -720,11 +817,9 @@ export default {
     }
     function connect() {
       es = new EventSource(`/api/converter/events?client=${encodeURIComponent(me)}`);
-      let first = true;
       es.addEventListener('hello', async () => {
         await call('subscribeProgress');
-        if (!first) refresh();
-        first = false;
+        refresh(); // (the job may have changed while no events came)
       });
       es.addEventListener('converter:progress', (e) => {
         let p;
@@ -782,8 +877,13 @@ export default {
     outRoots = dataVol ? [`${dataVol}/converted`] : [];
     enc = st?.encoder || null;
     power = st?.power || null;
-    if (params.get('vehicle')) form.vehicle = params.get('vehicle');
-    else if (params.get('new') && v0) form.vehicle = v0.id;
+    // the car of the link, else the one chosen at the top (by now: this took a moment); what was set up for another car's folder is not this one's
+    const want = params.get('vehicle') || (car() || v0)?.id;
+    if (want && form.vehicle !== want) {
+      // (a form saved before it named its car keeps its folder when there is one car only)
+      if (form.vehicle || app.vehicles.length > 1) form.dest = '';
+      form.vehicle = want;
+    }
     drawForm();
     drawAuto();
     drawBench();
@@ -799,7 +899,7 @@ export default {
     loadLog();
     logTimer = setInterval(() => { if (document.visibilityState === 'visible' && snap && ACTIVE.has(snap.state)) loadLog(); }, 5000);
     if (params.get('new')) $('#e-form')?.scrollIntoView({ block: 'start' });
-    const stopWhy = keepWhy(() => $('#e-auto [data-auto-why]'), async () => { auto = must(await call('getAuto')); if (freshPause(snap, auto)) drawAll(); return readWhy(); });
+    const stopWhy = keepWhy(() => $('#e-auto [data-auto-why]'), async () => { auto = must(await call('getAuto')); if (freshPause(snap, auto)) drawAll(); showAuto(); return readWhy(); });
 
     return {
       unmount() {
@@ -812,7 +912,14 @@ export default {
         call('unsubscribeProgress');
       },
       onTopics(t) { if (t.includes('vehicles')) liveDraw($('#e-form'), drawFormWhenIdle); },
-      onCar() { form.vehicle = car()?.id; save(); drawForm(); drawAuto(); },
+      onCar() {
+        const id = car()?.id;
+        if (form.vehicle !== id) form.dest = '';
+        form.vehicle = id;
+        save();
+        drawForm();
+        drawAuto();
+      },
       keys: [['+ / −', 'More / fewer conversions at once (running job)'], ['Space', 'Pause / resume the running job']],
       onKey(e) {
         if (e.key === '+' || e.key === '=') { bump(1); return true; }

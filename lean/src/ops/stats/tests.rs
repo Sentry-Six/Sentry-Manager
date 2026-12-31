@@ -631,6 +631,21 @@ fn stop_saves_and_a_restart_reads_it_back() {
     assert!(again.stats.history(false)["series"]["memory"].as_array().unwrap().iter().any(|v| !v.is_null()), "the history survives a restart");
 }
 
+// a file a power cut left empty is put aside, and a new history is kept
+#[test]
+fn a_damaged_history_file_is_put_aside() {
+    let phases = machine("pi");
+    let dir = Tree::new();
+    let file = dir.0.join("stats-history.json");
+    std::fs::write(&file, "").unwrap();
+    let r = rig(&phases[0]["files"], RigOptions { app_pid: 20, data_dir: Some(dir.0.clone()), ..Default::default() });
+    assert!(dir.0.join("stats-history.json.damaged").exists() && !file.exists());
+    r.stats.touch(None);
+    r.stats.stop();
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["v"], 1);
+}
+
 // test/statsTraffic.test.js "tick(): one reading a day with no page open, so each day holds its own bytes; no timer, no sampling"
 #[test]
 fn tick_reads_the_counters_once_a_day() {

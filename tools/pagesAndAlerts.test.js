@@ -64,6 +64,29 @@ for (const name of ['horizon', 'flux']) {
   });
 }
 
+for (const name of ['horizon', 'flux']) {
+  test(`${name}: only what was changed in the cleanup policy is sent`, () => {
+    const src = read(POLICIES[name]);
+    const inputs = [
+      { name: 'enabled', type: 'checkbox', checked: true, defaultChecked: true },
+      { name: 'keep-Recent', type: 'number', value: '30', defaultValue: '30' },
+      { name: 'keep-Saved', type: 'number', value: '', defaultValue: '' },
+      { name: 'runAt', type: 'time', value: '03:30', defaultValue: '03:30' }
+    ];
+    const form = { querySelectorAll: () => inputs };
+    const now = () => ({ enabled: inputs[0].checked, runAt: inputs[3].value, keepDays: { Recent: Number(inputs[1].value) || null, Saved: Number(inputs[2].value) || null }, binDays: null, maxGB: null });
+    const changes = new Function('form', 'read', `${between(src, '    const fields = (form)', '    const keepTyped')}${between(src, '        const changes = () => {', '        form.onsubmit')}; return changes;`)(form, now);
+    assert.deepEqual(changes(), {});
+    inputs[3].value = '04:00';
+    assert.deepEqual(changes(), { runAt: '04:00' });
+    inputs[0].checked = false;
+    inputs[1].value = '';
+    assert.deepEqual(changes(), { enabled: false, runAt: '04:00', keepDays: { Recent: null } });
+    assert.doesNotMatch(src, /body: read\(\)/);
+    assert.match(src, /expect: d\.policy/);
+  });
+}
+
 test('daylight: another number of days changes only that list', () => {
   const src = read(POLICIES.daylight);
   const handler = between(src, "view.querySelectorAll('select[name^=\"keep-\"]')", "view.querySelector('#pol').onsubmit");
@@ -131,7 +154,7 @@ test('flux bin: Select all and the command act on the rows shown', () => {
 test('sentry bin: Empty is one request the server finishes, and the page follows the bin', () => {
   const src = read(`${PACKS}/sentry/web/s6/pages/bin.js`);
   const empty = between(src, '  async function empty() {', '  async function run(');
-  assert.match(empty, /send\('\/api\/bin\/empty', \{ body: \{ confirm: true, vehicle: v\.id \} \}\)/);
+  assert.match(empty, /send\('\/api\/bin\/empty', \{ body: \{ confirm: true, vehicle: v\.id, ids \} \}\)/);
   assert.match(src, /addEventListener\('s6:changed', changed\)/);
   assert.match(src, /removeEventListener\('s6:changed', changed\)/);
   assert.match(read(`${PACKS}/sentry/web/s6/main.js`), /topics\.includes\('bin'\)\) window\.dispatchEvent/);
@@ -140,7 +163,7 @@ test('sentry bin: Empty is one request the server finishes, and the page follows
 test('sentry overview: footage that cannot be read is never "nothing needs you"', async () => {
   const dir = `${PACKS}/sentry/web/s6`;
   const { overviewStatus } = await import(pathToFileURL(path.join(ROOT, dir, 'status.js')).href);
-  const vehicle = { id: 'car', name: 'Car', share: { healthy: true, writable: true }, inventory: null };
+  const vehicle = { id: 'car', name: 'Car', share: { healthy: true, writable: true }, inventory: { recordings: 0, lastDay: null } };
   assert.match(overviewStatus({ vehicle }).first, /No footage has been found yet/);
   const out = overviewStatus({ vehicle: { ...vehicle, scanError: 'The drive is not mounted.' } });
   assert.equal(out.tone, 'bad');
@@ -217,6 +240,9 @@ for (const [name, file] of Object.entries(FOOTAGE)) {
     assert.equal(await says({ last: 0 }), 'Every clip is indexed already.');
     assert.equal(await says({ last: 0, failed: 1 }), '1 clip could not be read.');
     assert.equal(await says({ last: 2, failed: 3 }), 'Speeds indexed for 2 clips. 3 clips could not be read.');
+    // (days older than the newest wait for a conversion: not indexed already)
+    assert.equal(await says({ last: 0, later: true }), 'Older days are read when the conversion ends.');
+    assert.equal(await says({ last: 1, later: true }), 'Speeds indexed for 1 clip. Older days are read when the conversion ends.');
   });
 }
 
@@ -288,6 +314,7 @@ test('an interrupted job shows no time taken, in every interface', () => {
 test('footage that cannot be read and a failed update check are said, in every interface', () => {
   for (const f of ['web/app.js', `${PACKS}/aurora/web/aurora/pages/sky.js`, `${PACKS}/flux/web/flux/pages/overview.js`, `${PACKS}/horizon/web/hz/pages/dashboard.js`]) {
     assert.match(read(f), /(esc|h)\(v\.scanError\)/, f);
+    assert.match(read(f), /Part of the footage can’t be read\. \$\{(esc|h)\(v\.scanPartial\)\}/, f);
   }
   for (const f of ['web/app.js', ...['aurora/web/aurora/pages/settings', 'flux/web/flux/pages/settings', 'horizon/web/hz/pages/settings', 'sentry/web/s6/pages/settings/forms'].map((d) => `${PACKS}/${d}.js`)]) {
     assert.match(read(f), /\$\{l && u\.error \? `[^`]*failed: /, f);

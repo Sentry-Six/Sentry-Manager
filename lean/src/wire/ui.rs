@@ -126,6 +126,17 @@ impl UiCtx for CoreUi {
         let sp = viewer.speed_index.clip(Some(&v.id), Some(&rel), real, md.len(), mtime);
         Some(sp.as_array()?.iter().map(Value::as_f64).collect())
     }
+    fn late_starts(&self, vehicle_id: &str) -> Box<dyn Fn(&Path) -> u32> {
+        let (Some(s), Some(lates)) = (self.srv(), crate::viewer::clip_starts::lates(vehicle_id)) else { return Box::new(|_: &Path| 0) };
+        Box::new(move |real: &Path| {
+            let late = || -> Option<u32> {
+                let (_, root) = vehicle_of_real(s.app(), real)?;
+                let rel = real.strip_prefix(&root).ok()?.to_string_lossy().into_owned();
+                lates.of(&rel)
+            };
+            late().unwrap_or(0)
+        })
+    }
     fn viewer_car_data(&self) -> Result<Value, String> {
         match self.srv().and_then(|s| s.can().cloned()) {
             Some(can) => can.viewer_car_data(),

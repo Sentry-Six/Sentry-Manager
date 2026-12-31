@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 pub struct ManagerDb {
     conn: Conn,
+    protection_revision: std::sync::atomic::AtomicU64,
 }
 
 /// Its own connection (tests), or core's one connection to manager.db (the server).
@@ -129,6 +130,14 @@ impl BinItem {
             "reason": self.reason, "held": self.held(), "locations": self.locations()
         })
     }
+    /// The same without the paths (GET /api/bin?brief=1).
+    pub fn brief_json(&self) -> Value {
+        json!({
+            "id": self.id, "vehicleId": self.vehicle_id, "label": self.label, "category": self.category, "startAt": self.start_at,
+            "bytes": self.bytes, "fileCount": self.files.len(), "conflict": self.files.iter().any(|f| f.conflict), "trashedAt": self.trashed_at as i64,
+            "reason": self.reason, "held": self.held(), "locations": self.locations()
+        })
+    }
 }
 
 fn files_json(files: &[BinFile]) -> String {
@@ -176,12 +185,12 @@ impl ManagerDb {
     fn with(conn: Connection) -> rusqlite::Result<ManagerDb> {
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA)?;
-        Ok(ManagerDb { conn: Conn::Own(Mutex::new(conn)) })
+        Ok(ManagerDb { conn: Conn::Own(Mutex::new(conn)), protection_revision: Default::default() })
     }
 
     /// The server's: core's connection (core made these tables with the rest of db.js's schema).
     pub fn of_core(db: std::sync::Arc<crate::core::db::Db>) -> ManagerDb {
-        ManagerDb { conn: Conn::Core(db) }
+        ManagerDb { conn: Conn::Core(db), protection_revision: Default::default() }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -223,6 +232,11 @@ impl ManagerDb {
     }
 
     // ---- protected clips
+    /// A protection write takes effect before the next inventory rebuild.
+    pub(super) fn protection_revision(&self) -> u64 {
+        self.protection_revision.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn protected_set(&self, vehicle: &str) -> DbResult<HashSet<String>> {
         let c = self.read_lock();
         let mut q = c.prepare_cached("SELECT rel FROM protected WHERE vehicle_id = ?")?;
@@ -256,6 +270,7 @@ impl ManagerDb {
             }
         }
         tx.commit()?;
+        self.protection_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -292,6 +307,23 @@ impl ManagerDb {
         let conn = self.read_lock();
         let mut q = conn.prepare_cached("SELECT * FROM bin_items WHERE vehicle_id = ? AND category = ? AND start_at IS ?")?;
         let rows = q.query_map(params![vehicle, category, start], bin_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Summary for the pages, without reading file lists. Leave out malformed numbers
+    /// here. Operations on the actual items still require every row to decode.
+    pub fn bin_totals(&self, vehicle: &str) -> DbResult<(u64, u64)> {
+        let c = self.read_lock();
+        let mut q = c.prepare_cached("SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM bin_items WHERE vehicle_id = ? AND typeof(bytes) = 'integer' AND typeof(trashed_at) = 'integer'")?;
+        let (items, bytes) = q.query_row([vehicle], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok((items as u64, bytes as u64))
+    }
+
+    /// The ids of a vehicle's items, without reading their file lists.
+    pub fn bin_ids(&self, vehicle: &str) -> DbResult<Vec<String>> {
+        let c = self.read_lock();
+        let mut q = c.prepare_cached("SELECT id FROM bin_items WHERE vehicle_id = ?")?;
+        let rows = q.query_map([vehicle], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -363,7 +395,21 @@ mod tests {
         assert!(db.bin_items(None).is_err());
         assert!(db.bin_item("odd").is_err());
         assert!(db.bin_item("a").unwrap().is_some());
+        assert_eq!(db.bin_totals("car").unwrap(), (1, 5), "only readable sizes count in the summary");
         db.lock().execute("DELETE FROM bin_items WHERE id='odd'",[]).unwrap();
+        // the count and the bytes alone say the same, for each vehicle and for one with an empty bin
+        db.add_bin_item(&BinItem { bytes: 7, ..item("b") }).unwrap();
+        db.add_bin_item(&BinItem { bytes: 100, vehicle_id: "van".into(), ..item("c") }).unwrap();
+        db.lock().execute("INSERT INTO bin_items (id, vehicle_id, label, category, bytes, files, trashed_at, reason) VALUES ('undated', 'van', 'x', 'Recent', 9, '[]', 'never', 'manual')", []).unwrap();
+        assert!(db.bin_items(Some("van")).is_err());
+        assert_eq!(db.bin_totals("van").unwrap(), (1, 100));
+        db.remove_bin_item("undated").unwrap();
+        for (vehicle, want) in [("car", (2, 12)), ("van", (1, 100)), ("none", (0, 0))] {
+            let listed = db.bin_items(Some(vehicle)).unwrap();
+            assert_eq!(db.bin_totals(vehicle).unwrap(), want, "{vehicle}");
+            assert_eq!((listed.len() as u64, listed.iter().map(|i| i.bytes).sum::<u64>()), want, "{vehicle}");
+        }
+        db.remove_bin_item("b").unwrap();
         // clips are protected together or none of them
         db.lock().execute_batch("CREATE TEMP TRIGGER refused BEFORE INSERT ON protected WHEN NEW.rel = 'r3' BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;").unwrap();
         assert!(db.set_protected("car", &["r2".to_string(), "r3".to_string()], true).is_err());
@@ -378,7 +424,7 @@ mod tests {
             broken.push_str(&format!(" CREATE VIEW {t} AS SELECT * FROM gone;"));
         }
         db.lock().execute_batch(&format!("{broken} DROP TABLE gone;")).unwrap();
-        assert!(db.get("x").is_err() && db.protected_set("car").is_err() && db.bin_items(None).is_err() && db.bin_items(Some("car")).is_err() && db.bin_item("a").is_err());
+        assert!(db.get("x").is_err() && db.protected_set("car").is_err() && db.bin_items(None).is_err() && db.bin_items(Some("car")).is_err() && db.bin_totals("car").is_err() && db.bin_item("a").is_err());
         assert!(db.set("x", &json!(2)).is_err() && db.del("x").is_err() && db.set_protected("car", &["r4".to_string()], true).is_err());
         assert!(db.add_bin_item(&item("b")).is_err() && db.remove_bin_item("a").is_err() && db.update_bin_files("a", &[], 0).is_err());
     }

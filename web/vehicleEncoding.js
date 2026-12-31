@@ -53,7 +53,8 @@
     }
     return ERRORS[err?.code] || (err?.code && err.message === err.code ? `The server couldn't complete that request. The server log has more.` : err?.message) || 'That didn’t work.';
   }
-  const hour = (h) => `${String(h).padStart(2, '0')}:00`;
+  // an hour of the day in the chosen clock: "22:00" or "10:00 PM"
+  const hour = (h, h24 = true) => (h24 ? `${String(h).padStart(2, '0')}:00` : `${h % 12 || 12}:00 ${h < 12 ? 'AM' : 'PM'}`);
 
   // ---------- plain words ----------
 
@@ -143,12 +144,20 @@
     if (included.has(OTHER)) names.push(OTHER_LABEL);
     return names.length ? names.join(' → ') : '—';
   }
+  const nodeOf = (id) => (String(id).startsWith('node:') ? String(id).split('@')[0] : null);
+  /** A saved lane's device in words. `devices`: the server's list, or nothing when it could not be read. */
   function deviceName(id, devices) {
-    const d = (devices || []).find((x) => x && x.id === id);
+    const list = (devices || []).filter(Boolean);
+    const node = nodeOf(id);
+    // (a whole node's lane, saved before nodes listed their GPUs, is its default device's)
+    const d = list.find((x) => x.id === id) || (node === id ? list.find((x) => x.isDefault === true && nodeOf(x.id) === node) : null);
     if (d?.name) return d.name;
     if (id === 'cpu') return 'CPU';
-    if (String(id).startsWith('node:')) return `Node ${String(id).slice(5).split('@')[0]}`;
-    return String(id);
+    const short = String(id).replace(/^(node|pci):/, '').split('@')[0];
+    if (!devices) return `${node ? 'A node' : 'A GPU'}, its name not available right now (${short})`;
+    if (!node) return `A GPU not found on this server right now (${short})`;
+    const other = list.find((x) => nodeOf(x.id) === node);
+    return other ? `${other.nodeName || 'A node'}, a device not listed right now` : `A node no longer paired (${short})`;
   }
   function devicesWords(config, devices) {
     if (usesLanes(config)) {
@@ -157,19 +166,19 @@
     const n = Number(config.concurrency) || 1;
     return `${config.profileId === 'smallest' ? 'This server’s CPU' : 'This server’s default device'}, ${n} clip${n === 1 ? '' : 's'} at once`;
   }
-  function windowWords(settings) {
+  function windowWords(settings, h24 = true) {
     const w = settings?.window;
     if (!w) return 'any time';
     if (w.follow === 'off-peak') return 'only when electricity is off-peak';
-    return `only from ${hour(w.startHour)} to ${hour(w.endHour)}`;
+    return `only from ${hour(w.startHour, h24)} to ${hour(w.endHour, h24)}`;
   }
-  function autoWords(entry, settings) {
+  function autoWords(entry, settings, h24 = true) {
     if (!entry?.automatic) return 'Off — converts only when you start a run in the Encoder';
-    return `On — checks for new clips ${label(INTERVALS, settings?.intervalMinutes) || 'every hour'}, ${windowWords(settings)}`;
+    return `On — checks for new clips ${label(INTERVALS, settings?.intervalMinutes) || 'every hour'}, ${windowWords(settings, h24)}`;
   }
 
-  /** [label, words] rows for one vehicle's saved settings. */
-  function describe(entry, settings, devices) {
+  /** [label, words] rows for one vehicle's saved settings. `h24`: hours as "22:00", else "10:00 PM". */
+  function describe(entry, settings, devices, h24 = true) {
     const c = entry.config;
     const rows = [
       ['Codec', codecWords(c)],
@@ -178,7 +187,7 @@
     if (hasTarget(c)) rows.push(['Keep clips that miss the target', c.keepOffTarget === true ? 'On — kept converted even when not smaller enough' : 'Off — the original stays when its copy misses the target']);
     else rows.push(['Always convert', c.keepLarger === true ? 'On — every clip ends up converted, even the few that come out larger' : 'Off — a clip that still isn’t smaller stays as it was']);
     rows.push(['Output', outputWords(c)], ['Verify', verifyWords(c)], ['Clip groups and order', groupsWords(c)],
-      ['Devices', devicesWords(c, devices)], ['Automatic conversion', autoWords(entry, settings)]);
+      ['Devices', devicesWords(c, devices)], ['Automatic conversion', autoWords(entry, settings, h24)]);
     return rows;
   }
   /** One line for the saved settings banner. */
@@ -235,6 +244,14 @@
     const res = await fetch('/api/vehicles', { credentials: 'same-origin', headers: { 'X-Requested-With': 'sentry-six-manager' } });
     if (!res.ok) throw new Error('Can’t load the vehicles.');
     return (await res.json()).vehicles || [];
+  }
+
+  /** The clock chosen for everyone (Settings > Appearance): true for 24 hours, null when it could not be read. */
+  async function chosenClock() {
+    try {
+      const res = await fetch('/api/settings', { credentials: 'same-origin', headers: { 'X-Requested-With': 'sentry-six-manager' } });
+      return res.ok ? Boolean((await res.json())?.appearance?.clock24) : null;
+    } catch (_) { return null; }
   }
 
   // What setAuto needs besides one vehicle's settings: the shared schedule.
@@ -327,6 +344,9 @@
     doc.head.append(style);
   }
 
+  // the device list asked again after it could not be read (ms): only a few times, each makes the server look
+  const DEVICE_RETRIES = [4000, 15000, 45000];
+
   const DEFAULT_CLASSES = { card: 'card', btn: 'btn', primary: 'btn primary', input: 'input', field: 'field', check: 'check', note: 'note', muted: 'muted' };
 
   /**
@@ -334,7 +354,9 @@
    * opts: classes (the interface's own class names), toast(text, bad),
    * confirm(text, { title, ok }?) -> Promise<boolean> (no title and button:
    * it asks about replacing originals), encoderHref, edit (a vehicle id to
-   * open for editing), onLoadEncoder(vehicle) (optional "Open in Encoder").
+   * open for editing), onLoadEncoder(vehicle) (optional "Open in Encoder"),
+   * h24: () => bool (the interface's own 12/24-hour clock; without it the one
+   * of /api/settings is read).
    */
   function mount(el, opts = {}) {
     const send = opts.scope?.invoke || invoke;
@@ -342,9 +364,14 @@
     const k = { ...DEFAULT_CLASSES, ...(opts.classes || {}) };
     const toast = opts.toast || (() => {});
     const confirmFn = opts.confirm || ((text) => Promise.resolve(window.confirm(text)));
-    let state = null; let cars = []; let devices = []; let replaceOk = false;
+    // (devices: null until the server's list was read)
+    let state = null; let cars = []; let devices = null; let replaceOk = false;
+    let devicesTimer = 0; let devicesTries = 0;
     // the devices answer and web/cpuLimits.js: how many CPU encodes run at once here
     let devicesAnswer = null; let cpuLine = null;
+    // web/serverClock.js: which clock the hours run on
+    let clock24 = true; let clockLine = null;
+    const h24 = () => (typeof opts.h24 === 'function' ? Boolean(opts.h24()) : clock24);
     let editing = opts.edit || null; let dead = false; let draft = null;
     let retry, request = 0;
 
@@ -352,21 +379,53 @@
       clearTimeout(retry);
       const id = ++request;
       try {
-        const [vs, st, caps, devs, limits] = await Promise.all([
-          vehicles(), send('getAuto'), send('getCapabilities').catch(() => ({})), send('devices').catch(() => ({})), import('/web/cpuLimits.js').catch(() => null)
+        const [vs, st, caps, devs, limits, clocks, chosen] = await Promise.all([
+          vehicles(), send('getAuto'), send('getCapabilities').catch(() => ({})), send('devices').catch(() => null),
+          import('/web/cpuLimits.js').catch(() => null), import('/web/serverClock.js').catch(() => null),
+          typeof opts.h24 === 'function' ? null : chosenClock()
         ]);
         opts.scope?.check();
-        if (dead || id !== request) return;
-        cars = vs; state = st; devices = devs?.devices || []; replaceOk = caps?.replacement === 'available';
-      devicesAnswer = devs && typeof devs === 'object' ? devs : null;
-      cpuLine = typeof limits?.cpuLimitLine === 'function' ? limits.cpuLimitLine : null;
+        if (dead || id !== request || (refresh && editing)) return;
+        cars = vs; state = st; replaceOk = caps?.replacement === 'available';
+        cpuLine = typeof limits?.cpuLimitLine === 'function' ? limits.cpuLimitLine : null;
+        clockLine = typeof clocks?.fillServerClock === 'function' ? clocks.fillServerClock : null;
+        if (chosen !== null) clock24 = chosen;
+        if (devs) tookDevices(devs);
+        else if (!devicesTimer) { devicesTries = 0; retryDevices(); }
         draw();
       } catch (err) {
-        if (dead || id !== request) return;
+        if (dead || id !== request || (refresh && editing)) return;
         if (refresh && !['CONVERTER_STARTING', 'CONVERTER_FAILED'].includes(err?.code)) throw err;
         el.innerHTML = `<p class="ve-error">${esc(errorText(err))}</p>`;
         if (err?.code === 'CONVERTER_STARTING') retry = setTimeout(show, 3000);
       }
+    }
+    function tookDevices(devs) {
+      clearTimeout(devicesTimer);
+      devicesTimer = 0;
+      if (Array.isArray(devs.devices)) devices = devs.devices;
+      devicesAnswer = devs;
+    }
+    // The list could not be read: the last good one stays, and it is asked again a little later.
+    function retryDevices() {
+      if (dead || devicesTimer || devicesTries >= DEVICE_RETRIES.length) return;
+      devicesTimer = setTimeout(async () => {
+        devicesTimer = 0;
+        try {
+          opts.scope?.check();
+          const devs = await send('devices').catch(() => null);
+          opts.scope?.check();
+          if (dead) return;
+          if (!devs) { retryDevices(); return; }
+          const was = JSON.stringify(devices);
+          tookDevices(devs);
+          if (JSON.stringify(devices) === was) return;
+          // (an open editor is not drawn again: only its line of devices)
+          if (!editing) { draw(); return; }
+          const line = el.querySelector('[data-ve-devices]');
+          if (line && draft) line.textContent = devicesWords(draft, devices);
+        } catch (_) { /* this page was left */ }
+      }, DEVICE_RETRIES[devicesTries++]);
     }
 
     function card(v) {
@@ -375,7 +434,7 @@
       if (editing === v.id) return editor(v, entry);
       const tag = entry ? (entry.automatic ? '<span class="ve-tag on">Automatic on</span>' : '<span class="ve-tag">Saved · automatic off</span>') : '<span class="ve-tag">Not set up</span>';
       const body = entry
-        ? `<dl class="ve-rows">${describe(entry, state.settings, devices).map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join('')}</dl>
+        ? `<dl class="ve-rows">${describe(entry, state.settings, devices, h24()).map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join('')}</dl>
           <div class="ve-actions"><button type="button" class="${k.primary}" data-ve-edit="${esc(v.id)}">Edit</button></div>`
         : `<p class="ve-empty">Not set up yet. A run you start uses the Encoder’s settings.</p>
           <div class="ve-actions"><button type="button" class="${k.primary}" data-ve-edit="${esc(v.id)}">Set up</button></div>`;
@@ -392,7 +451,7 @@
     function editor(v, entry) {
       const folder = folderOf(v);
       const c = draft || (entry ? { ...entry.config } : defaults(folder, replaceOk));
-      if (!draft) { draft = c; draft._automatic = Boolean(entry?.automatic); }
+      if (!draft) { draft = c; draft._automatic = Boolean(entry?.automatic); draft._entry = entry; }
       const s = state.settings || {};
       const sizeValue = c.profileId;
       const order = Array.isArray(c.groupOrder) && c.groupOrder.length === 3 ? c.groupOrder : DEFAULT_ORDER;
@@ -434,7 +493,7 @@
             <p class="ve-hint">Converted in this order. Other folders (imports, copies) come last, and only when ticked.</p></fieldset>
           <fieldset><legend>Verification</legend>${verifyControls(c, k.input)}</fieldset>
           <fieldset><legend>Devices</legend>
-            ${lanes ? `<div data-ve-show="lanes"${sizeValue === 'smallest' ? ' hidden' : ''}><p>${esc(devicesWords(c, devices))}</p><p class="ve-hint">Which GPUs, CPU and nodes convert, and how many clips each converts at once, are set in the Encoder under Parallel conversions. Saving here keeps them.</p></div>` : ''}
+            ${lanes ? `<div data-ve-show="lanes"${sizeValue === 'smallest' ? ' hidden' : ''}><p data-ve-devices>${esc(devicesWords(c, devices))}</p><p class="ve-hint">Which GPUs, CPU and nodes convert, and how many clips each converts at once, are set in the Encoder under Parallel conversions. Saving here keeps them.</p></div>` : ''}
             <div data-ve-show="count"${lanes && sizeValue !== 'smallest' ? ' hidden' : ''}><label class="${k.field} ve-field"><span>Clips at once</span><input class="${k.input}" type="number" name="concurrency" min="1" max="64" inputmode="numeric" value="${Number(c.concurrency) || 1}"></label><p class="ve-hint" data-ve-show="notsmallest"${sizeValue === 'smallest' ? ' hidden' : ''}>On this server’s default device. To use several GPUs or nodes, set them in the Encoder under Parallel conversions.</p></div>
             <p class="ve-hint" data-ve-cpulimit role="status" hidden></p>
           </fieldset>
@@ -444,8 +503,9 @@
               <label class="${k.field} ve-field"><span>How often</span><select class="${k.input}" name="intervalMinutes">${INTERVALS.map(([m, t]) => `<option value="${m}"${interval === m ? ' selected' : ''}>${t[0].toUpperCase()}${t.slice(1)}</option>`).join('')}</select></label>
               <label class="${k.field} ve-field"><span>When</span><select class="${k.input}" name="window"><option value="any"${winMode === 'any' ? ' selected' : ''}>Any time</option><option value="off-peak"${winMode === 'off-peak' ? ' selected' : ''}>Only when electricity is off-peak</option><option value="hours"${winMode === 'hours' ? ' selected' : ''}>Only between set hours</option></select></label>
               <div class="ve-choices" data-ve-show="hours"${winMode === 'hours' ? '' : ' hidden'}>
-                <label class="${k.field} ve-field"><span>From</span><select class="${k.input}" name="startHour">${hours.map((h) => `<option value="${h}"${(w?.startHour ?? 1) === h ? ' selected' : ''}>${hour(h)}</option>`).join('')}</select></label>
-                <label class="${k.field} ve-field"><span>To</span><select class="${k.input}" name="endHour">${hours.map((h) => `<option value="${h}"${(w?.endHour ?? 6) === h ? ' selected' : ''}>${hour(h)}</option>`).join('')}</select></label></div>
+                <label class="${k.field} ve-field"><span>From</span><select class="${k.input}" name="startHour">${hours.map((h) => `<option value="${h}"${(w?.startHour ?? 1) === h ? ' selected' : ''}>${hour(h, h24())}</option>`).join('')}</select></label>
+                <label class="${k.field} ve-field"><span>To</span><select class="${k.input}" name="endHour">${hours.map((h) => `<option value="${h}"${(w?.endHour ?? 6) === h ? ' selected' : ''}>${hour(h, h24())}</option>`).join('')}</select></label>
+                <p class="ve-hint" style="flex:1 1 100%" data-server-clock hidden></p></div>
               <p class="ve-hint">How often and when are shared by every vehicle that converts automatically.</p>
             </div></fieldset>
           <p class="ve-error" data-ve-error hidden></p>
@@ -454,6 +514,10 @@
         </form></section>`;
     }
 
+    /** The shared schedule as the form has it. */
+    function scheduleIn(fd) {
+      return { intervalMinutes: Number(fd.get('intervalMinutes')) || 60, mode: fd.get('window') || 'any', startHour: Number(fd.get('startHour')), endHour: Number(fd.get('endHour')) };
+    }
     // the form's values back into draft (kept while redrawing the order)
     function readForm(form) {
       const fd = new FormData(form);
@@ -471,8 +535,15 @@
       Object.assign(c, readVerification(fd, c.includedGroups));
       if (fd.has('concurrency')) c.concurrency = Number(fd.get('concurrency'));
       c._automatic = fd.get('automatic') === 'on';
-      c._schedule = { intervalMinutes: Number(fd.get('intervalMinutes')) || 60, mode: fd.get('window') || 'any', startHour: Number(fd.get('startHour')), endHour: Number(fd.get('endHour')) };
+      c._schedule = scheduleIn(fd);
       return c;
+    }
+    /** The draft with its devices as the Encoder has them now, unless the number at once was changed here. */
+    function withDevices(c, now) {
+      if (!now || !(usesLanes(c) || c.concurrency === c._opened?.concurrency)) return c;
+      // (Smallest saved meanwhile has no devices to take)
+      if (usesLanes(c) && now.profileId === 'smallest') return c;
+      return { ...c, lanes: now.lanes, concurrency: now.concurrency ?? c.concurrency };
     }
     // before the form is drawn again: what was typed stays
     function keepForm(form) {
@@ -498,6 +569,36 @@
       return out;
     }
 
+    // The converter accepts a complete config, not a patch. Compare the form
+    // with the settings it opened on and keep newer choices for untouched fields.
+    function editedConfig(c, folder, now) {
+      const before = c._entry?.config;
+      const changed = 'The saved settings changed on another page. Cancel and reopen this editor to check them before saving.';
+      if (Boolean(before) !== Boolean(now)) throw new Error(changed);
+      if (!now) return configOf(c, folder);
+      // A different profile can change which fields are valid. A different
+      // output mode can require a new confirmation before replacing originals.
+      if (before.profileId !== now.profileId || before.outputMode !== now.outputMode) throw new Error(changed);
+      const config = configOf(withDevices(c, now), folder);
+      const initial = configOf(before, folder);
+      const current = configOf(now, folder);
+      for (const key of ['codec', 'bitrateKbps', 'qualityLevel', 'keepOffTarget', 'keepLarger', 'networkMode', 'destinationRoot']) {
+        if (key in config && config[key] === initial[key] && key in current) config[key] = current[key];
+      }
+      if (config.groupOrder.join() === initial.groupOrder.join()) config.groupOrder = current.groupOrder;
+      // A missing key means the folder is excluded. Don't re-enable a folder
+      // removed elsewhere or put back its former Quick check after a switch to Full.
+      for (const group of VERIFY_GROUPS) {
+        const old = initial.verifyByGroup[group];
+        const fresh = current.verifyByGroup[group];
+        if (old && !fresh) delete config.verifyByGroup[group];
+        else if (fresh && config.verifyByGroup[group] === old) config.verifyByGroup[group] = fresh;
+      }
+      config.includedGroups = [...GROUPS.map(([g]) => g), OTHER].filter((g) => g in config.verifyByGroup);
+      if (!config.includedGroups.length || (verifyWarning(config) && !verifyWarning(c))) throw new Error(changed);
+      return config;
+    }
+
     function draw() {
       if (dead) return;
       const intro = opts.intro === false ? '' : `<p class="${k.muted}" style="margin:0">The settings each car's automatic shrinking uses. In the Encoder, “Load these” copies them into a run you start.${opts.encoderHref ? ` <a href="${esc(opts.encoderHref)}">Open the Encoder</a>` : ''}</p>`;
@@ -506,8 +607,14 @@
       const form = el.querySelector('[data-ve-form]');
       if (form) {
         sync(form);
+        // what the form opened with: only what was changed in it replaces the shared schedule
+        if (!draft._opened) {
+          const fd = new FormData(form);
+          draft._opened = { ...scheduleIn(fd), concurrency: Number(fd.get('concurrency')) };
+        }
         form.addEventListener('change', () => sync(form));
         form.addEventListener('submit', (e) => { e.preventDefault(); submit(form); });
+        clockLine?.(el, { h24 });
       }
     }
     function sync(form) {
@@ -564,12 +671,22 @@
         if (!(await confirmFn(`Replace originals in ${v.name}’s footage? Each original is backed up first, and a failed replacement restores that backup.${verifyWarning(c) ? `\n\n${verifyWarning(c)}` : ''}`))) return fail(form, ERRORS.REPLACEMENT_CONFIRMATION_REQUIRED);
       }
       const sch = c._schedule;
-      const schedule = { intervalMinutes: sch.intervalMinutes, window: sch.mode === 'off-peak' ? { follow: 'off-peak' } : sch.mode === 'hours' ? { startHour: sch.startHour, endHour: sch.endHour } : null };
+      const opened = c._opened || {};
+      const schedule = {};
+      if (sch.intervalMinutes !== opened.intervalMinutes) schedule.intervalMinutes = sch.intervalMinutes;
+      if (sch.mode !== opened.mode || (sch.mode === 'hours' && (sch.startHour !== opened.startHour || sch.endHour !== opened.endHour))) {
+        schedule.window = sch.mode === 'off-peak' ? { follow: 'off-peak' } : sch.mode === 'hours' ? { startHour: sch.startHour, endHour: sch.endHour } : null;
+      }
       if (c._automatic && schedule.window && !schedule.window.follow && schedule.window.startHour === schedule.window.endHour) return fail(form, ERRORS.INVALID_AUTO_WINDOW);
       const button = form.querySelector('[type=submit]');
       button.disabled = true;
       try {
-        state = await save({ state, folder, config: configOf(c, folder), automatic: c._automatic, schedule, invoke: send });
+        // the schedule and the devices may have been changed in the Encoder since this form was opened
+        state = await send('getAuto');
+        const latest = savedFor(state, folder);
+        const config = editedConfig(c, folder, latest?.config);
+        const automatic = latest && c._automatic === c._entry?.automatic ? latest.automatic : c._automatic;
+        state = await save({ state, folder, config, automatic, schedule, invoke: send });
         editing = null; draft = null;
         toast(`${v.name}: encoding settings saved.`);
         draw();
@@ -603,7 +720,8 @@
         if (!(await confirmFn(`Remove the encoding settings of ${folder}? New clips there are no longer converted. Its footage is not touched.`, { title: 'Remove these settings?', ok: 'Remove' }))) return;
         t.disabled = true;
         try {
-          state = await remove({ state, folder, invoke: send });
+          // (the shared schedule as it is now, not as this page was opened with)
+          state = await remove({ state: await send('getAuto'), folder, invoke: send });
           const open = el.querySelector('[data-ve-form]');
           if (open) keepForm(open);
           draw();
@@ -624,7 +742,7 @@
       ready: show(),
       /** Fresh data (another tab saved); an open editor is left alone. */
       async refresh() { if (!editing) await show(true); },
-      destroy() { dead = true; clearTimeout(retry); }
+      destroy() { dead = true; clearTimeout(retry); clearTimeout(devicesTimer); }
     };
   }
 

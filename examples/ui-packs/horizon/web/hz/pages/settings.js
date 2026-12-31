@@ -5,11 +5,11 @@ import { h, ico, api, send, app, pickCar, loadCars, size, stampFull, toast, ask,
 import nodesPage from './nodes.js';
 // the vehicle's car model and year (shared with every interface)
 import { carModelFields, wireCarModel, readCarModel } from '/web/carModelField.js';
-import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } from '/web/buildLabel.js';
+import { buildText, buildTip, behindText, latestText, latestTip, comingHtml, updateHowHtml, wireUpdateHow } from '/web/buildLabel.js';
 // the one mph/km/h choice of every page: temperatures and tire pressures follow it
 import '/web/units.js';
 
-const TABS = [['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'map'], ['account', 'Account', 'lock'], ['interface', 'Interface', 'horizon'], ['display', 'Background', 'hud'], ['updates', 'Updates', 'download'], ['security', 'Security', 'shield'], ['system', 'System', 'info'], ['power', 'Electricity', 'bolt'], ['nodes', 'Nodes', 'nodes'], ['homeassistant', 'Home Assistant', 'nodes'], ['help', 'Help & feedback', 'chat']];
+const TABS = [['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'map'], ['account', 'Account', 'lock'], ['interface', 'Interface', 'horizon'], ['display', 'Appearance', 'hud'], ['updates', 'Updates', 'download'], ['security', 'Security', 'shield'], ['system', 'System', 'info'], ['power', 'Electricity', 'bolt'], ['nodes', 'Nodes', 'nodes'], ['homeassistant', 'Home Assistant', 'nodes'], ['help', 'Help & feedback', 'chat']];
 // Help & feedback and Home Assistant are for admins only (their routes refuse anyone else)
 const ADMIN_ONLY = ['help', 'homeassistant'];
 // Help & feedback is for admins only (a watch-only account does not see it, and /api/reports refuses it)
@@ -62,7 +62,7 @@ async function vehicles(box, { params, go, admin }) {
     <div class="garage">${app.vehicles.map((x) => `<div class="bay"><div class="bay-h"><b>${h(x.name)}</b>${x.share?.healthy ? (x.share.writable === false ? pill(x.share.full ? 'share full' : 'read-only', 'org') : pill('connected', 'grn')) : pill('unavailable', 'red')}</div>
       <p class="small dim mono wrap-any">${h(x.source.type === 'smb' ? x.source.share : x.source.path)}</p>
       <p class="small faint">${h(x.timezone)} · id <span class="mono">${h(x.id)}</span>${x.security ? ` · ${h(x.security)}` : ''}</p>
-      ${x.share?.lastError ? `<p class="small badtx">${h(x.share.lastError)}</p>` : ''}
+      ${x.share?.lastError ? `<p class="small badtx wrap-any">${h(x.share.lastError)}</p>${x.share.hint ? `<p class="small dim wrap-any">${h(x.share.hint)}</p>` : ''}` : ''}
       ${admin ? `<div class="row"><button class="btn sm" type="button" data-scan="${h(x.id)}">${ico('refresh')}Scan</button><button class="btn sm" type="button" data-recon="${h(x.id)}">Reconnect</button><a class="btn sm" href="#/settings/vehicles?edit=${encodeURIComponent(x.id)}">Edit</a></div>` : ''}</div>`).join('') || '<p class="dim">No vehicles yet.</p>'}</div></section>
     ${adding || v ? carForm(v) : ''}`;
   box.querySelectorAll('[data-scan]').forEach((b) => { b.onclick = () => act(b, async () => { await api(`/api/vehicles/${encodeURIComponent(b.dataset.scan)}/scan`, { body: {} }); toast('Scanning. Jobs shows the progress.'); }); });
@@ -173,7 +173,8 @@ async function account(box) {
       <label class="fld">New password<input class="in" type="password" name="next" autocomplete="new-password" minlength="8" required></label>
     </div>
     <p class="small faint">At least 8 characters. Every other signed-in browser is signed out.</p>
-    <div class="row"><button class="btn go" type="submit">Change password</button><button class="btn" type="button" id="out">${ico('logout')}Sign out</button></div></form>`;
+    <div class="row"><button class="btn go" type="submit">Change password</button><button class="btn" type="button" id="out">${ico('logout')}Sign out</button></div>
+    <div class="row"><a class="btn sm" href="#/account" style="white-space:normal">Two-step sign-in and signed-in devices</a></div></form>`;
   box.querySelector('#pw').onsubmit = (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -250,6 +251,11 @@ async function display(box) {
   const choice = sky?.choice || 'auto';
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   box.innerHTML = `<section class="panel hud form">
+    ${panelHead(`${ico('gear')}Clock and units`)}
+    <label class="chk"><input type="checkbox" id="clock24"${clockPref.h24 ? ' checked' : ''}> 24-hour clock (for everyone; saved on the server)</label>
+    <label class="chk"><input type="checkbox" id="units"${globalThis.SentryUnits.metric() ? ' checked' : ''}> Kilometres: km/h, °C and bar (otherwise miles: mph, °F and psi; everywhere, this browser)</label>
+  </section>
+  <section class="panel hud form">
     ${panelHead(`${ico('hud')}Background effect`, pill(`running: ${sky?.mode || '—'}`, 'cyan'))}
     <p class="small dim">The neon grid and the setting sun behind every page. Saved in this browser only.</p>
     ${segs('sky', [['auto', 'Auto'], ['full', 'Full'], ['calm', 'Calm'], ['off', 'Off']], choice, 'Background effect')}
@@ -265,8 +271,6 @@ async function display(box) {
   <section class="panel hud form">
     ${panelHead(`${ico('gear')}Motion for everyone`)}
     <label class="chk"><input type="checkbox" id="calm"${calm ? ' checked' : ''}> Reduce effects for everyone (no page animations; saved on the server)</label>
-    <label class="chk"><input type="checkbox" id="clock24"${clockPref.h24 ? ' checked' : ''}> 24-hour clock (for everyone; saved on the server)</label>
-    <label class="chk"><input type="checkbox" id="units"${globalThis.SentryUnits.metric() ? ' checked' : ''}> Kilometres: km/h, °C and bar (otherwise miles: mph, °F and psi; everywhere, this browser)</label>
     <p class="small faint">Keyboard: press <kbd>?</kbd> anywhere for the shortcuts, <kbd>[</kbd> and <kbd>]</kbd> tune to the previous and next page.</p>
   </section>`;
   onSegs(box, 'sky', (m) => {
@@ -300,7 +304,8 @@ async function updates(box) {
   const l = u.latest;
   const behind = u.updateAvailable && behindText(u);
   box.innerHTML = `<section class="panel hud">${panelHead(`${ico('download')}Updates`, u.updateAvailable ? pill('update available', 'grn') : '')}
-    <p class="small dim">${u.enabled ? 'Updates come as a new image. To install one, run <code>docker compose pull &amp;&amp; docker compose up -d</code> where you set up Sentry Manager. Settings, footage and the Recycle Bin stay.' : u.image ? 'Checking for updates is turned off (UPDATE_CHECK=off). To update, run <code>docker compose pull &amp;&amp; docker compose up -d</code>.' : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
+    <p class="small dim">${u.enabled ? 'Updates come as a new image. Settings, footage and the Recycle Bin stay.' : u.image ? 'Checking for updates is turned off (UPDATE_CHECK=off).' : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
+    <div class="small dim">${updateHowHtml(u, { btn: 'btn sm', details: 'arch' })}</div>
     ${behind ? `<p class="small">${h(behind)}.</p>` : ''}
     ${comingHtml(u, { details: 'arch', list: 'small' })}
     <dl class="kv" style="margin-top:12px"><dt>Running</dt><dd class="mono" title="${h(buildTip(cur, u.tag))}">${h(running)}</dd>${u.image ? `<dt>Image</dt><dd class="mono">${h(u.image)}</dd>` : ''}
@@ -308,6 +313,7 @@ async function updates(box) {
     <div class="row" style="margin-top:12px">${u.enabled ? `<button class="btn" type="button" id="upd">${ico('refresh')}Check now</button>` : ''}<button class="btn" type="button" id="changelog">${ico('info')}Changelog</button></div></section>`;
   // every build's changes, any time (the same window as after an update)
   box.querySelector('#changelog').onclick = () => whatsNew();
+  wireUpdateHow(box);
   box.querySelector('#upd')?.addEventListener('click', (e) => act(e.currentTarget, async () => {
     const out = await api('/api/updates/check', { body: {} });
     toast(out.error || (out.updateAvailable ? 'An update is available.' : 'This is the newest version.'), out.error ? 'bad' : 'ok');

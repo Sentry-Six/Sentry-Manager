@@ -246,12 +246,18 @@ pub fn explain_mount_error(output: &str) -> Option<&'static str> {
         return Some("Could not reach the SMB server. Check the IP/hostname and that port 445 is open from the Docker host.");
     }
     if has_ci(output, &["resolve", "bad UNC", "could not resolve"]) {
-        return Some("Could not resolve the server name. Use the NAS IP address in SMB_SHARE (//192.168.1.10/share).");
+        return Some("Could not resolve the server name. Use the NAS's IP address in the Share field, like //192.168.1.10/TeslaCam.");
     }
     if c(16) {
         return Some("Mount point is busy (something is already mounted there).");
     }
     None
+}
+
+/// What to do when no footage is mounted at a vehicle's folder. (Not SMB_SHARE: it only makes the
+/// vehicle of the very first start.)
+fn add_the_folder(root: &Path) -> String {
+    format!("Add the folder as a volume in docker-compose.yml (- /path/to/TeslaCam:{}), or edit the vehicle in Settings and choose SMB share.", root.display())
 }
 
 /// proc.js tail: the last meaningful lines, joined with " | ".
@@ -839,7 +845,7 @@ impl Share {
                 i.st.mounted
             };
             if local && e.kind() == std::io::ErrorKind::NotFound {
-                self.fail(&format!("{} does not exist.", self.root.display()), Some(format!("Mount your footage at this path (volumes: - /path/to/TeslaCam:/footage) or set SMB_SHARE.")));
+                self.fail(&format!("{} does not exist.", self.root.display()), Some(add_the_folder(&self.root)));
             } else if local || mounted {
                 let msg = if e.kind() == std::io::ErrorKind::TimedOut { e.to_string() } else { node_message(&e, "scandir", &self.root) };
                 self.fail(&format!("Cannot read {}: {msg}", self.root.display()), None);
@@ -851,7 +857,7 @@ impl Share {
             let mut i = self.inner.lock().unwrap();
             i.st.readable = true;
             if local && !i.st.mounted {
-                i.st.warning = Some(format!("Nothing is mounted at {0}, so the manager is looking at the container's own disk. Set SMB_SHARE or add a volume for {0}.", self.root.display()));
+                i.st.warning = Some(format!("Nothing is mounted at {0}, so the manager is looking at the container's own disk. {1}", self.root.display(), add_the_folder(&self.root)));
             }
             i.st.mounted
         };
@@ -1264,6 +1270,11 @@ mod tests {
         assert_eq!(explain_mount_error("mount error(13): Permission denied").unwrap().split(':').next(), Some("Permission denied"));
         assert!(explain_mount_error("mount error(112): Host is down").unwrap().starts_with("Server unreachable"));
         assert!(explain_mount_error("whatever").is_none());
+        // (a name that is not found: the form's own field, never a line of .env that does nothing by then)
+        let hint = explain_mount_error("mount error: could not resolve address for nas: Unknown error").unwrap();
+        assert!(hint.starts_with("Could not resolve the server name.") && hint.contains("the Share field") && !hint.contains("SMB_SHARE"), "{hint}");
+        let hint = add_the_folder(Path::new("/footage"));
+        assert!(hint.contains("(- /path/to/TeslaCam:/footage)") && !hint.contains("SMB_SHARE"), "{hint}");
         assert_eq!(tail("a\n\n[h264 @ 0x55aa] b\n c \n", 2), "b | c");
     }
 

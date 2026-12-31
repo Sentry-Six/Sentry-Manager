@@ -119,11 +119,97 @@ export function readyTogether(videos, ms = 1500) {
   });
 }
 
+/** The camera to show large: the wanted one if the clip has it, else the front, else the first of `order` it has. */
+export const biggest = (files, wanted, order = []) => [wanted, 'front', ...order].find((c) => files?.[c]) || wanted;
+
+/** Whether the video shows the flat green of an empty camera buffer. False when its picture cannot be read. */
+function emptyPicture(v, canvas) {
+  try {
+    if (v.readyState < 2) return false;
+    canvas.width = 16;
+    canvas.height = 12;
+    const g = canvas.getContext('2d', { willReadFrequently: true });
+    g.drawImage(v, 0, 0, 16, 12);
+    const px = g.getImageData(0, 0, 16, 12).data;
+    let green = 0;
+    let low = 255;
+    let high = 0;
+    for (let i = 0; i < px.length; i += 4) {
+      if (px[i] > 12 || px[i + 2] > 12 || px[i + 1] < 50 || px[i + 1] > 160) continue;
+      green += 1;
+      low = Math.min(low, px[i + 1]);
+      high = Math.max(high, px[i + 1]);
+    }
+    return green >= (px.length / 4) * 0.95 && high - low <= 16;
+  } catch { return false; }
+}
+
+/** Resolves once none of the videos is seeking, or after `ms`. */
+function seeksDone(videos, ms = 1500) {
+  const waiting = videos.filter((v) => v.seeking);
+  if (!waiting.length) return Promise.resolve();
+  return new Promise((done) => {
+    let left = waiting.length;
+    const offs = [];
+    const finish = () => { clearTimeout(timer); for (const off of offs) off(); done(); };
+    const timer = setTimeout(finish, ms);
+    for (const v of waiting) {
+      const off = () => { v.removeEventListener('seeked', one); v.removeEventListener('error', one); };
+      const one = () => { off(); if (--left === 0) finish(); };
+      v.addEventListener('seeked', one);
+      v.addEventListener('error', one);
+      offs.push(off);
+    }
+  });
+}
+
+/**
+ * Past the empty green picture or two some clips begin with (the car writes them): for a clip
+ * opened paused at its start, after readyTogether(). `videos`: the cameras, the main one first.
+ * While its picture is empty, all of them move on together, 0.1 s at a time and at most 0.5 s.
+ * Resolves to the time the main one is at then.
+ */
+export async function skipEmpty(videos, { alive = () => true } = {}) {
+  const list = [...new Set(videos || [])].filter((v) => v && v.getAttribute('src'));
+  const m = list[0];
+  if (!m) return 0;
+  const at = () => m.currentTime || 0;
+  if (!m.paused || m.seeking || at() > 0.05) return at();
+  let canvas;
+  try { canvas = document.createElement('canvas'); } catch { return at(); }
+  for (let k = 1; k <= 5 && emptyPicture(m, canvas); k++) {
+    const t = k / 10;
+    if (m.duration > 0 && t > m.duration - 0.05) break;
+    for (const v of list) if (!v.error) { try { v.currentTime = t; } catch { /* not loaded: it stays */ } }
+    await seeksDone(list);
+    // (left, played or moved meanwhile: not touched any more)
+    if (!alive() || !m.paused || Math.abs(at() - t) > 0.05) break;
+  }
+  return at();
+}
+
+/**
+ * Resolves once el is on screen or nearly (never while it stays out of sight).
+ * For what only el shows: a day's line on the map is one request per clip,
+ * which a map further down a phone's page does not need while cameras play.
+ */
+export function whenSeen(el) {
+  if (typeof IntersectionObserver !== 'function') return Promise.resolve();
+  return new Promise((done) => {
+    const io = new IntersectionObserver((entries) => {
+      if (!entries.some((e) => e.isIntersecting)) return;
+      io.disconnect();
+      done();
+    }, { rootMargin: '300px' });
+    io.observe(el);
+  });
+}
+
 /**
  * The next clip, loaded ahead: hidden players open the next minute's cameras
- * in its last `lead` seconds, so the change to it starts at once (the
- * browser shares what they loaded with the page's own players of the same
- * address). const ahead = clipAhead(); ahead.follow(mainVideo, () => urls);
+ * in its last `lead` seconds (real ones, at any speed), so the change to it
+ * starts at once (the browser shares what they loaded with the page's own
+ * players of the same address). const ahead = clipAhead(); ahead.follow(mainVideo, () => urls);
  * ahead.clear() on a clip change; ahead.destroy() when leaving.
  */
 export function clipAhead({ lead = 12 } = {}) {
@@ -158,7 +244,11 @@ export function clipAhead({ lead = 12 } = {}) {
   const onTime = () => {
     const m = watched;
     if (!m || warmed || !(m.duration > 0) || m.paused) return;
-    if (m.duration - m.currentTime <= lead) { warmed = true; warm(urlsOf?.() || []); }
+    // at 4x a clip's last 12 real seconds are its last 48; not in its first 3 (or its first half,
+    // when it is that short): the clip just opened still loads then
+    const rate = m.playbackRate > 0 ? m.playbackRate : 1;
+    if (m.currentTime < Math.min(3 * rate, m.duration / 2)) return;
+    if ((m.duration - m.currentTime) / rate <= lead) { warmed = true; warm(urlsOf?.() || []); }
   };
   return {
     /** Load `next()`'s addresses when `master` is in its last seconds. */

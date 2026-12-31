@@ -239,7 +239,7 @@ fn recover_item(app: &App, vehicle: &Vehicle, root: &Path, store: &str, item: &m
         deleted.files.retain(|f| f.location() == Location::Deleted);
         if !deleted.files.is_empty() {
             let rels = deleted.files.iter().map(|f| f.rel.clone()).collect::<Vec<_>>();
-            super::super::deleted_clips::add(app.core.db(), &item.vehicle_id, &rels, super::super::js::now())?;
+            note_deleted(app, item, &rels)?;
             app.core.on_deleted(&item.vehicle_id, &deleted.json());
         }
         prune_bin(root, &item.files);
@@ -284,8 +284,46 @@ pub(super) fn recover_claim(root: &Path, bin: &str, j: &mut Member) {
     j.intent = Intent::Idle;
 }
 
-/// Complete proven journaled moves. Permanent deletion needs a separate authorization.
+/// Keep a single recovery path for journal claims, interrupted moves and ordinary items.
+/// Only settled rows can wait until after the first inventory scan.
+fn settled(item: &BinItem) -> bool {
+    item.files.iter().all(|f| !f.pending && f.journal.as_ref().is_some_and(|j| j.intent == Intent::Idle && j.location == Location::Bin))
+}
+
 pub fn reconcile(app: &Arc<App>, vid: &str) -> Res<(usize, usize)> {
+    let (fixed, adopted) = settle(app, vid)?;
+    Ok((fixed + check_listed(app, vid)?, adopted))
+}
+
+/// Check for settled items already restored or deleted. Re-read under
+/// the lock because an item may have changed since the first pass.
+pub fn check_listed(app: &Arc<App>, vid: &str) -> Res<usize> {
+    let fixed = with_lock(app, vid, || -> Res<usize> {
+        let (v, _) = root_of(app, vid)?;
+        let anchor = journal::Root::open(&v)?;
+        if let Err(e) = super::super::deleted_clips::note_days(app.core.db(), vid, &[], super::super::js::now()) {
+            log(app, Level::Warn, &format!("The days of clips deleted earlier were not noted: {e}"));
+        }
+        let mut fixed = 0;
+        for mut item in app.core.db().bin_items(Some(vid))?.into_iter().filter(settled) {
+            if recover_item(app, &v, &anchor.path, &anchor.store, &mut item)? {
+                fixed += 1;
+            } else {
+                proof_worker::enqueue(app, &item);
+            }
+        }
+        Ok(fixed)
+    })?;
+    if fixed > 0 {
+        // A restored recording may have regained its protection after the scan.
+        app.rebuild(vid, None);
+        app.core.announce("inventory");
+    }
+    Ok(fixed)
+}
+
+/// Complete proven journaled moves. Permanent deletion needs a separate authorization.
+pub fn settle(app: &Arc<App>, vid: &str) -> Res<(usize, usize)> {
     with_lock(app, vid, || {
         let (v, _) = root_of(app, vid)?;
         let anchor = journal::Root::open(&v)?;
@@ -293,7 +331,7 @@ pub fn reconcile(app: &Arc<App>, vid: &str) -> Res<(usize, usize)> {
         let db = app.core.db();
         let mut fixed = 0;
         let mut adopted = 0;
-        for mut item in db.bin_items(Some(vid))? {
+        for mut item in db.bin_items(Some(vid))?.into_iter().filter(|i| !settled(i)) {
             if recover_item(app, &v, &root, &store, &mut item)? {
                 fixed += 1;
             }

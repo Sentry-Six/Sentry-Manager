@@ -2,7 +2,7 @@
 import { esc, api, upload, state, current, setVehicle, loadVehicles, bytes, isoish, icon, toast, confirmDialog, busy, fin, store, liveDraw, clockPref } from '../core.js';
 // the vehicle's car model and year (shared with every interface)
 import { carModelFields, wireCarModel, readCarModel } from '/web/carModelField.js';
-import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } from '/web/buildLabel.js';
+import { buildText, buildTip, behindText, latestText, latestTip, comingHtml, updateHowHtml, wireUpdateHow } from '/web/buildLabel.js';
 import { seg, wireSeg, chip } from '../ui.js';
 import { openChangelog } from '../whatsnew.js';
 // Nodes is a section here (#/settings/nodes; #/nodes opens it): its page module as it was, taken down with Settings.
@@ -57,7 +57,7 @@ async function vehicles(box, { params, go, admin }) {
     <div class="tscroll"><table class="dtable stack"><thead><tr><th>name</th><th>footage source</th><th>status</th>${admin ? '<th class="r">actions</th>' : ''}</tr></thead><tbody>
     ${state.vehicles.map((x) => `<tr><td><b>${esc(x.name)}</b><div class="faint small">${esc(x.timezone)} · <span class="mono">${esc(x.id)}</span></div></td>
       <td class="small"><span class="mono wrap">${esc(x.source.type === 'smb' ? x.source.share : x.source.path)}</span>${x.security ? `<div class="faint">${esc(x.security)}</div>` : ''}</td>
-      <td>${x.share?.healthy ? (x.share.writable === false ? chip(x.share.full ? 'share full' : 'read-only', 'amber') : chip('connected', 'green')) : chip('unavailable', 'red')}${x.share?.lastError ? `<div class="small bad-text">${esc(x.share.lastError)}</div>` : ''}</td>
+      <td>${x.share?.healthy ? (x.share.writable === false ? chip(x.share.full ? 'share full' : 'read-only', 'amber') : chip('connected', 'green')) : chip('unavailable', 'red')}${x.share?.lastError ? `<div class="small bad-text wrap">${esc(x.share.lastError)}</div>${x.share.hint ? `<div class="small muted wrap">${esc(x.share.hint)}</div>` : ''}` : ''}</td>
       ${admin ? `<td class="r nowrap"><button class="btn sm" type="button" data-scan="${esc(x.id)}">${icon('refresh')}Scan</button><button class="btn sm" type="button" data-recon="${esc(x.id)}">Reconnect</button><a class="btn sm" href="#/settings/vehicles?edit=${encodeURIComponent(x.id)}">Edit</a></td>` : ''}</tr>`).join('') || '<tr><td colspan="4" class="muted">No vehicles yet.</td></tr>'}
     </tbody></table></div></section>
     ${adding || v ? vehicleForm(v) : ''}`;
@@ -172,7 +172,8 @@ async function account(box) {
       <label class="field">New password<input class="input" type="password" name="next" autocomplete="new-password" minlength="8" required></label>
     </div>
     <p class="faint small">At least 8 characters. Every other signed-in browser is signed out.</p>
-    <div class="row-actions"><button class="btn" type="button" id="signout">${icon('logout')}Sign out</button><button class="btn primary" type="submit">Change password</button></div></form>`;
+    <div class="row-actions"><button class="btn" type="button" id="signout">${icon('logout')}Sign out</button><button class="btn primary" type="submit">Change password</button></div>
+    <div class="row-actions"><a class="btn sm" href="#/account" style="height:auto;padding:8px 12px;line-height:1.3;white-space:normal">Two-step sign-in and signed-in devices</a></div></form>`;
   box.querySelector('#pw-form').onsubmit = (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -250,7 +251,8 @@ async function updates(box) {
   const l = u.latest;
   const behind = u.updateAvailable && behindText(u);
   box.innerHTML = `<section class="card"><header class="card-h"><h2>Updates</h2>${u.updateAvailable ? chip('update available', 'green') : ''}</header>
-    <p class="small muted">${u.enabled ? 'Updates come as a new image. To install one, run <code>docker compose pull &amp;&amp; docker compose up -d</code> where you set up Sentry Manager. Settings, footage and the Recycle Bin stay.' : u.image ? 'Checking for updates is turned off (UPDATE_CHECK=off). To update, run <code>docker compose pull &amp;&amp; docker compose up -d</code>.' : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
+    <p class="small muted">${u.enabled ? 'Updates come as a new image. Settings, footage and the Recycle Bin stay.' : u.image ? 'Checking for updates is turned off (UPDATE_CHECK=off).' : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
+    <div class="small muted">${updateHowHtml(u, { btn: 'btn sm' })}</div>
     ${behind ? `<p class="small">${esc(behind)}.</p>` : ''}
     ${comingHtml(u, { list: 'small' })}
     <dl class="kv"><dt>running</dt><dd class="mono" title="${esc(buildTip(cur, u.tag))}">${esc(running)}</dd>${u.image ? `<dt>image</dt><dd class="mono">${esc(u.image)}</dd>` : ''}
@@ -258,6 +260,7 @@ async function updates(box) {
     <div class="row-actions">${u.enabled ? `<button class="btn" type="button" id="upd-check">${icon('refresh')}Check now</button>` : ''}<button class="btn" type="button" id="upd-log">${icon('bolt')}Changelog</button></div></section>`;
   // every build's changes, any time (the window that comes up once after an update)
   box.querySelector('#upd-log').addEventListener('click', openChangelog);
+  wireUpdateHow(box);
   box.querySelector('#upd-check')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
     const out = await api('/api/updates/check', { body: {} });
     toast(out.error || (out.updateAvailable ? 'An update is available.' : 'This is the newest version.'), out.error ? 'bad' : 'ok');

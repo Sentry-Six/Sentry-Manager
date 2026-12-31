@@ -96,3 +96,45 @@ export function comingHtml(u, cls = {}) {
   }).join('');
   return `<details${cls.details ? ` class="${esc(cls.details)}"` : ''} data-coming><summary>What ${what} ${notes.length === 1 ? 'brings' : 'bring'} (${count} change${count === 1 ? '' : 's'})</summary>${body}</details>`;
 }
+
+/**
+ * Settings > Updates: how to install a new build, as HTML (escaped here): the command with a Copy
+ * button, and a fold-out for the systems where it is another (the same steps as docs/USER-GUIDE.md,
+ * "Updating"). '' for a copy built from source, which has no image. `u` is /api/updates; `cls` names
+ * the interface's own classes: { btn, details }. Call wireUpdateHow(root) after drawing it.
+ */
+export function updateHowHtml(u, cls = {}) {
+  if (!u?.image) return '';
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  const line = (cmd, what) => `<span data-update-line style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:6px 0"><code style="min-width:0;overflow-wrap:anywhere">${esc(cmd)}</code><button type="button"${cls.btn ? ` class="${esc(cls.btn)}"` : ''} data-update-copy aria-label="Copy the command ${esc(what)}">Copy</button><span data-update-copied role="status"></span></span>`;
+  // (the image and tag this copy runs: someone may have pinned another tag)
+  const image = `${u.image}:${u.tag || 'latest'}`;
+  return `<div data-update-how>In the folder where you set up Sentry Manager, run:${line('docker compose pull && docker compose up -d', 'for Linux and Unraid')}
+    <details${cls.details ? ` class="${esc(cls.details)}"` : ''}><summary>Synology, TrueNAS, Windows</summary><ul style="margin:8px 0 0;padding-left:20px">
+      <li><b>Synology:</b> the same, with sudo:${line('sudo docker compose pull && sudo docker compose up -d', 'for Synology')}</li>
+      <li><b>Windows:</b> in PowerShell, one after the other:${line('docker compose pull', 'for Windows, first')}${line('docker compose up -d', 'for Windows, second')}</li>
+      <li><b>TrueNAS:</b> in System &gt; Shell run this (it asks for your TrueNAS password):${line(`sudo docker pull ${image}`, 'for TrueNAS')}then under Apps &gt; Installed &gt; sentry-manager press Stop, then Start.</li></ul></details></div>`;
+}
+
+/** Makes the Copy buttons of updateHowHtml in `root` work. */
+export function wireUpdateHow(root) {
+  root?.querySelectorAll?.('[data-update-copy]').forEach((button) => button.addEventListener('click', async () => {
+    const row = button.closest('[data-update-line]');
+    const code = row.querySelector('code');
+    const say = (text) => { row.querySelector('[data-update-copied]').textContent = text; };
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      say('Copied.');
+    } catch {
+      // no clipboard on plain http, usual at home: select it, which the older way of copying needs too
+      const range = document.createRange();
+      range.selectNodeContents(code);
+      const chosen = getSelection();
+      chosen.removeAllRanges();
+      chosen.addRange(range);
+      let copied = false;
+      try { copied = document.execCommand('copy'); } catch { /* by hand */ }
+      say(copied ? 'Copied.' : 'Selected: now copy it.');
+    }
+  }));
+}

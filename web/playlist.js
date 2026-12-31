@@ -69,6 +69,7 @@ function twins(a, b) {
  * video (and the start) of the better copy, and the recording (its name, kind
  * and event) of the copy with an event, with every event in that minute in
  * events. Copies stamped a second apart keep every name in keys (indexOfKey).
+ * lateS (the seconds a clip began before its name, told by the server) is the played copy's.
  */
 export function inOrder(clips) {
   const by = new Map();
@@ -88,6 +89,8 @@ export function inOrder(clips) {
     const play = best(copies);
     const clip = { ...(marked[0] || copies.find((c) => Number.isFinite(c.eventAt)) || play) };
     for (const k of VIDEO) if (k in play) clip[k] = play[k];
+    // (how late its name is goes with the video that plays, also when that is not at all)
+    if (play.lateS) clip.lateS = play.lateS; else delete clip.lateS;
     clip.events = [...new Set(marked.map((c) => c.eventAt))];
     const keys = [...new Set(copies.map((c) => c.key))];
     if (keys.length > 1) {
@@ -105,6 +108,9 @@ export function indexOfKey(clips, key) {
   const i = clips.findIndex((c) => c.key === key);
   return i >= 0 ? i : clips.findIndex((c) => c.keys?.includes(key));
 }
+
+/** How many seconds before its name the clip named key began; 0 when its name is right or it is not in the playlist. */
+export const lateOf = (clips, key) => clips[indexOfKey(clips, key)]?.lateS || 0;
 
 /**
  * The details of a day's recordings: rows as listed, get(row) asks for one. What fails is asked

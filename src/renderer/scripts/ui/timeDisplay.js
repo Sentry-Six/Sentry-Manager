@@ -92,12 +92,13 @@ export function updateRecordingTime(opts) {
         const match = filename.match(/(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})/);
         if (match) {
             const [, , , , hour, min, sec] = match;
-            // Add current video position to the base timestamp
+            // Add current video position to the base timestamp (less the seconds
+            // the car named this clip late)
             const vidSec = Math.floor(videoCurrentTime || 0);
             
             // Calculate actual time
-            let totalSeconds = parseInt(hour) * 3600 + parseInt(min) * 60 + parseInt(sec) + vidSec;
-            totalSeconds = totalSeconds % 86400; // Wrap at 24 hours
+            let totalSeconds = parseInt(hour) * 3600 + parseInt(min) * 60 + parseInt(sec) + vidSec - (group.lateS || 0);
+            totalSeconds = (totalSeconds + 86400) % 86400; // Wrap at 24 hours
             const h = Math.floor(totalSeconds / 3600);
             const m = Math.floor((totalSeconds % 3600) / 60);
             const s = totalSeconds % 60;

@@ -254,7 +254,8 @@ fn write_private(file: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file)?;
     f.write_all(data)?;
-    Ok(())
+    // (on the disk before it gets its name: a power cut leaves no empty file)
+    crate::can::util::sync_file(&f)
 }
 
 /// An outbox entry marked as being tried until this is dropped.
@@ -875,7 +876,14 @@ impl Reports {
         if let (true, Some(logs)) = (anonymous, pl.pointer_mut("/diagnostics/logs").and_then(Value::as_array_mut)) {
             logs.retain(|l| !l.as_str().is_some_and(|l| l.contains(" [audit] ")));
         }
-        let ids = if anonymous { self.identifiers()? } else { Vec::new() };
+        let mut ids = if anonymous { self.identifiers()? } else { Vec::new() };
+        if anonymous {
+            // names and folders of vehicles and nodes changed or removed since, which the week's
+            // lines (audit lines too) and the titles of jobs still give
+            let lines = self.ctx.log_search(self.now() - 7 * 86_400_000, Level::Info, 50_000);
+            let titles: Vec<&str> = pl.pointer("/diagnostics/jobs").and_then(Value::as_array).into_iter().flatten().filter_map(|j| j["title"].as_str()).collect();
+            ids.extend(super::routes::former_texts(titles.into_iter().chain(lines.iter().map(|l| l.message.as_str()))));
+        }
         for k in ["message", "crash", "diagnostics"] {
             if pl.get(k).is_some() {
                 pl[k] = scrub::clean_report(&pl[k], anonymous, &ids);
@@ -1567,6 +1575,35 @@ mod tests {
         assert!(rep.send_preview(&json!("nope")).unwrap_err().message.contains("too old"));
         assert_eq!(rep.set_settings(&json!({ "share": "yes" })).unwrap_err().message, "share is on or off.");
         assert!(t.0.lock().unwrap().is_empty(), "previews send nothing");
+    }
+
+    #[test]
+    fn an_anonymous_report_leaves_out_the_names_of_what_was_renamed_or_removed() {
+        let ctx = FakeCtx::new();
+        *ctx.week.lock().unwrap() = [
+            "Vehicle \"Kevins Tesla\" (v1) footage source changed: folder /footage/garage -> folder /footage/blue: admin from 10.0.0.2",
+            "Kevins Tesla: 3 recording(s) not moved to the Recycle Bin: no room",
+            "Node Attic-PC: it did not answer",
+        ]
+        .map(String::from)
+        .to_vec();
+        *ctx.diagnostics.lock().unwrap() = json!({
+            "logs": ["WARN [server] Policy for Kevins Tesla did not run: no room in /footage/garage/TeslaCam", "WARN [server] Node Attic-PC: it did not answer", "WARN [server] Blue: 1 recording(s) not moved"],
+            "jobs": [{ "type": "scan", "status": "done", "title": "Refresh inventory of Annas Car", "detail": "Annas Car: 3 recordings" }]
+        });
+        *ctx.identifiers.lock().unwrap() = vec!["Blue".into()];
+        let rep = Reports::new(ctx.clone(), env(&[("REPORTS_URL", "https://reports.example.org"), ("REPORTS_PUBLIC_KEY", &key_line())]), json!({}), Arc::new(Counting(M::new(Vec::new()))), None);
+        let made = || rep.build_payload("feedback", Some(&json!("hi")), None, true, None).unwrap().to_string();
+        let open = made();
+        for name in ["Kevins Tesla", "/footage/garage", "Attic-PC", "Annas Car", "Blue"] {
+            assert!(open.contains(name), "{name}: {open}");
+        }
+        rep.set_settings(&json!({ "anonymous": true })).unwrap();
+        let hidden = made();
+        for name in ["Kevins Tesla", "/footage/garage", "Attic-PC", "Annas Car", "Blue"] {
+            assert!(!hidden.contains(name), "{name}: {hidden}");
+        }
+        assert!(hidden.contains("did not run: no room"), "{hidden}");
     }
 
     #[test]

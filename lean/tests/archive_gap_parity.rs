@@ -93,6 +93,7 @@ fn input_of(i: &Value) -> (Files, Input<'static>) {
         car_files,
         binned: strings(&i["binned"]),
         deleted: strings(&i["deleted"]),
+        late_starts: Vec::new(),
     };
     (Arc::new(FileList::from(files)), input)
 }

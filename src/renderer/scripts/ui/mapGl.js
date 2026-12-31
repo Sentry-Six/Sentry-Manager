@@ -13,9 +13,21 @@
  *   markers are DOM elements and survive a style change on their own.
  */
 
-import * as maplibregl from '../../vendor/maplibre/maplibre-gl.mjs';
-
-export { maplibregl };
+// MapLibre itself (1.1 MB) is fetched when a map is first needed, not with the
+// page: the Viewer's scripts cannot start before every static import is there,
+// and a clip without GPS shows no map. Await loadMapLib() before the first
+// createMap(); the other helpers are only used with a map that is there.
+let maplibregl = null;
+let libJob = null;
+export function loadMapLib() {
+    libJob ||= import('../../vendor/maplibre/maplibre-gl.mjs').then(lib => {
+        maplibregl = lib;
+    }).catch(err => {
+        libJob = null; // (a dropped connection: the next map asks again)
+        throw err;
+    });
+    return libJob;
+}
 
 const ZOOM_OFFSET = 1;
 
@@ -291,7 +303,8 @@ export function drawRoute(map, id, segments, opts = {}) {
         .filter(seg => seg.coords.length > 1)
         .map(seg => {
             const coordinates = seg.coords.map(toLngLat);
-            all.push(...seg.coords);
+            // (one at a time: a whole day's line is too long for a spread call)
+            for (const c of seg.coords) all.push(c);
             return {
                 type: 'Feature',
                 properties: { color: seg.color },

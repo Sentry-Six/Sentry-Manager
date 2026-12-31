@@ -121,6 +121,11 @@ pub fn dns_permitted(name: &str, extra: &[String]) -> bool {
     LOCAL_DNS.iter().map(|s| s.to_string()).chain(extra.iter().cloned()).any(|c| n == c || n.ends_with(&format!(".{c}")))
 }
 
+/// Files openssl wrote, on the disk before they get their names (a power cut leaves no empty key).
+fn to_disk(files: &[&str]) -> Result<(), String> {
+    files.iter().try_for_each(|p| std::fs::File::open(p).and_then(|f| crate::can::util::sync_file(&f))).map_err(|e| e.to_string())
+}
+
 /// Replace a small file whole: write NAME.tmp, flush it to disk, rename it
 /// over NAME. A failed write (a full disk) leaves the old file as it was.
 fn write_replace(file: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -305,11 +310,65 @@ pub struct TlsManager {
     last_served: Mutex<Option<String>>,
 }
 
-/// Your own key and certificate, checked to load and to belong together.
-fn read_own(cert: &Path, key: &Path) -> Result<Material, String> {
-    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
-    let m = Material { key: read(key)?, cert: read(cert)?, own: true, acme: false, pq: None };
+/// The largest file read as your own certificate or key.
+const OWN_MAX: u64 = 1024 * 1024;
+
+/// Your own certificate or key file. A link is followed (certbot's are links), but not into the
+/// TLS folder `tls` or the supervisor's own beside it, which only root may read: the app, which
+/// may own the folder with your files, could point one there and be handed what it finds.
+fn read_own_file(p: &Path, tls: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let bad = |e: String| format!("{}: {e}", p.display());
+    // (a pipe is not waited for)
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).map_err(|e| bad(e.to_string()))?;
+    let st = f.metadata().map_err(|e| bad(e.to_string()))?;
+    if !st.is_file() || st.len() > OWN_MAX {
+        return Err(bad("not a small regular file".into()));
+    }
+    // (where the open file really is, so nothing can be swapped in between)
+    if let Ok(at) = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())) {
+        let roots = [tls.to_path_buf(), tls.parent().unwrap_or(tls).join(".supervisor")];
+        for root in roots {
+            let real = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            if at.starts_with(&real) && !p.starts_with(&root) && !p.starts_with(&real) {
+                return Err(bad("it leads into a folder of the server's own keys".into()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    f.take(OWN_MAX).read_to_end(&mut out).map_err(|e| bad(e.to_string()))?;
+    Ok(out)
+}
+
+/// The public half (SPKI) of a private key.
+fn public_of(key_pem: &[u8]) -> Option<Vec<u8>> {
+    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(key_pem)).ok()??;
+    let signer = crypto_provider().key_provider.load_private_key(key).ok()?;
+    let spki = signer.public_key()?;
+    let bytes: &[u8] = spki.as_ref();
+    Some(bytes.to_vec())
+}
+
+/// Whether a private key is that of a built-in certificate authority in `tls`.
+fn is_ca_key(key_pem: &[u8], tls: &Path) -> bool {
+    let Some(mine) = public_of(key_pem) else { return false };
+    ["ca.crt", "pq-ca.crt"].iter().any(|name| {
+        let Some(der) = std::fs::read(tls.join(name)).ok().and_then(|pem| pem_ders(&pem).into_iter().next()) else { return false };
+        let same = x509_parser::parse_x509_certificate(&der).is_ok_and(|(_, c)| c.public_key().raw == mine.as_slice());
+        same
+    })
+}
+
+/// Your own key and certificate, checked to load and to belong together, and not to be the
+/// built-in certificate authority's: its key never leaves the TLS folder `tls`.
+fn read_own(cert: &Path, key: &Path, tls: &Path) -> Result<Material, String> {
+    let m = Material { key: read_own_file(key, tls)?, cert: read_own_file(cert, tls)?, own: true, acme: false, pq: None };
     server_config(&m, true).map_err(|e| format!("{}: {e}", cert.display()))?;
+    if is_ca_key(&m.key, tls) {
+        return Err(format!("{}: this is the key of the built-in certificate authority, which is not given out", key.display()));
+    }
     Ok(m)
 }
 
@@ -332,6 +391,12 @@ impl TlsManager {
         if acme.is_some() && own_cert.is_some() {
             if let Some(l) = &log {
                 l.warn("TLS_CERT_FILE/TLS_KEY_FILE are set, so TLS_ACME_DOMAIN is ignored.");
+            }
+        }
+        // (all of the data folder but the TLS folder is the app's)
+        if let (Some((c, k)), Some(l), Some(data)) = (&own_cert, &log, dir.parent()) {
+            if [c, k].into_iter().any(|p| p.starts_with(data) && !p.starts_with(&dir)) {
+                l.warn("Your own certificate (TLS_CERT_FILE/TLS_KEY_FILE) is in the data folder, where the web app can change it. It is used all the same; a folder of its own, mounted read-only, is safer (docs/security.md).");
             }
         }
         let acme = acme.filter(|_| own_cert.is_none()).map(|a| Arc::new(AcmeManager::new(a, dir.clone(), log.clone())));
@@ -393,7 +458,7 @@ impl TlsManager {
     /// Make sure CA and server certificate exist and fit.
     pub fn ensure(&self) -> Result<Material, String> {
         if let Some((cert, key)) = &self.own_cert {
-            match read_own(cert, key) {
+            match read_own(cert, key, &self.dir) {
                 Ok(m) => {
                     self.own_read.store(true, Ordering::SeqCst);
                     if self.own_failed.swap(false, Ordering::SeqCst) {
@@ -600,6 +665,7 @@ impl TlsManager {
             "-days", "3650", "-subj", &subj, "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", &nc, "-out", &tmp_crt,
         ]);
         openssl(&req)?;
+        to_disk(&[&tmp_key, &tmp_crt])?;
         std::fs::rename(&tmp_key, &f.ca_key).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp_crt, &f.ca_crt).map_err(|e| e.to_string())?;
         write_replace(&f.ca_names, serde_json::to_string(&extra_dns).unwrap().as_bytes()).map_err(|e| e.to_string())?;
@@ -639,6 +705,7 @@ impl TlsManager {
         x.extend(Self::digest(kind));
         x.extend(["-extfile", ext_s.as_str(), "-out", tmp_crt.as_str()]);
         openssl(&x)?;
+        to_disk(&[&tmp_key, &tmp_crt])?;
         std::fs::rename(&tmp_key, &f.key).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp_crt, &f.crt).map_err(|e| e.to_string())?;
         let _ = std::fs::remove_file(&csr);
@@ -681,7 +748,7 @@ impl TlsManager {
     pub fn status(&self) -> Result<Value, String> {
         let read = |p: &Path| std::fs::read_to_string(p).map(|t| cert_info(&t)).unwrap_or(Value::Null);
         if let Some((cert, _)) = self.own() {
-            let c = cert_info(&std::fs::read_to_string(cert).map_err(|e| e.to_string())?);
+            let c = cert_info(&String::from_utf8_lossy(&read_own_file(cert, &self.dir)?));
             let names = if c.is_null() { json!([]) } else { c["names"].clone() };
             return Ok(json!({ "mode": "own", "certificate": c, "ca": null, "hostnames": names }));
         }
@@ -905,6 +972,7 @@ pub fn export_for_app(m: &TlsManager, out: &Path) -> Result<Material, String> {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).mode(mode).open(&tmp).map_err(|e| e.to_string())?;
         f.write_all(&data).map_err(|e| e.to_string())?;
         f.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())?;
+        crate::can::util::sync_file(&f).map_err(|e| e.to_string())?;
         drop(f);
         std::fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
     }
@@ -1131,6 +1199,58 @@ mod tests {
         std::fs::remove_file(&key).unwrap();
         assert!(export_for_app(&m, &out).is_err());
         assert_eq!(std::fs::read(out.join("server.crt")).unwrap(), built_in.cert, "the copy in use stays");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_certificate_authoritys_key_is_never_taken_for_an_own_certificate() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("lean-tls-own-ca-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tls, mine, out) = (dir.join("tls"), dir.join("my-cert"), dir.join("app"));
+        std::fs::create_dir_all(&mine).unwrap();
+        TlsManager::new(tls.clone(), None, vec![], None, None, None).ensure().unwrap();
+        let (cert, key) = (mine.join("fullchain.pem"), mine.join("privkey.pem"));
+        let (cert_s, key_s) = (cert.display().to_string(), key.display().to_string());
+        let put = |c: &Path, k: &Path| {
+            let _ = std::fs::remove_file(&cert);
+            let _ = std::fs::remove_file(&key);
+            symlink(c, &cert).unwrap();
+            symlink(k, &key).unwrap();
+        };
+        // a new manager each time, as at a start
+        let export = || export_for_app(&TlsManager::new(tls.clone(), None, vec![], Some(cert_s.clone()), Some(key_s.clone()), None), &out).unwrap();
+        let ca_key = std::fs::read(tls.join("ca.key")).unwrap();
+        let refused = || {
+            assert!(!export().own, "the built-in certificate stands in");
+            assert_ne!(std::fs::read(out.join("server.key")).unwrap(), ca_key);
+        };
+        // links into the TLS folder
+        put(&tls.join("ca.crt"), &tls.join("ca.key"));
+        refused();
+        // the same key by another way, with the authority's certificate or another one made for it
+        let (copy_key, copy_crt, other_crt) = (dir.join("copy.key"), dir.join("copy.crt"), dir.join("other.crt"));
+        std::fs::write(&copy_key, &ca_key).unwrap();
+        std::fs::copy(tls.join("ca.crt"), &copy_crt).unwrap();
+        let s = |p: &Path| p.display().to_string();
+        openssl(&["req", "-x509", "-new", "-key", &s(&copy_key), "-days", "30", "-subj", "/CN=nas.lan", "-out", &s(&other_crt)]).unwrap();
+        put(&copy_crt, &copy_key);
+        refused();
+        put(&other_crt, &copy_key);
+        refused();
+        // a pipe is not waited for
+        let pipe = dir.join("pipe");
+        let c_pipe = std::ffi::CString::new(s(&pipe)).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_pipe.as_ptr(), 0o600) }, 0);
+        put(&copy_crt, &pipe);
+        refused();
+        // links to a certificate of one's own go on working, also one signed by itself and so marked as an authority
+        let (own_key, own_crt) = (dir.join("own.key"), dir.join("own.crt"));
+        openssl(&["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", &s(&own_key)]).unwrap();
+        openssl(&["req", "-x509", "-new", "-key", &s(&own_key), "-days", "30", "-subj", "/CN=nas.lan", "-addext", "subjectAltName=DNS:nas.lan", "-out", &s(&own_crt)]).unwrap();
+        put(&own_crt, &own_key);
+        assert!(export().own);
+        assert_eq!(std::fs::read(out.join("server.key")).unwrap(), std::fs::read(&own_key).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

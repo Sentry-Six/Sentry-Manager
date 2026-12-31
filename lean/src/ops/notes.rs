@@ -5,6 +5,7 @@
 //! warning raised again unchanged. What manager.db did not keep is an error.
 
 use super::ctx::{Level, OpsCtx, ShareStatus, VehicleInfo};
+use super::health::{size, SPACE_HINT};
 use super::store::{self, DbResult, Note};
 use crate::core::db::level_rank;
 use rusqlite::Connection;
@@ -139,23 +140,31 @@ impl Notes {
     /// new one is unread again.
     pub fn raise_anew(&self, n: &Note) -> DbResult<Option<i64>> {
         if let Some(key) = &n.dedupe_key {
-            let db = self.ctx.db();
-            if store::open_message(&db, key)?.is_some_and(|m| Some(&m) != n.message.as_ref()) {
-                store::resolve(&db, key)?;
+            let closed = {
+                let db = self.ctx.db();
+                if store::open_message(&db, key)?.is_some_and(|m| Some(&m) != n.message.as_ref()) { store::resolve(&db, key)? } else { 0 }
+            };
+            // (told here: the new one may not be raised, its kind is turned off)
+            if closed > 0 {
+                self.ctx.announce("notifications");
             }
         }
         self.raise(n)
     }
 
-    /// (announced even when nothing was open, as the live-update contract has it)
+    /// Announced only when one was open: every share check (each 30 s) resolves what is in order,
+    /// and each time the open pages are told, they load again. (A dismissal forgotten changes
+    /// nothing they show.)
     pub fn resolve(&self, key: &str) -> DbResult<()> {
-        {
+        let (closed, forgotten) = {
             let db = self.ctx.db();
-            store::resolve(&db, key)?;
-            forget_dismissed(&db, key)?;
+            let closed = store::resolve(&db, key)?;
+            (closed, forget_dismissed(&db, key))
+        };
+        if closed > 0 {
+            self.ctx.announce("notifications");
         }
-        self.ctx.announce("notifications");
-        Ok(())
+        forgotten
     }
 
     /// Closes the open ones under `prefix` whose key is not in `keep` (and forgets the dismissed ones).
@@ -388,20 +397,26 @@ impl Notes {
             // (an alert open stays open until there is clearly more room again: free space that
             // hovers around a mark never opens a new unread alert on every crossing)
             // (one dismissed counts as open: its marks stay the same)
-            let open = {
+            let (open, said) = {
                 let db = self.ctx.read_db();
                 let mut level = store::open_level(&db, &space_key)?;
                 if level.is_none() {
                     level = dismissed(&db)?.get(&space_key).and_then(Value::as_str).map(String::from);
                 }
-                level
+                (level, store::open_message(&db, &space_key)?)
             };
+            // (none of the advice can be followed on a share that is only read)
+            let advice = if status.read_only { String::new() } else { format!(" {SPACE_HINT}") };
+            // (the open alert's words stay until the percent changes: the free size alone moves at
+            // nearly every check while footage arrives, and each change is told to every open page)
+            let rest = format!(" free of {} ({pct}%).{advice}", size(total));
+            let message = said.filter(|m| m.ends_with(&rest)).unwrap_or_else(|| format!("{}{rest}", size(free)));
             let critical = ratio < 0.05 || (open.as_deref() == Some("critical") && ratio < SPACE_CLEAR_CRITICAL);
             let low = ratio < 0.1 || (open.is_some() && ratio < SPACE_CLEAR_LOW);
             if critical {
-                self.raise(&Note::new("storage", "critical", format!("{}: share almost full", vehicle.name)).vehicle(&vehicle.id).key(&space_key).message(format!("{pct}% free.")))?;
+                self.raise(&Note::new("storage", "critical", format!("{}: share almost full", vehicle.name)).vehicle(&vehicle.id).key(&space_key).message(message))?;
             } else if low {
-                self.raise(&Note::new("storage", "warning", format!("{}: share running low on space", vehicle.name)).vehicle(&vehicle.id).key(&space_key).message(format!("{pct}% free.")))?;
+                self.raise(&Note::new("storage", "warning", format!("{}: share running low on space", vehicle.name)).vehicle(&vehicle.id).key(&space_key).message(message))?;
             } else {
                 self.resolve(&space_key)?;
             }
@@ -456,12 +471,69 @@ mod tests {
         let open = notes.list(true, None).unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0]["title"], "Car: share almost full");
-        assert_eq!(open[0]["message"], "4.0% free.");
+        assert_eq!(open[0]["message"], "0 MB free of 0 MB (4.0%). Empty the Recycle Bin, convert footage, or set a policy to move old footage out.");
         let ro = ShareStatus { healthy: true, read_only: true, writable: Some(false), free_bytes: Some(8.0), total_bytes: Some(100.0), ..Default::default() };
         notes.sync_share(&v, Some(&ro)).unwrap();
         let titles: Vec<String> = notes.list(true, None).unwrap().iter().map(|n| n["title"].as_str().unwrap().to_string()).collect();
         assert!(titles.contains(&"Car: footage is mounted read-only".to_string()));
         assert!(titles.contains(&"Car: share running low on space".to_string()));
+    }
+
+    #[test]
+    fn a_low_share_says_how_much_is_left_and_is_told_again_only_when_the_percent_changes() {
+        const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+        let ctx = FakeCtx::new();
+        let notes = Notes::with_grace(ctx.clone(), 0);
+        let told = || std::mem::take(&mut *ctx.announced.lock().unwrap()).len();
+        let at = |gb: f64, read_only: bool| {
+            notes.sync_share(&car(), Some(&ShareStatus { healthy: true, read_only, writable: Some(!read_only), free_bytes: Some(gb * GB), total_bytes: Some(2000.0 * GB), ..Default::default() })).unwrap();
+            notes.list(true, None).unwrap().into_iter().find(|n| n["dedupeKey"] == "space:car").unwrap()["message"].as_str().unwrap().to_string()
+        };
+        let first = "160.0 GB free of 2000.0 GB (8.0%). Empty the Recycle Bin, convert footage, or set a policy to move old footage out.";
+        assert_eq!((at(160.0, false).as_str(), told()), (first, 1));
+        assert_eq!((at(159.5, false).as_str(), told()), (first, 0), "a little less is no news");
+        assert!(at(150.0, false).starts_with("150.0 GB free of 2000.0 GB (7.5%). "));
+        assert!(at(80.0, false).starts_with("80.0 GB free of 2000.0 GB (4.0%). "));
+        assert_eq!(rows(&notes, true), 1);
+        // only read: nothing of the advice can be done there
+        assert_eq!(at(80.0, true), "80.0 GB free of 2000.0 GB (4.0%).");
+    }
+
+    #[test]
+    fn the_pages_are_told_of_an_alert_that_closed_and_not_at_every_share_check() {
+        let ctx = FakeCtx::new();
+        let notes = Notes::with_grace(ctx.clone(), 0);
+        let told = || std::mem::take(&mut *ctx.announced.lock().unwrap()).len();
+        for _ in 0..3 {
+            notes.sync_share(&car(), Some(&free(50.0))).unwrap();
+        }
+        assert_eq!(told(), 0, "nothing was open");
+        notes.sync_share(&car(), Some(&free(8.0))).unwrap();
+        assert_eq!(told(), 1);
+        notes.sync_share(&car(), Some(&free(50.0))).unwrap();
+        assert_eq!((told(), rows(&notes, true)), (1, 0), "closed");
+        notes.sync_share(&car(), Some(&free(50.0))).unwrap();
+        assert_eq!(told(), 0);
+        // one dismissed was told then; that it may come back is no news
+        notes.sync_share(&car(), Some(&free(8.0))).unwrap();
+        dismiss_all(&notes);
+        told();
+        notes.sync_share(&car(), Some(&free(50.0))).unwrap();
+        assert_eq!(told(), 0);
+        notes.sync_share(&car(), Some(&free(8.0))).unwrap();
+        assert_eq!(rows(&notes, true), 1, "forgotten all the same");
+    }
+
+    #[test]
+    fn a_notice_closed_for_one_that_is_turned_off_is_told() {
+        let ctx = FakeCtx::new();
+        let notes = Notes::new(ctx.clone());
+        let build = |n: &str| Note::new("update", "info", "An update").key("image-update").message(format!("Build {n}"));
+        notes.raise(&build("131")).unwrap();
+        notes.set_rules(&json!({ "rules": { "update": false } })).unwrap();
+        ctx.announced.lock().unwrap().clear();
+        assert_eq!(notes.raise_anew(&build("132")).unwrap(), None);
+        assert_eq!((rows(&notes, true), ctx.announced().len()), (0, 1));
     }
 
     #[test]

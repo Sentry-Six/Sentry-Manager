@@ -24,14 +24,17 @@ or press **e** in any of them.
    paused, and the stretch is drawn on the timeline.
 3. Play or scrub to the end and press **Set end here**. The panel stays
    open beside the player, so you can keep playing, scrubbing and switching
-   clips. On a phone it covers the controls: close it with **✕**, move, and
-   open it again; the start and end are kept.
+   clips. On a phone it opens small, with only the player's time, **Set start
+   here** and **Set end here**, so you can play and scrub beside it. Press
+   **Larger** for the times, the cameras and **Export video**.
 4. The panel lists **the clips the stretch covers**: each clip's time, its
    type (Recent, Sentry, Saved), how many cameras it has, and which part of
    it is used (`0:40–1:00`, or *whole clip*). It also says how long the
    video will be.
 5. Choose **All cameras in one video (grid)**, **Each camera, separate
    files**, or one camera, and mph or km/h, then press **Export video**.
+   The camera choice is remembered in this browser; footage without that
+   camera shows the grid.
 6. The bar shows the progress (**Jobs** shows it too). When it is done,
    press **Download video** (or, for separate files, the download for each
    camera). **Jobs** (**Activity** in the Sentry interface) has the same
@@ -75,7 +78,8 @@ original clips, and the exported video is made new.
 
 - Up to **60 minutes** in one export.
 - **One export at a time**; another one waits in Jobs until it is done.
-  Cancel either from the panel.
+  Cancel either from the panel. One account can have 10 exports waiting or
+  being made, and all accounts together 30.
 - Rendering uses the GPU's H.264 encoder when there is one (NVIDIA, Intel,
   or AMD through VA-API): several times faster than the CPU, which stays
   free for playback and conversions. Without one it uses the CPU at a lower
@@ -94,4 +98,6 @@ original clips, and the exported video is made new.
   their own total and one camera more. An export that can't fit stops as
   early as that is certain, and says how much is free and, once a minute of
   it is made, about how much it needs. Nothing unfinished is left behind.
+- Exports leave 1 GB free on that disk (2% of it when it is smaller than
+  50 GB); one that would need that room is refused or stops.
 - No sound: Tesla's cameras record none.

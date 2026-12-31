@@ -764,10 +764,18 @@ impl Vehicles {
 
     /// The clips protected in the vehicles `sharing` finds, as paths in vehicle `id`, in lower case.
     pub fn protected_beside(&self, id: &str) -> DbResult<std::collections::HashSet<String>> {
+        self.shared_protection(&self.sharing_paths(id)?)
+    }
+
+    pub(crate) fn sharing_paths(&self, id: &str) -> DbResult<Vec<(String, String, String)>> {
+        Ok(self.sharing(id)?.into_iter().map(|(v, off, on)| (v.id, off, on)).collect())
+    }
+
+    pub(super) fn shared_protection(&self, shares: &[(String, String, String)]) -> DbResult<HashSet<String>> {
         let mut out = std::collections::HashSet::new();
-        for (other, off, on) in self.sharing(id)? {
-            for rel in self.ctx.db().protected_set(&other.id)? {
-                if let Some(rest) = rel.to_lowercase().strip_prefix(&off) {
+        for (other, off, on) in shares {
+            for rel in self.ctx.db().protected_set(other)? {
+                if let Some(rest) = rel.to_lowercase().strip_prefix(off) {
                     out.insert(format!("{on}{rest}"));
                 }
             }

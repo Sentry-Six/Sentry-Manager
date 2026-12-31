@@ -9,6 +9,7 @@ import {
 import { follow, counts, STATE_TEXT, ACTIVE, CODEC } from '../conv.js';
 import { fullIn } from '/web/fullIn.js';
 import '/web/units.js';
+import { alertButton, pickAlertCar } from '../alertButton.js';
 
 // temperatures in the one unit choice (web/units.js): °F with miles, °C with kilometres
 const deg = (c) => globalThis.SentryUnits.tempText(c);
@@ -54,6 +55,8 @@ function hero(v, admin) {
     ? `<p class="note bad" style="margin-top:14px">${icon('warn')} ${esc(s.lastError || 'The footage can’t be reached right now.')}${s.hint ? ` ${esc(s.hint)}` : ''}</p>`
     // (the folder answers, but the footage is not there: its drive is not mounted)
     : v.scanError ? `<p class="note bad" style="margin-top:14px">${icon('warn')} The footage can’t be read. ${esc(v.scanError)}</p>`
+    // (the last scan could read only part of it)
+    : v.scanPartial ? `<p class="note warn" style="margin-top:14px">${icon('warn')} Part of the footage can’t be read. ${esc(v.scanPartial)}</p>`
     : s.writable === false ? s.full ? '<p class="note warn" style="margin-top:14px">The share is full: empty the Recycle Bin or free some space.</p>' : '<p class="note warn" style="margin-top:14px">Read-only: footage can be watched, not converted or moved.</p>' : '';
   const line = inv.recordings !== undefined
     ? `${plural(inv.recordings, 'recording')} · ${bytes(inv.bytes)} of footage${typeof inv.days === 'number' ? ` · ${plural(inv.days, 'day')}` : ''}${v.saved?.bytes ? ` · ${bytes(v.saved.bytes)} saved by conversions` : ''}${v.scanning ? ' · scanning now' : inv.scannedAt ? ` · checked ${ago(inv.scannedAt)}` : ''}`
@@ -68,7 +71,7 @@ function hero(v, admin) {
       ${cars}
       <div class="hero-actions">
         <a class="btn primary" href="#/footage">${icon('film')} Browse footage</a>
-        <a class="btn" href="#/viewer">${icon('play')} Play latest</a>
+        <a class="btn" href="#/viewer?autoplay=1">${icon('play')} Play latest</a>
         ${admin ? `<button class="btn" type="button" id="scan">${icon('refresh')} Refresh</button>` : ''}
       </div>
     </div>
@@ -88,7 +91,7 @@ function attention(stats, admin) {
   const notes = state.notes.slice(0, 5);
   const alerts = (stats?.alerts || []).filter((a) => !notes.some((n) => n.title === a.message));
   if (!notes.length && !alerts.length) return `<div class="empty" style="padding:16px 0"><div class="empty-orb">${icon('check')}</div><p class="muted">All calm. Nothing needs you.</p></div>`;
-  return `<ul class="list">${notes.map((n) => `<li class="attn ${esc(n.level)}"><span class="dot ${n.level === 'critical' ? 'bad' : n.level === 'info' ? 'ok' : 'warn'}" style="margin-top:7px"></span><div><b>${esc(unitText(n.title))}</b><br><span class="muted small">${esc(unitText(n.message || ''))} · ${esc(ago(n.createdAt))}</span></div>${admin ? `<button class="btn ghost icon" type="button" data-dismiss="${esc(n.id)}" aria-label="Dismiss ${esc(n.title)}">${icon('x')}</button>` : ''}</li>`).join('')}
+  return `<ul class="list">${notes.map((n) => `<li class="attn ${esc(n.level)}"><span class="dot ${n.level === 'critical' ? 'bad' : n.level === 'info' ? 'ok' : 'warn'}" style="margin-top:7px"></span><div><b>${esc(unitText(n.title))}</b><br><span class="muted small">${esc(unitText(n.message || ''))} · ${esc(ago(n.createdAt))}</span>${((to) => (to ? `<div class="row note-to">${to}</div>` : ''))(alertButton(n, { admin, here: 'server' }))}</div>${admin ? `<button class="btn ghost icon" type="button" data-dismiss="${esc(n.id)}" aria-label="Dismiss ${esc(n.title)}">${icon('x')}</button>` : ''}</li>`).join('')}
     ${alerts.map((a) => `<li class="attn ${esc(a.level)}"><span class="dot ${a.level === 'error' ? 'bad' : 'warn'}" style="margin-top:7px"></span><div>${esc(unitText(a.message))}<br><span class="muted small">from the server monitor</span></div></li>`).join('')}</ul>`;
 }
 
@@ -342,12 +345,15 @@ export default {
     drawAttention();
     if (admin) drawEncoder();
     drawKeep();
+    // (from an alert about the server: its numbers in sight)
+    if (ctx.query?.get('show') === 'server') requestAnimationFrame(() => $('#w-srv', body)?.closest('section').scrollIntoView({ block: 'start' }));
     loadDays();
     api('/api/stats/history?range=15m', { timeoutMs: 15000 }).then((h) => { hist = h.series || {}; if (!dead) liveDraw($('#w-server', body), drawServer); }).catch(() => { hist = {}; });
     poll();
     if (admin) setTimeout(loadLogs, 50);
     const stopConv = admin && follow((s, problem) => { snap = s; convProblem = problem; if (!dead) liveDraw($('#w-encoder', body), drawEncoder); });
 
+    body.addEventListener('click', pickAlertCar);
     body.addEventListener('click', async (e) => {
       const car = e.target.closest('[data-car]');
       if (car) { setVehicle(car.dataset.car); drawHero(); drawKeep(); loadDays(); drawDays(); return; }

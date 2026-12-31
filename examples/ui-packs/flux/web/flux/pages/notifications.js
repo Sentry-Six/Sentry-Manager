@@ -1,6 +1,7 @@
 // Notifications: list, mark read, dismiss. The unread badge lives in the shell.
 import { esc, api, state, loadNotes, ago, isoish, icon, toast, busy, plural, liveDraw } from '../core.js';
 import { seg, wireSeg, empty, chip } from '../ui.js';
+import { alertButton, wireAlertButtons } from '../alertgo.js';
 // a server's words with a temperature ("CPU at 92 °C") in the one unit choice (web/units.js)
 import '/web/units.js';
 
@@ -29,8 +30,9 @@ export default {
         <div class="note-body"><div class="note-top"><b>${esc(unitText(n.title))}</b>${chip(n.level, TONE[n.level] || '')}${n.kind ? `<span class="faint small mono">${esc(n.kind)}</span>` : ''}${n.readAt ? '' : '<span class="dotnew" title="unread"></span>'}</div>
           <p class="small muted">${esc(unitText(n.message || ''))}</p>
           <p class="faint small num">${esc(isoish(n.createdAt))} · ${esc(ago(n.updatedAt || n.createdAt))}${n.resolvedAt ? ` · resolved ${esc(ago(n.resolvedAt))}` : ''}</p></div>
-        <div class="note-acts">${n.readAt ? '' : '<button class="btn sm" type="button" data-read>Mark read</button>'}${n.resolvedAt || !admin ? '' : '<button class="btn sm" type="button" data-dismiss>Dismiss</button>'}</div></li>`).join('') || `<li>${empty(show === 'open' ? 'No open notifications. All clear.' : 'Nothing here.')}</li>`;
+        <div class="note-acts">${alertButton(n, admin)}${n.readAt ? '' : '<button class="btn sm" type="button" data-read>Mark read</button>'}${n.resolvedAt || !admin ? '' : '<button class="btn sm" type="button" data-dismiss>Dismiss</button>'}</div></li>`).join('') || `<li>${empty(show === 'open' ? 'No open notifications. All clear.' : 'Nothing here.')}</li>`;
     }
+    wireAlertButtons($('#nt-list'));
     $('#nt-list').addEventListener('click', async (e) => {
       const li = e.target.closest('[data-id]');
       if (!li) return;

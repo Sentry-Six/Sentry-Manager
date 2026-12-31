@@ -216,9 +216,27 @@ let esRetry = 1000;
 // own, or the one below) catches up once on what was missed meanwhile
 let esOpened = false;
 const ALL_TOPICS = ['vehicles', 'inventory', 'notifications', 'bin', 'jobs'];
-async function onTopics(topics) {
+// Behind another tab a change is only noted: nobody sees the redraw, and a conversion sends one
+// for every clip. Shown again, the page catches up on all of them in one go. The alerts' count
+// stays live.
+const missed = new Set();
+async function heard(topics) {
   // every topic for the shared Viewer parts too (web/viewerExtras.js: "Car data in the Viewer")
   window.dispatchEvent(new CustomEvent('sentry:changed', { detail: { topics } }));
+  if (!document.hidden) {
+    await onTopics(topics);
+    return;
+  }
+  for (const t of topics) missed.add(t);
+  if (topics.includes('notifications')) await loadNotes().catch(() => {});
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !missed.size) return;
+  const topics = [...missed];
+  missed.clear(); // (before the redraw: what changes meanwhile is a change of its own)
+  onTopics(topics);
+});
+async function onTopics(topics) {
   if (topics.some((t) => ['vehicles', 'inventory', 'bin'].includes(t))) await loadVehicles().catch(() => {});
   if (topics.includes('notifications')) await loadNotes().catch(() => {});
   if (topics.includes('jobs')) refreshJobBadges();
@@ -232,7 +250,11 @@ function connect() {
     live.className = 'livedot on';
     live.title = 'Live updates: connected';
     esRetry = 1000;
-    if (esOpened) onTopics(ALL_TOPICS);
+    if (esOpened) {
+      heard(ALL_TOPICS);
+      // (the server may have been updated meanwhile: web/critical.js asks at once)
+      window.dispatchEvent(new Event('sentry-live-again'));
+    }
     esOpened = true;
   });
   es.addEventListener('error', () => {
@@ -258,7 +280,7 @@ function connect() {
     if (topics.includes('interface')) { location.reload(); return; }
     live.classList.add('pulse');
     setTimeout(() => live.classList.remove('pulse'), 600);
-    await onTopics(topics);
+    await heard(topics);
   });
 }
 

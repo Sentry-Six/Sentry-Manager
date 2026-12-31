@@ -4,6 +4,7 @@
 import { $, $$, esc, icon, api, state, loadVehicles, loadNotes, setVehicle, on, emit, toast, store, infoDialog, motionOK, selecting, liveDraw, clockPref, hourOpts } from './core.js';
 import { createSky } from './sky.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
+import { comingBack } from '/web/footagePlace.js';
 
 
 // Each page's code is fetched the first time it is opened (the first page needs
@@ -242,8 +243,11 @@ async function render() {
 }
 
 window.addEventListener('hashchange', () => {
+  // (back from the Viewer, Footage goes to the hour or recording that was pressed; asked first,
+  // the page takes that place from the history when it is made)
+  const back = comingBack();
   render();
-  window.scrollTo({ top: 0, behavior: 'instant' });
+  if (!back) window.scrollTo({ top: 0, behavior: 'instant' });
 });
 
 // the title-bar vehicle pickers, wherever they are
@@ -309,9 +313,27 @@ let retry = 1000;
 // reconnect, or the one below) catches up once on what was missed meanwhile
 let helloSeen = false;
 const ALL_TOPICS = ['vehicles', 'inventory', 'notifications', 'bin', 'jobs'];
-async function onTopics(topics) {
+// Behind another tab a change is only noted: nobody sees the redraw, and a conversion sends one
+// for every clip. Shown again, the window catches up on all of them in one go. The alerts' count
+// stays live.
+const missed = new Set();
+async function heard(topics) {
   // every topic for the shared Viewer parts too (web/viewerExtras.js: "Car data in the Viewer")
   window.dispatchEvent(new CustomEvent('sentry:changed', { detail: { topics } }));
+  if (!document.hidden) {
+    await onTopics(topics);
+    return;
+  }
+  for (const t of topics) missed.add(t);
+  if (topics.includes('notifications')) await loadNotes().catch(() => {});
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !missed.size) return;
+  const topics = [...missed];
+  missed.clear(); // (before the redraw: what changes meanwhile is a change of its own)
+  onTopics(topics);
+});
+async function onTopics(topics) {
   if (topics.some((t) => ['vehicles', 'inventory', 'bin'].includes(t))) await loadVehicles().catch(() => {});
   if (topics.includes('notifications')) await loadNotes().catch(() => {});
   if (topics.includes('jobs')) refreshJobsBadge();
@@ -322,7 +344,11 @@ function connect() {
   es.addEventListener('hello', () => {
     setLive(true);
     retry = 1000;
-    if (helloSeen) onTopics(ALL_TOPICS);
+    if (helloSeen) {
+      heard(ALL_TOPICS);
+      // (the server may be a newer one now: web/critical.js looks, and says when this page is the old one)
+      window.dispatchEvent(new Event('sentry-live-again'));
+    }
     helloSeen = true;
   });
   es.addEventListener('changed', async (e) => {
@@ -332,7 +358,7 @@ function connect() {
       location.reload();
       return;
     }
-    await onTopics(topics);
+    await heard(topics);
   });
   es.addEventListener('error', () => {
     setLive(false);
@@ -363,13 +389,14 @@ $('#signout').addEventListener('click', async () => {
 
 // ---------- the server's bars at the top of the page ----------
 // web/critical.js may show a red critical-update bar (fixed at the top) and an
-// amber startup-check bar (in the page, it scrolls away). The fixed top bar
-// moves down under them (--bars-top) instead of hiding behind them.
+// amber startup-check bar (in the page, it scrolls away), and after an update a
+// bar that offers a reload. The fixed top bar moves down under them (--bars-top)
+// instead of hiding behind them.
 let barsRaf = 0;
 function fitUnderBars() {
   barsRaf = 0;
   let y = 0;
-  for (const id of ['sentry-critical-update', 'sentry-health-bar']) {
+  for (const id of ['sentry-critical-update', 'sentry-health-bar', 'sentry-app-updated']) {
     const el = document.getElementById(id);
     if (el) y = Math.max(y, el.getBoundingClientRect().bottom);
   }

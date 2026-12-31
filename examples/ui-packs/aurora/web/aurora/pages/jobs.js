@@ -48,9 +48,11 @@ export default {
       load();
     });
     $('#j-clear', actions).addEventListener('click', async () => {
+      const selected = scope;
+      const active = () => !dead && ctx.alive() && scope === selected;
       const req = { vehicle: scope === 'all' ? null : scope };
       let pre;
-      try { pre = await api('/api/jobs/clear', { body: { ...req, preview: true } }); } catch (err) { toast(err.message, 'bad'); return; }
+      try { pre = await api('/api/jobs/clear', { body: { ...req, preview: true }, previewWhile: active }); } catch (err) { toast(err.message, 'bad'); return; }
       if (!pre.jobs) { toast('Nothing to clear: running, waiting and paused jobs stay.'); return; }
       if (!(await confirmDialog({
         title: 'Clear finished jobs?',

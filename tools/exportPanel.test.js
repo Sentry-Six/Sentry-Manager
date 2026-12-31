@@ -118,7 +118,7 @@ async function panelOn(t, answers, view = {}) {
     const el = made.at(-1);
     await panel.open();
     await settled();
-    return { panel, $: (k) => el.querySelector(`[data-x="${k}"]`), click: async (k, data) => { await el.querySelector(`[data-x="${k}"]`).click(data); await settled(); } };
+    return { panel, el, $: (k) => el.querySelector(`[data-x="${k}"]`), click: async (k, data) => { await el.querySelector(`[data-x="${k}"]`).click(data); await settled(); } };
   };
   return {
     open, asked, toasts, settled, ticking: () => ticks.size,
@@ -234,6 +234,66 @@ test('a time of day finds its clip, past midnight, in a gap and in the hour that
   const back = [...clips('2026-11-01_01-10-00'), { key: '2026-11-01_01-09-50', len: 60, clockBack: true }];
   assert.deepEqual(marksAt(back, h(1, 10, 5)), { marks: [{ index: 0, t: 5 }, { index: 1, t: 15 }], exact: true });
   assert.equal(marksAt([], 5), null);
+  // the nearest is never looked for over midnight, on a day without footage
+  const long = clips('2026-11-03_08-00-00', '2026-11-03_12-00-00', '2026-11-03_17-59-00');
+  assert.deepEqual(marksAt(long, 0), { marks: [{ index: 0, t: 0 }], exact: false });
+  assert.deepEqual(marksAt(long, h(20)), { marks: [{ index: 2, t: 60 }], exact: false });
+  // but an end just past midnight is the end of the evening's last clip, not the first clip
+  const evening = clips('2026-11-03_23-00-00', '2026-11-03_23-30-00', '2026-11-03_23-57-00');
+  assert.deepEqual(marksAt(evening, 0, true), { marks: [{ index: 2, t: 60 }], exact: false });
+  assert.deepEqual(marksAt(evening, h(22), true), { marks: [{ index: 0, t: 0 }], exact: false });
+});
+
+test('a clip the car named late has its time worked back, and the hole its name left is no gap', async (t) => {
+  const { marksAt, follows, moved, outside } = await load('web/exportPanel.js');
+  const h = (a, b = 0, c = 0) => a * 3600 + b * 60 + c;
+  const clips = (late) => [{ ...at('2026-11-03_12-59-21'), len: 59 }, { ...at('2026-11-03_13-00-51'), ...(late ? { lateS: 25 } : {}) }, at('2026-11-03_13-01-26')];
+  const [named, day] = [clips(false), clips(true)];
+  assert.deepEqual([follows(named, 0), follows(day, 0), follows(day, 1)], [false, true, true]);
+  assert.deepEqual(moved(day, { index: 0, t: 50 }, 30), { index: 1, t: 21 }, 'on into it');
+  assert.deepEqual(marksAt(named, h(13, 0, 30)).exact, false);
+  assert.deepEqual(marksAt(day, h(13, 0, 30)), { marks: [{ index: 1, t: 4 }], exact: true });
+  assert.deepEqual(marksAt(day, h(13, 1, 30)), { marks: [{ index: 2, t: 4 }], exact: true });
+  assert.deepEqual(marksAt([{ ...at('2026-11-04_00-00-20'), lateS: 30 }], h(23, 59, 55)), { marks: [{ index: 0, t: 5 }], exact: true }, 'back over midnight');
+  // a clip of the day that began before midnight does not make the evening before one of its days
+  const early = [{ ...at('2026-11-04_00-00-20'), lateS: 30 }, at('2026-11-04_17-59-00')];
+  for (const past of [false, true]) assert.deepEqual(marksAt(early, h(22), past), { marks: [{ index: 1, t: 60 }], exact: false });
+  assert.deepEqual(marksAt([at('2026-11-03_18-00-00'), { ...at('2026-11-04_00-00-20'), lateS: 30 }], h(0, 5)), { marks: [{ index: 1, t: 60 }], exact: false });
+  assert.equal(outside(day.slice(1), h(13, 0, 30)), null);
+  // a real hole before a late clip is still one
+  assert.equal(follows([at('2026-11-03_12-50-00'), day[1]], 0), false);
+  // the panel: the same times; what is sent stays the name and the second
+  const page = await panelOn(t, (method) => (method === 'POST' ? exported('done') : { exports: [] }), { clips: day });
+  const { panel, $, click } = await page.open();
+  await panel.openWith({ index: 0, t: 0 }, { index: 1, t: 4 });
+  assert.match($('end').textContent, /^1:00:30 PM · 2026-11-03/);
+  assert.equal($('end-time').value, '1:00:30 PM');
+  assert.match($('list').innerHTML, /1:00:26 PM/);
+  assert.doesNotMatch($('sum').innerHTML, /gap/);
+  await click('go');
+  const sent = page.asked.filter(([method]) => method === 'POST').at(-1)[2].clips;
+  assert.deepEqual(sent.map((c) => [c.key, c.from, c.to]), [['2026-11-03_12-59-21', 0, 59], ['2026-11-03_13-00-51', 0, 4]]);
+  panel.destroy();
+});
+
+test('a typed time outside the footage that is open is not called a time without footage', async (t) => {
+  const { outside } = await load('web/exportPanel.js');
+  const h = (a, b = 0) => a * 3600 + b * 60;
+  const hour = [at('2026-11-03_15-00-00'), at('2026-11-03_15-30-00'), at('2026-11-03_15-59-00')];
+  assert.deepEqual(outside(hour, h(14, 50)), { first: { index: 0, t: 0 }, last: { index: 2, t: 60 } });
+  assert.ok(outside(hour, h(16, 10)));
+  assert.equal(outside(hour, h(15, 10)), null, 'a gap inside');
+  assert.equal(outside([at('2026-11-03_23-00-00'), at('2026-11-04_01-00-00')], h(0, 30)), null, 'past midnight');
+  assert.equal(outside([], 5), null);
+  const page = await panelOn(t, () => ({ exports: [] }), { clips: hour });
+  const { panel, $, click } = await page.open();
+  const type = async (text) => { $('start-time').value = text; await click('type', { which: 'start' }); };
+  await type('2:50 PM');
+  assert.match($('note').innerHTML, /2:50 PM is outside the footage open here \(3:00:00 PM to 4:00:00 PM\)\. The nearest is 3:00:00 PM\./);
+  assert.doesNotMatch($('note').innerHTML, /There is no footage/);
+  await type('3:10 PM');
+  assert.match($('note').innerHTML, /There is no footage at 3:10 PM/);
+  panel.destroy();
 });
 
 test('an hour a few seconds over the most an export can be is cut to it; a longer stretch is not', async () => {
@@ -348,4 +408,90 @@ test('a cancel that comes too late shows the finished video, and one that fails 
   assert.match($('state').textContent, /^Ready/);
   assert.equal($('download').hidden, false);
   panel.destroy();
+});
+
+/** Something on globalThis for one test. */
+function put(t, name, value) {
+  const was = Object.getOwnPropertyDescriptor(globalThis, name);
+  Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  t.after(() => { if (was) Object.defineProperty(globalThis, name, was); else delete globalThis[name]; });
+}
+
+test('the camera chosen last is chosen again, and clips without it do not change the choice', async (t) => {
+  const kept = new Map();
+  put(t, 'localStorage', { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) });
+  const both = DAY_A.map((c) => ({ ...c, files: { ...c.files, back: c.files.front.replace('front', 'back') } }));
+  const view = { clips: both };
+  const page = await panelOn(t, () => ({ exports: [] }), view);
+  // (the list of a pretend page has the options its html names)
+  const camera = ($) => {
+    const sel = $('camera');
+    Object.defineProperty(sel, 'options', { get: () => [...sel.innerHTML.matchAll(/value="(\w+)"/g)].map((m) => ({ value: m[1] })) });
+    return sel;
+  };
+  const first = await page.open();
+  const sel = camera(first.$);
+  first.panel.reset();
+  await first.click('set-start');
+  assert.equal(sel.value, 'grid');
+  first.el.on.change({ target: { value: 'back', dataset: {}, matches: (s) => s.includes('"camera"') } });
+  assert.deepEqual([sel.value, kept.get('sentry-export-camera')], ['back', 'back']);
+  first.panel.destroy();
+  view.clips = DAY_A;
+  const next = await page.open();
+  const again = camera(next.$);
+  await next.click('set-start');
+  assert.equal(again.value, 'grid', 'these clips have no rear camera');
+  assert.equal(kept.get('sentry-export-camera'), 'back');
+  view.clips = both;
+  await page.tick();
+  await next.click('set-start');
+  assert.equal(again.value, 'back');
+  next.panel.destroy();
+});
+
+test('on a phone the panel opens small, and whole when there is something to read or to press', async (t) => {
+  put(t, 'matchMedia', () => ({ matches: true }));
+  const page = await panelOn(t, (method) => (method === 'POST' ? exported('done') : { exports: [exported('done')] }), { clips: DAY_A });
+  const { panel, $, click } = await page.open();
+  const again = async () => { panel.close(); await panel.open(); await page.settled(); };
+  await again();
+  assert.equal($('size').textContent, 'Larger');
+  assert.match($('hint').textContent, /ready to download: press Larger/);
+  await click('size');
+  assert.equal($('size').textContent, 'Smaller');
+  await again();
+  panel.close();
+  await panel.openWith();
+  assert.equal($('size').textContent, 'Smaller', 'its marks are set: Export is shown');
+  await again();
+  assert.equal($('size').textContent, 'Larger');
+  await click('size');
+  await click('go');
+  await again();
+  assert.equal($('size').textContent, 'Smaller', 'a finished export has its download');
+  panel.destroy();
+});
+
+test('the keys that move the video get out of the panel from a button, and no others', async (t) => {
+  const page = await panelOn(t, () => ({ exports: [] }), { clips: DAY_A });
+  const { panel, el } = await page.open();
+  const out = (key, button) => {
+    let stopped = false;
+    el.on.keydown({ key, target: { closest: (s) => (button && s.includes('button') ? {} : null) }, preventDefault() {}, stopPropagation() { stopped = true; } });
+    return !stopped;
+  };
+  assert.deepEqual(['ArrowLeft', 'ArrowRight', ',', '.'].map((k) => out(k, true)), [true, true, true, true]);
+  assert.deepEqual(['e', ' ', 'Enter', 'ArrowUp'].map((k) => out(k, true)), [false, false, false, false]);
+  assert.deepEqual(['ArrowLeft', '.', '1'].map((k) => out(k, false)), [false, false, false], 'typed in a box or a list');
+  panel.destroy();
+});
+
+test('the small panel keeps clear of the player controls on a phone held sideways too', () => {
+  const src = read('web/exportPanel.js');
+  // (the same screens as those it opens small on)
+  assert.match(src, /@media \(max-width:600px\),\(max-height:480px\)\{\.xp\.xp-small\{bottom:var\(--xp-low,8px\)/);
+  assert.match(src, /matchMedia\?\.\('\(max-width:600px\), \(max-height:480px\)'\)/);
+  // (the Viewer inside Original and Sentry: above its 60px bar)
+  assert.match(read('web/studioEmbed.css'), /\.xp \{ --xp-low: 84px;/);
 });

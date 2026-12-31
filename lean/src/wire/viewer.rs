@@ -9,13 +9,20 @@ use crate::inventory::Recording;
 use crate::viewer::ctx::{Ctx, Files, VehicleRef};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 pub struct CoreViewer {
     srv: Weak<Server>,
     state: Arc<crate::core::AppState>,
+    /// the clips conversions have in hand, and when they were asked for
+    in_hand: Mutex<Option<(Instant, HashSet<PathBuf>)>>,
 }
+
+/// How long the clips in hand are taken from the last answer: finding them goes through every
+/// clip of the running jobs, and a clip is not replaced until it was encoded and checked.
+const IN_HAND_FOR: Duration = Duration::from_secs(2);
 
 impl CoreViewer {
     fn srv(&self) -> Option<Arc<Server>> {
@@ -80,10 +87,28 @@ impl Ctx for CoreViewer {
         // index.js speedIndexBusy: a conversion runs (the benchmark is not ported)
         self.srv().and_then(|s| s.converter().map(|c| c.running())).unwrap_or(false)
     }
+    fn in_hand(&self, root: &Path, rel: &str) -> bool {
+        let Some(s) = self.srv() else { return false };
+        let Some(conv) = s.converter() else { return false };
+        let mut kept = self.in_hand.lock().unwrap();
+        if kept.as_ref().is_none_or(|(at, _)| at.elapsed() >= IN_HAND_FOR) {
+            *kept = Some((Instant::now(), conv.busy_paths().into_iter().map(PathBuf::from).collect()));
+        }
+        let Some((_, clips)) = kept.as_ref().filter(|(_, c)| !c.is_empty()) else { return false };
+        // (a job names its clips below its own folder: as the car's folder is set, or the real one)
+        clips.contains(&root.join(rel)) || std::fs::canonicalize(root).is_ok_and(|r| clips.contains(&r.join(rel)))
+    }
     fn refuse_admin(&self, _headers: &axum::http::HeaderMap) -> Option<(u16, String)> {
         // (core refused a watch-only account, or an admin away from home where that is the
         // rule, before the route ran: accounts.js viewerMay, access.js)
         None
+    }
+    fn watch_only(&self) -> bool {
+        // (as the pages show it: an admin away from home counts as watch-only where admin pages are
+        // for the home network only; one who cannot be told gets the footage alone)
+        let Some(who) = current() else { return true };
+        let Some(user) = who.user else { return true };
+        !self.state.role_for(&who.client, &user).is_ok_and(|r| r.as_deref() == Some("admin"))
     }
     fn who(&self) -> String {
         current().map(|w| w.by()).unwrap_or_else(|| "someone from ?".into())
@@ -169,7 +194,7 @@ impl Ctx for CoreViewer {
 }
 
 pub fn make(srv: &Arc<Server>) -> Arc<crate::viewer::Viewer> {
-    crate::viewer::Viewer::start(Arc::new(CoreViewer { srv: Arc::downgrade(srv), state: srv.state.clone() }))
+    crate::viewer::Viewer::start(Arc::new(CoreViewer { srv: Arc::downgrade(srv), state: srv.state.clone(), in_hand: Mutex::new(None) }))
 }
 
 /// A viewer route for core's router.
@@ -222,9 +247,11 @@ pub fn trash_folder(srv: &Arc<Server>, c: &mut CoreCtx) -> Result<Reply, HttpErr
         Ok(ids) => ids,
         Err(why) => return Ok(Reply::json(serde_json::json!({ "success": false, "error": why }))),
     };
-    let out = crate::footage::bin::trash(&app, &v.id, &ids, "manual").map_err(fail)?;
+    // (told also when it failed: one that stopped on the way moved some already)
+    let out = crate::footage::bin::trash(&app, &v.id, &ids, "manual");
     srv.state.announce("inventory");
     srv.state.announce("bin");
+    let out = out.map_err(fail)?;
     let mut result = out.json();
     let summary = format!("{} moved, {} skipped, {} partial. {} {}",out.moved.len(),out.skipped.len(),out.partial.len(),
         crate::footage::bin::skip_why(&out.skipped),out.partial.iter().map(|p| format!("{} (bin item {})",p["message"],p["itemId"])).collect::<Vec<_>>().join(". "));

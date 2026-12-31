@@ -7,7 +7,8 @@ import { resultText, errorWords } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
 import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
-import { esc, api, invoke, state, current, sourceOf, bytes, rate, pct, num, dur, energy, watts, money, icon, toast, confirmDialog, busy, store, fin, plural, isoish, debounce, bus, CLIENT_ID, liveDraw, clockPref } from '../core.js';
+import { fillServerClock } from '/web/serverClock.js';
+import { esc, api, invoke, state, current, sourceOf, bytes, rate, pct, num, dur, energy, watts, money, icon, toast, confirmDialog, busy, store, fin, plural, isoish, debounce, bus, CLIENT_ID, liveDraw, clockPref, wall } from '../core.js';
 import { split, seg, wireSeg, meter, chip, empty } from '../ui.js';
 import { spark, C, PALETTE } from '../charts.js';
 import { splitDevices, deviceLabel, laneValue, jobLanes, groupMemory, groupBodyId, wireGroups } from '../nodelanes.js';
@@ -56,6 +57,8 @@ const unwrap = (r) => {
   if (r?.ok) return r.value;
   throw Object.assign(new Error(errText(r?.error)), { code: r?.error?.code });
 };
+// a cancel that failed for the connection, the moment or the account: nothing is wrong with the job
+const NOT_THE_JOB = /^(NETWORK_ERROR|TIMEOUT|SIGNED_OUT|JOB_ACTIVE|SERVICE_SHUTDOWN|CANCELLED|CONVERTER_STARTING|HTTP_\d+)$|only watch|home network/i;
 const STATE_TONE = { encoding: 'cyan', discovering: 'violet', waiting: 'violet', staging: 'violet', verifying: 'cyan', copying: 'cyan', replacing: 'cyan', 'writing-telemetry': 'cyan', paused: 'amber', paused_network: 'amber', completed: 'green', failed: 'red', cancelled: '' };
 
 export default {
@@ -145,9 +148,14 @@ export default {
       const items = videoItems();
       const c = { total: items.length, completed: 0, skipped: 0, failed: 0, queued: 0, processing: 0, cancelled: 0 };
       for (const i of items) c[i.state] = (c[i.state] || 0) + 1;
-      if (snap.itemsTruncated && snap.itemStateCounts) {
-        const s = snap.itemStateCounts;
-        Object.assign(c, { total: snap.itemCount, completed: s.completed, skipped: s.skipped, failed: s.failed, queued: s.queued, processing: s.active });
+      // File totals also include thumbnails and event data. Use the full clip
+      // counts when the server has trimmed the list of individual rows.
+      const videos = snap.videoStateCounts;
+      if (videos) {
+        c.total = Object.values(videos).reduce((sum, n) => sum + n, 0);
+        for (const key of Object.keys(c)) {
+          if (key !== 'total') c[key] = videos[key === 'processing' ? 'active' : key] || 0;
+        }
       }
       c.done = c.completed + c.skipped + c.failed;
       return c;
@@ -171,8 +179,9 @@ export default {
     }
 
     // ---------- header + KPIs ----------
+    let refused = null; // the job whose cancel the server refused: it can be set aside
     function drawHead() {
-      if (startupError) {
+      if (startupError?.code) {
         const failed = startupError.code === 'CONVERTER_FAILED';
         $('#enc-state').innerHTML = chip(failed ? 'failed' : 'starting', failed ? 'red' : 'violet');
         $('#enc-sub').textContent = failed ? errText(startupError) : 'The converter is starting…';
@@ -187,7 +196,7 @@ export default {
       $('#enc-paused').hidden = !since;
       bus.emit('converter-state', s?.state || null);
       const jv = jobVehicle();
-      $('#enc-sub').innerHTML = s ? `<span class="mono">${esc(s.id.slice(0, 8))}</span> · ${esc(jv?.name || s.config?.sourceRoot || '')} → ${esc(String(s.config?.codec || '').toUpperCase())} · ${esc(s.config?.outputMode === 'replace' ? 'replace originals' : `copies in ${s.config?.destinationRoot}`)} · verify ${esc(window.SentryVehicleEncoding.verifyWords(s.config))}${s.config?.autoConvert ? ' · automatic' : ''} · started ${esc(isoish(s.createdAt))}` : problem ? esc(problem) : 'No conversion yet. Set one up on the left.';
+      $('#enc-sub').innerHTML = s ? `<span class="mono">${esc(s.id.slice(0, 8))}</span> · ${esc(jv?.name || s.config?.sourceRoot || '')} → ${esc(String(s.config?.codec || '').toUpperCase())} · ${esc(s.config?.outputMode === 'replace' ? 'replace originals' : `copies in ${s.config?.destinationRoot}`)} · verify ${esc(s.config ? window.SentryVehicleEncoding.verifyWords(s.config) : 'unavailable')}${s.config?.autoConvert ? ' · automatic' : ''} · started ${esc(isoish(s.createdAt))}` : problem ? esc(problem) : 'No conversion yet. Set one up on the left.';
       const recovery = recoveryText(s);
       if (recovery) {
         $('#enc-actions').innerHTML = `<p role="status">${esc(recovery)}</p>`;
@@ -202,7 +211,10 @@ export default {
       const c = counts();
       if (s && !RUNNING.has(s.state) && c?.failed) a.push(`<button class="btn" type="button" data-job="retryFailed">${icon('refresh')}Retry failed</button>`);
       if (s && s.state === 'completed') a.push(`<button class="btn" type="button" data-job="dismissSummary">Dismiss</button>`);
-      if (s && (s.state === 'paused' || s.state === 'paused_network' || s.recovery)) a.push(`<button class="btn ghost" type="button" data-job="discard">Set aside…</button>`);
+      // (one stopped while an original was being replaced is never cleared away)
+      const midSwap = s?.recovery || /^recovery.required$/i.test(s?.failure?.code || s?.error?.code || '');
+      if (s && (s.state === 'cancelled' || s.state === 'failed') && !midSwap) a.push('<button class="btn" type="button" data-job="clear">Clear</button>');
+      if (s && (s.recovery || (ACTIVE.has(s.state) && refused === s.id))) a.push(`<button class="btn ghost" type="button" data-job="discard">Set aside…</button>`);
       $('#enc-actions').innerHTML = a.join('');
       // leftover files of an earlier replace (redrawn only when they change: an open list stays open)
       const bc = backupCleanupHtml(s?.backupCleanup, esc, 'backup-cleanup');
@@ -217,14 +229,20 @@ export default {
       if (b) jobAction(b.dataset.job, b);
     });
     async function jobAction(name, btn) {
-      if (!snap) return;
+      if (!snap || startupError?.code || recoveryText(snap)) return;
+      const { id } = snap;
       if (name === 'cancel' && !(await confirmDialog({ title: 'Cancel this conversion?', body: '<p>Clips already converted stay converted; the rest stay as they are. Originals are never left half-replaced.</p>', ok: 'Cancel conversion', cancel: 'Keep going', danger: true }))) return;
       if (name === 'discard' && !(await confirmDialog({ title: 'Set this job aside?', body: '<p>Use this only for a job that cannot be resumed or cancelled. Its record is kept on the server; the Encoder shows the next job.</p>', ok: 'Set aside', danger: true }))) return;
       await busy(btn, async () => {
-        const out = unwrap(await invoke(name, { jobId: snap.id }));
-        if (name === 'discard' || name === 'dismissSummary') { snap = name === 'discard' ? out : null; lastRev = -1; }
+        if (!alive || snap?.id !== id || startupError?.code || recoveryText(snap)) return;
+        const r = await invoke(name === 'clear' ? 'discard' : name, { jobId: id });
+        if (!alive || snap?.id !== id) return;
+        if (!r?.ok && name === 'cancel' && !NOT_THE_JOB.test(r?.error?.code || '')) { refused = id; drawAll(); }
+        const out = unwrap(r);
+        // (discard and clear answer with the job that comes next, or none)
+        if (name === 'discard' || name === 'clear' || name === 'dismissSummary') { snap = name === 'dismissSummary' ? null : out; lastRev = -1; }
         else if (out?.id) applySnap(out, true);
-        toast({ pause: 'Paused.', resume: 'Resumed.', cancel: 'Cancelled.', retryFailed: 'Retrying the failed clips.', dismissSummary: 'Dismissed.', discard: 'Set aside.' }[name]);
+        toast({ pause: 'Paused.', resume: 'Resumed.', cancel: 'Cancelled.', retryFailed: 'Retrying the failed clips.', dismissSummary: 'Dismissed.', discard: 'Set aside.', clear: 'Cleared.' }[name]);
         drawAll();
       });
     }
@@ -232,10 +250,13 @@ export default {
     function drawKpis() {
       const s = snap;
       const c = counts();
-      const elapsed = s ? ((RUNNING.has(s.state) ? Date.now() : s.updatedAt) - s.createdAt) : null;
+      // (working time only: a night-only job is paused most of the day)
+      const elapsed = s ? Math.max(0, (RUNNING.has(s.state) ? Date.now() : s.updatedAt) - s.createdAt - (s.pausedMs || 0)) : null;
       const doneV = c ? c.completed + c.failed + c.skipped : 0;
       const remaining = c ? c.total - doneV : 0;
-      const per = doneV > 0 && elapsed ? elapsed / doneV : null;
+      // (skipped clips took no time, so they say nothing about the ones to come)
+      const made = c ? c.completed + c.failed : 0;
+      const per = made > 0 && elapsed ? elapsed / made : null;
       const conc = Math.max(1, enc?.concurrency || s?.config?.concurrency || 1);
       const eta = per && remaining > 0 && RUNNING.has(s.state) ? per * remaining : null;
       const srcB = s?.counters?.sourceVideoBytes || 0;
@@ -250,7 +271,7 @@ export default {
         k('Progress', c?.total ? pct((doneV / c.total) * 100) : '—', s?.discoveryComplete === false ? 'still discovering' : `${remaining} to go`),
         k(s?.config?.outputMode === 'separate' ? 'Copies smaller by' : 'Saved', esc(bytes(s?.counters?.savedBytes)), srcB ? `${pct((1 - outB / srcB) * 100, 1)} smaller` : '—', 'hot'),
         k('Throughput', esc(thr ? rate(thr) : '—'), fpsNow ? `${num(fpsNow, 1)} fps now` : 'source bytes / s'),
-        k('Time left', eta ? esc(dur(eta)) : '—', elapsed ? `running ${dur(elapsed)}` : ''),
+        k('Time left', eta ? `${s.discoveryComplete === false ? '<span class="small faint">at least</span> ' : ''}${esc(dur(eta))}` : '—', elapsed ? `running ${dur(elapsed)}` : ''),
         k('Lanes', `${live?.encodingNow ?? enc?.workers?.length ?? 0}<span class="faint">/${conc}</span>`, `${live?.waitingOnNode || 0} waiting on node`),
         k('Energy', esc(enc?.run && fin(enc.run.wh) ? energy(enc.run.wh) : '—'), [enc?.run && fin(enc.run.cost) ? money(enc.run.cost, cur) : enc?.run?.avgW ? `avg ${watts(enc.run.avgW)}` : 'not measured', enc?.run?.nodeWh > 0 ? `${energy(enc.run.nodeWh)} on nodes` : ''].filter(Boolean).join(' · ')),
         // with nodes: every server's power now, this one and each node
@@ -348,6 +369,7 @@ export default {
     }
 
     // ---------- clips table ----------
+    let itemsNow = ''; // what the table shows
     function drawItems() {
       const items = snap?.items || [];
       const q = tableF.text.toLowerCase();
@@ -360,8 +382,14 @@ export default {
       const list = items.filter((i) => pick(i) && (!q || `${i.relativePath} ${i.state} ${i.resultCode || ''} ${i.failure?.detail || ''}`.toLowerCase().includes(q)));
       const order = { processing: 0, failed: 1, queued: 2, completed: 3, skipped: 4, cancelled: 5 };
       list.sort((a, b) => (order[a.state] ?? 9) - (order[b.state] ?? 9) || String(a.relativePath).localeCompare(String(b.relativePath)));
-      $('#enc-items-n').textContent = `${list.length} shown of ${snap?.itemCount || items.length}${snap?.itemsTruncated ? ' (the server sends the newest 256)' : ''}`;
-      $('#enc-items').innerHTML = `<thead><tr><th>clip</th><th>group</th><th>cam</th><th>state</th><th class="r">in</th><th class="r">out</th><th class="r">smaller by</th><th class="r">tries</th></tr></thead><tbody>
+      // (of a long job the server sends a part of the clips, and how many there are in each state)
+      const part = Boolean(snap?.itemsTruncated && snap.itemStateCounts);
+      const [key, word] = { active: ['active', ' active'], queued: ['queued', ' waiting'], done: ['completed', ' done'], failed: ['failed', ' failed'], skipped: ['skipped', ' skipped'] }[tableF.state] || ['', ''];
+      const all = part && key ? snap.itemStateCounts[key] || 0 : snap?.itemCount || items.length;
+      const inAll = `${all.toLocaleString()}${word}`;
+      $('#enc-items-n').textContent = !part ? `${list.length} shown of ${all}` : q ? `${list.length} found in the part of the list shown here (${inAll} in all)` : `${list.length} of ${inAll} shown`;
+      const none = !part || !all ? 'No clips match.' : q ? 'No clip matches in the part of the list shown here.' : `${inAll}, but none of them is in the part of the list shown here.`;
+      const html = `<thead><tr><th>clip</th><th>group</th><th>cam</th><th>state</th><th class="r">in</th><th class="r">out</th><th class="r">smaller by</th><th class="r">tries</th></tr></thead><tbody>
         ${list.slice(0, 400).map((i) => {
           const [label, tone] = itemState(i);
           const saved = i.outputBytes && i.sourceBytes && i.kind === 'video' ? (1 - i.outputBytes / i.sourceBytes) * 100 : null;
@@ -369,7 +397,11 @@ export default {
           const why = clipFailureWhy(i);
           const whyRow = why ? `<tr class="ist-why"><td colspan="8"><div class="why-box"><span>${esc(why.plain)}</span>${why.detail ? `<code>${esc(why.detail)}</code>` : ''}</div></td></tr>` : '';
           return `<tr class="ist-${esc(i.state)}${why ? ' has-why' : ''}"><td class="mono small ell" title="${esc(i.relativePath)}">${esc(String(i.relativePath || '').split('/').slice(-2).join('/'))}</td><td class="small">${esc(String(i.group || '').replace('Clips', ''))}</td><td class="small">${esc(i.camera || i.assetType || '')}</td><td${why ? ` title="${esc(why.plain)}${why.detail ? `\n${esc(why.detail)}` : ''}"` : ''}>${chip(label, tone)}</td><td class="r num">${bytes(i.sourceBytes)}</td><td class="r num">${i.outputBytes ? bytes(i.outputBytes) : '—'}</td><td class="r num">${saved === null ? '—' : pct(saved, 1)}</td><td class="r num">${i.attempts ?? 0}</td></tr>${whyRow}`;
-        }).join('') || `<tr><td colspan="8" class="muted" style="padding:14px">${snap ? 'No clips match.' : problem ? esc(problem) : 'No conversion yet.'}</td></tr>`}</tbody>`;
+        }).join('') || `<tr><td colspan="8" class="muted" style="padding:14px">${snap ? esc(none) : problem ? esc(problem) : 'No conversion yet.'}</td></tr>`}</tbody>`;
+      // (a speed update comes twice a second and changes no row: the table is left alone then)
+      if (html === itemsNow) return;
+      itemsNow = html;
+      $('#enc-items').innerHTML = html;
     }
     wireSeg(el, 'ist', (x) => { tableF.state = x; drawItems(); });
     $('#enc-ifilter').addEventListener('input', debounce((e) => { tableF.text = e.target.value; drawItems(); }, 120));
@@ -585,6 +617,20 @@ export default {
 
     // ---------- automatic ----------
     let readWhy = () => '';
+    let readLine = () => ''; // the small line below: what it does now and when it checks next
+    /** The reason and the small line, written again; the form and what was typed in it stay. */
+    function showAuto() {
+      const line = $('#enc-auto [data-auto-line]');
+      if (line && line.textContent !== readLine()) line.textContent = readLine();
+      const note = $('#enc-auto [data-auto-why]');
+      const why = readWhy();
+      const text = why ? `${why}.` : '';
+      if (!note) return;
+      if (note.textContent !== text) note.textContent = text;
+      note.hidden = !text;
+    }
+    // the hours of the day in the chosen clock
+    const hourOptions = (chosen) => Array.from({ length: 24 }, (_, i) => `<option value="${i}"${i === chosen ? ' selected' : ''}>${esc(wall(`${String(i).padStart(2, '0')}:00`, false))}</option>`).join('');
     const nameOfRoot = (root) => state.vehicles.find((x) => sourceOf(x) === root || x.root === root)?.name || '';
     function drawAuto() {
       const box = $('#enc-auto');
@@ -596,9 +642,17 @@ export default {
       const on = Boolean(s.enabled && mine);
       const w = s.window;
       const wmode = !w ? 'none' : w.follow === 'off-peak' ? 'offpeak' : 'hours';
-      const st = auto.status || {};
-      const last = st.sources?.[src] || {};
-      const status = st.checking ? 'checking for new clips…' : st.activeJobId ? `converting ${st.activeSource === src ? 'this vehicle' : 'another vehicle'}` : st.pausedForWindow ? 'paused outside the time window' : last.error ? `last check failed: ${ERRORS[last.error] || last.error}` : Number.isSafeInteger(last.lastNewFiles) ? `${last.lastNewFiles} new clips at ${isoish(last.lastCheckAt)}` : '';
+      const lineNow = () => {
+        const st = auto?.status || {};
+        const last = st.sources?.[src] || {};
+        const set = auto?.settings?.configs?.length || 0;
+        return [
+          st.checking ? 'checking for new clips…' : st.activeJobId ? `converting ${st.activeSource === src ? 'this vehicle' : 'another vehicle'}` : st.pausedForWindow ? 'paused outside the time window' : last.error ? `last check failed: ${(ERRORS[last.error] || errorWords(last.error)).replace(/\.$/, '')}` : Number.isSafeInteger(last.lastNewFiles) ? `${plural(last.lastNewFiles, 'new clip')} at ${isoish(last.lastCheckAt)}` : '',
+          st.nextCheckAt ? `next check ${isoish(st.nextCheckAt)}` : '',
+          set ? `${plural(set, 'vehicle')} set up` : ''
+        ].filter(Boolean).join(' · ');
+      };
+      readLine = lineNow;
       const whyNow = () => { const now = auto?.settings || {}; return now.enabled && (now.configs || []).some((c) => c.sourceRoot === src) ? autoWhy(auto, src, nameOfRoot) : ''; };
       readWhy = whyNow;
       const why = whyNow();
@@ -609,15 +663,19 @@ export default {
           <label class="check span2"><input type="checkbox" name="on"${on ? ' checked' : ''}> Convert ${esc(veh?.name || 'this vehicle')}'s new clips automatically</label>
           <label class="field">Check every<select class="input" name="interval">${[[15, '15 min'], [30, '30 min'], [60, '1 h'], [180, '3 h'], [360, '6 h'], [720, '12 h'], [1440, '24 h']].map(([m, l]) => `<option value="${m}"${(s.intervalMinutes || 60) === m ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
           <label class="field">When<select class="input" name="wmode"><option value="none"${wmode === 'none' ? ' selected' : ''}>Any time</option><option value="hours"${wmode === 'hours' ? ' selected' : ''}>Between hours</option><option value="offpeak"${wmode === 'offpeak' ? ' selected' : ''}>Off-peak electricity</option></select></label>
-          <label class="field" data-w="hours"${wmode === 'hours' ? '' : ' hidden'}>From (hour)<input class="input num" type="number" min="0" max="23" name="start" value="${w?.startHour ?? 1}"></label>
-          <label class="field" data-w="hours"${wmode === 'hours' ? '' : ' hidden'}>To (hour)<input class="input num" type="number" min="0" max="23" name="end" value="${w?.endHour ?? 6}"></label>
+          <label class="field" data-w="hours"${wmode === 'hours' ? '' : ' hidden'}>From<select class="input" name="start">${hourOptions(w?.startHour ?? 1)}</select></label>
+          <label class="field" data-w="hours"${wmode === 'hours' ? '' : ' hidden'}>To<select class="input" name="end">${hourOptions(w?.endHour ?? 6)}</select></label>
+          <div class="span2" data-w="hours"${wmode === 'hours' ? '' : ' hidden'}><p class="faint small wrap" data-server-clock hidden></p></div>
           <label class="check span2"><input type="checkbox" name="hold"${s.holdManual ? ' checked' : ''}> Hold my own conversions to the window too</label>
           <label class="check span2"><input type="checkbox" name="keep"${s.keepRunning ? ' checked' : ''}> Keep running past the window until the job ends</label>
           <div class="row-actions span2"><button class="btn primary" type="submit">Save automatic</button><button class="btn" type="button" id="auto-now">${icon('refresh')}Check now</button></div>
         </form>
         <p class="small" data-auto-why${why ? '' : ' hidden'}>${why ? `${esc(why)}.` : ''}</p>
-        <p class="small faint">${esc(status)}${st.nextCheckAt ? ` · next check ${esc(isoish(st.nextCheckAt))}` : ''}${(s.configs || []).length ? ` · ${(s.configs || []).length} vehicle(s) set up` : ''}</p>`;
+        <p class="small faint" data-auto-line>${esc(lineNow())}</p>`;
+      fillServerClock(box, { h24: () => clockPref.h24 });
       const f = $('#auto-form');
+      const formNow = () => [f.on.checked, f.interval.value, f.wmode.value, f.start.value, f.end.value, f.hold.checked, f.keep.checked].join();
+      const asDrawn = formNow();
       f.wmode.onchange = () => f.querySelectorAll('[data-w]').forEach((n) => { n.hidden = f.wmode.value !== 'hours'; });
       f.onsubmit = async (e) => {
         e.preventDefault();
@@ -649,29 +707,52 @@ export default {
       };
       $('#auto-now').onclick = (e) => busy(e.currentTarget, async () => {
         auto = unwrap(await invoke('checkAutoNow'));
-        toast(checkedNow(auto, src, nameOfRoot));
-        drawAuto();
+        const typed = formNow() !== asDrawn;
+        toast(`${checkedNow(auto, src, nameOfRoot)}${typed ? ' Your changes are not saved yet: press Save automatic.' : ''}`);
+        // (what was typed stays; an untouched form shows settings changed elsewhere)
+        if (!typed && JSON.stringify(auto.settings || {}) !== JSON.stringify(s)) drawAuto(); else showAuto();
       });
     }
 
     // ---------- benchmark ----------
+    // a result's runs, one per codec; with two or more GPUs the server answers { devices: [{ device, codecs }] }
+    const benchRuns = (r) => (!r ? [] : r.devices ? r.devices.flatMap((d) => (d.codecs || []).map((c) => ({ ...c, device: d.device }))) : r.codecs || [r]);
+    // the device a run was made on, null when it is not listed now (only one of several GPUs is named by the server)
+    function testedOn(run) {
+      if (run.device?.id) return devices.find((d) => d.id === run.device.id) || null;
+      if (run.encoder && !run.encoder.hardware) return devices.find((d) => d.kind === 'cpu') || null;
+      const gpus = devices.filter((d) => d.kind !== 'cpu' && d.kind !== 'node');
+      const id = devAnswer?.defaultDevices?.[run.codec] || devAnswer?.defaultDevice;
+      return (gpus.length === 1 ? gpus[0] : gpus.find((d) => d.id === id)) || null;
+    }
+    function useLevel(run) {
+      const n = Number(run.best.level);
+      // (with several devices each has its own number, and only those are used)
+      const on = devices.length > 1 ? testedOn(run) : null;
+      if (devices.length > 1 && !on) { toast(`${run.device?.name || 'The device that was tested'} is not here right now, so nothing was changed.`, 'bad'); return; }
+      form.concurrency = n;
+      if (on) form.lanes[on.id] = n;
+      save();
+      drawForm();
+      toast(on ? `${on.name || on.id}: ${n} at once for new conversions.` : `Set to ${n} at once.`);
+    }
     function drawBench() {
       const b = bench;
       const p = b.progress;
-      const runs = b.result?.codecs || (b.result ? [b.result] : []);
+      const runs = benchRuns(b.result);
       $('#enc-bench').innerHTML = `<header class="card-h"><h2>Benchmark</h2>${b.running ? chip('running', 'cyan') : ''}</header>
         <p class="small muted">Encodes copies of a few sample clips at 1, 2, 4… at once and suggests the fastest setting. Originals are only read.</p>
         <div class="row-actions">${seg('bcodec', [['h265', 'H.265'], ['av1', 'AV1'], ['both', 'Both']], store.get('enc:bcodec', 'h265'), 'Benchmark codec')}
           ${b.running ? `<button class="btn danger" type="button" id="bench-cancel">${icon('stop')}Cancel</button>` : `<button class="btn" type="button" id="bench-run"${snap && ACTIVE.has(snap.state) ? ' disabled title="Not while a conversion runs"' : ''}>${icon('gauge')}Run benchmark</button>`}</div>
-        ${b.running ? `<div class="bench-prog">${meter(p?.total ? ((p.index || 0) / p.total) * 100 : 5, 'violet')}<span class="small mono">${esc(p ? `${p.codec ? `${String(p.codec).toUpperCase()} · ` : ''}${p.step}${p.level ? ` · ${p.level} at once` : ''}${p.total ? ` · ${p.index}/${p.total}` : ''}` : 'starting…')}</span></div>` : ''}
-        ${runs.map((r) => `<div class="bench-run"><b>${esc(String(r.codec || '').toUpperCase())}</b> <span class="faint small">${esc(r.error ? errText({ code: r.error }) : `${r.encoder?.codec || ''}${r.encoder?.hardware ? ' (hardware)' : ''} · ${r.clips} sample clips`)}</span>
+        ${b.running ? `<div class="bench-prog">${meter(p?.total ? ((p.index || 0) / p.total) * 100 : 5, 'violet')}<span class="small mono">${esc(p ? `${p.device?.name ? `${p.device.name} · ` : ''}${p.codec ? `${String(p.codec).toUpperCase()} · ` : ''}${p.step}${p.level ? ` · ${p.level} at once` : ''}${p.total ? ` · ${p.index}/${p.total}` : ''}` : 'starting…')}</span></div>` : ''}
+        ${runs.map((r, i) => `<div class="bench-run"><b>${esc([r.device?.name || r.device?.id, String(r.codec || '').toUpperCase()].filter(Boolean).join(' · '))}</b> <span class="faint small">${esc(r.error ? errText({ code: r.error }) : `${r.encoder?.codec || ''}${r.encoder?.hardware ? ' (hardware)' : ''} · ${r.clips} sample clips`)}</span>
           ${(r.results || []).length ? `<div class="tscroll"><table class="dtable"><thead><tr><th>at once</th><th class="r">clips/min</th><th class="r">fps</th><th class="r">saved</th><th class="r">time</th><th></th></tr></thead><tbody>${r.results.map((x) => `<tr class="${r.best?.level === x.level ? 'best' : ''}"><td class="num">${x.level}</td><td class="r num">${num(x.filesPerMinute, 1)}</td><td class="r num">${num(x.fps, 0)}</td><td class="r num">${fin(x.savedPercent) ? pct(x.savedPercent, 1) : '—'}</td><td class="r num">${x.seconds}s</td><td>${x.ok ? (r.best?.level === x.level ? chip('best', 'green') : '') : chip(`${x.failed} failed`, 'red')}</td></tr>`).join('')}</tbody></table></div>` : ''}
-          ${r.best ? `<button class="btn sm cyan" type="button" data-use-level="${r.best.level}">Use ${r.best.level} at once</button>` : ''}</div>`).join('')}`;
+          ${r.best ? `<button class="btn sm cyan" type="button" data-use-level="${i}">Use ${esc(r.best.level)} at once</button>` : ''}</div>`).join('')}`;
       wireSeg($('#enc-bench'), 'bcodec', (x) => store.set('enc:bcodec', x));
       $('#bench-run')?.addEventListener('click', runBench);
       $('#bench-cancel')?.addEventListener('click', async () => { await invoke('cancelBenchmark'); toast('Cancelling the benchmark…'); });
       el.querySelectorAll('[data-use-level]').forEach((x) => {
-        x.onclick = () => { form.concurrency = Number(x.dataset.useLevel); save(); drawForm(); toast(`Set to ${form.concurrency} at once.`); };
+        x.onclick = () => useLevel(runs[Number(x.dataset.useLevel)]);
       });
     }
     async function runBench() {
@@ -697,29 +778,44 @@ export default {
     }
 
     // ---------- converter log ----------
+    // the lines the server sent last and their mark: with it, it answers { same: true } while nothing is new
+    let logged = null;
+    let logMark = '';
+    function drawLog() {
+      if (!logged) return;
+      liveDraw($('#enc-log'), () => {
+        const all = $('#enc-log-all').checked;
+        const q = $('#enc-log-filter').value.toLowerCase();
+        const lines = logged.filter((l) => (all || /converter|nodes|stats/.test(l.scope)) && (!q || `${l.scope} ${l.message}`.toLowerCase().includes(q)));
+        $('#enc-log-n').textContent = `${lines.length} lines`;
+        $('#enc-log').innerHTML = lines.length ? lines.slice(0, 200).map((l) => `<div class="ll ${esc(l.level)}"><span class="ll-t">${esc(isoish(l.at).slice(11))}</span><span class="ll-l">${esc(l.level)}</span><span class="ll-s">${esc(l.scope)}</span><span class="ll-m">${esc(l.message)}</span></div>`).join('') : '<p class="muted small" style="padding:10px">Nothing from the converter yet.</p>';
+      }, 'flux:enc-log');
+    }
     async function loadLog() {
       try {
-        const all = $('#enc-log-all').checked;
-        const out = await api('/api/logs?level=all&limit=400', { timeoutMs: 15000 });
-        const q = $('#enc-log-filter').value.toLowerCase();
-        const lines = (out.lines || []).filter((l) => (all || /converter|nodes|stats/.test(l.scope)) && (!q || `${l.scope} ${l.message}`.toLowerCase().includes(q)));
-        liveDraw($('#enc-log'), () => {
-          $('#enc-log-n').textContent = `${lines.length} lines`;
-          $('#enc-log').innerHTML = lines.length ? lines.slice(0, 200).map((l) => `<div class="ll ${esc(l.level)}"><span class="ll-t">${esc(isoish(l.at).slice(11))}</span><span class="ll-l">${esc(l.level)}</span><span class="ll-s">${esc(l.scope)}</span><span class="ll-m">${esc(l.message)}</span></div>`).join('') : '<p class="muted small" style="padding:10px">Nothing from the converter yet.</p>';
-        }, 'flux:enc-log');
+        const out = await api(`/api/logs?level=all&limit=400&known=${encodeURIComponent(logMark)}`, { timeoutMs: 15000 });
+        if (!alive || out.same) return;
+        logged = out.lines || [];
+        logMark = out.mark || '';
+        drawLog();
       } catch (err) {
+        if (!alive) return;
+        // (without the mark the next answer has the lines again, in place of this message)
+        logged = null;
+        logMark = '';
         liveDraw($('#enc-log'), () => { $('#enc-log').textContent = err.message; }, 'flux:enc-log');
       }
     }
     $('#enc-log-refresh').onclick = loadLog;
-    $('#enc-log-all').onchange = loadLog;
-    $('#enc-log-filter').addEventListener('input', debounce(loadLog, 200));
+    $('#enc-log-all').onchange = drawLog;
+    $('#enc-log-filter').addEventListener('input', debounce(drawLog, 200));
 
     // ---------- live data ----------
     function applySnap(s, force = false) {
       if (!s || !s.id) return;
       if (snap && s.id === snap.id && !force && Number.isSafeInteger(s.revision) && s.revision < lastRev) return;
       if (snap && s.id === snap.id && !s.items && snap.items) s = { ...snap, ...s, items: snap.items, pause: s.pause };
+      startupError = null;
       snap = withKeptOriginals(s);
       lastRev = s.revision ?? lastRev;
     }
@@ -754,11 +850,9 @@ export default {
     }
     function connect() {
       es = new EventSource(`/api/converter/events?client=${encodeURIComponent(CLIENT_ID)}`);
-      let first = true;
       es.addEventListener('hello', async () => {
         await invoke('subscribeProgress');
-        if (!first) refreshCurrent();
-        first = false;
+        refreshCurrent(); // (the job may have changed while no events came)
       });
       es.addEventListener('converter:progress', (e) => {
         let p;
@@ -813,8 +907,13 @@ export default {
     ctx = { outputRoots: dataVol ? [`${dataVol}/converted`] : [] };
     enc = x?.encoder || null;
     power = x?.power || null;
-    if (params.get('vehicle')) form.vehicle = params.get('vehicle');
-    else if (params.get('new') && v) form.vehicle = v.id;
+    // the vehicle of the link, else the one chosen at the top (by now: this took a moment); a folder set up for another vehicle is not this one's
+    const want = params.get('vehicle') || (current() || v)?.id;
+    if (want && form.vehicle !== want) {
+      // (a form saved before it named its vehicle keeps its folder when there is one vehicle only)
+      if (form.vehicle || state.vehicles.length > 1) form.dest = '';
+      form.vehicle = want;
+    }
     drawForm();
     drawAuto();
     drawBench();
@@ -829,7 +928,7 @@ export default {
     loadLog();
     logTimer = setInterval(() => { if (document.visibilityState === 'visible' && snap && ACTIVE.has(snap.state)) loadLog(); }, 4000);
     if (params.get('new')) $('#enc-form')?.scrollIntoView({ block: 'start' });
-    const stopWhy = keepWhy(() => $('#enc-auto [data-auto-why]'), async () => { auto = unwrap(await invoke('getAuto')); if (freshPause(snap, auto)) drawAll(); return readWhy(); });
+    const stopWhy = keepWhy(() => $('#enc-auto [data-auto-why]'), async () => { auto = unwrap(await invoke('getAuto')); if (freshPause(snap, auto)) drawAll(); showAuto(); return readWhy(); });
     const cmdOff = bus.on('cmd', (cmd) => {
       if (cmd === 'converter:pause' && snap && RUNNING.has(snap.state)) jobAction('pause');
       if (cmd === 'converter:resume' && snap && !RUNNING.has(snap.state)) jobAction('resume');
@@ -846,7 +945,14 @@ export default {
         invoke('unsubscribeProgress');
       },
       onTopics(t) { if (t.includes('vehicles')) liveDraw($('#enc-form'), drawFormWhenIdle); },
-      onVehicle() { form.vehicle = current()?.id; save(); drawForm(); drawAuto(); },
+      onVehicle() {
+        const id = current()?.id;
+        if (form.vehicle !== id) form.dest = '';
+        form.vehicle = id;
+        save();
+        drawForm();
+        drawAuto();
+      },
       onKey(e) {
         if (e.ctrlKey || e.metaKey || e.altKey) return false;
         if (e.key === '+' || e.key === '=') { changeConcurrency(1); return true; }

@@ -17,6 +17,7 @@
     "body": {
       "bytes": 0,
       "itemIds": [],
+      "items": [],
       "moved": [],
       "partial": [],
       "skipped": [],

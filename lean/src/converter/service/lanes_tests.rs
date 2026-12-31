@@ -134,6 +134,8 @@ pub struct FakeTools {
     pub verified: Mutex<Vec<String>>,
     /// every clip's timeline (None: sample_timeline's)
     pub timeline: Option<Timeline>,
+    /// the clips whose header was read while clips were searched for
+    pub header_reads: Arc<Mutex<Vec<String>>>,
 }
 impl Tools for FakeTools {
     fn video_dimensions(&self,_s:&str,_c:&Arc<AtomicBool>)->Option<(u64,u64)> {Some((2896,1876))}
@@ -151,7 +153,7 @@ impl Tools for FakeTools {
     fn verify(&self, _r: &VerifyRequest) -> Verdict {
         if let Some(f) = &self.on_verify { f(_r); }
         self.verified.lock().unwrap().push(_r.candidate.to_string());
-        let fail = Verdict { ok: false, reason: Some("decode-failed"), retryable: false, source_bytes: None, output_bytes: None, details: json!({}), publication_artifact: None };
+        let fail = Verdict { ok: false, reason: Some("decode-failed"), retryable: false, source_bytes: None, output_bytes: None, details: json!({}), publication_artifact: None, same_seconds: false, same_frame_times: false };
         if !self.verify_ok || fs::read(_r.candidate).map_or(true, |b| b.is_empty() || b == b"bad") {
             return fail;
         }
@@ -164,7 +166,7 @@ impl Tools for FakeTools {
             return fail;
         }
         let artifact = crate::converter::snapshot::Artifact { path: snap.path.to_string_lossy().into_owned(), token: snap.token.clone(), sha256: sha, size: bytes.len() as u64 };
-        Verdict { ok: true, reason: None, retryable: false, source_bytes: Some(4000), output_bytes: Some(bytes.len() as u64), details: json!({}), publication_artifact: Some(artifact) }
+        Verdict { ok: true, reason: None, retryable: false, source_bytes: Some(4000), output_bytes: Some(bytes.len() as u64), details: json!({}), publication_artifact: Some(artifact), same_seconds: false, same_frame_times: false }
     }
     fn select(&self, codec: &str) -> CResult<Selected> {
         match self.planner.select(codec, true) {
@@ -182,6 +184,14 @@ impl Tools for FakeTools {
             Ok(None) => self.select_cpu_fallback(codec),
             Err(e) => Err(CError::new("ENCODER_UNAVAILABLE", e)),
         }
+    }
+    fn read_video_codec(&self, source: &str, size: u64, cancel: &AtomicBool) -> std::io::Result<Option<String>> {
+        self.header_reads.lock().unwrap().push(source.to_string());
+        if fs::read(source)?.starts_with(b"hvc1") {
+            return Ok(Some("h265".into()));
+        }
+        let o = crate::converter::mp4_header::ReadOptions { size: Some(size), cancel: Some(cancel), ..Default::default() };
+        Ok(crate::converter::mp4_header::read_mp4_video_codec(Path::new(source), &o)?.map(str::to_string))
     }
     fn ffmpeg_path(&self) -> &str {
         &self.ffmpeg
@@ -221,6 +231,7 @@ pub struct Harness {
     pub ctl: PathBuf,
     pub probe: Arc<FakeProbe>,
     pub resolved: Arc<Mutex<Vec<String>>>,
+    pub header_reads: Arc<Mutex<Vec<String>>>,
 }
 
 pub struct HarnessOptions {
@@ -245,11 +256,12 @@ pub struct HarnessOptions {
     /// the free space beside the originals
     pub free_space: Option<u64>,
     pub clip_limit: Option<usize>,
+    pub known_originals: Option<super::KnownOriginals>,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { gpu_memory: None, clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, on_verify: None, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, away: Default::default(), free_space: None, clip_limit: None }
+        HarnessOptions { gpu_memory: None, clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, on_verify: None, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, away: Default::default(), free_space: None, clip_limit: None, known_originals: None }
     }
 }
 
@@ -281,7 +293,8 @@ impl Harness {
         }
         let probe = Arc::new(FakeProbe { works: o.works.clone(), calls: AtomicUsize::new(0), advertised: None });
         let planner = Arc::new(Planner::new(probe.clone(), "linux", "ffmpeg"));
-        let tools = Arc::new(FakeTools { planner: planner.clone(), ffmpeg: ffmpeg.to_string_lossy().to_string(), verify_ok: o.verify_ok, on_verify: o.on_verify, registry: OnceLock::new(), verified: Mutex::new(vec![]), timeline: o.timeline.clone() });
+        let header_reads = Arc::new(Mutex::new(vec![]));
+        let tools = Arc::new(FakeTools { planner: planner.clone(), ffmpeg: ffmpeg.to_string_lossy().to_string(), verify_ok: o.verify_ok, on_verify: o.on_verify, registry: OnceLock::new(), verified: Mutex::new(vec![]), timeline: o.timeline.clone(), header_reads: header_reads.clone() });
         let tools2 = tools.clone();
         let devices = o.devices.clone();
         let resolved = Arc::new(Mutex::new(vec![]));
@@ -292,6 +305,7 @@ impl Harness {
         ro.tools = Some(tools);
         ro.encoders = Some(planner);
         ro.hold_discovered = o.hold_discovered.clone();
+        ro.known_originals = o.known_originals.clone();
         let mut disc = Discovery::new(None);
         let dev3 = devices.clone();
         disc.fixed = Some(Arc::new(move || dev3.clone()));
@@ -335,7 +349,7 @@ impl Harness {
         let conv = Converter::open(ro).unwrap();
         let _ = tools2.registry.set(conv.registry.clone());
         conv.start().unwrap();
-        Harness { dir, conv, ctl, probe, resolved }
+        Harness { dir, conv, ctl, probe, resolved, header_reads }
     }
 
     pub fn service(&self) -> &Service {
@@ -692,9 +706,93 @@ fn a_job_without_lanes_keeps_its_arguments_and_one_gpus_broken_decode_stays_its_
     let on_arc: Vec<&Spawned> = all.iter().filter(|s| s.gpu.as_deref() == Some(ARC_NODE)).collect();
     let on_uhd: Vec<&Spawned> = all.iter().filter(|s| s.gpu.as_deref() == Some(UHD_NODE)).collect();
     assert!(on_arc.len() >= 2 && !on_uhd.is_empty());
-    assert!(on_arc[0].args.iter().any(|x| x == "-hwaccel"), "tried with GPU decoding first");
-    assert!(on_arc[2..].iter().all(|s| !s.args.iter().any(|x| x == "-hwaccel")), "then the Arc decodes on the CPU");
+    assert!(on_gpu(on_arc[0]), "tried with GPU decoding first");
+    // (each of its clips ends with the CPU decoding it: that many clips it had)
+    let clips = on_arc.iter().filter(|s| !on_gpu(s)).count();
+    assert_eq!(on_arc.len() - clips, clips.min(super::lanes::TIER_FAILS as usize), "then the Arc decodes on the CPU");
     assert!(on_uhd.iter().all(|s| s.args.iter().any(|x| x == "-hwaccel") && s.args.iter().any(|x| x == UHD_NODE)));
+}
+
+/// Whether this encode's original was decoded on the GPU.
+fn on_gpu(s: &Spawned) -> bool {
+    s.args.iter().any(|x| x == "-hwaccel")
+}
+
+/// Six clips on the Arc, one after another, its GPU decode failing for the arguments that hold
+/// `fails`: whether each encode started was decoded on the GPU.
+fn arc_decodes(fails: impl Fn(&Path) -> String) -> Vec<bool> {
+    let h = Harness::new(HarnessOptions { clips: 6, hold: false, ..Default::default() });
+    let clips = fs::canonicalize(h.dir.path().join("footage/RecentClips")).unwrap();
+    fs::write(h.ctl.join("fail-if"), fails(&clips)).unwrap();
+    let id = h.service().start(&h.config(json!({ "lanes": [{ "device": id_of(arc()), "concurrency": 1 }] }))).unwrap();
+    let done = h.finish_job(&id);
+    every_clip_encoded(&h, &done, 6);
+    h.spawned().iter().map(on_gpu).collect()
+}
+
+#[test]
+fn one_clip_the_gpu_cannot_decode_does_not_slow_the_clips_after_it() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    let runs = arc_decodes(|clips| format!("-hwaccel_device {ARC_NODE} -i {}", clips.join(clip_name(1)).display()));
+    assert_eq!((runs.len(), runs.iter().filter(|gpu| !**gpu).count()), (7, 1), "{runs:?}");
+    // a GPU that never can: three clips try it, the ones after them do not
+    let runs = arc_decodes(|_| format!("-hwaccel_device {ARC_NODE}"));
+    assert_eq!((runs.len(), runs.iter().filter(|gpu| **gpu).count()), (9, 3), "{runs:?}");
+}
+
+#[test]
+fn a_decode_tier_is_left_out_after_three_clips_in_a_row_and_tried_again_an_hour_later() {
+    use super::lanes::{TierFails, TIER_RETRY_MS};
+    let t = TierFails::default();
+    let fail = |n: usize, now: i64| (0..n).for_each(|_| t.failed("gpu".into(), now));
+    fail(2, 0);
+    assert!(t.offered("gpu", 1));
+    t.worked("gpu");
+    fail(2, 2);
+    assert!(t.offered("gpu", 3), "not three in a row");
+    fail(1, 4);
+    assert!(!t.offered("gpu", 5) && t.offered("zero-copy", 5), "only that tier");
+    let later = 4 + TIER_RETRY_MS;
+    assert!(!t.offered("gpu", later - 1) && t.offered("gpu", later));
+    assert!(!t.offered("gpu", later + 1), "one clip tries it, not every lane");
+    fail(1, later + 2);
+    assert!(!t.offered("gpu", later + 3), "it failed again");
+    assert!(t.offered("gpu", 2 * later + 2));
+    t.worked("gpu");
+    assert!(t.offered("gpu", 2 * later + 3) && t.offered("gpu", 2 * later + 3));
+}
+
+#[test]
+fn an_in_place_job_does_not_read_the_headers_of_clips_known_as_h264() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    // (path, size, time) as the footage list knows them
+    let list: Arc<Mutex<Vec<(PathBuf, u64, f64)>>> = Default::default();
+    let l = list.clone();
+    let known: super::KnownOriginals = Arc::new(move |_config: &Value| {
+        let list = l.lock().unwrap().clone();
+        let is: super::KnownOriginal = Arc::new(move |clip: &Value| list.iter().any(|(p, size, at)| clip["sourcePath"] == json!(p) && clip["sourceBytes"] == json!(size) && clip["mtimeMs"].as_f64() == Some(*at)));
+        Some(is)
+    });
+    let h = Harness::new(HarnessOptions { clips: 4, hold: false, known_originals: Some(known), ..Default::default() });
+    let clip = |i: usize| fs::canonicalize(h.dir.path().join("footage/RecentClips")).unwrap().join(clip_name(i));
+    let at = |i: usize| crate::converter::jobstore::mtime_ms(&fs::metadata(clip(i)).unwrap());
+    // the first is known, the second changed since, the third is new, the fourth converted already
+    fs::write(clip(3), [&b"hvc1"[..], &[0u8; 3996]].concat()).unwrap();
+    *list.lock().unwrap() = vec![(clip(0), 4000, at(0)), (clip(1), 4000, at(1) - 1000.0)];
+    let config = h.config(json!({ "sourceRoot": fs::canonicalize(h.dir.path().join("footage")).unwrap(), "outputMode": "replace", "destinationRoot": null, "replacementConfirmed": true }));
+    let id = h.service().start(&config).unwrap();
+    let job = h.finish_job(&id);
+    let mut read = h.header_reads.lock().unwrap().clone();
+    read.sort();
+    assert_eq!(read, (1..4).map(|i| clip(i).to_string_lossy().into_owned()).collect::<Vec<_>>());
+    let items = job["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    let skipped: Vec<&Value> = items.iter().filter(|i| i["resultCode"] == "already-converted").collect();
+    assert!(skipped.len() == 1 && skipped[0]["relativePath"].as_str().unwrap().ends_with(&clip_name(3)), "{job}");
 }
 
 #[test]

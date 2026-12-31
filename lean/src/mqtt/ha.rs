@@ -129,6 +129,18 @@ impl Topics<'_> {
     pub fn alert_topic(&self) -> String {
         self.of("server", "alert", "state")
     }
+    /// where the cars' own values are (among others: see car_topic)
+    pub fn car_filters(&self) -> [String; 2] {
+        [format!("{}/+/+/state", self.base), format!("{}/+/location/attributes", self.base)]
+    }
+}
+
+/// Whether a state or attributes topic (under any base) holds a car's own data: its location or
+/// a value of the CAN Bridge.
+pub fn car_topic(topic: &str) -> bool {
+    let mut p = topic.rsplit('/');
+    let (Some(leaf), Some(entity), Some(device)) = (p.next(), p.next(), p.next()) else { return false };
+    matches!(leaf, "state" | "attributes") && (entity == "location" || entity.starts_with("car_")) && device.starts_with("vehicle_")
 }
 
 /// [a-z0-9_] from anything (ids in topics and unique ids).
@@ -266,6 +278,16 @@ mod tests {
         assert!(commandable(&s, "server", "paused", &|c| c != Control::Conversions).is_none());
         assert!(commandable(&s, "server", "free", &|_| true).is_none(), "a sensor takes no command");
         assert!(commandable(&s, "vehicle_x", "share", &|_| true).is_none());
+    }
+
+    #[test]
+    fn only_a_cars_own_values_are_car_topics() {
+        for yes in ["sentry-manager/vehicle_car1/location/attributes", "home/sm/vehicle_car1/car_battery/state"] {
+            assert!(car_topic(yes), "{yes}");
+        }
+        for no in ["sentry-manager/server/free/state", "sentry-manager/vehicle_car1/share/attributes", "sentry-manager/vehicle_car1/car_battery/set", "sentry-manager/other/location/attributes", "location/attributes"] {
+            assert!(!car_topic(no), "{no}");
+        }
     }
 
     #[test]

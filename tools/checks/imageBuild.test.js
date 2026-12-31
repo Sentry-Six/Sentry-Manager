@@ -20,6 +20,16 @@ test('images come only from a push to main or a run by hand, never on a timer', 
   assert.doesNotMatch(on, /schedule:|cron:/, 'no scheduled rebuild: an update always means a release');
 });
 
+test('build steps from outside GitHub are fixed to one commit', () => {
+  const dir = path.join(REPO, '.github/workflows');
+  for (const name of fs.readdirSync(dir).filter((n) => /\.ya?ml$/.test(n))) {
+    const uses = [...fs.readFileSync(path.join(dir, name), 'utf8').matchAll(/^\s*(?:- )?uses:\s*(\S+)/gm)].map((m) => m[1]);
+    for (const u of uses.filter((x) => !x.startsWith('actions/') && !x.startsWith('./'))) {
+      assert.match(u, /@[0-9a-f]{40}$/, `${name}: ${u}`);
+    }
+  }
+});
+
 test('the package step runs again each week instead of coming from the build cache', () => {
   const dockerfile = fs.readFileSync(path.join(REPO, 'Dockerfile'), 'utf8');
   const arg = dockerfile.indexOf('ARG APT_REFRESH');

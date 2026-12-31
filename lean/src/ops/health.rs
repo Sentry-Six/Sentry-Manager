@@ -19,7 +19,10 @@ use std::time::Duration;
 
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-fn size(b: f64) -> String {
+/// What to do about a share that is nearly full (the alert says the same: notes.rs).
+pub(super) const SPACE_HINT: &str = "Empty the Recycle Bin, convert footage, or set a policy to move old footage out.";
+
+pub(super) fn size(b: f64) -> String {
     if b >= GB {
         format!("{} GB", to_fixed(b / GB, 1))
     } else {
@@ -173,7 +176,7 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
                     _ => "ok",
                 },
                 &ratio.map_or(String::new(), |_| format!("{} free of {}", size(st.free_bytes.unwrap_or(0.0)), size(st.total_bytes.unwrap_or(0.0)))),
-                if ratio.is_some_and(|r| r < 0.1) { "Empty the Recycle Bin, convert footage, or set a policy to move old footage out." } else { "" },
+                if ratio.is_some_and(|r| r < 0.1) { SPACE_HINT } else { "" },
             ));
             if let Some(w) = st.warning.as_ref().filter(|s| !s.is_empty()) {
                 out.push(check(&format!("warning-{}", v.id), &group, "Share set-up", "warn", w, ""));
@@ -250,6 +253,9 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
     if !left_out.is_empty() {
         out.push(check("proxies", "Access", "Trusted proxies", "warn", &left_out.join(" "), "Use the proxy's IP address or its network's range (172.18.0.0/16), not its name, and recreate the container."));
     }
+    if ctx.any_local_proxy() {
+        out.push(check("proxies-open", "Access", "Trusted proxies", "warn", "TRUST_PROXY is on and TRUSTED_PROXIES is not set: any device on the local network can say which address a request comes from.", "Set TRUSTED_PROXIES to the reverse proxy's address and recreate the container."));
+    }
     out
 }
 
@@ -323,22 +329,28 @@ impl Health {
 
     /// Whether what the last run found broken is worth checking again now: a vehicle's check at
     /// once when its share is fine again (or the vehicle is gone), anything else every half hour.
+    /// A share that was nearly full or not writable (a warning) is checked again only once it is
+    /// in order: the pages show the last run.
     pub fn recheck_due(&self, ctx: &dyn OpsCtx, now: i64) -> bool {
         let Some(last) = self.last() else { return false };
-        let bad: Vec<String> = last["checks"].as_array().into_iter().flatten().filter(|c| c["status"] == "bad").filter_map(|c| c["id"].as_str().map(String::from)).collect();
-        if bad.is_empty() {
-            return false;
-        }
-        if now - last["at"].as_i64().unwrap_or(0) >= RECHECK_MS {
+        let ids = |status: &str| -> Vec<String> { last["checks"].as_array().into_iter().flatten().filter(|c| c["status"] == status).filter_map(|c| c["id"].as_str().map(String::from)).collect() };
+        let (bad, warn) = (ids("bad"), ids("warn"));
+        if !bad.is_empty() && now - last["at"].as_i64().unwrap_or(0) >= RECHECK_MS {
             return true;
         }
-        let (share, space): (Vec<&str>, Vec<&str>) = (bad.iter().filter_map(|b| b.strip_prefix("share-")).collect(), bad.iter().filter_map(|b| b.strip_prefix("space-")).collect());
-        if share.is_empty() && space.is_empty() {
+        let named = |list: &[String], kind: &str| -> Vec<String> { list.iter().filter_map(|b| b.strip_prefix(kind).map(String::from)).collect() };
+        let (share, space) = (named(&bad, "share-"), named(&bad, "space-"));
+        let (low, unwritable) = (named(&warn, "space-"), named(&warn, "write-"));
+        if share.is_empty() && space.is_empty() && low.is_empty() && unwritable.is_empty() {
             return false;
         }
         let vehicles = ctx.vehicles();
         let of = |id: &str| vehicles.iter().find(|v| v.id == id).map(|v| v.status.clone().unwrap_or_default());
-        share.iter().any(|&id| of(id).is_none_or(|s| s.healthy)) || space.iter().any(|&id| of(id).is_none_or(|s| s.healthy && free_ratio(&s).is_some_and(|r| r >= 0.05)))
+        let free = |id: &str, least: f64| of(id).is_none_or(|s| s.healthy && free_ratio(&s).is_some_and(|r| r >= least));
+        share.iter().any(|id| of(id).is_none_or(|s| s.healthy))
+            || space.iter().any(|id| free(id, 0.05))
+            || low.iter().any(|id| free(id, 0.1))
+            || unwritable.iter().any(|id| of(id).is_none_or(|s| s.healthy && s.writable == Some(true)))
     }
 
     /// GET /api/health/banner: what the last run found broken (a vehicle's check names its vehicle).
@@ -459,6 +471,15 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_that_is_not_named_is_a_warning_only() {
+        let ctx = ctx_with(0, None);
+        let named = |ctx: &FakeCtx| checks(ctx, None).into_iter().find(|c| c["id"] == "proxies-open");
+        assert!(named(&ctx).is_none());
+        ctx.any_local_proxy.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(named(&ctx).unwrap()["status"], "warn");
+    }
+
+    #[test]
     fn a_passed_in_gpu_whose_encoder_fails() {
         let c = encoder_check(1, "libx265", false);
         assert_eq!(c["status"], "warn");
@@ -516,6 +537,44 @@ mod tests {
         assert!(!open().iter().any(|k| k == "health:share-car" || k == "health:cache-scrub"), "{:?}", open());
         assert!(!h.banner()["problems"].as_array().unwrap().iter().any(|p| p["label"] == "Car: Footage can be read"));
         assert!(!h.recheck_due(&*ctx, now_ms()));
+    }
+
+    #[test]
+    fn a_share_with_room_again_or_writable_again_is_checked_again_at_once() {
+        let ctx = FakeCtx::new();
+        *ctx.ffmpeg.lock().unwrap() = "true".into();
+        let set = |free: f64, writable: bool| {
+            let st = ShareStatus { healthy: true, writable: Some(writable), free_bytes: Some(free * GB), total_bytes: Some(100.0 * GB), ..Default::default() };
+            *ctx.vehicles.lock().unwrap() = vec![VehicleInfo { id: "car".into(), name: "Car".into(), status: Some(st), ..Default::default() }];
+        };
+        let h = Health::default();
+        let status = |id: &str| h.last().unwrap()["checks"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap()["status"].clone();
+        let run = || {
+            h.run(&*ctx, None, false);
+        };
+        set(7.0, true);
+        run();
+        assert_eq!(status("space-car"), "warn");
+        assert!(!h.recheck_due(&*ctx, now_ms()), "still nearly full: not every minute");
+        set(40.0, true);
+        assert!(h.recheck_due(&*ctx, now_ms()));
+        run();
+        assert_eq!(status("space-car"), "ok");
+        assert!(!h.recheck_due(&*ctx, now_ms()));
+        set(40.0, false);
+        run();
+        assert_eq!(status("write-car"), "warn");
+        assert!(!h.recheck_due(&*ctx, now_ms()), "still not writable");
+        set(40.0, true);
+        assert!(h.recheck_due(&*ctx, now_ms()));
+        // almost full, then some room, then enough: each step is checked
+        for (free, was) in [(3.0, "bad"), (7.0, "warn")] {
+            set(free, true);
+            run();
+            assert_eq!(status("space-car"), was);
+            set(free + 5.0, true);
+            assert!(h.recheck_due(&*ctx, now_ms()), "{free}");
+        }
     }
 
     #[test]

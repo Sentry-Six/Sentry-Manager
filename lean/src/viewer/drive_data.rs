@@ -15,7 +15,7 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const FILE: &str = "drive-data.json";
 const CLIP_MS: f64 = 60_000.0;
@@ -886,23 +886,43 @@ pub fn describe_drive<'c>(d: &UsbDrive, tags: Option<&Tags>, clip_of: &dyn Fn(&s
     })
 }
 
+/// Why a drive-data.json was not read to its end.
+struct NotRead {
+    why: String,
+    /// its contents are not drive data; false: the share (or disk) did not give them
+    damaged: bool,
+}
+
+impl NotRead {
+    fn io(e: std::io::Error) -> NotRead {
+        NotRead { why: e.to_string(), damaged: false }
+    }
+    fn bad(why: String) -> NotRead {
+        NotRead { why, damaged: true }
+    }
+}
+
+/// Opens a drive-data.json, never through a link.
+type Open = fn(&Path) -> std::io::Result<Box<dyn Read>>;
+
+fn open_plain(file: &Path) -> std::io::Result<Box<dyn Read>> {
+    Ok(Box::new(std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(file)?))
+}
+
 /// Read a drive-data.json a chunk at a time; pause between chunks.
-pub fn read_store_data(file: &Path, on_route: &mut dyn FnMut(Value), on_tags: &mut dyn FnMut(Value), pause: &mut dyn FnMut(usize), stopped: &dyn Fn() -> bool, chunk: usize) -> Result<(usize, usize), String> {
-    let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(file).map_err(|e| e.to_string())?;
+fn read_store_data(open: Open, file: &Path, on_route: &mut dyn FnMut(Value), on_tags: &mut dyn FnMut(Value), pause: &mut dyn FnMut(usize), chunk: usize) -> Result<(usize, usize), NotRead> {
+    let mut f = open(file).map_err(NotRead::io)?;
     let mut sc = Scanner::new(|v| on_route(v), |v| on_tags(v));
     let mut buf = vec![0u8; chunk];
     loop {
-        if stopped() {
-            return Err("stopped".into());
-        }
-        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = f.read(&mut buf).map_err(NotRead::io)?;
         if n == 0 {
             break;
         }
-        sc.push(&buf[..n])?;
+        sc.push(&buf[..n]).map_err(NotRead::bad)?;
         pause(sc.at);
     }
-    sc.end()
+    sc.end().map_err(NotRead::bad)
 }
 
 // ---- the reader: per car, in the background, cached on disk
@@ -920,13 +940,21 @@ struct Result_ {
     tags: Tags,
 }
 
+/// A read that failed.
+struct Failed {
+    stamp: String,
+    why: String,
+    /// when the same file is read again; None: its contents are damaged, only once it changes
+    again: Option<Instant>,
+}
+
 #[derive(Default)]
 struct Car {
     result: Option<Result_>,
     loaded: bool,
     reading: bool,
     present: Option<Found>,
-    failed: Option<(String, String)>,
+    failed: Option<Failed>,
     last_check: f64,
     drives: HashMap<u64, Arc<Vec<UsbDrive>>>,
     progress: Option<(usize, u64)>,
@@ -941,6 +969,9 @@ pub struct DriveData {
     pub stable_ms: f64,
     pub check_ms: f64,
     pub chunk: usize,
+    /// how long a file the share did not give is left before it is read again
+    retry: Duration,
+    open: Open,
 }
 
 /// What the drives route uses: (usable, reading, meta)
@@ -952,7 +983,7 @@ pub struct View {
 
 impl DriveData {
     pub fn new(dir: PathBuf, ctx: Arc<dyn Ctx>) -> Arc<DriveData> {
-        Arc::new(DriveData { dir, ctx, cars: Mutex::new(HashMap::new()), reading: Mutex::new(()), stable_ms: 15_000.0, check_ms: 30_000.0, chunk: CHUNK })
+        Arc::new(DriveData { dir, ctx, cars: Mutex::new(HashMap::new()), reading: Mutex::new(()), stable_ms: 15_000.0, check_ms: 30_000.0, chunk: CHUNK, retry: Duration::from_secs(60), open: open_plain })
     }
 
     /// forget(vid): a removed vehicle's drives and its cache file go
@@ -1037,7 +1068,8 @@ impl DriveData {
         let Some(f) = f else { return };
         let stamp = Self::stamp(&f);
         let done = s.result.as_ref().and_then(|r| r.raw.get("stamp")).and_then(Value::as_str) == Some(&stamp);
-        if done || s.failed.as_ref().is_some_and(|x| x.0 == stamp) || s.reading || s.queued {
+        let failed = s.failed.as_ref().is_some_and(|x| x.stamp == stamp && x.again.is_none_or(|t| Instant::now() < t));
+        if done || failed || s.reading || s.queued {
             return;
         }
         let age = now - f.mtime;
@@ -1082,6 +1114,7 @@ impl DriveData {
         let mut raw_tags: Option<Value> = None;
         let mut seen = 0usize;
         let out = read_store_data(
+            self.open,
             &f.file,
             &mut |r| {
                 seen += 1;
@@ -1096,7 +1129,6 @@ impl DriveData {
                 }
                 std::thread::sleep(Duration::from_millis(if self.ctx.busy() { 150 } else { 2 }));
             },
-            &|| false,
             self.chunk,
         );
         // (a read ends, reading and its progress cleared, in the same step that shows its outcome:
@@ -1111,8 +1143,9 @@ impl DriveData {
                 let mut cars = self.cars.lock().unwrap();
                 if let Some(s) = cars.get_mut(vid).filter(|s| s.reading) {
                     ended(s);
-                    eprintln!("Sentry USB drive data for {vid} ({seen} routes in): {e}; keeping the last good read");
-                    s.failed = Some((stamp, e));
+                    eprintln!("Sentry USB drive data for {vid} ({seen} routes in): {}; keeping the last good read", e.why);
+                    let again = (!e.damaged).then(|| Instant::now() + self.retry);
+                    s.failed = Some(Failed { stamp, why: e.why, again });
                 }
             }
             Ok((routes, _)) => {
@@ -1146,10 +1179,7 @@ impl DriveData {
                 saved.insert("tags".into(), Value::Object(kept));
                 if self.cars.lock().unwrap().get(vid).is_some_and(|s| s.reading) {
                     let _ = std::fs::create_dir_all(&self.dir);
-                    let tmp = PathBuf::from(format!("{}.tmp", self.cache_file(vid).display()));
-                    if std::fs::write(&tmp, Value::Object(saved).to_string()).is_ok() {
-                        let _ = std::fs::rename(&tmp, self.cache_file(vid));
-                    }
+                    let _ = crate::can::format::write_synced(&self.cache_file(vid), Value::Object(saved).to_string().as_bytes());
                 }
                 let mut cars = self.cars.lock().unwrap();
                 let Some(s) = cars.get_mut(vid).filter(|s| s.reading) else {
@@ -1183,7 +1213,7 @@ impl DriveData {
             "updatedAt": match &s.present { Some(p) => num(p.mtime), None => g("mtimeMs") },
             "readOf": g("mtimeMs"), "readAt": g("readAt"), "routes": g("routes"), "reading": reading,
             "progress": s.progress.map_or(Value::Null, |(b, size)| num(js::js_round(b as f64 / size.max(1) as f64 * 100.0).min(99.0))),
-            "error": s.failed.as_ref().map_or(Value::Null, |f| json!(f.1))
+            "error": s.failed.as_ref().map_or(Value::Null, |f| json!(f.why))
         });
         View { usable, reading, meta }
     }

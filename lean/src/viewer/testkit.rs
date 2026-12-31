@@ -93,13 +93,31 @@ fn u32s(v: &[u32]) -> Vec<u8> {
 
 /// A clip of `recs.len()` frames at `fps` (timescale 1000 * fps), a keyframe every `gop` frames.
 pub fn clip(path: &Path, fps: u32, recs: &[Option<Rec>], gop: usize) {
-    build(path, fps, recs, gop, None);
+    build(path, fps, recs, gop, None, &Shape::default());
+}
+
+/// How a clip of clip_shaped() differs from a plain one.
+#[derive(Default)]
+pub struct Shape {
+    pub hevc: bool,
+    /// bytes more in each picture (a real clip's frames are many KB apart)
+    pub pad: usize,
+    /// how much later than its place in the file each frame is shown, in thousandths of a frame
+    /// (B-frames); empty: in file order
+    pub later: Vec<u32>,
+    /// a second record in the last frame (the one of Tesla's closing sample)
+    pub closing: Option<Rec>,
+}
+
+/// clip() with a shape.
+pub fn clip_shaped(path: &Path, fps: u32, recs: &[Option<Rec>], gop: usize, shape: Shape) {
+    build(path, fps, recs, gop, shape.hevc.then_some(None), &shape);
 }
 
 /// The same clip as H.265 with each record in a standard prefix SEI NAL (type 39), as
 /// archive converters write it; `extra` goes first in the first sample (another SEI, say).
 pub fn clip_hevc(path: &Path, fps: u32, recs: &[Option<Rec>], gop: usize, extra: Option<Vec<u8>>) {
-    build(path, fps, recs, gop, Some(extra));
+    build(path, fps, recs, gop, Some(extra), &Shape::default());
 }
 
 /// sei_nal's record as an H.265 prefix SEI NAL
@@ -109,7 +127,7 @@ pub fn hevc_sei_nal(payload: &[u8]) -> Vec<u8> {
     nal
 }
 
-fn build(path: &Path, fps: u32, recs: &[Option<Rec>], gop: usize, hevc: Option<Option<Vec<u8>>>) {
+fn build(path: &Path, fps: u32, recs: &[Option<Rec>], gop: usize, hevc: Option<Option<Vec<u8>>>, shape: &Shape) {
     let scale = 1000 * fps;
     let mut samples: Vec<Vec<u8>> = Vec::new();
     for (i, r) in recs.iter().enumerate() {
@@ -118,17 +136,18 @@ fn build(path: &Path, fps: u32, recs: &[Option<Rec>], gop: usize, hevc: Option<O
             s.extend((extra.len() as u32).to_be_bytes());
             s.extend(extra);
         }
-        if let Some(r) = r {
+        for r in r.iter().chain(shape.closing.iter().filter(|_| i + 1 == recs.len())) {
             let nal = if hevc.is_some() { hevc_sei_nal(&protobuf(i as u64, r)) } else { sei_nal(&protobuf(i as u64, r)) };
             s.extend((nal.len() as u32).to_be_bytes());
             s.extend(nal);
         }
-        let pic: Vec<u8> = match (hevc.is_some(), i % gop == 0) {
+        let mut pic: Vec<u8> = match (hevc.is_some(), i % gop == 0) {
             (false, true) => vec![0x65, 0x88, 0x84, 0x00, 0x21, 0xff],
             (false, false) => vec![0x41, 0x9a, 0x02, 0x04],
             (true, true) => vec![0x26, 0x01, 0xaf, 0x00, 0x21, 0xff],
             (true, false) => vec![0x02, 0x01, 0xd0, 0x04],
         };
+        pic.resize(pic.len() + shape.pad, 0xff);
         s.extend((pic.len() as u32).to_be_bytes());
         s.extend(pic);
         samples.push(s);
@@ -193,7 +212,13 @@ fn build(path: &Path, fps: u32, recs: &[Option<Rec>], gop: usize, hevc: Option<O
     let stco = full(b"stco", &u32s(&[1, first_offset]));
     let keys: Vec<u32> = (0..n).filter(|i| *i as usize % gop == 0).map(|i| i + 1).collect();
     let stss = full(b"stss", &[u32s(&[keys.len() as u32]), u32s(&keys)].concat());
-    let stbl = bx(b"stbl", &[stsd, stts, stsc, stsz, stco, stss].concat());
+    let ctts = if shape.later.is_empty() {
+        Vec::new()
+    } else {
+        assert_eq!(shape.later.len(), samples.len());
+        full(b"ctts", &[u32s(&[n]), shape.later.iter().flat_map(|&x| u32s(&[1, x])).collect()].concat())
+    };
+    let stbl = bx(b"stbl", &[stsd, stts, ctts, stsc, stsz, stco, stss].concat());
     let vmhd = bx(b"vmhd", &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
     let dinf = bx(b"dinf", &full(b"dref", &[u32s(&[1]), bx(b"url ", &[0, 0, 0, 1])].concat()));
     let minf = bx(b"minf", &[vmhd, dinf, stbl].concat());
@@ -243,8 +268,13 @@ pub struct TestCtx {
     pub can_fails: std::sync::atomic::AtomicBool,
     /// the vehicle's share does not answer
     pub share_down: std::sync::atomic::AtomicBool,
+    /// the caller is a watch-only account
+    pub watch_only: std::sync::atomic::AtomicBool,
     /// the car's CAN Bridge keys: with one, CAN data covers every recording
     pub can: Mutex<Vec<String>>,
+    /// a conversion runs, and the clips (rels) it has in hand
+    pub converting: std::sync::atomic::AtomicBool,
+    pub in_hand: Mutex<Vec<String>>,
 }
 
 pub fn tmp(name: &str) -> PathBuf {
@@ -262,7 +292,7 @@ impl Car {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&data).unwrap();
         let v = VehicleRef { id: "v1".into(), name: "Car".into(), timezone: "UTC".into(), root: root.clone() };
-        let ctx = Arc::new(TestCtx { data: data.clone(), vehicles: vec![v], files: Mutex::new(HashMap::new()), recs: Mutex::new(HashMap::new()), settings: Mutex::new(Map::new()), reads_fail: Default::default(), writes_fail: Default::default(), stamp: Mutex::new(1.0), announced: Mutex::new(Vec::new()), logged: Mutex::new(Vec::new()), notes: Mutex::new(Vec::new()), notes_fail: Default::default(), can_fails: Default::default(), share_down: Default::default(), can: Mutex::new(Vec::new()) });
+        let ctx = Arc::new(TestCtx { data: data.clone(), vehicles: vec![v], files: Mutex::new(HashMap::new()), recs: Mutex::new(HashMap::new()), settings: Mutex::new(Map::new()), reads_fail: Default::default(), writes_fail: Default::default(), stamp: Mutex::new(1.0), announced: Mutex::new(Vec::new()), logged: Mutex::new(Vec::new()), notes: Mutex::new(Vec::new()), notes_fail: Default::default(), can_fails: Default::default(), share_down: Default::default(), watch_only: Default::default(), can: Mutex::new(Vec::new()), converting: Default::default(), in_hand: Mutex::new(Vec::new()) });
         Car { ctx, root, data }
     }
 
@@ -307,6 +337,9 @@ impl Ctx for TestCtx {
     }
     fn share_healthy(&self, _id: &str) -> bool {
         !self.share_down.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn watch_only(&self) -> bool {
+        self.watch_only.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn studio_root(&self, id: &str) -> Option<PathBuf> {
         self.vehicle(id).map(|v| v.root)
@@ -368,6 +401,12 @@ impl Ctx for TestCtx {
             return Ok(None);
         }
         Ok(Some(Box::new(|_: &mut dyn Iterator<Item = &str>, _: Option<&str>| true)))
+    }
+    fn busy(&self) -> bool {
+        self.converting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn in_hand(&self, _root: &Path, rel: &str) -> bool {
+        self.in_hand.lock().unwrap().iter().any(|r| r == rel)
     }
     fn can_keys(&self, _id: &str) -> Vec<String> {
         self.can.lock().unwrap().clone()

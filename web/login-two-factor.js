@@ -16,12 +16,31 @@
   const fail = (err) => { $('err').textContent = err ? err.message : ''; };
   const show = (id) => { for (const x of ['pw-form', 'start-box', 'code-form', 'done']) $(x).hidden = x !== id; };
 
+  // The key as a QR code above it, made in this page (the key never goes to another server). An
+  // interface may have its own copy of the page, so the box is made here. Without it the key is there.
+  async function drawQr(uri) {
+    try {
+      const { qrSvg } = await import('/web/qr.js');
+      const svg = qrSvg(uri, 'QR code of the setup key');
+      if (!svg) return;
+      let box = $('qr');
+      if (!box) {
+        box = document.createElement('span');
+        box.id = 'qr';
+        box.style.cssText = 'display:block;margin:8px 0';
+        $('key').before(box);
+      }
+      box.innerHTML = `Scan this code with the app, or type the key below it.${svg.replace('style="', 'style="margin:8px 0;')}`;
+    } catch { /* the key can be typed */ }
+  }
+
   async function start() {
     fail(null);
     try {
       const setup = await call('/api/auth/2fa/start', {});
       $('key').textContent = setup.secret.replace(/(.{4})/g, '$1 ').trim();
       $('uri').href = setup.uri;
+      drawQr(setup.uri);
       show('code-form');
       $('code').focus();
     } catch (err) {

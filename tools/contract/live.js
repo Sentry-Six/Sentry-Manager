@@ -126,9 +126,10 @@ async function script(server, password, clip) {
   const hello = ev.events.slice();
   note('GET /api/events', 'open', { ...opened, first: hello[0] || null });
   const topicsOf = (list) => [...new Set(list.flatMap((e) => (e.event === 'changed' ? e.data.topics || [] : [`<${e.event}>`])))].sort();
-  // what comes by itself (the shares' health checks every 30 s, the cleanup tick's 'bin' every
-  // minute): those topics are
-  // compared here, and left out of what each action brings (they land in any window)
+  // what comes by itself: nothing in a quiet minute, as the shares' checks (every 30 s) and the
+  // cleanup's look (every minute) tell only of what changed. (Node told of them each time: the
+  // frozen answer, see frozen.js ACCEPTED.) A topic seen here is compared here, and left out of
+  // what each action brings (it could land in any window)
   const quietFrom = ev.events.length;
   await sleep(62_000);
   const background = topicsOf(ev.events.slice(quietFrom));

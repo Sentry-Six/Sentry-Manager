@@ -58,6 +58,101 @@ struct Clip {
 /// A clip this new when it was looked at may still be growing: it is looked at again.
 const CLIP_SETTLED_MS: f64 = 60_000.0;
 const IDLE_LOOK_MS: f64 = 5000.0;
+
+/// A folder of a transfer's range as last listed. A look is then one stat of it: it is listed again
+/// when its modified time is another one.
+struct Folder {
+    mtime: (i64, i64),
+    /// when this modified time was first seen here (this server's clock, not the share's)
+    since: f64,
+    listed: f64,
+    /// its clips of the range, and for a top folder its day and event folders of those days
+    clips: Vec<String>,
+    folders: Vec<String>,
+}
+/// A folder that changed less than this ago is listed at every look: a share may give its times in
+/// whole seconds, or late.
+const FOLDER_SETTLED_MS: f64 = 2.0 * 60_000.0;
+/// Every folder is listed again this often anyway, for shares whose folder times do not change.
+const FOLDER_RELIST_MS: f64 = 60_000.0;
+
+/// What `arrived` keeps of a car's transfer.
+struct Arrived {
+    /// the transfer (its folder and range): another one starts anew
+    key: String,
+    /// when it was last counted, and that count
+    at: f64,
+    last: Option<Value>,
+    clips: HashMap<PathBuf, Clip>,
+    folders: HashMap<PathBuf, Folder>,
+    /// folders listed (the tests count them)
+    #[cfg(test)]
+    lists: u32,
+}
+impl Arrived {
+    fn new(key: String) -> Arrived {
+        Arrived {
+            key,
+            at: 0.0,
+            last: None,
+            clips: HashMap::new(),
+            folders: HashMap::new(),
+            #[cfg(test)]
+            lists: 0,
+        }
+    }
+
+    /// A folder's clips from `first` to `last` (names' times), and with `top` its folders of those
+    /// days: as kept, or listed now. None when it is not there or does not answer; nothing is kept
+    /// of it then.
+    fn folder(&mut self, dir: &Path, top: bool, now: f64, first: &str, last: &str) -> Option<&Folder> {
+        let Ok(st) = std::fs::metadata(dir) else {
+            self.folders.remove(dir);
+            return None;
+        };
+        // (read before the listing: a clip that comes meanwhile changes it for the next look)
+        let mtime = (st.mtime(), st.mtime_nsec());
+        let had = self.folders.get(dir).filter(|f| f.mtime == mtime).map(|f| (f.since, f.listed));
+        let since = had.map_or(now, |h| h.0);
+        let stands = had.is_some_and(|(since, listed)| now - since >= FOLDER_SETTLED_MS && (0.0..FOLDER_RELIST_MS).contains(&(now - listed)));
+        if !stands {
+            #[cfg(test)]
+            {
+                self.lists += 1;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                self.folders.remove(dir);
+                return None;
+            };
+            let mut f = Folder { mtime, since, listed: now, clips: Vec::new(), folders: Vec::new() };
+            for e in rd {
+                let Ok(e) = e else {
+                    // (cut short: what came counts now, and it is listed again at the next look)
+                    f.listed = f64::NEG_INFINITY;
+                    continue;
+                };
+                let Ok(name) = e.file_name().into_string() else { continue };
+                if name.starts_with('.') {
+                    continue;
+                }
+                if name.ends_with(".mp4") {
+                    let t: String = name.chars().take(19).collect();
+                    if t.as_str() >= first && t.as_str() <= last {
+                        f.clips.push(name);
+                    }
+                } else if top {
+                    let day = |s: &str| s.chars().take(10).collect::<String>();
+                    let d = day(&name);
+                    if d >= day(first) && d <= day(last) && e.file_type().is_ok_and(|t| t.is_dir()) {
+                        f.folders.push(name);
+                    }
+                }
+            }
+            self.folders.insert(dir.to_path_buf(), f);
+        }
+        self.folders.get(dir)
+    }
+}
 pub const DEFAULT_INTERVAL_S: i64 = 3480;
 const SNAP_MARGIN_S: i64 = 7 * 60;
 const CAR_KEEPS_S: i64 = 60 * 60;
@@ -781,7 +876,8 @@ pub struct SentryUsb {
     cache: Mutex<HashMap<String, Read>>,
     devices: Mutex<HashMap<String, Option<Device>>>,
     car_files: Mutex<HashMap<String, Option<CarFilesRead>>>,
-    arrived: Mutex<HashMap<String, (String, f64, Option<Value>, HashMap<PathBuf, Clip>)>>,
+    /// per car, each with its own lock: a slow share holds up only its own car
+    arrived: Mutex<HashMap<String, Arc<Mutex<Arrived>>>>,
     /// per car: (transfer key, (when, bytes on the share) counts of the last RATE_WINDOW_MS)
     speeds: Mutex<HashMap<String, (String, std::collections::VecDeque<(f64, u64)>)>>,
     pub on_change: Box<dyn Fn(&str) + Send + Sync>,
@@ -944,16 +1040,14 @@ impl SentryUsb {
                 break;
             }
         }
-        self.car_files.lock().unwrap().insert(vid.to_string(), cf.clone());
-        let dev_before = self.devices.lock().unwrap().get(vid).cloned().flatten();
+        self.car_files.lock().unwrap().insert(vid.to_string(), cf);
         let dev = self.read_device(vid, &dirs);
-        self.devices.lock().unwrap().insert(vid.to_string(), dev.clone());
-        let key3 = |f: Option<&PathBuf>, m: Option<f64>, s: Option<u64>| (f.cloned(), m.map(|x| x.to_bits()), s);
-        let dev_changed = key3(dev_before.as_ref().map(|d| &d.file), dev_before.as_ref().map(|d| d.mtime), dev_before.as_ref().map(|d| d.size)) != key3(dev.as_ref().map(|d| &d.file), dev.as_ref().map(|d| d.mtime), dev.as_ref().map(|d| d.size));
-        let cf_changed = key3(cf_before.as_ref().map(|d| &d.file), cf_before.as_ref().map(|d| d.mtime), cf_before.as_ref().map(|d| d.size)) != key3(cf.as_ref().map(|d| &d.file), cf.as_ref().map(|d| d.mtime), cf.as_ref().map(|d| d.size));
+        self.devices.lock().unwrap().insert(vid.to_string(), dev);
         let was = before.as_ref().and_then(|b| b.status.as_ref()).map(|s| json::stringify(&s.to_json()));
         let is = next.status.as_ref().map(|s| json::stringify(&s.to_json()));
-        if was != is || cf_changed || dev_changed {
+        // (the info file and the list of car files are rewritten every few minutes, and no list of
+        // footage comes from them: the pages that show them ask for themselves)
+        if was != is {
             (self.on_change)(vid);
         }
         next.status
@@ -1002,73 +1096,62 @@ impl SentryUsb {
         let root = file.parent().and_then(|p| p.parent()).unwrap().to_path_buf();
         let key = format!("{}|{}|{}", root.display(), range.0, range.1);
         let healthy = self.ctx.share_healthy(vid);
-        let mut all = self.arrived.lock().unwrap();
-        let a = all.entry(vid.to_string()).or_insert_with(|| (key.clone(), 0.0, None, HashMap::new()));
-        if a.0 != key {
-            *a = (key.clone(), 0.0, None, HashMap::new());
+        let own = self.arrived.lock().unwrap().entry(vid.to_string()).or_insert_with(|| Arc::new(Mutex::new(Arrived::new(key.clone())))).clone();
+        let mut held = own.lock().unwrap();
+        let a = &mut *held;
+        if a.key != key {
+            *a = Arrived::new(key.clone());
         }
-        if a.2.is_some() && (self.now)() - a.1 < ARRIVED_MS {
-            return a.2.clone().unwrap();
+        if let Some(last) = a.last.as_ref().filter(|_| (self.now)() - a.at < ARRIVED_MS) {
+            return last.clone();
         }
         // (the share is down: the last count, never none arrived)
         if !healthy {
-            return a.2.clone().unwrap_or(Value::Null);
+            return a.last.clone().unwrap_or(Value::Null);
         }
         let stamp = |s: &str| s.chars().take(19).collect::<String>();
         let (first, last) = (stamp(&range.0), stamp(&range.1));
-        let (fd, ld) = (first.chars().take(10).collect::<String>(), last.chars().take(10).collect::<String>());
-        let mut dirs = Vec::new();
+        let looked = (self.now)();
+        let mut clips: Vec<PathBuf> = Vec::new();
+        let mut used: HashSet<PathBuf> = HashSet::new();
         for top in ["RecentClips", "SentryClips", "SavedClips", "TeslaTrackMode"] {
-            let Ok(rd) = std::fs::read_dir(root.join(top)) else { continue };
-            dirs.push(root.join(top));
-            let mut ents: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-            ents.sort_by_key(|e| e.file_name());
-            for d in ents {
-                let nm = d.file_name().to_string_lossy().into_owned();
-                if !d.file_type().map(|t| t.is_dir()).unwrap_or(false) || nm.starts_with('.') {
-                    continue;
+            let dir = root.join(top);
+            let Some(f) = a.folder(&dir, true, looked, &first, &last) else { continue };
+            clips.extend(f.clips.iter().map(|n| dir.join(n)));
+            let subs: Vec<PathBuf> = f.folders.iter().map(|n| dir.join(n)).collect();
+            used.insert(dir);
+            for sub in subs {
+                if let Some(f) = a.folder(&sub, false, looked, &first, &last) {
+                    clips.extend(f.clips.iter().map(|n| sub.join(n)));
                 }
-                let day: String = nm.chars().take(10).collect();
-                if day >= fd && day <= ld {
-                    dirs.push(root.join(top).join(&nm));
-                }
+                used.insert(sub);
             }
         }
+        a.folders.retain(|k, _| used.contains(k));
         let started = c.as_ref().and_then(|c| c.status.as_ref()).and_then(|s| s.transfer.as_ref()).and_then(|t| t.started_unix).map(|s| s as f64 * 1000.0);
-        let looked = (self.now)();
         let (mut files, mut bytes, mut since, mut newest) = (0u64, 0u64, 0u64, 0f64);
         let mut seen = HashSet::new();
-        for dir in dirs {
-            for name in util::names(&dir).unwrap_or_default() {
-                if name.starts_with('.') || !name.ends_with(".mp4") {
-                    continue;
-                }
-                let t = stamp(&name);
-                if t < first || t > last {
-                    continue;
-                }
-                let f = dir.join(&name);
-                let clip = match a.3.get(&f) {
-                    Some(c) if c.looked - c.at >= CLIP_SETTLED_MS => *c,
-                    _ => match std::fs::metadata(&f) {
-                        Ok(st) if st.is_file() => {
-                            let c = Clip { size: st.len(), at: crate::scanner::ms_of(st.ctime(), st.ctime_nsec()), looked };
-                            a.3.insert(f.clone(), c);
-                            c
-                        }
-                        _ => continue,
-                    },
-                };
-                seen.insert(f);
-                files += 1;
-                bytes += clip.size;
-                if started.is_some_and(|s| clip.at >= s) {
-                    since += clip.size;
-                    newest = newest.max(clip.at);
-                }
+        for f in clips {
+            let clip = match a.clips.get(&f) {
+                Some(c) if c.looked - c.at >= CLIP_SETTLED_MS => *c,
+                _ => match std::fs::metadata(&f) {
+                    Ok(st) if st.is_file() => {
+                        let c = Clip { size: st.len(), at: crate::scanner::ms_of(st.ctime(), st.ctime_nsec()), looked };
+                        a.clips.insert(f.clone(), c);
+                        c
+                    }
+                    _ => continue,
+                },
+            };
+            seen.insert(f);
+            files += 1;
+            bytes += clip.size;
+            if started.is_some_and(|s| clip.at >= s) {
+                since += clip.size;
+                newest = newest.max(clip.at);
             }
         }
-        a.3.retain(|k, _| seen.contains(k));
+        a.clips.retain(|k, _| seen.contains(k));
         let now = (self.now)();
         let speed = {
             let mut sp = self.speeds.lock().unwrap();
@@ -1083,8 +1166,8 @@ impl SentryUsb {
             started.and_then(|s| average_speed(s, newest, now, since)).or_else(|| speed_of(s.1.make_contiguous()))
         };
         let r = json!({ "files": files, "bytes": bytes, "countedAt": n(now), "bytesPerSecond": speed.map_or(Value::Null, n) });
-        a.1 = (self.now)();
-        a.2 = Some(r.clone());
+        a.at = (self.now)();
+        a.last = Some(r.clone());
         r
     }
 
@@ -1192,6 +1275,103 @@ mod poll_tests {
         std::fs::write(clips.join("2026-12-13_10-54-00-front.mp4"), vec![0u8; 8000]).unwrap();
         usb.now = Box::new(move || seen + 120_000.0);
         assert_eq!(usb.arrived("car1")["bytes"].as_f64(), Some(17000.0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_look_at_a_running_transfer_lists_only_the_folders_that_changed() {
+        let root = std::env::temp_dir().join(format!("sentry-usb-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (recent, one, two) = (root.join("RecentClips"), root.join("SentryClips/2026-12-13_10-55-00"), root.join("SentryClips/2026-12-13_10-56-00"));
+        for d in [&recent, &one, &two, &root.join("SentryClips/2026-12-01_10-00-00"), &root.join(DIR)] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let put = |dir: &Path, minute: u32| std::fs::write(dir.join(format!("2026-12-13_10-{minute}-00-front.mp4")), vec![0u8; 1000]).unwrap();
+        put(&recent, 53);
+        put(&one, 54);
+        put(&two, 55);
+        put(&recent, 10); // before the range
+        let start = (util::now_ms() / 1000.0).floor();
+        let status = |last: u32| {
+            let start = start as i64;
+            json!({ "schema": 1, "state": "transferring", "written_unix": start, "archive": { "result": "in_progress", "started_unix": start },
+                "transfer": { "started_unix": start, "files": 9, "bytes": 30000, "first_clip": "RecentClips/2026-12-13_10-53-00-front.mp4",
+                    "last_clip": format!("RecentClips/2026-12-13_10-{last}-00-front.mp4"), "expected_finish_unix": start + 9000, "give_up_unix": start + 20000 } }).to_string()
+        };
+        std::fs::write(root.join(DIR).join(FILE), status(58)).unwrap();
+        let clock = Arc::new(Mutex::new(start * 1000.0));
+        let mut usb = SentryUsb::new(Arc::new(OneCar { root: root.clone(), healthy: true.into() }));
+        let c = clock.clone();
+        usb.now = Box::new(move || *c.lock().unwrap());
+        usb.fresh("car1");
+        // (the clips counted, the folders listed) at this many seconds
+        let look = |s: f64| {
+            *clock.lock().unwrap() = (start + s) * 1000.0;
+            let files = usb.arrived("car1")["files"].as_f64().unwrap() as u32;
+            let own = usb.arrived.lock().unwrap()["car1"].clone();
+            let lists = std::mem::take(&mut own.lock().unwrap().lists);
+            (files, lists)
+        };
+        // (a change right after the last one still gives the folder another time)
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(look(0.0), (3, 4), "the folder of another day is not looked at");
+        assert_eq!(look(5.0), (3, 4), "just seen: listed at each look");
+        assert_eq!(look(121.0), (3, 4));
+        assert_eq!(look(125.0), (3, 0), "nothing changed");
+        tick();
+        put(&one, 56);
+        assert_eq!(look(130.0), (4, 1), "only the folder with the new clip");
+        tick();
+        std::fs::remove_file(two.join("2026-12-13_10-55-00-front.mp4")).unwrap();
+        assert_eq!(look(135.0), (3, 2));
+        // a share that does not give the folder another time: seen within the minute
+        let was = std::fs::metadata(&recent).unwrap().modified().unwrap();
+        put(&recent, 57);
+        std::fs::File::open(&recent).unwrap().set_modified(was).unwrap();
+        assert_eq!(look(140.0), (3, 2));
+        assert_eq!(look(182.0), (4, 4));
+        // another transfer starts anew
+        std::fs::write(root.join(DIR).join(FILE), format!("{} ", status(56))).unwrap();
+        usb.refresh("car1");
+        assert_eq!(look(190.0), (3, 4));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_archive_status_makes_the_pages_load_their_lists_again() {
+        let root = std::env::temp_dir().join(format!("sentry-usb-told-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        write_state(&root, "idle");
+        let info = |version: &str| {
+            let at = (util::now_ms() / 1000.0).floor() as i64;
+            std::fs::write(root.join(DIR).join(DEVICE_FILE), json!({ "schema": 1, "written_unix": at, "version": version }).to_string()).unwrap();
+        };
+        let files = |lines: usize| {
+            let line = "1762800000\tRecentClips/2026-11-10_12-00-00-front.mp4\t30000000\t1762790000\n";
+            std::fs::write(root.join(DIR).join(CAR_FILES), format!("# first_seen_unix\tpath\tsize\tmtime_unix\n{}", line.repeat(lines))).unwrap();
+        };
+        info("one");
+        files(1);
+        let mut usb = SentryUsb::new(Arc::new(OneCar { root: root.clone(), healthy: true.into() }));
+        let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let t = told.clone();
+        usb.on_change = Box::new(move |_| {
+            t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let told = || told.load(std::sync::atomic::Ordering::SeqCst);
+        usb.refresh("car1");
+        assert_eq!(told(), 1);
+        let size = usb.car_files("car1").unwrap().size;
+        // both written again with something new: read, and nobody is told
+        info("another");
+        files(2);
+        usb.refresh("car1");
+        assert_eq!(usb.device("car1").unwrap()["info"]["version"], "another");
+        assert!(usb.car_files("car1").unwrap().size > size);
+        assert_eq!(told(), 1);
+        write_state(&root, "transferring");
+        usb.refresh("car1");
+        assert_eq!(told(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 

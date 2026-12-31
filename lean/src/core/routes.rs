@@ -3,8 +3,9 @@
 //! handler itself (server.rs), as in Node.
 
 use super::access::{home_under, validate as validate_access};
-use super::accounts::{js_string, truthy};
+use super::accounts::{is_recovery, js_string, truthy, CODE_TRIES};
 use super::client_addr::ban_key;
+use super::db::NewNotification;
 use super::http::{number_or, Access, Ctx, HttpError, Reply, Router};
 use super::log::{iso, parse_iso, Lines, Search};
 use super::server::BANNED_TEXT;
@@ -125,7 +126,9 @@ fn login(c: &mut Ctx) -> Result<Reply, HttpError> {
     refuse_banned(c)?;
     let st = c.state.clone();
     let name = c.field_str("username").trim().to_string();
-    let keys = vec![c.client.clone(), format!("user:{}@{}", cut(&name.to_lowercase(), 64), c.client)];
+    // (an IPv6 address counts by its /64, as the bans do: one device has as many addresses as it likes)
+    let from = ban_key(&c.client);
+    let keys = vec![from.clone(), format!("user:{}@{from}", cut(&name.to_lowercase(), 64))];
     let wait = keys.iter().map(|k| st.auth.throttled(k)).max().unwrap_or(0);
     if wait > 0 {
         return Err(too_many(wait));
@@ -135,8 +138,8 @@ fn login(c: &mut Ctx) -> Result<Reply, HttpError> {
     // the stored name from here on, never the typed spelling: the role and two-step sign-in are kept
     // under it. A name nobody has is checked like any other, so the answer tells nothing.
     let username = st.auth.account_name(&name)?.unwrap_or_else(|| name.clone());
-    let ok = guarded(c, &keys, || st.auth.check(&username, password.as_deref()))??;
-    if !ok {
+    let checked = guarded(c, &keys, || st.auth.verify(&username, password.as_deref()))??;
+    let Some(hash) = checked else {
         for k in &keys {
             st.auth.note_failure(k);
         }
@@ -145,7 +148,7 @@ fn login(c: &mut Ctx) -> Result<Reply, HttpError> {
             return Err(banned());
         }
         return Err(HttpError::new(401, "Wrong user name or password."));
-    }
+    };
     for k in &keys {
         st.auth.note_success(k);
     }
@@ -156,11 +159,14 @@ fn login(c: &mut Ctx) -> Result<Reply, HttpError> {
         return Err(HttpError::new(403, if everyone { super::server::TWO_FACTOR_EVERYONE_TEXT } else { super::server::TWO_FACTOR_OUTSIDE_TEXT }).code("TWO_FACTOR_REQUIRED"));
     }
     if st.accounts.two_factor_on(&username)? {
-        let cookie = pending_cookie(c, &st.accounts.start_pending(&username), 300);
+        let cookie = pending_cookie(c, &st.accounts.start_pending(&username, &hash), 300);
         st.audit.info(format!("Password right, waiting for the two-step code: {}", c.by(Some(&username))));
         return Ok(Reply::json(json!({ "ok": true, "twoFactor": true, "next": "/login/code" })).cookie(&cookie));
     }
-    let cookie = st.auth.login(&c.view(), &username, Some(&c.client))?;
+    // (removed, or its password changed, while the password was checked: as a wrong password)
+    let Some(cookie) = st.auth.login_with(&c.view(), &username, &hash, Some(&c.client))? else {
+        return Err(HttpError::new(401, "Wrong user name or password."));
+    };
     if rule == "setup" {
         st.audit.info(format!("Signed in to set up two-step sign-in (every account needs it): {}", c.by(Some(&username))));
         return Ok(Reply::json(json!({ "ok": true, "twoFactorSetup": true, "next": "/login/two-factor" })).cookie(&cookie));
@@ -169,22 +175,46 @@ fn login(c: &mut Ctx) -> Result<Reply, HttpError> {
     Ok(Reply::json(json!({ "ok": true })).cookie(&cookie))
 }
 
+/// The alert after many wrong two-step codes. (Every account sees the alerts, so it names none:
+/// the audit log does.)
+fn tell_wrong_codes(c: &Ctx) {
+    let n = NewNotification {
+        kind: "security".into(),
+        level: Some("warning".into()),
+        dedupe_key: Some("two-step-codes".into()),
+        title: "Many wrong two-step codes".into(),
+        message: Some("Someone entered the right password of an account here and then many wrong two-step codes. If that was not you, change that password. The audit log names the account and the address.".into()),
+        ..Default::default()
+    };
+    if let Err(e) = c.state.notes.raise(n) {
+        c.state.log.warn(format!("The alert about wrong two-step codes could not be kept: {e}"));
+    }
+}
+
 fn two_factor_code(c: &mut Ctx) -> Result<Reply, HttpError> {
     refuse_banned(c)?;
     let st = c.state.clone();
-    let key = format!("code:{}", c.client);
+    let token = pending_token(c);
+    // (counted per account and address: another account's right code from here clears nothing;
+    // the account's own count, over every address, is in finish_pending)
+    let account = st.accounts.pending_user(token.as_deref()).unwrap_or_default();
+    let code = js_string(c.field("code"));
+    let kind = if is_recovery(&code) { "recovery" } else { "code" };
+    let key = format!("{kind}:{}:{account}", ban_key(&c.client));
     let wait = st.auth.throttled(&key);
     if wait > 0 {
         return Err(too_many(wait));
     }
-    let code = js_string(c.field("code"));
-    let username = match st.accounts.finish_pending(pending_token(c).as_deref(), &code) {
+    let (username, hash) = match st.accounts.finish_pending(token.as_deref(), &code) {
         Ok(u) => u,
-        // (a code that could not be checked is not a wrong one)
-        Err((e, _)) if e.status >= 500 => return Err(e.into()),
+        // (a code that was not checked is not a wrong one: the database failed, or the account waits)
+        Err((e, _)) if e.status >= 500 || e.status == 429 => return Err(e.into()),
         Err((e, expired)) => {
             st.auth.note_failure(&key);
-            st.audit.warn(format!("Two-step code wrong from {}", c.client));
+            st.audit.warn(format!("Two-step code wrong{} from {}", if account.is_empty() { String::new() } else { format!(" for \"{account}\"") }, c.client));
+            if st.accounts.wrong_codes(&account) >= CODE_TRIES {
+                tell_wrong_codes(c);
+            }
             let clear = pending_cookie(c, "", 0);
             let with = |err: HttpError| if expired { err.with_cookie(&clear) } else { err };
             if failed_attempt(c, "wrong two-step code", false).map_err(&with)? {
@@ -194,7 +224,10 @@ fn two_factor_code(c: &mut Ctx) -> Result<Reply, HttpError> {
         }
     };
     st.auth.note_success(&key);
-    let cookie = st.auth.login(&c.view(), &username, Some(&c.client))?;
+    // (removed, or its password changed, since the password was checked)
+    let Some(cookie) = st.auth.login_with(&c.view(), &username, &hash, Some(&c.client))? else {
+        return Err(HttpError::new(401, "The sign-in waited too long: sign in again.").with_cookie(&pending_cookie(c, "", 0)));
+    };
     st.audit.info(format!("Signed in with a two-step code: {}", c.by(Some(&username))));
     Ok(Reply::json(json!({ "ok": true })).cookie(&cookie).cookie(&pending_cookie(c, "", 0)))
 }
@@ -298,20 +331,22 @@ fn change_password(c: &mut Ctx) -> Result<Reply, HttpError> {
         return Err(too_many(wait));
     }
     let current = c.field("current").and_then(Value::as_str).map(String::from);
-    let ok = guarded(c, std::slice::from_ref(&key), || st.auth.check(&user, current.as_deref()))??;
-    if !ok {
+    let checked = guarded(c, std::slice::from_ref(&key), || st.auth.verify(&user, current.as_deref()))??;
+    let Some(old) = checked else {
         st.auth.note_failure(&key);
         st.audit.warn(format!("Password change with a wrong current password: {}", c.by(Some(&user))));
         if failed_attempt(c, "wrong current password", true)? {
             return Err(banned());
         }
         return Err(HttpError::new(401, "The current password is wrong."));
-    }
+    };
     st.auth.note_success(&key);
-    st.auth.set_password(&user, &c.field_str("next"))?;
-    st.db.delete_sessions_for(&user)?;
+    // (its sessions end in the same step)
+    let new = st.auth.change_password(&user, &old, &c.field_str("next"))?;
     st.auth.forget_confirmations();
-    let cookie = st.auth.login(&c.view(), &user, Some(&c.client))?;
+    let Some(cookie) = st.auth.login_with(&c.view(), &user, &new, Some(&c.client))? else {
+        return Err(HttpError::new(401, "This account was changed meanwhile. Sign in again."));
+    };
     st.audit.info(format!("Password changed (all other sessions signed out): {}", c.by(Some(&user))));
     Ok(Reply::json(json!({ "ok": true })).cookie(&cookie))
 }
@@ -587,8 +622,18 @@ fn only_can(c: &Ctx) -> bool {
 fn logs(c: &mut Ctx) -> Result<Reply, HttpError> {
     let limit = number_or(c.query.get("limit"), 300.0).min(1000.0);
     let min = if c.query.get("level").map(String::as_str) == Some("all") { "debug" } else { "warn" };
+    let can = only_can(c);
     let log = &c.state.logger;
-    let mut lines = if only_can(c) { log.recent_can(limit, min) } else { log.recent(limit, min) };
+    // (known: the mark of the answer the page has, "" at first. { same: true } while nothing is new;
+    // asked without it, the answer is as it always was)
+    if let Some(known) = c.query.get("known").filter(|_| !can) {
+        let (mark, lines) = log.recent_since(limit, min, known);
+        return Ok(Reply::json(match lines {
+            Some(l) => json!({ "lines": l.iter().rev().map(|e| e.to_json()).collect::<Vec<_>>(), "mark": mark }),
+            None => json!({ "same": true, "mark": mark }),
+        }));
+    }
+    let mut lines = if can { log.recent_can(limit, min) } else { log.recent(limit, min) };
     lines.reverse();
     Ok(Reply::json(json!({ "lines": lines.iter().map(|e| e.to_json()).collect::<Vec<_>>() })))
 }
@@ -622,11 +667,9 @@ fn logs_search(c: &mut Ctx) -> Result<Reply, HttpError> {
         return Ok(Reply::json(json!({ "lines": lines.iter().map(|e| e.to_json()).collect::<Vec<_>>() })));
     }
     let text = lines.iter().map(|l| l.line()).collect::<Vec<_>>().join("\n");
-    let name = format!(
-        "sentry-manager-{}-to-{}.log",
-        q.get("from").filter(|s| !s.is_empty()).map(String::as_str).unwrap_or("start"),
-        q.get("to").filter(|s| !s.is_empty()).map(String::as_str).unwrap_or("now")
-    );
+    // (the day only: a page may send a time, whose colons are no part of a file name)
+    let day = |k: &str, none: &str| q.get(k).filter(|s| !s.is_empty()).map_or_else(|| none.to_string(), |s| s.chars().take(10).collect());
+    let name = format!("sentry-manager-{}-to-{}.log", day("from", "start"), day("to", "now"));
     Reply::text_download(format!("{text}\n"), &name)
 }
 
@@ -912,6 +955,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_password_change_ends_a_sign_in_that_waits_for_its_code_and_every_other_session() {
+        let (st, cookie, dir) = server("password-change");
+        st.auth.login(&super::super::auth::ReqView { secure: false, cookie: "", agent: "" }, "admin", None).unwrap();
+        let hash = st.auth.verify("admin", Some("correct horse")).unwrap().unwrap();
+        let token = st.accounts.start_pending("admin", &hash);
+        let secret = "JBSWY3DPEHPK3PXP";
+        two_step(&st, "admin", true);
+        let mut c = from(&st, Some(&cookie), Method::POST, "/api/auth/password", json!({ "current": "correct horse", "next": "another horse" }), "127.0.0.1");
+        assert!(change_password(&mut c).is_ok());
+        assert_eq!(st.db.sessions_for("admin").unwrap().len(), 1, "only the one that made the change");
+        // the code is right, the password it was started with is not any more
+        let code = super::super::accounts::totp(secret, super::super::db::now_ms() / 1000 / 30);
+        let waiting = format!("{}={token}", st.auth.pending_cookie_name());
+        let mut c = from(&st, Some(&waiting), Method::POST, "/api/auth/2fa/code", json!({ "code": code }), "192.168.1.5");
+        assert_eq!(two_factor_code(&mut c).err().expect("refused").status, 401);
+        assert_eq!(st.db.sessions_for("admin").unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recovery_works_from_the_same_device_while_authenticator_codes_wait() {
+        let (st, _, dir) = server("recovery-wait");
+        let secret = st.accounts.start_totp("admin").unwrap()["secret"].as_str().unwrap().to_string();
+        let first = super::super::accounts::totp(&secret, super::super::db::now_ms() / 30_000);
+        let recovery = st.accounts.enable_totp("admin", &first).unwrap();
+        let hash = st.auth.verify("admin", Some("correct horse")).unwrap().unwrap();
+        let attempt = |client: &str, code: &str| {
+            let waiting = format!("{}={}", st.auth.pending_cookie_name(), st.accounts.start_pending("admin", &hash));
+            two_factor_code(&mut from(&st, Some(&waiting), Method::POST, "/api/auth/2fa/code", json!({ "code": code }), client)).map(|_| 200).unwrap_or_else(|e| e.status)
+        };
+        let home = "192.168.1.50";
+        for client in ["192.168.1.51", home] {
+            for _ in 0..5 {
+                assert_eq!(attempt(client, "wrong"), 401);
+            }
+        }
+        assert_eq!(attempt(home, "wrong"), 429);
+        assert_eq!(attempt("192.168.1.52", "wrong"), 429);
+        assert_eq!(attempt(home, &recovery[0]), 200);
+        assert_eq!(st.accounts.recovery_left("admin").unwrap(), 9);
+        assert_eq!(attempt(home, &recovery[0]), 401, "one use only");
+        for _ in 0..4 {
+            assert_eq!(attempt(home, &recovery[0]), 401);
+        }
+        assert_eq!(attempt(home, &recovery[1]), 429, "recovery guesses have their own limit");
+        assert_eq!(st.accounts.recovery_left("admin").unwrap(), 9);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn many_wrong_codes_make_the_account_wait_from_every_address_and_raise_an_alert() {
+        let (st, _cookie, dir) = server("wrong-codes");
+        two_step(&st, "admin", true);
+        let hash = st.auth.verify("admin", Some("correct horse")).unwrap().unwrap();
+        // (no digits: never the right code by chance)
+        let wrong = |client: &str| {
+            let waiting = format!("{}={}", st.auth.pending_cookie_name(), st.accounts.start_pending("admin", &hash));
+            two_factor_code(&mut from(&st, Some(&waiting), Method::POST, "/api/auth/2fa/code", json!({ "code": "wrong" }), client)).err().expect("refused").status
+        };
+        for i in 0..CODE_TRIES {
+            assert!(st.notes.list(true, 10, None).unwrap().is_empty());
+            assert_eq!(wrong(&format!("192.168.1.{}", i + 10)), 401);
+        }
+        let open = st.notes.list(true, 10, None).unwrap();
+        assert_eq!((open.len(), open[0]["kind"].as_str()), (1, Some("security")));
+        assert!(!open[0].to_string().contains("admin"), "every account sees it: {}", open[0]);
+        assert_eq!(wrong("192.168.1.99"), 429);
+        // one device's addresses in an IPv6 network count as one
+        let sign_in = |client: &str| login(&mut from(&st, None, Method::POST, "/api/auth/login", json!({ "username": "nobody", "password": "wrong horse" }), client)).err().unwrap().status;
+        for i in 1..=5 {
+            assert_eq!(sign_in(&format!("fd00:1:2:3::{i}")), 401);
+        }
+        assert_eq!(sign_in("fd00:1:2:3::99"), 429);
+        assert_eq!(sign_in("fd00:1:2:4::1"), 401);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_alert_is_dismissed_from_home_only_while_admin_changes_are() {
+        let (st, cookie, dir) = server("dismiss-home");
+        let dismiss = |client: &'static str| {
+            let peer = Some(format!("{client}:40000").parse().unwrap());
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/notifications/5/dismiss")
+                .header(header::HOST, "127.0.0.1:9000")
+                .header("x-requested-with", "sentry-six-manager")
+                .header(header::COOKIE, cookie.as_str())
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            super::super::server::dispatch(st.clone(), req, ConnInfo { peer, encrypted: false, device: false })
+        };
+        let home_only = |r: axum::http::Response<axum::body::Body>| async move {
+            let v: Value = serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            v["code"] == "HOME_NETWORK_ONLY"
+        };
+        // (core's routes alone: past the rules it is a 404 here)
+        assert!(!home_only(dismiss("203.0.113.5").await).await);
+        for rule in ["adminChanges", "adminPages"] {
+            rules(&st, json!({ "homeOnly": { "adminChanges": rule == "adminChanges", "adminPages": rule == "adminPages" } }));
+            assert!(home_only(dismiss("203.0.113.5").await).await, "{rule}");
+            assert!(!home_only(dismiss("192.168.1.5").await).await, "{rule}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn the_logs_leave_the_can_lines_out_and_scope_can_gives_only_those() {
         let dir = std::env::temp_dir().join(format!("lean-routes-can-log-{}", std::process::id()));
@@ -939,6 +1089,25 @@ mod tests {
             assert_eq!(lines(logs(&mut get(&[("level", level), ("limit", "1")]))), ["server The share was not received"]);
             assert_eq!(lines(logs(&mut get(&[("level", level), ("scope", "can")]))), can, "newest first");
         }
+        // a page that names the answer it has is told when nothing is new
+        let answer = |known: &str| match logs(&mut get(&[("level", "all"), ("known", known)])) {
+            Ok(Reply::Json(v, _)) => v,
+            _ => panic!("not JSON"),
+        };
+        let first = answer("");
+        let n = first["lines"].as_array().unwrap().len();
+        assert!(n >= 1);
+        let mark = first["mark"].as_str().unwrap();
+        assert_eq!(answer(mark), json!({ "same": true, "mark": mark }));
+        st.logger.scope("server").warn("another one");
+        let next = answer(mark);
+        assert_eq!((next["lines"][0]["message"].as_str(), next["lines"].as_array().unwrap().len()), (Some("another one"), n + 1), "newest first");
+        assert_ne!(next["mark"], first["mark"]);
+        let plain = |q: &[(&str, &str)]| match logs(&mut get(q)) {
+            Ok(Reply::Json(v, _)) => v,
+            _ => panic!("not JSON"),
+        };
+        assert!(plain(&[]).get("mark").is_none() && plain(&[("scope", "can"), ("known", "")]).get("mark").is_none());
         assert_eq!(lines(logs_search(&mut get(&[("q", "received")]))), ["server The share was not received"]);
         assert_eq!(lines(logs_search(&mut get(&[("q", "received"), ("scope", "can")]))), can);
         let mut texts = Vec::new();
@@ -946,6 +1115,14 @@ mod tests {
             let Ok(Reply::Raw(r)) = logs_search(&mut get(&[("q", "received"), ("download", "1"), ("scope", scope)])) else { panic!("not a download") };
             texts.push(String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap());
         }
+        // From and To as times with their zone (the browser's own day): the file is named by the days
+        let now = chrono::Utc::now();
+        let time = |hours: i64| (now + chrono::Duration::hours(hours)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let (before, after, long_ago) = (time(-1), time(1), time(-2));
+        assert_eq!(lines(logs_search(&mut get(&[("q", "received"), ("from", before.as_str()), ("to", after.as_str())]))), ["server The share was not received"]);
+        assert!(lines(logs_search(&mut get(&[("q", "received"), ("to", long_ago.as_str())]))).is_empty());
+        let Ok(Reply::Raw(r)) = logs_search(&mut get(&[("from", before.as_str()), ("to", after.as_str()), ("download", "1")])) else { panic!("not a download") };
+        assert_eq!(r.headers()[header::CONTENT_DISPOSITION], format!("attachment; filename=\"sentry-manager-{}-to-{}.log\"", &before[..10], &after[..10]).as_str());
         assert!(texts[0].contains("[server]") && !texts[0].contains("[can]"), "{}", texts[0]);
         assert_eq!((texts[1].lines().count(), texts[1].matches("[can]").count()), (5, 5), "{}", texts[1]);
         let _ = std::fs::remove_dir_all(dir);

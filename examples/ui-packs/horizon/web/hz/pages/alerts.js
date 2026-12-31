@@ -1,5 +1,6 @@
 // Notifications as warning lights: open, unread, resolved; mark read or dismiss.
 import { h, ico, api, app, loadNotes, since, stampFull, toast, act, count, segs, onSegs, pill, blank, paint, liveDraw } from '../core.js';
+import { alertButton, wireAlertButtons } from '../alertgo.js';
 // a server's words with a temperature ("CPU at 92 °C") in the one unit choice (web/units.js)
 import '/web/units.js';
 
@@ -29,8 +30,9 @@ export default {
           <div class="al-main"><div class="row"><b>${h(unitText(n.title))}</b>${pill(n.level, TONE[n.level] || '')}${n.readAt ? '' : pill('new', 'mag')}${n.kind ? `<span class="tiny faint mono">${h(n.kind)}</span>` : ''}</div>
             <p class="small dim">${h(unitText(n.message || ''))}</p>
             <p class="tiny faint num">${h(stampFull(n.createdAt))} · ${h(since(n.updatedAt || n.createdAt))}${n.resolvedAt ? ` · resolved ${h(since(n.resolvedAt))}` : ''}</p></div>
-          <div class="row al-acts">${n.readAt ? '' : '<button class="btn sm" type="button" data-read>Mark read</button>'}${n.resolvedAt || !admin ? '' : '<button class="btn sm" type="button" data-dismiss>Dismiss</button>'}</div></li>`).join('') || `<li>${blank(show === 'open' ? 'No open notifications. All lights are off.' : 'Nothing here.')}</li>`);
+          <div class="row al-acts">${alertButton(n, admin)}${n.readAt ? '' : '<button class="btn sm" type="button" data-read>Mark read</button>'}${n.resolvedAt || !admin ? '' : '<button class="btn sm" type="button" data-dismiss>Dismiss</button>'}</div></li>`).join('') || `<li>${blank(show === 'open' ? 'No open notifications. All lights are off.' : 'Nothing here.')}</li>`);
     }
+    wireAlertButtons($('#a-list'));
     $('#a-list').addEventListener('click', async (e) => {
       const li = e.target.closest('[data-id]');
       if (!li) return;

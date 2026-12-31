@@ -37,6 +37,15 @@ where
     collect_within(body, limit, Some(WHOLE)).await
 }
 
+/// The whole body, up to `limit` bytes, all there within `whole` (a sign-in's few fields).
+pub async fn collect_by<B>(body: B, limit: usize, whole: Duration) -> Result<Bytes, BodyError>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    collect_within(body, limit, Some(whole)).await
+}
+
 /// The whole body, up to `limit` bytes, within IDLE only: a web-port upload (an interface
 /// pack) may take as long as it keeps sending, as on Node's web port.
 pub async fn collect_idle<B>(body: B, limit: usize) -> Result<Bytes, BodyError>
@@ -55,6 +64,8 @@ where
     let whole = whole.map(|w| Instant::now() + w);
     let mut b = std::pin::pin!(http_body_util::Limited::new(body, limit));
     let mut parts: Vec<Bytes> = Vec::new();
+    // (small pieces are put together: each kept on its own holds far more memory than its bytes)
+    let mut small: Vec<u8> = Vec::new();
     loop {
         let idle = Instant::now() + IDLE;
         let until = whole.map_or(idle, |w| idle.min(w));
@@ -63,7 +74,12 @@ where
             Ok(None) => break,
             Ok(Some(Ok(frame))) => {
                 if let Ok(d) = frame.into_data() {
-                    if !d.is_empty() {
+                    if d.len() < 1024 {
+                        small.extend_from_slice(&d);
+                    } else {
+                        if !small.is_empty() {
+                            parts.push(Bytes::from(std::mem::take(&mut small)));
+                        }
                         parts.push(d);
                     }
                 }
@@ -75,6 +91,9 @@ where
                 return Err(BodyError::Failed(e.to_string()));
             }
         }
+    }
+    if !small.is_empty() {
+        parts.push(Bytes::from(small));
     }
     Ok(match parts.len() {
         0 => Bytes::new(),
@@ -205,6 +224,29 @@ mod tests {
         let began = Instant::now();
         assert!(matches!(collect(body, 1024).await, Err(BodyError::TimedOut)));
         assert_eq!(began.elapsed(), WHOLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_with_a_short_limit_is_given_up_at_that_limit() {
+        let (tx, body) = channel();
+        tx.send(data(b"all but the end")).await.unwrap();
+        let began = Instant::now();
+        assert!(matches!(collect_by(body, 1024, Duration::from_secs(15)).await, Err(BodyError::TimedOut)));
+        assert_eq!(began.elapsed(), Duration::from_secs(15));
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn small_and_large_pieces_stay_in_order() {
+        static LARGE: [u8; 2000] = [b'L'; 2000];
+        let (tx, body) = channel();
+        for b in [&b"ab"[..], &b"c"[..], &LARGE[..], &b"de"[..]] {
+            tx.send(data(b)).await.unwrap();
+        }
+        drop(tx);
+        let got = collect(body, 4096).await.unwrap();
+        assert_eq!(got.len(), 2005);
+        assert!(got.starts_with(b"abcL") && got.ends_with(b"Lde"));
     }
 
     #[tokio::test]

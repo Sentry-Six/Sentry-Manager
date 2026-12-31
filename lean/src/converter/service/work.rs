@@ -609,6 +609,8 @@ impl Service {
         let replace = config.get("outputMode").and_then(Value::as_str) == Some("replace");
         let tidy = |d: &super::super::scanner::TidyDir| -> bool { !stopped(rt) && !rt.aborted() && self.tidy_backups(rt, d) };
         let tidy_ref: Option<super::super::scanner::Tidy> = if replace { Some(&tidy) } else { None };
+        // the clips the footage list already read as H.264: their headers are not read again
+        let originals = if replace { self.0.o.known_originals.as_ref().and_then(|f| f(&config)) } else { None };
         let issues=Mutex::new(super::super::folder_access::Issues::default());
         let on_issue=|path:&Path,error:&std::io::Error| {
             super::log_line(format!("[CONVERTER] Job {} discovery skipped {}: {}: {error}",m.id(),path.display(),super::super::owned::errno_code(error)));
@@ -667,7 +669,7 @@ impl Service {
             } else {
                 let mut found = d.value.clone();
                 found["ino"] = json!(d.ino);
-                self.converted_codec_of(rt, &found).map(|_| "already-converted")
+                self.converted_codec_of(rt, &found, originals.as_deref()).map(|_| "already-converted")
             };
             if let Some(code) = done {
                 pending.push(Self::create_queue_item(rt, &d.value, vec![("state", ItemState::Skipped.into()), ("eligibleVideo", json!(false)), ("resultCode", json!(code))]));
@@ -792,8 +794,10 @@ impl Service {
     /// convertedCodecOf(runtime, discovered): 'h265' / 'av1' for a clip that
     /// is converted already, from the index (no file access) or else from its
     /// MP4 header; None leaves it to the normal path, as does anything
-    /// unexpected. A share that drops meanwhile is waited for.
-    pub fn converted_codec_of(&self, rt: &Arc<Runtime>, discovered: &Value) -> Option<String> {
+    /// unexpected. A share that drops meanwhile is waited for. `original`: whether a clip is known
+    /// to be H.264 as it is now, so its header is not read (each clip is inspected before its
+    /// encode all the same, so a wrong yes only queues a clip that is skipped then).
+    pub fn converted_codec_of(&self, rt: &Arc<Runtime>, discovered: &Value, original: Option<&(dyn Fn(&Value) -> bool + Send + Sync)>) -> Option<String> {
         if discovered["kind"] != "video" {
             return None;
         }
@@ -801,6 +805,9 @@ impl Service {
             if let Some(c) = index.has(discovered) {
                 return Some(c);
             }
+        }
+        if original.is_some_and(|known| known(discovered)) {
+            return None;
         }
         let source = discovered["sourcePath"].as_str()?.to_string();
         let size = discovered["sourceBytes"].as_u64().unwrap_or(0);
@@ -1861,6 +1868,9 @@ impl Service {
                 return Err(Fail::from(CError::new("ENCODED_NO_VIDEO_SAMPLES", "Encoder exited successfully without an output file.")));
             }
             self.mark_broken_tiers(&selected, &mut failed_tiers);
+            if let Some(t) = &used_tier {
+                self.note_tier_ok(&t.0);
+            }
             let mut op = self.op(rt, &id, &signal, &persist);
             op.owned_paths = reserved.owned_paths.clone();
             op.owned_artifacts = reserved.owned_artifacts.clone();
@@ -2040,6 +2050,17 @@ impl Service {
         }
     }
 
+    /// The final protection check and the mutation it authorizes share the
+    /// same gate, including when a stopped swap is resumed.
+    pub(super) fn when_replaceable(&self, config: &Value, item: &Value, f: &mut dyn FnMut()) {
+        let mut check = || {
+            if !self.0.o.hold_item.as_ref().is_some_and(|hold| hold(config, item)) {
+                f();
+            }
+        };
+        match &self.0.o.swap_gate { Some(gate) => gate(item, &mut check), None => check() }
+    }
+
     /// saveSplit
     #[allow(clippy::too_many_arguments)]
     fn save_split(&self, rt: &Arc<Runtime>, item: &Item_, artifact: &super::super::snapshot::Artifact, destination: &str, timing: &mut Timing, expected: Option<&SourceAuthority>, codec: &str, verdict: &super::super::verifier::Verdict, selected: &Selected, attempts: i64) -> SResult<()> {
@@ -2075,6 +2096,18 @@ impl Service {
                 self.publication_error(rt, e, destination)
             })?
         };
+        // the original's time, for what was made from it (its preview, its speeds): only when it
+        // still is the one it had before the encode, so it is that of the file that was encoded
+        // (its contents were compared just now)
+        let original_ms = if replace {
+            std::fs::metadata(item.s("sourcePath"))
+                .ok()
+                .filter(|m| m.len() == item.n("sourceBytes"))
+                .map(|m| super::super::jobstore::mtime_ms(&m))
+                .filter(|at| item.v["mtimeMs"].as_f64().is_some_and(|was| (was - at).abs() < 0.01))
+        } else {
+            None
+        };
         timing.mark("save");
         self.acquire_commit(rt, &id)?;
         timing.mark("saveWait");
@@ -2086,8 +2119,7 @@ impl Service {
                 let held = || Fail { code: Some("CLIP_HELD".into()), retryable: false,
                     detail: Some("the recording was protected while this clip converted: the original is kept".into()), ..Default::default() };
                 let mut out = None;
-                let mut swap = || out = Some(if self.0.o.hold_item.as_ref().is_some_and(|hold| hold(&config, &item.v)) { Err(held()) } else { self.0.o.staging.swap_replacement(&op).map_err(Fail::from) });
-                match &self.0.o.swap_gate { Some(gate) => gate(&item.v, &mut swap), None => swap() }
+                self.when_replaceable(&config, &item.v, &mut || out = Some(self.0.o.staging.swap_replacement(&op).map_err(Fail::from)));
                 out.unwrap_or_else(|| Err(held()))
             } else {
                 self.update(rt, |s| {
@@ -2209,6 +2241,10 @@ impl Service {
         ];
         fields.push(("phases", phases));
         fields.push(("totalMs", json!(total)));
+        // (never for a copy in another folder: its original is still there)
+        if let Some((at, output)) = original_ms.zip(published.replacement).filter(|_| published.final_path == item.s("sourcePath")) {
+            fields.push(("replaced", json!({ "mtimeMs": at, "output": output, "sameSeconds": verdict.same_seconds, "sameFrameTimes": verdict.same_frame_times })));
+        }
         self.remember_converted(&published.final_path, codec);
         self.emit(rt, "item_timing", fields);
         Ok(())

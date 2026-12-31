@@ -167,6 +167,8 @@ export async function buildTeslaCamIndex(files, directoryName = null, onProgress
                 eventId,
                 timestampKey: parsed.timestampKey,
                 ...(file.clockBack ? { clockBack: true } : {}),
+                // (the seconds the clip starts before its name, told by the server)
+                ...(file.lateS ? { lateS: file.lateS } : {}),
                 filesByCamera: new Map(),
                 bestRelPathHint: relPath,
                 eventMeta: null,

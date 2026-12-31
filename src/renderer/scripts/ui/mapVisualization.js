@@ -71,6 +71,7 @@ let getMap = null;
 let getMapVis = null;
 let getMapPolyline = null;
 let getState = null;
+let fillMap = null; // makes the map if what is open has a place to show
 
 /**
  * Initialize map visualization module with dependencies
@@ -81,6 +82,7 @@ export function initMapVisualization(deps) {
     getMapVis = deps.getMapVis;
     getMapPolyline = deps.getMapPolyline;
     getState = deps.getState;
+    fillMap = deps.fillMap;
 }
 
 /**
@@ -97,6 +99,8 @@ export function updateMapVisibility() {
         state?.library?.capabilities?.map !== false;
     mapVis.classList.toggle('user-hidden', !enabled);
 
+    // Shown with no map yet (it was switched off when the route came)
+    if (enabled && !map) fillMap?.();
     if (enabled && map) {
         setTimeout(() => {
             map.resize();

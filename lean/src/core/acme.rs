@@ -589,7 +589,8 @@ pub fn challenge_failure(domain: &str, token: &str, authz: &Value, port: u16) ->
 
 // ---- files
 
-/// Write a file atomically, 0600, never through an existing link.
+/// Write a file atomically, 0600, never through an existing link, its bytes on the disk before
+/// it gets its name (a power cut leaves no empty key).
 pub fn write_secret(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let file = dir.join(name);
@@ -597,6 +598,7 @@ pub fn write_secret(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<()> 
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).mode(0o600).open(&tmp)?;
     f.write_all(data)?;
+    crate::can::util::sync_file(&f)?;
     drop(f);
     std::fs::rename(&tmp, &file)
 }

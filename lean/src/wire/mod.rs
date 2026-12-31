@@ -290,7 +290,13 @@ pub fn start(srv: &Arc<Server>) {
                     if !a.vehicles.share(&v.id).is_some_and(|s| s.is_writable()) { continue; }
                     match crate::footage::bin::reconcile(&a,&v.id) {
                         Ok((0,0)) => {}
-                        Ok(_) => { let _ = a.scan_fresh(&v.id,false); a.core.announce("bin"); a.core.announce("inventory"); }
+                        Ok(_) => {
+                            // Recovery can put files back without going through Restore.
+                            a.footage.scan_lock(&v.id).restores.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let _ = a.scan_fresh(&v.id, false);
+                            a.core.announce("bin");
+                            a.core.announce("inventory");
+                        }
                         Err(e) => a.core.log("bin",crate::footage::ctx::Level::Warn,&format!("Recycle Bin check of {}: {}",v.name,e.message)),
                     }
                 }
@@ -306,11 +312,7 @@ pub fn start(srv: &Arc<Server>) {
             tick.tick().await;
             let a = policies.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                // (a run changes the vehicle's state too, its error if it met unreachable footage)
-                if crate::footage::policies::tick(&a, chrono::Local::now()) {
-                    a.core.announce("inventory");
-                }
-                a.core.announce("bin");
+                crate::footage::policies::minute(&a, chrono::Local::now());
             })
             .await;
         }
@@ -451,7 +453,9 @@ fn register(srv: &Arc<Server>, r: &mut Router) {
         let s = s.clone();
         Box::pin(async move {
             let c = a.ctx;
-            tokio::task::spawn_blocking(move || crate::api::media_route(s.app(), &c.method, &c.headers, &c.query)).await.unwrap_or_else(|_| internal())
+            // (as the one who asks: a watch-only account gets footage alone)
+            let run = move || as_who(Who::of(&c), || crate::api::media_route(s.app(), &c.method, &c.headers, &c.query));
+            tokio::task::spawn_blocking(run).await.unwrap_or_else(|_| internal())
         })
     });
     let s = srv.clone();

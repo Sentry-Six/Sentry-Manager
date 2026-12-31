@@ -92,6 +92,23 @@ export async function telemetryFor(path) {
   return p;
 }
 
+// (a few points a second draw the same line on the map)
+const few = (list) => list.filter((_, n) => n % 8 === 0 || n === list.length - 1);
+/** The records for a clip's line on the map (every 8th and the last), or null when it has none.
+ * Only those are decoded, and they are not remembered: a whole day's would push out the clips being played. */
+export async function routeFor(path) {
+  if (cache.has(path)) {
+    const tel = await cache.get(path);
+    return tel && few(tel.recs);
+  }
+  // (every=8: the server sends only those, and says so; an older one sends every record)
+  const res = await fetch(`/api/telemetry?path=${encodeURIComponent(path)}&every=8`, { credentials: 'same-origin' });
+  if (!res.ok) throw new Error(`telemetry: ${res.status}`);
+  const data = await res.json();
+  const frames = Array.isArray(data?.frames) ? data.frames : [];
+  return frames.length ? (data.every === 8 ? frames : few(frames)).map((f) => decodeRecord(f[1])) : null;
+}
+
 // A parked car records nothing: a record further away than this is not of this picture.
 const STALE_MS = 3000;
 /** The record at time ms (binary search); null where the car recorded none. */

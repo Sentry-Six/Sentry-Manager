@@ -43,11 +43,19 @@ synthwave dashboard over a neon grid that scrolls toward a setting sun. **Aurora
 cockpit-style Viewer. **Sentry** (`sentry.zip`) uses the family's dark Liquid Glass theme, a quieter Overview, date-range footage browsing, and grouped Settings. It keeps the shared Viewer, Encoder and Sentry USB behavior. It is the default interface.
 
 Every page also gets the server's own bars at the top, whatever the pack: a
-red **critical update** bar (fixed to the top of the window) and an amber
-**startup check** bar (in the page, it scrolls away). While one shows, its
-height is on `<html>` as `--critical-update-bar` or `--startup-check-bar`
-(with the class `has-critical-update` or `has-startup-check`), so a pack's
+red **critical update** bar (fixed to the top of the window), an amber
+**startup check** bar and a blue **updated** bar (both in the page, they
+scroll away). The blue one shows when the server was updated while the page
+was open. While one shows, its height is on `<html>` as
+`--critical-update-bar`, `--startup-check-bar` or `--app-updated-bar` (with
+the class `has-critical-update`, `has-startup-check` or `has-app-updated`), so a pack's
 own bars can make room for them: a fixed top bar can sit at
 `top: var(--critical-update-bar, 0px)`, and one that should also follow the
-amber bar as it scrolls away measures where the bars end in the window (the
-Aurora and Daylight packs do: `#sentry-critical-update`, `#sentry-health-bar`).
+other two as they scroll away measures where the bars end in the window (the
+Aurora and Daylight packs do: `#sentry-critical-update`, `#sentry-health-bar`,
+`#sentry-app-updated`).
+
+When your interface's live connection comes back after it was lost, send
+`window.dispatchEvent(new Event('sentry-live-again'))`, so the blue bar shows
+at once. Without it the bar shows within ten minutes, or when the page is
+looked at again.

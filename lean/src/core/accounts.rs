@@ -82,6 +82,11 @@ pub fn recovery_key(code: &str) -> String {
     code.to_lowercase().chars().filter(|c| c.is_ascii_hexdigit()).collect()
 }
 
+/// Same classification as verify_code: a recovery attempt never checks the authenticator.
+pub(super) fn is_recovery(code: &str) -> bool {
+    recovery_key(code).len() == 10
+}
+
 /// A JSON body field as a string, as String(x) would give it in Node (null and undefined are "").
 pub fn js_string(v: Option<&Value>) -> String {
     match v {
@@ -97,14 +102,41 @@ pub fn js_string(v: Option<&Value>) -> String {
 #[derive(Debug, Clone)]
 struct Pending {
     username: String,
+    /// the hash its password was right for (Auth::verify): the sign-in ends with that password
+    hash: String,
     until: i64,
     tries: u32,
+}
+
+/// Wrong 6-digit codes one account gets, from every address together, before it must wait.
+pub const CODE_TRIES: u32 = 10;
+const CODE_WAIT_S: i64 = 30;
+const CODE_WAIT_MAX_S: i64 = 15 * 60;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CodeTries {
+    count: u32,
+    until: i64,
+}
+
+#[derive(Default)]
+struct AccountTries {
+    authenticator: CodeTries,
+    recovery: CodeTries,
+}
+
+impl AccountTries {
+    fn for_code(&mut self, recovery: bool) -> &mut CodeTries {
+        if recovery { &mut self.recovery } else { &mut self.authenticator }
+    }
 }
 
 pub struct Accounts {
     db: Arc<Db>,
     issuer: String,
     pending: Mutex<HashMap<String, Pending>>,
+    /// Separate counts for authenticator and recovery codes, across all addresses and sign-ins.
+    codes: Mutex<HashMap<String, AccountTries>>,
     /// held across each read-change-write of an account's record, so two at once (the same
     /// code or recovery code sent twice) cannot both pass or undo each other's write
     records: Mutex<()>,
@@ -136,7 +168,7 @@ impl Accounts {
     }
 
     pub fn with_clock(db: Arc<Db>, now: Box<dyn Fn() -> i64 + Send + Sync>) -> Accounts {
-        Accounts { db, issuer: "Sentry Manager".into(), pending: Mutex::new(HashMap::new()), records: Mutex::new(()), now }
+        Accounts { db, issuer: "Sentry Manager".into(), pending: Mutex::new(HashMap::new()), codes: Mutex::new(HashMap::new()), records: Mutex::new(()), now }
     }
 
     /// `{ role: 'admin', ...stored }`; an error when the account's record cannot be read
@@ -152,17 +184,37 @@ impl Accounts {
         Ok(m)
     }
 
+    /// The role a stored record gives: admin when it names none (the first accounts have no record).
+    fn role_in(record: Option<&Value>) -> String {
+        match record.and_then(|r| r.get("role")).and_then(Value::as_str) {
+            Some(r) if ROLES.contains(&r) => r.to_string(),
+            _ => "admin".into(),
+        }
+    }
+
+    /// The user and stored role ("admin" or "viewer") of a session (by its hash) as they are now,
+    /// read in one step; None: signed out, or its account is gone. For a request that took a
+    /// while to arrive: ask again before acting on it. (The home network rules are not in it:
+    /// AppState::role_for and admin_here.)
+    pub fn session_user(&self, session_hash: &str) -> Result<Option<(String, String)>, DbError> {
+        Ok(self.db.session_account(session_hash)?.map(|(user, record)| {
+            let role = Self::role_in(record.as_ref());
+            (user, role)
+        }))
+    }
+
     fn set_meta(&self, u: &str, m: &Map<String, Value>) -> Result<(), DbError> {
         self.db.set(&meta_key(u), &Value::Object(m.clone()))
     }
 
     pub fn role_of(&self, username: Option<&str>) -> Result<Option<String>, DbError> {
         let Some(u) = username.filter(|u| !u.is_empty()) else { return Ok(None) };
-        let r = self.meta(u)?.get("role").and_then(Value::as_str).map(String::from);
-        Ok(Some(match r {
-            Some(r) if ROLES.contains(&r.as_str()) => r,
-            _ => "admin".into(),
-        }))
+        let record = self.db.get(&meta_key(u))?;
+        // (removed while its request was under way: a cleared record and no account is no admin)
+        if record == Some(Value::Null) && self.db.get_user(u)?.is_none() {
+            return Ok(Some("viewer".into()));
+        }
+        Ok(Some(Self::role_in(record.as_ref())))
     }
 
     pub fn is_admin(&self, username: &str) -> Result<bool, DbError> {
@@ -211,6 +263,7 @@ impl Accounts {
         // the name is used again)
         let _ = self.db.del(&dash_key(username));
         let _ = self.db.del(&read_key(username));
+        self.codes.lock().unwrap().remove(username);
         Ok(())
     }
 
@@ -270,7 +323,7 @@ impl Accounts {
         };
         let secret = setup.get("secret").and_then(Value::as_str).unwrap_or("").to_string();
         let Some(step) = match_totp(&secret, code, now) else {
-            return Err(refuse(400, "That code is not right. Check the phone's clock, and use the newest code."));
+            return Err(refuse(400, "That code is not right. Check the phone's clock, and use the newest code. If that does not help, the key may have been typed wrong in the app."));
         };
         let recovery: Vec<String> = (0..10)
             .map(|_| {
@@ -309,7 +362,11 @@ impl Accounts {
             return Ok(false);
         }
         let secret = totp.get("secret").and_then(Value::as_str).unwrap_or("");
-        if let Some(step) = match_totp(secret, code, (self.now)()) {
+        // (what looks like a recovery code is only that: it skips the account's wait, so it must
+        // never be tried as a 6-digit code too)
+        let given = recovery_key(code);
+        let step = if given.len() == 10 { None } else { match_totp(secret, code, (self.now)()) };
+        if let Some(step) = step {
             let last = totp.get("last").and_then(Value::as_f64).unwrap_or(-1.0);
             if (step as f64) <= last {
                 return Ok(false);
@@ -321,7 +378,6 @@ impl Accounts {
             return Ok(true);
         }
         // codes kept before recoveryV 2 were hashed with the dash
-        let given = recovery_key(code);
         if given.len() != 10 {
             return Ok(false);
         }
@@ -339,11 +395,12 @@ impl Accounts {
     }
 
     // ---- pending sign-ins (password right, code still to come)
-    pub fn start_pending(&self, username: &str) -> String {
+    /// `hash`: what the password was found right for (Auth::verify).
+    pub fn start_pending(&self, username: &str, hash: &str) -> String {
         let token = super::auth::base64url(&random_bytes(24));
         let now = (self.now)();
         let mut p = self.pending.lock().unwrap();
-        p.insert(sha256_hex(&token), Pending { username: username.to_string(), until: now + 5 * 60 * 1000, tries: 0 });
+        p.insert(sha256_hex(&token), Pending { username: username.to_string(), hash: hash.to_string(), until: now + 5 * 60 * 1000, tries: 0 });
         p.retain(|_, v| v.until >= now);
         token
     }
@@ -354,23 +411,51 @@ impl Accounts {
         p.get(&sha256_hex(t)).filter(|x| x.until > (self.now)()).map(|x| x.username.clone())
     }
 
-    /// The code for a pending sign-in: the user name when right; five wrong ones end it.
+    /// Counts a code for this account before it is checked, under one lock: codes sent at
+    /// once cannot all pass. The error: the seconds the account still waits (nothing is counted).
+    fn take_code_try(&self, username: &str, recovery: bool) -> Result<(), i64> {
+        let now = (self.now)();
+        let mut map = self.codes.lock().unwrap();
+        let t = map.entry(username.to_string()).or_default().for_code(recovery);
+        if t.until > now {
+            return Err((t.until - now + 999) / 1000);
+        }
+        t.count = t.count.saturating_add(1);
+        if t.count >= CODE_TRIES {
+            let wait = (CODE_WAIT_S << (t.count - CODE_TRIES).min(5)).min(CODE_WAIT_MAX_S);
+            t.until = now + wait * 1000;
+        }
+        Ok(())
+    }
+
+    /// Wrong 6-digit codes for this account since its last right code, from every address.
+    pub fn wrong_codes(&self, username: &str) -> u32 {
+        self.codes.lock().unwrap().get(username).map_or(0, |t| t.authenticator.count)
+    }
+
+    /// The code for a pending sign-in: the user name and the hash its password was right for
+    /// (for Auth::login_with) when right; five wrong ones end it. The account waits for each
+    /// kind of code independently (429, nothing counted).
     /// The error's bool: whether the pending sign-in is over (its cookie goes). A code that
     /// could not be checked (the database failed) is a 500 refusal, not a wrong code.
-    pub fn finish_pending(&self, token: Option<&str>, code: &str) -> Result<String, (Refusal, bool)> {
+    pub fn finish_pending(&self, token: Option<&str>, code: &str) -> Result<(String, String), (Refusal, bool)> {
         let waited = || Err((refuse(401, "The sign-in waited too long: sign in again."), true));
         let Some(key) = token.map(sha256_hex) else { return waited() };
+        let recovery = is_recovery(code);
         // the try is counted before the code is checked, so requests sent at once get five
         // checks in all, not five each
-        let (username, tries) = {
+        let (username, hash, tries) = {
             let mut map = self.pending.lock().unwrap();
             let Some(x) = map.get_mut(&key).filter(|p| p.until >= (self.now)()) else { return waited() };
             if x.tries >= 5 {
                 map.remove(&key);
                 return Err((refuse(401, "Too many wrong codes: sign in again."), true));
             }
+            if let Err(wait) = self.take_code_try(&x.username, recovery) {
+                return Err((refuse(429, &format!("Too many attempts. Try again in {wait} s.")), false));
+            }
             x.tries += 1;
-            (x.username.clone(), x.tries)
+            (x.username.clone(), x.hash.clone(), x.tries)
         };
         let right = match self.verify_code(&username, code) {
             Ok(r) => r,
@@ -378,6 +463,10 @@ impl Accounts {
                 // (not checked: the try is given back)
                 if let Some(x) = self.pending.lock().unwrap().get_mut(&key) {
                     x.tries = x.tries.saturating_sub(1);
+                }
+                if let Some(counts) = self.codes.lock().unwrap().get_mut(&username) {
+                    let t = counts.for_code(recovery);
+                    *t = CodeTries { count: t.count.saturating_sub(1), until: 0 };
                 }
                 return Err((Refusal::from(e), false));
             }
@@ -389,7 +478,8 @@ impl Accounts {
             return Err((refuse(401, if tries >= 5 { "Too many wrong codes: sign in again." } else { "That code is not right." }), tries >= 5));
         }
         self.pending.lock().unwrap().remove(&key);
-        Ok(username)
+        self.codes.lock().unwrap().remove(&username);
+        Ok((username, hash))
     }
 }
 
@@ -412,10 +502,11 @@ static VIEWER_POSTS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"^/api/exports(/[^/]+)?$",
         r"^/api/stars(/[^/]+)?$",
         r"^/api/dashboards$",
-        r"^/api/notifications/[^/]+/(read|dismiss)$",
+        // (dismissing is for everyone, so it is an admin's: the role and the home network rules hold)
+        r"^/api/notifications/[^/]+/read$",
         r"^/api/notifications/read$",
         r"^/api/changelog/seen$",
-        r"^/api/studio/(readDir|readFile|exists|stat|thumbnail)$",
+        r"^/api/studio/(readDir|readFile|exists|stat|durations|thumbnail)$",
     ]
     .iter()
     .map(|r| Regex::new(r).unwrap())
@@ -511,6 +602,110 @@ mod tests {
         a.remove("two").unwrap();
         assert_eq!(db.get("account:two").unwrap(), Some(Value::Null));
         assert_eq!(a.list().unwrap().len(), 1);
+        assert_eq!(a.role_of(Some("two")).unwrap().as_deref(), Some("viewer"), "a request still under way is no admin's");
+    }
+
+    #[test]
+    fn a_session_gives_its_user_and_role_as_they_are_now() {
+        let (db, a) = accounts_at(Arc::new(AtomicI64::new(0)));
+        for u in ["boss", "guest"] {
+            db.put_user(u, "s", "h").unwrap();
+            db.add_session(&format!("of-{u}"), u, now_ms() + 60_000, None, None).unwrap();
+        }
+        a.set_role("guest", "viewer").unwrap();
+        let who = |h: &str| a.session_user(h).unwrap();
+        // (an account without a record is an admin, as before)
+        assert_eq!(db.get("account:boss").unwrap(), None);
+        assert_eq!(who("of-boss"), Some(("boss".into(), "admin".into())));
+        assert_eq!(who("of-guest"), Some(("guest".into(), "viewer".into())));
+        a.set_role("guest", "admin").unwrap();
+        assert_eq!(who("of-guest"), Some(("guest".into(), "admin".into())));
+        a.remove("guest").unwrap();
+        assert_eq!(who("of-guest"), None);
+        db.add_session("late", "guest", now_ms() + 60_000, None, None).unwrap();
+        assert_eq!((who("late"), who("nothing")), (None, None));
+    }
+
+    /// Two-step sign-in on for an account: its secret and recovery codes.
+    fn two_step_on(db: &Db, a: &Accounts, u: &str) -> (String, Vec<String>) {
+        db.put_user(u, "s", "h").unwrap();
+        let secret = a.start_totp(u).unwrap()["secret"].as_str().unwrap().to_string();
+        let recovery = a.enable_totp(u, &totp(&secret, (a.now)() / 1000 / 30)).unwrap();
+        (secret, recovery)
+    }
+
+    /// A 6-digit code that is not right now.
+    fn wrong(secret: &str, now: i64) -> String {
+        (0..).map(|n| format!("{n:06}")).find(|c| match_totp(secret, c, now).is_none()).unwrap()
+    }
+
+    #[test]
+    fn wrong_codes_make_their_account_wait_whatever_else_signs_in() {
+        let clock = Arc::new(AtomicI64::new(1_700_000_000_000));
+        let (db, a) = accounts_at(clock.clone());
+        let (secret, recovery) = two_step_on(&db, &a, "boss");
+        let (other, _) = two_step_on(&db, &a, "guest");
+        let try_code = |u: &str, code: &str| a.finish_pending(Some(&a.start_pending(u, "h")), code).map_err(|(e, _)| e.status);
+        let bad = |a: &Accounts| wrong(&secret, (a.now)());
+        for i in 0..CODE_TRIES {
+            assert_eq!(try_code("boss", &bad(&a)), Err(401));
+            // another account's right code changes nothing for this one
+            if i % 4 == 3 {
+                clock.fetch_add(30_000, Ordering::SeqCst);
+                assert!(try_code("guest", &totp(&other, (a.now)() / 1000 / 30)).is_ok());
+            }
+        }
+        assert_eq!(a.wrong_codes("boss"), CODE_TRIES);
+        assert_eq!(try_code("boss", &bad(&a)), Err(429));
+        // even the right code waits, also one written to look like a recovery code
+        let right = totp(&secret, (a.now)() / 1000 / 30);
+        assert_eq!(try_code("boss", &right), Err(429));
+        assert_eq!(try_code("boss", &format!("{right}abcd")), Err(401));
+        assert_eq!(a.wrong_codes("boss"), CODE_TRIES, "what waits is not counted");
+        clock.fetch_add(30_000, Ordering::SeqCst);
+        assert!(try_code("guest", &totp(&other, (a.now)() / 1000 / 30)).is_ok(), "nobody else waits");
+        // the wait grows
+        assert_eq!(try_code("boss", &bad(&a)), Err(401));
+        clock.fetch_add(31_000, Ordering::SeqCst);
+        assert_eq!(try_code("boss", &bad(&a)), Err(429));
+        // a recovery code signs in all the same, and clears the count
+        assert_eq!(try_code("boss", &recovery[0]), Ok(("boss".into(), "h".into())));
+        assert_eq!(a.wrong_codes("boss"), 0);
+        assert_eq!(try_code("boss", &bad(&a)), Err(401));
+        clock.fetch_add(30_000, Ordering::SeqCst);
+        assert!(try_code("boss", &totp(&secret, (a.now)() / 1000 / 30)).is_ok());
+        assert_eq!(a.wrong_codes("boss"), 0);
+    }
+
+    #[test]
+    fn recovery_guesses_are_limited_across_simultaneous_sign_ins() {
+        let clock = Arc::new(AtomicI64::new(1_700_000_000_000));
+        let (db, a) = accounts_at(clock.clone());
+        let (secret, recovery) = two_step_on(&db, &a, "boss");
+        let attempt = |code: &str| a.finish_pending(Some(&a.start_pending("boss", "h")), code).map_err(|(e, _)| e.status);
+        let bad = (0..).map(|n| format!("{n:010}")).find(|s| !recovery.iter().any(|c| recovery_key(c) == *s)).unwrap();
+        let checked = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..30).map(|_| s.spawn(|| attempt(&bad))).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).filter(|r| *r == Err(401)).count()
+        });
+        assert_eq!(checked, CODE_TRIES as usize);
+        assert_eq!(attempt(&recovery[0]), Err(429));
+        assert_eq!(a.wrong_codes("boss"), 0);
+        assert_eq!(attempt(&wrong(&secret, (a.now)())), Err(401));
+        clock.fetch_add(30_000, Ordering::SeqCst);
+        assert!(attempt(&recovery[0]).is_ok());
+    }
+
+    #[test]
+    fn wrong_codes_sent_at_once_are_not_checked_past_the_limit() {
+        let (db, a) = accounts_at(Arc::new(AtomicI64::new(1_700_000_000_000)));
+        let (secret, _) = two_step_on(&db, &a, "boss");
+        let bad = wrong(&secret, (a.now)());
+        let checked: usize = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..40).map(|_| s.spawn(|| (a.finish_pending(Some(&a.start_pending("boss", "h")), &bad).unwrap_err().0.status == 401) as usize)).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(checked, CODE_TRIES as usize);
     }
 
     #[test]
@@ -552,7 +747,7 @@ mod tests {
         assert!(a.two_factor_on("boss").is_err(), "not off");
         assert!(a.verify_code("boss", "123456").is_err());
         assert!(a.list().is_err());
-        let token = a.start_pending("boss");
+        let token = a.start_pending("boss", "h");
         let (e, over) = a.finish_pending(Some(&token), "123456").unwrap_err();
         assert_eq!((e.status, over), (500, false), "a code that could not be checked is not a wrong one");
     }
@@ -577,7 +772,7 @@ mod tests {
         assert!(a.verify_code("u", &recovery[0].replace('-', " ").to_uppercase()).unwrap());
         assert!(!a.verify_code("u", &recovery[0]).unwrap());
         assert_eq!(a.recovery_left("u").unwrap(), 9);
-        let token = a.start_pending("u");
+        let token = a.start_pending("u", "h");
         assert_eq!(a.pending_user(Some(&token)).as_deref(), Some("u"));
         for i in 1..=5 {
             let (e, over) = a.finish_pending(Some(&token), "000000").unwrap_err();
@@ -596,7 +791,7 @@ mod tests {
         db.put_user("u", "s", "h").unwrap();
         let secret = a.start_totp("u").unwrap()["secret"].as_str().unwrap().to_string();
         let recovery = a.enable_totp("u", &totp(&secret, clock.load(Ordering::SeqCst) / 1000 / 30)).unwrap();
-        let token = a.start_pending("u");
+        let token = a.start_pending("u", "h");
         std::thread::scope(|s| {
             // every check waits (the record is busy) while 20 wrong codes arrive at once
             let busy = a.records.lock().unwrap();
@@ -629,7 +824,7 @@ mod tests {
     fn a_code_that_could_not_be_checked_gives_its_try_back() {
         let (db, a) = accounts_at(Arc::new(AtomicI64::new(1_700_000_000_000)));
         db.put_user("u", "s", "h").unwrap();
-        let token = a.start_pending("u");
+        let token = a.start_pending("u", "h");
         db.conn().execute_batch("ALTER TABLE settings RENAME TO settings_gone").unwrap();
         for _ in 0..6 {
             assert_eq!(a.finish_pending(Some(&token), "000000").unwrap_err().0.status, 500);
@@ -644,6 +839,12 @@ mod tests {
         assert!(!viewer_may("GET", "/api/security/access"));
         assert!(viewer_may("POST", "/api/auth/logout"));
         assert!(viewer_may("POST", "/api/stars/abc"));
+        assert!(viewer_may("POST", "/api/notifications/5/read"));
+        assert!(viewer_may("POST", "/api/notifications/read"));
+        assert!(!viewer_may("POST", "/api/notifications/5/dismiss"), "for everyone, so an admin's");
+        assert!(viewer_may("POST", "/api/studio/durations"));
+        assert!(!viewer_may("POST", "/api/studio/durations/x"));
+        assert!(!viewer_may("POST", "/api/studio/trashFolder"));
         assert!(!viewer_may("POST", "/api/jobs/clear"));
         assert!(!viewer_may("DELETE", "/api/accounts/x"));
         assert!(viewer_may("GET", "/api/can/signals"));

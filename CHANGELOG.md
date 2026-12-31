@@ -6,6 +6,51 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Changes from skittles' builds 193–195
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### New
+
+- Viewer in Horizon: One camera loads and plays only the large camera, for a phone or a slow connection. It is off until you turn it on.
+- Footage in Horizon and Flux: pick a date to go straight to that day. With no footage on it, the closest day opens and the page says so.
+- Viewer in Horizon and Flux: Previous day and Next day, and buttons to the event before and after the one you are watching.
+- Undo for 10 seconds after moving recordings to the Recycle Bin or removing a star. Moving a whole day has no Undo: put it back from the Recycle Bin.
+- Recycle Bin: Horizon and Flux can delete only the items you tick. Original, Aurora and Daylight can put several items back at once.
+- Setting up two-step sign-in shows a QR code to scan. It is made on your own server.
+- A page left open while the server is updated says so and offers a Reload button.
+
+### Improved
+
+- Conversions give way to the pages and previews you open, and run at full speed when nothing else is going on.
+- Long conversions write far less to the data disk, and automatic conversion skips folders that have not changed.
+- One damaged clip no longer makes a graphics card decode every later clip the slow way.
+- The Viewer asks for less when a day opens, and shows speed, gear and pedals sooner.
+- Open pages no longer reload their lists after every converted clip, and tabs in the background wait until you come back.
+- Health says at the top whether everything is working, and alerts have a button to the page where you deal with them.
+
+### Fixed
+
+- The car names some clips up to a minute late. Where the clips around it prove this, the Viewer, its timeline and exports now show when the clip was really recorded. Your files are not changed.
+- A day's footage time counts each minute once, and clips named late no longer leave false gaps.
+- Emptying the Recycle Bin deletes only the items the question was about. Recordings that arrive while the question is open stay there.
+- Horizon and Flux: two delete questions can no longer share one window, so each waits for its own answer.
+- Horizon Footage: when new clips arrive, the keyboard stays on the recording you were on, so Delete never acts on its neighbour.
+- A page left open no longer puts back old cleanup rules or Encoder settings when you save it.
+- Pop out opens the camera in its own window in Horizon, Flux, Aurora and Daylight.
+- A power cut can no longer empty the energy, cost and graph history or the CAN Bridge's paired key.
+- The Encoder leaves every camera of a protected recording alone, also when you protect it while its clip is converting.
+- CAN Bridge cleanup keeps the log from just before a clip the car named late.
+- Home Assistant: with MQTT turned off, a restart no longer connects to the broker, except to finish removing the cars' last values.
+
+### Security
+
+- After 10 wrong two-step codes an account has to wait before the next try. A recovery code still works, and has its own limit.
+- Removing an account, changing its password or signing a device out also stops what that device had already begun.
+- Watch-only accounts see only videos and Tesla's event files in a car's folder.
+- Home Assistant: changing the MQTT broker's address or port, or turning its TLS off, asks for the broker's password again.
+- Restoring a database snapshot keeps today's two-step sign-in, security rules and bans.
+
 ## Build 54: Encoder checks by folder, a Save button per car, faster saves and clearer NAS errors
 
 _December 27, 2026_

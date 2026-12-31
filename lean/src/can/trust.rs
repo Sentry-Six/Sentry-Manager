@@ -11,6 +11,7 @@
 //! size, SHA-256, sidecar size, the upload API's check it had, when and why, and when the log
 //! ended. A log that vanished without the server deleting it (a crash, a lost disk) has none.
 
+use super::format::write_synced;
 use super::json::{self, js_number, js_str, n};
 use super::logs::parse_name;
 use super::util::{self, one_line};
@@ -25,6 +26,8 @@ pub const ALGORITHM: &str = "ECDSA-P256-SHA256";
 const WAIT_MS: f64 = 10.0 * 60.0 * 1000.0;
 pub const JUDGE_V: i64 = 2;
 pub const COULD_NOT_SIGN: &str = "bridge-could-not-sign";
+/// The name a trust.json that cannot be read is kept under.
+const DAMAGED: &str = "trust.json.damaged";
 /// The reason of a record whose log (or sidecar) was just replaced by a new copy.
 const REPLACED: &str = "replaced by a new copy; checking it again";
 /// The reason of a replaced record whose new copy could not be read when judged: it waits to be
@@ -369,12 +372,30 @@ impl CanTrust {
         self.dir.join(key).join("trust.json")
     }
 
+    /// The car's trust.json. One that cannot be read is kept aside (the next save would write
+    /// over it) and told in the log.
+    fn read(&self, key: &str) -> Option<Value> {
+        let f = self.file_of(key);
+        let why = match std::fs::read_to_string(&f) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => e.to_string(),
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(v) if v.is_object() => return Some(v),
+                Ok(_) => "not a JSON object".to_string(),
+                Err(e) => e.to_string(),
+            },
+        };
+        let kept = if std::fs::rename(&f, f.with_file_name(DAMAGED)).is_ok() { format!(", kept as {}", DAMAGED) } else { String::new() };
+        (self.log)("warn", &format!("CAN Bridge {}: its trust file could not be read ({}){}; its logs are checked again and its key is paired again", key, why, kept));
+        None
+    }
+
     fn load(&self, key: &str) -> Arc<Mutex<TrustFile>> {
         let mut c = self.cache.lock().unwrap();
         if let Some(t) = c.get(key) {
             return t.clone();
         }
-        let raw = util::read_json(&self.file_of(key)).filter(|v| v.is_object()).unwrap_or_else(|| json!({ "v": JUDGE_V }));
+        let raw = self.read(key).unwrap_or_else(|| json!({ "v": JUDGE_V }));
         let truthy_or = |k: &str| raw.get(k).filter(|v| json::truthy(Some(v))).cloned().unwrap_or(Value::Null);
         let v = raw.get("v").filter(|v| json::truthy(Some(v))).and_then(|v| v.as_f64()).unwrap_or(1.0);
         let t = TrustFile {
@@ -392,10 +413,8 @@ impl CanTrust {
 
     fn save(&self, key: &str, t: &TrustFile) {
         let _ = std::fs::create_dir_all(self.dir.join(key));
-        let f = self.file_of(key);
-        let tmp = f.with_file_name(format!("trust.json.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, t.text()).is_ok() {
-            let _ = std::fs::rename(&tmp, &f);
+        if let Err(e) = write_synced(&self.file_of(key), t.text().as_bytes()) {
+            (self.log)("warn", &format!("CAN Bridge {}: its trust file could not be saved: {}", key, e));
         }
     }
 
@@ -1212,6 +1231,36 @@ mod saving_tests {
         t.tombstones.insert("c.log.xz".into(), json!({ "size": 3 }));
         t.tombstones_v = json!(1);
         assert_eq!(t.text(), json::stringify(&json!({ "v": n(2.0), "pin": t.pin, "newKey": null, "logs": t.logs, "tombstones": t.tombstones, "tombstonesV": 1 })));
+    }
+
+    #[test]
+    fn a_damaged_trust_file_is_kept_aside_and_told() {
+        const KEY: &str = "abcdef123456";
+        let dir = std::env::temp_dir().join(format!("can-trust-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let make = || {
+            let said = said.clone();
+            CanTrust::with_log(dir.clone(), Box::new(util::now_ms), Box::new(move |level, line| said.lock().unwrap().push(format!("{level} {line}"))))
+        };
+        let nm = |i: usize| format!("{KEY}_20261108T14{i:02}00Z_{i}.log.xz");
+        // a car without the file yet: nothing to tell
+        make().bury(KEY, &nm(0), json!({ "size": 1, "why": "owner" }));
+        assert!(make().tomb(KEY, &nm(0)).is_some(), "saved and read again");
+        assert!(said.lock().unwrap().is_empty());
+        for (i, damaged) in ["", "{\"v\":2,\"pin\":", "[]"].into_iter().enumerate() {
+            std::fs::write(dir.join(KEY).join("trust.json"), damaged).unwrap();
+            let t = make();
+            assert!(t.tomb(KEY, &nm(0)).is_none());
+            assert_eq!(std::fs::read_to_string(dir.join(KEY).join(DAMAGED)).unwrap(), damaged);
+            t.bury(KEY, &nm(1), json!({ "size": 1, "why": "owner" }));
+            assert!(make().tomb(KEY, &nm(1)).is_some(), "a new one is saved");
+            let said = said.lock().unwrap().clone();
+            assert_eq!(said.len(), i + 1, "told once: {said:?}");
+            assert!(said[i].starts_with("warn CAN Bridge abcdef123456: its trust file could not be read"), "{said:?}");
+        }
+        assert_eq!(util::names(&dir.join(KEY)).unwrap(), ["trust.json", DAMAGED], "no temporary file is left");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

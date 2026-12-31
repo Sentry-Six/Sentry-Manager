@@ -42,7 +42,7 @@ test('the Map page says how many events are not loaded, and Show older loads the
     return { ok: true, json: async () => ({ events: [ev('03'), ev('02')], withoutPosition: 998, ...(more ? { total: 1200, older: 200, next: '2026-03-02_10-00-00' } : {}) }) };
   };
   const map = asUrl('export const createViewerMap = () => ({ setPins() {}, destroy() {} });');
-  const { createEventMapPage } = await import(asUrl(read('web/eventMap.js').replace("'/web/viewerMap.js'", `'${map}'`)));
+  const { createEventMapPage } = await import(asUrl(read('web/eventMap.js').replace("'/web/viewerMap.js'", `'${map}'`).replace("'/web/eventWords.js'", `'${asUrl(read('web/eventWords.js'))}'`)));
   const el = fake();
   createEventMapPage(el, { vehicleId: 'v1' });
   const sum = el.querySelector('[data-sum]');

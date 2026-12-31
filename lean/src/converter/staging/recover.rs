@@ -31,6 +31,14 @@ pub struct Cleaned {
     pub publication_artifact: Option<Artifact>,
 }
 
+/// Keep copy preparation and rollback outside the protection gate. Guard
+/// the same file moves and last unlink that the live swap guards.
+fn forward<T>(gate: &dyn Fn(&mut dyn FnMut()), mut change: impl FnMut() -> R<T>) -> R<T> {
+    let mut result = None;
+    gate(&mut || result = Some(change()));
+    result.unwrap_or_else(|| Err(txe("CLIP_HELD")))
+}
+
 fn snapshot_cleanup(tx: &Tx, a: Option<&Artifact>, paths: &mut Paths, arts: &mut Artifacts, pending: &mut Vec<String>) -> R<()> {
     let Some(a) = a else { return Ok(()) };
     if tx.cleanup_publication(Some(a), arts.get("publicationSnapshot"))? {
@@ -107,6 +115,10 @@ impl Tx {
 
     /// recoverReplacement({ action, ... }): one step of putting a stopped replacement right.
     pub fn recover_replacement(&self, op: &Op) -> R<Recovered> {
+        self.recover_replacement_checked(op, false, &|change| change())
+    }
+
+    pub(crate) fn recover_replacement_checked(&self, op: &Op, keep: bool, gate: &dyn Fn(&mut dyn FnMut())) -> R<Recovered> {
         const ALLOWED: [&str; 9] = ["backup-original", "promote-candidate", "validate-final", "restart-replacement", "restore-backup", "delete-backup", "finish-replacement", "rollback-complete", "manual-intervention"];
         let action = op.action.as_deref().unwrap_or("");
         if !ALLOWED.contains(&action) {
@@ -133,12 +145,16 @@ impl Tx {
             return Err(txe("INVALID_PUBLICATION_ARTIFACT"));
         }
         let pa = persisted.as_ref();
-        if matches!(action, "rollback-complete" | "restart-replacement") {
+        let prove_original = |arts: &Artifacts| -> R<()> {
             if !super::super::recovery::matches_content(&source, expected.size, &expected.sha256, op.cancel)?
                 || lstat_or_none(&backup)?.is_some()
                 || !self.find_quarantined(&backup, arts.get("replacementBackup"))?.is_empty() {
                 return Err(txe("MANUAL_INTERVENTION"));
             }
+            Ok(())
+        };
+        if matches!(action, "rollback-complete" | "restart-replacement") {
+            prove_original(&arts)?;
         }
         self.validate_publication(&artifact, Validate::Reconcile(&artifact))?;
 
@@ -185,6 +201,27 @@ impl Tx {
             }
         }
 
+        // Only after reconciling interrupted links do we know where the
+        // original is. A completed unlink leaves only the verified final.
+        let action = if keep {
+            match action {
+                "backup-original" => {
+                    prove_original(&arts)?;
+                    "restart-replacement"
+                }
+                "promote-candidate" if lstat_or_none(&source)?.is_none() => "restore-backup",
+                "validate-final" | "delete-backup" => "restore-backup",
+                "finish-replacement" if lstat_or_none(&backup)?.is_some()
+                    || !self.find_quarantined(&backup, arts.get("replacementBackup"))?.is_empty() => "restore-backup",
+                other => other,
+            }
+        } else { action };
+        if keep && action == "restore-backup" && op.action.as_deref() != Some("restore-backup") {
+            let bm = arts.get("replacementBackup").ok_or_else(|| txe("MANUAL_INTERVENTION"))?;
+            if bm.size != Some(expected.size) || bm.sha256.as_ref() != Some(&expected.sha256) {
+                return Err(txe("MANUAL_INTERVENTION"));
+            }
+        }
         match action {
             "backup-original" => {
                 self.check_journal_space(&job)?;
@@ -212,13 +249,13 @@ impl Tx {
                 if arts.contains_key("replacementCandidate") {
                     self.complete_recovered_copy(op, &artifact, &candidate, "replacementCandidate", "recovery-candidate", &paths, &mut arts, "PUBLICATION_ARTIFACT_CHANGED")?;
                     access::copy(&access::open(&source)?, &access::open(&candidate)?)?;
-                    if self.link_backup_aside(&source_root, &source, &backup, &expected, Some(&record_link))? {
+                    if forward(gate, || self.link_backup_aside(&source_root, &source, &backup, &expected, Some(&record_link)))? {
                         let linked = exact_lstat(&backup)?;
                         let n = arts["replacementBackup"].nonce.clone();
                         arts.insert("replacementBackup".into(), artifact_metadata(&backup, &n, ArtifactState::Owned, Some(&linked), Some(&expected.sha256), expected.size, None));
                         let record = |method: &str, dispute: Option<&str>| persist(op, Snap::new(&paths, &arts)
                             .phase(ReplacementPhase::OriginalBackedUp).artifact(pa).method(method, dispute));
-                        if let Err(e) = self.replace_over_original(&job, &source_root, &candidate, &source, &backup, &arts["replacementCandidate"].expected(), false, &expected, Some(&|| withdrawn(None)), &record) {
+                        if let Err(e) = forward(gate, || self.replace_over_original(&job, &source_root, &candidate, &source, &backup, &arts["replacementCandidate"].expected(), false, &expected, Some(&|| withdrawn(None)), &record)) {
                             if e.code == "MANUAL_INTERVENTION" { return Err(e); }
                             if self.drop_backup_alias(&source, &backup, arts.get("replacementBackup"), None).unwrap_or(false) {
                                 let n = arts["replacementBackup"].nonce.clone();
@@ -233,7 +270,7 @@ impl Tx {
                 }
                 let links = owned::MoveLinks::Original { linked: Some(&record_link), withdrawn: Some(&|file| withdrawn(Some(file))) };
                 self.check_journal_space(&job)?;
-                let (_, removed) = self.promote_with_links(&source, &backup, "REPLACEMENT_COLLISION", Some(&original), true, false, links)?;
+                let (_, removed) = forward(gate, || self.promote_with_links(&source, &backup, "REPLACEMENT_COLLISION", Some(&original), true, false, links))?;
                 let o = self.inspect_exact_file(&backup, op.cancel, "REPLACEMENT_FAILED")?;
                 if o.size != expected.size || o.sha256 != expected.sha256 { return Err(txe("REPLACEMENT_FAILED")); }
                 let n = arts["replacementBackup"].nonce.clone();
@@ -268,7 +305,7 @@ impl Tx {
                         self.rollback_replacement(&rollback)?;
                         return Err(error);
                     }
-                    self.promote_replacement_candidate(&candidate, &source, &ec, false)?
+                    forward(gate, || self.promote_replacement_candidate(&candidate, &source, &ec, false))?
                 };
                 if !removed {
                     arts.get_mut("replacementCandidate").unwrap().state = ArtifactState::CleanupPending;
@@ -289,7 +326,7 @@ impl Tx {
                 self.read_exact_artifact(&source, &artifact, "FINAL_VALIDATION_FAILED", None)?;
                 persist(op, Snap::new(&paths, &arts).step("recovery-delete-backup-intent").artifact(pa))?;
                 let mut pending = vec![];
-                match self.remove_replacement_backup(&backup, arts.get("replacementBackup"), &source, &artifact, None, None, None) {
+                match forward(gate, || self.remove_replacement_backup(&backup, arts.get("replacementBackup"), &source, &artifact, None, None, None)) {
                     Ok(_) => {
                         paths.shift_remove("replacementBackup");
                         arts.shift_remove("replacementBackup");
@@ -384,7 +421,7 @@ impl Tx {
                 if lstat_or_none(&backup)?.is_some() {
                     let bm = arts.get("replacementBackup").cloned().ok_or_else(|| unsafe_path("recover-finish-replacement", &backup, "no replacementBackup record"))?;
                     self.read_exact_meta(&backup, &bm, "UNSAFE_OWNED_PATH")?;
-                    match self.remove_replacement_backup(&backup, Some(&bm), &source, &artifact, None, None, None) {
+                    match forward(gate, || self.remove_replacement_backup(&backup, Some(&bm), &source, &artifact, None, None, None)) {
                         Ok(_) => {
                             paths.shift_remove("replacementBackup");
                             arts.shift_remove("replacementBackup");

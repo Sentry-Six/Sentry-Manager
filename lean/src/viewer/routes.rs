@@ -157,6 +157,7 @@ impl Viewer {
             ["studio", "readFile"] if post => with_body(req, |b| answer(studio::read_file_route(ctx, b))),
             ["studio", "exists"] if post => with_body(req, |b| ok(studio::exists_route(ctx, b))),
             ["studio", "stat"] if post => with_body(req, |b| ok(studio::stat_route(ctx, b))),
+            ["studio", "durations"] if post => with_body(req, |b| answer(studio::durations_route(ctx, b))),
             ["studio", "thumbnail"] if post => with_body(req, |b| ok(studio::thumbnail_route(ctx, &self.strips, b))),
             ["studio", "browse"] if post => self.admin(req, |v| with_body(req, |b| answer(studio::browse(&*v.ctx, b)))),
             ["vehicles", id, "speeds"] if get => self.day_speeds(&dec(id), req.query),
@@ -184,13 +185,20 @@ impl Viewer {
 
     fn telemetry(&self, req: &Req) -> Res {
         let p = req.query.get("path").cloned().unwrap_or_default();
-        let Some(real) = studio::readable(&*self.ctx).resolve(&p).filter(|r| !studio::hidden_path(r)) else { return error(403, "Outside the vehicle shares.") };
-        let real = self.telemetry.source(&real);
+        let Some(real) = studio::reach(&*self.ctx).find(&p) else { return error(403, "Outside the vehicle shares.") };
+        let who = self.ctx.who();
+        // (?every=8: what a line on the map needs, an eighth of the size; another answer, so it
+        // has its own ETag)
+        let line = req.query.get("every").map(String::as_str) == Some("8");
+        let real = match self.telemetry.source(&real, &who, line) {
+            Ok(x) => x,
+            Err(super::telemetry_api::Refused(s, m)) => return error(s, &m),
+        };
         let (md, key) = match self.telemetry.identity(&real) {
             Ok(x) => x,
             Err(super::telemetry_api::Refused(s, m)) => return error(s, &m),
         };
-        let etag = format!("\"{key}\"");
+        let etag = if line { format!("\"{key}-8\"") } else { format!("\"{key}\"") };
         let b = Response::builder()
             .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
             .header(header::CACHE_CONTROL, "private, no-cache")
@@ -202,7 +210,8 @@ impl Viewer {
         if crate::ui::http::none_match(req.headers, &etag) {
             return b.status(StatusCode::NOT_MODIFIED).body(Body::empty()).unwrap();
         }
-        let body = match self.telemetry.body(&real, &md, &key) {
+        let body = if line { self.telemetry.line(&real, &md, &key, &who) } else { self.telemetry.body(&real, &md, &key, &who) };
+        let body = match body {
             Ok(x) => x,
             Err(super::telemetry_api::Refused(s, m)) => return error(s, &m),
         };
@@ -219,7 +228,7 @@ impl Viewer {
 
     fn scrub(&self, req: &Req) -> Res {
         let p = req.query.get("path").cloned().unwrap_or_default();
-        let real = studio::readable(&*self.ctx).resolve(&p).filter(|r| !studio::hidden_path(r) && r.to_string_lossy().to_lowercase().ends_with(".mp4"));
+        let real = studio::reach(&*self.ctx).find(&p).filter(|r| r.to_string_lossy().to_lowercase().ends_with(".mp4"));
         let Some(real) = real else { return error(403, "Outside the vehicle shares.") };
         // (a HEAD, which core sends this raw route as it is, makes nothing: the grid's headers
         // when it is made, else no length)
@@ -230,7 +239,15 @@ impl Viewer {
                 None => b.header(header::CACHE_CONTROL, "no-store").body(Body::empty()).unwrap(),
             };
         }
-        let Some(grid) = self.scrub.get(&real, true, true, true) else { return error(404, "No previews for this clip.") };
+        let grid = match self.scrub.asked(&real, &self.ctx.who()) {
+            Ok(Some(grid)) => grid,
+            Ok(None) => return error(404, "No previews for this clip."),
+            // (503: not that the clip has none, so web/scrub.js asks again)
+            Err(super::scrub::Busy) => {
+                let super::telemetry_api::Refused(s, m) = super::telemetry_api::busy();
+                return error(s, &m);
+            }
+        };
         let Ok(bytes) = std::fs::read(&grid) else { return error(404, "No previews for this clip.") };
         let b = Response::builder()
             .header(header::CONTENT_TYPE, "image/jpeg")
@@ -260,10 +277,17 @@ impl Viewer {
             Err(r) => return r,
         };
         let paths: Vec<String> = body.get("paths").and_then(Value::as_array).map(|a| a.iter().filter_map(|p| p.as_str().map(String::from)).take(40).collect()).unwrap_or_default();
-        let guard = studio::readable(&*self.ctx);
+        let reach = studio::reach(&*self.ctx);
+        let busy = || {
+            let super::telemetry_api::Refused(s, m) = super::telemetry_api::busy();
+            error(s, &m)
+        };
+        // (a clip whose quick read does not do waits in the line of /api/telemetry)
+        let Some(_place) = self.telemetry.waiting.take(&self.ctx.who()) else { return busy() };
+        let until = std::time::Instant::now() + self.telemetry.line_wait;
         let mut speeds = Vec::new();
         for p in paths {
-            let Some(real) = guard.resolve(&p).filter(|r| !studio::hidden_path(r)) else {
+            let Some(real) = reach.find(&p) else {
                 speeds.push(Value::Null);
                 continue;
             };
@@ -274,7 +298,8 @@ impl Viewer {
             use std::os::unix::fs::MetadataExt;
             let owner = self.owner_of(&real);
             let mtime = crate::scanner::ms_of(md.mtime(), md.mtime_nsec());
-            speeds.push(self.speed_index.clip(owner.as_ref().map(|o| o.0.as_str()), owner.as_ref().map(|o| o.1.as_str()), &real, md.size(), mtime));
+            let Some(sp) = self.speed_index.clip_until(owner.as_ref().map(|o| o.0.as_str()), owner.as_ref().map(|o| o.1.as_str()), &real, md.size(), mtime, Some(until)) else { return busy() };
+            speeds.push(sp);
         }
         ok(json!({ "speeds": speeds }))
     }
@@ -509,7 +534,7 @@ impl Viewer {
         let dd = self.drive_data.view(&v.id);
         let usb = if dd.usable { self.drive_data.drives(&v.id, gap_min * 60.0) } else { Arc::new(Vec::new()) };
         let scanning = self.ctx.scanning(&v.id);
-        let indexing = self.speed_index.running();
+        let indexing = self.speed_index.unfinished();
         if !usb.is_empty() {
             let mut i = 0;
             if let Some(b) = &before {
@@ -638,11 +663,12 @@ impl Viewer {
         let mut keys = if has_can.is_some() { self.ctx.can_keys(vid) } else { Vec::new() };
         keys.sort();
         let tz = self.ctx.vehicle(vid).map(|v| v.timezone).unwrap_or_default();
-        Ok(Some(page.iter().map(|rec| {
-            let ev = if rec.event_id.is_some() { self.spots.get(&*self.ctx, vid, files.as_ref(), rec).and_then(|s| s.pos) } else { None };
+        let mut shared = recording_place::Page::new(&self.speed_index, vid, files.as_ref());
+        let events = self.spots.positions(&*self.ctx, vid, files.as_ref(), page);
+        Ok(Some(page.iter().zip(events).map(|(rec, ev)| {
             let covered = has_can.as_ref().is_some_and(|f| f(&mut rec.clip_rels(), rec.start_key.as_deref()));
             let side = recording_place::CanSide { gps: &self.can_gps, keys: if covered { keys.clone() } else { Vec::new() }, tz: &tz };
-            recording_place::tag(&self.speed_index, vid, files.as_ref(), rec, ev, &list, Some(&side))
+            recording_place::tag(&mut shared, rec, ev, &list, Some(&side))
         }).collect()))
     }
 }
@@ -713,6 +739,93 @@ mod tests {
         // readable again: the same body, cached once
         assert_eq!(bytes(call(&v, Method::GET, "/api/telemetry", &clip, &[])), body);
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn telemetry_every_8_is_a_thinner_answer_with_its_own_etag_and_its_own_cached_body() {
+        let car = Car::new("telemetry-every");
+        let clip = front_clip(&car); // (8 frames)
+        testkit::drive(&clip, &[10.0, 20.0, 30.0, 40.0, 50.0], 37.0, -122.0); // (20)
+        let v = Viewer::new(car.ctx.clone());
+        let ask = |every: Option<&str>, etag: Option<&str>| {
+            let mut q = HashMap::from([("path".to_string(), clip.to_string_lossy().into_owned())]);
+            if let Some(e) = every {
+                q.insert("every".into(), e.into());
+            }
+            let mut h = HeaderMap::new();
+            if let Some(e) = etag {
+                h.insert(header::IF_NONE_MATCH, e.parse().unwrap());
+            }
+            let r = v.route(&Req { method: &Method::GET, path: "/api/telemetry", query: &q, headers: &h, body: &[] }).expect("a viewer route");
+            let etag = r.headers()[header::ETAG].to_str().unwrap().to_string();
+            (r.status(), etag, bytes(r))
+        };
+        let kept = || std::fs::read_dir(car.data.join("telemetry")).unwrap().flatten().map(|e| std::fs::read(e.path()).unwrap()).collect::<Vec<_>>();
+        // the thin answer first: it must not become the whole one's cached body
+        let (status, thin_tag, thin) = ask(Some("8"), None);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(kept(), [thin.clone()]);
+        assert_eq!(ask(Some("8"), None), (StatusCode::OK, thin_tag.clone(), thin.clone()), "from its cached body");
+        let (_, tag, whole) = ask(None, None);
+        assert_ne!(thin_tag, tag);
+        let (thin, all): (Value, Value) = (serde_json::from_slice(&thin).unwrap(), serde_json::from_slice(&whole).unwrap());
+        let f = all["frames"].as_array().unwrap();
+        assert_eq!(f.len(), 20);
+        assert_eq!(thin, json!({ "v": 1, "every": 8, "frames": [f[0], f[8], f[16], f[19]] }));
+        assert_eq!(ask(Some("8"), Some(&thin_tag)).0, StatusCode::NOT_MODIFIED);
+        assert_eq!(ask(Some("8"), Some(&tag)).0, StatusCode::OK, "the whole answer's ETag");
+        assert_eq!(ask(None, Some(&thin_tag)).0, StatusCode::OK, "the thin answer's ETag");
+        // any other value: the whole answer
+        for other in ["", "1", "9"] {
+            assert_eq!(ask(Some(other), None), (StatusCode::OK, tag.clone(), whole.clone()), "{other}");
+        }
+        // the whole one is all that is kept once it is read: the line is made from it
+        assert_eq!(kept(), [whole]);
+    }
+
+    #[test]
+    fn a_page_s_events_are_read_together_and_give_the_same_tags_in_order() {
+        let car = Car::new("place-tags");
+        let dir = |i: usize| car.root.join(format!("SentryClips/2026-05-01_10-{i:02}-00"));
+        let event = |i: usize, lat: f64| std::fs::write(dir(i).join("event.json"), json!({ "est_lat": lat.to_string(), "est_lon": "-74.1" }).to_string()).unwrap();
+        for i in 0..40 {
+            std::fs::create_dir_all(dir(i)).unwrap();
+            std::fs::write(dir(i).join(format!("2026-05-01_10-{i:02}-00-front.mp4")), b"x").unwrap();
+            // (every third at home, one that cannot be used, one without the file)
+            match i {
+                7 => std::fs::write(dir(i).join("event.json"), b"not json").unwrap(),
+                8 => {}
+                _ => event(i, if i % 3 == 0 { 40.5 } else { 50.0 + i as f64 / 10.0 }),
+            }
+        }
+        car.scan();
+        places::add(&*car.ctx, &json!({ "name": "Home", "lat": 40.5, "lon": -74.1 })).unwrap();
+        let recs = car.ctx.recs.lock().unwrap()["v1"].clone();
+        let page: Vec<&crate::inventory::Recording> = recs.iter().collect();
+        assert_eq!(page.len(), 40);
+        let v = Viewer::new(car.ctx.clone());
+        let tags = v.place_tags("v1", &page).unwrap().unwrap();
+        for (rec, tag) in page.iter().zip(&tags) {
+            let i: usize = rec.start_key.as_deref().unwrap()[14..16].parse().unwrap();
+            let home = i % 3 == 0;
+            assert_eq!(tag.get("place"), Some(&if home { json!("Home") } else { Value::Null }), "{i}");
+            assert_eq!(tag.get("placeSource") == Some(&json!("event")), i != 7 && i != 8, "{i}");
+        }
+        // one at a time (as each was read before): the same
+        let alone = Viewer::new(car.ctx.clone());
+        let single: Vec<_> = page.iter().flat_map(|r| alone.place_tags("v1", &[*r]).unwrap().unwrap()).collect();
+        assert_eq!(tags, single);
+        // again: nothing is read (the files are gone, the scan's list still has them)
+        for i in (0..40).filter(|i| *i != 8) {
+            std::fs::remove_file(dir(i).join("event.json")).unwrap();
+        }
+        assert_eq!(v.place_tags("v1", &page).unwrap().unwrap(), tags);
+        // an event.json of another size is read again
+        event(1, 40.5000001);
+        car.scan();
+        let recs = car.ctx.recs.lock().unwrap()["v1"].clone();
+        let one = recs.iter().find(|r| r.start_key.as_deref() == Some("2026-05-01_10-01-00")).unwrap();
+        assert_eq!(v.place_tags("v1", &[one]).unwrap().unwrap()[0]["place"], json!("Home"));
     }
 
     #[test]

@@ -12,6 +12,7 @@
 use super::ctx::Files;
 use super::speed_index::{SpeedIndex, Stats};
 use crate::inventory::Recording;
+use crate::scanner::FileEntry;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -28,9 +29,16 @@ struct Front {
 }
 
 fn front_of(rel: &str, files: Option<&Files>) -> Option<Front> {
-    let f = files.and_then(|fs| fs.get(rel));
-    let cam = f.and_then(|f| f.camera.as_deref().map(String::from)).or_else(|| rel.to_lowercase().ends_with("-front.mp4").then(|| "front".to_string()));
-    if cam.as_deref() != Some("front") {
+    front_in(rel, files.and_then(|fs| fs.get(rel)))
+}
+
+/// front_of, the scan's entry of the clip at hand
+fn front_in(rel: &str, f: Option<&FileEntry>) -> Option<Front> {
+    let front = match f.and_then(|f| f.camera.as_deref()) {
+        Some(cam) => cam == "front",
+        None => rel.to_lowercase().ends_with("-front.mp4"),
+    };
+    if !front {
         return None;
     }
     let (stamp, _) = super::js::stamp_in(rel.rsplit('/').next().unwrap_or(rel))?;
@@ -42,6 +50,29 @@ enum End {
     Pos((f64, f64)),
     Unknown,
     None,
+}
+
+/// Every front clip of a scan, oldest first (of the same second: as the scan lists them).
+fn fronts_by_time(files: &Files) -> Vec<Front> {
+    let mut list: Vec<Front> = files.values().filter_map(|f| front_in(&f.rel, Some(f))).collect();
+    // (stamps are digits in fixed places: their bytes sort as locale_cmp does, without its copies)
+    list.sort_by(|a, b| a.stamp.cmp(&b.stamp));
+    list
+}
+
+/// What the recordings of one answer share, so each day's index is read once for all of them and
+/// the whole scan is walked once at most. For one request only: the next sees newly indexed clips.
+pub struct Page<'a> {
+    files: Option<&'a Files>,
+    /// fronts_by_time, made when a recording first needs it
+    fronts: Option<Vec<Front>>,
+    reader: Reader<'a>,
+}
+
+impl<'a> Page<'a> {
+    pub fn new(idx: &'a SpeedIndex, vid: &'a str, files: Option<&'a Files>) -> Page<'a> {
+        Page { files, fronts: None, reader: Reader { idx, vid, days: HashMap::new(), read: HashMap::new() } }
+    }
 }
 
 struct Reader<'a> {
@@ -57,14 +88,19 @@ impl Reader<'_> {
             let s = self.idx.clip_stats(self.vid, &c.day);
             self.days.insert(c.day.clone(), s);
         }
+        // (the clips read are listed before the numbers are taken again: a clip indexed since the
+        // first look would be read and without numbers, as one without GPS is)
+        if !self.days[&c.day].contains_key(&c.rel) && !self.read.contains_key(&c.day) {
+            let read = self.idx.clips_read(self.vid, &c.day);
+            self.read.insert(c.day.clone(), read);
+            let s = self.idx.clip_stats(self.vid, &c.day);
+            self.days.insert(c.day.clone(), s);
+        }
         self.days[&c.day].get(&c.rel).cloned()
     }
-    fn was_read(&mut self, c: &Front) -> bool {
-        if !self.read.contains_key(&c.day) {
-            let s = self.idx.clips_read(self.vid, &c.day);
-            self.read.insert(c.day.clone(), s);
-        }
-        self.read[&c.day].contains(&c.rel)
+    /// whether a clip without stats was read (asked after them)
+    fn was_read(&self, c: &Front) -> bool {
+        self.read.get(&c.day).is_some_and(|r| r.contains(&c.rel))
     }
     fn walk<'c>(&mut self, list: impl Iterator<Item = &'c Front>, first: bool) -> End {
         for c in list {
@@ -84,23 +120,22 @@ impl Reader<'_> {
 }
 
 /// videoEnds: (a, z, inferred)
-fn video_ends(idx: &SpeedIndex, vid: &str, files: Option<&Files>, rec: &Recording) -> (Option<(f64, f64)>, Option<(f64, f64)>, bool) {
-    let mut clips: Vec<Front> = rec.clip_rels().filter_map(|r| front_of(r, files)).collect();
+fn video_ends(page: &mut Page, rec: &Recording) -> (Option<(f64, f64)>, Option<(f64, f64)>, bool) {
+    let mut clips: Vec<Front> = rec.clip_rels().filter_map(|r| front_of(r, page.files)).collect();
     clips.sort_by(|a, b| super::js::locale_cmp(&a.stamp, &b.stamp));
     if clips.is_empty() {
         return (None, None, false);
     }
-    let mut r = Reader { idx, vid, days: HashMap::new(), read: HashMap::new() };
-    let a = r.walk(clips.iter(), true);
+    let a = page.reader.walk(clips.iter(), true);
     let pos = |e: &End| if let End::Pos(p) = e { Some(*p) } else { None };
     match a {
         End::Unknown => (None, None, false),
         End::Pos(p) => {
-            let z = r.walk(clips.iter().rev(), false);
+            let z = page.reader.walk(clips.iter().rev(), false);
             (Some(p), pos(&z), false)
         }
         End::None => {
-            let before = last_before(&mut r, files, &clips[0].stamp);
+            let before = last_before(page, &clips[0].stamp);
             (before, before, before.is_some())
         }
     }
@@ -111,10 +146,10 @@ fn stamp_secs(s: &str) -> f64 {
 }
 
 /// The car's last camera position before a clip stamp (within three days), or None.
-fn last_before(r: &mut Reader, files: Option<&Files>, stamp: &str) -> Option<(f64, f64)> {
-    let files = files?;
-    let mut list: Vec<Front> = files.values().filter_map(|f| front_of(&f.rel, Some(files))).collect();
-    list.sort_by(|a, b| super::js::locale_cmp(&a.stamp, &b.stamp));
+fn last_before(page: &mut Page, stamp: &str) -> Option<(f64, f64)> {
+    let files = page.files?;
+    let r = &mut page.reader;
+    let list: &[Front] = page.fronts.get_or_insert_with(|| fronts_by_time(files));
     let limit = stamp_secs(stamp) - PARKED_LOOKBACK_S;
     let lo = list.partition_point(|c| c.stamp.as_str() < stamp);
     for c in list[..lo].iter().rev() {
@@ -319,8 +354,9 @@ fn stamp_of(display: Option<&str>) -> Option<String> {
     ok.then(|| d.replace(' ', "_").replace(':', "-"))
 }
 
-/// The place fields of a recording: { place, from?, to?, placeSource? }
-pub fn tag(idx: &SpeedIndex, vid: &str, files: Option<&Files>, rec: &Recording, event_pos: Option<(f64, f64)>, places: &[Value], can: Option<&CanSide>) -> Map<String, Value> {
+/// The place fields of a recording: { place, from?, to?, placeSource? }. `page` is shared by the
+/// recordings of one answer.
+pub fn tag(page: &mut Page, rec: &Recording, event_pos: Option<(f64, f64)>, places: &[Value], can: Option<&CanSide>) -> Map<String, Value> {
     let name = |p: Option<(f64, f64)>| p.and_then(|p| super::places::place_of(p, places)).and_then(|x| x.get("name").cloned()).unwrap_or(Value::Null);
     let keys = can.filter(|c| !c.keys.is_empty());
     let mut out = Map::new();
@@ -330,7 +366,7 @@ pub fn tag(idx: &SpeedIndex, vid: &str, files: Option<&Files>, rec: &Recording, 
             out.insert("placeSource".into(), json!("event"));
             return out;
         }
-        let (_, z, _) = video_ends(idx, vid, files, rec);
+        let (_, z, _) = video_ends(page, rec);
         if z.is_some() {
             out.insert("place".into(), name(z));
             out.insert("placeSource".into(), json!("video"));
@@ -347,9 +383,9 @@ pub fn tag(idx: &SpeedIndex, vid: &str, files: Option<&Files>, rec: &Recording, 
         }
         return out;
     }
-    let (mut va, mut vz, inferred) = video_ends(idx, vid, files, rec);
+    let (mut va, mut vz, inferred) = video_ends(page, rec);
     let (ca, cz) = match keys {
-        Some(c) if va.is_none() || vz.is_none() || inferred => can_ends_of(c, files, rec),
+        Some(c) if va.is_none() || vz.is_none() || inferred => can_ends_of(c, page.files, rec),
         _ => (None, None),
     };
     // where the car was last seen (parked all through, no GPS of its own) yields to a CAN fix at the time
@@ -404,17 +440,52 @@ mod tests {
         let places = vec![json!({ "id": "h", "name": "Home", "lat": 41.88, "lon": -87.63 }), json!({ "id": "w", "name": "Work", "lat": 41.95, "lon": -87.70 })];
         let recs = car.ctx.recs.lock().unwrap().get("v1").cloned().unwrap();
         let files = car.ctx.files.lock().unwrap().get("v1").cloned();
+        let page = || Page::new(&idx, "v1", files.as_ref());
         let drive = recs.iter().find(|r| r.start_key.as_deref() == Some("2026-10-01_08-00-00")).unwrap();
-        assert_eq!(Value::Object(tag(&idx, "v1", files.as_ref(), drive, None, &places, None)), json!({ "place": null, "from": "Home", "to": "Work", "placeSource": "video" }));
+        assert_eq!(Value::Object(tag(&mut page(), drive, None, &places, None)), json!({ "place": null, "from": "Home", "to": "Work", "placeSource": "video" }));
         let parked = recs.iter().find(|r| r.start_key.as_deref() == Some("2026-10-01_12-00-00")).unwrap();
         // parked all through: where the car was last seen (Work, 08:01's last position is within reach)
-        let t = tag(&idx, "v1", files.as_ref(), parked, None, &places, None);
+        let t = tag(&mut page(), parked, None, &places, None);
         assert_eq!(Value::Object(t), json!({ "place": "Work", "placeSource": "video" }));
         // an event at its event.json position
         let mut ev = drive.clone();
         ev.event_id = Some("2026-10-01_08-00-00".into());
-        assert_eq!(Value::Object(tag(&idx, "v1", files.as_ref(), &ev, Some((41.88, -87.63)), &places, None)), json!({ "place": "Home", "placeSource": "event" }));
+        assert_eq!(Value::Object(tag(&mut page(), &ev, Some((41.88, -87.63)), &places, None)), json!({ "place": "Home", "placeSource": "event" }));
         // nowhere saved
-        assert_eq!(Value::Object(tag(&idx, "v1", files.as_ref(), drive, None, &[], None)), json!({ "place": null }));
+        assert_eq!(Value::Object(tag(&mut page(), drive, None, &[], None)), json!({ "place": null }));
+    }
+
+    #[test]
+    fn a_page_of_recordings_answers_as_one_by_one_and_walks_the_scan_only_when_needed() {
+        let car = Car::new("recplace-page");
+        let clip = |stamp: &str| car.root.join(format!("TeslaCam/RecentClips/{stamp}-front.mp4"));
+        testkit::drive(&clip("2026-10-01_08-00-00"), &[10.0, 10.0], 41.88, -87.63);
+        testkit::drive(&clip("2026-10-02_09-00-00"), &[10.0, 10.0], 41.95, -87.70);
+        // parked before any drive, after each of the two, and more than three days later
+        for stamp in ["2026-09-30_12-00-00", "2026-10-01_12-00-00", "2026-10-01_18-00-00", "2026-10-02_12-00-00", "2026-10-09_12-00-00"] {
+            testkit::clip(&clip(stamp), 4, &vec![None; 8], 4);
+        }
+        car.scan();
+        let idx = SpeedIndex::new(car.data.join("speeds"), car.ctx.clone(), Arc::new(Pace::fixed(|| false)), 0, Limiter::new(|| 1));
+        idx.kick();
+        idx.settled();
+        let places = vec![json!({ "id": "h", "name": "Home", "lat": 41.88, "lon": -87.63 }), json!({ "id": "w", "name": "Work", "lat": 41.95, "lon": -87.70 })];
+        let recs = car.ctx.recs.lock().unwrap().get("v1").cloned().unwrap();
+        let files = car.ctx.files.lock().unwrap().get("v1").cloned();
+        let of = |stamp: &str| recs.iter().find(|r| r.start_key.as_deref() == Some(stamp)).unwrap();
+        let mut page = Page::new(&idx, "v1", files.as_ref());
+        for stamp in ["2026-10-01_08-00-00", "2026-10-02_09-00-00"] {
+            tag(&mut page, of(stamp), None, &places, None);
+        }
+        assert!(page.fronts.is_none(), "every recording has its own GPS: the scan is not walked");
+        let mut seen = Vec::new();
+        for rec in recs.iter() {
+            let shared = tag(&mut page, rec, None, &places, None);
+            assert_eq!(shared, tag(&mut Page::new(&idx, "v1", files.as_ref()), rec, None, &places, None), "{:?}", rec.start_key);
+            seen.push((rec.start_key.clone().unwrap(), shared["place"].clone()));
+        }
+        assert_eq!(page.fronts.as_ref().map(Vec::len), Some(7));
+        seen.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(seen.into_iter().map(|x| x.1).collect::<Vec<_>>(), [json!(null), json!("Home"), json!("Home"), json!("Home"), json!("Work"), json!("Work"), json!(null)]);
     }
 }

@@ -48,7 +48,11 @@ same place, or open `/original` in a browser.
   date, and one row per hour with footage (a bar of its 60 minutes with the
   Sentry and Saved events, Play, Export). **By recording** instead shows select
   all and each recording as a glass card (play, protect/unprotect,
-  move to the Bin, files with codecs and downloads), and bulk actions.
+  move to the Bin with an Undo, files with codecs and downloads), and bulk
+  actions. `#/footage/<day>?at=<clip>&rec=<recording>` (the Viewer's **Show in
+  Footage**) marks that recording, or the one with that clip; `?all=1` opens
+  the day without a filter. Back
+  from the Viewer returns to the hour or recording that was pressed.
 - **Viewer**: the six cameras as a cockpit. A row of hour buttons
   plays one hour of the day or the whole day (`?hour=15` in the address;
   `&export=1` opens the Export panel on it). Front large in the middle, the
@@ -66,11 +70,12 @@ same place, or open `/original` in a browser.
   move, tap or key (they stay while paused, while the mouse is over them or a
   control has keyboard focus; no animation with reduced motion). The glass
   control bar: previous/next clip, ±5 s, play/pause, a scrubber for the
-  whole recording or day (clip marks and the event marked), speed, HUD
+  whole recording or day (clip marks and the event marked), speed (kept for the next recording), HUD
   (speed, gear, Autopilot, steering, blinkers, brake, pedal, GPS from
   `/api/telemetry`), km/h or mph, full screen. Tap a camera to focus it. A clip
-  the browser can't decode shows "This browser can't play this video" with a
-  download.
+  the browser can't decode shows "This browser can't play this video", what to
+  try, and a download. A moment picked under the cameras plays from three
+  seconds before it, with the cameras in sight.
 - **Encoder**: a radial progress ring with an orbiting light for each clip being
   converted (coloured by device), the live numbers (clips, speed, time left,
   saved, working now, waiting on nodes, problems), pause/resume/cancel, retry
@@ -79,8 +84,9 @@ same place, or open `/original` in a browser.
   profile / constant quality / custom bitrate, replace originals or a separate
   folder with a folder browser, verify, clip groups and their order, network
   mode); automatic conversion; a benchmark.
-- **Nodes**, **Policies**, **Jobs** (a timeline), **Recycle Bin**,
-  **Notifications** (mark read, dismiss; the dock badge counts unread),
+- **Nodes**, **Policies**, **Jobs** (a timeline), **Recycle Bin** (restore
+  one or several), **Notifications** (a button to the page where each is dealt
+  with, mark read, dismiss; the dock badge counts unread),
   **Settings** (vehicles
   SMB/folder, account, interface incl. packs and the background effect,
   updates, security and certificates, system, electricity price).

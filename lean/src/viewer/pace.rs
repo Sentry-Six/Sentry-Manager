@@ -6,7 +6,8 @@
 //! were, and it stops for a moment on a long stall. A step up that does not
 //! read more clips a minute than before is taken back. While someone plays
 //! footage in the Viewer it reads one clip at a time, until a while after
-//! they stop. A conversion or the benchmark pauses it outright (`busy`).
+//! they stop, and while a conversion runs (`busy`): footage that arrives during
+//! a long one is indexed then too (the newest days: speed_index.rs).
 //!
 //! Node measures its event loop's delay; this server has no event loop, so
 //! the same numbers come from a thread that sleeps 20 ms at a time and notes
@@ -223,21 +224,22 @@ impl Pace {
         }
     }
 
-    /// How many clips may be in reading now: 0 while paused.
+    /// How many clips may be in reading now: 0 while paused after a stall.
     pub fn allowed(&self) -> u32 {
         self.allowed_at((self.now)())
     }
 
     pub fn allowed_at(&self, t: f64) -> u32 {
-        if (self.busy)() {
-            return 0;
-        }
+        let busy = (self.busy)();
         if self.fixed {
-            return 1;
+            return if busy { 0 } else { 1 };
         }
         let s = self.st.lock().unwrap();
         if t < s.paused_until {
             return 0;
+        }
+        if busy {
+            return 1;
         }
         if s.viewers > 0 || t < s.viewer_until {
             return 1;
@@ -484,7 +486,15 @@ mod tests {
         assert_eq!(s.pace.allowed_at(s.now()), 1);
         assert!(s.pace.allowed_at(s.now() + 31_000.0) >= 2);
         busy.store(true, Ordering::SeqCst);
-        assert_eq!(s.pace.allowed_at(s.now() + 31_000.0), 0);
+        assert_eq!(s.pace.allowed_at(s.now() + 31_000.0), 1, "one at a time while a conversion runs");
+        // a stall stops it for a moment then too
+        s.run(1, Run { max: 2500.0, ..RUN });
+        assert_eq!(s.pace.allowed(), 0);
+        s.run(5, RUN);
+        assert_eq!(s.pace.allowed(), 1);
+        // (the plain pace reads nothing while busy)
+        assert_eq!(Pace::fixed(|| true).allowed(), 0);
+        assert_eq!(Pace::fixed(|| false).allowed(), 1);
     }
 
     #[test]

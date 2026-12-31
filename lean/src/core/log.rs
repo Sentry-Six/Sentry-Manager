@@ -94,6 +94,8 @@ struct Inner {
     lines: VecDeque<Entry>,
     /// the CAN scope's, apart: neither pushes the other out
     can: VecDeque<Entry>,
+    /// raised whenever `lines` changes (known by its mark: recent_since)
+    changes: u64,
     file_bytes: u64,
 }
 
@@ -115,6 +117,8 @@ pub struct Logger {
     max_bytes: u64,
     inner: Mutex<Inner>,
     listeners: Mutex<Vec<Listener>>,
+    /// of this start: a mark from before a restart never fits
+    run: String,
 }
 
 /// One scope of a logger: `log.scope("audit").warn(...)`.
@@ -223,7 +227,7 @@ impl Logger {
             }
             file_bytes = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
         }
-        let log = Logger { min, keep, silent, file, max_bytes, inner: Mutex::new(Inner { lines: VecDeque::new(), can: VecDeque::new(), file_bytes }), listeners: Mutex::new(Vec::new()) };
+        let log = Logger { min, keep, silent, file, max_bytes, inner: Mutex::new(Inner { lines: VecDeque::new(), can: VecDeque::new(), changes: 0, file_bytes }), listeners: Mutex::new(Vec::new()), run: super::auth::hex(&super::auth::random_bytes(6)) };
         if log.file.is_some() {
             log.load_tail(TAIL, TAIL_MOST);
         }
@@ -277,8 +281,12 @@ impl Logger {
         let line = entry.line();
         {
             let mut inner = self.inner.lock().unwrap();
-            let list = if scope == CAN { &mut inner.can } else { &mut inner.lines };
-            push(list, entry.clone(), self.keep);
+            if scope == CAN {
+                push(&mut inner.can, entry.clone(), self.keep);
+            } else {
+                push(&mut inner.lines, entry.clone(), self.keep);
+                inner.changes += 1;
+            }
             if !self.silent && echo {
                 if level == "error" || level == "warn" {
                     eprintln!("{line}");
@@ -323,6 +331,7 @@ impl Logger {
         let mut inner = self.inner.lock().unwrap();
         inner.lines.clear();
         inner.can.clear();
+        inner.changes += 1;
         let Some(file) = self.file.clone() else { return Ok(None) };
         let older = PathBuf::from(format!("{}.1", file.display()));
         let parts: Vec<Vec<u8>> = [&older, &file].iter().filter_map(|f| std::fs::read(f).ok()).filter(|b| !b.is_empty()).collect();
@@ -384,6 +393,16 @@ impl Logger {
     /// The last lines at or above a level, without the CAN scope's (log.js recent; `limit` as JavaScript's slice(-limit)).
     pub fn recent(&self, limit: f64, min_level: &str) -> Vec<Entry> {
         last_of(&self.inner.lock().unwrap().lines, limit, min_level)
+    }
+
+    /// `recent`, with a mark of what it answers; None instead of the lines when `known` is that
+    /// mark: nothing was logged or cleared since, so a page asking every few seconds is told so
+    /// instead of being sent the same lines again. (The mark is of this level and limit only.)
+    pub fn recent_since(&self, limit: f64, min_level: &str, known: &str) -> (String, Option<Vec<Entry>>) {
+        let inner = self.inner.lock().unwrap();
+        let mark = format!("{}.{}.{min_level}.{limit}", self.run, inner.changes);
+        let lines = (known != mark).then(|| last_of(&inner.lines, limit, min_level));
+        (mark, lines)
     }
 
     /// The CAN scope's last lines at or above a level.
@@ -553,6 +572,28 @@ mod tests {
     }
 
     #[test]
+    fn a_mark_fits_until_a_line_comes_the_log_is_cleared_or_the_server_starts_again() {
+        let log = Logger::with("debug", 10, true, None, 1);
+        log.scope("server").warn("one");
+        let ask = |known: &str| log.recent_since(100.0, "debug", known);
+        let (mark, lines) = ask("");
+        assert_eq!(messages(&lines.unwrap()), ["one"]);
+        log.scope("can").info("received");
+        assert_eq!(ask(&mark), (mark.clone(), None), "a CAN line is not in this list");
+        assert!(log.recent_since(100.0, "warn", &mark).1.is_some() && log.recent_since(5.0, "debug", &mark).1.is_some(), "another list");
+        log.scope("server").info("two");
+        let (next, lines) = ask(&mark);
+        assert_eq!(messages(&lines.unwrap()), ["one", "two"]);
+        assert_eq!(ask(&next).1, None);
+        log.archive().unwrap();
+        assert_eq!(ask(&next).1, Some(vec![]), "cleared: the empty list");
+        // (as many changes as before the restart, and still not the same)
+        let again = Logger::with("debug", 10, true, None, 1);
+        again.scope("server").warn("one");
+        assert!(again.recent_since(100.0, "debug", &mark).1.is_some());
+    }
+
+    #[test]
     fn after_a_restart_the_other_lines_are_found_behind_the_can_lines() {
         let d = tmp("tail");
         let f = d.join("manager.log");
@@ -569,7 +610,7 @@ mod tests {
         assert_eq!(can.len(), 10);
         assert!(can[9].message.starts_with("CAN Bridge: received 5999 "));
         // never further back than the most it may read
-        *log.inner.lock().unwrap() = Inner { lines: VecDeque::new(), can: VecDeque::new(), file_bytes: text.len() as u64 };
+        *log.inner.lock().unwrap() = Inner { lines: VecDeque::new(), can: VecDeque::new(), changes: 0, file_bytes: text.len() as u64 };
         log.load_tail(1024, 8 * 1024);
         assert!(log.recent(100.0, "debug").is_empty());
         assert_eq!(log.recent_can(100.0, "debug").len(), 10);

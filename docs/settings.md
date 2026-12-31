@@ -6,7 +6,7 @@ All optional; put them in `.env` next to `docker-compose.yml`.
 
 | Variable | Default | |
 | --- | --- | --- |
-| `TZ` | `UTC` | Server time zone (logs, policy run times): a name such as `America/Chicago`, in any letter case; an offset (`+05:30`) is not one the server's clock can use, and the log says so |
+| `TZ` | `UTC` | Server time zone (logs, the cleanup time and the hours of automatic conversion; the pages show it beside those hours): a name such as `America/Chicago`, in any letter case; an offset (`+05:30`) is not one the server's clock can use, and the log says so |
 | `UI_USERNAME` / `UI_PASSWORD` | | Create the account on first start instead of with the setup code |
 | `VEHICLE_NAME`, `SMB_SHARE`, `SMB_USERNAME`, `SMB_PASSWORD`, `SMB_DOMAIN`, `SMB_VERSION`, `SMB_ENCRYPT`, `SMB_PORT` | | Create a first SMB vehicle on first start |
 | `FOOTAGE_PATH` | | Create a first folder vehicle instead |

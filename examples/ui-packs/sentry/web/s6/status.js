@@ -35,15 +35,38 @@ export function bellTone(notes = []) {
   const tones = notes.filter((n) => !n.resolvedAt).map(noteTone);
   return tones.includes('bad') ? 'bad' : tones.includes('warn') ? 'warn' : '';
 }
+/** The first scan has not ended: what is there is not known yet (one that failed says so itself). It can
+ *  wait for its turn before it runs, so this does not ask whether it is scanning now. */
+export const firstScan = (v) => !!v && !v.inventory && !v.scanError && !!v.share?.healthy;
+export const FIRST_SCAN = 'Looking through the footage for the first time.';
+export const FIRST_SCAN_MORE = 'This can take a few minutes; it shows up here by itself.';
+/** Why a share cannot be reached or written to, with the server's advice after it, as plain text ('' for none). */
+export const shareTrouble = (share) =>
+  [share?.lastError, share?.hint]
+    .filter(Boolean)
+    .map((s) => (/[.!?]$/.test(String(s).trim()) ? String(s).trim() : String(s).trim() + '.'))
+    .join(' ');
+/** Days until the share is full; null when not known, or when the cleanup rules keep it from filling. */
+export const daysLeft = (vehicle) => (vehicle?.storage?.capped ? null : (vehicle?.storage?.daysLeft ?? null));
 export function attentionItems({
   vehicle,
   notes = [],
   checks = [],
   days = [],
+  removedDays = [],
   now = new Date(),
 } = {}) {
   const out = [],
     vid = vehicle?.id;
+  // (the last scan could read only part of the footage)
+  if (vehicle?.scanPartial && !vehicle.scanError && vehicle.share?.healthy)
+    out.push({
+      kind: 'scan-partial',
+      tone: 'warn',
+      title: "Part of the footage can't be read",
+      text: vehicle.scanPartial,
+      action: { label: 'Open Health', href: '#/health' },
+    });
   const relevant = (c) =>
     ['warn', 'bad', 'fail'].includes(c.status) &&
     (!c.vehicleId || c.vehicleId === vid) &&
@@ -71,7 +94,7 @@ export function attentionItems({
     return (
       `${bytes(s.free)} free (${((100 * s.free) / s.total).toFixed(1)}%).` +
       (Number.isFinite(s.perDay)
-        ? ` Footage grows about ${bytes(s.perDay)} a day${Number.isFinite(s.daysLeft) ? `, so it fills up in about ${fillIn(s.daysLeft)}` : ''}.`
+        ? ` Footage grows about ${bytes(s.perDay)} a day${s.capped ? ', but your cleanup rules keep it from filling up' : Number.isFinite(s.daysLeft) ? `, so it fills up in about ${fillIn(s.daysLeft)}` : ''}.`
         : '')
     );
   };
@@ -130,8 +153,23 @@ export function attentionItems({
         },
       });
   }
-  const first = days.map((d) => d.day).sort()[0];
-  const missing = strip(days, now).filter((c) => c.state === 'none' && first && c.day >= first);
+  // (a clip from before the car set its clock, 1970, is not when the archive began)
+  const first = days.map((d) => d.day).filter((d) => d >= '2018-10-01').sort()[0];
+  // days a cleanup rule may have emptied, or whose footage was deleted here, are not missing
+  const rule = vehicle?.policy?.enabled ? vehicle.policy : null,
+    keep = Number(rule?.keepDays?.Recent) || Infinity,
+    removed = new Set(removedDays),
+    cells = strip(days, now);
+  const missing = Number(rule?.maxGB) > 0
+    ? []
+    : cells.filter(
+        (c, i) =>
+          c.state === 'none' &&
+          first &&
+          c.day >= first &&
+          cells.length - 1 - i < keep &&
+          !removed.has(c.day),
+      );
   if (missing.length)
     out.push({
       kind: 'missing',
@@ -148,6 +186,7 @@ export function overviewStatus({
   notes = [],
   checks = [],
   days = [],
+  removedDays = [],
   now = new Date(),
   conversionPaused = false,
 } = {}) {
@@ -159,7 +198,7 @@ export function overviewStatus({
       sub: '',
       clear: false,
     };
-  const attention = attentionItems({ vehicle, notes, checks, days, now });
+  const attention = attentionItems({ vehicle, notes, checks, days, removedDays, now });
   let tone = attention[0]?.tone || 'ok',
     first = '',
     sub = '';
@@ -172,11 +211,12 @@ export function overviewStatus({
   // the newest day with footage; a clip saved while the car's clock was wrong can name a later one
   const real = days.map((d) => d.day).filter((d) => d <= key(tomorrow)),
     newest = real.sort().at(-1) || inv?.lastDay,
-    incomplete = days.some((d) => ['partial', 'missing'].includes(d.archive?.state));
+    incomplete =
+      !!vehicle.scanPartial || days.some((d) => ['partial', 'missing'].includes(d.archive?.state));
   if (!share?.healthy) {
     first = "Can't reach your footage share.";
     tone = 'bad';
-    sub = share?.lastError || 'The share has not been checked yet.';
+    sub = shareTrouble(share) || 'The share has not been checked yet.';
   } else if (vehicle.scanError) {
     // (the folder answers, but the footage is not there: its drive is not mounted)
     first = "Your footage can't be read.";
@@ -187,6 +227,11 @@ export function overviewStatus({
       ? 'Your footage is readable, but the share is full.'
       : 'Your footage is readable, but the share is read-only.';
     tone = 'warn';
+    // (a full one is said above, with what to do)
+    if (!share.full) sub = shareTrouble(share);
+  } else if (firstScan(vehicle)) {
+    first = FIRST_SCAN;
+    sub = FIRST_SCAN_MORE;
   } else if (!inv?.lastDay) {
     first = 'Your share is ready. No footage has been found yet.';
   } else if (
@@ -202,13 +247,13 @@ export function overviewStatus({
       'The newest is from ' +
       label(newest, now) +
       '.';
+  if (!sub && vehicle.scanPartial) sub = vehicle.scanPartial;
   let second = vehicle.scanError && share?.healthy ? 'Check the drive or folder it is on.' : conversionPaused ? 'Its conversion is paused.' : 'Nothing needs you right now.';
   if (attention.length) {
     if (attention[0].kind === 'space-' + vehicle.id) {
+      const left = daysLeft(vehicle);
       second =
-        vehicle.storage?.daysLeft != null
-          ? `Space runs out in about ${plural(vehicle.storage.daysLeft, 'day')}.`
-          : 'Space is running low.';
+        left != null ? `Space runs out in about ${plural(left, 'day')}.` : 'Space is running low.';
     } else {
       let title = attention[0].title;
       if (vehicleCount === 1 && vehicle.name && title.startsWith(vehicle.name + ': '))
@@ -286,8 +331,15 @@ export function missingDaySummary(days = []) {
   );
 }
 
+/** How many of a vehicle's jobs are under way. */
+export const activeJobs = (jobs, id, pausedOnly = false) =>
+  (jobs || []).filter((j) =>
+    j.vehicleId === id &&
+    ['running', 'waiting', 'paused'].includes(j.status) &&
+    (!pausedOnly || j.status === 'paused' || j.converterState === 'paused'),
+  ).length;
 export function spaceTone(vehicle, checks = []) {
-  const days = vehicle?.storage?.daysLeft;
+  const days = daysLeft(vehicle);
   if (days != null && days < 14) return 'bad';
   if (
     (days != null && days <= 60) ||

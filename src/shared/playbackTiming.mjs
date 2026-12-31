@@ -6,6 +6,31 @@ export function createInitialSegmentDurations(count, profileId) {
   return new Array(Math.max(0, Number(count) || 0)).fill(fallback);
 }
 
+// Lengths the server knows (options.ask: paths -> as many seconds or nulls, or
+// null when it cannot say) go into the cache first, so resolveSegmentDurations
+// probes only the clips it had no answer for.
+export async function primeSegmentDurations(groups, options = {}) {
+  const { ask, getPath, getCacheKey, cache, signal } = options;
+  const batch = Math.max(1, Number(options.batch) || 400);
+  const wanted = new Map(); // path -> cache key
+  for (const group of Array.isArray(groups) ? groups : []) {
+    const path = getPath(group);
+    const key = getCacheKey(group);
+    if (path && key && !cache.has(key)) wanted.set(path, key);
+  }
+  const paths = [...wanted.keys()];
+  for (let i = 0; i < paths.length; i += batch) {
+    const some = paths.slice(i, i + batch);
+    const lengths = await ask(some);
+    if (signal?.aborted) throw createAbortError();
+    // no such answer (an older server, a share that is away): probe instead
+    if (!Array.isArray(lengths) || lengths.length !== some.length) return;
+    some.forEach((path, n) => {
+      if (Number.isFinite(lengths[n]) && lengths[n] > 0) cache.set(wanted.get(path), lengths[n]);
+    });
+  }
+}
+
 export async function resolveSegmentDurations(groups, options = {}) {
   const items = Array.isArray(groups) ? groups : [];
   const fallback = getDashcamProfile(options.profileId)

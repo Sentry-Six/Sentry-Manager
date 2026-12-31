@@ -9,7 +9,7 @@
 import { advancedEditorState } from './state.js';
 import { findSeiAtTime } from '../../core/seiExtractor.js';
 import { attachMapStyle, detachMapStyle } from '../mapStyles.js';
-import { createMap, drawRoute, boundsOf, fitTo, htmlMarker, toLngLat } from '../mapGl.js';
+import { loadMapLib, createMap, drawRoute, boundsOf, fitTo, htmlMarker, toLngLat } from '../mapGl.js';
 
 const MPS_TO_MPH = 2.23694;
 const MPS_TO_KMH = 3.6;
@@ -171,7 +171,8 @@ function computeSeiAndTimestamp(currentCumSec) {
 
     const group = depsRef?.getState?.()?.collection?.active?.groups?.[segIdx];
     const segTimestampMs = parseTimestampKeyMs(group?.timestampKey);
-    const absTimestampMs = segTimestampMs ? segTimestampMs + Math.round(localSec * 1000) : null;
+    // (less the seconds the car named this clip late)
+    const absTimestampMs = segTimestampMs ? segTimestampMs - (group.lateS || 0) * 1000 + Math.round(localSec * 1000) : null;
 
     return { sei, absTimestampMs };
 }
@@ -242,10 +243,13 @@ function makeMinimapPreview(contentEl) {
     let map = null;
     let marker = null;
     let resizeObs = null;
+    let disposed = false;
 
     // Defer init to next frame so the tile has its final size.
-    requestAnimationFrame(() => {
+    requestAnimationFrame(async () => {
         try {
+            await loadMapLib();
+            if (disposed) return; // the tile was taken away meanwhile
             // 18 preserves this preview's original zoom ceiling.
             map = createMap(mapDiv, {
                 scrollZoom: false, doubleClickZoom: false, touchZoom: false,
@@ -289,6 +293,7 @@ function makeMinimapPreview(contentEl) {
             }
         },
         dispose() {
+            disposed = true;
             try { if (resizeObs) resizeObs.disconnect(); } catch {}
             try { if (map) detachMapStyle(map); } catch {}
             try { if (map) map.remove(); } catch {}

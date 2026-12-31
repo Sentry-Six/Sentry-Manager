@@ -237,10 +237,10 @@ fn times_in_queries() {
     }
     assert_eq!(search::local_key(utc(2026, 7, 1, 10, 0, 0), "Europe/Berlin"), "2026-07-01_12-00-00");
     let stamps = vec!["2026-07-01_12-00-00".to_string(), "2026-07-01_12-01-00".to_string()];
-    let f = search::footage_at(Some(&stamps), utc(2026, 7, 1, 10, 1, 30), "Europe/Berlin");
+    let f = search::footage_at(Some(&stamps), utc(2026, 7, 1, 10, 1, 30), "Europe/Berlin", &|_| None);
     assert_eq!(f["clip"], "2026-07-01_12-01-00");
     assert_eq!(f["second"], 30);
-    assert!(search::footage_at(Some(&stamps), utc(2026, 7, 1, 10, 5, 0), "Europe/Berlin").is_null());
+    assert!(search::footage_at(Some(&stamps), utc(2026, 7, 1, 10, 5, 0), "Europe/Berlin", &|_| None).is_null());
 }
 
 fn row(name: &str, mtime: f64) -> Row {

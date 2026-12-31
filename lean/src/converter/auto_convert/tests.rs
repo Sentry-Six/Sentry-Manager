@@ -42,6 +42,12 @@ struct FakeService {
     live: Mutex<Option<Vec<Value>>>,
     /// how many resumes fail first (the job's file could not be written)
     failing_resumes: Mutex<usize>,
+    /// how often a job was asked for with its clips
+    gets: Mutex<usize>,
+    /// how many of those fail first
+    failing_gets: Mutex<usize>,
+    /// the errors the next reads without the clips fail with, the last first
+    failing_heads: Mutex<Vec<&'static str>>,
 }
 
 impl AutoService for FakeService {
@@ -61,7 +67,25 @@ impl AutoService for FakeService {
         Ok(id)
     }
     fn get(&self, id: &str) -> SResult<Value> {
+        *self.gets.lock().unwrap() += 1;
+        {
+            let mut left = self.failing_gets.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err(Fail::code("MANIFEST_READ_FAILED"));
+            }
+        }
         Ok(self.jobs.lock().unwrap().get(id).cloned().unwrap_or(Value::Null))
+    }
+    fn head(&self, id: &str) -> SResult<Value> {
+        if let Some(code) = self.failing_heads.lock().unwrap().pop() {
+            return Err(Fail::code(code));
+        }
+        let mut job = self.jobs.lock().unwrap().get(id).cloned().unwrap_or(Value::Null);
+        if let Some(m) = job.as_object_mut() {
+            m.shift_remove("items");
+        }
+        Ok(job)
     }
     fn list(&self) -> SResult<Vec<Value>> {
         Ok(self.jobs.lock().unwrap().values().cloned().collect())
@@ -190,6 +214,18 @@ fn manifest_automatic_sweep_stops_at_one_batch_on_a_779239_item_source() {
     let auto=Auto::new(opts(Arc::new(FakeService::default()),scanner,d.path()));
     assert_eq!(auto.sweep(&tested_config(), false).unwrap().0,40_000);
     assert_eq!(visited.load(Ordering::SeqCst),40_000);
+
+    // A legacy separate-folder index still needs the copy check beyond this batch.
+    let mut c = tested_config();
+    c["outputMode"] = json!("separate");
+    c["destinationRoot"] = json!(d.path().join("out"));
+    let key = setup_key(&c);
+    let file = d.path().join(format!("index-{key}.json"));
+    std::fs::write(&file, json!({"v": INDEX_VERSION, "refusals": REFUSALS, "files": {}}).to_string()).unwrap();
+    assert_eq!(auto.sweep(&c, false).unwrap().0, 40_000);
+    assert!(auto.lock().indexes[&key].copies_due);
+    let stored: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert!(stored.get("copies").is_none());
 }
 
 #[test]
@@ -365,6 +401,189 @@ fn given_up_clips_wait_for_a_converter_change_and_converted_ones_stay_skipped() 
     let (later, _) = give_up_setup(d.path(), json!({ "id": "a2", "state": "encoding", "config": c, "items": [] }));
     assert!(!later.is_known(&c, &clip("RecentClips/big.mp4", 100)));
     assert!(later.is_known(&c, &clip("RecentClips/h265.mp4", 100)));
+}
+
+#[test]
+fn a_jobs_clips_are_read_once_at_its_end_not_at_every_tick() {
+    let d = tempdir().unwrap();
+    let c = give_up_config(d.path());
+    let (auto, s) = give_up_setup(d.path(), json!({ "id": "a1", "state": "encoding", "config": c, "items": [] }));
+    auto.tick();
+    s.set("a1", |j| {
+        j["state"] = json!("paused");
+        j["recovery"] = json!({ "action": "manual-intervention" });
+    });
+    auto.tick();
+    assert_eq!(*s.gets.lock().unwrap(), 0);
+    s.set("a1", |j| {
+        j["state"] = json!("completed");
+        j["items"] = json!([{ "state": "skipped", "resultCode": "already-converted", "relativePath": "RecentClips/a.mp4", "sourceBytes": 100, "mtimeMs": 5 }]);
+    });
+    // its clips cannot be read: it is recorded at a later tick, not forgotten
+    *s.failing_gets.lock().unwrap() = 1;
+    auto.tick();
+    let active = || auto.get_state()["status"]["active"].as_object().unwrap().len();
+    assert_eq!(active(), 1);
+    assert!(!auto.is_known(&c, &clip("RecentClips/a.mp4", 100)));
+    auto.tick();
+    assert_eq!(active(), 0);
+    assert!(auto.is_known(&c, &clip("RecentClips/a.mp4", 100)));
+    auto.tick();
+    assert_eq!(*s.gets.lock().unwrap(), 2);
+}
+
+#[test]
+fn a_job_that_cannot_be_read_now_stays_and_one_that_is_gone_goes() {
+    for (code, stays) in [("MANIFEST_READ_FAILED", 1), ("EIO", 1), ("JOB_NOT_FOUND", 0), ("CORRUPT_MANIFEST", 0)] {
+        let d = tempdir().unwrap();
+        let c = give_up_config(d.path());
+        let (auto, s) = give_up_setup(d.path(), json!({ "id": "a1", "state": "encoding", "config": c, "items": [] }));
+        let active = || auto.get_state()["status"]["active"].as_object().unwrap().len();
+        assert_eq!(active(), 1);
+        s.failing_heads.lock().unwrap().push(code);
+        auto.tick();
+        assert!(s.failing_heads.lock().unwrap().is_empty(), "{code}: it was asked for");
+        assert_eq!(active(), stays, "{code}");
+        // (a job held for the hours whose resume failed: kept for another try)
+        s.failing_heads.lock().unwrap().push(code);
+        assert_eq!(auto.still_paused("a1"), stays == 1, "{code}");
+    }
+}
+
+#[test]
+fn partial_sweep_still_finds_work_and_retries_missing_copies() {
+    use std::fs;
+    let d = tempdir().unwrap();
+    let mut c = give_up_config(d.path());
+    c["outputMode"] = json!("separate");
+    c["destinationRoot"] = json!(d.path().join("out"));
+    let root = d.path().join("src");
+    fs::create_dir_all(root.join("RecentClips")).unwrap();
+    let first = "RecentClips/2026-10-20_07-44-10-front.mp4";
+    let old = "RecentClips/2026-10-20_07-45-10-front.mp4";
+    fs::write(root.join(first), b"new").unwrap();
+    fs::write(root.join(old), b"old").unwrap();
+    let meta = fs::metadata(root.join(old)).unwrap();
+    let key = setup_key(&c);
+    let index = d.path().join(format!("index-{key}.json"));
+    fs::write(&index, json!({"v": INDEX_VERSION, "refusals": REFUSALS,
+        "files": {(old): [meta.len(), crate::converter::jobstore::mtime_ms(&meta)]}}).to_string()).unwrap();
+    let service = Arc::new(FakeService::default());
+    let mut o = opts(service.clone(), real_scanner(), d.path());
+    o.light_checks = true;
+    o.already_converted = Arc::new(|_| Some(true));
+    let dir = root.clone();
+    // The directory was already listed. Lose the second stat just this once.
+    let once = AtomicBool::new(true);
+    o.hold_discovered = Some(Arc::new(move |_, file| {
+        if file["relativePath"] == first && once.swap(false, Ordering::SeqCst) {
+            fs::rename(dir.join(old), dir.join("away")).unwrap();
+        }
+        false
+    }));
+    let auto = Auto::new(o);
+    assert_eq!(auto.sweep(&c, false), Ok((1, 0)), "readable clips still go to a job");
+    assert!(auto.lock().indexes[&key].copies_due, "a partial scan cannot finish the legacy check");
+    assert!(!auto.checked.lock().unwrap().contains_key(&key));
+    let stored: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    assert!(stored.get("copies").is_none());
+    let source = c["sourceRoot"].as_str().unwrap();
+    let id = service.start(&c).unwrap();
+    service.set(&id, |j| j["state"] = json!("completed"));
+    {
+        let mut s = auto.lock();
+        s.settings["configs"] = json!([c]);
+        Auto::start_catch_up(&mut s, source, 1_000);
+        s.status["active"][source] = json!({"jobId":id});
+    }
+    auto.follow_active_jobs(true, false).unwrap();
+    assert!(auto.lock().catch_up_retry.contains_key(source), "finishing readable work still leaves a delayed retry");
+    fs::rename(root.join("away"), root.join(old)).unwrap();
+    assert_eq!(auto.sweep(&c, false), Ok((2, 0)), "also copy the older, already encoded clip");
+    assert!(!auto.lock().indexes[&key].copies_due);
+    assert!(auto.checked.lock().unwrap().contains_key(&key));
+}
+
+#[test]
+fn partial_sweep_still_retries_an_empty_catch_up_without_spinning() {
+    use std::fs;
+    let d = tempdir().unwrap();
+    let c = give_up_config(d.path());
+    let root = c["sourceRoot"].as_str().unwrap();
+    let dir = Path::new(root).join("RecentClips");
+    fs::create_dir_all(dir.join("z")).unwrap();
+    fs::write(dir.join("2026-10-20_07-44-10-front.mp4"), b"held").unwrap();
+    let mut o = opts(Arc::new(FakeService::default()), real_scanner(), d.path());
+    o.light_checks = true;
+    o.now = Arc::new(|| 1_000);
+    o.hold_discovered = Some(Arc::new(move |_, _| {
+        fs::rename(dir.join("z"), dir.join("away")).unwrap();
+        true
+    }));
+    let auto = Auto::new(o);
+    {
+        let mut s = auto.lock();
+        s.settings["enabled"] = json!(true);
+        s.settings["configs"] = json!([c]);
+        s.status["round"] = json!([root]);
+        Auto::start_catch_up(&mut s, root, 1_000);
+    }
+    auto.sweep_round(None);
+    assert!(Auto::in_catch_up(&auto.lock(), root));
+    assert!(!auto.checked.lock().unwrap().contains_key(&setup_key(&c)));
+    auto.retry_stranded(1_001);
+    assert_eq!(auto.lock().status["round"], json!([]));
+    auto.retry_stranded(1_000 + 15 * MIN);
+    assert_eq!(auto.lock().status["round"], json!([root]));
+}
+
+#[test]
+fn unchanged_folders_are_taken_from_the_index_and_every_sixth_check_looks_at_every_file() {
+    let d = tempdir().unwrap();
+    let c = give_up_config(d.path());
+    let root = d.path().join("src/RecentClips");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = |n: usize| root.join(format!("2026-10-20_07-44-1{n}-front.mp4"));
+    let mut o = opts(Arc::new(FakeService::default()), real_scanner(), d.path());
+    o.light_checks = true;
+    // (every clip is older than two hours)
+    o.now = Arc::new(|| 4_000_000_000_000);
+    let auto = Auto::new(o);
+    let check = || auto.sweep(&c, false).map(|(new, _)| new);
+    let converted = |n: usize| {
+        let m = std::fs::metadata(file(n)).unwrap();
+        let rel = format!("RecentClips/{}", file(n).file_name().unwrap().to_string_lossy());
+        Auto::remember(auto.lock().indexes.get_mut(&setup_key(&c)).unwrap(), &rel, json!(m.len()), crate::converter::jobstore::normalize::num(crate::converter::jobstore::mtime_ms(&m)));
+    };
+    for n in 0..3 {
+        std::fs::write(file(n), b"x").unwrap();
+    }
+    assert_eq!(check(), Ok(3), "the first looks at every file");
+    (0..3).for_each(converted);
+    assert_eq!(check(), Ok(0));
+    std::fs::write(file(3), b"x").unwrap();
+    assert_eq!(check(), Ok(1), "a clip that came");
+    assert_eq!(check(), Ok(1), "and is still to be converted");
+    converted(3);
+    assert_eq!(check(), Ok(0));
+    // rewritten in place: its folder's time stays
+    std::fs::write(file(0), b"longer").unwrap();
+    assert_eq!(check(), Ok(0), "the fifth light check");
+    assert_eq!(check(), Ok(1), "every sixth looks at every file");
+    assert_eq!(check(), Ok(1), "found again until it is converted");
+    // the owner asks: every file is looked at
+    converted(0);
+    assert_eq!(check(), Ok(0));
+    std::fs::write(file(1), b"longer").unwrap();
+    assert_eq!(check(), Ok(0));
+    auto.start_again(&c);
+    assert_eq!(check(), Ok(1));
+    // a check that fails leaves nothing to go by
+    let kept = || auto.checked.lock().unwrap().contains_key(&setup_key(&c));
+    assert!(kept());
+    std::fs::rename(d.path().join("src"), d.path().join("away")).unwrap();
+    assert!(check().is_err());
+    assert!(!kept());
 }
 
 #[test]

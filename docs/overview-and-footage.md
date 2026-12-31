@@ -79,7 +79,8 @@ header). For the whole day:
 
 - **Play day** opens the Viewer on that day.
 - **Delete this day** and **Delete through this date** (that day and every
-  older one) move its recordings to the Recycle Bin. You see how many and
+  older one) move its recordings to the Recycle Bin. The space comes free when
+  the Recycle Bin is emptied. You see how many and
   how big first; protected recordings stay, and nothing is deleted for good
   until you empty the Recycle Bin, or until a cleanup policy that empties it
   after some days does. A drive that runs past midnight is listed under the
@@ -96,7 +97,19 @@ Open a day to see its recordings: play one, show its files, protect it, or
 move it to the Recycle Bin. A day stays open until you close it, and picking
 a date in the filter opens that day. The checkbox on a day selects its
 recordings, except one that runs on into the next day (you are told): select
-that one itself to take all of it.
+that one itself to take all of it. After you move recordings to the Recycle
+Bin, **Undo** in the message puts them back (for 10 seconds; later, use the
+Recycle Bin page).
+
+Back from the Viewer returns to the hour or recording you pressed, in
+Horizon, Flux, Aurora and Daylight, with the filters as they were. In Horizon and Flux:
+
+- The list of days has a date field: pick a date to open that day, or the
+  closest earlier one with footage.
+- The search finds times and dates as they are shown (3:07 PM, Dec 20),
+  places, events and cameras.
+- When the open day is moved to the Recycle Bin, the next older day opens
+  (Aurora too).
 
 When a drive the footage was on is not mounted, the page says so, and **This
 drive is gone for good** (in every interface) stops the list waiting for it.
@@ -119,9 +132,13 @@ rest, so a clip the Encoder skipped or could not convert is easy to find.
 - **Moments**: the day's hard braking (at least 0.4 g of slowing in a
   second), swerves and sharp turns (at least 0.4 g sideways) and the three
   fastest stretches, strongest first. Picking one plays it from three
-  seconds before. They come from the speed index, which reads a few KB of
-  each front-camera clip in the background (speed, position and the car's
-  measured acceleration); footage it has not read yet says so.
+  seconds before. In Horizon, Flux, Aurora and Daylight the cameras scroll
+  into view if they were off the screen, and with one recording open a moment
+  outside it opens the day there. They come from the speed index, which reads
+  a few KB of each front-camera clip in the background (speed, position and
+  the car's measured acceleration); footage it has not read yet says so. While
+  a conversion runs it reads one clip at a time, and only the newest seven days
+  with footage of each vehicle; the older days follow when the conversion ends.
 - **The day in numbers**, above the moments: how far the car drove (from
   its speed each second), how long it was moving and its top speed.
 - **Star this moment**: marks where the video is, with a note if you like
@@ -129,14 +146,28 @@ rest, so a clip the Encoder skipped or could not convert is easy to find.
   drive and the Sentry or Saved event, when the clip is in each), so
   policies and *Delete through this date* leave it alone. The vehicle's
   starred moments from every day are listed under the moments, in every
-  interface; picking one opens it, and × removes the star. An admin
+  interface; picking one opens it, and × removes the star, with **Undo** for
+  ten seconds. An admin
   removing the last star of a recording unprotects it, unless it was
   protected by hand; a watch-only account's × leaves it protected.
 - **Pop out** (picture in picture): the main camera keeps playing in its own
-  small window while you use other pages or apps.
+  small window while you use other tabs or apps, also into the next clip.
+  Another page of Sentry Manager closes it. In Daylight, when a recording ends
+  while the page is hidden, the next one opens and waits for you.
 - **Pick up where you left off**: the Viewer remembers, in this browser,
   where you were in each car's footage for 14 days and offers to go back
   there when you open it (Daylight: the *Continue* card goes to that second).
+  Opening a day again offers it too (not in Daylight), when you were last in
+  that day.
+- **Previous day / Next day** (Horizon and Flux): the days with footage before
+  and after the one open. With an event open, *Previous event* and *Next
+  event* lead to the other events of that day.
+- **Show in Footage** (Horizon, Flux and Aurora): the day of the recording you
+  are watching, with that recording marked, to protect or delete it.
+- **One camera** (Horizon): only the large camera is loaded and played, about a
+  sixth of the data. Pick another camera with the buttons under the timeline.
+- **An event opened by itself** in Daylight starts a few seconds before it
+  happened.
 - **Zoom a still**: while paused, scroll (mouse) or pinch (touch) over a
   camera to zoom in up to 6×, and drag to look around, to read a number
   plate. Playing or a double-click resets it.
@@ -199,7 +230,8 @@ a time (slower while a conversion runs), boiled down to a few numbers per
 clip and kept under the data folder (`drive-data/`), and read again only
 when its size or time changes. A file changed in the last seconds is left
 to settle first; a read that fails (a copy cut short, not JSON) keeps the
-last good one and the page says so. Until a first read is done the drives
+last good one and the page says so; one the share cut off is tried again
+after a minute, the next time Drives is opened. Until a first read is done the drives
 come from the clips. Manager never writes to the file. In the API the
 response has `source` (`"sentry-usb"` or `"clips"`), `driveData` (`file`,
 `updatedAt`, `readAt`, `routes`, `reading`, `progress`, `error`, or null
@@ -220,7 +252,8 @@ kilometres, remembered in the browser.
 
 Also a page in every interface:
 
-- **Checks**, each with what to do when it fails: the data folder (writable,
+- **Checks**, first whether everything is working or what needs a look, then
+  each check with what to do when it fails: the data folder (writable,
   free space, cache folders, database intact, daily snapshot), each car's
   share (readable, writable, free space), ffmpeg, the GPU encoder (a real
   test encode; not while converting) and HTTPS. They also run by themselves
@@ -246,6 +279,9 @@ Also a page in every interface:
 **A share that drops** (a NAS restarting, a Wi-Fi blip) is retried quietly,
 waiting longer between tries; the *share is offline* alert only comes when it
 is still down after 10 minutes.
+
+**Notifications.** Each open alert has a button to the page where you can deal
+with it, with its vehicle picked.
 
 ## Map
 
@@ -276,7 +312,9 @@ or removes them.
 
 On the Health page: finds clips that will not play (cut off when the car
 lost power or the USB drive was pulled, empty, or not video), per car. Only a
-few bytes of each file are read. Results are kept: a check a restart cuts
+few bytes of each file are read. Press the day of a clip in the list to open
+Footage on that day; the other cameras of that minute may still play. Results
+are kept: a check a restart cuts
 short goes on by itself, and files that have not changed are not read again
 (the speed index, the timeline previews and conversions also go on where they
 were after a restart).

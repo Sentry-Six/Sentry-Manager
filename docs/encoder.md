@@ -175,9 +175,14 @@ the Encoder page for it, and the page opens with them the next time.
   `source-invalid` and the details say why.
 - **Frames stay on the GPU.** On NVIDIA (NVDEC into NVENC) and on AMD and
   Intel through VA-API, a clip is decoded and encoded on the GPU without
-  copying each frame to the computer's memory and back. A GPU or driver that
-  cannot is tried once, then the converter decodes on the GPU and copies the
-  frames as before, then on the CPU.
+  copying each frame to the computer's memory and back. A clip that fails this
+  way is decoded on the GPU with the frames copied as before, then on the CPU.
+  After three clips in a row that needed a slower way, the faster one is left
+  out for an hour, then one clip tries it again. A node does the same.
+- **Pages stay quick.** Conversions run at a lower priority than the pages
+  and the previews someone waits for.
+- **The hours are the server's.** Under the hours of automatic conversion the
+  page shows the server's time zone and its time now; `TZ` in `.env` changes it.
 - **Quick to seek.** Converted clips get a keyframe every 2 seconds (the
   encoders' own default is about one every 7), so jumping around a
   converted clip in the Viewer is about as quick as in the car's own files,

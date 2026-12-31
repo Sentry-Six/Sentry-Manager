@@ -12,7 +12,7 @@ import { initKeybindActions, initKeybindSettings, initGlobalKeybindListener } fr
 import { initSteeringWheel, smoothSteeringTo, stopSteeringAnimation, resetSteeringWheel } from './scripts/ui/steeringWheel.js';
 import { formatTimeHMS, updateTimeDisplayNew, updateRecordingTime } from './scripts/ui/timeDisplay.js';
 import { 
-    exportState, initExportModule, setExportMarker, updateExportMarkers, recomputeMarkerPctsFromWallClock,
+    exportState, initExportModule, setExportMarker, updateExportMarkers, placeExportMarks,
     updateExportButtonState, openExportModal, closeExportModal, reopenExportModal,
     updateExportRangeDisplay, updateExportSizeEstimate, checkFFmpegAvailability,
     startExport, cancelExport, confirmCancelExport, clearExportMarkers, renderSharedClipsList
@@ -33,8 +33,8 @@ import { initAdvancedEditor, openAdvancedEditor } from './scripts/ui/advancedEdi
 import { initEventMarkers, updateEventTimelineMarker, updateEventCameraHighlight } from './scripts/ui/eventMarkers.js';
 import { initSkipSeconds, skipSeconds } from './scripts/features/skipSeconds.js';
 import { initMapVisualization, updateMapVisibility, updateMapMarker, clearMapMarker, getMapOrientation, setMapOrientation } from './scripts/ui/mapVisualization.js';
-import { attachMapStyle, refreshMapStyles } from './scripts/ui/mapStyles.js';
-import { createMap, htmlMarker, drawRoute, boundsOf, fitTo, centreOn, toRasterZoom } from './scripts/ui/mapGl.js';
+import { attachMapStyle, loadMapChoices, refreshMapStyles } from './scripts/ui/mapStyles.js';
+import { loadMapLib, createMap, htmlMarker, drawRoute, boundsOf, fitTo, centreOn, toRasterZoom } from './scripts/ui/mapGl.js';
 import { initDashboardVisibility, updateDashboardVisibility, setDashboardParked, resetDashboardParkedState } from './scripts/ui/dashboardVisibility.js';
 import { hasValidGps, extractSeiFromEntry, findSeiAtTime } from './scripts/core/seiExtractor.js';
 import { createSegmentPreloader, planKey, planSegment, preloadAllowed, preloadNeedsWait, shouldStartPreload, RETIRE_DELAY_MS } from './scripts/core/segmentPreload.js';
@@ -58,6 +58,7 @@ import { segmentAtTime, segmentStarts } from '../shared/dashcamCollections.mjs';
 import { discoverGmcSource } from '../shared/dashcamSourceDiscovery.mjs';
 import {
     createInitialSegmentDurations,
+    primeSegmentDurations,
     resolveSegmentDurations
 } from '../shared/playbackTiming.mjs';
 import { createDirtyValueTracker } from '../shared/telemetryDirtyState.mjs';
@@ -95,7 +96,8 @@ let loadedDay = null;
 const badFiles = new Set();
 const telemetryDirty = createDirtyValueTracker();
 const durationProbeLimiter = createAsyncLimiter(4);
-const durationCache = createBoundedLru(256);
+// (more than a whole day's minutes: read in order, a smaller one never hits)
+const durationCache = createBoundedLru(2000);
 let durationProbeController = null;
 
 function cancelDurationProbes() {
@@ -316,7 +318,7 @@ function resetDashboardAndMap() {
 
 // Show a static map marker from event.json location data (for Sentry/Saved clips)
 function showEventJsonLocation(coll, { recenter = true } = {}) {
-    if (!map || !coll?.groups?.length) return;
+    if (!coll?.groups?.length) return;
     
     // Get eventMeta from any group in the collection
     let eventMeta = null;
@@ -360,10 +362,15 @@ function showEventJsonLocation(coll, { recenter = true } = {}) {
         }
     }
 
-    console.log('Showing event.json location:', lat, lon, eventMeta.street || '', eventMeta.city || '');
-
     // Store event metadata for display
     state.collection.eventMeta = eventMeta;
+
+    if (!map) {
+        needMap(); // (shown again once the map is there)
+        return;
+    }
+
+    console.log('Showing event.json location:', lat, lon, eventMeta.street || '', eventMeta.city || '');
     
     // Clear any existing event location marker before adding new one
     if (eventLocationMarker) {
@@ -421,6 +428,48 @@ let mapPolyline = null;
 let eventLocationMarker = null; // Static marker for Sentry/Saved clip event locations
 let mapPath = [];
 let fsdEventMarkers = []; // Circle markers for FSD disengagements and accel pushes
+let mapJob = null; // the map being made
+let mapUnavailable = false; // this browser cannot make one (no WebGL)
+
+// The map is made when there is something to put on it and its panel is on:
+// MapLibre is a big download and a WebGL map costs memory, for nothing with
+// parked clips, clips without GPS or a map that is switched off.
+function needMap() {
+    if (map || mapJob || mapUnavailable) return;
+    if (!state.ui.mapEnabled || library.capabilities?.map === false) return;
+    const mapEl = $('map');
+    if (!mapEl) return;
+    mapJob = loadMapLib().then(() => {
+        try {
+            // Left drag moves the floating panel, so the map pans with the
+            // right button instead (init); scroll, double-click and pinch zoom.
+            map = createMap(mapEl);
+            // The Sentry Six map uses the saved light or dark style.
+            attachMapStyle(map);
+        } catch (e) {
+            console.error('Map init failed (no WebGL?)', e);
+            map = null;
+            mapUnavailable = true;
+            return;
+        }
+        // what is open now, which may be another clip than the one that asked
+        fillMap();
+        // The car's arrow is drawn when its place changes: draw it again if the
+        // clip shows one already (it may be paused)
+        telemetryDirty.reset();
+        if (Number.isFinite(nativeVideo.lastSeiTimeMs) && !nativeVideo.telemetryRafId) onMasterTimeUpdate();
+    }).catch(err => {
+        console.warn('The map could not be loaded:', err);
+    }).finally(() => {
+        mapJob = null; // (not loaded: the next clip with a place tries again)
+    });
+}
+
+// The event's pin and the route of what is open
+function fillMap() {
+    showEventJsonLocation(state.collection.active);
+    drawMapRoute();
+}
 
 // Extra Data Elements
 const valLat = $('valLat');
@@ -516,17 +565,12 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
     }
     window.applyMapDarkMode = applyMapDarkMode;
 
-    // Init Map
+    // The map's panel; the map itself comes with the first clip that has a
+    // place to show (needMap)
+    loadMapChoices();
     try {
         const mapEl = document.getElementById('map');
         if (mapEl) {
-            // Left drag moves the floating panel, so the map pans with the
-            // right button instead (below); scroll, double-click and pinch zoom.
-            map = createMap(mapEl);
-            // The Sentry Six map, light or dark: see scripts/ui/mapStyles.js
-            // and src/shared/mapProviders.js.
-            attachMapStyle(map);
-
             // Enable right-click drag for panning (to avoid conflict with dashboard left-click drag)
             let mapDragLast = null;
             let isMapDragging = false;
@@ -564,7 +608,7 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
                     const dy = e.clientY - mapDragLast.y;
                     mapDragLast = { x: e.clientX, y: e.clientY };
                     // Screen pixels: MapLibre accounts for the bearing itself
-                    map.panBy([-dx, -dy], { duration: 0 });
+                    map?.panBy([-dx, -dy], { duration: 0 });
                 }
             });
 
@@ -682,7 +726,7 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
                 };
             }
         }
-    } catch(e) { console.error('Map init failed (no WebGL?)', e); map = null; }
+    } catch(e) { console.error('Map panel init failed', e); }
     
     // Re-center map when window is resized or goes fullscreen
     let resizeTimeout;
@@ -725,7 +769,10 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
     if (dayFilter) {
         dayFilter.onchange = async (e) => {
             // (a day picked by hand: the hour the address asked for no longer applies)
-            if (e?.isTrusted) wantDay = null;
+            if (e?.isTrusted) {
+                wantDay = null;
+                wantMoment = null;
+            }
             const selectedDate = dayFilter.value;
             updateDayFilterMarker();
             if (selectedDate && folderStructure?.dateHandles?.has(selectedDate)) {
@@ -742,7 +789,7 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
     }
 
     // Panel layout mode (floating/collapsed or docked/hidden based on layout style)
-    const panelMode = createClipsPanelMode({ map, clipsCollapseBtn });
+    const panelMode = createClipsPanelMode({ getMap: () => map, clipsCollapseBtn });
     panelMode.initClipsPanelMode();
     clipsCollapseBtn.onclick = (e) => { e.preventDefault(); panelMode.toggleCollapsedMode(); clipsCollapseBtn.blur(); };
     
@@ -1444,7 +1491,8 @@ initMapVisualization({
     getMap: () => map,
     getMapVis: () => mapVis,
     getMapPolyline: () => mapPolyline,
-    getState: () => state
+    getState: () => state,
+    fillMap
 });
 
 initDraggablePanels([dashboardVis, mapVis]);
@@ -1652,6 +1700,92 @@ function refreshFsdEventMarkers() {
 }
 
 /**
+ * Draw the open clip's route (nativeVideo.mapPath, a whole drive's if it is one)
+ * with its start, end and event markers, coloured by Autopilot, and fit it.
+ */
+function drawMapRoute() {
+    const mapPath = nativeVideo.mapPath;
+    if (!mapPath?.length) return;
+    if (!map) {
+        needMap(); // (drawn once the map is there)
+        return;
+    }
+    // Remove existing polylines
+    if (mapPolyline) {
+        if (Array.isArray(mapPolyline)) {
+            mapPolyline.forEach(p => p.remove());
+        } else {
+            mapPolyline.remove();
+        }
+    }
+
+    // Colors match SentryUSB Web UI: green=FSD engaged, blue=manual
+    const AUTOPILOT_COLOR = '#22c55e';
+    const MANUAL_COLOR    = '#3b82f6';
+
+    // Build segments with consistent autopilot state
+    const segments = [];
+    let currentSegment = [];
+    let currentAutopilot = mapPath[0].autopilot;
+
+    for (const point of mapPath) {
+        if (point.autopilot !== currentAutopilot && currentSegment.length > 0) {
+            segments.push({ coords: currentSegment, autopilot: currentAutopilot });
+            currentSegment = [currentSegment[currentSegment.length - 1]]; // overlap for continuity
+            currentAutopilot = point.autopilot;
+        }
+        currentSegment.push([point.lat, point.lon]);
+    }
+    if (currentSegment.length > 0) {
+        segments.push({ coords: currentSegment, autopilot: currentAutopilot });
+    }
+
+    // One line layer for the whole route, a colour per segment
+    mapPolyline = drawRoute(map, 'sx-route', segments.map(seg => ({
+        coords: seg.coords,
+        color: seg.autopilot ? AUTOPILOT_COLOR : MANUAL_COLOR
+    })));
+
+    // Draw FSD event markers if enabled (must come before start/end markers
+    // since refreshFsdEventMarkers clears fsdEventMarkers first)
+    refreshFsdEventMarkers();
+
+    // Start (green) and end (red) dot markers: match SentryUSB Web UI
+    const startCoord = [mapPath[0].lat, mapPath[0].lon];
+    const endCoord   = [mapPath[mapPath.length - 1].lat, mapPath[mapPath.length - 1].lon];
+    const dot = (coord, bg) => htmlMarker(map, coord, {
+        html: `<div style="width:10px;height:10px;box-sizing:border-box;border-radius:50%;background:${bg};border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,0.5)"></div>`
+    });
+    const startMarker = dot(startCoord, '#22c55e');
+    const endMarker   = dot(endCoord, '#ef4444');
+    // Push into fsdEventMarkers so they're cleaned up on next drive selection
+    fsdEventMarkers.push(startMarker, endMarker);
+
+    // Re-run event-location snap now that mapPath is populated: the
+    // first call (from ingestSentryEventJson) may have happened before
+    // SEI extraction finished, leaving the pin at Tesla's raw est_lat/lon.
+    if (state.collection.active?.groups?.some(g => g.eventMeta)) {
+        showEventJsonLocation(state.collection.active, { recenter: false });
+    }
+
+    // Fit bounds to all points
+    const bounds = boundsOf(mapPath);
+    window._lastMapBounds = bounds; // cache for recenter
+    map.resize();
+    fitTo(map, bounds, { padding: 20 });
+    // For long drive routes fitBounds can zoom far out; enforce a minimum zoom of 14.
+    if (toRasterZoom(map.getZoom()) < 14) {
+        const mid = mapPath[Math.floor(mapPath.length / 2)];
+        centreOn(map, [mid.lat, mid.lon], 15);
+    }
+
+    // Resize again after layout settles so the map fills its panel
+    setTimeout(() => {
+        if (map) map.resize();
+    }, 1000);
+}
+
+/**
  * Load a virtual collection containing only the clips that belong to a drive.
  * Handles drives spanning multiple days (e.g. past midnight) by loading all
  * calendar dates the drive spans and combining their clip groups.
@@ -1663,11 +1797,18 @@ async function selectDriveCollection(drive) {
     const neededDates = [...new Set(drive.routeTimestampKeys.map(k => k.split('_')[0]).filter(Boolean))];
 
     if (window.electronAPI && folderStructure?.dateHandles) {
+        // another day or folder picked meanwhile: that one is shown, not this drive
+        const structure = folderStructure;
+        let load = dayLoadSeq;
+        const superseded = () => folderStructure !== structure || load !== dayLoadSeq;
         // Load the primary date first (this populates library.clipGroups via mergeIntoLibrary)
         const primaryDate = neededDates[0] ?? drive.date;
         const hasPrimary = library.clipGroups.some(g => g.timestampKey?.startsWith(primaryDate + '_'));
         if (!hasPrimary && folderStructure.dateHandles.has(primaryDate)) {
-            await loadDateContentElectron(primaryDate);
+            const loading = loadDateContentElectron(primaryDate);
+            load = dayLoadSeq; // (the load just started has its own number)
+            await loading;
+            if (superseded()) return;
         }
 
         // For any extra dates (e.g., drive crosses midnight into the next day),
@@ -1677,8 +1818,10 @@ async function selectDriveCollection(drive) {
             const hasDate = library.clipGroups.some(g => g.timestampKey?.startsWith(date + '_'));
             if (!hasDate && folderStructure.dateHandles.has(date)) {
                 const extraFiles = await gatherFilesForDateElectron(date);
+                if (superseded()) return;
                 if (extraFiles.length > 0) {
                     const extraBuilt = await buildTeslaCamIndex(extraFiles, folderStructure?.root?.name);
+                    if (superseded()) return;
                     library.clipGroups = [...library.clipGroups, ...extraBuilt.groups];
                     for (const g of extraBuilt.groups) library.clipGroupById.set(g.id, g);
                 }
@@ -2257,6 +2400,26 @@ const electronSourceAdapter = {
     }
 };
 
+// The adapter with each folder listed once, for one read of a source: finding
+// out what it is asks for its root over and over, a round trip each. (An empty
+// answer may be a read that failed: that one is asked for again.)
+function listedOnce(adapter) {
+    const kept = new Map();
+    return {
+        name: adapter.name,
+        list: node => {
+            let listing = kept.get(node.path);
+            if (!listing) {
+                const forget = () => { if (kept.get(node.path) === listing) kept.delete(node.path); };
+                listing = adapter.list(node);
+                kept.set(node.path, listing);
+                listing.then(entries => { if (!entries.length) forget(); }, forget);
+            }
+            return listing;
+        }
+    };
+}
+
 const browserSourceAdapter = {
     name: node => node?.name || '',
     list: async node => {
@@ -2383,8 +2546,9 @@ async function readFolderElectron(dirPath) {
     
     try {
         const rootNode = { name: folderName, path: dirPath, kind: 'directory' };
-        const rootEntries = await electronSourceAdapter.list(rootNode);
-        const gmcManifest = await discoverGmcSource(rootNode, electronSourceAdapter);
+        const source = listedOnce(electronSourceAdapter);
+        const rootEntries = await source.list(rootNode);
+        const gmcManifest = await discoverGmcSource(rootNode, source);
         // a newer read took over meanwhile: the folder shown is that one's
         if (folderStructure !== structure) return;
 
@@ -2401,42 +2565,41 @@ async function readFolderElectron(dirPath) {
             const pseudoEntry = { name: folderName, path: dirPath, isDirectory: true };
             if (folderNameLower === 'recentclips') {
                 structure.recentClips = pseudoEntry;
-                await scanRecentClipsElectron(dirPath, structure);
+                await scanRecentClipsElectron(dirPath, structure, await source.list(rootNode));
             } else if (folderNameLower === 'sentryclips') {
                 structure.sentryClips = pseudoEntry;
-                await scanEventFolderElectron(dirPath, 'sentry', structure);
+                await scanEventFolderElectron(dirPath, 'sentry', structure, await source.list(rootNode));
             } else if (folderNameLower === 'savedclips') {
                 structure.savedClips = pseudoEntry;
-                await scanEventFolderElectron(dirPath, 'saved', structure);
+                await scanEventFolderElectron(dirPath, 'saved', structure, await source.list(rootNode));
             }
         } else {
             // User selected a parent folder (e.g., TeslaCam, teslausb, or any custom name)
             // Scan for clip subfolders
-            const entries = await window.electronAPI.readDir(dirPath);
+            const entries = await source.list(rootNode);
             
-            let foundClipFolders = false;
+            // (side by side: each fills in its own part of a date's entry)
+            const scans = [];
             for (const entry of entries) {
                 if (!entry.isDirectory) continue;
                 const name = entry.name.toLowerCase();
                 
                 if (name === 'recentclips') {
                     structure.recentClips = entry;
-                    await scanRecentClipsElectron(entry.path, structure);
-                    foundClipFolders = true;
+                    scans.push(scanRecentClipsElectron(entry.path, structure));
                 } else if (name === 'sentryclips') {
                     structure.sentryClips = entry;
-                    await scanEventFolderElectron(entry.path, 'sentry', structure);
-                    foundClipFolders = true;
+                    scans.push(scanEventFolderElectron(entry.path, 'sentry', structure));
                 } else if (name === 'savedclips') {
                     structure.savedClips = entry;
-                    await scanEventFolderElectron(entry.path, 'saved', structure);
-                    foundClipFolders = true;
+                    scans.push(scanEventFolderElectron(entry.path, 'saved', structure));
                 }
             }
+            await Promise.all(scans);
             
             // If no Tesla folder structure found, check for loose video clips directly in the folder
-            if (!foundClipFolders) {
-                await scanLooseClipsElectron(dirPath, structure);
+            if (!scans.length) {
+                await scanLooseClipsElectron(dirPath, structure, entries);
             }
         }
     } catch (err) {
@@ -2481,9 +2644,10 @@ async function readFolderElectron(dirPath) {
     dropOverlay.classList.add('hidden');
     
     if (sortedDates.length > 0) {
-        dayFilter.value = sortedDates[0];
-        updateDayFilterMarker();
-        await loadDateContentElectron(sortedDates[0]);
+        // (the day a link names, else the newest)
+        const first = window.electronAPI.firstDay?.(sortedDates, day => window.sentryViewer.startsWithEvent(day)) || sortedDates[0];
+        const link = new URLSearchParams(location.search);
+        await openFirstDay(link.has('date') || link.has('at') ? [first] : [first, ...sortedDates.filter(d => d !== first).slice(0, 9)], structure);
         if (folderStructure !== structure) return;
     }
     
@@ -2491,10 +2655,23 @@ async function readFolderElectron(dirPath) {
     else notify(t('ui.notifications.foundDatesWithClips', { count: sortedDates.length }), { type: 'success' });
 }
 
-// Scan RecentClips using Electron fs (into the structure of the read it is part of)
-async function scanRecentClipsElectron(dirPath, structure) {
+// Open the first of these days that has camera clips: the newest can hold nothing
+// but an event without any (only its event.json or event.mp4)
+async function openFirstDay(days, structure) {
+    for (const [i, day] of days.entries()) {
+        dayFilter.value = day;
+        updateDayFilterMarker();
+        const found = await loadDateContentElectron(day, { more: i + 1 < days.length });
+        if (found !== false || folderStructure !== structure || dayFilter.value !== day) return;
+    }
+}
+
+// Scan RecentClips using Electron fs (into the structure of the read it is part of;
+// listed: its entries, if they are known already)
+async function scanRecentClipsElectron(dirPath, structure, listed = null) {
     try {
-        const entries = await window.electronAPI.readDir(dirPath);
+        // (only the days: a flat folder can hold every clip of months)
+        const entries = listed || await window.electronAPI.readDir(dirPath, { daysOnly: true });
         
         for (const entry of entries) {
             if (entry.isDirectory) {
@@ -2530,9 +2707,9 @@ async function scanRecentClipsElectron(dirPath, structure) {
 }
 
 // Scan Sentry/Saved clips using Electron fs (into the structure of the read it is part of)
-async function scanEventFolderElectron(dirPath, clipType, structure) {
+async function scanEventFolderElectron(dirPath, clipType, structure, listed = null) {
     try {
-        const entries = await window.electronAPI.readDir(dirPath);
+        const entries = listed || await window.electronAPI.readDir(dirPath);
         
         for (const entry of entries) {
             if (!entry.isDirectory) continue;
@@ -2596,9 +2773,9 @@ function registerLooseDate(date, dirPath, subfolders, structure) {
 // Scan for loose video clips in a folder (no Tesla folder structure)
 // Also recurses into subfolders (1 level) to find event-style folders with Tesla-named clips
 // (into the structure of the read it is part of)
-async function scanLooseClipsElectron(dirPath, structure) {
+async function scanLooseClipsElectron(dirPath, structure, listed = null) {
     try {
-        const entries = await window.electronAPI.readDir(dirPath);
+        const entries = listed || await window.electronAPI.readDir(dirPath);
         let foundTeslaFiles = false;
         const subfolderPaths = []; // Track subfolders that contain Tesla clips
         
@@ -2649,69 +2826,56 @@ async function scanLooseClipsElectron(dirPath, structure) {
  * Gather all Electron file entries for a single date from folderStructure.
  * Returns raw file-like objects without building an index.
  * Used by both loadDateContentElectron and selectDriveCollection (multi-date).
+ * Once another day or folder is picked it lists nothing more and returns what
+ * it has: the callers check that, and drop it.
  */
 async function gatherFilesForDateElectron(date) {
-    if (!folderStructure?.dateHandles?.has(date)) return [];
-    const dateData = folderStructure.dateHandles.get(date);
+    const structure = folderStructure;
+    if (!structure?.dateHandles?.has(date)) return [];
+    const load = dayLoadSeq;
+    const superseded = () => folderStructure !== structure || load !== dayLoadSeq;
+    const dateData = structure.dateHandles.get(date);
     const files = [];
 
-    // RecentClips
+    // RecentClips, then the SentryClips and SavedClips events. Four are read at
+    // a time (a browser has six connections to a server, and live updates hold
+    // one), and kept in this order, which the index is built from.
+    const folders = [];
     if (dateData.recent) {
-        try {
-            const entries = await window.electronAPI.readDir(dateData.recent.path);
-            for (const entry of entries) {
-                if (!entry.isFile || !entry.name.endsWith('.mp4')) continue;
-                if (dateData.recent.isFlat && !entry.name.startsWith(date)) continue;
-                files.push({
-                    name: entry.name,
-                    path: entry.path,
-                    webkitRelativePath: `${folderStructure.root.name}/RecentClips/${entry.name}`,
-                    isElectronFile: true,
-                    clockBack: entry.clockBack
-                });
-            }
-        } catch (err) {
-            console.warn('Error loading RecentClips:', err);
+        const flat = dateData.recent.isFlat;
+        folders.push({
+            path: dateData.recent.path,
+            only: flat ? { day: date } : undefined,
+            as: 'RecentClips',
+            keep: name => name.endsWith('.mp4') && (!flat || name.startsWith(date))
+        });
+    }
+    for (const [tag, events] of [['SentryClips', dateData.sentry], ['SavedClips', dateData.saved]]) {
+        for (const [eventId, eventEntry] of events) {
+            folders.push({ path: eventEntry.path, as: `${tag}/${eventId}`, keep: () => true });
         }
     }
-
-    // SentryClips events
-    for (const [eventId, eventEntry] of dateData.sentry.entries()) {
-        try {
-            const entries = await window.electronAPI.readDir(eventEntry.path);
-            for (const entry of entries) {
-                if (!entry.isFile) continue;
-                files.push({
-                    name: entry.name,
-                    path: entry.path,
-                    webkitRelativePath: `${folderStructure.root.name}/SentryClips/${eventId}/${entry.name}`,
-                    isElectronFile: true,
-                    clockBack: entry.clockBack
-                });
-            }
-        } catch (err) {
-            console.warn(`Error loading Sentry event ${eventId}:`, err);
+    const folderLimiter = createAsyncLimiter(4);
+    const listings = await Promise.all(folders.map(folder => folderLimiter
+        .run(() => (superseded() ? [] : window.electronAPI.readDir(folder.path, folder.only)))
+        .catch(err => {
+            console.warn(`Error loading ${folder.as}:`, err);
+            return [];
+        })));
+    if (superseded()) return files;
+    folders.forEach((folder, i) => {
+        for (const entry of listings[i]) {
+            if (!entry.isFile || !folder.keep(entry.name)) continue;
+            files.push({
+                name: entry.name,
+                path: entry.path,
+                webkitRelativePath: `${structure.root.name}/${folder.as}/${entry.name}`,
+                isElectronFile: true,
+                clockBack: entry.clockBack,
+                lateS: entry.lateS
+            });
         }
-    }
-
-    // SavedClips events
-    for (const [eventId, eventEntry] of dateData.saved.entries()) {
-        try {
-            const entries = await window.electronAPI.readDir(eventEntry.path);
-            for (const entry of entries) {
-                if (!entry.isFile) continue;
-                files.push({
-                    name: entry.name,
-                    path: entry.path,
-                    webkitRelativePath: `${folderStructure.root.name}/SavedClips/${eventId}/${entry.name}`,
-                    isElectronFile: true,
-                    clockBack: entry.clockBack
-                });
-            }
-        } catch (err) {
-            console.warn(`Error loading Saved event ${eventId}:`, err);
-        }
-    }
+    });
 
     // Loose clips
     if (dateData.loose) {
@@ -2726,10 +2890,11 @@ async function gatherFilesForDateElectron(date) {
             files.push({
                 name: entry.name,
                 path: entry.path,
-                webkitRelativePath: `${folderStructure.root.name}/${relPathPrefix}${entry.name}`,
+                webkitRelativePath: `${structure.root.name}/${relPathPrefix}${entry.name}`,
                 isElectronFile: true,
                 isLooseClip: true,
-                clockBack: entry.clockBack
+                clockBack: entry.clockBack,
+                lateS: entry.lateS
             });
         };
         try {
@@ -2742,6 +2907,7 @@ async function gatherFilesForDateElectron(date) {
                 }
             }
             for (const subPath of (dateData.loose.subfolders || [])) {
+                if (superseded()) break;
                 try {
                     const subFolderName = subPath.replace(/\\/g, '/').split('/').pop();
                     const subEntries = await window.electronAPI.readDir(subPath);
@@ -2770,8 +2936,9 @@ function readsFailed() {
     return window.electronAPI?.readsFailed?.() || 0;
 }
 
-// Load date content using Electron fs
-async function loadDateContentElectron(date) {
+// Load date content using Electron fs. false: that day has no camera clips
+// (more: another day is tried then, so it is not told)
+async function loadDateContentElectron(date, { more = false } = {}) {
     const mine = ++dayLoadSeq;
     const failedBefore = readsFailed();
     if (!folderStructure?.dateHandles?.has(date)) {
@@ -2799,18 +2966,26 @@ async function loadDateContentElectron(date) {
     const missed = readsFailed() > failedBefore;
     if (files.length === 0) {
         if (missed) notify(t('ui.notifications.someNotRead'), { type: 'warn' });
-        else notify(t('ui.notifications.noClipsFoundForDate', { date: date }), { type: 'info' });
-        return;
+        else if (!more) notify(t('ui.notifications.noClipsFoundForDate', { date: date }), { type: 'info' });
+        return missed ? undefined : false;
     }
 
     // Build index with path information
     const built = await buildTeslaCamIndex(files, folderStructure?.root?.name);
     if (folderStructure !== structure || mine !== dayLoadSeq) return;
     if (!mergeIntoLibrary(built, date)) return;
-    reportIgnoredDashcamFiles(built);
+    // (an event without camera clips: only its event.json or event.mp4)
+    const none = built.groups?.length === 0;
+    if (!none) reportIgnoredDashcamFiles(built);
 
     // Update export button state after collection loads
     setTimeout(updateExportButtonState, 100);
+
+    if (none && !missed) {
+        const what = date === 'Unknown' ? folderStructure?.root?.name || date : formatDateDisplay(date);
+        if (!more) notify(t('ui.notifications.noClipsFoundForDate', { date: what }), { type: 'info' });
+        return false;
+    }
 
     if (missed) notify(t('ui.notifications.someNotRead'), { type: 'warn' });
     else notify(t('ui.notifications.loadedFilesForDate', { count: files.length, date: formatDateDisplay(date) }), { type: 'success' });
@@ -3240,9 +3415,8 @@ function mergeIntoLibrary(built, date) {
 
     drawHours();
     readNight(date).then(() => { if (night.groups.length) drawHours(); });
-    if (!openWanted()) openLatestItem();
-
-    ingestSentryEventJson(built.eventAssetsByKey);
+    const events = ingestSentryEventJson(built.eventAssetsByKey);
+    if (!openWanted() && !openLinkedMoment()) openLatestAtItsEvent(events, built.eventAssetsByKey);
 
     // If SentryUSB drive data is loaded, re-match drives against the new clip set.
     if (library.capabilities?.driveMatching !== false &&
@@ -3254,14 +3428,43 @@ function mergeIntoLibrary(built, date) {
         updateDrivesTabVisibility();
         renderDriveList();
     }
+    // (the Moments list shows its times by the clips loaded: web/electronApiShim.js)
+    window.dispatchEvent(new Event('clipsLoaded'));
     return true;
 }
 
 // The newest item of the day loaded (its drives, or an event)
-function openLatestItem() {
+function latestItem() {
     const dayValues = library.dayCollections ? Array.from(library.dayCollections.values()) : [];
     dayValues.sort((a, b) => (b.sortEpoch ?? 0) - (a.sortEpoch ?? 0));
-    if (dayValues[0]?.key) selectDayCollection(dayValues[0].key);
+    return dayValues[0] || null;
+}
+function openLatestItem() {
+    const latest = latestItem();
+    if (latest?.key) selectDayCollection(latest.key);
+}
+
+// The same, but an event waits a moment for its event.json (events: that reading), so it opens
+// in the clip the event is in. Opened before, its first clip's cameras loaded for nothing.
+const EVENT_WAIT_MS = 1000;
+function openLatestAtItsEvent(events, eventAssetsByKey) {
+    const latest = latestItem();
+    const key = latest?.tag && latest.eventId ? `${latest.tag}/${latest.eventId}` : null;
+    if (!key || !eventAssetsByKey?.get(key)?.jsonFile || eventMetaByKey.has(key)) {
+        openLatestItem();
+        return;
+    }
+    // (what played until now belongs to the day before)
+    pause();
+    const generation = libraryGeneration;
+    const late = new Promise((resolve) => { setTimeout(resolve, EVENT_WAIT_MS); });
+    Promise.race([events, late]).catch(() => {}).then(() => {
+        // (another day was loaded, or an item was picked meanwhile: that one stays)
+        if (generation !== libraryGeneration || state.collection.active || selection.selectedGroupId) return;
+        openLatestItem();
+        // (the Moments list goes by the day of the item open: web/electronApiShim.js)
+        window.dispatchEvent(new Event('clipsLoaded'));
+    });
 }
 
 // Process files for a single date
@@ -3626,6 +3829,7 @@ function selectDayCollection(dayKey, startAt = null, { play: playIt = null, keep
         const go = opened.starting;
         opened.starting = false;
         if (go) setTimeout(() => { if (state.collection.active === opened) playNative(); }, 100);
+        else skipEmptyStart(opened);
     };
     highlightSelectedClip();
     drawHours();
@@ -3666,6 +3870,8 @@ function selectDayCollection(dayKey, startAt = null, { play: playIt = null, keep
         if (i < numSegs) cum += nativeVideo.segmentDurations[i];
     }
     if (otherClips && !(keepMarks && webExport?.isOpen())) webExport?.reset();
+    // the timeline's own markers go to their frames in the clips shown now, or away
+    placeExportMarks();
     
     // Configure progress bar as percentage (0-100) for entire day with smooth stepping
     progressBar.min = 0;
@@ -3724,8 +3930,8 @@ function selectDayCollection(dayKey, startAt = null, { play: playIt = null, keep
         if (!dayDragHeld()) updateTimeDisplayNew(Math.floor(currentSec), Math.floor(totalSec));
 
         // Timeline length just changed — re-lock export markers to their frames.
-        // They're anchored to wall-clock (not %), so they survive this rebuild.
-        try { recomputeMarkerPctsFromWallClock(); } catch {}
+        // They're kept as clip + second (not %), so they survive this rebuild.
+        try { placeExportMarks(); } catch {}
 
         // Refresh event timeline marker with accurate durations
         updateEventTimelineMarker();
@@ -3812,6 +4018,19 @@ function selectDayCollection(dayKey, startAt = null, { play: playIt = null, keep
         console.error('Error in selectDayCollection:', err);
         notify(t('ui.notifications.errorSelectingDay', { error: formatError(err) }), { type: 'error' });
     }
+}
+
+// A clip opened paused at its start: past the empty green picture or two some
+// begin with (web/camSync.js), all cameras together
+async function skipEmptyStart(opened) {
+    const segIdx = nativeVideo.currentSegmentIdx;
+    const alive = () => state.collection.active === opened && nativeVideo.currentSegmentIdx === segIdx && !nativeVideo.playing;
+    try {
+        const { readyTogether, skipEmpty } = await import('/web/camSync.js');
+        const videos = [nativeVideo.master, ...scrubVideos()].filter(v => v?.getAttribute('src'));
+        await readyTogether(videos);
+        if (alive()) await skipEmpty(videos, { alive });
+    } catch { /* the clip stays at its start */ }
 }
 
 function updateCameraSelect(group) {
@@ -4008,6 +4227,12 @@ window.sentryViewer = {
         seekNativeDayCollectionBySec((nativeVideo.cumulativeStarts[i] || 0) + Math.max(0, sec));
         return true;
     },
+    // whether the moment the address asks for was opened (or another day was picked by hand);
+    // done: it was opened from outside (web/electronApiShim.js)
+    momentOpened(done = false) {
+        if (done) wantMoment = null;
+        return !wantMoment;
+    },
     // whether the day picked (or that day) is loaded and does not have this clip
     lacks: (clipKey, day = dayFilter?.value) => Boolean(day) && loadedDay === day && dayFilter?.value === day
         && !library.clipGroups.some(g => g.timestampKey === clipKey),
@@ -4026,8 +4251,10 @@ window.sentryViewer = {
     now() {
         const g = state.collection.active?.groups?.[nativeVideo.currentSegmentIdx];
         const m = nativeVideo.master;
-        return g?.timestampKey && m ? { clip: g.timestampKey, second: m.currentTime || 0 } : null;
+        return g?.timestampKey && m ? { clip: g.timestampKey, second: m.currentTime || 0, ...(g.lateS ? { lateS: g.lateS } : {}) } : null;
     },
+    // how many seconds before its name a clip of the day loaded starts (0: its name is right)
+    lateOf: (clipKey) => library.clipGroups.find(g => g.timestampKey === clipKey && g.lateS)?.lateS || 0,
     metric: () => useMetric,
     // for the Viewer conveniences (web/viewerExtras.js): the cameras shown,
     // the main one, and one frame (Tesla records 36 a second) back or forward
@@ -4104,7 +4331,7 @@ import('/web/scrub.js').then((m) => {
         const pick = targets.find(t => t.slot === 'main') || targets.find(t => /front/i.test(t.entry?.file?.path || '')) || targets[0];
         const src = pick?.entry?.file?.path;
         if (!src) return null;
-        const at = m.timeAfter(src, localSec);
+        const at = m.timeAfter(src, localSec, state.collection.active.groups?.[segIdx]?.lateS);
         const [hh, mm, ss] = (at || '').split('-').map(Number);
         const label = at ? `${hh % 12 || 12}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')} ${hh < 12 ? 'AM' : 'PM'}`
             : `${Math.floor(localSec / 60)}:${String(Math.floor(localSec % 60)).padStart(2, '0')}`;
@@ -4812,6 +5039,7 @@ async function exportPanel() {
             files: Object.fromEntries([...g.filesByCamera].map(([cam, entry]) => [cam, entry?.file?.path]).filter(([, p]) => p)),
             len: nativeVideo.segmentDurations?.[i],
             clockBack: g.clockBack,
+            lateS: g.lateS,
             cat: CLIP_KIND[g.tag] || g.tag
         })),
         position: () => ({ index: Math.max(0, nativeVideo.currentSegmentIdx), t: nativeVideo.master?.currentTime || 0 }),
@@ -4837,6 +5065,18 @@ let wantDay = (() => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(day || '') || (!q.has('hour') && q.get('export') !== '1')) return null;
     return { day, hour: q.get('hour'), export: q.get('export') === '1' };
 })();
+// the moment it asks for (at=<clip>~<second>), from 3 seconds before, until it was opened once:
+// a day picked or read again later does not go back to it
+let wantMoment = (() => {
+    const [clip, second] = String(new URLSearchParams(location.search).get('at') || '').split('~');
+    return clip ? { clip, second: Math.max(0, (Number(second) || 0) - 3) } : null;
+})();
+/** Open that moment, when the day just loaded has it (else web/electronApiShim.js tries the next day). */
+function openLinkedMoment() {
+    if (!wantMoment || !window.sentryViewer.seekTo(wantMoment.clip, wantMoment.second)) return false;
+    wantMoment = null;
+    return true;
+}
 const hoursReady = Promise.all([import('/web/dayHours.js'), import('/web/playlist.js')]).then(([hours, { inOrder }]) => {
     dayHours = { ...hours, inOrder };
     hours.addHoursCss();
@@ -5390,13 +5630,31 @@ async function probeSegmentDurations(groups, profileId = library.profileId, sign
         });
     };
 
+    const getCacheKey = group => mediaSourceKey(getProbeEntry(group));
+
+    // Sentry Manager reads the lengths from the clips' headers in one go; a
+    // video element fetches at least 1 MB of each clip for its length, beside
+    // the clips being waited for, so it is left for the rest.
+    if (window.__SENTRY_WEB__ && window.electronAPI?.clipDurations) {
+        await primeSegmentDurations(groups, {
+            ask: paths => window.electronAPI.clipDurations(paths),
+            getPath: group => {
+                const file = getProbeEntry(group)?.file;
+                return file?.isElectronFile ? file.path : null;
+            },
+            getCacheKey,
+            cache: durationCache,
+            signal
+        });
+    }
+
     const durations = await resolveSegmentDurations(groups, {
         profileId,
         concurrency: 4,
         probe,
         signal,
         cache: durationCache,
-        getCacheKey: group => mediaSourceKey(getProbeEntry(group)),
+        getCacheKey,
         runProbe: (task, taskSignal) => durationProbeLimiter.run(task, { signal: taskSignal })
     });
     
@@ -5908,83 +6166,7 @@ async function loadNativeSegment(segIdx) {
             if (effectiveMapPath?.length) {
                 window._lastMapPath = effectiveMapPath; // cache for re-center
             }
-            // Draw route on map with autopilot-aware coloring
-            if (map && effectiveMapPath.length > 0) {
-                const mapPath = effectiveMapPath; // shadow for the block below
-                // Remove existing polylines
-                if (mapPolyline) {
-                    if (Array.isArray(mapPolyline)) {
-                        mapPolyline.forEach(p => p.remove());
-                    } else {
-                        mapPolyline.remove();
-                    }
-                }
-                
-                // Colors match SentryUSB Web UI: green=FSD engaged, blue=manual
-                const AUTOPILOT_COLOR = '#22c55e';
-                const MANUAL_COLOR    = '#3b82f6';
-
-                // Build segments with consistent autopilot state
-                const segments = [];
-                let currentSegment = [];
-                let currentAutopilot = mapPath[0].autopilot;
-
-                for (const point of mapPath) {
-                    if (point.autopilot !== currentAutopilot && currentSegment.length > 0) {
-                        segments.push({ coords: currentSegment, autopilot: currentAutopilot });
-                        currentSegment = [currentSegment[currentSegment.length - 1]]; // overlap for continuity
-                        currentAutopilot = point.autopilot;
-                    }
-                    currentSegment.push([point.lat, point.lon]);
-                }
-                if (currentSegment.length > 0) {
-                    segments.push({ coords: currentSegment, autopilot: currentAutopilot });
-                }
-
-                // One line layer for the whole route, a colour per segment
-                mapPolyline = drawRoute(map, 'sx-route', segments.map(seg => ({
-                    coords: seg.coords,
-                    color: seg.autopilot ? AUTOPILOT_COLOR : MANUAL_COLOR
-                })));
-
-                // Draw FSD event markers if enabled (must come before start/end markers
-                // since refreshFsdEventMarkers clears fsdEventMarkers first)
-                refreshFsdEventMarkers();
-
-                // Start (green) and end (red) dot markers — match SentryUSB Web UI
-                const startCoord = [mapPath[0].lat, mapPath[0].lon];
-                const endCoord   = [mapPath[mapPath.length - 1].lat, mapPath[mapPath.length - 1].lon];
-                const dot = (coord, bg) => htmlMarker(map, coord, {
-                    html: `<div style="width:10px;height:10px;box-sizing:border-box;border-radius:50%;background:${bg};border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,0.5)"></div>`
-                });
-                const startMarker = dot(startCoord, '#22c55e');
-                const endMarker   = dot(endCoord, '#ef4444');
-                // Push into fsdEventMarkers so they're cleaned up on next drive selection
-                fsdEventMarkers.push(startMarker, endMarker);
-
-                // Re-run event-location snap now that mapPath is populated — the
-                // first call (from ingestSentryEventJson) may have happened before
-                // SEI extraction finished, leaving the pin at Tesla's raw est_lat/lon.
-                if (state.collection.active?.groups?.some(g => g.eventMeta)) {
-                    showEventJsonLocation(state.collection.active, { recenter: false });
-                }
-
-                // Fit bounds to all points
-                const bounds = boundsOf(mapPath);
-                window._lastMapBounds = bounds; // cache for recenter
-                map.resize();
-                fitTo(map, bounds, { padding: 20 });
-                // For long drive routes fitBounds can zoom far out; enforce a minimum zoom of 14.
-                if (toRasterZoom(map.getZoom()) < 14) {
-                    const mid = mapPath[Math.floor(mapPath.length / 2)];
-                    centreOn(map, [mid.lat, mid.lon], 15);
-                }
-
-                // Resize again after layout settles so the map fills its panel
-                setTimeout(() => {
-                    if (map) map.resize();
-                }, 1000);
-            }
+            drawMapRoute();
         }).catch(err => {
             if (!isAbortError(err)) console.warn('SEI extraction failed:', err);
         });

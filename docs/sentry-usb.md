@@ -103,6 +103,9 @@ tab is opened (re-reading only when its size or time changed), never writes
 it, and never indexes it as footage. A file older than 24 hours is shown as
 "not heard from since".
 
+A new info file or a new `car-files.tsv` does not make open pages reload their
+lists of footage; only a change of the archive status is announced.
+
 ## What you see
 
 On the **Footage** page of every interface, a line under the heading says what
@@ -235,7 +238,8 @@ or was skipped), not only before conversions:
   arrived in the last 48 hours first, then by the clip's own time, newest
   first), then the older ones (the backlog), newest first by the clip's own
   time. New clips found by a scan while the backlog is being read end that pass
-  after the file in hand, and the next pass starts with them.
+  after the file in hand (at once when that file is waiting for a conversion to
+  end), and the next pass starts with them.
 
 Skipped, and why:
 
@@ -254,8 +258,11 @@ noticed by its size, modification time and inode afterwards, and its hash is
 dropped; the new file is hashed on the next pass.
 
 **Cost.** One file at a time across all cars, read in 1 MiB pieces at most
-64 MiB/s, paused while a conversion or the benchmark runs, at most 300 clips a
-pass (the next pass follows half a minute later while more are waiting). A pass
+64 MiB/s, at most 300 clips a
+pass (the next pass follows half a minute later while more are waiting). While
+a conversion runs, only clips that arrived in the last 48 hours are read, at
+most 24 MiB/s; older ones wait until it is over. Nothing is read while a speed
+test (the benchmark) runs. A pass
 runs after every inventory scan and every 10 minutes. Measured: SHA-256 with
 the reads takes about 1.1 CPU-seconds per GiB (some 900 MiB/s unlimited on one
 core), so at the 64 MiB/s limit it is roughly 8% of one core while it reads;
@@ -263,7 +270,8 @@ reading is from the NAS's own disk (over the container's mount), never over the
 car's Wi-Fi. A day of driving (some tens of GB) takes several minutes. The
 whole archive is read once, the first time: 550 GB (about 35,000 clips) is
 about 2.3 hours of reading at the limit, some 3.3 hours with the half-minute
-pauses between passes, longer while conversions run (it waits for them). After
+pauses between passes, longer while conversions run (the older clips wait for
+them). After
 that only new clips are read.
 
 What was recorded is kept in `<data>/arrival-checksums/<car>.json` and

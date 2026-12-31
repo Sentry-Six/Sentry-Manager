@@ -11,6 +11,8 @@
 //   const r = createReportsSettings(el, { cls: { btn, primary, input }, h24: () => bool });
 //   r.destroy();
 
+import { watchPreview } from './previewRequest.js';
+
 const STYLE = `
 .sentry-rep{display:flex;flex-direction:column;gap:22px;font-size:14px;line-height:1.5;min-width:0}
 .sentry-rep section{display:flex;flex-direction:column;gap:10px;min-width:0}
@@ -54,8 +56,14 @@ const NOT_SET_UP = "Reporting isn't set up in this build.";
 export function createReportsSettings(el, { cls = {}, h24 = null, scope } = {}) {
   const api = async (url, opts = {}) => {
     scope?.check();
-    try { return await request(url, { ...opts, signal: scope?.signal }); }
-    finally { scope?.check(); }
+    const preview = url === '/api/reports/preview'
+      ? watchPreview(() => alive && el.isConnected !== false && !scope?.signal.aborted)
+      : null;
+    try { return await request(url, { ...opts, signal: preview?.signal ?? scope?.signal }); }
+    finally {
+      preview?.finish();
+      scope?.check();
+    }
   };
   if (!document.getElementById('sentry-rep-css')) {
     const style = document.createElement('style');
@@ -72,6 +80,7 @@ export function createReportsSettings(el, { cls = {}, h24 = null, scope } = {}) 
   let st = null;
   let retry = null;
   let pending = null; // { kind, previewId }
+  let sending = null; // the pending report Send was pressed for
   const $ = (s) => el.querySelector(s);
 
   function statusHtml() {
@@ -115,7 +124,9 @@ export function createReportsSettings(el, { cls = {}, h24 = null, scope } = {}) 
     }
   }
 
-  function draw() {
+  /** Draws the page; what is typed in the two forms stays, but for the form of this kind (it was sent). */
+  function draw(sent = '') {
+    const was = $('[data-msg]') && { msg: $('[data-msg]').value, contact: $('[data-contact]').value, attach: $('[data-attach]').checked, note: $('[data-note]').value };
     const off = !st.configured;
     const dis = off ? ' disabled' : '';
     const s = st.settings;
@@ -151,6 +162,13 @@ export function createReportsSettings(el, { cls = {}, h24 = null, scope } = {}) 
       <section aria-labelledby="sr-st"><h3 id="sr-st">Status</h3><div data-status>${statusHtml()}</div></section>
       <p data-say role="status"></p>
     </div>`;
+    if (was && sent !== 'feedback') {
+      $('[data-msg]').value = was.msg;
+      $('[data-msgcount]').textContent = `${was.msg.length} / 5000`;
+      $('[data-contact]').value = was.contact;
+      $('[data-attach]').checked = was.attach;
+    }
+    if (was && sent !== 'support') $('[data-note]').value = was.note;
   }
   const say = (msg, bad) => { const e = $('[data-say]'); if (e) { e.textContent = msg; e.className = bad ? 'sr-err' : ''; } };
   // a problem with a preview or a send, shown next to its buttons (the line at the
@@ -208,7 +226,7 @@ export function createReportsSettings(el, { cls = {}, h24 = null, scope } = {}) 
     say('');
     $('[data-result]').hidden = true;
     const body = kind === 'feedback'
-      ? { kind, message: $('[data-msg]').value, contact: $('[data-contact]').value, attach: $('[data-attach]').checked }
+      ? { kind, message: $('[data-msg]').value, contact: st.settings.anonymous ? '' : $('[data-contact]').value, attach: $('[data-attach]').checked }
       : { kind, message: $('[data-note]').value };
     if (kind === 'feedback' && !body.message.trim()) { tell('Write a message first.', false); $('[data-msg]').focus(); return; }
     const b = $(`[data-preview="${kind}"]`);
@@ -219,20 +237,28 @@ export function createReportsSettings(el, { cls = {}, h24 = null, scope } = {}) 
       showPreview(`What will be sent${out.payload.anonymous ? ' (anonymous)' : ''}: ${kind === 'support' ? 'diagnostics to support' : 'feedback'}`, out.payload, false);
     } catch (err) {
       tell(err.message);
+    } finally {
+      b.disabled = false;
     }
-    b.disabled = false;
   }
 
   async function send() {
     if (!pending) return;
     const p = pending;
+    sending = p;
     const b = $('[data-send]');
     b.disabled = true;
     const out = await guarded(() => api('/api/reports/send', { method: 'POST', body: JSON.stringify({ previewId: p.previewId }) }), () => { b.disabled = false; }, tell);
-    if (!out || !alive) return;
+    if (out && alive) showSent(out);
+  }
+
+  /** How a send ended. The text sent is cleared; a refused report's stays, and so does one changed meanwhile. */
+  function showSent(out) {
+    const gone = (out.result === 'sent' || out.result === 'retry') && pending && pending === sending;
+    const { kind } = sending || {};
     pending = null;
     st = out.status;
-    draw();
+    draw(gone ? kind : '');
     const r = $('[data-result]');
     r.hidden = false;
     if (out.result === 'sent') {
@@ -294,16 +320,8 @@ export function createReportsSettings(el, { cls = {}, h24 = null, scope } = {}) 
       if (again) {
         const out = await guarded(again.fn, again.onCancel, again.onError);
         if (out && alive) {
-          if (out.status && out.kind) { // a send
-            pending = null;
-            st = out.status;
-            draw();
-            const r = $('[data-result]');
-            r.hidden = false;
-            r.className = out.result === 'sent' ? 'sr-ok' : out.result === 'retry' ? '' : 'sr-err';
-            if (out.result === 'sent') r.innerHTML = `Sent, thank you.${out.ref ? ` Your reference: <span class="sr-ref">${esc(out.ref)}</span> (quote it to support).` : ''}`;
-            else r.textContent = out.result === 'retry' ? `Not sent yet: ${out.message} It waits, sealed, and goes by itself.` : out.message || 'The report was refused.';
-          } else { st = out; draw(); say('Saved.'); }
+          if (out.status && out.kind) showSent(out);
+          else { st = out; draw(); say('Saved.'); }
         }
       }
     } catch (err) {

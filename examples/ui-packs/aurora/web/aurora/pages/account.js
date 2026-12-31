@@ -8,7 +8,7 @@ export default {
   topics: [],
   async mount(ctx) {
     ctx.body.innerHTML = '<div id="ac-page"></div>';
-    const page = createAccountPage(ctx.body.querySelector('#ac-page'));
+    const page = createAccountPage(ctx.body.querySelector('#ac-page'), { passwordHref: '#/settings/account' });
     return { destroy() { page.destroy(); } };
   }
 };

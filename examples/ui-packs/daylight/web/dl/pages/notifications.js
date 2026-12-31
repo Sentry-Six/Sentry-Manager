@@ -3,10 +3,18 @@
 
 import { api, esc, icon, when, emptyState, toast, fail, busy, liveDraw } from '../core.js';
 import { loadNotes, vehicleById, state } from '../state.js';
+import { alertLink } from '/web/alertLinks.js';
 // a server's words with a temperature ("CPU at 92 °C") in the one unit choice (web/units.js)
 import '/web/units.js';
 
 const unitText = (t) => globalThis.SentryUnits.inText(t);
+
+// where an alert is dealt with (web/alertLinks.js), at this interface's addresses
+const ofCar = (route) => (id) => `#/${route}${id ? `?vehicle=${encodeURIComponent(id)}` : ''}`;
+const PLACE = {
+  encoder: ofCar('encoder'), bin: ofCar('bin'), footage: ofCar('footage'), vehicle: (id) => `#/settings/vehicle/${encodeURIComponent(id)}`,
+  server: () => '#/server', health: () => '#/health', updates: () => '#/settings/updates', account: () => '#/account'
+};
 
 const TONE = { critical: ['bad', 'alert'], warning: ['warn', 'alert'], info: ['info', 'info'] };
 
@@ -31,10 +39,12 @@ export async function render(ctx) {
     const item = (n) => {
       const [tone, ic] = TONE[n.level] || TONE.warning;
       const vname = n.vehicleId && state.vehicles.length > 1 ? vehicleById(n.vehicleId)?.name : '';
+      const to = alertLink(n, { admin });
       return `<li class="list-item" data-id="${n.id}"><div class="note note-${n.resolvedAt ? 'info' : tone}" style="flex:1;align-items:flex-start">${icon(n.resolvedAt ? 'checkCircle' : ic)}
         <div class="grow" style="flex:1;min-width:0"><b>${esc(unitText(n.title))}</b>${!n.readAt && !n.resolvedAt ? ' <span class="chip chip-teal">New</span>' : ''}
           ${n.message ? `<p style="margin-top:4px">${esc(unitText(n.message))}</p>` : ''}
-          <p class="muted small" style="margin-top:4px">${esc(vname ? `${vname} · ` : '')}${esc(when(n.createdAt))}${n.resolvedAt ? ` · sorted itself out ${esc(when(n.resolvedAt))}` : ''}</p></div>
+          <p class="muted small" style="margin-top:4px">${esc(vname ? `${vname} · ` : '')}${esc(when(n.createdAt))}${n.resolvedAt ? ` · sorted itself out ${esc(when(n.resolvedAt))}` : ''}</p>
+          ${to && PLACE[to.target] ? `<p style="margin-top:8px"><a class="btn btn-primary btn-sm" data-goto href="${esc(PLACE[to.target](to.vehicleId))}">${esc(to.label)}</a></p>` : ''}</div>
         ${n.resolvedAt || !admin ? '' : `<button class="btn btn-sm" type="button" data-dismiss="${n.id}">Dismiss</button>`}</div></li>`;
     };
     view.innerHTML = `<div class="page">

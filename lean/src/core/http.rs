@@ -274,6 +274,12 @@ pub fn security_headers(h: &mut HeaderMap, pathname: &str) {
     h.insert(HeaderName::from_static("content-security-policy"), csp[which].clone());
 }
 
+/// The largest body of a route that needs no session (sign-in, its code, the first account).
+pub const PUBLIC_BODY_LIMIT: usize = 16 * 1024;
+
+/// The largest body of POST /api/bin/empty: the ids of some 400,000 items.
+pub const BIN_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
 /// Who may call a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -379,7 +385,7 @@ pub struct Route {
     keys: Vec<String>,
     pub access: Access,
     pub handler: Handler,
-    /// the JSON body limit (index.js: 256 KB under /api/converter/, else 1 MB)
+    /// the JSON body limit (index.js: 256 KB under /api/converter/, else 1 MB; 16 KB without a session; BIN_BODY_LIMIT to empty the bin)
     pub body_limit: usize,
 }
 
@@ -419,6 +425,8 @@ pub type WebFn = dyn Fn(WebReq) -> BoxFuture<'static, Res> + Send + Sync;
 pub struct ApiRaw {
     pub ctx: Ctx,
     pub body: Body,
+    /// the session it was allowed for, to ask again later (a stream that stays open)
+    pub check: Option<super::server::SessionCheck>,
 }
 
 pub type ApiRawFn = dyn Fn(ApiRaw) -> BoxFuture<'static, Res> + Send + Sync;
@@ -522,7 +530,14 @@ impl Router {
 
     fn push(&mut self, method: Method, pattern: &str, access: Access, handler: Handler) {
         let (matcher, keys) = compile(pattern);
-        let body_limit = if pattern.starts_with("/api/converter/") { 256 * 1024 } else { 1024 * 1024 };
+        let body_limit = match access {
+            // (a name and a password of 1,024 characters, however they are written)
+            Access::Public => PUBLIC_BODY_LIMIT,
+            Access::SignedIn if pattern.starts_with("/api/converter/") => 256 * 1024,
+            // (it names every item of the bin: about 20 bytes each)
+            Access::SignedIn if pattern == "/api/bin/empty" => BIN_BODY_LIMIT,
+            Access::SignedIn => 1024 * 1024,
+        };
         self.routes.push(Route { method, pattern: pattern.to_string(), matcher, keys, access, handler, body_limit });
     }
 
@@ -652,6 +667,17 @@ mod tests {
         assert!(r.find(&Method::GET, "/api/accounts/%zz").is_none());
         assert!(r.find(&Method::GET, "/api/accounts/a/b").is_none());
         assert!(r.find(&Method::HEAD, "/api/accounts/x").is_none());
+    }
+
+    #[test]
+    fn emptying_the_bin_may_name_every_item_of_a_very_large_one() {
+        let mut r = Router::new();
+        r.post("/api/bin/empty", |_| Ok(Reply::json(json!(1))));
+        r.post("/api/bin/:item/delete", |_| Ok(Reply::json(json!(1))));
+        let limit = |p: &str| r.find(&Method::POST, p).unwrap().0.body_limit;
+        assert_eq!((limit("/api/bin/empty"), limit("/api/bin/x/delete")), (BIN_BODY_LIMIT, 1024 * 1024));
+        let ids = vec!["mvh7aaaa-0badf00d"; 300_000];
+        assert!(json!({ "confirm": true, "vehicle": null, "ids": ids }).to_string().len() < BIN_BODY_LIMIT);
     }
 
     #[test]

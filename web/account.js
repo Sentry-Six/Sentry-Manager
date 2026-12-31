@@ -2,7 +2,11 @@
 // devices signed in to this account, and (for admins) the other accounts
 // with their roles. Plain markup (sentry-acct-*), colours inherited.
 //
-//   const page = createAccountPage(el);
+//   const page = createAccountPage(el, { passwordHref: '#/settings/account' });
+//
+// passwordHref (optional): where this interface changes the password, for a link to it.
+
+import { qrSvg } from './qr.js';
 
 const STYLE = `
 .sentry-acct{display:flex;flex-direction:column;gap:24px;font-size:14px;line-height:1.45}
@@ -23,6 +27,7 @@ const STYLE = `
 .sentry-acct [data-sessions] .sa-scroll{max-height:min(480px,60vh);overflow-y:auto;overscroll-behavior:contain}
 .sentry-acct code{font:600 15px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.06em;padding:4px 8px;border-radius:6px;background:rgba(127,127,127,.16);user-select:all;-webkit-user-select:all;overflow-wrap:anywhere}
 .sentry-acct .sa-codes{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:6px}
+.sentry-acct .sa-qr{display:block;margin:8px 0}
 .sentry-acct .sa-on{color:#3ddc84;font-weight:700}
 .sentry-acct .sa-err{color:#ff7b7b}
 .sentry-acct .sa-tag{font-size:11px;font-weight:700;padding:1px 6px;border-radius:5px;background:rgba(127,127,127,.2)}
@@ -48,7 +53,7 @@ function device(agent) {
   return `${browser}${os ? ` on ${os}` : ''}`;
 }
 
-export function createAccountPage(el, { scope } = {}) {
+export function createAccountPage(el, { scope, passwordHref = '' } = {}) {
   const api = async (url, opts = {}) => {
     scope?.check();
     try { return await request(url, { ...opts, signal: scope?.signal }); }
@@ -61,11 +66,13 @@ export function createAccountPage(el, { scope } = {}) {
     document.head.appendChild(style);
   }
   el.innerHTML = `<div class="sentry-acct">
+    ${passwordHref ? `<section aria-labelledby="sa-p"><h2 id="sa-p">Password</h2><div class="sa-row"><a class="sa-btn" data-password href="${esc(passwordHref)}">Change your password</a></div></section>` : ''}
     <section aria-labelledby="sa-2"><h2 id="sa-2">Two-step sign-in</h2><div data-2fa><p class="sa-muted">Loading…</p></div></section>
     <section aria-labelledby="sa-d"><div class="sa-row"><h2 id="sa-d">Signed-in devices</h2><button type="button" class="sa-btn" data-end-others>Sign out everywhere else</button></div><div data-sessions></div></section>
     <section aria-labelledby="sa-a" data-accounts-box hidden><h2 id="sa-a">Accounts</h2>
       <p class="sa-muted" style="margin:0"><b>Admin</b>: everything. <b>Watch only</b>: footage, the Viewer, maps, exports and starred moments; no deleting, converting or settings.</p>
       <div data-accounts></div>
+      <p class="sa-muted" style="margin:0">Someone else forgot their password or lost the phone? Remove their account, then add it again with the same name, a new password and the same role. Only its Viewer dashboards and which alerts it has read are lost.</p>
       <form class="sa-row" data-add><input name="username" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="New account name" aria-label="New account name" required pattern="[A-Za-z0-9._@-]{1,64}">
         <input name="password" type="password" placeholder="Its password (8+ characters)" aria-label="Its password" minlength="8" required autocomplete="new-password">
         <select name="role" aria-label="Role"><option value="viewer">Watch only</option><option value="admin">Admin</option></select>
@@ -111,8 +118,10 @@ export function createAccountPage(el, { scope } = {}) {
       return;
     }
     if (setup) {
+      // (drawn here: the key never goes to another server)
+      const qr = qrSvg(setup.uri, 'QR code of the setup key');
       box.innerHTML = `<ol style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:8px">
-        <li>In an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password, Bitwarden, Aegis…), add an account with this setup key:<br><code>${esc(setup.secret.replace(/(.{4})/g, '$1 ').trim())}</code><br>
+        <li>In an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password, Bitwarden, Aegis…), add an account${qr ? `: scan this code with the app, or type the setup key below it.<span class="sa-qr">${qr}</span>` : ' with this setup key:<br>'}<code>${esc(setup.secret.replace(/(.{4})/g, '$1 ').trim())}</code><br>
           <span class="sa-muted">On this phone? <a href="${esc(setup.uri)}">Open it in the authenticator app</a>.</span></li>
         <li>Type the 6-digit code it shows:</li></ol>
         <form class="sa-row" data-enable><input name="code" inputmode="numeric" maxlength="6" placeholder="123456" aria-label="Code from the app" required autocomplete="one-time-code"><button type="submit" class="sa-btn">Turn on</button><button type="button" class="sa-btn" data-done>Cancel</button></form>`;

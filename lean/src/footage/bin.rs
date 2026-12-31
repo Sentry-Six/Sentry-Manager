@@ -18,7 +18,7 @@ mod proof_worker;
 mod proof_tests;
 #[cfg(test)]
 mod shfs_tests;
-pub use recovery::reconcile;
+pub use recovery::{check_listed, reconcile, settle};
 mod actions;
 pub use actions::{restore, restore_as, delete_files, delete_forever};
 pub(super) fn delete_for_policy(app:&App, vid:&str,id:&str) -> Res<(u64,DbResult<()>)> {
@@ -30,7 +30,7 @@ use super::safe_fs::{self, safe_join};
 use super::share::errno_name;
 use crate::app::{App, Vehicle};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -149,6 +149,7 @@ pub fn skip_why(skipped: &[Skip]) -> String {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Trashed {
     pub moved: Vec<String>,
+    /// the bin item each of `moved` became: what Undo puts back (two recordings can have one label)
     pub item_ids: Vec<String>,
     pub partial: Vec<Value>,
     pub stopped: Option<String>,
@@ -159,7 +160,7 @@ pub struct Trashed {
 impl Trashed {
     pub fn json(&self) -> Value {
         json!({
-            "moved": self.moved, "itemIds": self.item_ids, "partial": self.partial, "stopped":self.stopped,
+            "moved": self.moved, "itemIds": self.item_ids, "items": self.item_ids, "partial": self.partial, "stopped":self.stopped,
             "skipped": self.skipped.iter().map(|s| {
                 let mut v = json!({ "id": s.id, "reason": s.reason });
                 if let Some(m) = &s.message { v["message"] = json!(m); }
@@ -400,7 +401,12 @@ fn check_event(root: &Path, rec: &super::inventory::Recording, files: &[BinFile]
 }
 
 fn checkpoint(app: &App, item: &BinItem) -> DbResult<()> {
-    app.core.db().update_bin_files(&item.id, &item.files, item.bin_bytes())
+    app.core.db().update_bin_files(&item.id, &item.files, item.bin_bytes())?;
+    // A partial restore or a recovered folder can change the days under the same ID.
+    if let Some(days) = app.footage.bin_days.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&item.vehicle_id) {
+        days.remove(&item.id);
+    }
+    Ok(())
 }
 
 fn locate(root: &Path, f: &BinFile, origin: &str) -> Location {
@@ -857,6 +863,9 @@ pub fn holds_original(app: &App, original: &Path) -> Result<bool, String> {
     Ok(items.iter().any(|i| i.files.iter().any(|f| f.rel == rel)))
 }
 
+/// The reason of an item that is an original the Encoder kept.
+const ENCODER_BACKUP: &str = "encoder-backup";
+
 /// The Encoder's leftover original (BACKUP-<name>, still the file dev:ino) beside its
 /// converted copy <name>: into the Recycle Bin as the original of <name>, so Restore puts
 /// it back as <name> (refused as a conflict while the converted copy is there) and
@@ -929,7 +938,7 @@ pub fn adopt_original(
             bytes: st.len(),
             files: vec![planned],
             trashed_at: super::js::now().trunc(),
-            reason: "encoder-backup".into(),
+            reason: ENCODER_BACKUP.into(),
         };
         let private = PrivateItem::prepare(real_root, &id).map_err(|e| e.to_string())?;
         app.core.db().add_bin_item(&record).map_err(|e| e.to_string())?;
@@ -938,7 +947,9 @@ pub fn adopt_original(
             if record.files[0].location() == Location::Footage {
                 app.core.db().remove_bin_item(&id).map_err(|e| e.to_string())?;
             } else {
-                checkpoint(app, &record).map_err(|e| e.to_string())?;
+                let saved = checkpoint(app, &record);
+                app.core.announce("bin");
+                saved.map_err(|e| e.to_string())?;
             }
             return Err(format!("{why}. Check the Recycle Bin (item {id})."));
         }
@@ -947,7 +958,9 @@ pub fn adopt_original(
         let j = f.journal.as_mut().unwrap();
         j.location = Location::Bin;
         j.intent = Intent::Idle;
-        checkpoint(app, &record).map_err(|e| format!("The original landed in item {id}, but its checkpoint failed: {e}"))?;
+        let saved = checkpoint(app, &record);
+        app.core.announce("bin");
+        saved.map_err(|e| format!("The original landed in item {id}, but its checkpoint failed: {e}"))?;
         proof_worker::enqueue(app, &record);
         log(
             app,
@@ -981,6 +994,8 @@ fn thumbnail_of(app: &App, item: &BinItem) -> Option<(&'static str, PathBuf)> {
     let lower = |f: &BinFile| f.rel.to_lowercase();
     let thumbs = item.files.iter().filter(|f| lower(f) == "thumb.png" || lower(f).ends_with("/thumb.png"));
     let fronts = item.files.iter().filter(|f| lower(f).ends_with("-front.mp4"));
+    // Tesla's picture when it shows nothing (thumbnails.rs): sent only when there is no clip
+    let mut nothing = None;
     for f in thumbs.chain(fronts) {
         if f.pending || !f.bin_rel.starts_with(&format!("{BIN_DIR}/{}/", item.id)) {
             continue;
@@ -993,21 +1008,33 @@ fn thumbnail_of(app: &App, item: &BinItem) -> Option<(&'static str, PathBuf)> {
         if !std::fs::metadata(&abs).is_ok_and(|m| m.is_file() && m.len() > 0) {
             continue;
         }
-        return Some((if lower(f).ends_with("thumb.png") { "image" } else { "clip" }, abs));
+        if !lower(f).ends_with("thumb.png") {
+            return Some(("clip", abs));
+        }
+        if !app.thumbnails.is_empty(&abs) {
+            return Some(("image", abs));
+        }
+        nothing = nothing.or(Some(("image", abs)));
     }
-    None
+    nothing
 }
 
 /// The items, newest first. One whose date cannot be when it was moved here (the server's clock was
 /// wrong then) says so as `dateWrong`, with what a cleanup counts its days from once it met it.
 pub fn list(app: &App, vid: Option<&str>) -> Res<Vec<Value>> {
+    list_with(app, vid, false)
+}
+
+/// `brief`: how many files each has and whether one's name is taken, instead of every path (a full
+/// bin is many thousands of them, and the pages show only that).
+pub fn list_with(app: &App, vid: Option<&str>, brief: bool) -> Res<Vec<Value>> {
     let mut policies = std::collections::HashMap::new();
     let now = super::js::now();
     let items = app.core.db().bin_items(vid)?;
     let mut met: HashMap<&str, Value> = HashMap::new();
     let mut out = Vec::with_capacity(items.len());
     for item in &items {
-        let mut v = item.json();
+        let mut v = if brief { item.brief_json() } else { item.json() };
         if super::policies::wrong_date(item, now) {
             v["dateWrong"] = json!(true);
             if !met.contains_key(item.vehicle_id.as_str()) {
@@ -1017,10 +1044,10 @@ pub fn list(app: &App, vid: Option<&str>) -> Res<Vec<Value>> {
                 v["countedFrom"] = at.clone();
             }
         }
-            if !policies.contains_key(&item.vehicle_id) {
-                policies.insert(item.vehicle_id.clone(), super::policies::get(app, &item.vehicle_id)?);
-            }
-            let policy = &policies[&item.vehicle_id];
+        if !policies.contains_key(&item.vehicle_id) {
+            policies.insert(item.vehicle_id.clone(), super::policies::get(app, &item.vehicle_id)?);
+        }
+        let policy = &policies[&item.vehicle_id];
         v["binDays"] = policy["binDays"].clone();
         v["scheduled"] = policy["enabled"].clone();
         out.push(v);
@@ -1029,7 +1056,7 @@ pub fn list(app: &App, vid: Option<&str>) -> Res<Vec<Value>> {
 }
 
 pub fn bin_bytes(app: &App, vid: &str) -> DbResult<u64> {
-    Ok(app.core.db().bin_items(Some(vid))?.iter().map(|i| i.bytes).sum())
+    Ok(app.core.db().bin_totals(vid)?.1)
 }
 
 fn adoptable(name: &str) -> bool {
@@ -1064,6 +1091,41 @@ fn not_here(vehicle: &str) -> Fail {
     Fail::new(409, format!("This item's files are not in the Recycle Bin of {vehicle}'s current folder (was its folder or share changed?). It stays listed; set the folder back to reach them."))
 }
 
+// An Encoder backup is a second copy. Its recording is still in Footage.
+fn note_deleted(app: &App, item: &BinItem, rels: &[String]) -> DbResult<()> {
+    if item.reason != ENCODER_BACKUP {
+        let now = super::js::now();
+        super::deleted_clips::add(app.core.db(), &item.vehicle_id, rels, now)?;
+        super::deleted_clips::note_days(app.core.db(), &item.vehicle_id, rels, now)?;
+    }
+    Ok(())
+}
+
+/// The days with footage that was deleted here or is in the Recycle Bin, oldest first (the newest
+/// deleted_clips::MAX_DAYS). Each item's file list is read once: every look at the days asks.
+pub fn removed_days(app: &App, vid: &str) -> Res<Vec<String>> {
+    let db = app.core.db();
+    let mut all = super::deleted_clips::days(db, vid, super::js::now())?;
+    let listed = db.bin_ids(vid)?;
+    let mut kept = app.footage.bin_days.lock().unwrap_or_else(|e| e.into_inner());
+    let mine = kept.entry(vid.to_string()).or_default();
+    let ids: HashSet<&str> = listed.iter().map(String::as_str).collect();
+    mine.retain(|id, _| ids.contains(id.as_str()));
+    for id in &listed {
+        if !mine.contains_key(id) {
+            let item = db.bin_item(id)?.filter(|i| i.reason != ENCODER_BACKUP);
+            let days: BTreeSet<String> = item.iter().flat_map(|i| &i.files).filter(|f| !matches!(f.location(), Location::Footage | Location::Both)).filter_map(|f| super::deleted_clips::clip_day(&f.rel)).map(String::from).collect();
+            mine.insert(id.clone(), days);
+        }
+        all.extend(mine[id].iter().cloned());
+    }
+    Ok(super::deleted_clips::newest(all).into_iter().collect())
+}
+
+/// Take an item off the list whose files are for sure not in this vehicle's Recycle Bin. No file is
+/// touched, and nothing is noted as deleted: in the folder or share they were in they stay, and a
+/// vehicle set back to it lists them again (`reconcile`). Refused while any file is here, or when
+/// that cannot be told.
 pub fn take_off_list(app: &App, item_id: &str) -> Res<()> {
     let item = app.core.db().bin_item(item_id)?.ok_or_else(not_in_bin)?;
     with_lock(app, &item.vehicle_id, || {
@@ -1080,7 +1142,7 @@ pub fn take_off_list(app: &App, item_id: &str) -> Res<()> {
     })
 }
 
-/// Empty the bin (of one vehicle, or all): { deleted, failed, bytes }
+/// Delete one item and report the completed file checks.
 pub(super) fn delete_receipt(app: &App, id: &str) -> Res<Value> {
     let out = actions::delete_report(app, id)?;
     let mut receipt = json!({"bytes":out.bytes,"verification":out.verification});
@@ -1105,7 +1167,8 @@ pub fn empty(app: &App, vid: Option<&str>, ids: &[String]) -> Res<Value> {
     // (manager.db failed: what is left stays in the bin, files and list alike)
     let mut stopped = None;
     for item in &items {
-        match actions::delete_checked(app, &item.id) {
+        // Check the current row under the lock for the confirmed vehicle.
+        match with_lock(app, &item.vehicle_id, || actions::delete_locked(app, &item.vehicle_id, &item.id, false)) {
             Ok((out, kept)) => {
                 bytes += out.bytes;
                 verification.metadata += out.verification.metadata;
@@ -1212,8 +1275,11 @@ mod tests {
         std::fs::create_dir_all(&elsewhere).unwrap();
         let ew = std::fs::canonicalize(&elsewhere).unwrap();
         assert!(adopt_original(&c.app, &ew.join("BACKUP-a.mp4"), &ew.join("a.mp4"), 1, 1, &|| true).unwrap_err().contains("no Recycle Bin"));
+        let told = || c.core.topics.lock().unwrap().iter().filter(|t| *t == "bin").count();
+        let before = told();
         let id = adopt_original(&c.app, &backup, &x, st.dev(), st.ino(), &|| true).unwrap();
         assert!(!backup.exists());
+        assert_eq!(told(), before + 1, "the open pages hear of it");
         let item = c.app.core.db().bin_item(&id).unwrap().unwrap();
         assert_eq!(item.reason, "encoder-backup");
         assert_eq!(item.label, "Original of 2026-08-30_20-53-04-front.mp4 (kept by the Encoder)");
@@ -1249,6 +1315,7 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"clip").unwrap();
         // A scan started by the preceding Bin operation can predate this file.
+        c.app.footage.scan_lock("car").restores.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let scanned = c.app.scan_fresh("car", false).unwrap();
         let ids: Vec<String> = scanned.recordings.iter().map(|r| r.id.clone()).collect();
         let moved = trash(&c.app, "car", &ids, "manual").unwrap();
@@ -1305,6 +1372,143 @@ mod tests {
         for key in ["conflicts", "missing", "failed", "remaining"] { assert_eq!(report[key], 0); }
         assert_eq!(report["restored"], 1);
         assert!(!listed(&cut) && car.join(&rel).exists());
+    }
+
+    #[test]
+    fn emptying_the_bin_deletes_only_the_items_the_question_named() {
+        let c = crate::footage::testing::on_core("bin-asked");
+        let who = crate::footage::ctx::Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
+        let empty = |body: Value| match crate::footage::routes::handle(&c.app, &who, "POST", &["bin", "empty"], &HashMap::new(), Some(&body)).unwrap() {
+            Ok(crate::footage::routes::Reply::Json(v)) => Ok(v),
+            Ok(_) => panic!("not JSON"),
+            Err(e) => Err(e.status),
+        };
+        let (one, _) = binned(&c, "2026-01-01_08-00-00");
+        let (two, rel) = binned(&c, "2026-01-01_09-00-00");
+        let listed = |id: &str| c.app.core.db().bin_item(id).unwrap().is_some();
+        // nothing named, or no list at all where one is given: nothing goes
+        let receipt = |n| json!({ "deleted": n, "failed": 0, "bytes": 4 * n, "remaining": 0, "error": null, "verification": {"metadata":n,"sha256":0} });
+        assert_eq!(empty(json!({ "confirm": true, "ids": [] })).unwrap(), receipt(0));
+        assert_eq!(empty(json!({ "confirm": true, "ids": null })), Err(400));
+        assert_eq!(empty(json!({ "confirm": true, "ids": "x" })), Err(400));
+        assert!(listed(&one) && listed(&two));
+        // the second one came after the question
+        assert_eq!(empty(json!({ "confirm": true, "vehicle": "car", "ids": [one, "gone-00000000"] })), Err(409));
+        assert!(listed(&one) && listed(&two), "a stale selection must be confirmed again");
+        assert_eq!(empty(json!({ "confirm": true, "vehicle": "car", "ids": [one] })).unwrap(), receipt(1));
+        assert!(!listed(&one) && listed(&two));
+        assert!(c.dir.join("footage/car").join(format!("{BIN_DIR}/{two}/{rel}.binned")).exists());
+        // the vehicle asked for still counts
+        let van = BinItem { id: "van-00000000".into(), vehicle_id: "van".into(), label: "v".into(), category: "Recent".into(), start_at: None, bytes: 1, files: vec![], trashed_at: 1.0, reason: "manual".into() };
+        c.app.core.db().add_bin_item(&van).unwrap();
+        assert_eq!(empty(json!({ "confirm": true, "vehicle": "car", "ids": ["van-00000000"] })), Err(409));
+        assert!(listed("van-00000000"));
+        c.app.core.db().remove_bin_item("van-00000000").unwrap();
+        // This fork requires an explicit list even for the entire bin.
+        assert_eq!(empty(json!({ "confirm": true })), Err(400));
+        assert!(listed(&two));
+        assert_eq!(empty(json!({ "confirm": true, "ids": [two] })).unwrap(), receipt(1));
+        assert!(!listed(&two));
+    }
+
+    #[test]
+    fn the_brief_list_has_the_count_and_the_taken_names_instead_of_every_path() {
+        let c = crate::footage::testing::on_core("bin-brief");
+        binned(&c, "2026-01-01_08-00-00");
+        let file = |n: u32, conflict: bool| BinFile { rel: format!("TeslaCam/RecentClips/2028-01-01_08-0{n}-00-front.mp4"), bin_rel: format!("{BIN_DIR}/tkn-00000000/b{n}"), size: 1, pending: false, conflict, journal: None };
+        // (moved here before its clip was recorded: the date is wrong, in both lists)
+        let taken = BinItem { id: "tkn-00000000".into(), vehicle_id: "car".into(), label: "t".into(), category: "Recent".into(), start_at: None, bytes: 2, files: vec![file(0, false), file(1, true)], trashed_at: 1.0, reason: "manual".into() };
+        c.app.core.db().add_bin_item(&taken).unwrap();
+        let ask = |q: &[(&str, &str)]| {
+            let who = crate::footage::ctx::Caller { user: None, client: "127.0.0.1".into(), admin_here: false, confirmed: false };
+            let q: HashMap<String, String> = q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            match crate::footage::routes::handle(&c.app, &who, "GET", &["bin"], &q, None).unwrap() {
+                Ok(crate::footage::routes::Reply::Json(v)) => v["items"].as_array().unwrap().clone(),
+                _ => panic!("not JSON"),
+            }
+        };
+        let (full, brief) = (ask(&[]), ask(&[("brief", "1")]));
+        assert_eq!((full.len(), brief.len()), (2, 2));
+        for (f, b) in full.iter().zip(&brief) {
+            let mut want = f.as_object().unwrap().clone();
+            let files = want.remove("files").unwrap().as_array().unwrap().clone();
+            want.insert("fileCount".into(), json!(files.len()));
+            want.insert("conflict".into(), json!(files.iter().any(|x| x["conflict"] == true)));
+            assert_eq!(b.as_object().unwrap(), &want);
+        }
+        let b = brief.iter().find(|b| b["id"] == "tkn-00000000").unwrap();
+        assert_eq!((&b["fileCount"], &b["conflict"], &b["dateWrong"]), (&json!(2), &json!(true), &json!(true)));
+        assert!(brief.iter().any(|b| b["conflict"] == json!(false) && b["fileCount"] == json!(1)));
+    }
+
+    #[test]
+    fn items_restored_together_share_one_full_walk_that_began_after_them() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let c = crate::footage::testing::on_core("bin-together");
+        let items: Vec<(String, String)> = (1..=5).map(|d| binned(&c, &format!("2026-01-0{d}_08-00-00"))).collect();
+        let lock = c.app.footage.scan_lock("car");
+        let walks = || lock.done.load(SeqCst);
+        let told = || c.core.topics.lock().unwrap().iter().filter(|t| *t == "inventory").count();
+        for _ in 0..400 {
+            if !c.app.jobs.busy("codecs:car") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        // a scan is running while all five are restored
+        let running = lock.running.lock().unwrap();
+        let (before, heard) = (walks(), told());
+        for (id, _) in &items {
+            assert_eq!(restore(&c.app, id).unwrap()["restored"], 1);
+        }
+        drop(running);
+        for _ in 0..400 {
+            if told() >= heard + 5 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(told() >= heard + 5, "each restore's scan is over");
+        assert_eq!(walks(), before + 1, "one walk for the five");
+        let st = c.app.state_of("car").unwrap();
+        assert!(items.iter().all(|(_, rel)| st.file_list.contains_key(rel)), "all five are found");
+
+        // one put back after the last walk began: walked again, once
+        lock.restores.fetch_add(1, SeqCst);
+        let before = walks();
+        c.app.scan_fresh("car", false).unwrap();
+        c.app.scan_fresh("car", false).unwrap();
+        assert_eq!(walks(), before + 1);
+        // a light scan after it is no answer: it may have skipped the folder
+        lock.restores.fetch_add(1, SeqCst);
+        let before = walks();
+        c.app.scan_now("car", true).unwrap();
+        c.app.scan_fresh("car", false).unwrap();
+        assert_eq!(walks(), before + 2);
+        // nor is one that failed
+        let before = walks();
+        *lock.failed.lock().unwrap() = Some((c.app.vehicle("car").unwrap().source_key(), Fail::new(503, "not this time")));
+        c.app.scan_fresh("car", false).unwrap();
+        assert_eq!(walks(), before + 1);
+    }
+
+    #[test]
+    fn the_days_of_footage_in_the_bin_or_deleted_here_are_known() {
+        let c = crate::footage::testing::on_core("bin-days");
+        let days = || removed_days(&c.app, "car").unwrap();
+        assert!(days().is_empty());
+        let (one, _) = binned(&c, "2026-01-02_08-00-00");
+        let (two, _) = binned(&c, "2026-01-01_09-00-00");
+        binned(&c, "1970-01-01_00-01-00");
+        assert_eq!(days(), ["2026-01-01", "2026-01-02"], "not the day of a clock that was not set");
+        restore(&c.app, &two).unwrap();
+        assert_eq!(days(), ["2026-01-02"]);
+        delete_forever(&c.app, &one).unwrap();
+        assert_eq!(days(), ["2026-01-02"], "deleted for good, however old the clip was");
+        // an original the Encoder kept: the day's clip is still there
+        let kept = BinItem { id: "enc-00000000".into(), vehicle_id: "car".into(), label: "o".into(), category: "Recent".into(), start_at: None, bytes: 1, files: vec![BinFile { rel: "TeslaCam/RecentClips/2026-01-05_08-00-00-front.mp4".into(), bin_rel: format!("{BIN_DIR}/enc-00000000/b"), size: 1, pending: false, conflict: false, journal: None }], trashed_at: 1.0, reason: ENCODER_BACKUP.into() };
+        c.app.core.db().add_bin_item(&kept).unwrap();
+        assert_eq!(days(), ["2026-01-02"]);
     }
 
     #[test]

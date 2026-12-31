@@ -78,6 +78,11 @@ pub trait UiCtx: Send + Sync + 'static {
     fn resolve_footage(&self, p: &str) -> Option<(PathBuf, VehicleRef)>;
     /// The speed (m/s) of each second of a clip, from the speed index.
     fn speeds_for(&self, real: &Path) -> Option<Vec<Option<f64>>>;
+    /// How many whole seconds before its name a clip of this vehicle starts (0: at its name), by
+    /// any of its files as a real path: the car names some clips up to a minute late.
+    fn late_starts(&self, _vehicle_id: &str) -> Box<dyn Fn(&Path) -> u32> {
+        Box::new(|_: &Path| 0)
+    }
     /// Whether the Viewer shows car data at all (index.js viewerCarData: CAN area); an error
     /// when it cannot be read.
     fn viewer_car_data(&self) -> Result<Value, String>;

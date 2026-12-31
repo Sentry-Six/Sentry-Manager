@@ -16,7 +16,7 @@ export default {
       const typing = [...el.querySelectorAll('#n-pair input')].some((i) => i.value) || (el.contains(document.activeElement) && document.activeElement.matches('input, select'));
       if (!force && typing) { later(4000); return; }
       // text highlighted on the page: the timed redraw waits for it to go
-      if (!force && selecting(el)) { liveDraw(el, () => draw(false), 'hz:nodes'); return; }
+      if (!force && selecting(el)) { liveDraw(el, () => draw(false).catch(() => later(4000)), 'hz:nodes'); return; }
       const carName = (id) => app.vehicles.find((x) => x.id === id)?.name || id;
       const encs = (e) => [['H.265', e?.h265], ['AV1', e?.av1]].filter(([, x]) => x).map(([k, x]) => `${k} <span class="mono small">${h(x)}</span>`).join(' · ') || '—';
       // a node that lists its GPUs and CPU: each with its encoders
@@ -86,9 +86,10 @@ export default {
       wire(nodes, worker);
       later(running ? 2500 : nodes.length ? 6000 : 0);
     }
+    // (a read that failed is tried again)
     function later(ms) {
       clearTimeout(timer);
-      if (ms && on) timer = setTimeout(() => { if (on && alive() && document.visibilityState === 'visible' && !document.querySelector('dialog[open]')) draw(false).catch(() => {}); else later(ms); }, ms);
+      if (ms && on) timer = setTimeout(() => { if (on && alive() && document.visibilityState === 'visible' && !document.querySelector('dialog[open]')) draw(false).catch(() => later(ms)); else later(ms); }, ms);
     }
     const once = (fn) => async (...a) => {
       if (saving) return;

@@ -29,6 +29,21 @@ const MIN_CHECK_GAP_MS: i64 = 60 * 1000;
 const MAX_BODY: usize = 1024 * 1024;
 const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 
+/// How both notices end (the page shows the commands to run on the server: it installs nothing itself).
+const HOW_TO_INSTALL: &str = "Settings → Updates shows what changed and how to install it.";
+
+/// "Build 194", or "A newer version" when the image says no number; its tag only when that is not
+/// the usual one.
+fn version_in_words(build: Option<u64>, tag: Option<&str>) -> String {
+    let tag = tag.filter(|t| !t.is_empty() && *t != "latest").map(|t| format!(" ({t})")).unwrap_or_default();
+    build.map_or_else(|| format!("A newer version{tag}"), |b| format!("Build {b}{tag}"))
+}
+
+/// "December 22, 2026" of an ISO time (None: not one that can be read).
+fn day_in_words(at: &str) -> Option<String> {
+    chrono::NaiveDate::parse_from_str(at.get(..10)?, "%Y-%m-%d").ok().map(|d| d.format("%B %-d, %Y").to_string())
+}
+
 fn arch() -> &'static str {
     match std::env::consts::ARCH {
         "x86_64" => "amd64",
@@ -312,8 +327,12 @@ impl ImageUpdates {
             return;
         }
         let checked = self.state.lock().unwrap()["checkedAt"].as_f64().unwrap_or(0.0) as i64;
-        let since = now_ms() - checked;
-        let first_since_start = checked < self.started_at;
+        let now = now_ms();
+        // (a time still to come, from a clock that was ahead: never checked)
+        let checked = if checked > now { 0 } else { checked };
+        let since = now - checked;
+        // (nor does a start still to come make every check the first one since)
+        let first_since_start = checked < self.started_at && self.started_at <= now;
         if since >= CHECK_MS || (first_since_start && since >= STARTUP_CHECK_MS) {
             let _ = self.check();
         }
@@ -327,10 +346,12 @@ impl ImageUpdates {
         }
         {
             let mut last = self.last_check.lock().unwrap();
-            if now_ms() - *last < MIN_CHECK_GAP_MS {
+            let now = now_ms();
+            // (a last check still to come, from a clock that was ahead, holds nothing up)
+            if (0..MIN_CHECK_GAP_MS).contains(&(now - *last)) {
                 return self.status();
             }
-            *last = now_ms();
+            *last = now;
         }
         let got = self.fetch_latest();
         {
@@ -379,12 +400,12 @@ impl ImageUpdates {
         let Some(notes) = &self.notes else { return Ok(()) };
         let critical = self.critical();
         let l = self.state.lock().unwrap()["latest"].clone();
-        let build = clean_build(&l["build"]).map(|b| format!(" (Build {b})")).unwrap_or_default();
+        let version = version_in_words(clean_build(&l["build"]), self.tag.as_deref());
         if truthy(&critical) {
             let reason = critical["reason"].as_str().unwrap_or("").trim();
             let why = if reason.is_empty() { String::new() } else { format!(" {reason}") };
             notes.raise(&Note::new("update", "critical", "Critical update: install now").key("image-update-critical").message(format!(
-                "A newer build{build} is out and it is critical.{why} Open Settings → Updates to install it."
+                "{version} is out and it is critical.{why} {HOW_TO_INSTALL}"
             )))?;
         } else {
             notes.resolve("image-update-critical")?;
@@ -392,11 +413,10 @@ impl ImageUpdates {
         if !self.update_available() {
             return notes.resolve("image-update");
         }
-        let on = l["created"].as_str().filter(|s| !s.is_empty()).map(|c| format!(" on {}", c.chars().take(10).collect::<String>())).unwrap_or_default();
+        let on = l["created"].as_str().and_then(day_in_words).map(|d| format!(" ({d})")).unwrap_or_default();
         // (a still newer build is news: unread again)
         notes.raise_anew(&Note::new("update", "info", "An update is available").key("image-update").message(format!(
-            "A newer {} image{build} was published{on}. Open Settings → Updates to install it.",
-            self.tag.as_deref().unwrap_or("")
+            "{version} is out{on}. {HOW_TO_INSTALL}"
         )))?;
         Ok(())
     }
@@ -702,8 +722,30 @@ mod tests {
         assert_eq!(st["latest"]["digest"], digest(if arch() == "amd64" { '1' } else { '2' }));
         let n = store::list(&ctx.db(), true, 200, None).unwrap();
         let msg = n[0]["message"].as_str().unwrap();
-        assert!(msg.ends_with("Open Settings → Updates to install it."), "{msg}");
+        assert!(msg.ends_with("Settings → Updates shows what changed and how to install it."), "{msg}");
         assert!(!msg.contains("compose"), "{msg}");
+    }
+
+    #[test]
+    fn the_notices_name_the_build_and_its_day_in_plain_words() {
+        let said = |r: Release, key: &str| {
+            let ctx = FakeCtx::new();
+            let u = ImageUpdates::new(ctx.clone(), Some(Notes::new(ctx.clone())), reg(r), &build(json!({})), true, 0);
+            u.check().unwrap();
+            u.announce();
+            let all: Vec<Value> = store::list(&ctx.db(), true, 200, None).unwrap().into_iter().filter(|n| n["dedupeKey"] == key).collect();
+            assert_eq!(all.len(), 1, "raised twice, still one alert");
+            all[0]["message"].as_str().unwrap().to_string()
+        };
+        let rel = |version: Option<&str>, created: &str| Release { version: version.map(String::from), created: Some(created.into()), ..Default::default() };
+        assert_eq!((version_in_words(Some(194), Some("beta")), version_in_words(None, Some("beta")), version_in_words(Some(194), None)), ("Build 194 (beta)".to_string(), "A newer version (beta)".to_string(), "Build 194".to_string()));
+        let day = "2026-12-22T04:00:00Z";
+        assert_eq!(said(rel(Some("build-194"), day), "image-update"), format!("Build 194 is out (December 22, 2026). {HOW_TO_INSTALL}"));
+        assert_eq!(said(rel(None, day), "image-update"), format!("A newer version is out (December 22, 2026). {HOW_TO_INSTALL}"));
+        let critical = |reason: &str| Release { critical: Some(reason.into()), level: Some("1".into()), ..rel(Some("build-194"), day) };
+        assert_eq!(said(critical("Fixes a sign-in hole."), "image-update-critical"), format!("Build 194 is out and it is critical. Fixes a sign-in hole. {HOW_TO_INSTALL}"));
+        assert_eq!(day_in_words("2026-01-05T04:00:00Z").as_deref(), Some("January 5, 2026"));
+        assert_eq!((day_in_words(""), day_in_words("soon"), day_in_words("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}")), (None, None, None), "no date rather than a wrong one");
     }
 
     #[test]
@@ -790,7 +832,7 @@ mod tests {
         assert_eq!(st["current"], json!({ "sha": "b".repeat(40), "build": 128, "builtAt": "2026-10-13T04:00:00Z" }));
         assert_eq!(st["latest"]["build"], 131);
         assert_eq!(st["buildsBehind"], 3);
-        assert!(store::list(&ctx.db(), true, 200, None).unwrap()[0]["message"].as_str().unwrap().contains("A newer latest image (Build 131) was published"));
+        assert!(store::list(&ctx.db(), true, 200, None).unwrap()[0]["message"].as_str().unwrap().starts_with("Build 131 is out"));
         for v in ["build-128", "build-120"] {
             let ctx = FakeCtx::new();
             let u = ImageUpdates::new(ctx.clone(), Some(Notes::new(ctx.clone())), reg(Release { version: Some(v.into()), created: Some("2026-10-30T04:00:00Z".into()), ..Default::default() }), &build(json!({ "build": 128 })), true, 0);
@@ -941,6 +983,31 @@ mod tests {
         u.forget_last_check();
         u.tick();
         assert_eq!(r.calls.lock().unwrap().len(), n);
+    }
+
+    #[test]
+    fn a_clock_that_was_ahead_does_not_stop_the_checks() {
+        const YEAR_MS: i64 = 365 * 86_400_000;
+        let ctx = FakeCtx::new();
+        store::set(&ctx.db(), "image-updates", &json!({ "latest": null, "checkedAt": now_ms() + YEAR_MS, "error": null })).unwrap();
+        let r = reg(Release::default());
+        let mut u = ImageUpdates::new(ctx, None, r.clone(), &build(json!({})), true, 0);
+        // (the clock was put right while the server runs)
+        u.started_at = now_ms() + YEAR_MS;
+        *u.last_check.lock().unwrap() = now_ms() + YEAR_MS;
+        u.tick();
+        let n = r.calls.lock().unwrap().len();
+        assert!(n > 0, "checked at once");
+        assert!(u.status().unwrap()["checkedAt"].as_i64().unwrap() <= now_ms());
+        // eleven minutes after that check: the next one is due in half a day, not now
+        u.state.lock().unwrap()["checkedAt"] = json!(now_ms() - 11 * 60 * 1000);
+        u.forget_last_check();
+        u.tick();
+        assert_eq!(r.calls.lock().unwrap().len(), n);
+        // a check asked for goes on too
+        *u.last_check.lock().unwrap() = now_ms() + YEAR_MS;
+        u.check().unwrap();
+        assert!(r.calls.lock().unwrap().len() > n);
     }
 
     #[test]

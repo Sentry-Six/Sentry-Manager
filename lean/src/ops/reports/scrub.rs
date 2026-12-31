@@ -75,8 +75,7 @@ fn secret_text() -> &'static [(Regex, &'static str)] {
                 re(&format!(r#"(?i){b}([A-Za-z_]*(?:password|passwd|pwd|passphrase|pass|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|link[_-]?key|psk|cookie|session|sid|auth)[A-Za-z_]*)(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&)}}\]]+)"#)),
                 "${1}${2}[removed]",
             ),
-            // (a name typed wrong at sign-in can be a password typed in the wrong field)
-            (re(r#"(Sign-in failed for ")[^\r\n]*(" from )"#), "${1}[removed]${2}"),
+            (typed_name().clone(), "${1}[removed]${2}"),
         ]
     })
 }
@@ -126,6 +125,14 @@ lazy!(coord_named, r#"(?i)(?-u:\b)(lat|lon|lng|latitude|longitude)(["']?\s*[:=]\
 lazy!(local_host, r"(?i)(?-u:\b)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:local|lan|home|home\.arpa|internal|localdomain|ts\.net|fritz\.box)(?-u:\b)");
 lazy!(unc, r#"(?<![A-Za-z0-9+.-]:)(?://|\\\\)[A-Za-z0-9._-]+(?:[/\\][^\s"'<>,;)]*)?"#);
 lazy!(url_host, r"(?i)(?-u:\b)([a-z][a-z0-9+.-]*://)(\[[0-9a-f:.]+\]|[A-Za-z0-9.-]+)");
+
+// (a name typed wrong at sign-in can be a password typed in the wrong field)
+lazy!(typed_name, r#"(Sign-in failed for ")[^\r\n]*(" from )"#);
+
+/// A log line without what was typed as the user name of a sign-in that failed.
+pub fn typed_names(line: &str) -> String {
+    typed_name().replace_all(line, "${1}[removed]${2}").into_owned()
+}
 
 lazy!(account_name, r#"(?i)(?-u:\b)(account ")[^"\r\n]*""#);
 

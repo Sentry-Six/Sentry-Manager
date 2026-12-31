@@ -64,20 +64,20 @@ function element(more = {}) {
   };
 }
 
-function extras({ where, saved = null, playing = false, videos = null, at = null, clock: format }) {
+function extras({ where, saved = null, playing = false, videos = null, at = null, clock: format, offerResume, doc = {}, ...more }) {
   const time = clock();
   const store = new Map(saved ? [['sentry-resume', JSON.stringify({ car: { ...saved, savedAt: 1e6 } })]] : []);
   const body = element();
   const win = element({ matchMedia: () => ({ matches: false }) });
   const stage = element();
   const { attachViewerExtras } = run(read('web/viewerExtras.js'), 'attachViewerExtras', {
-    timeAfter: () => at, window: win, performance: time.Date,
-    document: { getElementById: () => ({}), createElement: () => element(), body },
-    getComputedStyle: () => ({ overflow: 'hidden', position: 'relative' }),
+    timeAfter: typeof at === 'function' ? at : () => at, window: win, performance: time.Date,
+    document: Object.assign(doc, { getElementById: () => ({}), createElement: () => element(), body }),
+    getComputedStyle: () => ({ overflow: 'hidden', position: 'relative', display: 'flex' }),
     localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
     setTimeout: time.setTimeout, setInterval: time.setInterval, clearTimeout: time.clearTimeout, clearInterval: time.clearInterval, Date: time.Date
   });
-  const x = attachViewerExtras({ stage, videos: () => videos || [{ paused: !playing, style: {} }], where, resumeTo() {}, clock: format });
+  const x = attachViewerExtras({ stage, videos: () => videos || [{ paused: !playing, style: {} }], where, resumeTo() {}, clock: format, offerResume, ...more });
   return { x, time, stage, win, offers: () => body.children.filter((b) => !b.gone), kept: () => JSON.parse(store.get('sentry-resume') || '{}').car };
 }
 const OLD = { vehicle: 'car', day: '2026-12-01', clip: '2026-12-01_08-00-00', second: 40 };
@@ -133,6 +133,126 @@ test('No thanks, half a minute of playing, or nothing saved: the new spot is kep
   const first = extras({ where: () => NEW });
   first.time.run(6000);
   assert.equal(first.kept().clip, NEW.clip);
+});
+
+test('a day opened again offers the spot saved in it, and only that day does', () => {
+  const again = extras({ where: () => ({ ...NEW, clip: '2026-12-01_06-00-00', day: OLD.day }), saved: OLD, offerResume: OLD.day });
+  again.time.run(3000);
+  assert.equal(again.offers().length, 1);
+  again.time.run(7000);
+  assert.equal(again.kept().clip, OLD.clip, 'the spot stays until it is answered');
+  // another day: no question, and the new spot is kept at once
+  const other = extras({ where: () => NEW, saved: OLD, offerResume: NEW.day });
+  other.time.run(6000);
+  assert.equal(other.offers().length, 0);
+  assert.equal(other.kept().clip, NEW.clip);
+  const left = extras({ where: () => NEW, saved: OLD, offerResume: NEW.day });
+  left.x.destroy();
+  assert.equal(left.kept().clip, NEW.clip, 'also when it is left at once');
+  const none = extras({ where: () => NEW, saved: OLD, offerResume: false });
+  none.time.run(6000);
+  assert.deepEqual([none.offers().length, none.kept().clip], [0, NEW.clip]);
+});
+
+test('Pop out is allowed on the page\'s videos while its window is open, and says when it is refused', async () => {
+  const buttons = element();
+  const doc = { pictureInPictureEnabled: true, pictureInPictureElement: null };
+  let refuse = false;
+  const video = element({ paused: true, readyState: 4, disablePictureInPicture: true });
+  video.requestPictureInPicture = async () => {
+    if (refuse || video.disablePictureInPicture) throw new Error('refused');
+    doc.pictureInPictureElement = video;
+  };
+  const v = extras({ where: () => null, videos: [video], main: () => video, buttons, doc });
+  const b = buttons.children[0];
+  assert.match(b.title, /other tabs or apps/);
+  await b.fire('click', {});
+  assert.equal(doc.pictureInPictureElement, video);
+  assert.equal(video.disablePictureInPicture, false);
+  doc.pictureInPictureElement = null;
+  await video.fire('leavepictureinpicture', {});
+  assert.equal(video.disablePictureInPicture, true, 'the browser\'s own button stays off');
+  assert.equal(v.offers().length, 0);
+  refuse = true;
+  await b.fire('click', {});
+  assert.equal(video.disablePictureInPicture, true);
+  assert.match(v.offers()[0].textContent, /did not let the camera pop out/);
+  v.time.run(7000);
+  assert.equal(v.offers().length, 0);
+});
+
+test('a hidden page pauses, but not while a camera is popped out, until that is closed', () => {
+  const time = clock();
+  const heard = {};
+  const document = { hidden: false, pictureInPictureElement: null, addEventListener: (k, fn) => { heard[k] = fn; }, removeEventListener: (k) => { delete heard[k]; } };
+  const { pauseWhenHidden } = run(read('web/viewerExtras.js'), 'pauseWhenHidden', { document, setTimeout: time.setTimeout, clearTimeout: time.clearTimeout });
+  let pauses = 0;
+  const stop = pauseWhenHidden(() => { pauses += 1; });
+  const show = (hidden, popped) => { document.hidden = hidden; document.pictureInPictureElement = popped ? {} : null; };
+  show(true, false);
+  heard.visibilitychange();
+  assert.equal(pauses, 1);
+  show(true, true);
+  heard.visibilitychange();
+  assert.equal(pauses, 1, 'popped out: it plays on');
+  show(true, false);
+  heard.leavepictureinpicture();
+  time.run(1000);
+  assert.equal(pauses, 2, 'closed behind another tab');
+  heard.leavepictureinpicture();
+  show(false, false);
+  time.run(1000);
+  assert.equal(pauses, 2, '"back to tab" plays on');
+  stop();
+  assert.deepEqual(heard, {});
+});
+
+test('a star removed by mistake is put back with its note, or its note is shown', async () => {
+  const root = element();
+  const time = clock();
+  const sent = [];
+  let stars = [{ id: 's1', vehicle: 'car', day: '2026-12-18', clip: '2026-12-18_08-00-00', second: 12, note: 'near miss, plate ABC' }];
+  let down = false;
+  const { createMoments } = run(read('web/moments.js'), 'createMoments', {
+    timeAfter: () => '08-00-12', footMinutes: String,
+    document: { getElementById: () => ({}), createElement: () => root },
+    fetch: async (url, o = {}) => {
+      if (o.method) sent.push([o.method, url, o.body && JSON.parse(o.body)]);
+      if (down && o.method === 'POST') return { ok: false, json: async () => ({ error: 'no answer' }) };
+      if (o.method === 'DELETE') { stars = []; return { ok: true, json: async () => ({ ok: true, unprotected: true }) }; }
+      return { ok: true, json: async () => ({ protected: true, stars, moments: [] }) };
+    },
+    setTimeout: time.setTimeout, clearTimeout: time.clearTimeout
+  });
+  const m = createMoments(element(), {});
+  const status = root.querySelector('.sentry-moments-status');
+  const undo = root.querySelector('.sentry-moments-undo');
+  const remove = () => root.fire('click', { target: { closest: (s) => (s === '[data-unstar]' ? { dataset: { unstar: 's1' } } : null) } });
+  await m.load('car', '2026-12-18');
+  await settle();
+  await remove();
+  await settle();
+  assert.equal(status.textContent, 'Star removed. Its recording is no longer protected, so cleanup may remove it.', 'the reload leaves it');
+  assert.equal(undo.hidden, false);
+  down = true;
+  await undo.fire('click', {});
+  assert.match(status.textContent, /could not be put back: no answer \(its note: near miss, plate ABC\)/);
+  time.run(60000);
+  assert.equal(undo.hidden, false, 'the note stays until it is back');
+  down = false;
+  await undo.fire('click', {});
+  assert.deepEqual(sent.at(-1), ['POST', '/api/stars', { vehicle: 'car', clip: '2026-12-18_08-00-00', second: 12, note: 'near miss, plate ABC' }]);
+  assert.match(status.textContent, /^The star is back, and its recording is protected/);
+  assert.equal(undo.hidden, true);
+  // Undo goes by itself, and with the car
+  const again = async () => { stars = [{ id: 's1', vehicle: 'car', day: '2026-12-18', clip: '2026-12-18_08-00-00', second: 12, note: '' }]; await m.load('car', '2026-12-18'); await settle(); await remove(); await settle(); };
+  await again();
+  assert.equal(undo.hidden, false);
+  time.run(11000);
+  assert.deepEqual([undo.hidden, status.hidden], [true, true]);
+  await again();
+  await m.load('other', '2026-12-18');
+  assert.equal(undo.hidden, true);
 });
 
 test('a zoomed still: letting go of a drag is not a click, and a smaller screen keeps it in its box', async () => {
@@ -402,4 +522,36 @@ test('playing on waits for a share that is away, and does not skip its clips', a
 test('export lengths never say 60 minutes or 60 seconds', () => {
   const { len } = run(between(read('web/exportPanel.js'), 'export function len', 'const lenOf'), 'len', {});
   assert.deepEqual([59.6, 119.7, 3599.6, 7180, 7199.9, 7200, 12, 95].map(len), ['1 min 0 s', '2 min 0 s', '1 h 0 min', '2 h 0 min', '2 h 0 min', '2 h 0 min', '12 s', '1 min 35 s']);
+});
+
+test('a clip the car named late: the moments, the stars and the offer to pick up say when it was', async () => {
+  const timeAfter = (key, t, lateS = 0) => `08-00-${String(t - lateS).padStart(2, '0')}`;
+  const v = extras({ where: () => NEW, saved: { ...OLD, lateS: 25 }, at: timeAfter });
+  v.time.run(3000);
+  assert.match(v.offers()[0].firstChild.textContent, /, 8:00:15 AM\?$/);
+  // a spot kept before this was known
+  const old = extras({ where: () => NEW, saved: OLD, at: timeAfter });
+  old.time.run(3000);
+  assert.match(old.offers()[0].firstChild.textContent, /, 8:00:40 AM\?$/);
+  const root = element();
+  const late = '2026-12-18_08-00-00';
+  const { createMoments } = run(read('web/moments.js'), 'createMoments', {
+    timeAfter, footMinutes: String,
+    document: { getElementById: () => ({}), createElement: () => root },
+    fetch: async (url) => ({
+      ok: true,
+      json: async () => (url.startsWith('/api/stars')
+        ? { stars: [{ id: 's', vehicle: 'car', day: '2026-12-18', clip: late, second: 40 }] }
+        : { clips: 2, indexed: 2, moments: [{ kind: 'brake', value: 5, clip: late, second: 30 }, { kind: 'brake', value: 5, clip: '2026-12-18_08-01-00', second: 30 }] })
+    }),
+    AbortSignal: { timeout: () => undefined }, setTimeout: () => 0, clearTimeout: () => {}
+  });
+  const m = createMoments(element(), { lateOf: (key) => (key === late ? 25 : 0) });
+  await m.load('car', '2026-12-18');
+  await settle();
+  const html = root.querySelector('.sentry-moments-list').innerHTML;
+  assert.match(html, /8:00:05 AM/);
+  assert.match(html, /8:00:30 AM/, 'a clip with a right name');
+  assert.match(root.querySelector('.sentry-moments-starlist').innerHTML, /8:00:15 AM/);
+  assert.match(read('web/viewerMap.js'), /timeAfter\(x\.clip, x\.second, opts\.lateOf\?\.\(x\.clip, x\) \|\| 0\)/);
 });

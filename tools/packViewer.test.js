@@ -86,17 +86,17 @@ for (const name of ['horizon', 'flux', 'aurora']) {
   });
 
   test(`${name}: the whole day's route is loaded, a failed clip again`, async () => {
-    const to = { horizon: '    function drawHud() {', flux: '    return {\n      unmount()', aurora: '    function paintHud() {' }[name];
+    const to = { horizon: '    function drawHud() {', flux: '    return {\n      unmount,', aurora: '    function paintHud() {' }[name];
     const clips = Array.from({ length: 120 }, (_, k) => ({ key: String(k), files: { front: `/p/${k}` }, cams: { front: `/p/${k}` } }));
     const added = new Set();
     let failed = 0;
     const get = async (p) => {
       if (p === '/p/7' && !failed++) throw new Error('500');
-      return { r: [{}], recs: [{}], rec: [{}] };
+      return [{}];
     };
     const env = {
       st: { clips, segs: clips, i: 60, idx: 60 }, clips, index: 60, alive: true, dead: false, routed: new Set(),
-      loadTel: get, telemetryFor: get, tele: { load: get }, map: { addRoute: (k) => added.add(k) }, setTimeout: (fn) => fn()
+      mapSeen: Promise.resolve(), telRoute: get, routeFor: get, tele: { route: get }, map: { addRoute: (k) => added.add(k) }, setTimeout: (fn) => fn()
     };
     await run(env, `${between(viewer(name), '    async function loadRoute() {', to)}; return loadRoute();`);
     assert.equal(added.size, 120);
@@ -157,6 +157,7 @@ class Video {
 /** The playing part of Horizon's or Flux's Viewer, on videos that load when told to. */
 async function player(name, count = 5) {
   const cam = await load('web/camSync.js');
+  const { cannotPlay } = await load('web/codecWords.js');
   const src = viewer(name);
   const flux = name === 'flux';
   const cams = ['front', 'back'];
@@ -165,16 +166,17 @@ async function player(name, count = 5) {
   const all = cams.map((c) => tiles[c].video);
   const clips = Array.from({ length: count }, (_, k) => ({ key: String(k), files: Object.fromEntries(cams.map((c) => [c, `/p/${k}-${c}`])) }));
   const st = { clips, segs: clips, i: 0, idx: 0, playing: false, speed: 1, fps: 36 };
-  const seen = { said: '', skips: 0, readable: true, back: null };
+  const seen = { said: '', skips: 0, readable: true, back: null, page: { hidden: false, pictureInPictureElement: null } };
   const len = (c) => c.len || c.dur || 60;
-  const master = () => all.find((v) => !v.error) || all[0];
+  const master = () => all.find((v) => !v.error && v === seen.page.pictureInPictureElement) || all.find((v) => !v.error) || all[0];
   const say = (x) => { seen.said = x; };
   const skip = () => { seen.skips++; return false; };
   const off = (i) => clips.slice(0, i).reduce((n, c) => n + len(c), 0);
   const none = () => {};
   const env = {
-    ...cam, CAMS: cams, GRID_ORDER: cams, tiles, st, master, active: () => all, activeVideos: () => all, say, msg: say, skip,
+    ...cam, CAMS: cams, GRID_ORDER: cams, tiles, st, master, camsIn: () => cams, camsFor: () => cams, resting: new Set(), active: () => all, activeVideos: () => all, say, msg: say, skip,
     lenOf: len, durOf: len, offset: off, offsetOf: off, ok: Number.isFinite, fin: Number.isFinite,
+    onlyOne: () => false, pics: none, telAhead: none, cannotPlay, document: seen.page,
     drawClips: none, drawTimeline: none, drawTime: none, drawHead: none, drawHud: none, drawTelemetry: none, loadTelemetry: none,
     scrubber: { warm: none, show: none, release: none }, ahead: { follow: none, clear: none }, readyTogether: async () => {},
     fileAnswers: async () => seen.readable, whenBack: (_, fn) => { seen.back = fn; return none; }, cantPlay: () => 'damaged',
@@ -184,7 +186,7 @@ async function player(name, count = 5) {
   const page = run(env, `
     ${between(src, flux ? '    function seekGlobal(sec) {' : '    function seekAll(sec) {', '    const tl = ')}
     ${between(src, '    let pauses = 0;', flux ? '    // ---------- telemetry ----------' : '    // ---------- the heads-up display ----------')}
-    return { open: ${flux ? 'loadSeg' : 'open'}, go: ${flux ? 'seekGlobal' : 'seekAll'}, here, step, tick };`);
+    return { open: ${flux ? 'loadSeg' : 'open'}, go: ${flux ? 'seekGlobal' : 'seekAll'}, here, step, tick, play, pause, onEnded, onPaused, onPlayed };`);
   return {
     ...page, st, seen, front: tiles.front.video, rear: tiles.back.video,
     index: () => (flux ? st.idx : st.i),
@@ -297,6 +299,119 @@ for (const name of ['horizon', 'flux']) {
     assert.equal(p.seen.skips, 1);
     assert.match(p.seen.said, /damaged/);
     assert.equal(p.st.playing, false);
+  });
+}
+
+for (const name of ['horizon', 'flux']) {
+  test(`${name}: with a camera popped out the next clip starts without frames, one clip at a time`, async () => {
+    const p = await player(name);
+    p.seen.page.hidden = true;
+    p.seen.page.pictureInPictureElement = p.front;
+    p.open(0, 0, true);
+    await p.ready();
+    for (const v of [p.front, p.rear]) { v.currentTime = 60; v.ended = true; }
+    p.onEnded(p.rear);
+    assert.equal(p.index(), 0, 'only the leading camera ends the clip');
+    p.onEnded(p.front);
+    assert.equal(p.index(), 1);
+    p.onEnded(p.front);
+    p.tick();
+    assert.equal(p.index(), 1, 'the frame loop and `ended` do not both go on');
+    await p.ready();
+    assert.deepEqual([p.index(), p.st.playing, p.front.paused], [1, true, false]);
+    // the end of the last one: it stops
+    p.open(4, 0, true);
+    await p.ready();
+    p.front.currentTime = 60;
+    p.front.ended = true;
+    p.onEnded(p.front);
+    assert.deepEqual([p.index(), p.st.playing], [4, false]);
+  });
+}
+
+for (const name of ['horizon', 'flux']) {
+  test(`${name}: a hidden page without a popped out camera stays at the end of its clip`, async () => {
+    const p = await player(name);
+    p.seen.page.hidden = true; // (hidden while its first clip loads: that one still starts)
+    p.open(0, 0, true);
+    await p.ready();
+    p.front.currentTime = 60;
+    p.front.ended = true;
+    p.onEnded(p.front);
+    assert.equal(p.index(), 0);
+    p.seen.page.hidden = false;
+    p.tick();
+    assert.equal(p.index(), 1, 'shown again, it goes on');
+  });
+
+  test(`${name}: pause and play in the small window are the page's too`, async () => {
+    const p = await player(name);
+    p.open(0, 0, true);
+    await p.ready();
+    p.seen.page.pictureInPictureElement = p.rear;
+    p.front.pause();
+    p.onPaused(p.front);
+    assert.equal(p.st.playing, true, 'only the leading camera counts');
+    p.front.play();
+    p.rear.pause();
+    p.onPaused(p.rear);
+    assert.deepEqual([p.st.playing, p.front.paused], [false, true]);
+    p.rear.play();
+    p.onPlayed(p.rear);
+    await settle();
+    assert.deepEqual([p.st.playing, p.front.paused], [true, false]);
+    // closed with X: the browser pauses it, and it is no longer popped out
+    p.seen.page.pictureInPictureElement = null;
+    p.front.pause();
+    p.onPaused(p.front);
+    assert.deepEqual([p.st.playing, p.rear.paused], [false, true]);
+    // the end of a clip is no pause, and a late event of a play that was stopped starts nothing
+    p.play();
+    p.front.pause();
+    p.front.ended = true;
+    p.onPaused(p.front);
+    assert.equal(p.st.playing, true);
+    p.front.currentTime = 59.98; // (stopped just short of it)
+    p.onPaused(p.front);
+    assert.equal(p.st.playing, true);
+    p.front.currentTime = 0;
+    p.pause();
+    p.seen.page.pictureInPictureElement = p.front;
+    p.onPlayed(p.front);
+    assert.equal(p.st.playing, false);
+    if (name === 'flux') { // (an iPhone's own full screen has these buttons too)
+      p.seen.page.pictureInPictureElement = null;
+      p.front.webkitDisplayingFullscreen = true;
+      p.front.ended = false;
+      p.front.play();
+      p.onPlayed(p.front);
+      assert.equal(p.st.playing, true);
+    }
+    for (const [type, fn] of [['pause', 'onPaused'], ['play', 'onPlayed']]) assert.match(viewer(name), new RegExp(`addEventListener\\('${type}', \\(\\) => ${fn}\\(`));
+  });
+
+  test(`${name}: the popped out camera leads and stays loaded when another one is made large`, (t) => {
+    const cams = ['front', 'back', 'left_repeater'];
+    const tiles = Object.fromEntries(cams.map((c) => [c, { video: { error: null } }]));
+    const files = Object.fromEntries(cams.map((c) => [c, c]));
+    const st = { main: 'back', focus: 'back', layout: 'single', solo: true, i: 0, idx: 0, clips: [{ files }], segs: [{ files }] };
+    const old = globalThis.document;
+    t.after(() => { if (old === undefined) delete globalThis.document; else globalThis.document = old; });
+    globalThis.document = { pictureInPictureElement: null };
+    const page = run({ CAMS: cams, GRID_ORDER: cams, tiles, st, picked: () => st.focus, biggest: (f, want) => (f?.[want] ? want : 'front') },
+      `${between(viewer(name), '    const camsIn', '    const active')} return { camsFor, master };`);
+    const lead = () => cams.find((c) => tiles[c].video === page.master());
+    const loaded = () => page.camsFor({ files }).join();
+    assert.deepEqual([lead(), loaded()], name === 'flux' ? ['front', 'front,back'] : ['back', 'back']);
+    globalThis.document.pictureInPictureElement = tiles.left_repeater.video;
+    assert.deepEqual([lead(), loaded()], ['left_repeater', name === 'flux' ? 'front,back,left_repeater' : 'back,left_repeater']);
+    if (name === 'flux') { // (full screen on an iPhone: its pause button is the page's only when it leads)
+      globalThis.document.pictureInPictureElement = null;
+      tiles.left_repeater.video.webkitDisplayingFullscreen = true;
+      assert.equal(lead(), 'left_repeater');
+    }
+    tiles.left_repeater.video.error = { code: 4 };
+    assert.notEqual(lead(), 'left_repeater', 'a damaged file does not lead');
   });
 }
 

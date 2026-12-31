@@ -1,7 +1,8 @@
 // Viewer conveniences, the same in every interface:
 //
 // - Picture in picture: a button that floats the main camera in its own
-//   window, so the footage keeps playing while you use other pages or apps.
+//   window, so the footage keeps playing while you use other tabs or apps
+//   (pauseWhenHidden below keeps the page from pausing it then).
 // - Resume: where you were (vehicle, clip, second) is remembered in this
 //   browser; opening the Viewer later offers to go back there.
 // - Zoom a still: while paused, scrolling (mouse) or pinching (touch) over a
@@ -16,10 +17,13 @@
 //     main: () => video,           // the large / master one
 //     buttons: el,                 // where the picture-in-picture button goes (optional)
 //     step: (dir) => …,            // one frame back (-1) or forward (+1), all cameras
-//     where: () => ({ vehicle, day, clip, second }) | null,   // for resume
+//     where: () => ({ vehicle, day, clip, second, lateS }) | null,   // for resume (lateS: the
+//                                  // seconds the clip began before its name, if known)
 //     resumeTo: (pos) => …,        // go there (a link with at=…)
 //     clock: (hms) => …,           // "HH-MM-SS" in the page's clock format (12-hour without it)
-//     offerResume: true            // false when the page was opened at a given moment
+//     offerResume: true            // false when the page was opened at a given moment; a day
+//                                  // ('2026-12-01') when it was opened on one: then only a spot
+//                                  // of that day is offered
 //   });
 //   extras.destroy();
 
@@ -141,6 +145,25 @@ export function followCarData(attach, { load = () => import('/web/statDash.js') 
   return () => { gone = true; off(); dash?.destroy(); dash = null; };
 }
 
+/**
+ * A hidden page pauses (battery on phones), unless a camera is popped out: that goes on playing,
+ * and is paused once its window is closed while the page is still hidden. pause(): the page's own,
+ * called only when it is to pause. Returns a function that stops listening.
+ */
+export function pauseWhenHidden(pause) {
+  let timer = 0;
+  const look = () => { if (document.hidden && !document.pictureInPictureElement) pause(); };
+  // (a moment later: "back to tab" closes the window just before the page is shown again)
+  const closed = () => { clearTimeout(timer); timer = setTimeout(look, 400); };
+  document.addEventListener('visibilitychange', look);
+  document.addEventListener('leavepictureinpicture', closed);
+  return () => {
+    clearTimeout(timer);
+    document.removeEventListener('visibilitychange', look);
+    document.removeEventListener('leavepictureinpicture', closed);
+  };
+}
+
 export function attachViewerExtras({ stage, videos: listVideos = () => [], main: mainVideo = () => null, buttons = null, step = null, where: whereNow = null, resumeTo = null, offerResume = true, stepsFixed = false, carData = false, clock = clockOf } = {}) {
   addCss();
   // a page may attach this before everything it asks about exists yet
@@ -150,19 +173,53 @@ export function attachViewerExtras({ stage, videos: listVideos = () => [], main:
   const cleanups = [];
   const on = (el, type, fn, opts) => { el.addEventListener(type, fn, opts); cleanups.push(() => el.removeEventListener(type, fn, opts)); };
 
+  // a short message over the page, gone by itself
+  let sayBox = null;
+  let sayTimer = 0;
+  function say(text) {
+    clearTimeout(sayTimer);
+    sayBox?.remove();
+    sayBox = document.createElement('div');
+    sayBox.className = `sentry-x-resume${stepsFixed ? ' top' : ''}`;
+    sayBox.setAttribute('role', 'status');
+    sayBox.textContent = text;
+    document.body.appendChild(sayBox);
+    sayTimer = setTimeout(() => sayBox.remove(), 6000);
+  }
+  cleanups.push(() => { clearTimeout(sayTimer); sayBox?.remove(); });
+
   // ---- picture in picture
   if (buttons && document.pictureInPictureEnabled) {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'sentry-x-btn';
-    b.title = 'Picture in picture: keep the main camera playing in its own window';
+    b.title = 'Picture in picture: keep the main camera playing in its own window while you use other tabs or apps';
     b.setAttribute('aria-label', 'Picture in picture');
     b.innerHTML = `${PIP_ICON}<span>Pop out</span>`;
+    let asking = false; // (a second press while the browser opens the window would keep it allowed for good)
     on(b, 'click', async () => {
+      if (asking) return;
+      if (document.pictureInPictureElement) {
+        try { await document.exitPictureInPicture(); } catch { /* closed already */ }
+        return;
+      }
+      const v = main();
+      if (!v) return;
+      // the pages turn it off on their videos, for the browser's own button on the picture; the
+      // browser then refuses this one too, so it is allowed for as long as the window is open
+      const was = v.disablePictureInPicture;
+      const back = () => { v.disablePictureInPicture = was; };
+      v.disablePictureInPicture = false;
+      asking = true;
       try {
-        if (document.pictureInPictureElement) await document.exitPictureInPicture();
-        else await main()?.requestPictureInPicture();
-      } catch { /* not ready or not allowed */ }
+        await v.requestPictureInPicture();
+        v.addEventListener('leavepictureinpicture', back, { once: true });
+      } catch {
+        back();
+        say(v.readyState < 1 ? 'The camera is still loading. Try Pop out again in a moment.' : 'This browser did not let the camera pop out.');
+      } finally {
+        asking = false;
+      }
     });
     buttons.appendChild(b);
     // a row that cannot fit one more button wraps instead of widening the page
@@ -174,6 +231,7 @@ export function attachViewerExtras({ stage, videos: listVideos = () => [], main:
   let lastSave = 0;
   const remember = () => {
     const pos = where?.();
+    if (held && otherDay(pos)) held = false;
     if (held || !pos?.vehicle || !pos.clip || Date.now() - lastSave < 4000) return;
     lastSave = Date.now();
     saveResume({ ...pos, second: Math.floor(pos.second || 0) });
@@ -181,6 +239,10 @@ export function attachViewerExtras({ stage, videos: listVideos = () => [], main:
   // until the offer below is answered or turns out not to be needed, the spot saved before
   // stays (a slow load, or an offer not seen), unless half a minute of footage has played here
   let held = Boolean(offerResume && where && resumeTo);
+  // opened on a day: a spot saved on another day is no reason to ask (the car is known once
+  // where() answers)
+  const forDay = typeof offerResume === 'string' ? offerResume : '';
+  const otherDay = (here) => Boolean(forDay && here?.vehicle && readResume(here.vehicle)?.day !== forDay);
   let played = 0;
   const ticker = setInterval(() => {
     if (held && where?.() && !paused()) { played += 5; held = played < 30; }
@@ -194,6 +256,7 @@ export function attachViewerExtras({ stage, videos: listVideos = () => [], main:
     cleanups.push(() => clearInterval(offer));
     const offer = setInterval(() => {
       const here = where();
+      if (otherDay(here)) { clearInterval(offer); held = false; return; }
       seen = here?.vehicle && here.clip ? seen + 1 : 0;
       if (seen < 5) return;
       clearInterval(offer);
@@ -203,7 +266,7 @@ export function attachViewerExtras({ stage, videos: listVideos = () => [], main:
       // (at the top where the page's own controls sit at the bottom)
       box.className = `sentry-x-resume${stepsFixed ? ' top' : ''}`;
       box.setAttribute('role', 'status');
-      const at = timeAfter(saved.clip, saved.second);
+      const at = timeAfter(saved.clip, saved.second, saved.lateS || 0);
       box.innerHTML = '<span></span><button type="button" data-go>Resume</button><button type="button" data-no>No thanks</button>';
       box.firstChild.textContent = `Pick up where you left off: ${dayOf(saved.day)}, ${at ? clock(at) : saved.clip}?`;
       box.addEventListener('click', (e) => {

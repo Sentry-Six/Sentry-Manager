@@ -382,8 +382,9 @@ impl Packs {
                 use std::io::Write;
                 let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&abs)?;
                 f.write_all(data)?;
+                crate::can::util::sync_file(&f)?;
             }
-            std::fs::write(tmp.join("pack.json"), serde_json::to_string_pretty(&Value::Object(meta.clone())).unwrap())?;
+            crate::can::format::write_synced(&tmp.join("pack.json"), serde_json::to_string_pretty(&Value::Object(meta.clone())).unwrap().as_bytes())?;
             std::fs::rename(&tmp, self.dir.join(&id))
         })();
         if let Err(e) = res {

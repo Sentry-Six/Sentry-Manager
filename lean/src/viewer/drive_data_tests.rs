@@ -324,3 +324,68 @@ fn read_in_the_background_cached_and_read_again_only_when_it_changes() {
     assert!(v.meta["error"].as_str().unwrap().contains("ends part way"));
     assert_eq!(dd.drives("v1", DEFAULT_GAP_S).len(), 2);
 }
+
+#[test]
+fn a_read_the_share_cut_off_is_done_again_and_a_damaged_file_is_not() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    static AWAY: AtomicBool = AtomicBool::new(true);
+    static OPENED: AtomicUsize = AtomicUsize::new(0);
+    // the share goes away once some of the file was read
+    struct Dropped(Box<dyn Read>, bool);
+    impl Read for Dropped {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::replace(&mut self.1, true) {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            self.0.read(buf)
+        }
+    }
+    fn open(file: &Path) -> std::io::Result<Box<dyn Read>> {
+        OPENED.fetch_add(1, Ordering::SeqCst);
+        let f = open_plain(file)?;
+        if AWAY.load(Ordering::SeqCst) {
+            return Ok(Box::new(Dropped(f, false)));
+        }
+        Ok(f)
+    }
+    let car = super::super::testkit::Car::new("dd-cut-off");
+    let file = car.root.join(FILE);
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let put = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+    };
+    put(&json!({ "processedFiles": [], "routes": [route(&key_at("2026-09-01", 6, 0), R::default())] }).to_string());
+    let make = |retry: Duration| {
+        let mut dd = DriveData::new(car.data.join("drive-data"), car.ctx.clone());
+        let d = Arc::get_mut(&mut dd).unwrap();
+        d.chunk = 256;
+        d.retry = retry;
+        d.open = open;
+        dd
+    };
+    let look = |dd: &Arc<DriveData>| {
+        dd.check("v1", true);
+        dd.settled();
+        (OPENED.load(Ordering::SeqCst), dd.view("v1"))
+    };
+    // not at once
+    let dd = make(Duration::from_secs(3600));
+    let (n, v) = look(&dd);
+    assert_eq!(n, 1);
+    assert!(!v.usable && v.meta["error"].is_string(), "{}", v.meta);
+    assert_eq!(look(&dd).0, 1);
+    // but after a while: the same file, of the same size and time
+    let dd = make(Duration::ZERO);
+    assert_eq!(look(&dd).0, 2);
+    AWAY.store(false, Ordering::SeqCst);
+    let (n, v) = look(&dd);
+    assert_eq!(n, 3);
+    assert!(v.usable && v.meta["error"].is_null(), "{}", v.meta);
+    // a damaged one is read once
+    put("{\"routes\":[");
+    let (n, v) = look(&dd);
+    assert_eq!(n, 4);
+    assert!(v.meta["error"].as_str().unwrap().contains("ends part way"));
+    assert_eq!(look(&dd).0, 4);
+}

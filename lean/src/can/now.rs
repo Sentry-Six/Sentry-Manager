@@ -11,7 +11,9 @@ use super::index::CanIndex;
 use super::json::{self, n};
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// [id, label, signals (the first with a value wins; calc.* are worked out)]
 pub const STATS: [(&str, &str, &[&str]); 32] = [
@@ -221,22 +223,104 @@ pub fn fixed(v: f64, d: usize) -> String {
     format!("{:.*}", d, if v == 0.0 { 0.0 } else { v })
 }
 
+/// The newest point (UTC ms, value) of each signal the stats read.
+pub type Newest = HashMap<String, (f64, f64)>;
+/// Latitude, longitude and accuracy in m.
+pub type Place = (f64, f64, Option<f64>);
+
 /// What the stats read of the index.
 pub trait NowSource {
-    fn minute_times(&self, key: &str) -> Vec<f64>;
+    /// the key's minutes, oldest first
+    fn minute_times(&self, key: &str) -> Arc<Vec<f64>>;
     fn clip_data(&self, key: &str, from: f64, to: f64, names: &HashSet<String>) -> IndexMap<String, Vec<(f64, f64)>>;
     fn signals(&self, key: &str) -> Map<String, Value>;
+    /// the newest points up to the end of the minute `last`
+    fn newest(&self, key: &str, last: f64) -> Arc<Newest> {
+        newest_of(self.clip_data(key, last - LOOK_BACK_MS, last + 60_000.0, &signal_names()))
+    }
+}
+fn newest_of(got: IndexMap<String, Vec<(f64, f64)>>) -> Arc<Newest> {
+    Arc::new(got.into_iter().filter_map(|(name, pts)| pts.last().copied().map(|p| (name, p))).collect())
+}
+
+/// What the live values of a car key were worked out from: a parked car is asked about every few
+/// seconds all day, and the minute files behind the answer stay the same. It stands for one
+/// generation of the index (new whenever a minute file changes).
+pub struct NowKept {
+    generation: u64,
+    since: Instant,
+    minutes: Option<Arc<Vec<f64>>>,
+    /// for this last minute
+    newest: Option<(f64, Arc<Newest>)>,
+    /// for this time
+    place: Option<(f64, Option<Place>)>,
+}
+impl NowKept {
+    fn new(generation: u64) -> NowKept {
+        NowKept { generation, since: Instant::now(), minutes: None, newest: None, place: None }
+    }
+}
+/// Worked out again after this long anyway (a file that could not be read for a moment).
+const NOW_KEPT_FOR: Duration = Duration::from_secs(600);
+
+/// `f` on what is kept of `key` for this generation. (Read the generation before the files: a
+/// write meanwhile gives a new one, and the next call works it out again.)
+fn kept<T>(index: &CanIndex, key: &str, generation: u64, f: impl FnOnce(&mut NowKept) -> T) -> T {
+    let mut all = index.now_kept.lock().unwrap();
+    let k = all.entry(key.to_string()).or_insert_with(|| NowKept::new(generation));
+    if k.generation != generation || k.since.elapsed() >= NOW_KEPT_FOR {
+        *k = NowKept::new(generation);
+    }
+    f(k)
 }
 
 impl NowSource for CanIndex {
-    fn minute_times(&self, key: &str) -> Vec<f64> {
-        CanIndex::minute_times(self, key, f64::NEG_INFINITY, f64::INFINITY)
+    fn minute_times(&self, key: &str) -> Arc<Vec<f64>> {
+        let generation = self.generation();
+        if let Some(m) = kept(self, key, generation, |k| k.minutes.clone()) {
+            return m;
+        }
+        let m = Arc::new(CanIndex::minute_times(self, key, f64::NEG_INFINITY, f64::INFINITY));
+        if !m.is_empty() {
+            kept(self, key, generation, |k| k.minutes = Some(m.clone()));
+        }
+        m
     }
     fn clip_data(&self, key: &str, from: f64, to: f64, names: &HashSet<String>) -> IndexMap<String, Vec<(f64, f64)>> {
-        CanIndex::clip_data(self, &[key.to_string()], from, to, Some(names), 0.0, false, None).0
+        self.series_past_cache(&[key.to_string()], from, to, Some(names))
     }
     fn signals(&self, key: &str) -> Map<String, Value> {
         CanIndex::signals(self, &[key.to_string()])
+    }
+    fn newest(&self, key: &str, last: f64) -> Arc<Newest> {
+        let generation = self.generation();
+        if let Some(got) = kept(self, key, generation, |k| k.newest.as_ref().filter(|x| x.0 == last).map(|x| x.1.clone())) {
+            return got;
+        }
+        let got = newest_of(NowSource::clip_data(self, key, last - LOOK_BACK_MS, last + 60_000.0, &signal_names()));
+        if !got.is_empty() {
+            kept(self, key, generation, |k| k.newest = Some((last, got.clone())));
+        }
+        got
+    }
+}
+
+impl CanIndex {
+    /// Where the car of a key was at `at` (its newest point), when its GPS was heard around then.
+    pub fn place_at(&self, key: &str, at: f64) -> Option<Place> {
+        let generation = self.generation();
+        if let Some(p) = kept(self, key, generation, |k| k.place.filter(|x| x.0 == at).map(|x| x.1)) {
+            return p;
+        }
+        let names: HashSet<String> = ["GPSLatitude04F", "GPSLongitude04F", "GPSAccuracy04F"].iter().map(|s| s.to_string()).collect();
+        let got = NowSource::clip_data(self, key, at - 120_000.0, at + 60_000.0, &names);
+        let last = |nm: &str| got.get(nm).and_then(|p| p.last()).map(|p| p.1).filter(|x| x.is_finite());
+        let place = match (last("GPSLatitude04F"), last("GPSLongitude04F")) {
+            (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 && (la, lo) != (0.0, 0.0) => Some((la, lo, last("GPSAccuracy04F"))),
+            _ => None,
+        };
+        kept(self, key, generation, |k| k.place = Some((at, place)));
+        place
     }
 }
 
@@ -288,19 +372,10 @@ pub fn signal_names() -> HashSet<String> {
 pub fn latest_stats(index: &dyn NowSource, key: &str, km: bool, now: f64) -> Option<Latest> {
     let minutes = index.minute_times(key);
     let last = minutes.iter().rev().copied().find(|t| *t <= now + AHEAD_MS)?;
-    let got = index.clip_data(key, last - LOOK_BACK_MS, last + 60_000.0, &signal_names());
-    let mut latest: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-    let mut at: Option<f64> = None;
-    for (name, pts) in &got {
-        let Some((t, v)) = pts.last() else { continue };
-        latest.insert(name.clone(), *v);
-        if at.is_none_or(|a| *t > a) {
-            at = Some(*t);
-        }
-    }
-    let at = at?;
+    let latest = index.newest(key, last);
+    let at = latest.values().map(|p| p.0).reduce(f64::max)?;
     let meta = index.signals(key);
-    let get = |nm: &str| latest.get(nm).copied();
+    let get = |nm: &str| latest.get(nm).map(|p| p.1);
     let mut stats = Vec::new();
     for (id, label, list) in STATS.iter() {
         for nm in list.iter() {
@@ -370,8 +445,8 @@ mod tests {
         minutes: Vec<f64>,
     }
     impl NowSource for Fake {
-        fn minute_times(&self, _: &str) -> Vec<f64> {
-            self.minutes.clone()
+        fn minute_times(&self, _: &str) -> Arc<Vec<f64>> {
+            Arc::new(self.minutes.clone())
         }
         fn clip_data(&self, _: &str, from: f64, to: f64, names: &HashSet<String>) -> IndexMap<String, Vec<(f64, f64)>> {
             let inside = |p: &[(f64, f64)]| p.iter().filter(|x| x.0 >= from && x.0 <= to).copied().collect::<Vec<_>>();

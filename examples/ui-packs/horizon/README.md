@@ -24,7 +24,7 @@ loaded, and the pack makes no request to `/studio/`.
     glow and the haze only fade with `opacity`.
   - It stops completely while the tab is hidden and while a video plays in the
     Viewer. With `prefers-reduced-motion` it is a still picture.
-  - Settings → Background: **Auto** (Full on computers and tablets, Calm on
+  - Settings → Appearance: **Auto** (Full on computers and tablets, Calm on
     phones), **Full**, **Calm** or **Off** (a plain dusk gradient). Saved per
     browser. The quick-action button on phones and tablets has the same switch.
 - **Navigation.** On a computer: a top strip styled like a car dashboard with the

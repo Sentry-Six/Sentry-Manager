@@ -100,6 +100,31 @@ test('a vehicle whose own job is paused says why its clips are not converted', a
   assert.match(autoWhy(auto({ active: { [ROOT]: { jobId: 'j', pausedForDevices: true } } }), ROOT), /another vehicle comes first/);
 });
 
+test('the Studio Encoder writes the times of automatic conversion in the chosen clock', async () => {
+  const { createFootageConverterController } = await import(pathToFileURL(path.join(__dirname, '../src/renderer/scripts/features/footageConverter.js')).href);
+  const at = (h, m) => new Date(2026, 11, 15, h, m).getTime();
+  for (const [h24, want] of [[true, /15:15.*00:05/], [false, /3:15\sPM.*12:05\sAM/]]) {
+    const status = { textContent: '' };
+    const root = { querySelector: (sel) => (sel === '#converterAutoStatus' ? status : null), querySelectorAll: () => [], getElementById: () => null };
+    const api = {
+      getConverterAuto: async () => ({ ok: true, value: { settings: { enabled: true, configs: [{ sourceRoot: '' }] }, status: { sources: { '': { lastNewFiles: 0, lastCheckAt: at(15, 15) } }, nextCheckAt: at(0, 5) } } }),
+      getConverterCapabilities: async () => ({ ok: true, value: {} }),
+      getConverterDevices: async () => ({ ok: true, value: {} }),
+      getCurrentConverterJob: async () => ({ ok: true, value: null })
+    };
+    // (the words arrive after the line was drawn)
+    const pauseWords = new Promise((done) => setTimeout(() => done({ line: () => '', fresh: () => false, h24 }), 20));
+    const c = createFootageConverterController({ api, root, storage: null, autoPollMs: 0, getLocale: () => 'en-US', pauseWords });
+    await c.init();
+    try {
+      await new Promise((done) => setTimeout(done, 60));
+      assert.match(status.textContent, want);
+    } finally {
+      c.destroy();
+    }
+  }
+});
+
 test('the Studio Encoder shows the line from the shared words and hides it once the job runs', async () => {
   const words = await load();
   const { createFootageConverterController } = await import(pathToFileURL(path.join(__dirname, '../src/renderer/scripts/features/footageConverter.js')).href);

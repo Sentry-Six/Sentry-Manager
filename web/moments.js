@@ -7,13 +7,15 @@
 //     speedUnit: () => 'mph',      // or 'kmh'
 //     onPick: ({ clip, second, path }) => …,   // play this moment of the day shown
 //     now: () => ({ clip, second }),          // where the playhead is (Star this moment)
-//     openAt: ({ vehicle, day, clip, second }) => …  // a starred moment of another day
+//     openAt: ({ vehicle, day, clip, second }) => …, // a starred moment of another day
+//     lateOf: (clip, moment) => …  // seconds that clip began before its name (0: not known)
 //   });
 //
 // Above the list, the day in numbers (distance, time driving, top speed);
 // below it, Star this moment (with a note; it also protects the recording)
 // and the vehicle's starred moments from every day (/api/stars), each with
-// its note changeable in place (✎) and its star removable (×).
+// its note changeable in place (✎) and its star removable (×, with Undo for
+// some seconds: the note is kept until then).
 //   moments.load(vehicleId, day);
 //   moments.destroy();
 //
@@ -42,10 +44,12 @@ const CSS = `
 .sentry-moments-sum{display:flex;flex-wrap:wrap;gap:4px 14px;margin:2px 0 6px;font-variant-numeric:tabular-nums}
 .sentry-moments-sum b{font-weight:700}
 .sentry-moments-h{margin:12px 0 2px;font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;opacity:.75}
-.sentry-moments-starbtn,.sentry-moments-form button{all:unset;box-sizing:border-box;cursor:pointer;padding:6px 10px;border-radius:6px;
+.sentry-moments-starbtn,.sentry-moments-undo,.sentry-moments-form button{all:unset;box-sizing:border-box;cursor:pointer;padding:6px 10px;border-radius:6px;
   border:1px solid rgba(127,127,127,.4);font-weight:600;text-align:center}
-.sentry-moments-starbtn:hover,.sentry-moments-form button:hover{background:rgba(127,127,127,.14)}
-.sentry-moments-starbtn:focus-visible,.sentry-moments-form button:focus-visible{outline:2px solid currentColor}
+.sentry-moments-undo{justify-self:start;align-self:flex-start;margin:2px 0 4px}
+.sentry-moments-undo:disabled{opacity:.5;cursor:default}
+.sentry-moments-starbtn:hover,.sentry-moments-undo:hover,.sentry-moments-form button:hover{background:rgba(127,127,127,.14)}
+.sentry-moments-starbtn:focus-visible,.sentry-moments-undo:focus-visible,.sentry-moments-form button:focus-visible{outline:2px solid currentColor}
 .sentry-moments-form{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
 /* (hidden until Star this moment: a page without a [hidden] rule of its own still hides it) */
 .sentry-moments [hidden]{display:none !important}
@@ -59,6 +63,9 @@ const CSS = `
 .sentry-moments .sentry-moments-starred .sentry-moments-row{grid-template-columns:10px 1fr}
 .sentry-moments-del{all:unset;cursor:pointer;padding:4px 8px;border-radius:6px;opacity:.6;font-size:16px;line-height:1}
 .sentry-moments-del:hover,.sentry-moments-del:focus-visible{opacity:1;background:rgba(127,127,127,.14)}
+/* touch screens: the pencil and the × side by side are at least 40 px each */
+@media (pointer:coarse){.sentry-moments-del{box-sizing:border-box;min-width:40px;min-height:40px;padding:0;display:inline-grid;place-items:center}
+  .sentry-moments-undo{min-height:40px;min-width:64px}}
 `;
 
 function addCss() {
@@ -85,7 +92,7 @@ const defaultClock = (hms) => {
   return `${h % 12 || 12}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
 };
 
-export function createMoments(container, { clock = defaultClock, speedUnit = () => 'mph', onPick = () => {}, now = null, openAt = null } = {}) {
+export function createMoments(container, { clock = defaultClock, speedUnit = () => 'mph', onPick = () => {}, now = null, openAt = null, lateOf = null } = {}) {
   addCss();
   const root = document.createElement('div');
   root.className = 'sentry-moments';
@@ -94,7 +101,8 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
       <form class="sentry-moments-form" hidden><input type="text" maxlength="200" placeholder="A note (optional): pothole, near miss…" aria-label="Note for this moment">
       <span class="sentry-moments-note" data-star-at></span><button type="submit">Save</button><button type="button" data-cancel>Cancel</button></form></div>` : ''}
     <p class="sentry-moments-h" hidden>Starred</p><div class="sentry-moments-starlist"></div>
-    <p class="sentry-moments-note sentry-moments-status" role="status" hidden></p>`;
+    <p class="sentry-moments-note sentry-moments-status" role="status" hidden></p>
+    <button type="button" class="sentry-moments-undo" hidden>Undo</button>`;
   container.appendChild(root);
   const sumEl = root.querySelector('.sentry-moments-sum');
   const list = root.querySelector('.sentry-moments-list');
@@ -103,17 +111,23 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
   const starBtn = root.querySelector('.sentry-moments-starbtn');
   const form = root.querySelector('.sentry-moments-form');
   const status = root.querySelector('.sentry-moments-status');
+  const undoBtn = root.querySelector('.sentry-moments-undo');
   let statusTimer = 0;
-  // a short message under the starred list (a star that could not be removed, a list that could not load)
-  function showStatus(text, ms = 6000) {
+  let gone = null; // the star just removed, while Undo can put it back
+  // a short message under the starred list (a star that could not be removed, a list that could not
+  // load, a star removed: then with Undo)
+  function showStatus(text, ms = 6000, undo = null) {
     clearTimeout(statusTimer);
+    gone = undo;
+    undoBtn.hidden = !undo;
+    undoBtn.disabled = false;
     status.textContent = text || '';
     status.hidden = !text;
-    if (text && ms) statusTimer = setTimeout(() => { status.hidden = true; }, ms);
+    if (text && ms) statusTimer = setTimeout(() => showStatus(''), ms);
   }
   let items = [];
   let stars = [];
-  let last = { moments: [] };
+  let last = null; // the answer drawn; none while it is on its way or could not be loaded
   let seq = 0;
   let vehicle = null;
   let shownDay = null;
@@ -130,7 +144,7 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
   const distance = (m) => (speedUnit() === 'kmh' ? `${(m / 1000).toFixed(m < 10000 ? 1 : 0)} km` : `${(m / 1609.344).toFixed(m < 16093 ? 1 : 0)} mi`);
   const duration = (sec) => footMinutes(Math.max(1, Math.round(sec / 60)));
   const dayText = (d) => { try { return new Date(`${d}T12:00:00`).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }); } catch { return d; } };
-  const timeOf = (x) => { const at = timeAfter(x.clip, x.second); return at ? clock(at) : x.clip; };
+  const timeOf = (x) => { const at = timeAfter(x.clip, x.second, lateOf?.(x.clip, x) || 0); return at ? clock(at) : x.clip; };
   const send = (method, url, body) => fetch(url, { method, credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'sentry-six-manager' }, body: body ? JSON.stringify(body) : undefined })
     .then(async (r) => { const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.error || 'That did not work.'); return d; });
 
@@ -182,7 +196,8 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
       if (!r.ok) throw new Error(d.error || 'Could not load starred moments.');
       got = d.stars || [];
     } catch (err) {
-      if (mine !== starSeq) return;
+      // (while Undo is offered, its line stays: the list was brought up to date without this)
+      if (mine !== starSeq || gone) return;
       // (an unreachable server is not "no stars": the list shown stays, with the reason)
       if (stars.length && stars[0].vehicle !== forCar) { stars = []; drawStars(); }
       showStatus(`Could not load starred moments: ${err.name === 'TimeoutError' ? 'the server took too long' : err.message}`, 0);
@@ -213,10 +228,19 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
       un.disabled = true;
       const id = un.dataset.unstar;
       try {
-        await send('DELETE', `/api/stars/${encodeURIComponent(id)}`);
+        const star = stars.find((x) => String(x.id) === id);
+        const forCar = vehicle;
+        const res = await send('DELETE', `/api/stars/${encodeURIComponent(id)}`);
         // removed: gone from the list now, even if the reload below fails
         stars = stars.filter((x) => String(x.id) !== id);
         drawStars();
+        // (another car picked meanwhile: its list says nothing of this one's star)
+        if (star && forCar === vehicle) {
+          showStatus(`Star removed.${res?.unprotected ? ' Its recording is no longer protected, so cleanup may remove it.' : ''}`, 10000, { ...star, vehicle: star.vehicle || forCar });
+          // (the button pressed is gone: the keyboard goes on from here. Not after a mouse or a
+          // finger: Space is to play the video then, not to press Undo)
+          if (e.detail === 0 && document.activeElement === document.body) undoBtn.focus({ preventScroll: true });
+        }
       } catch (err) {
         showStatus(`The star could not be removed: ${err.message}`);
       }
@@ -226,6 +250,23 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
       return;
     }
     if (e.target.closest('[data-cancel]')) closeStar();
+  });
+  // Undo: the same moment starred again, with its note (and its recording protected again)
+  undoBtn.addEventListener('click', async () => {
+    const star = gone;
+    if (!star || undoBtn.disabled) return;
+    clearTimeout(statusTimer); // (it does not go away while the server answers)
+    undoBtn.disabled = true;
+    try {
+      const res = await send('POST', '/api/stars', { vehicle: star.vehicle, clip: star.clip, second: star.second, note: star.note || '' });
+      // (another star removed meanwhile: its own line and Undo stay, the list still gets this one)
+      if (gone === star) showStatus(res?.protected ? 'The star is back, and its recording is protected.'
+        : `The star is back, but its recording is not protected: ${res?.notProtected || 'no recording was found for this clip'}. Cleanup may still remove it.`, 10000);
+      if (star.vehicle === vehicle) await loadStars();
+    } catch (err) {
+      // (the note cannot be had anywhere else now: it stays to be read, and Undo to be tried again)
+      if (gone === star) showStatus(`The star could not be put back: ${err.message}${star.note ? ` (its note: ${star.note})` : ''}`, 0, star);
+    }
   });
   starBtn?.addEventListener('click', () => {
     const at = now?.();
@@ -290,9 +331,13 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
   return {
     async load(vehicleId, day) {
       const mine = ++seq;
-      if ((vehicleId || null) !== vehicle) closeStar();
+      if ((vehicleId || null) !== vehicle) {
+        closeStar();
+        if (gone) showStatus(''); // (another car: nothing to undo here)
+      }
       vehicle = vehicleId || null;
       shownDay = day || null;
+      last = null;
       if (!vehicleId || !day) { list.innerHTML = ''; loadStars(); return; }
       list.innerHTML = '<p class="sentry-moments-note">Looking…</p>';
       loadStars();
@@ -306,8 +351,11 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
         if (mine === seq) list.innerHTML = `<p class="sentry-moments-note">${esc(err.message)}</p>`;
       }
     },
-    /** Draw again (the speed unit changed). */
-    refresh() { draw(last); drawStars(); },
+    /** Draw again (the speed unit changed). A star's note being typed is left alone. */
+    refresh() {
+      if (last) draw(last);
+      if (!starList.querySelector('[data-renote-form]')) drawStars();
+    },
     destroy() { seq++; starSeq++; clearTimeout(statusTimer); root.remove(); }
   };
 }

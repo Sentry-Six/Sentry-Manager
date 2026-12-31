@@ -6,15 +6,19 @@
 //! the clip filmstrips (src/main/clipThumbnails.js). Nothing here writes to
 //! the footage.
 
+use super::clip_starts::{self, Lates};
 use super::ctx::Ctx;
 use super::js;
+use super::telemetry_api::{Limiter, Places};
+use crate::mp4;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// path.resolve of an absolute path: . and .. taken out
@@ -115,8 +119,7 @@ impl Guard {
 
 /// The Recycle Bin and binned files are never read through the viewer.
 pub fn hidden_path(p: &Path) -> bool {
-    let s = p.to_string_lossy();
-    s.contains("/.sentry-recycle-bin/") || s.ends_with("/.sentry-recycle-bin") || s.ends_with(".binned")
+    crate::media::hidden_path(&p.to_string_lossy())
 }
 
 pub fn deny_list(ctx: &dyn Ctx) -> Vec<PathBuf> {
@@ -147,26 +150,138 @@ pub fn readable(ctx: &dyn Ctx) -> Guard {
     g
 }
 
+/// What a watch-only caller may read of the vehicles' folders (a vehicle may point at a share that
+/// holds other files too): the folders, but for those whose name starts with a dot, and in them
+/// the videos, the event files Tesla writes, and whatever else the scan lists with a recording.
+/// The app's own folders (converted copies, thumbnails, filmstrips, exports) are read whole.
+pub struct FootageOnly {
+    /// real paths
+    own: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
+}
+
+impl FootageOnly {
+    fn own(ctx: &dyn Ctx) -> Vec<PathBuf> {
+        let data = ctx.data_dir();
+        ["converted", "thumbnails", "clip-thumbnails", "exports"].map(|d| data.join(d)).to_vec()
+    }
+
+    /// None for a caller who may read all of the vehicles' folders.
+    pub fn of(ctx: &dyn Ctx) -> Option<FootageOnly> {
+        if !ctx.watch_only() {
+            return None;
+        }
+        let real = |list: Vec<PathBuf>| -> Vec<PathBuf> { list.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect() };
+        Some(FootageOnly { own: real(Self::own(ctx)), roots: real(allowed(ctx).roots) })
+    }
+
+    /// Whether `real` (a real path) may be read; `dir`: it is a folder.
+    pub fn serves(&self, real: &Path, dir: bool) -> bool {
+        self.own.iter().any(|r| real.starts_with(r)) || self.roots.iter().any(|r| real.strip_prefix(r).is_ok_and(|rel| footage_rel(&rel.to_string_lossy(), dir)))
+    }
+}
+
+/// Whether a path below a vehicle's folder is a folder or a file of footage.
+fn footage_rel(rel: &str, dir: bool) -> bool {
+    if rel.split('/').any(|part| part.starts_with('.')) {
+        return false;
+    }
+    let name = rel.rsplit('/').next().unwrap_or("").to_lowercase();
+    dir || [".mp4", ".mov", ".avi", ".mkv"].iter().any(|end| name.ends_with(end)) || ["event.json", "event.png", "thumb.png"].contains(&name.as_str()) || crate::footage::classify(rel).is_some()
+}
+
+/// What this caller may read through the viewer.
+pub struct Reach {
+    pub guard: Guard,
+    only: Option<FootageOnly>,
+}
+
+pub fn reach(ctx: &dyn Ctx) -> Reach {
+    Reach { guard: readable(ctx), only: FootageOnly::of(ctx) }
+}
+
+impl Reach {
+    /// The real path of p when this caller may read it (never the Recycle Bin).
+    pub fn find(&self, p: &str) -> Option<PathBuf> {
+        self.guard.resolve(p).filter(|r| !hidden_path(r) && self.only.as_ref().is_none_or(|o| o.serves(r, r.is_dir())))
+    }
+
+    fn confined(&self, body: &Value) -> Result<PathBuf, (u16, String)> {
+        self.find(&path_of(body)).ok_or_else(|| (403, DENIED.to_string()))
+    }
+}
+
 fn converter_part(name: &str) -> bool {
     name.starts_with("TEMP-H265-") || name.starts_with("TEMP-AV1-") || name.starts_with("BACKUP-") || name.find(".sentry-six-").is_some_and(|i| name[i + 12..].ends_with(".partial"))
 }
 
+/// What readDir lists of a folder: a flat RecentClips can hold tens of thousands of clips, and the
+/// Viewer needs only the days there are, then the clips of one.
+pub enum Only {
+    All,
+    /// the files whose name starts with this day
+    Day(String),
+    /// the sub-folders, and the first clip of each day
+    Days,
+}
+
+/// The day of a clip named as the car names it ("2026-01-01_08-00-00-front.mp4").
+fn clip_day(name: &str) -> Option<&str> {
+    let day = name.get(..10).filter(|d| crate::footage::is_day_shape(d))?;
+    (name.as_bytes().get(10) == Some(&b'_') && name.ends_with(".mp4")).then_some(day)
+}
+
 /// readDir: symlinks, the bin and the converter's work files left out
 pub fn read_dir(dir: &Path) -> std::io::Result<Vec<Value>> {
-    let mut out = Vec::new();
-    // (libuv's scandir lists names sorted, byte by byte)
-    let mut list: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
-    list.sort_by(|a, b| a.file_name().as_encoded_bytes().cmp(b.file_name().as_encoded_bytes()));
-    for e in list {
+    read_dir_only(dir, &Only::All).map(|(list, _)| list)
+}
+
+/// readDir of what was asked for, and whether the folder holds anything at all (a day without
+/// clips is not an empty folder).
+fn read_dir_only(dir: &Path, only: &Only) -> std::io::Result<(Vec<Value>, bool)> {
+    let mut any = false;
+    let mut kept: Vec<(std::ffi::OsString, String, std::fs::FileType)> = Vec::new();
+    let mut first: HashMap<String, usize> = HashMap::new(); // a day's place in kept
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
         let t = e.file_type()?;
-        let name = e.file_name().to_string_lossy().into_owned();
-        let p = dir.join(&name);
-        if t.is_symlink() || hidden_path(&p) || converter_part(&name) {
+        let raw = e.file_name();
+        let name = raw.to_string_lossy().into_owned();
+        if t.is_symlink() || hidden_path(&dir.join(&name)) || converter_part(&name) {
             continue;
         }
-        out.push(json!({ "name": name, "isDirectory": t.is_dir(), "isFile": t.is_file(), "path": p.to_string_lossy() }));
+        any = true;
+        match only {
+            Only::All => {}
+            Only::Day(day) => {
+                if !t.is_file() || !name.starts_with(day.as_str()) {
+                    continue;
+                }
+            }
+            Only::Days if t.is_dir() => {}
+            Only::Days => {
+                let Some(day) = clip_day(&name).filter(|_| t.is_file()) else { continue };
+                if let Some(i) = first.get(day).copied() {
+                    if raw.as_encoded_bytes() < kept[i].0.as_encoded_bytes() {
+                        kept[i] = (raw, name, t);
+                    }
+                    continue;
+                }
+                first.insert(day.to_string(), kept.len());
+            }
+        }
+        kept.push((raw, name, t));
     }
-    Ok(out)
+    // (libuv's scandir lists names sorted, byte by byte)
+    kept.sort_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
+    let list = kept
+        .into_iter()
+        .map(|(_, name, t)| {
+            let p = dir.join(&name);
+            json!({ "name": name, "isDirectory": t.is_dir(), "isFile": t.is_file(), "path": p.to_string_lossy() })
+        })
+        .collect();
+    Ok((list, any))
 }
 
 pub fn stat(p: &Path) -> Value {
@@ -294,6 +409,23 @@ fn mark_clock_back(ctx: &dyn Ctx, dir: &Path, list: &mut [Value]) {
     }
 }
 
+/// The clips the car named late say by how many seconds (lateS), for the times the Viewer shows.
+fn mark_late(ctx: &dyn Ctx, dir: &Path, list: &mut [Value], lates: &dyn Fn(&str) -> Option<Lates>) {
+    for v in ctx.vehicles() {
+        let root = std::fs::canonicalize(&v.root).unwrap_or(v.root);
+        let Ok(below) = dir.strip_prefix(&root) else { continue };
+        let Some(late) = lates(&v.id) else { continue };
+        for e in list.iter_mut() {
+            if e["isFile"] != json!(true) {
+                continue;
+            }
+            if let Some(s) = late.of(&below.join(e["name"].as_str().unwrap_or("")).to_string_lossy()) {
+                e["lateS"] = json!(s);
+            }
+        }
+    }
+}
+
 pub fn read_dir_route(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String)> {
     let away = || (503, "The folder could not be read: its share does not answer right now.".to_string());
     // (a vehicle's folder while its share is down: never told as empty, or as outside the shares)
@@ -301,14 +433,28 @@ pub fn read_dir_route(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String
         let abs = resolve_abs(&path_of(body));
         ctx.vehicles().iter().any(|v| inside(&abs, &resolve_abs(&v.root.to_string_lossy())) && (!ctx.share_healthy(&v.id) || std::fs::canonicalize(&abs).is_err_and(|e| no_answer(&e))))
     };
-    let real = match confined(&readable(ctx), body) {
+    let reach = reach(ctx);
+    let real = match reach.confined(body) {
         Ok(r) => r,
         Err(_) if down() => return Err(away()),
         Err(e) => return Err(e),
     };
-    match read_dir(&real) {
-        Ok(mut list) if !list.is_empty() => {
+    let only = match body.get("day") {
+        None | Some(Value::Null) if body.get("daysOnly") == Some(&json!(true)) => Only::Days,
+        None | Some(Value::Null) => Only::All,
+        Some(Value::String(d)) if crate::footage::is_day_shape(d) => Only::Day(d.clone()),
+        Some(_) => return Err((400, "Give the day as YYYY-MM-DD.".into())),
+    };
+    match read_dir_only(&real, &only) {
+        Ok((mut list, true)) => {
+            if let Some(only) = &reach.only {
+                list.retain(|e| only.serves(&real.join(e["name"].as_str().unwrap_or("")), e["isDirectory"] == json!(true)));
+            }
             mark_clock_back(ctx, &real, &mut list);
+            // (a list of the days only shows no times)
+            if !matches!(only, Only::Days) {
+                mark_late(ctx, &real, &mut list, &clip_starts::lates);
+            }
             Ok(Value::Array(list))
         }
         Err(e) if no_answer(&e) => Err(away()),
@@ -318,23 +464,152 @@ pub fn read_dir_route(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String
 }
 
 pub fn read_file_route(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String)> {
-    let g = readable(ctx);
-    let real = confined(&g, body)?;
-    match read_text_confined(&real, &g, 8 * 1024 * 1024) {
+    let reach = reach(ctx);
+    let real = reach.confined(body)?;
+    match read_text_confined(&real, &reach.guard, 8 * 1024 * 1024) {
         Some(text) => Ok(json!({ "text": text })),
         None => Err((404, "Not readable".into())),
     }
 }
 
 pub fn exists_route(ctx: &dyn Ctx, body: &Value) -> Value {
-    json!(readable(ctx).resolve(&path_of(body)).is_some_and(|r| !hidden_path(&r)))
+    json!(reach(ctx).find(&path_of(body)).is_some())
 }
 
 pub fn stat_route(ctx: &dyn Ctx, body: &Value) -> Value {
-    match readable(ctx).resolve(&path_of(body)) {
-        Some(r) if !hidden_path(&r) => stat(&r),
-        _ => Value::Null,
+    reach(ctx).find(&path_of(body)).map_or(Value::Null, |r| stat(&r))
+}
+
+/// The most clips one request may ask the length of (web/electronApiShim.js asks for as many).
+const DURATIONS_MOST: usize = 400;
+/// Clip headers read at once, for all requests together: a few small reads each, from a share.
+const DURATIONS_AT_ONCE: usize = 4;
+/// The page waits 30 seconds for its answer: clips not reached before that are null, so it still
+/// gets the lengths there are.
+const DURATIONS_WAIT: Duration = Duration::from_secs(20);
+
+static HEADER_READS: LazyLock<Arc<Limiter>> = LazyLock::new(|| Limiter::new(|| DURATIONS_AT_ONCE));
+
+/// Requests for lengths answered at once, in all and for one caller: each holds server threads.
+static DURATIONS_ASKED: LazyLock<Places> = LazyLock::new(|| Places::new(30, 15));
+
+/// (units a second, length in those units) of an mvhd or mdhd box; None when it does not say.
+fn box_time(p: &[u8]) -> Option<(f64, f64)> {
+    let int = |at: usize, n: usize| p.get(at..at + n).map(|b| b.iter().fold(0u64, |v, x| v << 8 | *x as u64));
+    let (scale, length, unknown) = match *p.first()? {
+        0 => (int(12, 4)?, int(16, 4)?, u32::MAX as u64),
+        1 => (int(20, 4)?, int(24, 8)?, u64::MAX),
+        _ => return None,
+    };
+    (scale > 0 && length > 0 && length != unknown).then_some((scale as f64, length as f64))
+}
+
+/// A clip's length as every browser reports it (video.duration): the movie's own. Browsers differ
+/// in whether they take the movie's, the longest track's or the edit list's, so it is only told
+/// when those are the same but for the movie clock's rounding, and None otherwise: the page then
+/// measures the clip itself.
+fn movie_seconds(tree: &mp4::Tree) -> Option<f64> {
+    let movie_box = match tree.root.find_all(b"mvhd").as_slice() {
+        [one] => *one,
+        _ => return None,
+    };
+    let (scale, length) = box_time(tree.payload(movie_box).ok()?)?;
+    let movie = length / scale;
+    let same = |seconds: f64| (seconds - movie).abs() <= 1.0 / scale + 1e-6;
+    let mut longest = 0f64;
+    for track in tree.root.find_all(b"mdhd") {
+        let (units, length) = box_time(tree.payload(track).ok()?)?;
+        longest = longest.max(length / units);
     }
+    // (open_tree took only edit lists of one entry from the start, at normal speed)
+    for list in tree.root.find_all(b"elst") {
+        let p = tree.payload(list).ok()?;
+        let width = if *p.first()? == 1 { 8 } else { 4 };
+        let edit = p.get(8..8 + width)?.iter().fold(0u64, |v, x| v << 8 | *x as u64);
+        if edit != 0 && !same(edit as f64 / scale) {
+            return None;
+        }
+    }
+    // (in microseconds, as Chromium counts)
+    same(longest).then(|| (movie.max(longest) * 1e6).round() / 1e6)
+}
+
+/// The length of the clip at a path, from its header alone; None when the path is not allowed or
+/// the length is not certain.
+fn clip_seconds(reach: &Reach, p: &str) -> Option<f64> {
+    let real = reach.find(p)?;
+    // (O_NONBLOCK: something that is not a file never keeps the open waiting)
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(real).ok()?;
+    if !f.metadata().ok()?.is_file() || !reach.guard.fd_inside(&f) {
+        return None;
+    }
+    movie_seconds(&mp4::open_tree(&f).ok()?)
+}
+
+/// POST /api/studio/durations: { paths } to { durations }, seconds or null, one for each path in
+/// the order asked.
+pub fn durations_route(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String)> {
+    let none = Vec::new();
+    let paths = body.get("paths").and_then(Value::as_array).unwrap_or(&none);
+    if paths.len() > DURATIONS_MOST {
+        return Err((400, format!("Ask for at most {DURATIONS_MOST} clips at once.")));
+    }
+    // (too many at once: none known, and the page measures its clips itself)
+    let Some(_place) = DURATIONS_ASKED.take(&ctx.who()) else { return Ok(json!({ "durations": vec![Value::Null; paths.len()] })) };
+    let until = Instant::now() + DURATIONS_WAIT;
+    // The caller's role is request-local. Only collect configured paths here: even resolving
+    // a root can block on a dead share, so that belongs in the limited reader below.
+    let all = readable(ctx);
+    let own = ctx.watch_only().then(|| FootageOnly::own(ctx));
+    let read = move |p: &str| {
+        let abs = resolve_abs(p);
+        let roots = all.roots.iter().filter(|r| inside(&abs, &resolve_abs(&r.to_string_lossy()))).cloned().collect();
+        let guard = Guard { roots, deny: all.deny.clone() };
+        let only = own.as_ref().map(|dirs| {
+            let mut only = FootageOnly { own: Vec::new(), roots: Vec::new() };
+            for r in &guard.roots {
+                let Ok(real) = std::fs::canonicalize(r) else { continue };
+                if dirs.contains(r) { only.own.push(real) } else { only.roots.push(real) }
+            }
+            only
+        });
+        clip_seconds(&Reach { guard, only }, p)
+    };
+    Ok(json!({ "durations": durations(&HEADER_READS, paths, until, read) }))
+}
+
+fn durations(limit: &'static Limiter, paths: &[Value], until: Instant, read: impl Fn(&str) -> Option<f64> + Sync + Send + 'static) -> Vec<Value> {
+    let mut out = vec![Value::Null; paths.len()];
+    let paths = Arc::new(paths.iter().map(|p| p.as_str().map(String::from)).collect::<Vec<_>>());
+    let (next, read) = (Arc::new(AtomicUsize::new(0)), Arc::new(read));
+    let (send, recv) = std::sync::mpsc::channel();
+    for worker in 0..DURATIONS_AT_ONCE.min(paths.len()) {
+        // Only wait for the first slot. Reserve it before spawning and hold it until the
+        // thread exits, even if a stalled filesystem outlives the response.
+        let wait = if worker == 0 { until } else { Instant::now() };
+        let Some(slot) = limit.take_until(wait) else { break };
+        if Instant::now() >= until {
+            break;
+        }
+        let (paths, next, read, send) = (paths.clone(), next.clone(), read.clone(), send.clone());
+        let _ = std::thread::Builder::new().name("clip-duration".into()).spawn(move || {
+            let _slot = slot;
+            while Instant::now() < until {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(p) = paths.get(i) else { break };
+                if let Some(seconds) = p.as_deref().and_then(&*read) {
+                    if Instant::now() >= until || send.send((i, seconds)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    drop(send);
+    while let Ok((i, seconds)) = recv.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        out[i] = json!(seconds);
+    }
+    out
 }
 
 pub fn browse(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String)> {
@@ -458,8 +733,25 @@ impl ClipStrips {
         if !md.is_file() || md.size() == 0 {
             return None;
         }
-        let m = js::js_round(crate::scanner::ms_of(md.mtime(), md.mtime_nsec()));
-        Some(self.dir.join(format!("{}.jpg", js::sha1_hex(format!("{}\0{}\0{}", video.to_string_lossy(), md.size(), js::num(m)).as_bytes()))))
+        Some(self.cache_path_of(video, md.size(), crate::scanner::ms_of(md.mtime(), md.mtime_nsec())))
+    }
+
+    /// The strip of a clip of this size and time
+    fn cache_path_of(&self, video: &Path, size: u64, mtime_ms: f64) -> PathBuf {
+        let m = js::js_round(mtime_ms);
+        self.dir.join(format!("{}.jpg", js::sha1_hex(format!("{}\0{size}\0{}", video.to_string_lossy(), js::num(m)).as_bytes())))
+    }
+
+    /// The clip was converted in place and shows the same pictures: the strip made from the
+    /// original (of this size and time) becomes the converted clip's, unless it has one of its own.
+    pub fn carry_over(&self, video: &Path, old_size: u64, old_mtime_ms: f64) {
+        let Some(new) = self.cache_path_for(video) else { return };
+        let old = self.cache_path_of(video, old_size, old_mtime_ms);
+        let made = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.len() > 0);
+        // (one that cannot be moved is made again when it is asked for)
+        if old != new && made(&old) && !made(&new) {
+            let _ = std::fs::rename(&old, &new);
+        }
     }
 
     fn generate(&self, video: &Path, target: &Path) -> Option<PathBuf> {
@@ -572,9 +864,9 @@ impl ClipStrips {
 }
 
 pub fn thumbnail_route(ctx: &dyn Ctx, strips: &Arc<ClipStrips>, body: &Value) -> Value {
-    let Some(real) = readable(ctx).resolve(&path_of(body)) else { return Value::Null };
+    let Some(real) = reach(ctx).find(&path_of(body)) else { return Value::Null };
     let lower = real.to_string_lossy().to_lowercase();
-    if hidden_path(&real) || !(lower.ends_with(".mp4") || lower.ends_with(".mov")) {
+    if !(lower.ends_with(".mp4") || lower.ends_with(".mov")) {
         return Value::Null;
     }
     strips.get(&real).map_or(Value::Null, |p| json!(p.to_string_lossy()))
@@ -759,6 +1051,211 @@ mod tests {
     }
 
     #[test]
+    fn the_bin_is_hidden_in_any_letter_case() {
+        for p in ["/c/.sentry-recycle-bin", "/c/.Sentry-Recycle-BIN/a.mp4", "/c/.SENTRY-RECYCLE-BIN/x/a.mp4", "/c/a.mp4.binned", "/c/a.mp4.BINNED", "/c/a.mp4.Binned"] {
+            assert!(hidden_path(Path::new(p)) && crate::media::hidden_path(p), "{p}");
+        }
+        for p in ["/c/my.sentry-recycle-bin-notes", "/c/x.sentry-recycle-bin/a.mp4", "/c/binned.mp4", "/c/a.binned/b.mp4", "/c/TeslaCam/a.mp4"] {
+            assert!(!hidden_path(Path::new(p)) && !crate::media::hidden_path(p), "{p}");
+        }
+        // a share that ignores letter case opens the bin under any spelling
+        let car = Car::new("bin-case");
+        std::fs::create_dir_all(car.root.join(".SENTRY-RECYCLE-BIN")).unwrap();
+        let clip = car.root.join(".SENTRY-RECYCLE-BIN/a.mp4");
+        std::fs::write(&clip, b"x").unwrap();
+        assert_eq!(exists_route(&*car.ctx, &json!({ "path": clip.to_string_lossy() })), json!(false));
+    }
+
+    #[test]
+    fn a_watch_only_caller_reads_the_footage_and_nothing_else_of_a_vehicles_folder() {
+        let car = Car::new("watch-only");
+        let event = "TeslaCam/SentryClips/2026-12-12_10-00-00";
+        let footage = [format!("{event}/2026-12-12_09-59-00-front.mp4"), format!("{event}/event.json"), format!("{event}/thumb.png"), format!("{event}/event.mp4"), "TeslaCam/RecentClips/other.MP4".into(), "trip.mov".into()];
+        let others = ["notes.txt", "config.json", ".sentryusb/device-status.json", ".private/a.mp4", "Documents/a.pdf", "TeslaCam/RecentClips/notes.txt"];
+        for rel in footage.iter().map(String::as_str).chain(others) {
+            let p = car.root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"{}").unwrap();
+        }
+        for d in ["clip-thumbnails", "converted"] {
+            std::fs::create_dir_all(car.data.join(d)).unwrap();
+        }
+        let strip = car.data.join("clip-thumbnails/s.jpg");
+        std::fs::write(&strip, b"x").unwrap();
+        let ctx = &*car.ctx;
+        let body = |p: &Path| json!({ "path": p.to_string_lossy() });
+        // (whether each of the four routes gives the file)
+        let gives = |p: &Path| {
+            let b = body(p);
+            let all = [read_file_route(ctx, &b).is_ok(), exists_route(ctx, &b) == json!(true), !stat_route(ctx, &b).is_null(), reach(ctx).find(&p.to_string_lossy()).is_some()];
+            assert!(all.iter().all(|x| *x == all[0]), "{p:?}: {all:?}");
+            all[0]
+        };
+        let names = |rel: &str| read_dir_route(ctx, &body(&car.root.join(rel))).map(|l| l.as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()).map_err(|e| e.0);
+        for rel in footage.iter().map(String::as_str).chain(others) {
+            assert!(gives(&car.root.join(rel)), "an admin: {rel}");
+        }
+        assert_eq!(names("").unwrap(), [".private", ".sentryusb", "Documents", "TeslaCam", "config.json", "notes.txt", "trip.mov"]);
+        car.ctx.watch_only.store(true, std::sync::atomic::Ordering::SeqCst);
+        for rel in &footage {
+            assert!(gives(&car.root.join(rel)), "{rel}");
+        }
+        for rel in others {
+            assert!(!gives(&car.root.join(rel)), "{rel}");
+        }
+        assert!(gives(&strip), "the app's own pictures");
+        assert_eq!(names("").unwrap(), ["Documents", "TeslaCam", "trip.mov"]);
+        assert_eq!(names("Documents").unwrap(), Vec::<String>::new());
+        assert_eq!(names(".sentryusb"), Err(403));
+        assert_eq!(names(&event).unwrap(), ["2026-12-12_09-59-00-front.mp4", "event.json", "event.mp4", "thumb.png"]);
+        assert_eq!(names("TeslaCam/RecentClips").unwrap(), ["other.MP4"]);
+    }
+
+    #[test]
+    fn a_folder_can_be_listed_by_its_days_or_for_one_day() {
+        let car = Car::new("readdir-day");
+        let dir = car.root.join("TeslaCam/RecentClips");
+        std::fs::create_dir_all(dir.join("2026-12-10")).unwrap();
+        std::fs::create_dir_all(dir.join("2026-12-12_folder")).unwrap();
+        for name in ["2026-12-12_10-01-00-front.mp4", "2026-12-12_10-00-00-front.mp4", "2026-12-12_10-00-00-back.mp4", "2026-12-12_10-00-00.txt", "2026-12-13_00-00-00-front.mp4", "2026-12-14_00-00-00.txt", "2026-12-15-front.mp4", "other.mp4", "TEMP-H265-2026-12-16_00-00-00-front.mp4"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::os::unix::fs::symlink("/etc/hostname", dir.join("2026-12-11_10-00-00-front.mp4")).unwrap();
+        let read = |more: Value| {
+            let mut body = json!({ "path": dir.to_string_lossy() });
+            body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            read_dir_route(&*car.ctx, &body)
+        };
+        let names = |more: Value| read(more).unwrap().as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(json!({ "daysOnly": true })), ["2026-12-10", "2026-12-12_10-00-00-back.mp4", "2026-12-12_folder", "2026-12-13_00-00-00-front.mp4"]);
+        assert_eq!(names(json!({ "day": "2026-12-12" })), ["2026-12-12_10-00-00-back.mp4", "2026-12-12_10-00-00-front.mp4", "2026-12-12_10-00-00.txt", "2026-12-12_10-01-00-front.mp4"]);
+        assert_eq!(names(json!({ "day": null, "daysOnly": false })), names(json!({})));
+        assert_eq!(names(json!({})).len(), 10);
+        // the entries themselves are those of the whole list
+        let whole = read(json!({})).unwrap();
+        for e in read(json!({ "day": "2026-12-12" })).unwrap().as_array().unwrap() {
+            assert!(whole.as_array().unwrap().contains(e), "{e}");
+        }
+        for day in [json!("2026-12"), json!("2026-12-1x"), json!("2026-12-12_10"), json!(""), json!(5)] {
+            assert_eq!(read(json!({ "day": day })).unwrap_err().0, 400, "{day}");
+        }
+        assert_eq!(read_dir_route(&*car.ctx, &json!({ "path": "/etc", "day": "x" })).unwrap_err().0, 403);
+        // a day without clips is none, also while the share is said to be down: the folder was read
+        car.ctx.share_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(read(json!({ "day": "2020-01-01" })), Ok(json!([])));
+    }
+
+    /// A file's bytes with `put` written `at` bytes into the payload of its first box of a type.
+    fn patched(from: &Path, to: &Path, typ: &[u8; 4], at: usize, put: &[u8]) {
+        let mut b = std::fs::read(from).unwrap();
+        let i = b.windows(4).position(|w| w == typ).unwrap() + 4 + at;
+        b[i..i + put.len()].copy_from_slice(put);
+        std::fs::write(to, b).unwrap();
+    }
+
+    #[test]
+    fn clip_lengths_come_from_the_headers_or_are_null() {
+        let car = Car::new("durations");
+        let at = |name: &str| car.root.join("TeslaCam/RecentClips").join(name);
+        let good = at("a-front.mp4");
+        crate::viewer::testkit::drive(&good, &[10.0, 20.0], 37.0, -122.0);
+        let seven = at("b-front.mp4");
+        crate::viewer::testkit::clip(&seven, 4, &[None; 7], 4);
+        // the movie says another length than its track, none at all, or is cut off
+        patched(&good, &at("other.mp4"), b"mvhd", 16, &4000u32.to_be_bytes());
+        patched(&good, &at("rounded.mp4"), b"mvhd", 16, &8001u32.to_be_bytes());
+        patched(&good, &at("none.mp4"), b"mdhd", 16, &0u32.to_be_bytes());
+        patched(&good, &at("unknown.mp4"), b"mvhd", 16, &u32::MAX.to_be_bytes());
+        std::fs::write(at("cut.mp4"), &std::fs::read(&good).unwrap()[..60]).unwrap();
+        std::fs::write(at("c.mp4.binned"), std::fs::read(&good).unwrap()).unwrap();
+        std::os::unix::fs::symlink("/etc", car.root.join("out")).unwrap();
+        let p = |f: PathBuf| json!(f.to_string_lossy());
+        let ask = |paths: Vec<Value>| durations_route(&*car.ctx, &json!({ "paths": paths })).map(|v| v["durations"].clone());
+        let asked = vec![p(good.clone()), p(at("gone.mp4")), p(seven), p(at("other.mp4")), p(at("rounded.mp4")), p(at("none.mp4")), p(at("unknown.mp4")), p(at("cut.mp4")), p(at("c.mp4.binned")), p(car.root.join("out/hostname")), json!("/etc/hostname"), p(car.root.join("TeslaCam")), json!(5), p(good.clone())];
+        // (8 frames of 4 a second, and 7; the last movie is one tick of its clock longer)
+        let want = json!([2.0, null, 1.75, null, 2.00025, null, null, null, null, null, null, null, null, 2.0]);
+        assert_eq!(ask(asked).unwrap(), want);
+        assert_eq!(ask(vec![p(good.clone()); DURATIONS_MOST]).unwrap(), json!(vec![2.0; DURATIONS_MOST]));
+        assert_eq!(ask(vec![p(good.clone()); DURATIONS_MOST + 1]).unwrap_err().0, 400);
+        assert_eq!(durations_route(&*car.ctx, &Value::Null).unwrap(), json!({ "durations": [] }));
+        // no time left: as many answers, none known
+        let reach = reach(&*car.ctx);
+        assert_eq!(durations(&HEADER_READS, &[p(good.clone()), p(good)], Instant::now(), move |p| clip_seconds(&reach, p)), [Value::Null, Value::Null]);
+    }
+
+    #[test]
+    fn durations_use_only_the_requested_root_for_watch_only_access() {
+        let mut car = Car::new("duration-roots");
+        let hidden = car.root.join(".private");
+        let alias = car.root.with_file_name("other-car");
+        let clip = hidden.join("clip.mp4");
+        crate::viewer::testkit::drive(&clip, &[10.0, 20.0], 37.0, -122.0);
+        std::os::unix::fs::symlink(&hidden, &alias).unwrap();
+        let ctx = Arc::get_mut(&mut car.ctx).unwrap();
+        let mut other = ctx.vehicles[0].clone();
+        other.id = "other".into();
+        other.root = alias.clone();
+        ctx.vehicles.push(other);
+        ctx.watch_only.store(true, Ordering::SeqCst);
+        // An unrelated root must not be resolved and used to allow a hidden path of this car.
+        let paths = json!({ "paths": [clip, alias.join("clip.mp4"), alias.join("../footage/.private/clip.mp4")] });
+        assert_eq!(durations_route(ctx, &paths).unwrap()["durations"], json!([null, 2.0, null]));
+    }
+
+    #[test]
+    fn durations_return_in_order_before_a_stuck_read_finishes() {
+        static LIMIT: LazyLock<Arc<Limiter>> = LazyLock::new(|| Limiter::new(|| 2));
+        let (send, recv) = std::sync::mpsc::channel();
+        let gate = Mutex::new(recv);
+        let began = Instant::now();
+        let out = durations(&LIMIT, &[json!("2"), json!("slow"), json!("4"), Value::Null], began + Duration::from_millis(250), move |p| {
+            if p == "slow" {
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(3));
+                Some(3.0)
+            } else {
+                p.parse().ok()
+            }
+        });
+        let _ = send.send(());
+        assert_eq!(out, [json!(2.0), Value::Null, json!(4.0), Value::Null]);
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn timed_out_duration_reads_still_occupy_their_slots() {
+        static LIMIT: LazyLock<Arc<Limiter>> = LazyLock::new(|| Limiter::new(|| 1));
+        let (release, wait) = std::sync::mpsc::channel();
+        let gate = Mutex::new(wait);
+        let slow = durations(&LIMIT, &[json!("slow")], Instant::now() + Duration::from_millis(250), move |_| {
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(3));
+            None
+        });
+        assert_eq!(slow, [Value::Null]);
+        let again = || durations(&LIMIT, &[json!("fast")], Instant::now() + Duration::from_millis(50), |_| Some(1.0));
+        for _ in 0..3 {
+            assert_eq!(again(), [Value::Null], "a stuck reader still holds the one slot");
+        }
+        release.send(()).unwrap();
+        assert_eq!(again(), [json!(1.0)]);
+    }
+
+    #[test]
+    fn the_times_of_both_box_versions_are_read() {
+        let mut v0 = vec![0u8; 24];
+        v0[12..20].copy_from_slice(&[0, 0, 0x27, 0x10, 0, 0, 0x4e, 0x20]);
+        assert_eq!(box_time(&v0), Some((10000.0, 20000.0)));
+        let mut v1 = vec![0u8; 36];
+        v1[0] = 1;
+        v1[20..24].copy_from_slice(&1000u32.to_be_bytes());
+        v1[24..32].copy_from_slice(&60_000u64.to_be_bytes());
+        assert_eq!(box_time(&v1), Some((1000.0, 60000.0)));
+        assert_eq!(box_time(&v1[..30]), None, "cut short");
+        v1[24..32].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(box_time(&v1), None, "not known");
+        assert_eq!(box_time(&[]), None);
+    }
+
+    #[test]
     fn a_folder_of_a_share_that_is_down_is_not_told_as_empty() {
         let car = Car::new("readdir-down");
         std::fs::create_dir_all(car.root.join("empty")).unwrap();
@@ -795,6 +1292,44 @@ mod tests {
         put("2026-11-01_01-10-30", WINTER + HOUR);
         car.scan();
         assert_eq!(marks(), [false, false, false]);
+    }
+
+    #[test]
+    fn the_clips_named_late_say_so_in_their_folder() {
+        let car = Car::new("readdir-late");
+        let dir = car.root.join("RecentClips");
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["12-59-21-front", "13-00-51-back", "13-00-51-front", "13-01-26-front"].map(|t| format!("2026-11-10_{t}.mp4"));
+        for name in &names {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            std::io::Write::write_all(&mut &f, b"x").unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000)).unwrap();
+        }
+        car.scan();
+        let files = car.ctx.files.lock().unwrap()["v1"].clone();
+        let entries: serde_json::Map<String, Value> = [(0, 59), (2, 60), (3, 60)]
+            .into_iter()
+            .map(|(i, len)| {
+                let rel = format!("RecentClips/{}", names[i]);
+                let f = files.get(rel.as_str()).unwrap();
+                let entry = json!([f.size, f.mtime_ms, vec![1; len], null]);
+                (rel, entry)
+            })
+            .collect();
+        std::fs::create_dir_all(car.data.join("speeds/v1")).unwrap();
+        std::fs::write(car.data.join("speeds/v1/2026-11-10.json"), Value::Object(entries).to_string()).unwrap();
+        let pace = Arc::new(crate::viewer::pace::Pace::fixed(|| false));
+        let index = crate::viewer::speed_index::SpeedIndex::new(car.data.join("speeds"), car.ctx.clone(), pace, 0, Limiter::new(|| 1));
+        let starts = clip_starts::ClipStarts::new(car.ctx.clone(), index);
+        let real = std::fs::canonicalize(&dir).unwrap();
+        let mut list = read_dir(&real).unwrap();
+        mark_late(&*car.ctx, &real, &mut list, &|vid| starts.lates(vid));
+        let told: Vec<Option<&Value>> = list.iter().map(|e| e.get("lateS")).collect();
+        assert_eq!(told, [None, Some(&json!(25)), Some(&json!(25)), None]);
+        // (a folder of no vehicle)
+        let mut other = read_dir(&car.data).unwrap();
+        mark_late(&*car.ctx, &car.data, &mut other, &|vid| starts.lates(vid));
+        assert!(other.iter().all(|e| e.get("lateS").is_none()));
     }
 
     #[test]

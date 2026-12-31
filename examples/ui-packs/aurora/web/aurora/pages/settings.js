@@ -8,7 +8,7 @@ import {
 import nodesPage from './nodes.js';
 // the vehicle's car model and year (shared with every interface)
 import { carModelFields, wireCarModel, readCarModel } from '/web/carModelField.js';
-import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } from '/web/buildLabel.js';
+import { buildText, buildTip, behindText, latestText, latestTip, comingHtml, updateHowHtml, wireUpdateHow } from '/web/buildLabel.js';
 
 const SECTIONS = [
   ['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'pin'], ['account', 'Account', 'key'], ['interface', 'Interface', 'sparkle'], ['updates', 'Updates', 'download'],
@@ -209,6 +209,7 @@ async function account(box) {
       <p class="muted small full">At least 8 characters. Every other signed-in browser is signed out.</p>
       <p class="err full" id="pw-err" role="alert"></p>
       <div class="full actions" style="margin-top:0"><button class="btn primary" type="submit">Change password</button></div></form></section>
+    <section class="panel"><div class="panel-head"><h2>Two-step sign-in</h2></div><div class="actions start"><a class="btn" href="#/account">${icon('key')} Two-step sign-in and signed-in devices</a></div></section>
     <section class="panel"><div class="panel-head"><h2>This browser</h2></div><div class="actions start"><button class="btn" type="button" id="so">${icon('signout')} Sign out</button></div></section>`;
   $('#pw', box).addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -323,16 +324,17 @@ async function updates(box) {
   // "Build 128 · Nov 11, 2026", the commit in its tooltip (web/buildLabel.js)
   const tip = buildTip(cur, u.tag);
   const running = `<span${tip ? ` title="${esc(tip)}"` : ''}>${esc(buildText(cur))}${u.tag && u.tag !== 'latest' ? ` (${esc(u.tag)})` : ''}</span>`;
-  const how = '<code>docker compose pull &amp;&amp; docker compose up -d</code>';
   const l = u.latest;
   const behind = u.updateAvailable && behindText(u);
   box.innerHTML = `<section class="panel"><div class="panel-head"><h2>Updates</h2>${u.updateAvailable ? '<span class="chip green">Update available</span>' : ''}</div>
-    <p class="lead">${!u.enabled ? (u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Manager.` : 'This copy was built from source. To update it, build the image again from the new code.') : `Updates come as a new image: run ${how} where you set up Sentry Manager. Settings, footage and the Recycle Bin stay as they are.`}</p>
+    <p class="lead">${!u.enabled ? (u.image ? 'Checking for updates is turned off (UPDATE_CHECK=off). A new version comes as a new image.' : 'This copy was built from source. To update it, build the image again from the new code.') : 'Updates come as a new image. Settings, footage and the Recycle Bin stay as they are.'}</p>
+    ${updateHowHtml(u, { btn: 'btn sm', details: 'more-info' })}
     ${behind ? `<p><b>${esc(behind)}.</b></p>` : ''}
     ${comingHtml(u)}
     <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
       ${u.enabled ? `<dt>Newest</dt><dd>${l ? `<span class="mono"${latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${esc(latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet'}${u.checkedAt ? ` <span class="muted">(checked ${esc(whenFull(u.checkedAt))})</span>` : ''}${l && u.error ? `<br>The last check failed: ${esc(u.error)}` : ''}</dd>` : ''}</dl>
     <div class="actions start">${u.enabled ? `<button class="btn" type="button" id="upd">${icon('refresh')} Check now</button>` : ''}<button class="btn" type="button" id="changelog">${icon('sparkle')} Changelog</button></div></section>`;
+  wireUpdateHow(box);
   // every build's changes, any time (../whatsnew.js)
   $('#changelog', box).addEventListener('click', () => import('../whatsnew.js').then((w) => w.showWhatsNew(null, { all: true })).catch((err) => toast(err.message, 'bad')));
   $('#upd', box)?.addEventListener('click', async (e) => {

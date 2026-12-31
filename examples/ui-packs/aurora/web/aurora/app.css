@@ -293,7 +293,9 @@ kbd { font-family: var(--mono); font-size: 13px; padding: 2px 7px; border-radius
   display: flex; gap: 10px; align-items: flex-start; padding: 13px 16px; border-radius: 18px; font-size: 15px; pointer-events: auto;
   background: rgba(13, 22, 46, .9); animation: toast-in .3s var(--ease); transition: opacity .3s, transform .3s;
 }
-.toast .ico { color: var(--ok); width: 20px; height: 20px; margin-top: 1px; }
+.toast .ico { color: var(--ok); width: 20px; height: 20px; margin-top: 1px; flex: none; }
+.toast > span { flex: 1; min-width: 0; }
+.toast .btn { flex: none; align-self: center; }
 .toast.bad .ico { color: var(--bad); }
 .toast.bad { border-color: rgba(255, 143, 163, .45); }
 .toast.out { opacity: 0; transform: translateY(-8px); }
@@ -454,7 +456,9 @@ details.more-info summary { cursor: pointer; min-height: 44px; display: flex; al
 .recs { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
 .rec { border-radius: 22px; overflow: hidden; background: rgba(255, 255, 255, .05); border: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; transition: border-color .2s; }
 .rec.sel { border-color: rgba(94, 242, 184, .7); box-shadow: 0 0 0 1px rgba(94, 242, 184, .45); }
+.rec.at { border-color: rgba(155, 125, 255, .9); box-shadow: 0 0 0 2px rgba(155, 125, 255, .6); } /* the one the Viewer asked for */
 .rec-pic { position: relative; aspect-ratio: 16/9; background: linear-gradient(135deg, #0d2a4a, #23164a); display: block; width: 100%; border: 0; padding: 0; cursor: pointer; }
+.rec-pic.none { cursor: default; }
 .rec-pic img { width: 100%; height: 100%; object-fit: cover; }
 .rec-pic img.broken { display: none; }
 .rec-pic .play-orb { position: absolute; inset: 0; margin: auto; width: 58px; height: 58px; border-radius: 50%; display: grid; place-items: center; background: rgba(8, 14, 34, .55); border: 1px solid rgba(255, 255, 255, .4); color: #fff; transition: transform .2s var(--ease); }
@@ -673,6 +677,8 @@ body > .sentry-sd.float, body > .sentry-sd.sd-listpanel.float { z-index: 25; }
 .xp { --xp-bg: var(--glass-solid); --xp-fg: var(--ink); --xp-muted: var(--ink-3); --xp-line: var(--line-2); --xp-field: rgba(255, 255, 255, .06);
   --xp-accent: var(--au-green); --xp-accent-fg: var(--ink-inv); --xp-radius: 20px; box-shadow: var(--float), var(--edge); }
 @media (min-width: 601px) { .xp { bottom: calc(var(--ctrl-bottom, 16px) + 90px); } }
+/* on a phone the panel stays above the fixed controls (the Viewer measures them, with their gap) */
+.xp { --xp-low: var(--ctrl-room, 220px); }
 .vw-list { display: grid; gap: 8px; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
 .vw-item { text-decoration: none; display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 16px; background: rgba(255, 255, 255, .05); border: 1px solid var(--line); color: var(--ink); text-align: left; cursor: pointer; font: inherit; min-height: 56px; }
 .vw-item.on { border-color: rgba(94, 242, 184, .7); background: rgba(94, 242, 184, .1); }
@@ -774,7 +780,8 @@ body > .sentry-sd.float, body > .sentry-sd.sd-listpanel.float { z-index: 25; }
 .timeline li.failed::before { background: var(--bad); }
 .tl-top { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; justify-content: space-between; }
 .tl-top b { font-weight: 500; font-size: 16px; }
-.bin-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 14px 16px; border-radius: 18px; background: rgba(255, 255, 255, .05); border: 1px solid var(--line); }
+.bin-pick { justify-content: space-between; margin-bottom: 10px; padding: 0 16px; }
+.bin-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 14px 16px; border-radius: 18px; background: rgba(255, 255, 255, .05); border: 1px solid var(--line); }
 .bin-item + .bin-item { margin-top: 10px; }
 .bin-item .row { justify-content: flex-end; }
 .note-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 14px; align-items: start; padding: 16px; border-radius: 18px; background: rgba(255, 255, 255, .05); border: 1px solid var(--line); }
@@ -783,6 +790,7 @@ body > .sentry-sd.float, body > .sentry-sd.sd-listpanel.float { z-index: 25; }
 .note-item.unread { border-color: rgba(232, 110, 224, .45); }
 .note-item .dot { margin-top: 8px; }
 .note-item p { color: var(--ink-2); font-size: 15px; }
+.note-to { margin-top: 8px; }
 
 /* ---------- Support ---------- */
 .chat { display: grid; gap: 12px; max-height: 52dvh; min-height: 160px; overflow: auto; padding: 14px; border-radius: 20px; background: rgba(2, 5, 14, .45); border: 1px solid var(--line); overscroll-behavior: contain; }
@@ -885,8 +893,8 @@ body > .sentry-sd.float, body > .sentry-sd.sd-listpanel.float { z-index: 25; }
   .rate { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .note-item { grid-template-columns: auto minmax(0, 1fr); }
   .note-item > .btn, .note-item > .row { grid-column: 2; justify-self: start; }
-  .bin-item { grid-template-columns: minmax(0, 1fr); }
-  .bin-item .row { justify-content: flex-start; }
+  .bin-item { grid-template-columns: auto minmax(0, 1fr); }
+  .bin-item .row { grid-column: 2; justify-content: flex-start; }
   .veh-row { grid-template-columns: auto minmax(0, 1fr); }
   .veh-row > .btn, .veh-row > .row { grid-column: 1 / -1; justify-self: start; }
   .mini-days { grid-template-columns: repeat(2, minmax(0, 1fr)); }

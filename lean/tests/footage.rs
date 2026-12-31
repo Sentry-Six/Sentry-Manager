@@ -604,8 +604,8 @@ fn trash_restore_and_delete_forever() {
     let f = fixture("bin", &[(A, b"clip"), (A2, b"clip!"), (B, b"other"), (EV, b"event"), (EVT, b"png")]);
     let a = id_at(&f.app, "2020-01-01 08:00:00");
     let out = call(&f, "POST", "vehicles/car/trash", json!({ "ids": [a, "nope"] })).unwrap();
-    assert_eq!((out["moved"].clone(),out["skipped"].clone(),out["bytes"].clone()),(json!([a]),json!([]),json!(9)));
-    assert_eq!(out["itemIds"].as_array().unwrap().len(),1);
+    let binned = f.core.db().bin_items(Some("car")).unwrap()[0].id.clone();
+    assert_eq!(out, json!({ "moved": [a], "items": [binned], "itemIds": [binned], "skipped": [], "bytes": 9, "partial": [], "stopped": null }));
     assert!(!f.root.join(A).exists() && f.root.join("TeslaCam/RecentClips").is_dir(), "files moved, the clip folder stays");
     let items = call(&f, "GET", "bin", json!(null)).unwrap()["items"].clone();
     assert_eq!(items.as_array().unwrap().len(), 1);
@@ -661,6 +661,34 @@ fn trash_restore_and_delete_forever() {
     assert_eq!(emptied["verification"], json!({"metadata":2,"sha256":0}));
     assert_eq!(f.core.db().bin_items(None).unwrap().len(), 0);
     assert_eq!(f.core.jobs.lock().unwrap().last().unwrap(), &("done".to_string(), "8 B removed".to_string()));
+}
+
+/// Two events that begin with the same clip have one label in the bin: the answer's item ids tell
+/// them apart, so Undo puts back the one that was moved.
+#[test]
+fn the_trash_answer_names_the_bin_item_of_each_recording() {
+    const FIRST: &str = "TeslaCam/SentryClips/2020-01-02_10-04-00/2020-01-02_10-00-00-front.mp4";
+    const SECOND: &str = "TeslaCam/SentryClips/2020-01-02_10-07-00/2020-01-02_10-00-00-front.mp4";
+    let f = fixture("binitems", &[(FIRST, b"one"), (SECOND, b"two!")]);
+    let of = |rel: &str| f.app.state_of("car").unwrap().recordings.iter().find(|r| r.files().any(|(x, _)| x == rel)).unwrap().id.clone();
+    let (first, second) = (of(FIRST), of(SECOND));
+    assert_ne!(first, second);
+    let item = |id: &str| {
+        let out = call(&f, "POST", "vehicles/car/trash", json!({ "ids": [id] })).unwrap();
+        assert_eq!((out["moved"].clone(), out["items"].as_array().unwrap().len()), (json!([id]), 1), "{out}");
+        f.core.db().bin_item(out["items"][0].as_str().unwrap()).unwrap().unwrap()
+    };
+    let (a, b) = (item(&first), item(&second));
+    assert_eq!(a.label, b.label);
+    assert_eq!((a.files[0].rel.as_str(), b.files[0].rel.as_str()), (FIRST, SECOND));
+    // the older of the two is put back, the newer one stays
+    call(&f, "POST", &format!("bin/{}/restore", a.id), json!({})).unwrap();
+    assert!(f.root.join(FIRST).exists() && !f.root.join(SECOND).exists());
+    // one that did not move has no item
+    f.core.busy.lock().unwrap().insert(f.root.join(FIRST));
+    f.app.scan_now("car", false).unwrap();
+    let out = call(&f, "POST", "vehicles/car/trash", json!({ "ids": [of(FIRST)] })).unwrap();
+    assert_eq!((out["moved"].clone(), out["items"].clone()), (json!([]), json!([])));
 }
 
 #[test]
@@ -802,7 +830,7 @@ fn days_until_full_counts_every_vehicle_on_the_disk() {
         let list = call(&f, "GET", "vehicles", json!(null)).unwrap();
         list["vehicles"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap()["storage"].clone()
     };
-    let keep = json!({ "enabled": true, "keepDays": { "Recent": 30, "Sentry": 30, "Saved": 30, "Other": 30 } });
+    let keep = json!({ "enabled": true, "binDays": 30, "keepDays": { "Recent": 30, "Sentry": 30, "Saved": 30, "Other": 30 } });
     call(&f, "PUT", "vehicles/car/policy", keep.clone()).unwrap();
     let alone = storage("car");
     assert!(alone.get("sharedPerDay").is_none() && alone["capped"] == true, "{alone}");
@@ -2090,6 +2118,22 @@ fn days_and_recordings_answer_500_when_their_can_tags_or_the_vehicles_cannot_be_
 }
 
 #[test]
+fn the_days_answer_names_the_days_whose_footage_was_removed_here() {
+    let f = fixture("removed-days", &[(A, b"clip"), (B, b"clip")]);
+    let days = || {
+        let res = sentry_lean::api::slice_route(&f.app, &axum::http::Method::GET, "/api/vehicles/car/days", &HashMap::new(), &axum::http::HeaderMap::new()).unwrap();
+        let b = futures_util::FutureExt::now_or_never(http_body_util::BodyExt::collect(res.into_body())).unwrap().unwrap().to_bytes();
+        serde_json::from_slice::<Value>(&b).unwrap()
+    };
+    assert!(days().get("removedDays").is_none(), "only when there are any");
+    call(&f, "POST", "vehicles/car/trash", json!({ "ids": [id_at(&f.app, "2020-01-01 08:00:00")] })).unwrap();
+    assert_eq!(days()["removedDays"], json!(["2020-01-01"]), "in the Recycle Bin");
+    let item = f.core.db().bin_items(Some("car")).unwrap()[0].id.clone();
+    assert_eq!(call(&f, "POST", "bin/empty", json!({ "confirm": true, "ids": [item] })).unwrap()["deleted"], 1);
+    assert_eq!(days()["removedDays"], json!(["2020-01-01"]), "deleted for good");
+}
+
+#[test]
 fn a_policy_save_restore_or_deletion_whose_vehicle_list_cannot_be_read_answers_500_not_no_such_vehicle() {
     let f = fixture("vehicles-unread", &[(A, b"clip"), (B, b"clip")]);
     let (a, b) = (id_at(&f.app, "2020-01-01 08:00:00"), id_at(&f.app, "2020-01-01 09:00:00"));
@@ -2153,5 +2197,7 @@ fn a_page_of_recordings_is_written_as_the_whole_answer_made_at_once_would_be() {
     assert_eq!(body(&[]), made(n, 0.0, 100.0, (0..n).map(public).collect()));
     assert_eq!(body(&[("offset", "1"), ("limit", "2")]), made(n, 1.0, 2.0, vec![public(1), public(2)]));
     assert_eq!(body(&[("offset", "9")]), made(n, 9.0, 100.0, vec![]), "an empty page");
-    assert_eq!(body(&[("date", "1999-01-01")]), made(0, 0.0, 100.0, vec![]));
+    // (one day also has its minutes, before the recordings)
+    let of_a_day = made(0, 0.0, 100.0, vec![]).replace(r#","recordings":"#, r#","dayMinutes":0,"recordings":"#);
+    assert_eq!(body(&[("date", "1999-01-01")]), of_a_day);
 }

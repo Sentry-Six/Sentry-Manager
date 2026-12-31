@@ -134,7 +134,9 @@ impl Jobs {
     }
 }
 
-/// The nice value of background work's threads (the scrub previews' and exports' ffmpeg runs have it too).
+/// The nice value of background work's threads (exports' ffmpeg runs have it too, and those of the
+/// timeline previews made ahead of time). A conversion's tools run at converter::process::TOOL_NICE,
+/// between these and the pages.
 pub const BACKGROUND_NICE: i32 = 10;
 
 /// Run the calling thread, and the threads it starts from now on, at BACKGROUND_NICE: with every

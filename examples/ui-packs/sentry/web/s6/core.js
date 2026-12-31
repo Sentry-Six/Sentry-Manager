@@ -118,15 +118,31 @@ export async function api(path, { method, body, check = () => {}, timeout, ...re
     });
   return data;
 }
-export function toast(text, bad = false) {
+/** action (optional): one button in the message, { label, run, ms: how long it stays }. */
+export function toast(text, bad = false, action = null) {
   const el = document.createElement('div');
   el.className = 'toast ' + (bad ? 'bad' : '');
   // the browser's own words for a dropped connection (a raw fetch, a page module)
   el.textContent = /^(Failed to fetch|NetworkError|Load failed|network error)/i.test(String(text))
     ? OFFLINE_TEXT
     : text;
+  if (action) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = action.label;
+    b.onclick = act(async () => {
+      el.remove(); // (pressed once)
+      await action.run();
+    });
+    el.append(b);
+  }
   document.getElementById('toasts').append(el);
-  setTimeout(() => el.remove(), 6000);
+  // (a button that has the keyboard's focus is not taken away under it)
+  const go = () => {
+    if (action && el.contains(document.activeElement)) setTimeout(go, 2000);
+    else el.remove();
+  };
+  setTimeout(go, action?.ms || 6000);
 }
 export function confirmDialog({ title, body, ok = 'Confirm', danger = false, onConfirm, signal }) {
   return new Promise((resolve) => {

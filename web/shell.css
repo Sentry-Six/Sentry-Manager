@@ -150,6 +150,10 @@ p { margin: 0; }
 /* a long path or word in a notification wraps instead of pushing Dismiss off the page */
 .alert-item > div { overflow-wrap: anywhere; }
 .alert-item span { color: var(--text-2); font-size: 13px; }
+.alert-go { margin-top: 8px; }
+.alert-go .btn { white-space: normal; }
+.update-how { margin-top: 12px; color: var(--text-2); }
+.update-how summary { cursor: pointer; }
 
 /* footage */
 .filters { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 14px; }
@@ -168,6 +172,8 @@ textarea.input { padding: 10px 14px; min-height: 80px; }
 .selpanel { border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 18px; margin-bottom: 18px; background: var(--panel); }
 .selpanel .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .selpanel b.count { font-size: 15px; margin-right: 6px; }
+/* while something is ticked its buttons stay in sight (under the red bar of an urgent update); app.js sets it */
+.selpanel.picked, .bin-bar.picked { position: sticky; top: var(--critical-update-bar, 0px); z-index: 5; }
 details.more { margin-top: 14px; }
 details.more summary { cursor: pointer; color: var(--text-2); font-size: 15px; padding: 6px 0; }
 details.more p { margin-top: 10px; color: var(--text-2); max-width: 760px; }
@@ -259,6 +265,11 @@ details.more p { margin-top: 10px; color: var(--text-2); max-width: 760px; }
 .table tr:last-child td { border-bottom: 0; }
 .table .actions { text-align: right; white-space: nowrap; }
 .table .actions .btn + .btn { margin-left: 8px; }
+/* the Recycle Bin: Select all and Restore selected, and each item's box */
+.bin-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 8px 0; margin-bottom: 4px; background: var(--panel); }
+.bin-pick { display: flex; align-items: flex-start; gap: 12px; cursor: pointer; }
+.bin-pick input { width: 20px; height: 20px; margin: 1px 0 0; flex: none; accent-color: var(--accent); }
+.bin-pick > span { min-width: 0; }
 
 /* forms */
 .form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 20px; }
@@ -458,6 +469,7 @@ dialog p.wn-sum { margin: 4px 0 0; }
 .toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 10px; z-index: 1000; }
 .toast { background: var(--panel-3); border: 1px solid var(--border-strong); border-left: 3px solid var(--accent); padding: 12px 16px; border-radius: 12px; max-width: 380px; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5); }
 .toast.bad { border-left-color: var(--danger); }
+.toast .btn { display: flex; margin-top: 10px; }
 
 html.reduce-effects *, html.reduce-effects *::before { transition: none !important; animation: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; box-shadow: none !important; }
 
@@ -511,6 +523,13 @@ html.reduce-effects *, html.reduce-effects *::before { transition: none !importa
   .set-tabs button { flex: 1 0 auto; border: 0; background: none; padding: 11px 6px; color: var(--text-2); font-size: 13px; font-weight: 600; white-space: nowrap; cursor: pointer; }
   .set-tabs button.on { background: var(--accent-bg); color: var(--accent); }
   .card[data-section]:not(.on) { display: none; }
+  /* the ticked recordings' bar on one low row, moved sideways, so it covers little of the
+     screen; with nothing ticked the two buttons that need no ticks come first */
+  .selpanel { padding: 10px; }
+  .selpanel .row { flex-wrap: nowrap; gap: 8px; overflow-x: auto; overscroll-behavior-x: contain; padding: 3px; }
+  .selpanel .row > * { flex: none; }
+  .selpanel .btn { padding: 0 12px; }
+  .selpanel:not(.picked) #sel-review, .selpanel:not(.picked) #speed-index { order: -1; }
   .day { padding: 14px; }
   .day-top { grid-template-columns: 22px 112px minmax(0, 1fr); gap: 12px; align-items: start; }
   .day-thumb { width: 112px; height: 68px; }
@@ -560,6 +579,7 @@ html.reduce-effects *, html.reduce-effects *::before { transition: none !importa
   input, select, textarea { font-size: max(16px, 1em); }
   .nd-range button, .nd-head-right .btn.sm, .nd-actions .btn.sm, .nd-logs-actions .btn.sm, .days-pick span { min-height: 40px; }
   .nd-more { padding: 8px 0; }
+  .toast .btn, .alert-go .btn, .update-how .btn { min-height: 40px; }
   /* a check box's whole line is the tap target (24-hour clock, Reduce visual effects, ...) */
   .check { min-height: 32px; }
 }

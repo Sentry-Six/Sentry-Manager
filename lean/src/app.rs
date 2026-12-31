@@ -100,6 +100,15 @@ fn next_generation() -> u64 {
     GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
 
+/// Tells the open pages of the end of a scan, however it ends: they show it as "scanning".
+struct ScanEnds(Arc<dyn Ctx>);
+
+impl Drop for ScanEnds {
+    fn drop(&mut self) {
+        self.0.announce("vehicles");
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct VehicleState {
     pub recordings: Arc<Vec<Recording>>,
@@ -264,8 +273,9 @@ impl App {
         self.scan_with(vid, light, true)
     }
 
-    /// scan_now, walking the footage again even when a scan finished while this one waited: after
-    /// files were put back, which that scan may have walked before.
+    /// scan_now after files were put back: a scan that began its walk before they were is no
+    /// answer. A whole one that began after them is, so those put back during one walk share the
+    /// next.
     pub fn scan_fresh(self: &Arc<Self>, vid: &str, light: bool) -> Res<VehicleState> {
         self.scan_with(vid, light, false)
     }
@@ -277,6 +287,7 @@ impl App {
         }
         let lock = self.footage.scan_lock(vid);
         let asked = lock.done.load(std::sync::atomic::Ordering::SeqCst);
+        let put_back = lock.restores.load(std::sync::atomic::Ordering::SeqCst);
         let _one = lock.running.lock().unwrap();
         // (the vehicle as it is now: its footage source, and its share, may have changed while this waited)
         let v = self.vehicle(vid).ok_or_else(|| Fail::new(404, "No such vehicle."))?;
@@ -299,12 +310,22 @@ impl App {
                 }
             }
         }
+        if !share_answer && lock.walk_restores.load(std::sync::atomic::Ordering::SeqCst) >= put_back {
+            // (never the answer of a light scan: it may have skipped the folder a file went back to,
+            // as the times of folders are coarse on some shares; nor of one that failed)
+            let failed = lock.failed.lock().unwrap().is_some();
+            if let Some(s) = self.state_of(vid).filter(|s| !failed && s.scanned && s.root == key && s.light_scans == 0) {
+                return Ok(s);
+            }
+        }
         let prev = {
             let mut st = self.state.write().unwrap();
             let e = st.entry(vid.to_string()).or_default();
             e.scanning = true;
             e.clone()
         };
+        self.core.announce("vehicles");
+        let _ends = ScanEnds(self.core.clone());
         // (what is known of another footage source this vehicle had is not this one's)
         let same_source = prev.scanned && prev.root == key;
         let mut lights = prev.light_scans;
@@ -1200,13 +1221,17 @@ mod tests {
         }
         let first = f.app.scan_now("car", false);
         let again = f.app.scan_now("car", false);
+        let summary = || crate::footage::routes::vehicle_summary(&f.app, &f.app.vehicle("car").unwrap()).unwrap();
+        let partly = summary();
         mode(0o755);
         let (first, again) = (first.unwrap(), again.unwrap());
         assert!(first.kept == 0 && first.last_error.as_deref().is_some_and(|e| e.contains(event) && e.contains("not shown")), "{:?}", first.last_error);
         assert_eq!(again.last_error, first.last_error);
+        assert!(partly["scanPartial"].as_str() == first.last_error.as_deref() && partly.get("scanError").is_none(), "{partly}");
         assert_eq!(f.logged("so footage in them is not shown"), 1, "said once");
         let st = f.app.scan_now("car", false).unwrap();
         assert!(st.last_error.is_none() && st.recordings.len() == 2);
+        assert!(summary().get("scanPartial").is_none());
     }
 
     #[test]

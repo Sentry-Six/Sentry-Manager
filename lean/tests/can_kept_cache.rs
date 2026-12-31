@@ -55,6 +55,10 @@ impl CanCtx for Ctx {
     fn scan_generation(&self, _: &str) -> Option<u64> {
         Some(self.generation.load(Ordering::SeqCst))
     }
+    fn lates(&self, _: &str, rels: &[&str]) -> Vec<Option<u32>> {
+        // All clips in this fixture are measured and start exactly at their names.
+        vec![Some(0); rels.len()]
+    }
     fn protected_rels(&self, _: &str) -> Result<Vec<String>, String> {
         // (as the server's own ctx: read from a set, in another order each time)
         let set: std::collections::HashSet<String> = self.protected.lock().unwrap().iter().cloned().collect();

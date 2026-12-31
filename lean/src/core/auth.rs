@@ -275,6 +275,17 @@ impl Auth {
         Ok(())
     }
 
+    /// A new password for the account whose password was checked against `checked` (Auth::verify);
+    /// every session of it ends. Returns the new hash (for login_with). Refused when the account
+    /// was removed or its password changed since that check: never the account made again.
+    pub fn change_password(&self, username: &str, checked: &str, password: &str) -> Result<String, Refusal> {
+        let (salt, hash) = salted(username, password)?;
+        if !self.db.change_password(username, checked, &salt, &hash)? {
+            return Err(refuse(401, "This account was changed meanwhile. Sign in again."));
+        }
+        Ok(hash)
+    }
+
     /// A new account with the settings that go with it (its record): kept together or not at all.
     pub fn add_user(&self, username: &str, password: &str, settings: &[(&str, &serde_json::Value)]) -> Result<(), Refusal> {
         let (salt, hash) = salted(username, password)?;
@@ -295,23 +306,30 @@ impl Auth {
         Ok(if like.len() == 1 { like.pop() } else { None })
     }
 
-    /// Whether this is the password (None: not a string, as a JSON body may send).
+    /// Whether this is the password (see verify).
+    pub fn check(&self, username: &str, password: Option<&str>) -> Result<bool, DbError> {
+        Ok(self.verify(username, password)?.is_some())
+    }
+
+    /// The stored hash this password was found right for, or None (a password of None: not a
+    /// string, as a JSON body may send). What follows the check (login_with, change_password)
+    /// takes the hash: it does nothing once the account or its password changed.
     /// Hashes anyway so timing does not reveal whether the user exists. An error when the
     /// account cannot be read (not a wrong password: it must not count toward a ban).
-    pub fn check(&self, username: &str, password: Option<&str>) -> Result<bool, DbError> {
-        let Some(password) = password else { return Ok(false) };
+    pub fn verify(&self, username: &str, password: Option<&str>) -> Result<Option<String>, DbError> {
+        let Some(password) = password else { return Ok(None) };
         if js_len(password) > 1024 {
-            return Ok(false);
+            return Ok(None);
         }
         let user = self.db.get_user(username)?;
         let salt = user.as_ref().map(|u| u.salt.clone()).unwrap_or_else(|| "x".repeat(32));
         let hash = hash_password(password, &salt);
         Ok(match user {
             Some(u) => match (unhex(&hash), unhex(&u.hash)) {
-                (Some(a), Some(b)) => same(&a, &b),
-                _ => false,
+                (Some(a), Some(b)) if same(&a, &b) => Some(u.hash),
+                _ => None,
             },
-            None => false,
+            None => None,
         })
     }
 
@@ -422,18 +440,27 @@ impl Auth {
         Ok(self.db.get_session(session_hash)?.map(|s| s.username))
     }
 
-    /// Sign in: a fresh token every time. Returns the Set-Cookie value; an error when the
-    /// session was not kept (its cookie would sign nobody in).
+    /// Sign in an account as it is now (one just made): see login_with. An error when it is not there.
     pub fn login(&self, r: &ReqView, username: &str, ip: Option<&str>) -> Result<String, DbError> {
+        let hash = self.db.get_user(username)?.map(|u| u.hash).unwrap_or_default();
+        self.login_with(r, username, &hash, ip)?.ok_or_else(|| DbError::from(rusqlite::Error::QueryReturnedNoRows))
+    }
+
+    /// Sign in after a password check (`hash`: what Auth::verify gave): a fresh token every time.
+    /// Returns the Set-Cookie value, or None when the account was removed or its password changed
+    /// since; an error when the session was not kept (its cookie would sign nobody in).
+    pub fn login_with(&self, r: &ReqView, username: &str, hash: &str, ip: Option<&str>) -> Result<Option<String>, DbError> {
         for old in self.tokens(r) {
             self.db.delete_session(&sha256_hex(&old))?;
         }
         let token = base64url(&random_bytes(32));
         let token_hash = sha256_hex(&token);
         let agent: String = r.agent.chars().take(300).collect();
-        self.db.add_session(&token_hash, username, now_ms() + SESSION_MS, Some(agent.as_str()).filter(|a| !a.is_empty()), ip)?;
+        if !self.db.add_session_for(&token_hash, username, hash, now_ms() + SESSION_MS, Some(agent.as_str()).filter(|a| !a.is_empty()), ip)? {
+            return Ok(None);
+        }
         self.confirmed.lock().unwrap().insert(token_hash, now_ms() + CONFIRM_MS);
-        Ok(format!("{}={token}; {}", self.cookie_name(r.secure), self.cookie_attrs(r.secure, SESSION_MS / 1000)))
+        Ok(Some(format!("{}={token}; {}", self.cookie_name(r.secure), self.cookie_attrs(r.secure, SESSION_MS / 1000))))
     }
 
     /// Sign out; returns the Set-Cookie value that clears the cookie (an error when the
@@ -521,6 +548,30 @@ mod tests {
         assert!(!a.check("ok", Some("wrong horse")).unwrap());
         assert!(!a.check("nobody", Some("correct horse")).unwrap());
         assert!(!a.check("ok", None).unwrap());
+    }
+
+    #[test]
+    fn a_password_checked_before_the_account_changed_signs_nobody_in() {
+        let (db, a) = auth();
+        let none = ReqView { secure: false, cookie: "", agent: "" };
+        a.set_password("u", "correct horse").unwrap();
+        let old = a.verify("u", Some("correct horse")).unwrap().unwrap();
+        assert_eq!(a.verify("u", Some("wrong horse")).unwrap(), None);
+        let new = a.change_password("u", &old, "another horse").unwrap();
+        // checked against the old password, then the password was changed
+        assert_eq!(a.login_with(&none, "u", &old, None).unwrap(), None);
+        assert_eq!(a.change_password("u", &old, "a third horse").unwrap_err().status, 401);
+        assert!(a.check("u", Some("another horse")).unwrap());
+        assert!(a.login_with(&none, "u", &new, None).unwrap().is_some());
+        // checked, then the account was removed
+        db.delete_user("u").unwrap();
+        assert_eq!(a.login_with(&none, "u", &new, None).unwrap(), None);
+        assert_eq!(a.change_password("u", &new, "a third horse").unwrap_err().status, 401);
+        assert!(a.login(&none, "u", None).is_err());
+        assert!(db.list_users().unwrap().is_empty(), "not made again");
+        // a session left without its account is signed out
+        db.add_session("left", "u", now_ms() + SESSION_MS, None, None).unwrap();
+        assert_eq!(a.user_of("left").unwrap(), None);
     }
 
     #[test]

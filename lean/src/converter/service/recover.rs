@@ -425,7 +425,7 @@ impl Service {
 
     /// requeueRecovered(runtime, item, ownership): false only when a backup
     /// of an original is among the files
-    fn requeue_recovered(&self, rt: &Arc<Runtime>, item: &Value, ownership: &Own) -> SResult<bool> {
+    fn requeue_recovered(&self, rt: &Arc<Runtime>, item: &Value, ownership: &Own, held: bool) -> SResult<bool> {
         let id = item["id"].as_str().unwrap();
         let mut retained = None;
         if !ownership.paths.is_empty() {
@@ -438,14 +438,20 @@ impl Service {
             }
         }
         let job = vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null), ("recovery", Value::Null), ("replacementPhase", Value::Null), ("ownedPaths", json!({})), ("ownedArtifacts", json!({})), ("publicationArtifact", Value::Null)];
-        match retained {
-            Some(r) => {
-                let keep = r.paths.contains_key("publicationSnapshot");
-                self.item_patch(rt, id, vec![("state", Some(ItemState::Failed.into())), ("failure", Some(json!({ "code": "interrupted", "retryable": false }))), ("resultCode", Some(json!("cleanup-pending"))), ("ownedPaths", Some(Value::Object(r.paths.clone()))), ("ownedArtifacts", Some(Value::Object(r.arts.clone()))), ("publicationArtifact", if keep { r.publication.clone() } else { None }), ("replacementPhase", None)], job)?;
-            }
-            None => {
-                self.item_patch(rt, id, vec![("state", Some(ItemState::Queued.into())), ("failure", None), ("resultCode", None), ("ownedPaths", Some(json!({}))), ("ownedArtifacts", Some(json!({}))), ("publicationArtifact", None), ("replacementPhase", None)], job)?;
-            }
+        if held {
+            let left = retained.unwrap_or_default();
+            let publication = left.publication.filter(|_| left.paths.contains_key("publicationSnapshot"));
+            self.item_patch(rt, id, vec![
+                ("state", Some(ItemState::Skipped.into())), ("eligibleVideo", Some(json!(false))),
+                ("resultCode", Some(json!("held"))), ("failure", None), ("replacementPhase", None), ("expectedOutput", None),
+                ("ownedPaths", Some(Value::Object(left.paths))), ("ownedArtifacts", Some(Value::Object(left.arts))),
+                ("publicationArtifact", publication),
+            ], job)?;
+        } else if let Some(r) = retained {
+            let keep = r.paths.contains_key("publicationSnapshot");
+            self.item_patch(rt, id, vec![("state", Some(ItemState::Failed.into())), ("failure", Some(json!({ "code": "interrupted", "retryable": false }))), ("resultCode", Some(json!("cleanup-pending"))), ("ownedPaths", Some(Value::Object(r.paths.clone()))), ("ownedArtifacts", Some(Value::Object(r.arts.clone()))), ("publicationArtifact", if keep { r.publication.clone() } else { None }), ("replacementPhase", None)], job)?;
+        } else {
+            self.item_patch(rt, id, vec![("state", Some(ItemState::Queued.into())), ("failure", None), ("resultCode", None), ("ownedPaths", Some(json!({}))), ("ownedArtifacts", Some(json!({}))), ("publicationArtifact", None), ("replacementPhase", None)], job)?;
         }
         Self::set_ownership(rt, id, None);
         Ok(true)
@@ -624,7 +630,7 @@ impl Service {
             }
             let partial_owned = item_or_job("ownedArtifacts").get("destinationPartial").and_then(|d| d.get("state")).and_then(Value::as_str).map(ArtifactState::parse) == Some(ArtifactState::Owned);
             if action == "restart-copy" || (action == "resume-copy" && !partial_owned) {
-                if !self.requeue_recovered(rt, &item, &ownership_of(&item))? {
+                if !self.requeue_recovered(rt, &item, &ownership_of(&item), false)? {
                     return Ok(());
                 }
                 self.relaunch(rt);
@@ -644,6 +650,7 @@ impl Service {
             let size = publication.as_ref().and_then(|p| p["size"].as_u64()).unwrap_or(0);
             complete_recovered(r.final_path.as_deref().unwrap_or(""), size, Own::from_typed(&r.owned_paths, &r.owned_artifacts), r.cleanup_pending.clone())?;
         } else if from == JobState::Replacing {
+            let held = || self.0.o.hold_item.as_ref().is_some_and(|hold| hold(recovered.config(), &item));
             let expected = authority_of(item.get("expectedSource"));
             if expected.is_none() {
                 self.update(rt, |_| {
@@ -685,7 +692,7 @@ impl Service {
                         park(phase)?;
                         return Ok(());
                     }
-                    if !self.requeue_recovered(rt, &item, &own)? {
+                    if !self.requeue_recovered(rt, &item, &own, held())? {
                         park(phase)?;
                         return Ok(());
                     }
@@ -713,6 +720,7 @@ impl Service {
             let mut own = Own { paths: obj(Some(&item_or_job("ownedPaths"))), arts: obj(Some(&item_or_job("ownedArtifacts"))), publication: None };
             let mut result: Option<staging::Recovered> = None;
             let mut outcome: Option<&str> = None;
+            let mut keep = false;
             let mut step = 0;
             while step < 6 && outcome.is_none() {
                 if action == "manual-intervention" {
@@ -728,9 +736,19 @@ impl Service {
                 op.publication_artifact = artifact.clone();
                 op.owned_paths = own.paths_typed();
                 op.owned_artifacts = own.arts_typed();
-                let r = match self.0.o.staging.recover_replacement(&op) {
+                keep = keep || held();
+                let gate = |f: &mut dyn FnMut()| {
+                    if !keep { self.when_replaceable(recovered.config(), &item, f); }
+                };
+                let r = match self.0.o.staging.recover_replacement_checked(&op, keep, &gate) {
                     Ok(r) => r,
                     Err(e) => {
+                        // Protection changed during preparation, or the owner could
+                        // not be determined. Only restore from here on.
+                        if !keep && e.code == "CLIP_HELD" {
+                            keep = true;
+                            continue;
+                        }
                         if action == "backup-original" && e.code == "SOURCE_CHANGED" {
                             action = "restart-replacement".into();
                             step += 1;
@@ -782,7 +800,7 @@ impl Service {
                 Some("requeue") => {
                     let mut o = own.clone();
                     o.publication = result.as_ref().and_then(|r| r.publication_artifact.as_ref()).map(|a| serde_json::to_value(a).unwrap()).or(Some(publication_v.clone()));
-                    if !self.requeue_recovered(rt, &item, &o)? {
+                    if !self.requeue_recovered(rt, &item, &o, keep)? {
                         park(phase_of(&result))?;
                         return Ok(());
                     }
@@ -796,7 +814,7 @@ impl Service {
         } else {
             if action == "cleanup-and-restart-encoding" {
                 // (the server's temp files are cleaned up by their recorded identity)
-                if !self.requeue_recovered(rt, &item, &ownership_of(&item))? {
+                if !self.requeue_recovered(rt, &item, &ownership_of(&item), false)? {
                     return Ok(());
                 }
             } else {

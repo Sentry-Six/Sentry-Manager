@@ -68,11 +68,14 @@ pub struct State {
     /// a protection change and the converter's last check before it replaces an original take
     /// this per-vehicle gate (protect before its bin lock; the converter shared, never with a bin lock)
     protect_gates: Mutex<HashMap<String, Arc<std::sync::RwLock<()>>>>,
+    protected_recordings: Mutex<HashMap<String, Arc<inventory::ProtectedRecordings>>>,
     pub integrity: integrity::Runs,
     /// smbTest.js: whether one runs, and when the last minute's started
     pub smb_test: Mutex<(bool, Vec<f64>)>,
     /// cleanups that met footage that cannot be read now: when each is tried again
     pub policy_retry: Mutex<HashMap<String, f64>>,
+    /// the days of each Recycle Bin item's clips, by vehicle and item id (bin::removed_days)
+    pub bin_days: Mutex<HashMap<String, HashMap<String, std::collections::BTreeSet<String>>>>,
     /// what manager.db could not read lately (a policy, a check to go on with): logged once until it can
     pub unread: crate::core::db::LogOnce,
 }

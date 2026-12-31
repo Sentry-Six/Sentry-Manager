@@ -4,6 +4,20 @@
 
 use std::path::PathBuf;
 
+/// A clip converted in place, with what its original was as it was encoded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplacedClip {
+    pub path: String,
+    pub old_size: u64,
+    /// stat's mtimeMs
+    pub old_mtime_ms: f64,
+    pub output: crate::scanner::ClipIdentity,
+    /// every frame and telemetry record is in the second it was in (Verdict::same_seconds)
+    pub same_seconds: bool,
+    /// and every frame within a millisecond of its time in the original (Verdict::same_frame_times)
+    pub same_frame_times: bool,
+}
+
 pub trait ConverterCtx: Send + Sync {
     /// The data folder (`DATA_PATH`): the job store is `<data>/converter-jobs`.
     fn data_path(&self) -> PathBuf;
@@ -31,6 +45,9 @@ pub trait ConverterCtx: Send + Sync {
     }
     /// A clip was converted (thumbnails and previews refresh it).
     fn clip_converted(&self, _output_path: &str) {}
+    /// A clip was converted in place: what was made from the original (its preview, its speeds)
+    /// can be kept for it. Called on the job's thread, so it must not wait for the share.
+    fn clip_replaced(&self, _clip: &ReplacedClip) {}
     /// The audit / log line ("Converter converter:start failed: ...").
     fn log_error(&self, line: &str) {
         eprintln!("{line}");

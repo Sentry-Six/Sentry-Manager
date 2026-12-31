@@ -19,7 +19,7 @@ export default {
         return;
       }
       // text highlighted on the page: the timed redraw waits for it to go
-      if (!force && selecting(el)) { liveDraw(el, () => draw(false), 'flux:nodes'); return; }
+      if (!force && selecting(el)) { liveDraw(el, () => draw(false).catch(() => schedule(4000)), 'flux:nodes'); return; }
       const carName = (id) => cars.find((x) => x.id === id)?.name || id;
       const enc = (e) => [['H.265', e?.h265], ['AV1', e?.av1]].filter(([, x]) => x).map(([k, x]) => `${k}: <span class="mono">${esc(x)}</span>`).join(' · ') || '—';
       // a node that lists its GPUs and CPU: each with its encoders
@@ -88,9 +88,10 @@ export default {
       wire(nodes, worker);
       schedule(benchRunning ? 2500 : nodes.length ? 6000 : 0);
     }
+    // (a read that failed is tried again)
     function schedule(ms) {
       clearTimeout(timer);
-      if (ms && alive) timer = setTimeout(() => { if (alive && seq() && document.visibilityState === 'visible' && !document.querySelector('dialog[open]')) draw(false).catch(() => {}); else schedule(ms); }, ms);
+      if (ms && alive) timer = setTimeout(() => { if (alive && seq() && document.visibilityState === 'visible' && !document.querySelector('dialog[open]')) draw(false).catch(() => schedule(ms)); else schedule(ms); }, ms);
     }
     const once = (fn) => async (...a) => {
       if (saving) return;

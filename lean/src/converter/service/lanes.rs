@@ -13,6 +13,48 @@ pub const NODE_SEND_AHEAD: usize = 15;
 /// the most a helper server converts at once
 pub const NODE_MAX_AT_ONCE: i64 = 8;
 
+/// A decode tier that failed for this many clips in a row, while a slower one worked for each, is
+/// left out: one damaged clip or a short lack of GPU memory must not slow every later clip
+pub const TIER_FAILS: u32 = 3;
+/// How long it is left out before one clip tries it again
+pub const TIER_RETRY_MS: i64 = 60 * 60_000;
+
+/// The decode tiers that failed: each one's clips in a row, and when the last one was (or, once it
+/// is left out, when it was last tried). In memory only: a restart tries them all again.
+#[derive(Default)]
+pub struct TierFails(Mutex<HashMap<String, (u32, i64)>>);
+
+impl TierFails {
+    /// Whether a clip may use tier `key` now. One left out is offered again after TIER_RETRY_MS, to
+    /// one clip and not to every lane at once.
+    pub fn offered(&self, key: &str, now: i64) -> bool {
+        let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        match m.get_mut(key) {
+            Some((n, at)) if *n >= TIER_FAILS => {
+                // (a clock set back counts too, or the tier would wait until it caught up)
+                let due = (now - *at).abs() >= TIER_RETRY_MS;
+                if due {
+                    *at = now;
+                }
+                due
+            }
+            _ => true,
+        }
+    }
+
+    /// Tier `key` failed for a clip that a slower tier then encoded
+    pub fn failed(&self, key: String, now: i64) {
+        let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let e = m.entry(key).or_insert((0, now));
+        *e = (e.0.saturating_add(1), now);
+    }
+
+    /// Tier `key` worked: its failures are over
+    pub fn worked(&self, key: &str) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
+    }
+}
+
 /// A remote encode as the job service sees it: ffmpeg's -progress lines and
 /// the close, and a kill.
 pub struct RemoteEncode {
@@ -385,23 +427,29 @@ impl Service {
             return vec![];
         }
         let key = Self::decode_key(e);
-        let broken = self.0.decode_broken.lock().unwrap().clone();
+        let now = (self.0.o.now)();
         let mut tiers = vec![];
         if zero_copy {
             tiers.push((format!("{key}:zero-copy"), self.accel_args(e, true)));
         }
         tiers.push((format!("{key}:gpu"), self.accel_args(e, false)));
-        tiers.into_iter().filter_map(|(k, a)| a.filter(|_| !broken.contains(&k)).map(|a| (k, a))).collect()
+        tiers.into_iter().filter_map(|(k, a)| a.filter(|_| self.0.decode_broken.offered(&k, now)).map(|a| (k, a))).collect()
     }
 
-    /// a slower decode tier fixed what a faster one broke: stop offering those
+    /// a slower decode tier fixed what a faster one broke: those are left out once it keeps
+    /// happening (TierFails). A clip has each tier in its list once, so it counts once.
     pub fn mark_broken_tiers(&self, e: &Selected, failed: &mut Vec<String>) {
         let prefix = format!("{}:", Self::decode_key(e));
-        let mut b = self.0.decode_broken.lock().unwrap();
+        let now = (self.0.o.now)();
         for k in failed.drain(..) {
             if k.starts_with(&prefix) {
-                b.insert(k);
+                self.0.decode_broken.failed(k, now);
             }
         }
+    }
+
+    /// a clip was encoded with this decode tier
+    pub fn note_tier_ok(&self, key: &str) {
+        self.0.decode_broken.worked(key);
     }
 }

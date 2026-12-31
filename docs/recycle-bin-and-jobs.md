@@ -9,7 +9,19 @@ share. That is a rename, so it is instant. From the Recycle Bin you restore a
 recording to exactly where it was, or delete it for good, which always asks
 you to confirm (and for your password, unless you entered it in the last 10
 minutes). Protected recordings, and recordings the converter is working on,
-can't be trashed.
+can't be trashed. The space comes free when the Recycle Bin is emptied, not
+before.
+
+**Undo.** After you move recordings, the message has an **Undo** button for 10
+seconds that puts them back. It brings back only the footage, not CAN data
+deleted with it. For a whole day, the message offers **Open Recycle Bin**
+instead. The Sentry interface also does this after more than 50 recordings.
+
+**Several at once.** In the Recycle Bin, tick items (or *Select all*) and
+press **Restore** to put them back one by one. If an item cannot be restored,
+Manager continues with the others. In Horizon and Flux **Delete selected forever** deletes only
+the ticked ones. It asks first, says how many and how big they are, and
+cannot be undone.
 
 An item whose files are not in the Recycle Bin of the vehicle's current
 folder or share (it was changed since) cannot be restored or deleted here.
@@ -25,15 +37,16 @@ they stay). Logs that no footage covers 7 days after they were recorded are
 deleted as well (a setting). See "How long logs are kept" in
 [can-bridge-api.md](can-bridge-api.md).
 
-**Also delete its CAN data.** When a CAN Bridge key is mapped to the car,
-every footage delete confirmation (Move to trash, Delete this day, Delete
-through this date, in the built-in interface and the packs) has this
-checkbox, unticked, with the number of logs it would delete. Ticked, the
-car's CAN logs of the moved recordings' minutes are deleted **now and for
-good**: they do not come back if the footage is restored from the Recycle
-Bin. With Delete through this date it also takes every other log of the car
-up to the end of that day (the car's time zone), logs with no footage
-included. Minutes that footage staying on the share (another category,
+**Also delete CAN data.** When a CAN Bridge key is mapped to the car, the
+confirmation can offer an unticked box with the number of logs it would
+delete. Ticking it deletes the logs **now and for good**. Restoring the
+footage does not bring them back.
+
+In the built-in and Sentry interfaces the box covers only whole recordings
+that move. It excludes the separately selected minutes of drives that cross
+midnight. If a confirmation says **every log through this date**, it also
+covers logs without footage through the end of that day in the car's time
+zone. Minutes that footage staying on the share (another category,
 protected) still covers keep their logs, and so do logs still arriving or
 waiting for their check. Watch-only accounts cannot delete footage at all.
 
@@ -41,7 +54,9 @@ waiting for their check. Watch-only accounts cannot delete footage at all.
 
 A **policy** keeps a number of days per category (Recent, Sentry, Saved,
 Other) and moves older recordings to the Recycle Bin once a day. It previews
-what the next run would move. Protected recordings are always skipped. A
+what the next run would move. The time is in the server's time zone; the page
+shows which zone that is and what time it is there, and `TZ` in `.env` changes
+it. Protected recordings are always skipped. A
 policy turned on, or whose rule or time you change, after its time today first
 runs the next day. A recording a policy moved comes back from the Recycle Bin
 protected, so the next run doesn't move it again (so does anything you restore

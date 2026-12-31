@@ -9,8 +9,11 @@
 //! Sentry USB still copies (holds), clips a conversion has in hand, clips
 //! modified in the last minute, unchanged ones, our own conversions'
 //! output and any other H.265 / AV1 clip. One file at a time, at most
-//! `rate` bytes a second, paused while not idle, at most `per_cycle` clips
-//! a pass; the identity is checked again after hashing.
+//! `rate` bytes a second, at most `per_cycle` clips a pass; the identity is
+//! checked again after hashing. While a conversion runs (for days, at times)
+//! only the fresh arrivals are read, at most `rate_busy` bytes a second: without
+//! a line within a day the Pi reads each upload back in full. The others wait
+//! until it is over, and nothing is read while a speed test runs.
 
 use super::ctx::{ArrivalCtx, Car};
 use super::index::{Entry, Files, Index, Op};
@@ -32,6 +35,8 @@ pub const FRESH_MS: f64 = 48.0 * 3_600_000.0;
 pub const PER_CYCLE: usize = 300;
 /// bytes a second
 pub const RATE: f64 = 64.0 * 1024.0 * 1024.0;
+/// bytes a second while a conversion reads and writes the same disks
+pub const RATE_BUSY: f64 = 24.0 * 1024.0 * 1024.0;
 pub const CHUNK: usize = 1024 * 1024;
 pub const SETTLE_MS: f64 = 60_000.0;
 pub const TIMER_MS: u64 = 10 * 60_000;
@@ -52,6 +57,8 @@ pub struct Options {
     pub fresh_ms: f64,
     pub per_cycle: usize,
     pub rate: f64,
+    /// `rate` while a conversion runs (0: the same)
+    pub rate_busy: f64,
     pub settle_ms: f64,
     pub timer_ms: u64,
     pub next_cycle_ms: u64,
@@ -75,6 +82,7 @@ impl Options {
             fresh_ms: FRESH_MS,
             per_cycle: PER_CYCLE,
             rate: RATE,
+            rate_busy: RATE_BUSY,
             settle_ms: SETTLE_MS,
             timer_ms: TIMER_MS,
             next_cycle_ms: NEXT_CYCLE_MS,
@@ -108,6 +116,9 @@ struct State {
     roots: HashMap<String, (f64, bool)>,
     hashed_bytes: u64,
     hashed_ms: f64,
+    /// of those, what was read while nothing else ran: how fast the backlog will go
+    free_bytes: u64,
+    free_ms: f64,
     /// vehicles removed (forget) while a pass may still hold them: nothing more is noted or saved
     /// for them
     removed: HashSet<String>,
@@ -165,6 +176,8 @@ pub enum Outcome {
     Changed,
     Gone,
     Failed,
+    /// not read now: a conversion runs, and new arrivals (or a stop) end the pass
+    Postponed,
 }
 
 impl Outcome {
@@ -173,7 +186,7 @@ impl Outcome {
         matches!(self, Outcome::Hashed | Outcome::Unchanged | Outcome::Encoded | Outcome::Gone)
     }
     fn waiting(self) -> bool {
-        matches!(self, Outcome::Held | Outcome::Busy | Outcome::Settling | Outcome::Failed | Outcome::Changed)
+        matches!(self, Outcome::Held | Outcome::Busy | Outcome::Settling | Outcome::Failed | Outcome::Changed | Outcome::Postponed)
     }
 }
 
@@ -451,7 +464,7 @@ impl Inner {
     /// Bytes a second the hashing manages (measured once there is enough of it, else the limit).
     fn speed(&self, st: &State) -> f64 {
         let rate = self.o.rate;
-        let measured = if st.hashed_bytes >= 64 * 1024 * 1024 && st.hashed_ms > 0.0 { st.hashed_bytes as f64 / st.hashed_ms * 1000.0 } else { 0.0 };
+        let measured = if st.free_bytes >= 64 * 1024 * 1024 && st.free_ms > 0.0 { st.free_bytes as f64 / st.free_ms * 1000.0 } else { 0.0 };
         if measured != 0.0 {
             return if rate > 0.0 { measured.min(rate) } else { measured };
         }
@@ -597,28 +610,72 @@ impl Inner {
         (out, Some(present), any, inv.scanning)
     }
 
-    fn wait_idle(&self) {
-        while !self.ctx.idle() && !self.stopped() {
+    /// Whether a clip may be read now: a fresh arrival also while a conversion runs.
+    fn may_read(&self, fresh: bool) -> bool {
+        !self.ctx.benchmarking() && (fresh || self.ctx.idle())
+    }
+
+    /// Waits until the clip may be read. False when it is not to be waited for any longer: the
+    /// server stops, or clips arrived meanwhile (a kick) and this one is not a fresh one: the pass
+    /// ends, and the next takes the new ones first.
+    fn wait_turn(&self, fresh: bool) -> bool {
+        loop {
+            if self.stopped() {
+                return false;
+            }
+            if self.may_read(fresh) {
+                return true;
+            }
+            if !fresh && self.again.load(Ordering::SeqCst) {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(self.o.idle_wait_ms));
         }
     }
 
-    /// The file's SHA-256, streamed at most `rate` bytes a second, paused while not idle.
-    fn hash_file(&self, abs: &str) -> Result<String, String> {
+    /// Bytes a second now (0: no limit).
+    fn rate_now(&self, idle: bool) -> f64 {
+        let (rate, busy) = (self.o.rate, self.o.rate_busy);
+        if idle || busy <= 0.0 {
+            rate
+        } else if rate > 0.0 {
+            rate.min(busy)
+        } else {
+            busy
+        }
+    }
+
+    /// The file's SHA-256, streamed at most `rate_now` bytes a second, paused while it may not be
+    /// read. None: given up (wait_turn).
+    fn hash_file(&self, abs: &str, fresh: bool) -> Result<Option<String>, String> {
         let mut h = Sha256::new();
         let f = std::fs::File::open(abs).map_err(|e| e.to_string())?;
         let mut buf = vec![0u8; CHUNK];
         let started = self.wall_ms();
         let mut paused = 0.0;
         let mut read: u64 = 0;
+        // (how far ahead of the rate it is, counted piece by piece: the rate can change meanwhile)
+        let (mut ahead, mut since, mut last_rate) = (0.0, started, None::<f64>);
+        let mut all_idle = true;
         loop {
             if self.stopped() {
-                return Err("stopped".into());
+                return Ok(None);
             }
-            if !self.ctx.idle() {
+            if !self.may_read(fresh) {
                 let w = self.wall_ms();
-                self.wait_idle();
-                paused += self.wall_ms() - w;
+                if !self.wait_turn(fresh) {
+                    return Ok(None);
+                }
+                let waited = self.wall_ms() - w;
+                paused += waited;
+                since += waited;
+            }
+            let idle = self.ctx.idle();
+            all_idle &= idle;
+            let rate = self.rate_now(idle);
+            if last_rate != Some(rate) {
+                // (what it was behind or ahead at the other rate is not made up for in a burst)
+                (ahead, since, last_rate) = (0.0, self.wall_ms(), Some(rate));
             }
             let n = loop {
                 match f.read_at(&mut buf, read) {
@@ -632,17 +689,24 @@ impl Inner {
             }
             h.update(&buf[..n]);
             read += n as u64;
-            if self.o.rate > 0.0 {
-                let ahead = (read as f64 / self.o.rate) * 1000.0 - (self.wall_ms() - started - paused);
+            if rate > 0.0 {
+                let now = self.wall_ms();
+                ahead += (n as f64 / rate) * 1000.0 - (now - since);
+                since = now;
                 if ahead > 5.0 {
                     std::thread::sleep(Duration::from_millis(ahead as u64));
                 }
             }
         }
+        let took = self.wall_ms() - started - paused;
         let mut st = lock(&self.st);
         st.hashed_bytes += read;
-        st.hashed_ms += self.wall_ms() - started - paused;
-        Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+        st.hashed_ms += took;
+        if all_idle {
+            st.free_bytes += read;
+            st.free_ms += took;
+        }
+        Ok(Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect()))
     }
 
     /// A conversion has this clip in hand: its paths are under the job's real sourceRoot, the
@@ -698,8 +762,9 @@ impl Inner {
             self.note(&v.id, &c.rel, id, "s");
             return Outcome::Encoded;
         }
-        let sha = match self.hash_file(&c.abs) {
-            Ok(s) => s,
+        let sha = match self.hash_file(&c.abs, c.fresh) {
+            Ok(Some(s)) => s,
+            Ok(None) => return Outcome::Postponed,
             Err(e) => {
                 if !self.stopped() {
                     self.ctx.log_debug(&format!("Checksum record: {}: {e}", c.rel));
@@ -734,6 +799,7 @@ impl Inner {
             v: Car,
             recent: Vec<Cand>,
             backlog: Vec<Cand>,
+            /// of `recent`, those without a line yet
             waiting: u64,
         }
         let mut cars: Vec<CarWork> = Vec::new();
@@ -787,11 +853,14 @@ impl Inner {
                     st.backlogs.remove(&v.id);
                 }
             }
-            cars.push(CarWork { v, recent, backlog, waiting: 0 });
+            let waiting = recent.len() as u64;
+            cars.push(CarWork { v, recent, backlog, waiting });
         }
 
         let step = |v: &Car, c: &Cand, budget: &mut i64, hashed: &mut usize| -> Outcome {
-            self.wait_idle();
+            if !self.wait_turn(c.fresh) {
+                return Outcome::Postponed;
+            }
             let r = self.one(v, c);
             if r == Outcome::Hashed {
                 *budget -= 1;
@@ -803,28 +872,37 @@ impl Inner {
             r
         };
 
-        // first what arrived lately, for every car (the Pi is waiting on it)
-        for car in cars.iter_mut() {
-            for i in 0..car.recent.len() {
-                if self.stopped() {
-                    break;
+        // first what arrived lately, for every car (the Pi is waiting on it): the fresh ones of all
+        // cars before the others, which may wait for a conversion to end
+        let mut postponed = false;
+        for fresh in [true, false] {
+            for car in cars.iter_mut() {
+                for c in car.recent.iter().filter(|c| c.fresh == fresh) {
+                    if self.stopped() || postponed {
+                        break;
+                    }
+                    if budget <= 0 {
+                        more = true;
+                        break;
+                    }
+                    let r = step(&car.v, c, &mut budget, &mut hashed);
+                    postponed = r == Outcome::Postponed;
+                    if !r.waiting() {
+                        car.waiting = car.waiting.saturating_sub(1);
+                    }
                 }
-                if budget <= 0 {
-                    more = true;
-                    car.waiting += (car.recent.len() - i) as u64;
-                    break;
-                }
-                if step(&car.v, &car.recent[i], &mut budget, &mut hashed).waiting() {
-                    car.waiting += 1;
-                }
+                lock(&self.st).pending_of.insert(car.v.id.clone(), car.waiting);
             }
-            lock(&self.st).pending_of.insert(car.v.id.clone(), car.waiting);
+            // (kept before the others may wait for days)
+            if !self.ctx.idle() {
+                self.save();
+            }
         }
         // then the older clips, newest first; new arrivals (a kick) end the pass so the next one takes them first
         for car in &cars {
             let has_bl = lock(&self.st).backlogs.contains_key(&car.v.id);
             for c in &car.backlog {
-                if self.stopped() || self.again.load(Ordering::SeqCst) || !self.older(&car.v.id) || !has_bl {
+                if self.stopped() || postponed || self.again.load(Ordering::SeqCst) || !self.older(&car.v.id) || !has_bl {
                     break;
                 }
                 if budget <= 0 {
@@ -843,7 +921,7 @@ impl Inner {
                     }
                 }
             }
-            if self.stopped() || self.again.load(Ordering::SeqCst) {
+            if self.stopped() || postponed || self.again.load(Ordering::SeqCst) {
                 break;
             }
         }

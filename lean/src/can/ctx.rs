@@ -2,7 +2,7 @@
 //! area defines it as a small trait; the coordinator implements it on core's
 //! AppState). Everything here is read-only for the CAN area except the
 //! settings it owns ('can', 'can-vehicles', 'can-keep', 'can-prune:<vid>',
-//! 'viewerCarData', 'sentry-usb-record'), the live-update topics it sends
+//! 'can-dropping', 'viewerCarData', 'sentry-usb-record'), the live-update topics it sends
 //! ('can', 'carData') and the audit lines it writes.
 
 use serde_json::Value;
@@ -93,6 +93,19 @@ pub trait CanCtx: Send + Sync + 'static {
     /// Scan::generation without copying the scan
     fn scan_generation(&self, vid: &str) -> Option<u64> {
         self.scan_of(vid).map(|s| s.generation)
+    }
+    /// Whole seconds each clip (rel, any camera) is named later than it starts; None: not late,
+    /// or not known. One answer for each rel, in order.
+    fn lates(&self, vid: &str, rels: &[&str]) -> Vec<Option<u32>> {
+        let known = crate::viewer::clip_starts::lates(vid);
+        rels.iter().map(|rel| known.as_ref().and_then(|l| l.of(rel))).collect()
+    }
+    /// The same for a clip by its name's stamp.
+    fn late_by_stamp(&self, vid: &str) -> Box<dyn Fn(&str) -> Option<u32>> {
+        match crate::viewer::clip_starts::lates(vid) {
+            Some(l) => Box::new(move |stamp: &str| l.named(stamp)),
+            None => Box::new(|_: &str| None),
+        }
     }
     /// inventory.scan(vid), waiting for it
     fn rescan(&self, vid: &str) -> Result<(), String>;

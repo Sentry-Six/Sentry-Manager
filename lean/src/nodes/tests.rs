@@ -151,15 +151,19 @@ impl WorkerRuntime for DeviceRuntime {
     }
 }
 
-/// A worker that has no GPU here: VA-API arguments are recorded, then run with libx265.
-fn gpu_stand_in(seen: Arc<Mutex<Vec<Vec<String>>>>) -> Spawn {
+/// A worker that has no GPU here: VA-API arguments are recorded, then run with libx265. While
+/// `no_frames_on_gpu` is set, an encode that keeps its frames on the GPU fails.
+fn gpu_stand_in(seen: Arc<Mutex<Vec<Vec<String>>>>, no_frames_on_gpu: Arc<AtomicBool>) -> Spawn {
     Arc::new(move |cmd: &str, args: &[String]| {
         seen.lock().unwrap().push(args.to_vec());
+        if no_frames_on_gpu.load(Ordering::SeqCst) && args.iter().any(|a| a == "-hwaccel_output_format") {
+            return Command::new("false").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn();
+        }
         let mut out = Vec::new();
         let mut i = 0;
         while i < args.len() {
             let a = &args[i];
-            if ["-hwaccel", "-hwaccel_device", "-vaapi_device"].contains(&a.as_str()) {
+            if ["-hwaccel", "-hwaccel_device", "-hwaccel_output_format", "-vaapi_device"].contains(&a.as_str()) {
                 i += 2;
                 continue;
             }
@@ -213,6 +217,7 @@ pub struct W8 {
     pub ctx: Arc<MemCtx>,
     pub port: u16,
     pub seen: Arc<Mutex<Vec<Vec<String>>>>,
+    pub no_frames_on_gpu: Arc<AtomicBool>,
 }
 
 impl W8 {
@@ -226,7 +231,8 @@ fn start_worker_on(dir: &Path, m: &Material, port: u16, ctx: Arc<MemCtx>, runtim
     *ctx.runtime.lock().unwrap() = Some(runtime);
     *ctx.authority.lock().unwrap() = Some(m.ca.clone());
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let spawn = devices.then(|| gpu_stand_in(seen.clone()));
+    let no_frames_on_gpu = Arc::new(AtomicBool::new(false));
+    let spawn = devices.then(|| gpu_stand_in(seen.clone(), no_frames_on_gpu.clone()));
     let worker = NodeWorker::new(ctx.clone(), WorkerOptions { work_dir: dir.join("work"), name: Some("garage-pc".into()), spawn });
     let w = worker.clone();
     let handler: Handler = Arc::new(move |r| w.handle(r).unwrap_or_else(|| super::worker::WorkerReply::json(404, &json!({}))));
@@ -242,7 +248,7 @@ fn start_worker_on(dir: &Path, m: &Material, port: u16, ctx: Arc<MemCtx>, runtim
     }
     let server = server.expect("listening");
     let port = server.port;
-    W8 { worker, server, ctx, port, seen }
+    W8 { worker, server, ctx, port, seen, no_frames_on_gpu }
 }
 
 fn start_worker(dir: &Path, m: &Material) -> W8 {
@@ -648,6 +654,18 @@ fn the_picture_check_decodes_on_the_gpu_and_on_the_cpu_when_that_fails() {
     assert_eq!(calls.lock().unwrap().iter().map(|a| a.contains(&"-hwaccel".to_string())).collect::<Vec<_>>(), vec![false], "no GPU: the CPU");
 }
 
+/// The picture check is part of a conversion: its ffmpeg runs as low as the converter's other tools.
+#[test]
+fn the_picture_checks_ffmpeg_runs_below_the_pages() {
+    let run = super::picture::ffmpeg_runner("sh".into(), Duration::from_secs(30));
+    // (field 19 of /proc/self/stat is the nice value: of the shell itself, which reads it)
+    let args = ["-c", "read -r line < /proc/$$/stat; set -- ${line##*) }; shift 16; echo $1"].map(String::from);
+    let out = String::from_utf8(run(&args, 1000, &Cancel::new()).unwrap()).unwrap();
+    // SAFETY: a plain system call about this thread
+    let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    assert_eq!(out.trim().parse::<i32>().unwrap(), own.max(crate::converter::process::TOOL_NICE));
+}
+
 #[test]
 fn picture_check_with_real_ffmpeg_a_genuine_encode_passes_a_black_one_does_not() {
     if !has_tools() {
@@ -752,9 +770,13 @@ fn a_node_encodes_on_the_device_asked_for() {
     let worker = NodeWorker::new(ctx.clone(), WorkerOptions { work_dir: dir.join("work"), name: None, spawn: None });
     let on_gpu = worker.attempts("h265", 0, Some(&node_gpu().id)).unwrap();
     assert_eq!(on_gpu.iter().map(|a| (a.encoder.as_str(), a.decode.clone())).collect::<Vec<_>>(), vec![
+        ("hevc_vaapi", vec!["-hwaccel".to_string(), "vaapi".into(), "-hwaccel_device".into(), "/dev/dri/renderD129".into(), "-hwaccel_output_format".into(), "vaapi".into()]),
         ("hevc_vaapi", vec!["-hwaccel".to_string(), "vaapi".into(), "-hwaccel_device".into(), "/dev/dri/renderD129".into()]),
         ("hevc_vaapi", vec![]),
     ]);
+    assert_eq!(on_gpu.iter().map(|a| a.on_gpu()).collect::<Vec<_>>(), vec![true, false, false]);
+    let held = worker.attempts("h265", 3, Some(&node_gpu().id)).unwrap();
+    assert_eq!(held.iter().map(|a| (a.on_gpu(), a.decode.is_empty())).collect::<Vec<_>>(), vec![(false, false), (false, true)], "a held lead-in needs its frames in memory");
     assert_eq!(on_gpu[0].device.as_ref().unwrap().node.as_deref(), Some("/dev/dri/renderD129"));
     assert_eq!(worker.attempts("h265", 0, Some("cpu")).unwrap().into_iter().map(|a| a.encoder).collect::<Vec<_>>(), vec!["libx265"]);
     assert!(worker.attempts("av1", 0, Some(&node_gpu().id)).unwrap_err().message.contains("cannot encode"));
@@ -771,6 +793,38 @@ fn a_node_encodes_on_the_device_asked_for() {
     let w2 = NodeWorker::new(plain, WorkerOptions { work_dir: dir.join("work2"), name: None, spawn: None });
     assert!(w2.devices().is_none(), "a converter that lists no devices: none");
     w2.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A GPU of one encoder, for the attempts it gets.
+struct OneGpu(&'static str, Device);
+impl WorkerRuntime for OneGpu {
+    fn select_encoder(&self, f: &str) -> Result<Option<Selected>, String> {
+        Ok(Some(sel(f, self.0, true, Some(self.1.clone()))))
+    }
+    fn cpu_encoder(&self, f: &str) -> Result<Selected, String> {
+        Ok(sel(f, soft(f), false, None))
+    }
+}
+
+#[test]
+fn a_nodes_gpu_keeps_the_frames_where_the_main_servers_would() {
+    let dir = tmp("on-gpu");
+    let ctx = MemCtx::new(&dir);
+    let worker = NodeWorker::new(ctx.clone(), WorkerOptions { work_dir: dir.join("work"), name: None, spawn: None });
+    let kept = |codec: &'static str, hold: i64| {
+        *ctx.runtime.lock().unwrap() = Some(Arc::new(OneGpu(codec, node_gpu())));
+        worker.attempts("h265", hold, None).unwrap().iter().map(|a| a.on_gpu()).collect::<Vec<_>>()
+    };
+    assert_eq!(kept("hevc_vaapi", 0), vec![true, false, false]);
+    assert_eq!(kept("hevc_vaapi", 2), vec![false, false]);
+    assert_eq!(kept("hevc_qsv", 0), vec![false, false], "no such way for Quick Sync");
+    let nvidia = Device { id: "pci:0000:01:00.0".into(), kind: "nvidia".into(), index: Some(0), ..Default::default() };
+    *ctx.runtime.lock().unwrap() = Some(Arc::new(OneGpu("hevc_nvenc", nvidia)));
+    let nvenc = worker.attempts("h265", 0, None).unwrap();
+    assert_eq!(nvenc.iter().map(|a| a.on_gpu()).collect::<Vec<_>>(), vec![true, false, false]);
+    assert_eq!(nvenc[0].decode[..4], ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"].map(String::from));
+    worker.close();
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1240,8 +1294,27 @@ fn a_nodes_gpus_and_cpu_a_lane_each_slots_per_device_a_real_encode_on_each() {
         let seen = w.seen.lock().unwrap();
         let first = &seen[0];
         let after = |k: &str| first.iter().position(|a| a == k).map(|i| first[i + 1].clone());
-        assert!(first.contains(&"hevc_vaapi".to_string()) && after("-vaapi_device").as_deref() == Some("/dev/dri/renderD129") && after("-hwaccel_device").as_deref() == Some("/dev/dri/renderD129"), "{first:?}");
+        assert!(first.contains(&"hevc_vaapi".to_string()) && after("-hwaccel_device").as_deref() == Some("/dev/dri/renderD129"), "{first:?}");
+        assert!(after("-hwaccel_output_format").as_deref() == Some("vaapi") && !first.iter().any(|a| a == "-vaapi_device" || a == "-vf" || a == "-pix_fmt"), "the frames stay on the GPU: {first:?}");
+        assert_eq!(seen.len(), 1);
     }
+    // its GPU cannot keep them there: each clip is encoded the other way, and after three such
+    // clips that is tried first; one that works in between starts the count again
+    let runs = |name: &str| {
+        w.seen.lock().unwrap().clear();
+        assert_eq!(on(&gpu_lane, name), Some(0));
+        w.seen.lock().unwrap().iter().map(|a| a.iter().any(|x| x == "-hwaccel_output_format")).collect::<Vec<_>>()
+    };
+    w.no_frames_on_gpu.store(true, Ordering::SeqCst);
+    assert_eq!(runs("f1.mp4"), vec![true, false]);
+    w.no_frames_on_gpu.store(false, Ordering::SeqCst);
+    assert_eq!(runs("f2.mp4"), vec![true]);
+    w.no_frames_on_gpu.store(true, Ordering::SeqCst);
+    for n in 3..6 {
+        assert_eq!(runs(&format!("f{n}.mp4")), vec![true, false], "clip {n}");
+    }
+    assert_eq!(runs("f6.mp4"), vec![false]);
+    w.no_frames_on_gpu.store(false, Ordering::SeqCst);
     w.seen.lock().unwrap().clear();
     assert_eq!(on(&cpu_lane, "cpu.mp4"), Some(0));
     assert!(w.seen.lock().unwrap().iter().all(|a| a.contains(&"libx265".to_string()) && !a.contains(&"-vaapi_device".to_string()) && !a.contains(&"-hwaccel".to_string())));

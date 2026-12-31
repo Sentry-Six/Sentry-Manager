@@ -182,10 +182,7 @@ fn save(app: &App, vid: &str, data: &Map<String, Value>) {
     let dir = dir_of(app);
     let _ = std::fs::create_dir_all(&dir);
     let file = file_of(&dir, vid);
-    let tmp = PathBuf::from(format!("{}.{}.tmp", file.display(), std::process::id()));
-    if std::fs::write(&tmp, Value::Object(data.clone()).to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, &file);
-    }
+    let _ = crate::can::format::write_synced(&file, Value::Object(data.clone()).to_string().as_bytes());
 }
 
 fn clips_of(app: &App, vid: &str) -> Vec<FileEntry> {

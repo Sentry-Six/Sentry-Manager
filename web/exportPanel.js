@@ -6,10 +6,15 @@
 //
 //   --xp-bg, --xp-fg, --xp-muted, --xp-line, --xp-field
 //   --xp-accent, --xp-accent-fg, --xp-radius, --xp-font
+//   --xp-low    how far above the bottom of a phone's screen the panel made smaller sits (8px):
+//               for a page whose player controls are down there
+//
+// On a small screen it opens small (the player's time and the two Set buttons), so the player
+// under it stays usable; Larger shows all of it.
 //
 //   const xp = createExportPanel({
 //     vehicleId: () => id,
-//     clips: () => [{ key, files: { front: path, ... }, len, cat, clockBack }],  // playing order
+//     clips: () => [{ key, files: { front: path, ... }, len, cat, clockBack, lateS }],  // playing order (lateS: whole seconds the clip starts before its name)
 //     position: () => ({ index, t }),   // the clip on screen and seconds into it
 //     units: () => 'mph' | 'kmh',
 //     seek: ({ index, t }) => ...,      // optional: show that moment (paused); adds "Go to"
@@ -44,7 +49,10 @@ const CSS = `
 .xp button:disabled{opacity:.5;cursor:not-allowed}
 .xp button:focus-visible,.xp select:focus-visible,.xp a:focus-visible{outline:2px solid var(--xp-accent,#5ee9a0);outline-offset:2px}
 .xp .xp-go,.xp a.xp-go{background:var(--xp-accent,#5ee9a0);color:var(--xp-accent-fg,#06120c);border-color:transparent;font-weight:700}
+.xp-hb{display:flex;gap:8px;align-items:center}
 .xp .xp-x{min-height:32px;width:32px;padding:0}
+.xp .xp-size{min-height:32px}
+@media (pointer:coarse){.xp .xp-x{min-height:40px;width:40px}.xp .xp-size{min-height:40px}}
 .xp-sel{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .xp-sel label{display:grid;gap:4px;font-size:12.5px;color:var(--xp-muted,#9aa4b2)}
 .xp-sel select{width:100%;color:var(--xp-fg,#e8ecf2)}
@@ -65,6 +73,13 @@ const CSS = `
 .xp-f{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;padding:12px 14px;border-top:1px solid var(--xp-line,rgba(255,255,255,.14))}
 .xp [hidden]{display:none!important}
 @media (max-width:600px){.xp{inset:auto 8px 8px 8px;width:auto}}
+/* (also on a phone held sideways, which is wider than that) */
+@media (max-width:600px),(max-height:480px){.xp.xp-small{bottom:var(--xp-low,8px);max-height:calc(100vh - var(--xp-low,8px) - 8px)}}
+.xp-hint{display:none;margin:0;font-size:12.5px}
+.xp-small .xp-h{padding:6px 10px}
+.xp-small .xp-b{padding:8px 10px;gap:6px}
+.xp-small .xp-f,.xp-small .xp-nudge,.xp-small .xp-type,.xp-small .xp-b>:not(.xp-now):not(.xp-mark):not(.xp-hint){display:none!important}
+.xp-small .xp-hint{display:block}
 .xp-mark{display:grid;gap:6px}
 .xp-nudge{display:flex;gap:6px;flex-wrap:wrap;padding-left:50px}
 .xp .xp-nudge button{min-height:30px;padding:3px 9px;font-size:12.5px;font-variant-numeric:tabular-nums}
@@ -91,10 +106,13 @@ function keyOf(k) {
   const m = /(\d{4}-\d{2}-\d{2})[ _T](\d{2})[:-](\d{2})[:-](\d{2})/.exec(String(k || ''));
   return m ? `${m[1]}_${m[2]}-${m[3]}-${m[4]}` : null;
 }
-function wall(key, sec, h24) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})$/.exec(key || '');
+/** How many whole seconds before its name a clip starts (the car names some up to a minute late); 0 for the others. */
+const lateOf = (c) => (fin(c?.lateS) && c.lateS > 0 ? c.lateS : 0);
+/** The date and time of day `sec` seconds into a clip. */
+function wall(clip, sec, h24) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})$/.exec(clip?.key || '');
   if (!m) return '';
-  const t = new Date(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) + Math.floor(sec) * 1000);
+  const t = new Date(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) + (Math.floor(sec) - lateOf(clip)) * 1000);
   const two = (n) => String(n).padStart(2, '0');
   const h = t.getUTCHours();
   const clock = h24 ? `${two(h)}:${two(t.getUTCMinutes())}:${two(t.getUTCSeconds())}` : `${h % 12 || 12}:${two(t.getUTCMinutes())}:${two(t.getUTCSeconds())} ${h < 12 ? 'AM' : 'PM'}`;
@@ -184,6 +202,10 @@ function keyMs(key) {
   const m = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})$/.exec(keyOf(key) || '');
   return m ? Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : NaN;
 }
+/** When a clip starts (ms, as keyMs): its name, or before it when that is late. */
+const startMs = (c) => keyMs(c.key) - lateOf(c) * 1000;
+// the start worked out for a late clip can be some seconds off: so much before it is no gap
+const LATE_GAP_MS = 10000;
 /**
  * Whether clip i+1 carries straight on from clip i (starts within a few
  * seconds of its end), not after a gap in the footage. Unknown times count
@@ -194,8 +216,8 @@ export function follows(clips, i) {
   const b = clips[i + 1];
   if (!a || !b) return false;
   // (an hour passed that the names do not show where the clocks went back between the two)
-  const gap = keyMs(b.key) - keyMs(a.key) - lenOf(a) * 1000 + (b.clockBack && !a.clockBack ? 3600000 : 0);
-  return !Number.isFinite(gap) || gap <= 5000;
+  const gap = startMs(b) - startMs(a) - lenOf(a) * 1000 + (b.clockBack && !a.clockBack ? 3600000 : 0);
+  return !Number.isFinite(gap) || gap <= (lateOf(b) ? LATE_GAP_MS : 5000);
 }
 
 /**
@@ -235,14 +257,17 @@ const DAY_MS = 86400000;
  * time of the next day, or the clocks went back (clockBack). In a gap, exact is false and the one
  * mark is the nearest footage. null for an empty playlist.
  */
-export function marksAt(clips, seconds) {
+export function marksAt(clips, seconds, past = false) {
   const found = new Map(); // the day and the pass it is in -> its mark
   let near = null;
   const days = new Set();
-  const at = clips.map((c) => keyMs(c.key));
+  const at = clips.map(startMs);
   for (const ms of at) if (Number.isFinite(ms)) days.add(Math.floor(ms / DAY_MS));
-  // (a drive's last clip can run over midnight with no clip named for the day after)
-  for (const d of [...days]) days.add(d + 1);
+  // (a drive's last clip can run over midnight with no clip named for the day after; the nearest
+  // footage is looked for only on the days that have clips, and for an end, past: true, also there)
+  // (by their names: a clip named late can start before midnight, on a day that is not in the list)
+  const named = new Set(clips.map((c) => Math.floor(keyMs(c.key) / DAY_MS)).filter(Number.isFinite));
+  for (const d of named) days.add(d).add(d + 1);
   clips.forEach((c, index) => {
     if (!Number.isFinite(at[index])) return;
     const own = Math.floor(at[index] / DAY_MS);
@@ -254,11 +279,34 @@ export function marksAt(clips, seconds) {
         const k = `${day} ${c.clockBack && own === day ? 'again' : ''}`;
         const had = found.get(k);
         if (!had || at[index] >= at[had.index]) found.set(k, { index, t });
-      } else if (!near || off < near.off) near = { off, index, t: t < 0 ? 0 : lenOf(c) };
+      } else if ((named.has(day) || (past && named.has(day - 1))) && (!near || off < near.off)) near = { off, index, t: t < 0 ? 0 : lenOf(c) };
     }
   });
   if (found.size) return { marks: [...found.values()].sort((a, b) => a.index - b.index || a.t - b.t), exact: true };
   return near && { marks: [{ index: near.index, t: near.t }], exact: false };
+}
+
+/**
+ * The playlist's first and last moment, { first, last } ({ index, t } each), when a time of day is
+ * before the one or after the other: footage of it may be in another hour or recording. null when
+ * it lies between them on some day.
+ */
+export function outside(clips, seconds) {
+  let first = null;
+  let last = null;
+  clips.forEach((c, index) => {
+    const ms = startMs(c);
+    if (!Number.isFinite(ms)) return;
+    const to = ms + lenOf(c) * 1000;
+    if (!first || ms < first.ms) first = { ms, index };
+    if (!last || to > last.ms) last = { ms: to, index };
+  });
+  if (!first) return null;
+  for (let day = Math.floor(first.ms / DAY_MS); day * DAY_MS <= last.ms; day++) {
+    const at = day * DAY_MS + seconds * 1000;
+    if (at >= first.ms && at <= last.ms) return null;
+  }
+  return { first: { index: first.index, t: 0 }, last: { index: last.index, t: lenOf(clips[last.index]) } };
 }
 
 /** The parts of an export, cut to the 60 minutes it can be when they are only a little over. */
@@ -311,7 +359,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
   el.setAttribute('aria-modal', 'false');
   el.setAttribute('aria-label', 'Export video');
   el.innerHTML = `
-    <div class="xp-h"><b>Export video</b><button type="button" class="xp-x" data-x="close" aria-label="Close">✕</button></div>
+    <div class="xp-h"><b>Export video</b><span class="xp-hb"><button type="button" class="xp-size" data-x="size" aria-expanded="true">Smaller</button><button type="button" class="xp-x" data-x="close" aria-label="Close">✕</button></span></div>
     <div class="xp-b">
       <p class="xp-sum" style="margin:0">Play or scrub to the moment, then set the start and the end here, or type them; the times are the time of day on the video's clock. Fine-tune them by a second or five. The cameras are rendered into one video on the server, with the date, time and speed.</p>
       <p class="xp-now" data-x="now" aria-live="off" style="margin:0"></p>
@@ -325,6 +373,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
         <div class="xp-nudge" data-x="nudge-end">${nudges('end')}</div>
         ${typed('end')}
       </div>
+      <p class="xp-hint" data-x="hint" hidden></p>
       <p class="xp-note" role="status" data-x="note" hidden></p>
       <p class="xp-sum" data-x="sum" style="margin:0"></p>
       <ol class="xp-list" data-x="list" aria-label="Clips in this export"></ol>
@@ -359,6 +408,18 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
   let othersTurn = 0;
   let othersHtml = '';
   let h24 = false;
+  // the camera chosen last, remembered in this browser (all of them in one video at first)
+  let wanted = 'grid';
+  try { wanted = localStorage.getItem('sentry-export-camera') || 'grid'; } catch { /* the grid */ }
+  // small: only the player's time and the two Set buttons, so a phone's player stays usable
+  let small = false;
+  function setSmall(on) {
+    small = on;
+    el.classList.toggle('xp-small', on);
+    $('size').textContent = on ? 'Larger' : 'Smaller';
+    $('size').setAttribute('aria-expanded', String(!on));
+  }
+  const smallScreen = () => Boolean(globalThis.matchMedia?.('(max-width:600px), (max-height:480px)').matches);
 
   const list = () => (clips() || []).map((c) => ({ ...c, key: keyOf(c.key) })).filter((c) => c.key);
   const here = () => {
@@ -381,7 +442,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
   function label(p, all) {
     const c = all[p.index];
     if (!c) return '—';
-    const w = wall(c.key, p.t, h24);
+    const w = wall(c, p.t, h24);
     return `${w.clock} · ${w.date}`;
   }
   // ---------- a start or an end typed as a time of day ----------
@@ -393,7 +454,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     $('note').hidden = !text;
     if (!other) choice = null;
   }
-  const clockOf = (p, all) => wall(all[p.index].key, p.t, h24).clock;
+  const clockOf = (p, all) => wall(all[p.index], p.t, h24).clock;
   /** Put a typed mark in place, the other end kept sensible; what there is to say about it. */
   function putTyped(which, p, all) {
     const before = (a, b) => a.index < b.index || (a.index === b.index && a.t < b.t);
@@ -433,7 +494,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     const secs = readTime(text);
     if (!text) { drawSet(which); return; }
     if (refused(which)) { note(''); sayRefused(which); return; }
-    const got = marksAt(all, secs);
+    const got = marksAt(all, secs, which === 'end');
     if (!got) return;
     err('');
     // the same time twice: the end goes after the start; the start where the player is nearest
@@ -446,7 +507,14 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       if (at < 0) at = got.marks.length - 1;
     }
     const said = [];
-    if (!got.exact) said.push(`There is no footage at ${text}. The nearest is ${clockOf(got.marks[0], all)}.`);
+    if (!got.exact) {
+      // (only what is open here is known: another hour or recording may have that time)
+      const open = outside(all, secs);
+      const nearest = `The nearest is ${clockOf(got.marks[0], all)}.`;
+      said.push(open
+        ? `${text} is outside the footage open here (${clockOf(open.first, all)} to ${clockOf(open.last, all)}). ${nearest} For other times open the whole day, or the recording of that time.`
+        : `There is no footage at ${text}. ${nearest}`);
+    }
     said.push(putTyped(which, got.marks[at], all));
     const twice = got.marks.length > 1 && !said[0];
     if (twice) {
@@ -459,8 +527,8 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
   /** Which of two or more moments of the same clock time is used. */
   function twiceText({ marks, at }, all) {
     const m = marks[at];
-    const days = new Set(marks.map((x) => wall(all[x.index].key, x.t, h24).date));
-    if (days.size === marks.length) return `This time is here on ${marks.length} days: the one on ${wall(all[m.index].key, m.t, h24).date} is used.`;
+    const days = new Set(marks.map((x) => wall(all[x.index], x.t, h24).date));
+    if (days.size === marks.length) return `This time is here on ${marks.length} days: the one on ${wall(all[m.index], m.t, h24).date} is used.`;
     return `The clocks went back, so this time is here ${marks.length === 2 ? 'twice' : `${marks.length} times`}: the ${['first', 'second', 'third'][at] || `${at + 1}th`} is used.`;
   }
   function useOther() {
@@ -510,17 +578,17 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     // the cameras these clips have
     const have = CAMS.filter((cam) => parts.some((p) => p.clip.files?.[cam]));
     const sel = $('camera');
-    const was = sel.value || 'grid';
     sel.innerHTML = `<option value="grid">All cameras in one video (grid)</option>${have.length > 1 ? '<option value="each">Each camera, separate files</option>' : ''}${have.map((c) => `<option value="${c}">${CAM_NAME[c]} only</option>`).join('')}`;
-    sel.value = [...sel.options].some((o) => o.value === was) ? was : 'grid';
+    // (clips without that camera: the grid this time, and the choice stays for the next ones)
+    sel.value = [...sel.options].some((o) => o.value === wanted) ? wanted : 'grid';
     const eachTooLong = sel.value === 'each' && secs * have.length > MAX_EACH_SECONDS;
     // a stretch set over a gap in the footage says so: the video jumps there
     const gaps = [];
     for (let k = 0; k + 1 < parts.length; k++) {
       const a = parts[k];
       if (!follows(all, a.i)) {
-        const w1 = wall(a.clip.key, a.to, h24);
-        const w2 = wall(parts[k + 1].clip.key, parts[k + 1].from, h24);
+        const w1 = wall(a.clip, a.to, h24);
+        const w2 = wall(parts[k + 1].clip, parts[k + 1].from, h24);
         gaps.push(`${w1.clock} → ${w2.date === w1.date ? '' : `${w2.date} `}${w2.clock}`);
       }
     }
@@ -529,7 +597,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       : 'Set a start and an end to see the clips it covers.';
     $('list').hidden = !parts.length;
     $('list').innerHTML = parts.map((p, k) => {
-      const w = wall(p.clip.key, 0, h24);
+      const w = wall(p.clip, 0, h24);
       const cams = CAMS.filter((c) => p.clip.files?.[c]).length;
       const whole = p.from < 0.5 && p.to >= lenOf(p.clip) - 0.5;
       return `<li><span class="n">${k + 1}</span><span><span class="t">${esc(w.clock)}</span> ${p.clip.cat ? `· ${esc(p.clip.cat)} ` : ''}· ${cams} camera${cams === 1 ? '' : 's'}</span><span class="p">${whole ? 'whole clip' : `${mmss(p.from)}–${mmss(p.to)}`}</span></li>`;
@@ -591,6 +659,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     }
     if (dead) return;
     showJob();
+    if (!ACTIVE.includes(job.state)) setSmall(false); // how it ended, and its download, are seen
     if (job.state === 'done') toast?.(READY);
     poll = setTimeout(follow, 1500);
   }
@@ -601,6 +670,9 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       ? `<div class="xp-files">${exportLinks(x, 'xp-btn')}</div>`
       : `<button type="button" data-x="cancel-other" data-id="${esc(x.id)}">Cancel this export</button>`}</div>`).join('')}` : '';
     $('others').hidden = !rows.length;
+    const ready = rows.filter((x) => x.state === 'done').length;
+    $('hint').textContent = ready ? `${ready === 1 ? 'An export is' : `${ready} exports are`} ready to download: press Larger.` : '';
+    $('hint').hidden = !ready;
     // (drawn again only when it changed: a link in use stays)
     if (html !== othersHtml) $('others').innerHTML = html;
     othersHtml = html;
@@ -630,6 +702,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
   function err(text) {
     $('err').textContent = text || '';
     $('err').hidden = !text;
+    if (text) setSmall(false);
   }
 
   el.addEventListener('click', async (e) => {
@@ -637,6 +710,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     const all = list();
     const changed = settle(all);
     if (k === 'close') close();
+    else if (k === 'size') setSmall(!small);
     else if (k === 'set-start') {
       start = mark(all, here());
       if (!end || partsBetween(all, start, end).length === 0) {
@@ -712,23 +786,32 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     // (a time typed and left with Tab counts too)
     const which = /^(start|end)-time$/.exec(e.target.dataset?.x || '')?.[1];
     if (which) { setTyped(which); return; }
-    if (e.target.matches('[data-x="camera"]')) draw();
+    if (e.target.matches('[data-x="camera"]')) {
+      wanted = e.target.value;
+      try { localStorage.setItem('sentry-export-camera', wanted); } catch { /* this time only */ }
+      draw();
+    }
     if (e.target.matches('[data-x="privacy"]')) { try { localStorage.setItem('sentry-export-privacy', e.target.checked ? '1' : '0'); } catch { /* this time only */ } }
   });
   el.addEventListener('keydown', (e) => {
     const which = e.key === 'Enter' && /^(start|end)-time$/.exec(e.target?.dataset?.x || '')?.[1];
     if (which) { e.preventDefault(); e.stopPropagation(); setTyped(which); }
     else if (e.key === 'Escape') { e.stopPropagation(); close(); }
+    // (after a press on Set start here the focus stays on that button: the keys that move the
+    // video still do. Space and Enter are the button's, and no letter gets out: e would close this)
+    else if (['ArrowLeft', 'ArrowRight', ',', '.'].includes(e.key) && e.target?.closest?.('button, a')) return;
     // keys typed in the panel are the panel's, not the player's shortcuts
     else if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
   });
 
-  async function open() {
+  async function open(whole = false) {
     h24 = await useClock24();
     if (dead) return; // (the page was left meanwhile)
     $('units').value = units() === 'kmh' ? 'kmh' : 'mph';
     // the privacy choice is remembered in this browser (off at first)
     try { $('privacy').checked = localStorage.getItem('sentry-export-privacy') === '1'; } catch { /* off */ }
+    // (all of it when an export of this panel runs or is ready, or an error is to be read)
+    setSmall(!whole && smallScreen() && !job && $('err').hidden);
     el.hidden = false;
     settle(list());
     if (!start) {
@@ -760,10 +843,11 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       note('');
       err('');
     }
-    await open();
+    // (its marks are set already: what is left is the Export button)
+    await open(true);
   }
   return {
-    open,
+    open: () => open(),
     openWith,
     close,
     toggle() { return el.hidden ? open() : close(); },

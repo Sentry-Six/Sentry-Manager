@@ -437,6 +437,71 @@ fn a_pause_is_seen_before_the_next_clip_however_fast_the_reads() {
     assert_eq!(done(&idx), 40);
 }
 
+/// An index paced as the server's is, a clip at a time while a conversion runs.
+fn while_converting(car: &Car) -> Arc<SpeedIndex> {
+    let ctx = car.ctx.clone();
+    let pace = Arc::new(Pace::new(|| 4, move || ctx.busy(), crate::scanner::now_ms, crate::viewer::pace::SleepLag::start()));
+    SpeedIndex::new(car.data.join("speeds"), car.ctx.clone(), pace, 0, Limiter::new(|| 2))
+}
+
+#[test]
+fn while_a_conversion_runs_the_newest_days_are_indexed_and_the_rest_after_it() {
+    let car = Car::new("si-busy");
+    let rel = |d: u32, min: u32| format!("RecentClips/2026-10-{d:02}_10-{min:02}-00-front.mp4");
+    let film = |rel: &str| testkit::drive(&car.root.join(rel), &[5.0], 37.0, -122.0);
+    for d in 1..=10 {
+        film(&rel(d, 0));
+    }
+    car.scan();
+    car.ctx.converting.store(true, Ordering::SeqCst);
+    // the conversion works on this one: its file is left alone
+    car.ctx.in_hand.lock().unwrap().push(rel(9, 0));
+    let idx = while_converting(&car);
+    let read = || (1..=10).filter(|d| !idx.day("v1", &format!("2026-10-{d:02}")).is_empty()).collect::<Vec<u32>>();
+    run(&idx);
+    assert_eq!(read(), [4, 5, 6, 7, 8, 10], "the newest seven days, and the pass ends");
+    let s = idx.status();
+    assert_eq!((s["running"].clone(), s["total"].clone(), s["done"].clone(), s["last"].clone(), s.get("failed")), (json!(false), json!(7), json!(7), json!(6), None), "{s}");
+    assert!(idx.unfinished(), "the older days are still to come");
+    assert_eq!(s["later"], json!(true), "and the page is told so");
+    // a clip of a later scan, the conversion still at it
+    film(&rel(10, 1));
+    car.scan();
+    idx.scanned("v1");
+    idx.settled();
+    assert_eq!(idx.day("v1", "2026-10-10").len(), 2);
+    assert_eq!(read(), [4, 5, 6, 7, 8, 10]);
+    // it ended: all the others
+    car.ctx.converting.store(false, Ordering::SeqCst);
+    run(&idx);
+    assert_eq!(read(), (1..=10).collect::<Vec<u32>>());
+    assert!(!idx.unfinished());
+    assert_eq!(idx.status().get("later"), None);
+}
+
+#[test]
+fn a_conversion_that_starts_during_a_pass_holds_the_older_days_back() {
+    let car = Car::new("si-busy-later");
+    for d in 1..=10 {
+        for min in 0..4 {
+            testkit::drive(&car.root.join(format!("RecentClips/2026-10-{d:02}_10-{min:02}-00-front.mp4")), &[5.0], 37.0, -122.0);
+        }
+    }
+    car.scan();
+    let ctx = car.ctx.clone();
+    let pace = Arc::new(Pace::new(|| 1, move || ctx.busy(), crate::scanner::now_ms, crate::viewer::pace::SleepLag::start()));
+    let idx = SpeedIndex::new(car.data.join("speeds"), car.ctx.clone(), pace, 30, Limiter::new(|| 2));
+    idx.kick();
+    while idx.status()["done"].as_u64().unwrap() < 2 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    car.ctx.converting.store(true, Ordering::SeqCst);
+    idx.settled();
+    let s = idx.status();
+    assert_eq!((s["done"].clone(), s["total"].clone(), s["later"].clone()), (json!(28), json!(28), json!(true)), "seven days of four clips: {s}");
+    assert!(idx.day("v1", "2026-10-03").is_empty() && idx.day("v1", "2026-10-04").len() == 4);
+}
+
 #[test]
 fn a_reader_resting_after_its_clip_is_in_use() {
     let mut s = Started::new(Duration::from_millis(150));
@@ -507,4 +572,95 @@ fn clips_that_could_not_be_read_are_not_counted_as_indexed() {
     idx.settled();
     let s = idx.status();
     assert_eq!((s["total"].clone(), s["last"].clone(), s.get("failed")), (json!(1), json!(1), None), "{s}");
+}
+
+#[test]
+fn a_clip_converted_in_place_keeps_what_was_read_while_the_conversion_runs() {
+    let car = Car::new("si-replaced");
+    let day = "2026-10-11";
+    let rel = |min: u32| format!("RecentClips/2026-10-11_10-0{min}-00-front.mp4");
+    let sum = json!({ "b": null, "t": null, "v": [1, 2], "g": [[0, 37, -122]], "k": 2 });
+    let at = |size: u32| json!([size, 5000, [1, 2], sum]);
+    write_day(&car, day, json!({ rel(0): at(1000), rel(1): at(1000), rel(2): at(999), rel(3): at(1000) }));
+    let list = |sizes: [u64; 5], mtime: f64| (0..5u32).map(|i| entry(&rel(i), day, sizes[i as usize], if sizes[i as usize] == 1000 { 5000.4 } else { mtime })).collect::<Vec<_>>();
+    set_files(&car, list([1000; 5], 0.0));
+    // a conversion runs all along; a pass waits for its end with clips 2 and 4 to read
+    let idx = SpeedIndex::new(car.data.join("speeds"), car.ctx.clone(), Arc::new(Pace::fixed(|| true)), 0, Limiter::new(|| 2));
+    idx.kick();
+    while idx.status()["total"] != json!(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let shown = || idx.day("v1", day).into_iter().map(|x| x.0).collect::<Vec<_>>();
+    // 0 and 3 are converted and told; 1 is converted and not told; 2's entry is not of its original
+    for i in [0, 2, 3] {
+        idx.clip_replaced("v1", &rel(i), (1000, 5000.4), (600, 9000.6));
+    }
+    assert_eq!(shown(), [rel(0), rel(1), rel(3)], "nothing changes before the scan");
+    // clip 3 is another file again by the time of the scan
+    set_files(&car, list([600, 600, 600, 700, 1000], 9000.6));
+    assert_eq!(shown(), [rel(0)], "found as soon as the scan lists it");
+    assert_eq!(idx.summaries("v1", day), [(rel(0), sum.clone())]);
+    assert_eq!(idx.minutes("v1", &[day.to_string()], &|_| true).len(), 1);
+    assert_eq!(idx.clip_stats("v1", day).into_keys().collect::<Vec<_>>(), [rel(0)]);
+    assert_eq!(idx.progress("v1", &[day.to_string()])[day], (5, 1));
+    assert!(idx.replaced.lock().unwrap().is_empty());
+    idx.scanned("v1");
+    assert_eq!(day_file(&car, day)[&rel(0)], json!([600, 9001, [1, 2], sum]), "written while the pass still waits");
+    assert_eq!(day_file(&car, day)[&rel(1)], at(1000));
+    let s = idx.status();
+    assert_eq!((s["done"].clone(), s.get("failed")), (json!(0), None), "no clip was read: {s}");
+    idx.stop();
+}
+
+#[test]
+fn a_clip_converted_and_not_scanned_yet_stays_noted_until_a_scan_has_it() {
+    let car = Car::new("si-replaced-late");
+    let day = "2026-10-11";
+    let rel = "RecentClips/2026-10-11_10-00-00-front.mp4";
+    write_day(&car, day, json!({ rel: [1000, 5000, [1, 2], null] }));
+    set_files(&car, vec![entry(rel, day, 1000, 5000.0)]);
+    let idx = index(&car);
+    idx.clip_replaced("v1", rel, (1000, 5000.0), (600, 9000.0));
+    // a scan that began before the conversion, one that met it half done, and one that lists it
+    set_files(&car, vec![entry(rel, day, 1000, 5000.0)]);
+    assert_eq!(idx.day("v1", day).len(), 1);
+    set_files(&car, vec![]);
+    assert!(idx.day("v1", day).is_empty());
+    set_files(&car, vec![entry(rel, day, 600, 9000.0)]);
+    assert_eq!(idx.day("v1", day), vec![(rel.to_string(), json!([1, 2]))]);
+    // told only after the scan listed it
+    set_files(&car, vec![entry(rel, day, 500, 9500.0)]);
+    assert!(idx.day("v1", day).is_empty());
+    idx.clip_replaced("v1", rel, (600, 9000.0), (500, 9500.0));
+    assert_eq!(idx.day("v1", day).len(), 1);
+    // only front clips are indexed
+    set_files(&car, vec![entry("RecentClips/2026-10-11_10-00-00-back.mp4", day, 1000, 5000.0)]);
+    idx.clip_replaced("v1", "RecentClips/2026-10-11_10-00-00-back.mp4", (1000, 5000.0), (600, 9000.0));
+    assert!(idx.replaced.lock().unwrap().is_empty());
+}
+
+#[test]
+fn speeds_kept_over_a_conversion_are_those_of_the_converted_clip() {
+    let car = Car::new("si-replaced-same");
+    let day = "2026-10-11";
+    let rel = "RecentClips/2026-10-11_10-00-00-front.mp4";
+    let path = car.root.join(rel);
+    let recs: Vec<Option<Rec>> = (0..24).map(|n| Some(Rec { v: 20.0 - n as f32 / 2.0, lat: Some(37.0 + n as f64 * 1e-4), lon: Some(-122.0), ax: Some(-1.0), ay: Some(0.5) })).collect();
+    testkit::clip(&path, 4, &recs, 4);
+    car.scan();
+    let idx = index(&car);
+    run(&idx);
+    let was = car.ctx.files.lock().unwrap()["v1"].get(rel).cloned().unwrap();
+    testkit::clip_hevc(&path, 4, &recs, 8, None);
+    car.scan();
+    let now = car.ctx.files.lock().unwrap()["v1"].get(rel).cloned().unwrap();
+    idx.clip_replaced("v1", rel, (was.size, was.mtime_ms), (now.size, now.mtime_ms));
+    let (kept, sums) = (idx.day("v1", day), idx.summaries("v1", day));
+    assert_eq!((kept.len(), sums.len()), (1, 1));
+    for mode in [Mode::Short, Mode::Straight] {
+        let fresh = speeds_read(&path, now.size, mode, &Limiter::new(|| 1), true).unwrap();
+        assert_eq!(fresh, (kept[0].1.clone(), sums[0].1.clone()));
+    }
+    run(&idx);
+    assert_eq!(idx.status()["total"], json!(0), "nothing to read again");
 }

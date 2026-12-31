@@ -1,6 +1,7 @@
 // Daylight: shared helpers (API, formatting, dialogs, toasts, storage).
 // Every piece of server text goes through esc() before it becomes HTML.
 
+import { watchPreview } from '/web/previewRequest.js';
 export { footMinutes, trackLength } from './duration.js';
 import { trackLength } from './duration.js';
 
@@ -114,21 +115,25 @@ export async function api(path, opts = {}, retried = false) {
   }
   // a read gives up after 20 s; a change waits (some run long, and one given
   // up on could still happen on the server). timeoutMs 0 waits for ever.
-  const ms = opts.timeoutMs ?? (method === 'GET' ? READ_TIMEOUT : 0);
+  const preview = opts.previewWhile && watchPreview(opts.previewWhile);
+  const ms = preview ? 0 : opts.timeoutMs ?? (method === 'GET' ? READ_TIMEOUT : 0);
   const ctrl = ms ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
   if (ctrl) init.signal = ctrl.signal;
+  if (preview) init.signal = preview.signal;
   let res;
   try {
     res = await fetch(path, init);
   } catch {
     clearTimeout(timer);
+    preview?.finish();
     if (ctrl?.signal.aborted) throw new ApiError('The server took too long to answer.', 0);
     throw new ApiError('Can’t reach Sentry Manager right now. Check your connection and try again.', 0);
   }
   // the answer's body is under the same clock
   const data = await res.json().catch(() => ({}));
   clearTimeout(timer);
+  preview?.finish();
   if (res.status === 401 && !path.startsWith('/api/auth/')) {
     signIn();
     throw new ApiError('Signed out', 401);
@@ -136,6 +141,7 @@ export async function api(path, opts = {}, retried = false) {
   if (ctrl?.signal.aborted) throw new ApiError('The server took too long to answer.', 0);
   if (res.status === 403 && data.code === 'CONFIRM_PASSWORD' && !retried) {
     await confirmPassword();
+    if (opts.active && !opts.active()) throw new Error('The page changed. Please try again.');
     return api(path, opts, true);
   }
   if (!res.ok) throw new ApiError(data.error || res.statusText || `Error ${res.status}`, res.status, data.code);
@@ -184,6 +190,7 @@ export async function invoke(name, payload) {
 
 // ---------- dialogs ----------
 let dialogEl = null;
+let dialogTurn = Promise.resolve();
 function dialogBox() {
   if (!dialogEl) {
     dialogEl = document.createElement('dialog');
@@ -198,8 +205,9 @@ function dialogBox() {
  * [{ label, value, kind }]. Resolves with the value of the button pressed
  * (and the form, for inputs), or null when closed.
  */
-export function modal({ title, body, buttons = [{ label: 'OK', value: 'ok', kind: 'primary' }], wide = false, onOpen }) {
-  return new Promise((resolve) => {
+export function modal({ title, body, buttons = [{ label: 'OK', value: 'ok', kind: 'primary' }], wide = false, onOpen, active }) {
+  const show = () => new Promise((resolve) => {
+    if (active && !active()) return resolve(null);
     const dlg = dialogBox();
     dlg.classList.toggle('wide', wide);
     dlg.innerHTML = `<form method="dialog" class="dlg-form">
@@ -228,10 +236,15 @@ export function modal({ title, body, buttons = [{ label: 'OK', value: 'ok', kind
     (first || dlg.querySelector('[data-default]') || dlg.querySelector('.dlg-x'))?.focus();
     onOpen?.(dlg);
   });
+  // The caller reads the CAN and crossing checkboxes before the next question replaces the form.
+  const answer = dialogTurn.then(show);
+  const next = () => new Promise((resolve) => setTimeout(resolve, 0));
+  dialogTurn = answer.then(next, next);
+  return answer;
 }
 
-export async function confirmDialog({ title, body, ok = 'Confirm', cancel = 'Cancel', danger = false }) {
-  const out = await modal({ title, body, buttons: [{ label: cancel, value: 'cancel' }, { label: ok, value: 'ok', kind: danger ? 'danger' : 'primary' }] });
+export async function confirmDialog({ title, body, ok = 'Confirm', cancel = 'Cancel', danger = false, active }) {
+  const out = await modal({ title, body, active, buttons: [{ label: cancel, value: 'cancel' }, { label: ok, value: 'ok', kind: danger ? 'danger' : 'primary' }] });
   return out?.value === 'ok';
 }
 

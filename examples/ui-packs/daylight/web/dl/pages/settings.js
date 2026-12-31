@@ -8,7 +8,7 @@ import { go, setTheme, currentTheme, signOut } from '../app.js';
 import * as nodesPage from './nodes.js';
 // the vehicle's car model and year (shared with every interface)
 import { carModelFields, wireCarModel, readCarModel } from '/web/carModelField.js';
-import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } from '/web/buildLabel.js';
+import { buildText, buildTip, behindText, latestText, latestTip, comingHtml, updateHowHtml, wireUpdateHow } from '/web/buildLabel.js';
 
 const SECTIONS = [
   ['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'map'], ['account', 'Account', 'key'], ['look', 'Look', 'palette'], ['interface', 'Interface', 'grid'],
@@ -80,7 +80,7 @@ async function vehicles({ el, ctx, admin }) {
         const h = shareHealth(v);
         return `<div class="card"><div class="row-between"><div class="row"><span class="status-icon" style="width:46px;height:46px;border-radius:14px;display:grid;place-items:center;background:var(--surface-2)">${icon('car')}</span>
           <div><h3>${esc(v.name)}</h3><p class="muted small">${esc(v.timezone)}</p></div></div>${chip(h.word, h.tone)}</div>
-          ${h.detail ? `<p class="small" style="margin-top:10px;color:var(--${h.tone === 'bad' ? 'bad' : 'warn'})">${esc(h.detail)}</p>` : ''}
+          ${h.detail ? `<p class="small" style="margin-top:10px;overflow-wrap:anywhere;color:var(--${h.tone === 'bad' ? 'bad' : 'warn'})">${esc(h.detail)}</p>` : ''}
           ${v.share?.warning ? details('Something to know', `<p class="small">${esc(v.share.warning)}</p>`) : ''}
           ${details('More details', kv([['Footage', `<span class="mono">${esc(sourceText(v))}</span>`], ['Connection', v.security ? esc(v.security) : v.source.type === 'path' ? 'A folder on this server' : ''], ['Free space', fin(v.share?.freeBytes) ? `${bytes(v.share.freeBytes)} of ${bytes(v.share.totalBytes)}` : ''], ['Inside the server', `<span class="mono">${esc(v.root)}</span>`]]))}
           ${admin ? `<div class="actions"><a class="btn btn-sm" href="#/settings/vehicle/${enc(v.id)}">Edit</a>${v.source.type === 'smb' || !h.ok ? `<button class="btn btn-ghost btn-sm" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Reconnect</button>` : ''}</div>` : ''}</div>`;
@@ -278,7 +278,8 @@ async function account({ el }) {
     <div class="form-grid"><label class="field"><span>Current password</span><input class="input" type="password" name="current" autocomplete="current-password" required></label>
       <label class="field"><span>New password</span><input class="input" type="password" name="next" autocomplete="new-password" minlength="8" required><span class="hint">At least 8 characters</span></label>
       <label class="field"><span>New password again</span><input class="input" type="password" name="again" autocomplete="new-password" required></label></div>
-    <div><button class="btn btn-primary" type="submit">Change password</button></div></form>`;
+    <div><button class="btn btn-primary" type="submit">Change password</button></div>
+    <p><a href="#/account">Two-step sign-in and signed-in devices</a></p></form>`;
   el.querySelector('#pw').onsubmit = (e) => {
     e.preventDefault();
     const f = new FormData(e.target);
@@ -464,16 +465,19 @@ async function updates({ el }) {
     const tip = buildTip(cur, u.tag);
     const running = `<span class="mono"${tip ? ` title="${esc(tip)}"` : ''}>${esc(buildText(cur))}${u.tag && u.tag !== 'latest' ? ` (${esc(u.tag)})` : ''}</span>`;
     const behind = u.updateAvailable && behindText(u);
-    const how = '<code>docker compose pull &amp;&amp; docker compose up -d</code>';
+    // (nothing for a copy built from source: it has no image to pull)
+    const how = u.updateAvailable || !u.enabled ? updateHowHtml(u, { btn: 'btn btn-sm', details: 'more' }) : '';
     el.innerHTML = `<div class="card stack"><h2>Updates</h2>
-      ${u.updateAvailable ? `<div class="note note-good">${icon('sparkle')}<span><b>${behind ? `${esc(behind)}.` : 'An update is ready.'}</b> Run ${how} where you set up Sentry Manager. Settings, footage and the Recycle Bin stay as they are.</span></div>`
+      ${u.updateAvailable ? `<div class="note note-good">${icon('sparkle')}<span><b>${behind ? `${esc(behind)}.` : 'An update is ready.'}</b> Settings, footage and the Recycle Bin stay as they are.</span></div>`
         : u.enabled && u.error ? `<div class="note note-warn">${icon('alert')}<span>The last check failed${u.checkedAt ? ` (${esc(ago(u.checkedAt))})` : ''}: ${esc(u.error)}</span></div>`
         : u.enabled && (!u.checkedAt || !u.latest) ? `<div class="note">${icon('info')}<span>Not checked for updates yet.</span></div>`
         : u.enabled ? `<div class="note note-good">${icon('checkCircle')}<span>You’re up to date${u.checkedAt ? ` (checked ${esc(ago(u.checkedAt))})` : ''}.</span></div>`
-          : `<div class="note">${icon('info')}<span>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how}.` : 'This copy was built from source. To update it, build the image again from the new code.'}</span></div>`}
+          : `<div class="note">${icon('info')}<span>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off).` : 'This copy was built from source. To update it, build the image again from the new code.'}</span></div>`}
+      ${how}
       ${comingHtml(u)}
       ${kv([['Running', running], u.enabled ? ['Newest', u.latest ? `<span class="mono"${latestTip(u.latest) ? ` title="${esc(latestTip(u.latest))}"` : ''}>${esc(latestText(u.latest))}</span>` : u.error ? 'not known' : 'not checked yet'] : null])}
       <div class="row">${u.enabled ? '<button class="btn" type="button" id="check">Check now</button>' : ''}<button class="btn" type="button" id="changelog">${icon('sparkle')}Changelog</button></div></div>`;
+    wireUpdateHow(el);
     // every build's changes, any time (whatsnew.js)
     el.querySelector('#changelog').addEventListener('click', () => import('../whatsnew.js').then((m) => m.openChangelog()).catch(fail));
     el.querySelector('#check')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {

@@ -180,6 +180,7 @@ function looksDark(node) {
 // a form's field (form.name is the form's own name, not its Name field)
 const fld = (form, name) => form.querySelector(`[name="${name}"]`);
 const fix6 = (n) => (Number.isFinite(n) ? n.toFixed(6) : '?');
+const spotKey = (s) => `${fix6(s.lat)},${fix6(s.lon)}`;
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 function dayText(at) {
   if (!at) return '';
@@ -368,8 +369,30 @@ export function createPlacesSettings(el, { cls = {}, toast = () => {}, confirm =
     } catch (err) { toast(err.message, true); } finally { if (document.contains(b)) b.disabled = false; }
   }
 
+  // a row's own form, by what the row is known by: the place's id, or where the suggestion is
+  const rowForm = (attr, key) => [...el.querySelectorAll(`li[${attr}]`)].find((li) => li.getAttribute(attr) === key)?.querySelector('form.pl-edit');
+  /** Draws a list's rows; a form open in it stays open, with what was typed and the focus. */
+  function drawRows(box, attr, html) {
+    const open = [...box.querySelectorAll('form.pl-edit:not([hidden])')].map((f) => {
+      const inputs = [...f.querySelectorAll('input')];
+      const at = inputs.indexOf(document.activeElement);
+      return { key: f.closest('li').getAttribute(attr), values: inputs.map((x) => x.value), at, from: inputs[at]?.selectionStart, to: inputs[at]?.selectionEnd };
+    });
+    box.innerHTML = html;
+    for (const was of open) {
+      const f = rowForm(attr, was.key);
+      if (!f) continue; // (the place or the spot is gone)
+      const inputs = [...f.querySelectorAll('input')];
+      inputs.forEach((x, i) => { x.value = was.values[i]; });
+      f.hidden = false;
+      const x = inputs[was.at];
+      if (!x) continue;
+      x.focus({ preventScroll: true });
+      if (Number.isInteger(was.from)) x.setSelectionRange(was.from, was.to); // (a number field has none)
+    }
+  }
   function drawPlaces() {
-    $('[data-places]').innerHTML = places.map((p) => {
+    drawRows($('[data-places]'), 'data-place', places.map((p) => {
       const r = Number.isFinite(p.radius) ? p.radius : 200;
       const n = counts?.[p.id];
       return `<li data-place="${esc(p.id)}"><i class="pl-pin" aria-hidden="true"></i>
@@ -380,7 +403,7 @@ export function createPlacesSettings(el, { cls = {}, toast = () => {}, confirm =
           <label class="pl-f pl-r">Radius (m)<input class="${c.input}" name="radius" type="number" min="${MIN_R}" max="${MAX_R}" step="10" value="${r}" inputmode="numeric"></label>
           <span class="pl-acts"><button class="${c.btn}" type="button" data-cancel>Cancel</button><button class="${c.primary}" type="submit">Save</button></span>
         </form></li>`;
-    }).join('') || `<li class="pl-dim">No saved places yet. Save one from the suggestions below, or add one yourself.</li>`;
+    }).join('') || `<li class="pl-dim">No saved places yet. Save one from the suggestions below, or add one yourself.</li>`);
   }
   function drawSugg() {
     const box = $('[data-sugg]');
@@ -388,14 +411,14 @@ export function createPlacesSettings(el, { cls = {}, toast = () => {}, confirm =
     if (!sugg) return;
     $('[data-span]').textContent = spanText(sugg, (d) => dayText(`${d}T12:00:00`));
     const list = sugg.suggestions || [];
-    box.innerHTML = list.map((s, i) => {
+    drawRows(box, 'data-at', list.map((s, i) => {
       const where = [s.street, s.city].filter(Boolean).join(', ') || 'A spot without a street name';
       const btns = [!hasName('Home') && `<button class="${c.btn}" type="button" data-save="Home">Save as Home</button>`, !hasName('Work') && `<button class="${c.btn}" type="button" data-save="Work">Save as Work</button>`, `<button class="${c.btn}" type="button" data-saveas>Save as…</button>`].filter(Boolean).join('');
-      return `<li data-sugg-i="${i}"><span class="pl-grow"><b>${esc(where)}</b><br><span class="pl-dim">${esc(plural(s.count, 'event'))}${s.last ? ` · last ${esc(dayText(s.last))}` : ''}${s.vehicles?.length > 1 ? ` · ${esc(s.vehicles.join(', '))}` : ''}</span><br><span class="pl-mono pl-dim">${fix6(s.lat)}, ${fix6(s.lon)}</span></span>
+      return `<li data-sugg-i="${i}" data-at="${spotKey(s)}"><span class="pl-grow"><b>${esc(where)}</b><br><span class="pl-dim">${esc(plural(s.count, 'event'))}${s.last ? ` · last ${esc(dayText(s.last))}` : ''}${s.vehicles?.length > 1 ? ` · ${esc(s.vehicles.join(', '))}` : ''}</span><br><span class="pl-mono pl-dim">${fix6(s.lat)}, ${fix6(s.lon)}</span></span>
         <span class="pl-acts">${btns}</span>
         <form class="pl-edit" data-nameform hidden novalidate><label class="pl-f">Name<input class="${c.input}" name="name" maxlength="60" placeholder="Gym, Mum’s" required></label>
           <span class="pl-acts"><button class="${c.btn}" type="button" data-cancel>Cancel</button><button class="${c.primary}" type="submit">Save</button></span></form></li>`;
-    }).join('') || `<li class="pl-dim">${sugg.withPosition ? 'Nowhere yet: no spot has two or more events outside the saved places.' : sugg.events ? 'None of the recent events has a position (event.json est_lat / est_lon).' : 'No Sentry or Saved events in the last 90 days.'}</li>`;
+    }).join('') || `<li class="pl-dim">${sugg.withPosition ? 'Nowhere yet: no spot has two or more events outside the saved places.' : sugg.events ? 'None of the recent events has a position (event.json est_lat / est_lon).' : 'No Sentry or Saved events in the last 90 days.'}</li>`);
   }
   async function loadPlaces() {
     try { places = (await call('GET', '/api/places')).places || []; } catch (err) { if (alive) $('[data-places]').innerHTML = `<li class="pl-err">${esc(err.message)}</li>`; return; }
@@ -415,8 +438,14 @@ export function createPlacesSettings(el, { cls = {}, toast = () => {}, confirm =
   }
   const reload = async () => { await loadPlaces(); if (alive) await loadSugg(); };
 
+  /** The list is drawn again after a save: the form that was saved does not stay open. */
+  function closeForm(attr, key) {
+    const f = rowForm(attr, key);
+    if (f) f.hidden = true;
+  }
   async function add(name, lat, lon, radius) {
     await call('POST', '/api/places', { name, lat, lon, ...(radius !== undefined ? { radius } : {}) });
+    closeForm('data-at', spotKey({ lat, lon }));
     toast(`Saved ${name}. Events there get the tag “at ${name}”.`, false);
     await reload();
   }
@@ -522,6 +551,7 @@ export function createPlacesSettings(el, { cls = {}, toast = () => {}, confirm =
         go.disabled = true;
         await call('PATCH', `/api/places/${encodeURIComponent(id)}`, { name: fld(f, 'name').value, radius: Math.round(radius) });
         toast('Saved.', false);
+        closeForm('data-place', id);
         await reload();
       } else if (f.matches('[data-nameform]')) {
         const s = sugg?.suggestions?.[Number(f.closest('li').dataset.suggI)];

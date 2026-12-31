@@ -20,11 +20,14 @@ pub struct FakeCtx {
     pub announced: Mutex<Vec<String>>,
     pub audits: Mutex<Vec<(Level, String)>>,
     pub logs: Mutex<Vec<(String, Level, String)>>,
+    /// the messages a search of the kept logs finds
+    pub week: Mutex<Vec<String>>,
     pub vehicles: Mutex<Vec<VehicleInfo>>,
     pub converter: Mutex<ConverterInfo>,
     pub encoder: Mutex<Option<Encoder>>,
     pub gpus: Mutex<usize>,
     pub tls: Mutex<Option<TlsInfo>>,
+    pub any_local_proxy: std::sync::atomic::AtomicBool,
     pub ffmpeg: Mutex<String>,
     pub identifiers: Mutex<Vec<String>>,
     /// the identifiers (read from manager.db) cannot be read
@@ -55,11 +58,13 @@ impl FakeCtx {
             announced: Mutex::new(Vec::new()),
             audits: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
+            week: Mutex::new(Vec::new()),
             vehicles: Mutex::new(Vec::new()),
             converter: Mutex::new(ConverterInfo::default()),
             encoder: Mutex::new(None),
             gpus: Mutex::new(0),
             tls: Mutex::new(None),
+            any_local_proxy: Default::default(),
             ffmpeg: Mutex::new("/nonexistent/ffmpeg".into()),
             identifiers: Mutex::new(Vec::new()),
             identifiers_fail: Default::default(),
@@ -108,6 +113,12 @@ impl OpsCtx for FakeCtx {
     }
     fn log(&self, scope: &str, level: Level, line: &str) {
         self.logs.lock().unwrap().push((scope.to_string(), level, line.to_string()));
+    }
+    fn log_search(&self, _from_ms: i64, _min_level: Level, _limit: usize) -> Vec<LogLine> {
+        self.week.lock().unwrap().iter().map(|m| LogLine { at: 0, level: Level::Info, scope: "server".into(), message: m.clone() }).collect()
+    }
+    fn any_local_proxy(&self) -> bool {
+        self.any_local_proxy.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn announce(&self, topic: &str) {
         self.announced.lock().unwrap().push(topic.to_string());

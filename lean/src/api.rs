@@ -184,13 +184,25 @@ fn state_fields(st: Option<&crate::app::VehicleState>, out: &mut Map<String, Val
     out.insert("error".into(), json!(st.and_then(|s| s.last_error.clone())));
 }
 
+/// The recordings asked for but for the day: with those that began earlier and run into it, whose
+/// minutes after midnight are that day's.
+fn of_any_day<'a>(app: &App, v: &Vehicle, recs: &'a [Recording], q: &HashMap<String, String>) -> Result<Vec<&'a Recording>, String> {
+    let mut other = q.clone();
+    for k in ["date", "from", "to"] {
+        other.remove(k);
+    }
+    asked(app, v, recs, &other)
+}
+
 /// One page of day summaries (newest day first) with how many days and recordings there are in
-/// all. Only the page's days are summed up: a day's summary is of its own recordings.
-fn day_page(list: &[&Recording], codecs: &inventory::Codecs, start: f64, end: f64) -> (Vec<Map<String, Value>>, usize, usize) {
+/// all. Only the page's days are summed up: a day's summary is of its own recordings, its minutes
+/// of those of `every` (of_any_day) too.
+fn day_page(list: &[&Recording], every: &[&Recording], codecs: &inventory::Codecs, late: inventory::LateOf, start: f64, end: f64) -> (Vec<Map<String, Value>>, usize, usize) {
     let days: Vec<&str> = list.iter().map(|r| r.day.as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().rev().collect();
     let page: std::collections::HashSet<&str> = slice(&days, start, end).into_iter().collect();
     let on_page: Vec<&Recording> = list.iter().copied().filter(|r| page.contains(r.day.as_str())).collect();
-    (inventory::summarize_days(&on_page, codecs), days.len(), list.len())
+    let minutes = inventory::minutes_shown(every, &page, late);
+    (inventory::summarize_days(&on_page, codecs, &minutes), days.len(), list.len())
 }
 
 fn days(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
@@ -202,8 +214,15 @@ fn days(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
         Ok(l) => l,
         Err(e) => return failed(app, &format!("GET /api/vehicles/{}/days", v.id), &e),
     };
+    let every = if ["date", "from", "to"].iter().any(|k| q.contains_key(*k)) { of_any_day(app, v, &recs, q) } else { Ok(list.clone()) };
+    let every = match every {
+        Ok(l) => l,
+        Err(e) => return failed(app, &format!("GET /api/vehicles/{}/days", v.id), &e),
+    };
+    let lates = crate::viewer::clip_starts::lates(&v.id);
+    let late = |rel: &str| lates.as_ref().and_then(|l| l.of(rel));
     let (offset, limit) = paging(q, 100.0, 30.0);
-    let (mut shown, total, recordings) = day_page(&list, &codecs, offset, offset + limit);
+    let (mut shown, total, recordings) = day_page(&list, &every, &codecs, &late, offset, offset + limit);
     let wanted: Vec<String> = shown.iter().map(|d| d["day"].as_str().unwrap_or("").to_string()).collect();
     let idx = crate::viewer::get().map(|viewer| viewer.speed_index.progress(&v.id, &wanted)).unwrap_or_default();
     let gaps = crate::viewer::get().map(|viewer| viewer.archive.for_days(&v.id)).unwrap_or_default();
@@ -248,6 +267,14 @@ fn days(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
     state_fields(st.as_ref(), &mut out);
     out.insert("dates".into(), json!(dates(&recs)));
     out.insert("days".into(), json!(shown));
+    // (days whose footage was deleted here or is in the Recycle Bin: not missing)
+    match crate::footage::bin::removed_days(app, &v.id) {
+        Ok(d) if !d.is_empty() => {
+            out.insert("removedDays".into(), json!(d));
+        }
+        Ok(_) => {}
+        Err(e) => return failed(app, &format!("GET /api/vehicles/{}/days", v.id), &e.message),
+    }
     ok(Value::Object(out))
 }
 
@@ -266,11 +293,7 @@ fn hours(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
     let what = || format!("GET /api/vehicles/{}/hours", v.id);
     let st = app.state_of(&v.id).unwrap_or_default();
     // (a drive past midnight is listed under its first day: its minutes of this day count here)
-    let mut other = q.clone();
-    for k in ["date", "from", "to"] {
-        other.remove(k);
-    }
-    let list = match asked(app, v, &st.recordings, &other) {
+    let list = match of_any_day(app, v, &st.recordings, q) {
         Ok(l) => l,
         Err(e) => return failed(app, &what(), &e),
     };
@@ -280,7 +303,9 @@ fn hours(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
         Err(e) => return failed(app, &what(), &e.message),
     };
     let later = crate::viewer::clock_back::later(&st.file_list, &v.timezone);
-    let rows = inventory::day_hours(&list, &st.codecs, day, &later);
+    let lates = crate::viewer::clip_starts::lates(&v.id);
+    let late = |rel: &str| lates.as_ref().and_then(|l| l.of(rel));
+    let rows = inventory::day_hours(&list, &st.codecs, day, &later, &late);
     // each event in the hour it happened, or the nearest of its hours with footage
     let mut marks: Vec<Vec<Value>> = vec![Vec::new(); rows.len()];
     for r in &list {
@@ -350,6 +375,17 @@ fn recordings(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
     out.insert("limit".into(), num(limit));
     state_fields(st.as_ref(), &mut out);
     out.insert("dates".into(), json!(dates(&recs)));
+    // (one day: its minutes with footage, as its card has them. The recordings' own share minutes)
+    if let Some(day) = valid_day(q.get("date")) {
+        let every = match of_any_day(app, v, &recs, q) {
+            Ok(l) => l,
+            Err(e) => return failed(app, &format!("GET /api/vehicles/{}/recordings", v.id), &e),
+        };
+        let lates = crate::viewer::clip_starts::lates(&v.id);
+        let late = |rel: &str| lates.as_ref().and_then(|l| l.of(rel));
+        let minutes = inventory::minutes_shown(&every, &std::collections::HashSet::from([day]), &late);
+        out.insert("dayMinutes".into(), json!(minutes.get(day).copied().unwrap_or(0)));
+    }
     let has_can = match app.core.has_can(&v.id) {
         Ok(h) => h,
         Err(e) => return failed(app, &format!("GET /api/vehicles/{}/recordings", v.id), &e.message),
@@ -497,6 +533,26 @@ fn event_info_at(v: &Vehicle, rec: &Recording, now: std::time::SystemTime) -> Va
     info
 }
 
+/// The files of a recording's detail. `later`: the clips from after the clocks went back that day,
+/// which the Viewers play after the rest; `late`: how late a clip is named, for the times shown.
+fn detail_files(v: &Vehicle, rec: &Recording, codecs: &inventory::Codecs, later: &std::collections::HashSet<String>, late: inventory::LateOf) -> Vec<Value> {
+    rec.files()
+        .map(|(rel, size)| {
+            let mut f = json!({ "rel": rel, "path": join(&v.root, rel), "size": size });
+            if rel.to_lowercase().ends_with(".mp4") {
+                f["codec"] = json!(codecs.get(rel).flatten());
+            }
+            if later.contains(rel) {
+                f["clockBack"] = json!(true);
+            }
+            if let Some(s) = late(rel) {
+                f["lateS"] = json!(s);
+            }
+            f
+        })
+        .collect()
+}
+
 fn recording(app: &App, v: &Vehicle, rid: &str) -> Res {
     let st = app.state_of(&v.id);
     let Some(st) = st else { return error(StatusCode::NOT_FOUND, "Recording not found (it may have moved; refresh the inventory).") };
@@ -504,21 +560,9 @@ fn recording(app: &App, v: &Vehicle, rid: &str) -> Res {
         return error(StatusCode::NOT_FOUND, "Recording not found (it may have moved; refresh the inventory).");
     };
     let mut out = inventory::public(rec, &st.codecs);
-    // (the clips from after the clocks went back that day say so: the Viewers play them after the rest)
     let later = crate::viewer::clock_back::later(&st.file_list, &v.timezone);
-    let files: Vec<Value> = rec
-        .files()
-        .map(|(rel, size)| {
-            let mut f = json!({ "rel": rel, "path": join(&v.root, rel), "size": size });
-            if rel.to_lowercase().ends_with(".mp4") {
-                f["codec"] = json!(st.codecs.get(rel).flatten());
-            }
-            if later.contains(rel) {
-                f["clockBack"] = json!(true);
-            }
-            f
-        })
-        .collect();
+    let lates = crate::viewer::clip_starts::lates(&v.id);
+    let files = detail_files(v, rec, &st.codecs, &later, &|rel| lates.as_ref().and_then(|l| l.of(rel)));
     out.insert("root".into(), json!(path_str(&v.root)));
     out.insert("folderPath".into(), json!(join(&v.root, &rec.folder)));
     out.insert("files".into(), json!(files));
@@ -536,14 +580,15 @@ fn roots(app: &App) -> Vec<PathBuf> {
 /// when that guard refuses, the vehicles' folders alone as before. Never the Recycle Bin.
 #[cfg(test)]
 fn media_target(p: &str, vehicle_roots: &[PathBuf], guard: Option<crate::viewer::studio::Guard>) -> Option<(PathBuf, Vec<PathBuf>)> {
-    media_target_real(p, vehicle_roots, &media::RealRoots::of(vehicle_roots), guard)
+    media_target_real(p, vehicle_roots, &media::RealRoots::of(vehicle_roots), guard, None)
 }
 
-/// media_target with the vehicles' real paths found already.
-fn media_target_real(p: &str, vehicle_roots: &[PathBuf], real_roots: &media::RealRoots, guard: Option<crate::viewer::studio::Guard>) -> Option<(PathBuf, Vec<PathBuf>)> {
+/// media_target with the vehicles' real paths found already. `only`: a watch-only caller, who
+/// gets nothing but the footage of the vehicles' folders.
+fn media_target_real(p: &str, vehicle_roots: &[PathBuf], real_roots: &media::RealRoots, guard: Option<crate::viewer::studio::Guard>, only: Option<&crate::viewer::studio::FootageOnly>) -> Option<(PathBuf, Vec<PathBuf>)> {
     let found = guard.and_then(|g| g.resolve(p).map(|real| (real, g.roots)));
     let found = found.or_else(|| media::resolve_inside_real(p, real_roots).map(|real| (real, vehicle_roots.to_vec())));
-    found.filter(|(real, _)| !media::hidden_path(&path_str(real)))
+    found.filter(|(real, _)| !media::hidden_path(&path_str(real)) && only.is_none_or(|o| o.serves(real, false)))
 }
 
 fn media(app: &App, method: &Method, headers: &HeaderMap, q: &HashMap<String, String>) -> Res {
@@ -553,7 +598,8 @@ fn media(app: &App, method: &Method, headers: &HeaderMap, q: &HashMap<String, St
     let real_roots = media::RealRoots::of(&vehicle_roots);
     let viewer = crate::viewer::get();
     let guard = viewer.map(|v| crate::viewer::studio::readable(&*v.ctx));
-    match media_target_real(&p, &vehicle_roots, &real_roots, guard) {
+    let only = viewer.and_then(|v| crate::viewer::studio::FootageOnly::of(&*v.ctx));
+    match media_target_real(&p, &vehicle_roots, &real_roots, guard, only.as_ref()) {
         // footage playing (bytes of a clip sent, not a HEAD or a refusal): background reading
         // slows to one clip at a time while they go out, and for a while after (not for a
         // filmstrip, thumbnail or other file outside the vehicles' folders)
@@ -610,14 +656,16 @@ fn thumbnail(app: &App, v: &Vehicle, rid: &str, q: &HashMap<String, String>, met
     let st = app.state_of(&v.id);
     let rec = st.as_ref().and_then(|s| s.recordings.iter().find(|r| r.id == rid));
     let Some(rec) = rec else { return error(StatusCode::NOT_FOUND, "Not found") };
-    // Tesla's own thumb.png unless it is empty, else one frame of a clip (thumbnails.rs, with ffmpeg)
+    // Tesla's own thumb.png unless it is empty (no bytes, or a picture of nothing), else one frame
+    // of a clip (thumbnails.rs, with ffmpeg)
     let roots = roots(app);
-    let teslas = || {
+    let teslas = |also_nothing: bool| {
         let real = rec.thumb_rel.as_ref().and_then(|t| media::resolve_inside(&join(&v.root, t), &roots))?;
-        std::fs::metadata(&real).is_ok_and(|m| m.len() > 0).then(|| media::send_media(method, headers, &real, &roots))
+        let there = std::fs::metadata(&real).is_ok_and(|m| m.len() > 0) && (also_nothing || !app.thumbnails.is_empty(&real));
+        there.then(|| media::send_media(method, headers, &real, &roots))
     };
     if at.is_empty() {
-        if let Some(r) = teslas() {
+        if let Some(r) = teslas(false) {
             return r;
         }
     }
@@ -654,12 +702,18 @@ fn thumbnail(app: &App, v: &Vehicle, rid: &str, q: &HashMap<String, String>, met
     // (Tesla's own picture of the event, when it happened in the hour asked for)
     let event_at = rec.event_at.as_deref().map(|e| e.replace(' ', "_").replace(':', "-"));
     if at.len() == 13 && event_at.is_some_and(|e| e.starts_with(at)) {
-        if let Some(r) = teslas() {
+        if let Some(r) = teslas(false) {
             return r;
         }
     }
     if let Some((_, file)) = dark {
         return media::send_media(method, headers, &file, std::slice::from_ref(&app.thumbnails.dir));
+    }
+    // (no clip gives a picture: Tesla's, whatever it shows)
+    if at.is_empty() {
+        if let Some(r) = teslas(true) {
+            return r;
+        }
     }
     if failed {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error");
@@ -855,6 +909,76 @@ mod tests {
     }
 
     #[test]
+    fn a_day_s_minutes_are_the_same_on_its_card_in_its_hours_and_in_its_recordings() {
+        let f = crate::footage::testing::on_core("api-day-minutes");
+        let car = f.dir.join("footage/car/TeslaCam");
+        for dir in ["RecentClips", "SavedClips/2026-11-10_08-02-30", "SentryClips/2026-11-10_08-02-50"] {
+            std::fs::create_dir_all(car.join(dir)).unwrap();
+        }
+        // a drive over midnight, then three minutes of which two are in events too
+        for t in ["2026-11-09_23-59-00", "2026-11-10_00-00-00", "2026-11-10_00-01-00", "2026-11-10_08-00-00", "2026-11-10_08-01-00", "2026-11-10_08-02-00"] {
+            std::fs::write(car.join(format!("RecentClips/{t}-front.mp4")), b"clip").unwrap();
+        }
+        for copy in ["SavedClips/2026-11-10_08-02-30/2026-11-10_08-01-00", "SavedClips/2026-11-10_08-02-30/2026-11-10_08-02-00", "SentryClips/2026-11-10_08-02-50/2026-11-10_08-02-00"] {
+            std::fs::write(car.join(format!("{copy}-front.mp4")), b"clip").unwrap();
+        }
+        f.app.scan_now("car", false).unwrap();
+        let v = f.app.vehicle("car").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ask = |route: fn(&App, &Vehicle, &HashMap<String, String>) -> Res, pairs: &[(&str, &str)]| {
+            let r = route(&f.app, &v, &pairs.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect());
+            assert_eq!(r.status(), StatusCode::OK);
+            serde_json::from_slice::<Value>(&rt.block_on(axum::body::to_bytes(r.into_body(), usize::MAX)).unwrap()).unwrap()
+        };
+        let card = |d: &Value, day: &str| d["days"].as_array().unwrap().iter().find(|x| x["day"] == json!(day)).map(|x| x["minutes"].clone());
+        let all = ask(days, &[]);
+        assert_eq!((card(&all, "2026-11-10"), card(&all, "2026-11-09")), (Some(json!(5)), Some(json!(1))));
+        // (from this day on, or this day alone: the drive from the evening before counts all the same)
+        assert_eq!(card(&ask(days, &[("from", "2026-11-10")]), "2026-11-10"), Some(json!(5)));
+        for (category, minutes) in [("all", 5), ("Recent", 5), ("Saved", 2), ("Sentry", 1)] {
+            let q = [("date", "2026-11-10"), ("category", category)];
+            assert_eq!(card(&ask(days, &q), "2026-11-10"), Some(json!(minutes)), "{category}");
+            assert_eq!(ask(hours, &q)["minutes"], json!(minutes), "{category}");
+            assert_eq!(ask(recordings, &q)["dayMinutes"], json!(minutes), "{category}");
+        }
+        let list = ask(recordings, &[]);
+        assert!(list.get("dayMinutes").is_none(), "only of one day");
+        // each recording keeps its own
+        let mut own: Vec<u64> = list["recordings"].as_array().unwrap().iter().map(|r| r["minutes"].as_u64().unwrap()).collect();
+        own.sort();
+        assert_eq!(own, [1, 2, 3, 3]);
+        // with nothing that starts after midnight, the day has no card: its minutes stay with the drive
+        for e in std::fs::read_dir(car.join("RecentClips")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("_08-")) {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+        f.app.scan_now("car", false).unwrap();
+        let q = [("category", "Recent")];
+        let alone = ask(days, &q);
+        assert_eq!((card(&alone, "2026-11-09"), card(&alone, "2026-11-10")), (Some(json!(3)), None));
+        assert_eq!(ask(recordings, &[("category", "Recent"), ("date", "2026-11-09")])["dayMinutes"], json!(3));
+        // (the events' day has a card, with the minutes after midnight on it)
+        let all = ask(days, &[]);
+        assert_eq!((card(&all, "2026-11-09"), card(&all, "2026-11-10")), (Some(json!(1)), Some(json!(4))));
+    }
+
+    #[test]
+    fn a_recording_says_which_clips_are_named_late() {
+        let f = crate::footage::testing::on_core("api-late-names");
+        let clips = f.dir.join("footage/car/TeslaCam/RecentClips");
+        std::fs::create_dir_all(&clips).unwrap();
+        for name in ["12-59-21-front", "13-00-51-front", "13-00-51-back", "13-01-26-front"] {
+            std::fs::write(clips.join(format!("2024-05-01_{name}.mp4")), b"clip").unwrap();
+        }
+        f.app.scan_now("car", false).unwrap();
+        let v = f.app.vehicle("car").unwrap();
+        let st = f.app.state_of("car").unwrap();
+        assert_eq!(st.recordings.len(), 1, "one drive, as by the names");
+        let files = detail_files(&v, &st.recordings[0], &st.codecs, &Default::default(), &|rel| rel.contains("_13-00-51-").then_some(25));
+        let told: Vec<Option<&Value>> = files.iter().map(|f| f.get("lateS")).collect();
+        assert_eq!(told, [None, Some(&json!(25)), Some(&json!(25)), None]);
+    }
+
+    #[test]
     fn a_recording_says_which_clips_are_from_after_the_clocks_went_back() {
         let f = crate::footage::testing::on_core("api-clock-back");
         let clips = f.dir.join("footage/car/TeslaCam/RecentClips");
@@ -913,7 +1037,37 @@ mod tests {
         assert!(allowed.contains(&data.join("clip-thumbnails")), "the open is checked against the same roots");
         assert!(media_target(&path_str(&files[0]), &vehicles, None).is_some(), "without the viewer: the vehicles' folders");
         assert!(media_target(&path_str(&files[2]), &vehicles, None).is_none());
+        // the bin under another spelling, as a share that ignores letter case opens it
+        let spelled = car.join(".Sentry-Recycle-BIN/b.mp4");
+        std::fs::create_dir_all(spelled.parent().unwrap()).unwrap();
+        std::fs::write(&spelled, b"x").unwrap();
+        assert!(ok(&spelled).is_none() && media_target(&path_str(&spelled), &vehicles, None).is_none(), "the bin in another letter case");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn media_gives_a_watch_only_caller_only_footage_of_a_vehicles_folder() {
+        use crate::viewer::studio::{readable, FootageOnly};
+        let car = crate::viewer::testkit::Car::new("media-watch-only");
+        std::fs::create_dir_all(car.data.join("clip-thumbnails")).unwrap();
+        let (clip, thumb, other, strip) = (car.root.join("a.mp4"), car.root.join("thumb.png"), car.root.join("notes.txt"), car.data.join("clip-thumbnails/s.jpg"));
+        for f in [&clip, &thumb, &other, &strip] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let vehicles = vec![car.root.clone()];
+        let real = media::RealRoots::of(&vehicles);
+        // (with the viewer's guard, and with the vehicles' folders alone)
+        let gives = |p: &Path, guarded: bool| {
+            let only = FootageOnly::of(&*car.ctx);
+            media_target_real(&path_str(p), &vehicles, &real, guarded.then(|| readable(&*car.ctx)), only.as_ref()).is_some()
+        };
+        assert!(gives(&other, true) && gives(&other, false), "an admin: as before");
+        car.ctx.watch_only.store(true, std::sync::atomic::Ordering::SeqCst);
+        for guarded in [true, false] {
+            assert!(gives(&clip, guarded) && gives(&thumb, guarded));
+            assert!(!gives(&other, guarded));
+        }
+        assert!(gives(&strip, true), "a filmstrip");
     }
 
     #[test]
@@ -969,10 +1123,11 @@ mod tests {
         recs[0].day = String::new();
         let list: Vec<&Recording> = recs.iter().collect();
         let codecs = inventory::Codecs::default();
-        let all = inventory::summarize_days(&list, &codecs);
+        let every_day: std::collections::HashSet<&str> = list.iter().map(|r| r.day.as_str()).collect();
+        let all = inventory::summarize_days(&list, &codecs, &inventory::minutes_shown(&list, &every_day, &|_| None));
         assert!(all.len() >= 5 && all.iter().any(|d| d["recordings"] == json!(2)) && all.iter().any(|d| d["day"] == json!("")), "{all:?}");
         for (start, end) in [(0.0, 30.0), (0.0, 1.0), (1.0, 3.0), (2.0, 4.0), (4.0, 9.0), (9.0, 12.0), (3.0, 3.0)] {
-            let (shown, total, recordings) = day_page(&list, &codecs, start, end);
+            let (shown, total, recordings) = day_page(&list, &list, &codecs, &|_| None, start, end);
             assert_eq!(shown, slice(&all, start, end), "days {start}..{end}");
             assert_eq!(total, all.len());
             assert_eq!(recordings as u64, all.iter().map(|d| d["recordings"].as_u64().unwrap()).sum::<u64>());
@@ -982,7 +1137,7 @@ mod tests {
         recs[at].protected = true;
         let ask = |p: &str| filtered(&recs, &HashMap::from([("protected".to_string(), p.to_string())]));
         assert_eq!((ask("0").len(), ask("").len()), (recs.len(), recs.len()));
-        let (shown, total, recordings) = day_page(&ask("1"), &codecs, 0.0, 30.0);
+        let (shown, total, recordings) = day_page(&ask("1"), &ask("1"), &codecs, &|_| None, 0.0, 30.0);
         assert_eq!((total, recordings), (1, 1));
         assert_eq!((&shown[0]["day"], &shown[0]["recordings"]), (&json!("2026-11-03"), &json!(1)));
     }

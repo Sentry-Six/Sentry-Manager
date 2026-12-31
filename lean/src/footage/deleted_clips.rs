@@ -4,13 +4,22 @@
 //! setting deleted-clips:<vehicle> as [[rel, deletedAt ms], ...]: only clips
 //! named at most RECENT_DAYS before the delete, entries dropped KEEP_MS after
 //! it, at most MAX_ENTRIES (the newest).
+//! And the days of every clip deleted for good, whenever it was made, in the
+//! setting removed-days:<vehicle>: such a day without footage is not missing.
 
 use super::mdb::{DbResult, ManagerDb};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 pub const KEEP_MS: f64 = 8.0 * 24.0 * 3600.0 * 1000.0;
 pub const RECENT_DAYS: f64 = 9.0;
 pub const MAX_ENTRIES: usize = 50_000;
+/// The newest days kept of the footage deleted for good.
+pub const MAX_DAYS: usize = 400;
+
+fn days_key(vid: &str) -> String {
+    format!("removed-days:{vid}")
+}
 
 fn key(vid: &str) -> String {
     format!("deleted-clips:{vid}")
@@ -90,7 +99,46 @@ pub fn list(db: &ManagerDb, vid: &str, now: f64) -> DbResult<Vec<String>> {
 }
 
 pub fn forget(db: &ManagerDb, vid: &str) -> DbResult<()> {
-    db.set(&key(vid), &json!([]))
+    db.set(&key(vid), &json!([]))?;
+    db.del(&days_key(vid))
+}
+
+/// The day in a clip's name; None for a name without one, or from before the car set its clock.
+pub fn clip_day(rel: &str) -> Option<&str> {
+    let day = &crate::footage::ts_from(rel.rsplit('/').next()?)?[..10];
+    (crate::footage::is_valid_day(day) && day >= super::inventory::FIRST_DAY).then_some(day)
+}
+
+/// The newest MAX_DAYS of them.
+pub fn newest(mut days: BTreeSet<String>) -> BTreeSet<String> {
+    while days.len() > MAX_DAYS {
+        days.pop_first();
+    }
+    days
+}
+
+fn noted_days(db: &ManagerDb, vid: &str) -> DbResult<Option<BTreeSet<String>>> {
+    Ok(db.get(&days_key(vid))?.and_then(|v| v.as_array().map(|a| a.iter().filter_map(|d| d.as_str().map(String::from)).collect())))
+}
+
+/// The days of the clips deleted for good (before any was noted: of the clips still known).
+pub fn days(db: &ManagerDb, vid: &str, now: f64) -> DbResult<BTreeSet<String>> {
+    Ok(match noted_days(db, vid)? {
+        Some(d) => d,
+        None => list(db, vid, now)?.iter().filter_map(|r| clip_day(r)).map(String::from).collect(),
+    })
+}
+
+/// Notes the days of clips deleted for good just now, beside those known already.
+pub fn note_days(db: &ManagerDb, vid: &str, rels: &[String], now: f64) -> DbResult<()> {
+    let noted = noted_days(db, vid)?;
+    let mut next = days(db, vid, now)?;
+    next.extend(rels.iter().filter_map(|r| clip_day(r)).map(String::from));
+    let next = newest(next);
+    if next.is_empty() || noted.as_ref() == Some(&next) {
+        return Ok(());
+    }
+    db.set(&days_key(vid), &json!(next))
 }
 
 #[cfg(test)]
@@ -111,6 +159,29 @@ mod tests {
         assert_eq!(db.get("deleted-clips:car").unwrap().unwrap(), json!([]));
         forget(&db, "car").unwrap();
         assert_eq!(add(&db, "", &rels, now).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_days_of_deleted_clips_stay_known_after_the_clips_are_not() {
+        let db = ManagerDb::memory();
+        let now = super::super::js::day_ms("2025-03-20");
+        let clip = |d: &str| format!("TeslaCam/RecentClips/{d}_10-00-00-front.mp4");
+        let known = |now: f64| days(&db, "car", now).unwrap().into_iter().collect::<Vec<_>>();
+        note_days(&db, "car", &[], now).unwrap();
+        assert_eq!(db.get("removed-days:car").unwrap(), None, "nothing to note");
+        // deleted before the days were noted: found from the clips, and kept from then on
+        add(&db, "car", &[clip("2025-03-19")], now).unwrap();
+        assert_eq!(known(now), ["2025-03-19"]);
+        note_days(&db, "car", &[], now).unwrap();
+        let later = now + 2.0 * KEEP_MS;
+        note_days(&db, "car", &[clip("2025-01-05"), clip("1970-01-01"), clip("2025-13-40"), "x/event.json".into()], later).unwrap();
+        assert_eq!(known(later), ["2025-01-05", "2025-03-19"]);
+        // bounded: the newest
+        let all: Vec<String> = (0..MAX_DAYS + 9).map(|i| clip(&(chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap() + chrono::Duration::days(i as i64)).to_string())).collect();
+        note_days(&db, "car", &all, later).unwrap();
+        assert_eq!((known(later).len(), known(later)[0].as_str()), (MAX_DAYS, "2026-01-10"));
+        forget(&db, "car").unwrap();
+        assert!(known(later).is_empty());
     }
 
     #[test]

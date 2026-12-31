@@ -6,6 +6,11 @@
 docker compose pull && docker compose up -d
 ```
 
+**Settings → Updates** shows the command for your kind of server (Linux and
+Unraid, Synology, Windows, TrueNAS) with a **Copy** button. After the update,
+pages that were still open show a blue bar with **Reload**; they never reload
+by themselves.
+
 Your account, settings, footage and Recycle Bin stay as they are. Updating
 in the middle of a conversion is fine: the converter stops cleanly (Docker
 gives it a minute, `stop_grace_period` in `docker-compose.yml`) and carries

@@ -82,9 +82,14 @@ pub trait ArrivalCtx: Send + Sync + 'static {
     fn busy_paths(&self) -> Vec<String> {
         Vec::new()
     }
-    /// idle(): no conversion or benchmark runs (index.js: `!speedIndexBusy()`)
+    /// idle(): no conversion runs (index.js: `!speedIndexBusy()`). While one does, only what
+    /// arrived lately is read, and slowly.
     fn idle(&self) -> bool {
         true
+    }
+    /// A speed test runs: nothing at all is read, it would be measured too.
+    fn benchmarking(&self) -> bool {
+        false
     }
     /// olderOf(vid): the "Record checksums for older clips" setting,
     /// `(db.get('sentry-usb-record', {}) || {})[vid]?.older !== false`; an error when it cannot be read

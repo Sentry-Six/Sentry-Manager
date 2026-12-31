@@ -2,6 +2,7 @@
 import { esc, api, state, current, bytes, rate, pct, num, watts, energy, money, dur, ago, when, isoish, tod, fin, store, toast, confirmDialog, busy, plural, icon, debounce, liveDraw } from '../core.js';
 import { TimeChart, HeatStrip, C, PALETTE, coreBars } from '../charts.js';
 import { split, seg, wireSeg, meter, chip } from '../ui.js';
+import { alertButton, wireAlertButtons } from '../alertgo.js';
 import { fullIn } from '/web/fullIn.js';
 import '/web/units.js';
 
@@ -22,7 +23,8 @@ export default {
     let hist24At = 0;
     const buf = { t: [], cpu: [], mem: [], gpuBusy: [], gpuVideo: [], power: [], rx: [], tx: [], temp: [], cores: [], diskR: [], diskW: [], diskBusy: [], ff: [] };
     const charts = {};
-    const logs = { level: store.get('ov:logLevel', 'problems'), filter: '', scope: '', auto: store.get('ov:logAuto', true), lines: [], timer: null };
+    const logs = { level: store.get('ov:logLevel', 'problems'), filter: '', scope: '', auto: store.get('ov:logAuto', true), lines: [], mark: '', timer: null };
+    const admin = state.admin;
 
     el.innerHTML = `
       <div class="phead">
@@ -324,6 +326,14 @@ export default {
       ].join('');
     }
 
+    // an age that drawAges keeps right between two redraws
+    const age = (at) => `<span data-ago="${esc(at || '')}">${esc(ago(at))}</span>`;
+    function drawAges() {
+      for (const x of el.querySelectorAll('[data-ago]')) {
+        const text = ago(Number(x.dataset.ago));
+        if (x.textContent !== text) x.textContent = text;
+      }
+    }
     function drawVehicles() {
       const box = $('#ov-vehicles');
       if (!state.vehicles.length) {
@@ -340,8 +350,8 @@ export default {
           <div class="small muted num">${bytes(s.freeBytes)} free of ${bytes(s.totalBytes)} · ${bytes(v.inventory?.bytes)} footage · ${fin(v.inventory?.days) ? plural(v.inventory.days, 'day') : '— days'} · saved by conversions ${v.saved?.bytes ? `${bytes(v.saved.bytes)} · ${plural(v.saved.clips, 'clip')} replaced` : 'none yet'}</div>
           <div class="cats">${cats}</div>
           <div data-savings-chart="${esc(v.id)}"></div>
-          ${s.warning ? `<p class="small amber-text">${esc(s.warning)}</p>` : ''}${s.lastError ? `<p class="small bad-text">${esc(s.lastError)}</p>` : v.scanError ? `<p class="small bad-text">${esc(v.scanError)}</p>` : ''}
-          <div class="small faint">${v.scanning ? 'scanning…' : `scanned ${ago(v.inventory?.scannedAt)}`} · ${esc(v.timezone || '')}</div>
+          ${s.warning ? `<p class="small amber-text">${esc(s.warning)}</p>` : ''}${s.lastError ? `<p class="small bad-text">${esc(s.lastError)}</p>${s.hint ? `<p class="small muted wrap">${esc(s.hint)}</p>` : ''}` : v.scanError ? `<p class="small bad-text">${esc(v.scanError)}</p>` : v.scanPartial ? `<p class="small amber-text">Part of the footage can’t be read. ${esc(v.scanPartial)}</p>` : ''}
+          <div class="small faint">${v.scanning ? 'scanning…' : `scanned ${age(v.inventory?.scannedAt)}`} · ${esc(v.timezone || '')}</div>
           <div class="row-actions">${state.admin ? `<button class="btn sm" type="button" data-scan="${esc(v.id)}">${icon('refresh')}Refresh inventory</button>${s.healthy ? '' : `<button class="btn sm" type="button" data-reconnect="${esc(v.id)}">Reconnect</button>`}` : ''}<a class="btn sm" href="#/footage">Footage</a></div></div>`;
       }).join('');
       box.querySelectorAll('[data-scan]').forEach((b) => {
@@ -354,17 +364,23 @@ export default {
 
     function drawAttention() {
       const open = state.notes.filter((n) => !n.resolvedAt).slice(0, 6);
-      $('#ov-attn').innerHTML = open.length ? open.map((n) => `<div class="attn ${n.level}"><i></i><div><b>${esc(unitText(n.title))}</b><div class="small muted">${esc(unitText(n.message || ''))}</div><div class="faint small">${ago(n.createdAt)}</div></div></div>`).join('') : '<p class="muted small">All clear. Nothing needs you.</p>';
+      $('#ov-attn').innerHTML = open.length ? open.map((n) => `<div class="attn ${n.level}"><i></i><div><b>${esc(unitText(n.title))}</b><div class="small muted">${esc(unitText(n.message || ''))}</div><div class="faint small">${age(n.createdAt)}</div>${alertButton(n, admin, 'server')}</div></div>`).join('') : '<p class="muted small">All clear. Nothing needs you.</p>';
     }
 
     // ---- logs ----
+    /** What the log says with no line to show: a filter that found nothing is not an empty log. */
+    function emptyLog() {
+      if (!logs.lines.length) return `<p class="muted small" style="padding:10px">${logs.level === 'all' ? 'Nothing logged yet.' : 'No warnings or errors. Choose Everything to see all activity.'}</p>`;
+      return `<div style="padding:10px"><p class="muted small">No line matches in the newest ${plural(logs.lines.length, 'line')}.${logs.level === 'all' ? '' : ' Only warnings and errors are searched: choose Everything to search all activity.'}</p>
+        <div class="row-actions"><button class="btn sm" type="button" data-log-clear>Clear filter</button>${admin ? '<a class="btn sm" href="#/health">Search older logs</a>' : ''}</div></div>`;
+    }
     function drawLogs() {
       const box = $('#log-box');
       const q = logs.filter.toLowerCase();
       const lines = logs.lines.filter((l) => (!logs.scope || l.scope === logs.scope) && (!q || `${l.message} ${l.scope} ${l.level}`.toLowerCase().includes(q)));
       $('#log-count').textContent = `${lines.length} of ${logs.lines.length} lines · newest first`;
       const atTop = box.scrollTop < 8;
-      box.innerHTML = lines.length ? lines.map((l) => `<div class="ll ${esc(l.level)}"><span class="ll-t">${esc(isoish(l.at))}</span><span class="ll-l">${esc(l.level)}</span><span class="ll-s">${esc(l.scope)}</span><span class="ll-m">${esc(l.message)}</span></div>`).join('') : `<p class="muted small" style="padding:10px">${logs.level === 'all' ? 'Nothing logged yet.' : 'No warnings or errors. Choose Everything to see all activity.'}</p>`;
+      box.innerHTML = lines.length ? lines.map((l) => `<div class="ll ${esc(l.level)}"><span class="ll-t">${esc(isoish(l.at))}</span><span class="ll-l">${esc(l.level)}</span><span class="ll-s">${esc(l.scope)}</span><span class="ll-m">${esc(l.message)}</span></div>`).join('') : emptyLog();
       if (atTop) box.scrollTop = 0;
       const scopes = [...new Set(logs.lines.map((l) => l.scope))].sort();
       const sel = $('#log-scope');
@@ -372,10 +388,16 @@ export default {
       if (sel.innerHTML !== want && document.activeElement !== sel) sel.innerHTML = want;
     }
     async function loadLogs() {
+      const { level } = logs;
       try {
-        const out = await api(`/api/logs?level=${logs.level === 'all' ? 'all' : 'problems'}&limit=500`, { timeoutMs: 15000 });
+        // (known: the mark of the lines shown; { same: true } comes back while nothing is new)
+        const out = await api(`/api/logs?level=${level === 'all' ? 'all' : 'problems'}&limit=500&known=${encodeURIComponent(logs.mark)}`, { timeoutMs: 15000 });
+        if (out.same || level !== logs.level) return;
         logs.lines = out.lines || [];
+        logs.mark = out.mark || '';
       } catch (err) {
+        if (level !== logs.level) return;
+        logs.mark = '';
         logs.lines = [{ at: Date.now(), level: 'error', scope: 'flux', message: `Could not load the log: ${err.message}` }];
       }
       if (alive) liveDraw($('#log-box'), drawLogs);
@@ -389,9 +411,18 @@ export default {
       }
     }
     if (state.admin) {
-      wireSeg(el, 'loglevel', (v) => { logs.level = v; store.set('ov:logLevel', v); loadLogs(); });
+      wireSeg(el, 'loglevel', (v) => { logs.level = v; logs.mark = ''; store.set('ov:logLevel', v); loadLogs(); });
       $('#log-filter').addEventListener('input', debounce((e) => { logs.filter = e.target.value; drawLogs(); }, 120));
       $('#log-scope').onchange = (e) => { logs.scope = e.target.value; drawLogs(); };
+      $('#log-box').addEventListener('click', (e) => {
+        if (!e.target.closest('[data-log-clear]')) return;
+        logs.filter = '';
+        logs.scope = '';
+        $('#log-filter').value = '';
+        $('#log-scope').value = '';
+        drawLogs();
+        $('#log-filter').focus(); // (the button is gone)
+      });
       $('#log-auto').onchange = (e) => { logs.auto = e.target.checked; store.set('ov:logAuto', logs.auto); };
       $('#log-refresh').onclick = () => loadLogs();
       $('#log-clear').onclick = async () => {
@@ -434,7 +465,10 @@ export default {
         if (logs.auto && document.visibilityState === 'visible' && ++logTick % 2 === 0) loadLogs();
       }, 2500);
     }
+    const agoTimer = setInterval(() => { if (document.visibilityState === 'visible') liveDraw([$('#ov-vehicles'), $('#ov-attn')], drawAges); }, 30000);
     wireSeg(el, 'range', (v) => { range = v; store.set('ov:range', v); hist24At = 0; if (v === '24h') { chain++; clearTimeout(timer); poll(); } else drawCharts(); });
+
+    wireAlertButtons($('#ov-attn'));
 
     drawKpis();
     drawVehicles();
@@ -450,6 +484,7 @@ export default {
         chain++;
         clearTimeout(timer);
         clearInterval(logs.timer);
+        clearInterval(agoTimer);
         Object.values(charts).forEach((c) => c.destroy());
       },
       onTopics(topics) {

@@ -51,7 +51,8 @@ port 8883). Leave it off for the Mosquitto add-on on your own network.
 
 - the footage share connected or not (and why not), *Scanning*;
 - footage size, recordings, days kept, oldest and newest footage, last scan,
-  Recycle Bin, free space on the share and days until it is full;
+  Recycle Bin, free space on the share and days until it is full
+  (unknown while a cleanup policy keeps it from filling);
 - **Sentry USB**: idle, transferring or waiting, with its summary;
 - **the car's data** from the [CAN Bridge](can-bridge-api.md), when it sends
   any: speed, battery, range, charging and charging power, temperatures,
@@ -59,6 +60,12 @@ port 8883). Leave it off for the Mosquitto add-on on your own network.
   GPS is heard). Untick *Send the car's data* to keep it out of Home Assistant.
   While the car doesn't send a value, battery, range, energy, odometer, tires
   and location keep their last one; the others show *unknown*.
+
+When you untick the car's data, turn the connection off, or change the topic or
+the broker, the car's last location and values are removed from the broker too
+(as long as it can be reached). What Home Assistant already keeps in its own
+history stays there. Changing the broker's address or port, or turning TLS off,
+asks for the broker's password again.
 
 Values are sent when they change, and read again every 30 seconds (sooner after
 a change in the app). When the server stops, Home Assistant marks every entity

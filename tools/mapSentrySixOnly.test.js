@@ -86,6 +86,29 @@ test('the Sentry Six map only; its background when the server does not answer', 
   later.detachMapStyle(ok);
 });
 
+test('the Viewer reads its map choices before any map exists', async () => {
+  const m = await load();
+  const keys = [];
+  const read = window.electronAPI.getSetting;
+  const dark = window._mapDarkMode;
+  try {
+    window._mapDarkMode = false;
+    window.electronAPI.getSetting = async (key) => { keys.push(key); return key === 'mapDarkMode'; };
+    await m.loadMapChoices();
+    assert.equal(m.getMapLabelsEnabled(), false);
+    assert.equal(window._mapDarkMode, true);
+    const map = fakeMap();
+    m.attachMapStyle(map);
+    await settle();
+    assert.deepEqual(keys, [window.MapProviders.LABELS_SETTING_KEY, 'mapDarkMode']);
+    assert.deepEqual(map.styles, [`${SERVER}/assets/styles/sentry-dark/style.json`]);
+    m.detachMapStyle(map);
+  } finally {
+    window.electronAPI.getSetting = read;
+    window._mapDarkMode = dark;
+  }
+});
+
 test('a provider saved by an earlier build resolves to the Sentry Six map', () => {
   const P = window.MapProviders;
   for (const old of ['openfreemap', 'google-satellite', 'google', 'osm', undefined]) assert.equal(P.getProvider(old).id, 'sentry-six', String(old));

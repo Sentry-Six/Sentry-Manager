@@ -8,7 +8,8 @@
 //! current one aside (manager.db.before-restore) and puts the snapshot in
 //! its place.
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +47,32 @@ const LINKS: [(&str, &str, &str, &str); 4] = [
     ("metrics", "", "tokenHash", "the metrics token"),
 ];
 
+/// The security rules and the addresses shut out: they stay as they are now.
+const RULES: [&str; 2] = [crate::core::access::KEY_SETTINGS, crate::core::access::KEY_BANS];
+/// What an account's two-step sign-in is made of, taken together.
+const TWO_STEP: [&str; 3] = ["totp", "recovery", "recoveryV"];
+const NODES: &str = crate::nodes::main_side::SETTINGS_KEY;
+
+/// Each account with when it was made and its record (empty: none yet). One whose record cannot
+/// be read is left out.
+type AccountList = HashMap<String, (i64, Map<String, Value>)>;
+
+fn accounts(db: &rusqlite::Connection) -> rusqlite::Result<AccountList> {
+    let mut q = db.prepare("SELECT u.username, u.created_at, s.value FROM users u LEFT JOIN settings s ON s.key = 'account:' || u.username")?;
+    let rows: Vec<(String, i64, Option<String>)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(name, made, text)| {
+            let record = match text.map(|t| serde_json::from_str::<Value>(&t)) {
+                None | Some(Ok(Value::Null)) => Map::new(),
+                Some(Ok(Value::Object(m))) => m,
+                _ => return None,
+            };
+            Some((name, (made, record)))
+        })
+        .collect())
+}
+
 /// The setting as it is stored; None when there is none or it cannot be read.
 fn setting(db: &rusqlite::Connection, key: &str) -> Option<Value> {
     let text: String = db.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).ok()?;
@@ -68,6 +95,10 @@ struct Today {
     links: [Option<Vec<String>>; 4],
     /// the letters in this server's cookie names: the snapshot's would sign everyone out
     cookie_name: Option<Value>,
+    /// the accounts, RULES and the paired nodes; None as for `links`
+    accounts: Option<AccountList>,
+    rules: [Option<Value>; 2],
+    nodes: Option<Vec<Value>>,
 }
 
 fn today(db_file: &Path) -> Today {
@@ -76,6 +107,9 @@ fn today(db_file: &Path) -> Today {
         signed_in: tokens(&db).unwrap_or_default(),
         links: LINKS.map(|(key, list, hash, _)| setting(&db, key).map(|v| hashes(&v, list, hash))),
         cookie_name: setting(&db, crate::core::auth::COOKIE_KEY),
+        accounts: accounts(&db).ok(),
+        rules: RULES.map(|key| setting(&db, key)),
+        nodes: setting(&db, NODES).and_then(|v| v.as_array().cloned()),
     }
 }
 
@@ -105,7 +139,10 @@ fn without_revoked(v: &Value, list: &str, hash: &str, now: &[String]) -> Option<
 /// empty the Recycle Bin of it, before anyone has looked. How many were on.
 /// Its sessions are cleaned too: only those signed in now (in the database it replaces) stay, so
 /// a device signed out since the snapshot (a lost phone) is not signed in again. The same for
-/// the tokens of LINKS: one revoked since stays revoked.
+/// the tokens of LINKS: one revoked since stays revoked, and a node removed since stays removed.
+/// Two-step sign-in is as it is now for an account in both (made at the same time: one made again
+/// under the name is another's), and so are RULES. Roles are the snapshot's: carrying over a lower
+/// one could leave no admin who can sign in.
 fn hold_policies(file: &Path, now: &Today) -> rusqlite::Result<usize> {
     let mut db = rusqlite::Connection::open(file)?;
     let tx = db.transaction()?;
@@ -130,6 +167,31 @@ fn hold_policies(file: &Path, now: &Today) -> rusqlite::Result<usize> {
             let (Some(works), Some(v)) = (works, setting(&tx, key)) else { continue };
             if let Some(v) = without_revoked(&v, list, hash, works) {
                 tx.execute("UPDATE settings SET value = ? WHERE key = ?", [v.to_string(), key.to_string()])?;
+            }
+        }
+        for (name, (made, record)) in now.accounts.as_ref().and_then(|_| accounts(&tx).ok()).unwrap_or_default() {
+            let Some((_, today)) = now.accounts.as_ref().and_then(|a| a.get(&name)).filter(|(m, _)| *m == made) else { continue };
+            let mut next = record.clone();
+            for k in TWO_STEP {
+                match today.get(k) {
+                    Some(v) => next.insert(k.into(), v.clone()),
+                    None => next.shift_remove(k),
+                };
+            }
+            if next != record {
+                tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", [format!("account:{name}"), Value::Object(next).to_string()])?;
+            }
+        }
+        for (key, v) in RULES.iter().zip(&now.rules) {
+            if let Some(v) = v {
+                tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", [key.to_string(), v.to_string()])?;
+            }
+        }
+        if let (Some(paired), Some(Value::Array(then))) = (&now.nodes, setting(&tx, NODES)) {
+            // (as it is paired now: one paired again since has a new token)
+            let left: Vec<Value> = then.iter().filter_map(|n| paired.iter().find(|x| x["id"].is_string() && x["id"] == n["id"]).cloned()).collect();
+            if left != then {
+                tx.execute("UPDATE settings SET value = ? WHERE key = ?", [Value::Array(left).to_string(), NODES.to_string()])?;
             }
         }
         if let Some(name) = &now.cookie_name {
@@ -175,11 +237,20 @@ pub fn restored_line(db_file: &Path) -> String {
     let before = today(&PathBuf::from(format!("{}.before-restore", db_file.display())));
     let here = today(db_file);
     // (brought back without knowing whether they were revoked since: the owner looks)
-    let unsure: Vec<&str> = LINKS.iter().zip(before.links.iter().zip(&here.links)).filter(|(_, (b, h))| b.is_none() && h.as_ref().is_some_and(|h| !h.is_empty())).map(|(l, _)| l.3).collect();
+    let mut unsure: Vec<&str> = LINKS.iter().zip(before.links.iter().zip(&here.links)).filter(|(_, (b, h))| b.is_none() && h.as_ref().is_some_and(|h| !h.is_empty())).map(|(l, _)| l.3).collect();
+    if before.nodes.is_none() && here.nodes.as_ref().is_some_and(|n| !n.is_empty()) {
+        unsure.push("helper servers");
+    }
+    if before.accounts.is_none() && here.accounts.as_ref().is_some_and(|a| !a.is_empty()) {
+        unsure.push("two-step sign-in");
+    }
+    if before.rules.iter().zip(&here.rules).any(|(b, h)| b.is_none() && h.is_some()) {
+        unsure.push("the security rules and bans");
+    }
     format!(
-        "Database restored from a snapshot, with its cleanup policies turned off (devices signed out and tokens revoked since then stay so); the one it replaced is kept as {}.before-restore{}",
+        "Database restored from a snapshot, with its cleanup policies turned off (devices signed out, tokens revoked and helper servers removed since then stay so, and two-step sign-in, the security rules and bans stay as they were just before; accounts, their roles and passwords are those of the snapshot's day: check them); the one it replaced is kept as {}.before-restore{}",
         db_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-        if unsure.is_empty() { String::new() } else { format!(". The database it replaced did not tell whether any of these were revoked since, so they work again as in the snapshot: {}. Revoke what you no longer use", unsure.join(", ")) }
+        if unsure.is_empty() { String::new() } else { format!(". The database it replaced did not tell whether any of these were changed or revoked since, so they are as in the snapshot: {}. Check them, and revoke what you no longer use", unsure.join(", ")) }
     )
 }
 
@@ -299,7 +370,7 @@ impl Snapshots {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        if let Err(e) = fs::rename(&tmp, &file) {
+        if let Err(e) = to_disk(&tmp).and_then(|_| fs::rename(&tmp, &file)) {
             let _ = fs::remove_file(&tmp);
             return Err(e.to_string());
         }
@@ -322,13 +393,18 @@ impl Snapshots {
             return Err(RestoreError::NoSuch);
         }
         let tmp = format!("{}.restore.tmp", self.db_file.display());
-        let done = fs::copy(self.dir.join(name), &tmp).and_then(|_| fs::rename(&tmp, format!("{}.restore", self.db_file.display())));
+        let done = fs::copy(self.dir.join(name), &tmp).and_then(|_| to_disk(Path::new(&tmp))).and_then(|_| fs::rename(&tmp, format!("{}.restore", self.db_file.display())));
         if let Err(e) = done {
             let _ = fs::remove_file(&tmp);
             return Err(RestoreError::Io(e.to_string()));
         }
         Ok(())
     }
+}
+
+/// A copy's bytes on the disk before it gets its name (a power cut leaves no empty one).
+fn to_disk(file: &Path) -> std::io::Result<()> {
+    fs::File::open(file).and_then(|f| crate::can::util::sync_file(&f))
 }
 
 /// fs.statSync().mtimeMs as Node works it out: sec * 1e3 + nsec / 1e6.
@@ -491,6 +567,67 @@ mod tests {
         let old = json!({ "enabled": true, "tokenHash": "h1" });
         assert_eq!(without_revoked(&old, "tokens", "hash", &["h1".into()]), None);
         assert_eq!(without_revoked(&old, "tokens", "hash", &[]), Some(json!({ "enabled": false })));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_step_sign_in_the_rules_and_removed_nodes_stay_as_they_are_now_after_a_restore() {
+        let dir = std::env::temp_dir().join(format!("lean-snap-accounts-{}-{}", std::process::id(), store::now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("manager.db");
+        let db = Connection::open(&db_file).unwrap();
+        db.execute_batch("CREATE TABLE users (username TEXT PRIMARY KEY, salt TEXT NOT NULL, hash TEXT NOT NULL, created_at INTEGER NOT NULL);").unwrap();
+        store::ensure_schema(&db).unwrap();
+        let user = |name: &str, made: i64| db.execute("INSERT OR REPLACE INTO users VALUES (?, 's', 'h', ?)", rusqlite::params![name, made]).unwrap();
+        let two = |s: &str| json!({ "role": "admin", "totp": { "secret": s, "enabled": true, "last": 1 }, "recovery": [s], "recoveryV": 2 });
+        let node = |id: &str, token: &str| json!({ "id": id, "name": id, "token": token });
+        for (i, name) in ["swapped", "since", "off", "gone", "again", "demoted"].iter().enumerate() {
+            user(name, i as i64);
+        }
+        for name in ["swapped", "off", "gone", "again"] {
+            store::set(&db, &format!("account:{name}"), &two("A")).unwrap();
+        }
+        store::set(&db, "nodes", &json!([node("n1", "t1"), node("n2", "t2")])).unwrap();
+        let snaps = Snapshots { db_file: db_file.clone(), dir: dir.join("snapshots"), keep: KEEP };
+        snaps.take(&vac(&db), "2026-11-01", false).unwrap();
+        // a new authenticator, one turned on (no record before), one turned off, an account
+        // removed, one made again under its name, one no longer an admin
+        store::set(&db, "account:swapped", &two("B")).unwrap();
+        store::set(&db, "account:since", &two("B")).unwrap();
+        store::set(&db, "account:off", &json!({ "role": "admin" })).unwrap();
+        db.execute("DELETE FROM users WHERE username = 'gone'", []).unwrap();
+        store::set(&db, "account:gone", &Value::Null).unwrap();
+        user("again", 99);
+        store::set(&db, "account:again", &two("B")).unwrap();
+        store::set(&db, "account:demoted", &json!({ "role": "viewer" })).unwrap();
+        let (rules, bans) = (json!({ "twoFactor": { "outside": true } }), json!([{ "key": "8.8.8.8" }]));
+        store::set(&db, RULES[0], &rules).unwrap();
+        store::set(&db, RULES[1], &bans).unwrap();
+        store::set(&db, "nodes", &json!([node("n2", "t2-new"), node("n3", "t3")])).unwrap();
+        drop(db);
+        snaps.prepare_restore("manager-2026-11-01.db").unwrap();
+        assert!(apply_pending_restore(&db_file).unwrap());
+        let get = |k: &str| store::get(&Connection::open(&db_file).unwrap(), k).unwrap();
+        let mut since = two("B");
+        since.as_object_mut().unwrap().shift_remove("role");
+        assert_eq!(get("account:swapped"), Some(two("B")));
+        assert_eq!(get("account:since"), Some(since), "still without a role of its own: an admin");
+        assert_eq!(get("account:off"), Some(json!({ "role": "admin" })), "no code asked that nobody has");
+        assert_eq!((get("account:gone"), get("account:again")), (Some(two("A")), Some(two("A"))), "nothing taken from another's account");
+        assert_eq!(get("account:demoted"), None, "roles are the snapshot's");
+        assert_eq!((get(RULES[0]), get(RULES[1])), (Some(rules), Some(bans)));
+        assert_eq!(get("nodes"), Some(json!([node("n2", "t2-new")])), "the removed one stays so, the other as it is paired now");
+        assert!(!restored_line(&db_file).contains("did not tell"), "{}", restored_line(&db_file));
+        // the database it replaces cannot be read: all as in the snapshot, and the log says so
+        for ext in ["-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{ext}", db_file.display()));
+        }
+        fs::write(&db_file, vec![b'x'; 4096]).unwrap();
+        snaps.prepare_restore("manager-2026-11-01.db").unwrap();
+        assert!(apply_pending_restore(&db_file).unwrap());
+        assert_eq!((get("account:swapped"), get("nodes")), (Some(two("A")), Some(json!([node("n1", "t1"), node("n2", "t2")]))));
+        let line = restored_line(&db_file);
+        assert!(line.contains("did not tell") && line.contains("helper servers, two-step sign-in"), "{line}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

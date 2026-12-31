@@ -1,6 +1,7 @@
 // Horizon core: the JSON API client, number formatting, dialogs, toasts and
 // the little shared state every page reads (vehicles, notifications).
 
+import { watchPreview } from '/web/previewRequest.js';
 export { footMinutes, trackLength } from './duration.js';
 import { trackLength } from './duration.js';
 
@@ -95,7 +96,9 @@ export const CAM_TAG = { front: 'F', back: 'R', left_repeater: 'LR', right_repea
 export const CODEC_NAME = { h264: 'H.264', h265: 'H.265', hevc: 'H.265', av1: 'AV1' };
 
 // ---------- toasts ----------
-export function toast(text, tone = 'ok') {
+/** A short message. action: { label, run } puts a button in it (Undo), and it stays 10 s then
+ *  (UNDO_MS in web/footageDays.js), or for as long as the button has the pointer or the keyboard. */
+export function toast(text, tone = 'ok', action = null) {
   const box = qs('#hz-toasts');
   if (!box) return;
   const el = document.createElement('div');
@@ -103,16 +106,37 @@ export function toast(text, tone = 'ok') {
   el.setAttribute('role', tone === 'bad' ? 'alert' : 'status');
   el.innerHTML = `${ico(tone === 'bad' ? 'warn' : 'check')}<span></span>`;
   el.querySelector('span').textContent = text;
-  box.append(el);
-  setTimeout(() => {
+  let timer = 0;
+  const close = () => {
     el.classList.add('gone');
     setTimeout(() => el.remove(), 320);
-  }, tone === 'bad' ? 8000 : 4000);
+  };
+  const end = () => {
+    if (action && el.matches(':hover, :focus-within')) timer = setTimeout(end, 1000); else close();
+  };
+  if (action) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn sm';
+    b.textContent = action.label;
+    b.onclick = () => {
+      b.disabled = true; // (once)
+      clearTimeout(timer);
+      close();
+      Promise.resolve().then(action.run).catch((err) => toast(err?.message || String(err), 'bad'));
+    };
+    el.append(b);
+  }
+  box.append(el);
+  timer = setTimeout(end, action ? 10000 : tone === 'bad' ? 8000 : 4000);
 }
 
 // ---------- dialogs ----------
-function modal(html, { wide = false, cls = '', onOpen } = {}) {
-  return new Promise((resolve) => {
+// The one window asks one question at a time: a new one waits for the open one's answer.
+let dlgTurn = Promise.resolve();
+function modal(html, { wide = false, cls = '', onOpen, active } = {}) {
+  const show = () => new Promise((resolve) => {
+    if (active && !active()) return resolve({ value: null });
     const dlg = qs('#hz-dlg');
     const form = qs('#hz-dlg-form');
     dlg.className = `dlg hud${wide ? ' wide' : ''}${cls ? ` ${cls}` : ''}`;
@@ -129,11 +153,16 @@ function modal(html, { wide = false, cls = '', onOpen } = {}) {
     dlg.showModal();
     onOpen?.(form, dlg);
   });
+  const asked = dlgTurn.then(show);
+  // (the pause lets the asker read the ticks of its question before the next one fills the window)
+  const next = () => new Promise((r) => setTimeout(r, 0));
+  dlgTurn = asked.then(next, next);
+  return asked;
 }
 
-export async function ask({ title, body = '', yes = 'OK', no = 'Cancel', danger = false }) {
+export async function ask({ title, body = '', yes = 'OK', no = 'Cancel', danger = false, active }) {
   const { value } = await modal(`<header class="dlg-h"><h2>${h(title)}</h2></header><div class="dlg-b">${body}</div>
-    <footer class="dlg-f"><button class="btn" value="no">${h(no)}</button><button class="btn ${danger ? 'danger' : 'go'}" value="yes" autofocus>${h(yes)}</button></footer>`);
+    <footer class="dlg-f"><button class="btn" value="no">${h(no)}</button><button class="btn ${danger ? 'danger' : 'go'}" value="yes" autofocus>${h(yes)}</button></footer>`, { active });
   return value === 'yes';
 }
 
@@ -243,29 +272,35 @@ export async function api(path, opts = {}, isRetry = false) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(opts.body);
   }
-  const ms = opts.timeout ?? (init.method === 'GET' ? READ_TIMEOUT : 0);
+  const preview = opts.previewWhile && watchPreview(opts.previewWhile);
+  const ms = preview ? 0 : opts.timeout ?? (init.method === 'GET' ? READ_TIMEOUT : 0);
   const ctl = ms ? new AbortController() : null;
   const timer = ctl ? setTimeout(() => ctl.abort(), ms) : null;
   if (ctl) init.signal = ctl.signal;
+  if (preview) init.signal = preview.signal;
   const late = () => new ApiError('The server took too long to answer.', 0);
   let res;
   try {
     res = await fetch(path, init);
   } catch {
     clearTimeout(timer);
+    preview?.finish();
     throw ctl?.signal.aborted ? late() : new ApiError('The server cannot be reached right now.', 0);
   }
   if (res.status === 401 && !path.startsWith('/api/auth/')) {
     clearTimeout(timer);
+    preview?.finish();
     toLogin();
     throw new ApiError('Signed out', 401);
   }
   // the answer's body is under the same clock
   const data = await res.json().catch(() => ({}));
   clearTimeout(timer);
+  preview?.finish();
   if (ctl?.signal.aborted) throw late();
   if (res.status === 403 && data.code === 'CONFIRM_PASSWORD' && !isRetry) {
     await confirmPassword();
+    if (opts.active && !opts.active()) throw new Error('The page changed. Please try again.');
     return api(path, opts, true);
   }
   if (!res.ok) throw new ApiError(data.error || `${res.status} ${res.statusText}`, res.status, data);
@@ -387,6 +422,16 @@ export function paint(node, html) {
   if (!node || painted.get(node) === html) return false;
   painted.set(node, html);
   node.innerHTML = html;
+  return true;
+}
+
+/** paint() for a long list that grows at its end: when the new markup only goes on where the old
+ *  ended, the rest is added and what is there stays (its focus, its place, a highlight). */
+export function paintOn(node, html) {
+  const was = painted.get(node);
+  if (!was || was === html || !html.startsWith(was)) return paint(node, html);
+  painted.set(node, html);
+  node.insertAdjacentHTML('beforeend', html.slice(was.length));
   return true;
 }
 

@@ -93,6 +93,7 @@ pub struct TestCtx {
     pub held: Mutex<HashSet<String>>,
     pub busy: Mutex<HashSet<String>>,
     pub idle_flag: AtomicBool,
+    pub bench: AtomicBool,
     pub idle_fn: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     pub older: Option<Arc<AtomicBool>>,
     pub codecs: Mutex<HashMap<String, KnownCodec>>,
@@ -146,6 +147,9 @@ impl ArrivalCtx for TestCtx {
             Some(f) => f(),
             None => self.idle_flag.load(Ordering::SeqCst),
         }
+    }
+    fn benchmarking(&self) -> bool {
+        self.bench.load(Ordering::SeqCst)
     }
     fn older_of(&self, _vid: &str) -> Result<bool, String> {
         Ok(self.older.as_ref().is_none_or(|o| o.load(Ordering::SeqCst)))
@@ -545,7 +549,7 @@ fn a_file_replaced_while_it_is_being_hashed_is_dropped_then_hashed_as_the_new_fi
         let k = c.fetch_add(1, Ordering::SeqCst) + 1;
         let mut r = r.lock().unwrap();
         // mid-hash (the second chunk of a 3 MiB file): a new file under the name
-        if r.is_none() && k == 3 {
+        if r.is_none() && k == 2 {
             if let Some(abs) = t.lock().unwrap().clone() {
                 let b = random(1000);
                 let new = PathBuf::from(format!("{}.new", abs.display()));
@@ -743,18 +747,109 @@ fn a_clip_that_arrived_recently_is_recorded_even_when_its_own_time_is_old() {
 }
 
 #[test]
-fn nothing_is_read_while_a_conversion_or_the_benchmark_runs() {
+fn nothing_is_read_while_a_speed_test_runs() {
     let s = setup(Setup::default());
     s.write(&s.clip_rel(&name(0.0, "front")), &random(1000));
     s.scan();
-    s.ctx.idle_flag.store(false, Ordering::SeqCst);
+    s.ctx.bench.store(true, Ordering::SeqCst);
     s.arrival.kick();
     std::thread::sleep(Duration::from_millis(120));
     assert_eq!(s.arrival.hashed_bytes(), 0);
     assert!(s.lines().is_empty());
-    s.ctx.idle_flag.store(true, Ordering::SeqCst);
+    s.ctx.bench.store(false, Ordering::SeqCst);
     s.arrival.settled();
     assert_eq!(s.lines().len(), 1);
+}
+
+/// Waits until `n` lines are written (10 s at most).
+fn wait_lines(s: &S, n: usize) {
+    for _ in 0..1000 {
+        if s.lines().len() >= n {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn while_a_conversion_runs_what_arrived_lately_gets_its_line_and_the_rest_waits() {
+    let s = setup(Setup::default());
+    s.ctx.idle_flag.store(false, Ordering::SeqCst);
+    let first = s.clip_rel(&name(0.0, "front"));
+    s.write(&first, &random(1000));
+    // one the conversion has in hand: its own line comes with it
+    let in_hand = s.clip_rel(&name(60_000.0, "front"));
+    let abs = s.write(&in_hand, &random(1000));
+    s.ctx.busy.lock().unwrap().insert(abs.to_string_lossy().into_owned());
+    let recent = old_clip(&s, 3.0 * DAY, "RecentClips", "front", None);
+    let old = old_clip(&s, 20.0 * DAY, "RecentClips", "front", None);
+    s.scan_aged(&[&first, &in_hand]);
+    s.arrival.kick();
+    wait_lines(&s, 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(s.rels(), vec![first.clone()]);
+    assert!(s.arrival.running(), "the pass waits on the one of 3 days ago");
+    assert_eq!(n(&s.view(), "pending"), 2.0, "the one in hand and the one of 3 days ago");
+    // another arrives while the pass waits: it gets its line, still during the conversion
+    let second = s.clip_rel(&name(120_000.0, "front"));
+    s.write(&second, &random(1000));
+    s.scan_aged(&[&first, &in_hand, &second]);
+    s.arrival.kick();
+    wait_lines(&s, 2);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(s.rels(), vec![first.clone(), second.clone()]);
+    // the conversion ends: the older ones follow, none counted as failed
+    s.ctx.busy.lock().unwrap().clear();
+    s.ctx.idle_flag.store(true, Ordering::SeqCst);
+    s.arrival.settled();
+    s.arrival.kick_wait();
+    let mut got = s.rels();
+    got.sort();
+    let mut want = vec![first, in_hand, second, recent.rel, old.rel];
+    want.sort();
+    assert_eq!(got, want, "one line each");
+    assert_eq!(n(&s.view()["backlog"], "failed"), 0.0);
+}
+
+#[test]
+fn an_older_clip_half_read_when_a_conversion_starts_gives_way_to_a_new_arrival() {
+    // (a conversion starts at the fifth look: the old clip's first piece is read by then)
+    let calls = Arc::new(AtomicUsize::new(0));
+    let busy = Arc::new(AtomicBool::new(true));
+    let (c, b) = (calls.clone(), busy.clone());
+    let s = setup(Setup { idle_fn: Some(Box::new(move || c.fetch_add(1, Ordering::SeqCst) < 4 || !b.load(Ordering::SeqCst))), ..Default::default() });
+    let old = old_clip(&s, 20.0 * DAY, "RecentClips", "front", Some(random(4 * 1024 * 1024)));
+    s.scan_aged(&[]);
+    s.arrival.kick();
+    for _ in 0..1000 {
+        if calls.load(Ordering::SeqCst) > 6 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(s.arrival.running() && s.lines().is_empty());
+    let fresh = s.clip_rel(&name(0.0, "front"));
+    s.write(&fresh, &random(1000));
+    s.scan_aged(&[&fresh]);
+    s.arrival.kick();
+    wait_lines(&s, 1);
+    assert_eq!(s.rels(), vec![fresh.clone()]);
+    assert_eq!(n(&s.view()["backlog"], "failed"), 0.0, "given up, not failed");
+    busy.store(false, Ordering::SeqCst);
+    s.arrival.settled();
+    assert_eq!(s.lines(), vec![(s.lines()[0].0.clone(), fresh), (sha(&old.bytes), old.rel.clone())]);
+}
+
+#[test]
+fn a_clip_read_during_a_conversion_is_read_more_slowly() {
+    let s = setup(Setup { tune: Some(Box::new(|o| o.rate_busy = 4.0 * 1024.0 * 1024.0)), ..Default::default() });
+    s.ctx.idle_flag.store(false, Ordering::SeqCst);
+    s.write(&s.clip_rel(&name(0.0, "front")), &random(2 * 1024 * 1024));
+    s.scan();
+    let t0 = std::time::Instant::now();
+    s.arrival.kick_wait();
+    assert_eq!(s.lines().len(), 1);
+    assert!(t0.elapsed() >= Duration::from_millis(400), "2 MiB at 4 MiB/s takes about half a second");
 }
 
 #[test]
@@ -1116,7 +1211,7 @@ fn a_vehicle_removed_during_a_pass_does_not_get_its_index_files_back() {
     let s = setup(Setup {
         idle_fn: Some(Box::new(move || {
             // (before the second clip: the vehicle goes)
-            if c.fetch_add(1, Ordering::SeqCst) == 1 {
+            if c.fetch_add(1, Ordering::SeqCst) == 2 {
                 if let Some(a) = m.get() {
                     a.forget("car1");
                 }

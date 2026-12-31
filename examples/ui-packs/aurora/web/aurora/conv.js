@@ -50,7 +50,7 @@ export function explain(err) {
 
 /** Counts of a snapshot, whether its item list is complete or trimmed. */
 export function counts(s) {
-  const items = (s?.items || []).filter(i => i.kind === 'video');
+  const items = (s?.items || []).filter(i => i.kind == null || i.kind === 'video');
   const byState = s?.videoStateCounts;
   const n = state => byState ? byState[state === 'processing' ? 'active' : state] || 0 : items.filter(i => i.state === state).length;
   const total = byState ? Object.values(byState).reduce((sum, count) => sum + count, 0) : items.length;
@@ -59,6 +59,13 @@ export function counts(s) {
   const noneConverted = (s?.counters?.files ?? completed) === 0 && (done === total || !ACTIVE.has(s?.state));
   const fraction = total && !noneConverted ? done / total : 0;
   return { total, completed, skipped, failed, queued:n('queued'), working:n('processing'), done, fraction };
+}
+
+/** How long a job has worked: without its pauses (pausedMs has the ones that ended). */
+export function workingMs(s, at = Date.now()) {
+  if (!Number.isFinite(s?.createdAt)) return 0;
+  const end = ACTIVE.has(s.state) && !PAUSED.has(s.state) ? at : Number.isFinite(s.updatedAt) ? s.updatedAt : s.createdAt;
+  return Math.max(0, end - s.createdAt - (Number.isFinite(s.pausedMs) ? s.pausedMs : 0));
 }
 
 /** Clips per minute and time left, from the last two minutes of progress. */
@@ -77,7 +84,7 @@ export class Pace {
     while (this.samples.length > 2 && now - this.samples[1].t > 120000) this.samples.shift();
     let perMin = null;
     const first = this.samples[0];
-    const elapsed = Math.max(0, (ACTIVE.has(s.state) ? now : s.updatedAt || now) - (s.createdAt || now));
+    const elapsed = workingMs(s, now);
     if (this.samples.length > 1 && now - first.t >= 10000 && done > first.done) perMin = (done - first.done) / ((now - first.t) / 60000);
     else if (done > 0 && elapsed > 5000) perMin = done / (elapsed / 60000);
     if (!perMin || !Number.isFinite(perMin)) return { perMin: null, leftMs: null };

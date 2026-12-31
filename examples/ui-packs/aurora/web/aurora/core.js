@@ -1,8 +1,10 @@
 // Aurora core: the API client (password re-check, sign-out), formatting,
 // dialogs, toasts and the state every window shares.
 
+import { watchPreview } from '/web/previewRequest.js';
 export { footMinutes, trackLength } from './duration.js';
 import { trackLength } from './duration.js';
+import { UNDO_MS } from '/web/footageDays.js';
 
 export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -95,7 +97,8 @@ export const dayParts = (day) => {
 export const timeOf = (stamp) => (stamp ? wall(stamp, false) : '');
 
 // ---------- toasts ----------
-export function toast(msg, kind = 'ok') {
+/** A short message. action: one button in it, { label, run }: the message stays UNDO_MS then. */
+export function toast(msg, kind = 'ok', action = null) {
   const box = $('#toasts');
   if (!box) return;
   const el = document.createElement('div');
@@ -103,19 +106,31 @@ export function toast(msg, kind = 'ok') {
   el.setAttribute('role', kind === 'bad' || kind === true ? 'alert' : 'status');
   el.innerHTML = `${icon(kind === 'bad' || kind === true ? 'warn' : 'check')}<span></span>`;
   el.querySelector('span').textContent = msg;
-  box.append(el);
-  while (box.children.length > 4) box.firstElementChild.remove();
-  setTimeout(() => {
+  const go = () => {
+    // (the keyboard is on its button: it goes once it has left)
+    if (el.isConnected && el.contains(document.activeElement)) { setTimeout(go, 1000); return; }
     el.classList.add('out');
     setTimeout(() => el.remove(), 350);
-  }, kind === 'bad' || kind === true ? 8000 : 4500);
+  };
+  if (action) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn sm';
+    b.textContent = action.label;
+    b.addEventListener('click', () => { el.remove(); action.run(); });
+    el.append(b);
+  }
+  box.append(el);
+  while (box.children.length > 4) box.firstElementChild.remove();
+  setTimeout(go, action ? UNDO_MS : kind === 'bad' || kind === true ? 8000 : 4500);
 }
 
 // ---------- dialogs ----------
 let dlgBusy = Promise.resolve();
 /** Opens the shared glass dialog with `html`; resolves { value, form } when closed. */
-export function openDialog(html, { onOpen, wide = false, kind = '' } = {}) {
+export function openDialog(html, { onOpen, wide = false, kind = '', active } = {}) {
   const run = () => new Promise((resolve) => {
+    if (active && !active()) return resolve({ value: null });
     const dlg = $('#dlg');
     const form = $('#dlg-form');
     dlg.classList.toggle('wide', wide);
@@ -139,13 +154,15 @@ export function openDialog(html, { onOpen, wide = false, kind = '' } = {}) {
     onOpen?.(form, dlg);
   });
   const p = dlgBusy.then(run, run);
-  dlgBusy = p.catch(() => {});
+  // Keep the answered question's checkboxes in place until its caller has read them.
+  const next = () => new Promise((resolve) => setTimeout(resolve, 0));
+  dlgBusy = p.then(next, next);
   return p;
 }
 
-export async function confirmDialog({ title, body = '', ok = 'Confirm', danger = false, cancel = 'Cancel' }) {
+export async function confirmDialog({ title, body = '', ok = 'Confirm', danger = false, cancel = 'Cancel', active }) {
   const { value } = await openDialog(`<h2>${esc(title)}</h2><div class="dlg-body">${body}</div>
-    <div class="dlg-actions"><button class="btn" value="cancel" type="submit">${esc(cancel)}</button><button class="btn ${danger ? 'danger' : 'primary'}" value="ok" type="submit">${esc(ok)}</button></div>`);
+    <div class="dlg-actions"><button class="btn" value="cancel" type="submit">${esc(cancel)}</button><button class="btn ${danger ? 'danger' : 'primary'}" value="ok" type="submit">${esc(ok)}</button></div>`, { active });
   return value === 'ok';
 }
 
@@ -223,21 +240,25 @@ export async function api(path, opts = {}, retried = false) {
   }
   // a read gives up after 20 s; a change waits (some run long, and one given
   // up on could still happen on the server). timeoutMs 0 waits for ever.
-  const ms = opts.timeoutMs ?? (init.method === 'GET' ? READ_TIMEOUT : 0);
+  const preview = opts.previewWhile && watchPreview(opts.previewWhile);
+  const ms = preview ? 0 : opts.timeoutMs ?? (init.method === 'GET' ? READ_TIMEOUT : 0);
   const ctrl = ms ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
   if (ctrl) init.signal = ctrl.signal;
+  if (preview) init.signal = preview.signal;
   const late = () => new ApiError('The server took too long to answer.', 0);
   let res;
   try {
     res = await fetch(path, init);
   } catch {
     clearTimeout(timer);
+    preview?.finish();
     throw ctrl?.signal.aborted ? late() : new ApiError('Can’t reach the server. Reload the page; if the browser warns about the certificate, install the certificate authority (Settings → Security).', 0);
   }
   // the answer's body is under the same clock
   const data = await res.json().catch(() => ({}));
   clearTimeout(timer);
+  preview?.finish();
   if (res.status === 401 && !path.startsWith('/api/auth/')) {
     signedOut();
     throw new ApiError('Signed out.', 401);
@@ -245,6 +266,7 @@ export async function api(path, opts = {}, retried = false) {
   if (ctrl?.signal.aborted) throw late();
   if (res.status === 403 && data.code === 'CONFIRM_PASSWORD' && !retried) {
     await confirmPassword();
+    if (opts.active && !opts.active()) throw new Error('The page changed. Please try again.');
     return api(path, opts, true);
   }
   if (!res.ok) throw new ApiError(data.error || `${res.status} ${res.statusText}`, res.status, data);

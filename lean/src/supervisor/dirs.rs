@@ -55,6 +55,7 @@ pub fn safe_write(dir: &Path, name: &str, data: &[u8], mode: u32) -> io::Result<
     {
         let mut f = fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).mode(mode).open(&tmp)?;
         f.write_all(data)?;
+        crate::can::util::sync_file(&f)?;
     }
     fs::rename(&tmp, dir.join(name))
 }

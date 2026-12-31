@@ -9,6 +9,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use indexmap::IndexMap;
+use serde::de::{DeserializeSeed, Deserializer, Error as DeError, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -233,8 +234,133 @@ pub fn read_minute_file(file: &Path) -> Option<Minute> {
     Minute::from_value(read_json_gz(file)?)
 }
 
+/// One signal of a minute file: read_minute_file(file)'s signals[name], without making numbers of
+/// the thousands of others in it. None when the file or the signal is not there or not readable.
+pub fn read_minute_signal(file: &Path, name: &str) -> Option<Pts> {
+    let text = String::from_utf8(gunzip(&std::fs::read(file).ok()?)?).ok()?;
+    let mut d = serde_json::Deserializer::from_str(&text);
+    let (enc, found) = MinuteOf(name).deserialize(&mut d).ok()?;
+    d.end().ok()?;
+    let one = Value::Object(Map::from_iter([(name.to_string(), found?)]));
+    let columns = enc.as_ref().and_then(|e| e.as_str()) == Some(ENC);
+    let mut got = if columns { from_columns(Some(&one), |x| x.as_f64()) } else { from_points(Some(&one), |x| x.as_f64()) };
+    got.swap_remove(name)
+}
+
+/// A minute file's "enc" and the one signal of its "signals" (a repeated key: the last, as a
+/// serde_json map keeps it).
+struct MinuteOf<'a>(&'a str);
+impl<'de> DeserializeSeed<'de> for MinuteOf<'_> {
+    type Value = (Option<Value>, Option<Value>);
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+impl<'de> Visitor<'de> for MinuteOf<'_> {
+    type Value = (Option<Value>, Option<Value>);
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a minute file")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+        let (mut enc, mut found) = (None, None);
+        while let Some(k) = m.next_key::<String>()? {
+            match k.as_str() {
+                "enc" => enc = Some(m.next_value::<Value>()?),
+                "signals" => found = m.next_value_seed(OneOf(self.0))?,
+                _ => {
+                    m.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok((enc, found))
+    }
+}
+
+/// The value of one key of an object; None for anything that is not an object.
+struct OneOf<'a>(&'a str);
+impl<'de> DeserializeSeed<'de> for OneOf<'_> {
+    type Value = Option<Value>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de> Visitor<'de> for OneOf<'_> {
+    type Value = Option<Value>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("signals")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+        let mut found = None;
+        while let Some(it) = m.next_key_seed(IsKey(self.0))? {
+            if it {
+                found = Some(m.next_value::<Value>()?);
+            } else {
+                m.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(found)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> {
+        while s.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_unit<E: DeError>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_bool<E: DeError>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_i64<E: DeError>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E: DeError>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_f64<E: DeError>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_str<E: DeError>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
+/// Whether a key is this one, without a copy of it.
+struct IsKey<'a>(&'a str);
+impl<'de> DeserializeSeed<'de> for IsKey<'_> {
+    type Value = bool;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+impl Visitor<'_> for IsKey<'_> {
+    type Value = bool;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a key")
+    }
+    fn visit_str<E: DeError>(self, k: &str) -> Result<bool, E> {
+        Ok(k == self.0)
+    }
+}
+
 pub fn read_raw_file(file: &Path) -> Option<RawMinute> {
     RawMinute::from_value(read_json_gz(file)?)
+}
+
+/// read_raw_file, or None when none of its logs is `name`. A raw file's `logs` come after all its
+/// frames, so the unzipped text is searched for the name before any of it is parsed.
+pub fn read_raw_naming(file: &Path, name: &str) -> Option<RawMinute> {
+    let text = gunzip(&std::fs::read(file).ok()?)?;
+    let quoted = serde_json::to_string(name).ok()?;
+    if std::str::from_utf8(&text).is_ok_and(|t| !t.contains(quoted.as_str())) {
+        return None;
+    }
+    RawMinute::from_value(serde_json::from_slice(&text).ok()?)
+}
+
+/// Whether the top of a minute file lists its logs and `name` is not one of them (false when that
+/// cannot be told from it: the whole file is read then).
+pub fn head_without(file: &Path, name: &str) -> bool {
+    read_head(file).is_some_and(|h| h.get("logs").and_then(|l| l.as_object()).is_some_and(|l| !l.contains_key(name)))
 }
 
 const HEAD_END: &str = ",\"signals\":";
@@ -306,29 +432,79 @@ pub fn ids_of_head(head: Option<&Map<String, Value>>) -> Option<IndexMap<String,
     Some(out)
 }
 
-/// Write a file whole or not at all.
-pub fn write_atomic(file: &Path, body: &[u8]) -> std::io::Result<()> {
-    write_whole(file, body, false)
-}
-
-/// write_atomic, its bytes on the disk before it gets its name (a power cut leaves no empty file).
+/// Write a file whole or not at all, its bytes on the disk before it gets its name (a power cut
+/// leaves no empty file).
 pub fn write_synced(file: &Path, body: &[u8]) -> std::io::Result<()> {
-    write_whole(file, body, true)
-}
-
-fn write_whole(file: &Path, body: &[u8], sync: bool) -> std::io::Result<()> {
     let tmp = file.with_file_name(format!("{}.{}.tmp", file.file_name().unwrap().to_string_lossy(), std::process::id()));
     let put = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(body)?;
-        if sync {
-            super::util::sync_file(&f)?;
-        }
-        Ok(())
+        super::util::sync_file(&f)
     };
     let r = put().and_then(|_| std::fs::rename(&tmp, file));
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     r
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::*;
+
+    #[test]
+    fn one_signal_read_alone_is_the_one_of_the_whole_minute() {
+        let dir = std::env::temp_dir().join(format!("can-one-signal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("m.json.gz");
+        let signals: Signals = IndexMap::from([
+            ("a".to_string(), vec![(0.0, 1.5), (50.0, -2.0), (59_950.0, 0.1)]),
+            ("b \"q\"".to_string(), vec![(10.0, 3.0)]),
+            ("none".to_string(), Vec::new()),
+        ]);
+        let logs = serde_json::from_str(r#"{"one.log":{"ids":{"0x118":2}}}"#).unwrap();
+        let made = Minute::encode(&Value::from("2026-11-01_10-00"), Some("ok"), &logs, &signals, &IndexMap::from([("a".to_string(), 1.0)]));
+        let mut found = 0;
+        for text in [
+            made.as_str(),
+            // the older layout, "enc" after the signals, a repeated key, other shapes
+            r#"{"minute":"m","signals":{"a":[[0,1],[5.25,2.5],[7],[8,null],"x"],"b":[]}}"#,
+            r#"{"signals":{"x":[[0],[1]],"a":[[1,2,3],[4,null,6]]},"enc":"c1"}"#,
+            r#"{"enc":"c1","signals":{"a":[[1],[1]],"a":[[2],[3]]}}"#,
+            r#"{"enc":"c1","signals":{"a":[[1],[1]]},"signals":{"b":[[2],[3]]}}"#,
+            r#"{"enc":"c1","signals":{"a":[[1],[1]]},"signals":7}"#,
+            r#"{"enc":"c1","enc":"c2","signals":{"a":[[1,2],[3,4]]}}"#,
+            r#"{"enc":"c1","signals":{"\u0061":[[1],[1]],"b":{"a":1}}}"#,
+            r#"{"enc":"c1","signals":{"a":{"no":"list"}}}"#,
+            r#"{"enc":"c1","signals":{"a":[[1]]}}"#,
+            r#"{"enc":"c1","signals":[1,{"a":2}]}"#,
+            r#"{"enc":"c1","signals":null}"#,
+            r#"{"enc":"c1","signals":"a"}"#,
+            r#"{"enc":"c1","signals":-1.5}"#,
+            r#"{"enc":"c1","signals":true}"#,
+            r#"{"enc":"c1"}"#,
+            r#"["a"]"#,
+            // broken: nothing of it counts, also after the signal
+            r#"{"enc":"c1","signals":{"a":[[1],[1]]}"#,
+            r#"{"enc":"c1","signals":{"a":[[1],[1]],"b":[}}"#,
+            r#"{"enc":"c1","signals":{"a":[[1],[1]]}} more"#,
+            "",
+        ] {
+            std::fs::write(&file, gzip(text)).unwrap();
+            for name in ["a", "b", "b \"q\"", "none", "x", "enc", "signals", ""] {
+                let whole = read_minute_file(&file).and_then(|m| m.signals.get(name).cloned());
+                found += usize::from(whole.is_some());
+                assert_eq!(read_minute_signal(&file, name), whole, "{name} of {text}");
+            }
+        }
+        assert!(found > 5);
+        // cut off, and not there
+        let whole = gzip(&made);
+        std::fs::write(&file, &whole[..whole.len() - 12]).unwrap();
+        assert_eq!(read_minute_signal(&file, "a"), None);
+        assert!(read_minute_file(&file).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read_minute_signal(&file, "a"), None);
+    }
 }

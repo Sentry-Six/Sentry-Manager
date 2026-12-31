@@ -1,6 +1,6 @@
 //! The few MQTT 3.1.1 packets Home Assistant needs, read and written by hand (no MQTT crate):
 //! CONNECT with a last will, CONNACK, PUBLISH (QoS 0 both ways, QoS 1 acknowledged when a broker
-//! sends one), SUBSCRIBE / SUBACK, PINGREQ / PINGRESP and DISCONNECT.
+//! sends one), SUBSCRIBE / SUBACK, UNSUBSCRIBE, PINGREQ / PINGRESP and DISCONNECT.
 
 /// The largest packet this client reads; a broker sending more is cut off.
 pub const MAX_PACKET: usize = 256 * 1024;
@@ -100,6 +100,14 @@ pub fn subscribe(id: u16, filters: &[&str]) -> Vec<u8> {
         b.push(0);
     }
     packet(0x82, b)
+}
+
+pub fn unsubscribe(id: u16, filters: &[&str]) -> Vec<u8> {
+    let mut b = id.to_be_bytes().to_vec();
+    for f in filters {
+        put_str(&mut b, f.as_bytes());
+    }
+    packet(0xA2, b)
 }
 
 pub fn pingreq() -> Vec<u8> {

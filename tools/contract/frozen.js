@@ -45,7 +45,8 @@ const arg = (name, def) => { const i = process.argv.indexOf(`--${name}`); return
 const flag = (name) => process.argv.includes(`--${name}`);
 
 // the owner's accepted differences (PORT_PLAN.md "Known differences"): route, the answer's
-// field, why
+// field, why, and for some the one answer and the one new value that are accepted ({ answer, now })
+const QUIET = 'the server tells the open pages only of what changed (2026-12)';
 const ACCEPTED = [
   ['GET /api/speeds/status', /^body\.readMode$/, 'readMode follows each server\'s own timing'],
   ['POST /api/speeds/index', /^body\.readMode$/, 'readMode follows each server\'s own timing'],
@@ -53,8 +54,26 @@ const ACCEPTED = [
   ['POST /api/nodes/worker/pair', /^body\.pairing\.code$/, 'a new random pairing code each time'],
   // accepted 2026-11-22: the owner asked for maxParallel (PORT_PLAN.md "Known differences")
   ['GET /api/can/logs/ping', /^body\.maxParallel$/, 'maxParallel is new (the CAN Bridge asked for it): Node never answered it'],
-  ['POST /api/snapshots', /^body\.snapshots\.length$/, 'a copy made by hand is kept beside the daily one instead of replacing it']
+  ['POST /api/snapshots', /^body\.snapshots\.length$/, 'a copy made by hand is kept beside the daily one instead of replacing it'],
+  // Node told every page of the vehicles and the notifications at each share check (30 s) and of
+  // the Recycle Bin every minute, changed or not, and each page then loaded everything again. A
+  // quiet minute brings nothing now. So 'notifications' is no longer taken for one that comes by
+  // itself (live.js topicsAfter) and shows where an action brings it, as it always did: marking
+  // notifications read, and the alert of the four clips the conversion could not convert.
+  ['GET /api/events', /^\.length$/, `${QUIET}: nothing comes by itself`, { answer: 'background (62 s)', now: 0 }],
+  ['GET /api/events', /^topics\.length$/, `${QUIET}: 'notifications' comes with this action`, { answer: 'notifications read', now: 1 }],
+  ['GET /api/events', /^topics\.length$/, `${QUIET}: 'notifications' comes with 'jobs'`, { answer: 'conversion', now: 2 }],
+  ['GET /api/vehicles/:id/recordings', /^body\.dayMinutes$/, 'dayMinutes is new (2026-12): the minutes with footage of the one day asked for, each once'],
+  ['GET /api/ui-packs', /^body\.packs\[\d+\]\.bytes$/, 'the size of a built-in interface follows every change of its pages']
 ];
+/** Whether a difference `d` in the answer `label` of `route` is an accepted one. */
+function accepted(route, label, d, { normalized = false } = {}) {
+  // machine() has already reconciled valid built-in asset sizes. Any remaining
+  // size difference is an uploaded pack, a missing field or an invalid value.
+  if (route === 'GET /api/ui-packs' && (normalized || ![d.golden, d.actual].every(validSize))) return false;
+  return ACCEPTED.some(([k, re, , only]) => k === route && re.test(d.path) && (!only || (label === `${k} ${only.answer}` && d.actual === only.now)));
+}
+const validSize = (n) => Number.isSafeInteger(n) && n > 0;
 // Routes added after the Node server: the Node answers cannot hold them, so each is checked here
 // against what it must answer, with the reason it was added (docs/api-contract.md "Routes added
 // since the Node server"). A failed check fails the run as a differing route does.
@@ -62,9 +81,10 @@ const ADDED = [
   ['GET /api/changelog', "What's new (2026-11): the changelog the image carries, read-only, for any signed-in account, and the builds this account has not been shown"],
   ['POST /api/changelog/seen', "What's new (2026-11): records, in the account's record, the newest build whose changes the account has seen"],
   ['GET /api/mqtt', 'Home Assistant (2026-12): the MQTT settings (the password only as passwordSet) and the connection state, admins only'],
-  ['PUT /api/mqtt', 'Home Assistant (2026-12): saves the MQTT settings and connects or disconnects; a password left out is kept, admins only'],
+  ['PUT /api/mqtt', 'Home Assistant (2026-12): saves the MQTT settings and connects or disconnects; a password left out is kept for the same broker, admins only'],
   ['POST /api/vehicles/:id/policy/preview', 'Run now (2026-12): what the cleanup rule as the page shows it would move, nothing saved, admins only'],
-  ['GET /api/vehicles/:id/hours', 'Footage by the hour (2026-12): one entry per clock hour of a day with footage, for any signed-in account']
+  ['GET /api/vehicles/:id/hours', 'Footage by the hour (2026-12): one entry per clock hour of a day with footage, for any signed-in account'],
+  ['POST /api/studio/durations', "The Viewer's clip lengths (2026-12): the seconds of each clip asked for, from its header, or null, for any signed-in account"]
 ];
 
 /** The added routes' checks: { route: [problem...] }, empty lists when they answer as they must. */
@@ -142,6 +162,20 @@ async function checkAdded(server, password) {
     const hours = json(h3)?.hours;
     if (h3.status !== 200 || !hours?.length) fail(H, `${day}: ${h3.status} ${h3.body}`);
     else if (hours.some((h) => h.map.length !== 60 || [...h.map].filter((m) => m === '1').length !== h.minutes || !h.minutes || !h.recordings.length || !h.picture)) fail(H, `${day}: ${JSON.stringify(hours)}`);
+    // the lengths of clips: one entry for each path in the order asked, null for what is not a clip
+    const D = 'POST /api/studio/durations';
+    const durations = '/api/studio/durations';
+    const d0 = await anon.request('POST', durations, { body: { paths: [] } });
+    if (d0.status !== 401) fail(D, `signed out: ${d0.status}, not 401`);
+    const d1 = await c.request('POST', durations, { body: { paths: Array(401).fill('/etc/hostname') } });
+    if (d1.status !== 400) fail(D, `401 paths: ${d1.status}, not 400`);
+    const rid = json(await c.request('GET', `${car}/recordings?date=${day}`))?.recordings?.[0]?.id;
+    const rec = json(await c.request('GET', `${car}/recordings/${rid}`));
+    const front = rec?.files?.map((f) => f.rel.split('/').pop()).find((n) => n.endsWith('-front.mp4'));
+    if (!rec?.folderPath || !front) fail(D, `${day}: no front clip to ask for`);
+    const d2 = await c.request('POST', durations, { body: { paths: ['/etc/hostname', `${rec?.folderPath}/${front}`] } });
+    const lengths = json(d2)?.durations;
+    if (d2.status !== 200 || lengths?.length !== 2 || lengths[0] !== null || !(lengths[1] === null || lengths[1] > 0)) fail(D, `asked: ${d2.status} ${d2.body}`);
   } catch (e) {
     for (const [k] of ADDED) if (!out[k].length) fail(k, `could not be asked: ${e.message}`);
   } finally {
@@ -215,7 +249,7 @@ function machine(v, route, other = flag('other-machine')) {
   if (route === 'GET /api/ui-packs' && Array.isArray(answer?.body?.packs)) {
     answer = structuredClone(answer);
     for (const pack of answer.body.packs) {
-      if (pack?.builtin === true && Number.isSafeInteger(pack.bytes) && pack.bytes > 0) pack.bytes = '<asset-bytes>';
+      if (pack?.builtin === true && validSize(pack.bytes)) pack.bytes = '<asset-bytes>';
     }
   }
   return machineOf(answer, route, other);
@@ -355,7 +389,7 @@ async function main() {
     for (const [route, r] of Object.entries(report.byRoute)) {
       const left = [];
       for (const a of r.answers) {
-        const rest = a.diffs.filter((d) => !ACCEPTED.some(([k, re]) => k === route && re.test(d.path)));
+        const rest = a.diffs.filter((d) => !accepted(route, a.label, d, { normalized: true }));
         if (rest.length) left.push({ ...a, diffs: rest });
         else { r.accepted = (r.accepted || 0) + 1; r.different--; r.same++; }
       }
@@ -421,4 +455,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { ACCEPTED, AREAS, areaOf, unpack, machine };
+module.exports = { ACCEPTED, accepted, AREAS, areaOf, unpack, machine };

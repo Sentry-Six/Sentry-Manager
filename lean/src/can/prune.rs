@@ -14,6 +14,7 @@
 //! Recycle Bin at once.
 //!
 //!   db 'can-keep'         { withFootage, deleteUnlinked, unlinkedDays }
+//!   db 'can-dropping'     [[key, log], ...]: logs being deleted whose data may still be in the index
 //!   db 'can-prune:<vid>'  { gone: [[from, to, at], ...], reached: [[start, at], ...], oldest: [[start, at], ...], last: { at, removed, ... } }
 
 use super::ctx::{Car, CanCtx};
@@ -21,6 +22,7 @@ use super::json::{self, n};
 use super::logs::{CanLogs, Row};
 use super::trust::CanTrust;
 use super::tz;
+use crate::viewer::clip_starts::{self, Lates, Measurements, MAX_LATE};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -32,7 +34,7 @@ pub const MARGIN_MS: f64 = 3_600_000.0;
 pub const BATCH: usize = 500;
 pub const UNLINKED_DAYS: f64 = 7.0;
 const DAY_MS: f64 = 86_400_000.0;
-/// trust.json is written once in so many deletes of a run
+/// trust.json and the index's done.json are written once in so many deletes of a run
 const SAVE_EVERY: usize = 50;
 const FRESH_MS: f64 = 30.0 * 60_000.0;
 const GONE_KEEP_MS: f64 = 7.0 * 86_400_000.0;
@@ -255,12 +257,62 @@ pub fn starts_of(v: &Car, name: &str) -> Option<(f64, Option<f64>)> {
 fn clip_start(v: &Car, rel: &str) -> Option<f64> {
     start_of(v, rel.rsplit('/').next().unwrap_or(rel))
 }
-/// Every start a clip that stays may have: both times of the hour that comes twice when the
-/// clocks go back, so the logs of neither are taken for logs with no footage. (What is asked to
-/// be deleted goes by `clip_start` alone.)
-fn stay_starts(v: &Car, rel: &str) -> std::iter::Flatten<std::array::IntoIter<Option<f64>, 2>> {
-    let (one, other) = starts_of(v, rel.rsplit('/').next().unwrap_or(rel)).map_or((None, None), |(a, b)| (Some(a), b));
-    [one, other].into_iter().flatten()
+
+/// Read the viewer's measured times once per day, without opening any clips. Standalone CAN
+/// contexts without a viewer supply their own offsets and have no index version to check.
+struct Timing<'a> {
+    ctx: &'a dyn CanCtx,
+    car: &'a Car,
+    index: Option<Lates>,
+    offsets: Vec<(String, Option<u32>)>,
+}
+
+enum Seen {
+    Index(Measurements),
+    Offsets(Vec<(String, Option<u32>)>),
+}
+
+impl<'a> Timing<'a> {
+    fn new(ctx: &'a dyn CanCtx, car: &'a Car) -> Self {
+        Self { ctx, car, index: clip_starts::lates(&car.id), offsets: Vec::new() }
+    }
+
+    fn unchanged(&self, seen: &Seen) -> bool {
+        match (&self.index, seen) {
+            (Some(index), Seen::Index(days)) => index.unchanged(days),
+            (None, Seen::Offsets(before)) => {
+                let rels: Vec<_> = before.iter().map(|(r, _)| r.as_str()).collect();
+                self.ctx.lates(&self.car.id, &rels).into_iter().eq(before.iter().map(|(_, l)| *l))
+            }
+            _ => false,
+        }
+    }
+
+    fn seen(&mut self) -> Arc<Seen> {
+        Arc::new(match &self.index {
+            Some(index) => Seen::Index(index.measurements()),
+            None => Seen::Offsets(std::mem::take(&mut self.offsets)),
+        })
+    }
+
+    /// Cover the name AND the earlier start, for both occurrences of a repeated hour. The
+    /// two 62-second spans cover every possible correction while the measurement is missing.
+    /// What is asked to be deleted still goes by clip_start alone.
+    fn stay_starts(&mut self, rel: &str) -> impl Iterator<Item = f64> {
+        let (one, other) = starts_of(self.car, rel.rsplit('/').next().unwrap_or(rel)).map_or((None, None), |(a, b)| (Some(a), b));
+        let late = match &self.index {
+            Some(index) => index.offset(rel),
+            None => {
+                let late = self.ctx.lates(&self.car.id, &[rel]).into_iter().next().flatten();
+                self.offsets.push((rel.to_string(), late));
+                late
+            }
+        };
+        let by = late.unwrap_or_else(|| {
+            if crate::footage::classify(rel).is_some_and(|f| f.typ == "RecentClips" && f.camera.is_some()) { MAX_LATE } else { 0 }
+        });
+        [one, other].into_iter().flatten().flat_map(move |t| std::iter::once(t).chain((by > 0).then_some(t - by as f64 * 1000.0)))
+    }
 }
 fn is_mp4(rel: &str) -> bool {
     rel.to_ascii_lowercase().ends_with(".mp4")
@@ -286,8 +338,10 @@ pub struct CanPrune {
     pub ctx: Arc<dyn CanCtx>,
     pub logs: Arc<CanLogs>,
     pub trust: Arc<CanTrust>,
-    /// the log's data taken out of the index (and the sync told)
+    /// the log's data taken out of the index (and the sync told); `dropped` follows
     pub drop: Box<dyn Fn(&str, &str) + Send + Sync>,
+    /// the index's note of the logs dropped so far written (once for many)
+    pub dropped: Box<dyn Fn() + Send + Sync>,
     pub on_change: Box<dyn Fn(&str) + Send + Sync>,
     /// the car's Sentry USB still holds footage it has not copied (its status file)
     pub usb_waits: Box<dyn Fn(&str) -> bool + Send + Sync>,
@@ -297,20 +351,70 @@ pub struct CanPrune {
     pub soon_ms: f64,
     running: Mutex<HashMap<String, bool>>,
     timers: Mutex<HashMap<String, f64>>,
-    covers: Mutex<HashMap<String, (String, Arc<Vec<f64>>)>>,
     /// the start of each car's oldest clip on the share (see `oldest_kept`), with the scan's
     /// generation and time zone it was worked out for
-    oldest: Mutex<HashMap<String, ((u64, String), Option<f64>)>>,
+    oldest: Mutex<HashMap<String, ((u64, String), Option<f64>, Arc<Seen>)>>,
     /// every clip start each car keeps (see `kept_starts`), with the scan's generation, time
     /// zone, Recycle Bin and protected clips it was worked out for
-    kept: Mutex<HashMap<String, (KeptSig, Arc<Vec<f64>>)>>,
+    kept: Mutex<HashMap<String, (KeptSig, Arc<Vec<f64>>, Arc<Seen>)>>,
+    /// held across every read-modify-write of 'can-dropping'
+    dropping: Mutex<()>,
 }
 
 type KeptSig = (u64, String, Vec<String>, Vec<String>);
 
 impl CanPrune {
     pub fn new(ctx: Arc<dyn CanCtx>, logs: Arc<CanLogs>, trust: Arc<CanTrust>, drop: Box<dyn Fn(&str, &str) + Send + Sync>, on_change: Box<dyn Fn(&str) + Send + Sync>) -> CanPrune {
-        CanPrune { ctx, logs, trust, drop, on_change, usb_waits: Box::new(|_| false), now: Box::new(super::util::now_ms), batch: BATCH, fresh_ms: FRESH_MS, soon_ms: 30_000.0, running: Mutex::new(HashMap::new()), timers: Mutex::new(HashMap::new()), covers: Mutex::new(HashMap::new()), oldest: Mutex::new(HashMap::new()), kept: Mutex::new(HashMap::new()) }
+        CanPrune { ctx, logs, trust, drop, dropped: Box::new(|| {}), on_change, usb_waits: Box::new(|_| false), now: Box::new(super::util::now_ms), batch: BATCH, fresh_ms: FRESH_MS, soon_ms: 30_000.0, running: Mutex::new(HashMap::new()), timers: Mutex::new(HashMap::new()), oldest: Mutex::new(HashMap::new()), kept: Mutex::new(HashMap::new()), dropping: Mutex::new(()) }
+    }
+
+    /// The logs noted in 'can-dropping'.
+    fn dropping_now(&self) -> Result<Vec<(String, String)>, String> {
+        let v = self.ctx.setting("can-dropping")?.unwrap_or(Value::Null);
+        let text = |v: &Value, i: usize| v.get(i).and_then(|x| x.as_str()).map(String::from);
+        Ok(v.as_array().map(|a| a.iter().filter_map(|x| Some((text(x, 0)?, text(x, 1)?))).collect()).unwrap_or_default())
+    }
+    fn note_dropping(&self, change: impl FnOnce(&mut Vec<(String, String)>)) {
+        let _g = self.dropping.lock().unwrap();
+        let kept = self.dropping_now().and_then(|mut list| {
+            change(&mut list);
+            self.ctx.set_setting("can-dropping", Value::Array(list.iter().map(|(k, nm)| json!([k, nm])).collect()))
+        });
+        if let Err(e) = kept {
+            self.ctx.log("warn", &format!("CAN logs: the logs being deleted were not noted: {e}"));
+        }
+    }
+
+    /// These logs' data taken out of the index; their files are deleted already.
+    fn drop_all(&self, logs: &[(String, String)]) {
+        for (i, (key, name)) in logs.iter().enumerate() {
+            (self.drop)(key, name);
+            if (i + 1) % SAVE_EVERY == 0 {
+                (self.dropped)();
+            }
+        }
+        if !logs.is_empty() {
+            (self.dropped)();
+        }
+    }
+
+    /// At start: the index data of logs whose files were deleted just before the server stopped
+    /// (see `with_footage`). A log noted there whose file is still here was not deleted: it stays.
+    pub fn finish_drops(&self) {
+        let noted = match self.dropping_now() {
+            Ok(l) => l,
+            Err(e) => {
+                self.ctx.log("warn", &format!("CAN logs: what a restart left to tidy could not be read: {e}"));
+                return;
+            }
+        };
+        if noted.is_empty() {
+            return;
+        }
+        let gone: Vec<(String, String)> = noted.iter().filter(|(_, name)| self.logs.size_of(name).is_none()).cloned().collect();
+        self.drop_all(&gone);
+        let noted: HashSet<(String, String)> = noted.into_iter().collect();
+        self.note_dropping(|l| l.retain(|x| !noted.contains(x)));
     }
 
     // (a setting that cannot be read is an error here: nothing is deleted, nor written over, on a guess)
@@ -375,7 +479,8 @@ impl CanPrune {
 
     fn footage_of(&self, v: &Car) -> Result<Vec<f64>, String> {
         let mut set: HashSet<i64> = HashSet::new();
-        let mut add = |rel: &str| set.extend(stay_starts(v, rel).map(|t| t as i64));
+        let mut timing = Timing::new(&*self.ctx, v);
+        let mut add = |rel: &str| set.extend(timing.stay_starts(rel).map(|t| t as i64));
         if let Some(s) = self.ctx.scan_of(&v.id) {
             for f in s.files.iter().filter(|f| f.kind == "clip") {
                 add(&f.rel);
@@ -391,20 +496,6 @@ impl CanPrune {
         let mut out: Vec<f64> = set.into_iter().map(|x| x as f64).collect();
         out.sort_by(|a, b| a.partial_cmp(b).unwrap());
         Ok(out)
-    }
-
-    fn starts_of(&self, v: &Car) -> Result<Arc<Vec<f64>>, String> {
-        let s = self.ctx.scan_of(&v.id);
-        let bin = self.ctx.bin_rels(&v.id)?;
-        let sig = format!("{:?}|{}|{}|{}|{}|{}", s.as_ref().and_then(|x| x.scanned_at), s.as_ref().map_or(0, |x| x.files.len()), s.as_ref().map_or(0, |x| x.generation), bin.len(), self.ctx.protected_rels(&v.id)?.len(), v.timezone);
-        if let Some((sg, starts)) = self.covers.lock().unwrap().get(&v.id) {
-            if *sg == sig {
-                return Ok(starts.clone());
-            }
-        }
-        let starts = Arc::new(self.footage_of(v)?);
-        self.covers.lock().unwrap().insert(v.id.clone(), (sig, starts.clone()));
-        Ok(starts)
     }
 
     /// Why this car's footage cannot be trusted right now (None: it can).
@@ -456,18 +547,19 @@ impl CanPrune {
         let Ok(protected) = self.ctx.protected_rels(&v.id) else { return Kept::Unknown };
         let Some(generation) = self.ctx.scan_generation(&v.id) else { return Kept::Unknown };
         let sig = (generation, v.timezone.clone());
-        let cached = self.oldest.lock().unwrap().get(&v.id).filter(|c| c.0 == sig).map(|c| c.1);
+        let mut timing = Timing::new(&*self.ctx, v);
+        let cached = self.oldest.lock().unwrap().get(&v.id).filter(|c| c.0 == sig).map(|c| (c.1, c.2.clone()));
         let share = match cached {
-            Some(o) => o,
-            None => {
+            Some((o, seen)) if timing.unchanged(&seen) => o,
+            _ => {
                 let Some(s) = self.ctx.scan_of(&v.id) else { return Kept::Unknown };
-                let o = s.files.iter().filter(|f| f.kind == "clip").flat_map(|f| stay_starts(v, &f.rel)).fold(None, |o: Option<f64>, t| Some(o.map_or(t, |o| o.min(t))));
+                let o = s.files.iter().filter(|f| f.kind == "clip").flat_map(|f| timing.stay_starts(&f.rel)).reduce(f64::min);
                 // (keyed by the generation of the scan read, not the one asked before it)
-                self.oldest.lock().unwrap().insert(v.id.clone(), ((s.generation, v.timezone.clone()), o));
+                self.oldest.lock().unwrap().insert(v.id.clone(), ((s.generation, v.timezone.clone()), o, timing.seen()));
                 o
             }
         };
-        let own = protected.iter().filter(|r| is_mp4(r)).flat_map(|rel| stay_starts(v, rel)).fold(share, |o, t| Some(o.map_or(t, |o| o.min(t))));
+        let own = protected.iter().filter(|r| is_mp4(r)).flat_map(|rel| timing.stay_starts(rel)).chain(share).reduce(f64::min);
         own.map_or(Kept::Nothing, Kept::Since)
     }
 
@@ -475,40 +567,46 @@ impl CanPrune {
     /// protected, what the rules link logs to (see `plan`). None while its footage cannot be
     /// trusted or read.
     /// Worked out again only when the scan result (its generation), the time zone, the Recycle
-    /// Bin or the protected clips change, so a status call never copies the file list.
+    /// Bin, the protected clips or the measured times change.
     pub fn kept_starts(&self, v: &Car) -> Option<Arc<Vec<f64>>> {
         if self.untrusted(v).is_some() {
             return None;
         }
-        let mut bin: Vec<String> = self.ctx.bin_rels(&v.id).ok()?.into_iter().filter(|r| is_mp4(r)).collect();
-        let mut protected: Vec<String> = self.ctx.protected_rels(&v.id).ok()?.into_iter().filter(|r| is_mp4(r)).collect();
+        self.starts_of(v).ok()
+    }
+
+    fn starts_of(&self, v: &Car) -> Result<Arc<Vec<f64>>, String> {
+        let mut bin: Vec<String> = self.ctx.bin_rels(&v.id)?.into_iter().filter(|r| is_mp4(r)).collect();
+        let mut protected: Vec<String> = self.ctx.protected_rels(&v.id)?.into_iter().filter(|r| is_mp4(r)).collect();
         // (sorted: the protected clips come from a set, in another order each time they are read)
         bin.sort_unstable();
         protected.sort_unstable();
-        let generation = self.ctx.scan_generation(&v.id)?;
+        let generation = self.ctx.scan_generation(&v.id).ok_or("no scan")?;
         let sig: KeptSig = (generation, v.timezone.clone(), bin, protected);
-        if let Some((sg, starts)) = self.kept.lock().unwrap().get(&v.id) {
-            if *sg == sig {
-                return Some(starts.clone());
+        let mut timing = Timing::new(&*self.ctx, v);
+        let cached = self.kept.lock().unwrap().get(&v.id).filter(|c| c.0 == sig).map(|c| (c.1.clone(), c.2.clone()));
+        if let Some((starts, seen)) = cached {
+            if timing.unchanged(&seen) {
+                return Ok(starts);
             }
         }
-        let s = self.ctx.scan_of(&v.id)?;
-        let mut set: HashSet<i64> = s.files.iter().filter(|f| f.kind == "clip").flat_map(|f| stay_starts(v, &f.rel)).map(|t| t as i64).collect();
-        set.extend(sig.2.iter().chain(sig.3.iter()).flat_map(|rel| stay_starts(v, rel)).map(|t| t as i64));
+        let s = self.ctx.scan_of(&v.id).ok_or("no scan")?;
+        let rels = s.files.iter().filter(|f| f.kind == "clip").map(|f| &f.rel).chain(&sig.2).chain(&sig.3);
+        let set: HashSet<i64> = rels.flat_map(|rel| timing.stay_starts(rel)).map(|t| t as i64).collect();
         let mut out: Vec<f64> = set.into_iter().map(|x| x as f64).collect();
         out.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let out = Arc::new(out);
         // (keyed by the generation of the scan read, not the one asked before it)
         let sig = (s.generation, sig.1, sig.2, sig.3);
-        self.kept.lock().unwrap().insert(v.id.clone(), (sig, out.clone()));
-        Some(out)
+        self.kept.lock().unwrap().insert(v.id.clone(), (sig, out.clone(), timing.seen()));
+        Ok(out)
     }
 
     /// pairing(key): name -> 'paired' | 'none' for one key's logs, or None (not mapped, or its car
     /// not scanned yet); an error when what it needs cannot be read (GET /api/can/files answers it).
     pub fn pairing(&self, key: &str) -> Result<Option<HashMap<String, &'static str>>, String> {
         let Some(v) = self.car_of_key(key)? else { return Ok(None) };
-        if !self.ctx.scan_of(&v.id).is_some_and(|s| s.scanned) {
+        if !self.ctx.scan_head(&v.id).is_some_and(|s| s.scanned) {
             return Ok(None);
         }
         let starts = self.starts_of(&v)?;
@@ -555,6 +653,9 @@ impl CanPrune {
             return Ok(if dry_run { json!({ "logs": 0, "kept": 0 }) } else { json!({ "removed": 0, "kept": 0, "pending": 0 }) });
         }
         let mut result = Ok(Value::Null);
+        // the logs to delete, and those of them deleted
+        let mut todo: Vec<(String, String)> = Vec::new();
+        let mut gone: Vec<(String, String)> = Vec::new();
         self.ctx.with_bin_lock(vid, &mut || {
             if let Some(why) = self.untrusted(v) {
                 if !dry_run {
@@ -564,9 +665,10 @@ impl CanPrune {
                 return;
             }
             let mut stay: HashSet<i64> = HashSet::new();
+            let mut timing = Timing::new(&*self.ctx, v);
             if let Some(s) = self.ctx.scan_of(vid) {
                 for f in s.files.iter().filter(|f| f.kind == "clip" && !going.contains(&f.rel)) {
-                    stay.extend(stay_starts(v, &f.rel).map(|t| t as i64));
+                    stay.extend(timing.stay_starts(&f.rel).map(|t| t as i64));
                 }
             }
             let protected = match self.ctx.protected_rels(vid) {
@@ -577,13 +679,11 @@ impl CanPrune {
                 }
             };
             for rel in protected.iter().filter(|r| is_mp4(r)) {
-                stay.extend(stay_starts(v, rel).map(|t| t as i64));
+                stay.extend(timing.stay_starts(rel).map(|t| t as i64));
             }
             let mut stays: Vec<f64> = stay.into_iter().map(|x| x as f64).collect();
             stays.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let (mut removed, mut kept, mut pending, mut logs) = (0, 0, 0, 0);
-            let mut names: Vec<String> = Vec::new();
-            let burying = self.trust.burying();
+            let (mut kept, mut pending, mut logs) = (0, 0, 0);
             for key in &keys {
                 let all = spans(&self.logs.rows_of(key));
                 let elsewhere = Elsewhere::new(&all, &stays, &asked);
@@ -604,28 +704,36 @@ impl CanPrune {
                         pending += 1;
                         continue;
                     }
-                    // (with its tombstone: see CanLogs::delete_log)
-                    if let Err(e) = self.logs.delete_log(&s.row.name, "with-footage") {
-                        if e.status != 404 {
-                            self.ctx.log("warn", &format!("CAN log {}: not deleted: {}", s.row.name, e.message));
-                            continue;
-                        }
-                        // (already gone: not deleted on purpose here, see CanTrust::lost)
-                        self.trust.lost(key, &s.row.name);
-                    }
-                    (self.drop)(key, &s.row.name);
-                    removed += 1;
-                    if removed % SAVE_EVERY == 0 {
-                        burying.save();
-                    }
-                    names.push(s.row.name.clone());
+                    todo.push((key.clone(), s.row.name.clone()));
                 }
             }
-            drop(burying);
             if dry_run {
                 result = Ok(json!({ "logs": logs, "kept": kept }));
                 return;
             }
+            // (noted before the first is deleted: stopped before their data is out of the index
+            // too, the next start finishes it, see `finish_drops`)
+            if !todo.is_empty() {
+                self.note_dropping(|l| l.extend(todo.iter().cloned()));
+            }
+            let burying = self.trust.burying();
+            for (key, name) in &todo {
+                // (with its tombstone: see CanLogs::delete_log)
+                if let Err(e) = self.logs.delete_log(name, "with-footage") {
+                    if e.status != 404 {
+                        self.ctx.log("warn", &format!("CAN log {}: not deleted: {}", name, e.message));
+                        continue;
+                    }
+                    // (already gone: not deleted on purpose here, see CanTrust::lost)
+                    self.trust.lost(key, name);
+                }
+                gone.push((key.clone(), name.clone()));
+                if gone.len() % SAVE_EVERY == 0 {
+                    burying.save();
+                }
+            }
+            drop(burying);
+            let removed = gone.len();
             if removed > 0 {
                 self.ctx.log("info", &format!("CAN logs: removed {} with footage moved to the Recycle Bin (car {})", removed, v.name));
                 self.ctx.audit(
@@ -634,16 +742,25 @@ impl CanPrune {
                         "CAN logs deleted with footage moved to the Recycle Bin (car {}): {}, {}{}{}{}",
                         v.name,
                         removed,
-                        names[0],
-                        if removed > 1 { format!(" to {}", names[names.len() - 1]) } else { String::new() },
+                        gone[0].1,
+                        if removed > 1 { format!(" to {}", gone[removed - 1].1) } else { String::new() },
                         limit.map(|l| format!(", every log through {}", tz::iso(l as i64 - 1))).unwrap_or_default(),
                         if by.is_empty() { String::new() } else { format!(": {}", by) }
                     ),
                 );
-                (self.on_change)(vid);
             }
             result = Ok(json!({ "removed": removed, "kept": kept, "pending": pending }));
         });
+        // (out of the index once the lock is free: for each log it goes through its half hour of
+        // minute files, and a Protect or Restore of this car waited for all of it)
+        self.drop_all(&gone);
+        if !todo.is_empty() {
+            let mine: HashSet<(String, String)> = todo.into_iter().collect();
+            self.note_dropping(|l| l.retain(|x| !mine.contains(x)));
+        }
+        if !gone.is_empty() {
+            (self.on_change)(vid);
+        }
         result
     }
 
@@ -846,6 +963,7 @@ impl CanPrune {
         for (i, t) in take.iter().enumerate() {
             if i > 0 && i % SAVE_EVERY == 0 {
                 burying.save();
+                (self.dropped)();
             }
             if i > 0 && i % 50 == 0 && self.untrusted(&v).is_some() {
                 break;
@@ -869,6 +987,9 @@ impl CanPrune {
             *by_why.entry(t.4).or_default() += 1;
         }
         drop(burying);
+        if removed > 0 {
+            (self.dropped)();
+        }
         let more = p.todo.len() as i64 - removed as i64;
         let at = (self.now)();
         let seen: HashSet<String> = gone.iter().map(|g| format!("{},{},{}", json::num_str(g.0), json::num_str(g.1), json::num_str(g.2))).collect();
@@ -992,6 +1113,7 @@ mod tests {
     use super::super::ctx::{FootFile, Scan};
     use super::*;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     const KEY: &str = "abcdef123456";
     const MIN: f64 = 60_000.0;
@@ -1001,8 +1123,32 @@ mod tests {
         zone: &'static str,
         settings: Mutex<HashMap<String, Value>>,
         clips: Mutex<Vec<String>>,
+        protected: Mutex<Vec<String>>,
+        late: Mutex<Option<u32>>,
+        /// the car's Recycle Bin lock
+        bin: Mutex<()>,
+        generation: AtomicU64,
+        /// copies of the whole scan (its file list)
+        copies: AtomicUsize,
     }
     impl CanCtx for Ctx {
+        fn with_bin_lock(&self, _: &str, f: &mut dyn FnMut()) {
+            let _held = self.bin.lock().unwrap();
+            f()
+        }
+        fn scan_head(&self, _: &str) -> Option<Scan> {
+            Some(Scan { scanned: true, scanned_at: Some(0.0), generation: self.generation.load(Ordering::SeqCst), ..Default::default() })
+        }
+        fn scan_generation(&self, _: &str) -> Option<u64> {
+            Some(self.generation.load(Ordering::SeqCst))
+        }
+        fn protected_rels(&self, _: &str) -> Result<Vec<String>, String> {
+            Ok(self.protected.lock().unwrap().clone())
+        }
+        fn lates(&self, _: &str, rels: &[&str]) -> Vec<Option<u32>> {
+            let late = *self.late.lock().unwrap();
+            rels.iter().map(|r| if r.contains("_13-00-10-") { late } else { Some(0) }).collect()
+        }
         fn data_dir(&self) -> PathBuf {
             self.data.clone()
         }
@@ -1017,8 +1163,9 @@ mod tests {
             vec![Car { id: "car1".into(), name: "Car".into(), timezone: self.zone.into(), root: None, studio_root: None, car: None }]
         }
         fn scan_of(&self, _: &str) -> Option<Scan> {
+            self.copies.fetch_add(1, Ordering::SeqCst);
             let files = self.clips.lock().unwrap().iter().map(|c| FootFile { rel: format!("RecentClips/{c}"), kind: "clip".into(), camera: Some("front".into()) }).collect();
-            Some(Scan { scanned: true, scanned_at: Some(0.0), files, ..Default::default() })
+            Some(Scan { scanned: true, scanned_at: Some(0.0), files, generation: self.generation.load(Ordering::SeqCst), ..Default::default() })
         }
         fn rescan(&self, _: &str) -> Result<(), String> {
             Ok(())
@@ -1041,7 +1188,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&data);
             let dir = data.join("can");
             std::fs::create_dir_all(dir.join(KEY)).unwrap();
-            let ctx = Arc::new(Ctx { data, zone, settings: Mutex::new(HashMap::new()), clips: Mutex::new(Vec::new()) });
+            let ctx = Arc::new(Ctx { data, zone, settings: Mutex::new(HashMap::new()), clips: Mutex::new(Vec::new()), protected: Mutex::default(), late: Mutex::default(), bin: Mutex::new(()), generation: AtomicU64::new(0), copies: AtomicUsize::new(0) });
             ctx.settings.lock().unwrap().insert("can-vehicles".into(), json!({ KEY: "car1" }));
             let logs = CanLogs::new(dir.clone(), Box::new(|| f64::INFINITY), Box::new(super::super::util::now_ms));
             let trust = CanTrust::new(dir.clone(), Box::new(super::super::util::now_ms));
@@ -1087,6 +1234,49 @@ mod tests {
     }
     fn day(d: f64) -> f64 {
         tz::utc_ms(2026, 9, 1, 17, 0, 0) as f64 + d * DAY_MS
+    }
+
+    #[test]
+    fn kept_and_protected_late_clips_keep_the_previous_log_in_both_cleanups() {
+        let t = tz::utc_ms(2026, 9, 1, 13, 0, 0) as f64;
+        for protected in [true, false] {
+            for late in [Some(25), None] {
+                let b = Bench::new(&format!("late-{protected}-{late:?}"), "UTC");
+                *b.ctx.late.lock().unwrap() = late;
+                let log = b.log(t - MIN);
+                let gone = [b.unclip(t - MIN, "UTC")];
+                if protected {
+                    b.ctx.protected.lock().unwrap().push("RecentClips/2026-09-01_13-00-10-back.mp4".into());
+                } else {
+                    b.clip(t + 10_000.0, "UTC");
+                }
+                b.clip(t + 45_000.0, "UTC");
+                let preview = b.prune.preview_with("car1", &gone, None).unwrap();
+                assert_eq!(preview, json!({ "logs": 0, "kept": 1 }), "protected={protected}, late={late:?}");
+                assert_eq!(b.prune.delete_with("car1", &gone, None, "admin", false)["removed"], 0);
+                b.prune.footage_gone("car1", &gone);
+                b.check_at(t + DAY_MS);
+                assert!(b.here(&log));
+                let _ = std::fs::remove_dir_all(&b.ctx.data);
+            }
+        }
+    }
+
+    #[test]
+    fn measured_late_starts_refresh_coverage_without_a_rescan() {
+        let b = Bench::new("late-cache", "UTC");
+        let v = b.ctx.vehicle("car1").unwrap();
+        let t = tz::utc_ms(2026, 9, 1, 13, 0, 0) as f64;
+        let log = b.log(t - MIN);
+        b.clip(t + 10_000.0, "UTC");
+        for (late, early) in [(Some(0), 10_000.0), (Some(25), -15_000.0), (None, -49_000.0)] {
+            *b.ctx.late.lock().unwrap() = late;
+            let starts = b.prune.kept_starts(&v).unwrap();
+            assert!(starts.contains(&(t + 10_000.0)) && starts.contains(&(t + early)), "{late:?}: {starts:?}");
+            assert_eq!(b.prune.oldest_kept(&v), super::super::logs::Kept::Since(t + early));
+            assert_eq!(b.prune.pairing(KEY).unwrap().unwrap()[&log], if early < 0.0 { "paired" } else { "none" });
+        }
+        let _ = std::fs::remove_dir_all(&b.ctx.data);
     }
 
     #[test]
@@ -1198,6 +1388,66 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&b.ctx.data);
         }
+    }
+
+    #[test]
+    fn deleted_logs_leave_the_index_once_the_recycle_bin_lock_is_free() {
+        let mut b = Bench::new("unlocked", "UTC");
+        let names: Vec<String> = (0..60).map(|m| b.log(day(1.0) + m as f64 * MIN)).collect();
+        (0..60).for_each(|m| b.clip(day(1.0) + m as f64 * MIN, "UTC"));
+        *b.clock.lock().unwrap() = day(1.5);
+        let rels: Vec<String> = (0..55).map(|m| b.unclip(day(1.0) + m as f64 * MIN, "UTC")).collect();
+        // (free, noted) at each log taken out of the index, and how often that was written
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let saves = Arc::new(AtomicUsize::new(0));
+        let (ctx, s) = (b.ctx.clone(), seen.clone());
+        b.prune.drop = Box::new(move |_, name| {
+            let noted = ctx.settings.lock().unwrap()["can-dropping"].to_string().contains(name);
+            s.lock().unwrap().push((name.to_string(), ctx.bin.try_lock().is_ok(), noted));
+        });
+        let s = saves.clone();
+        b.prune.dropped = Box::new(move || {
+            s.fetch_add(1, Ordering::SeqCst);
+        });
+        let out = b.prune.delete_with("car1", &rels, None, "admin", false);
+        let gone: Vec<String> = seen.lock().unwrap().iter().map(|x| x.0.clone()).collect();
+        assert_eq!(out["removed"].as_u64(), Some(gone.len() as u64), "{out}");
+        assert!(gone.len() > 50 && gone.iter().all(|n| !b.here(n)));
+        assert_eq!(names.iter().filter(|n| b.here(n)).count(), 60 - gone.len(), "the rest stays");
+        assert!(seen.lock().unwrap().iter().all(|x| x.1 && x.2), "never under the lock, and noted until done");
+        assert_eq!(saves.load(Ordering::SeqCst), 2, "once in 50 and at the end");
+        assert_eq!(b.ctx.settings.lock().unwrap()["can-dropping"], json!([]));
+        let _ = std::fs::remove_dir_all(&b.ctx.data);
+    }
+
+    #[test]
+    fn a_delete_cut_off_by_a_restart_is_finished_at_start() {
+        let mut b = Bench::new("restart", "UTC");
+        let here = b.log(day(1.0));
+        let gone = format!("{KEY}_20260902T180000Z_1.log.xz");
+        b.ctx.settings.lock().unwrap().insert("can-dropping".into(), json!([[KEY, gone], [KEY, here]]));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        b.prune.drop = Box::new(move |key, name| s.lock().unwrap().push((key.to_string(), name.to_string())));
+        b.prune.finish_drops();
+        assert_eq!(*seen.lock().unwrap(), vec![(KEY.to_string(), gone)], "a log still here was not deleted");
+        assert_eq!(b.ctx.settings.lock().unwrap()["can-dropping"], json!([]));
+        let _ = std::fs::remove_dir_all(&b.ctx.data);
+    }
+
+    #[test]
+    fn pairing_copies_the_file_list_once_per_scan() {
+        let b = Bench::new("pairing", "UTC");
+        let name = b.log(day(1.0));
+        for _ in 0..5 {
+            assert_eq!(b.prune.pairing(KEY).unwrap().unwrap()[&name], "none");
+        }
+        assert_eq!(b.ctx.copies.load(Ordering::SeqCst), 1);
+        b.clip(day(1.0), "UTC");
+        b.ctx.generation.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(b.prune.pairing(KEY).unwrap().unwrap()[&name], "paired");
+        assert_eq!(b.ctx.copies.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&b.ctx.data);
     }
 
     #[test]

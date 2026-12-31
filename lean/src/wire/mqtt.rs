@@ -13,6 +13,10 @@ use std::sync::{Arc, Mutex, Weak};
 
 const KEY: &str = "mqtt";
 const PUBLISHED_KEY: &str = "mqtt-published";
+/// the state and attributes topics each broker was given to keep: { "host:port": [topics] }
+const RETAINED_KEY: &str = "mqtt-retained";
+/// Held while that list is read and written
+static RETAINED: Mutex<()> = Mutex::new(());
 /// what the "Automatic conversion" switch turned off: { configs, saved }, until it is on again
 const AUTO_KEY: &str = "mqtt-auto-off";
 /// Held while the switch is used and while its list is checked (an OFF writes the list first)
@@ -627,6 +631,40 @@ impl Source for Wired {
             if let Err(e) = srv.state.db.set(PUBLISHED_KEY, &json!(topics)) {
                 srv.state.log.warn(format!("Home Assistant (MQTT): the list of its entities was not kept: {e}"));
             }
+        }
+    }
+
+    fn retained(&self, broker: &str) -> Option<Vec<String>> {
+        let all = self.srv().ok()?.state.db.get(RETAINED_KEY).ok().flatten()?;
+        serde_json::from_value(all.get(broker)?.clone()).ok()
+    }
+
+    fn cleanup_done(&self, id: &str) {
+        let Ok(srv) = self.srv() else { return };
+        let _held = crate::setting_edit();
+        // A later edit (even another switch-off) must survive this run finishing.
+        let done = srv.state.db.get(KEY).and_then(|current| {
+            if let Some(mut v) = current.filter(|v| v["enabled"] == false && v["cleanupPending"] == id) {
+                v.as_object_mut().unwrap().remove("cleanupPending");
+                srv.state.db.set(KEY, &v)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = done {
+            srv.state.log.warn(format!("Home Assistant (MQTT): finishing the switch-off could not be recorded: {e}"));
+        }
+    }
+
+    fn set_retained(&self, broker: &str, topics: &[String]) {
+        let Ok(srv) = self.srv() else { return };
+        let _held = RETAINED.lock().unwrap_or_else(|e| e.into_inner());
+        let done = srv.state.db.get(RETAINED_KEY).and_then(|all| {
+            let mut all = all.filter(Value::is_object).unwrap_or(json!({}));
+            all[broker] = json!(topics);
+            srv.state.db.set(RETAINED_KEY, &all)
+        });
+        if let Err(e) = done {
+            srv.state.log.warn(format!("Home Assistant (MQTT): the list of what the broker keeps was not kept: {e}"));
         }
     }
 }

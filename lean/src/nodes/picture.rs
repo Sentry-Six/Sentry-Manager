@@ -254,7 +254,11 @@ pub type RunDecode = Arc<dyn Fn(&[String], usize, &Cancel) -> Result<Vec<u8>, St
 /// The real runner: ffmpeg, killed past `limit` bytes, the timeout or a cancel.
 pub fn ffmpeg_runner(ffmpeg: String, timeout: Duration) -> RunDecode {
     Arc::new(move |args: &[String], limit: usize, signal: &Cancel| {
-        let mut child = Command::new(&ffmpeg).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| super::client::errno_name(&e))?;
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // (part of a conversion: below the pages, as its other tools are. This thread waits for it)
+        crate::converter::process::end_with_app(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| super::client::errno_name(&e))?;
         let mut out = child.stdout.take().unwrap();
         let pid = child.id();
         let child = Arc::new(std::sync::Mutex::new(child));

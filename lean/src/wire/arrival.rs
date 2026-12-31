@@ -71,6 +71,9 @@ impl ArrivalCtx for CoreArrival {
     fn idle(&self) -> bool {
         !self.srv().and_then(|s| s.converter().map(|c| c.running())).unwrap_or(false)
     }
+    fn benchmarking(&self) -> bool {
+        self.srv().and_then(|s| s.converter().map(|c| c.runtime.benchmark_running())).unwrap_or(false)
+    }
     fn older_of(&self, vid: &str) -> Result<bool, String> {
         Ok(self.record_setting()?.get(vid).and_then(|r| r.get("older")).cloned() != Some(Value::Bool(false)))
     }

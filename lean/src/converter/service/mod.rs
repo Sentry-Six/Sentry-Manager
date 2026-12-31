@@ -305,6 +305,12 @@ fn backup_cleanup_json(job: &str) -> Option<Value> {
     Some(json!({ "removed": c.removed, "restored": c.restored, "binned": c.binned, "kept": c.kept, "unverified": c.unverified, "keptWhy": why }))
 }
 
+/// What a job's snapshot shows that is kept in memory only (its backupCleanup and its clips'
+/// refusal details): it changes without a new revision of the job.
+pub fn memory_facts(job: &str) -> Value {
+    json!([backup_cleanup_json(job), failure_details_of(job)])
+}
+
 impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.code.as_deref().unwrap_or("ERROR"))
@@ -620,6 +626,8 @@ pub struct Options {
     pub on_spawn: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
     /// convertedIndex.js: clips known to be converted (only the real service has one)
     pub converted_index: Option<Arc<super::converted_index::ConvertedIndex>>,
+    /// clips the footage list already knows as H.264 (only the real service has it)
+    pub known_originals: Option<KnownOriginals>,
     /// how long one MP4 header check may take before the clip takes the normal path
     pub header_check_timeout_ms: u64,
     /// resolveDevice(id): a lane's device from the devices the container has
@@ -670,6 +678,7 @@ impl Options {
             too_hot: None,
             on_spawn: None,
             converted_index: None,
+            known_originals: None,
             header_check_timeout_ms: 20_000,
             resolve_device: None,
             default_device: None,
@@ -1061,8 +1070,8 @@ pub struct Inner {
     pub reads: Arc<(Mutex<usize>, Condvar)>,
     /// clips a node gave back, encoded here at once (NODE_FALLBACK_AT_ONCE, every job)
     pub fallbacks: Arc<(Mutex<usize>, Condvar)>,
-    /// decode tiers found broken per GPU and encoder (encodeDecodeBroken)
-    pub decode_broken: Mutex<std::collections::HashSet<String>>,
+    /// decode tiers that failed while a slower one worked, per GPU and encoder (encodeDecodeBroken)
+    pub decode_broken: lanes::TierFails,
     /// verify decodes that fell back to the CPU, per GPU and encoder
     pub verify_fallbacks: Mutex<HashMap<String, u32>>,
     /// CPU encodes at once on this server, by their memory (every job and automatic conversion)
@@ -1070,6 +1079,12 @@ pub struct Inner {
     /// what the log says of the jobs at rest (automatic conversion says its part there too)
     pub rests: Arc<super::rest_log::RestLog>,
 }
+
+/// Whether a discovered clip is known to be H.264 (not converted) as it is now.
+pub type KnownOriginal = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+/// The lookup for a job's config, made once as its clips are searched for; None: every clip not in
+/// the converted index has its header read.
+pub type KnownOriginals = Arc<dyn Fn(&Value) -> Option<KnownOriginal> + Send + Sync>;
 
 /// createConverterJobService
 #[derive(Clone)]
@@ -1149,7 +1164,7 @@ impl Service {
             owner_seq: AtomicU64::new(1),
             reads: Arc::new((Mutex::new(0), Condvar::new())),
             fallbacks: Arc::new((Mutex::new(0), Condvar::new())),
-            decode_broken: Mutex::new(Default::default()),
+            decode_broken: Default::default(),
             verify_fallbacks: Mutex::new(HashMap::new()),
             cpu_gate: cpu_gate::CpuGate::new(),
             rests: Default::default(),

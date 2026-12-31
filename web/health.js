@@ -3,7 +3,10 @@
 // with a download, and the support bundle. Plain markup with classes
 // (sentry-health-*), colours inherited from the page.
 //
-//   const page = createHealthPage(el, { h24: () => bool });   // page.destroy() when leaving
+//   const page = createHealthPage(el, { h24: () => bool, openDay: (vehicleId, day) => {} });   // page.destroy() when leaving
+//
+// openDay (optional) opens Footage on that day ("2026-12-20") of that vehicle: the day of a
+// clip that will not play is then a button.
 //
 // Times follow the 12/24-hour clock: h24() when the interface gives it, else
 // the one chosen for everyone (Settings > Appearance, /api/settings).
@@ -27,6 +30,10 @@ const CSS = `
 .sentry-health .sh-ok{background:#1b7942}.sentry-health .sh-warn{background:#976019}.sentry-health .sh-bad{background:#c0392b}.sentry-health .sh-skip{background:#6b7280}
 .sentry-health .sh-detail{opacity:.8;overflow-wrap:anywhere}
 .sentry-health .sh-hint{font-size:13px;opacity:.85}
+.sentry-health .sh-sum{margin:0;font-weight:700}
+.sentry-health .sh-day{all:unset;cursor:pointer;text-decoration:underline;text-underline-offset:2px;white-space:nowrap}
+.sentry-health .sh-day:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+@media (pointer:coarse){.sentry-health .sh-day{display:inline-block;padding:8px 0}}
 .sentry-health table{border-collapse:collapse;width:100%}
 .sentry-health td{padding:6px 8px 6px 0;border-top:1px solid rgba(127,127,127,.2);vertical-align:top}
 .sentry-health .sh-log{max-height:340px;overflow:auto;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;border:1px solid rgba(127,127,127,.3);border-radius:7px;padding:6px 8px}
@@ -37,15 +44,25 @@ const CSS = `
 const esc = (t) => String(t ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const H = { 'Content-Type': 'application/json', 'X-Requested-With': 'sentry-six-manager' };
 async function api(url, opts = {}) {
-  const r = await fetch(url, { credentials: 'same-origin', ...opts, headers: { ...H, ...(opts.headers || {}) } });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.error || `That did not work (${r.status}).`);
-  return d;
+  // Bound the read as well as the connection. A stalled share must not
+  // hold up every vehicle. Never time out a requested restore or other write.
+  const controller = !opts.method ? new AbortController() : null;
+  const timer = controller && setTimeout(() => controller.abort(), 15000);
+  try {
+    const r = await fetch(url, { credentials: 'same-origin', signal: controller?.signal, ...opts, headers: { ...H, ...(opts.headers || {}) } });
+    const d = await r.json().catch(() => ({}));
+    if (controller?.signal.aborted) throw new Error('The server took too long to answer.');
+    if (!r.ok) throw new Error(d.error || `That did not work (${r.status}).`);
+    return d;
+  } finally { clearTimeout(timer); }
 }
 const size = (b) => (b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : b >= 1024 ** 2 ? `${(b / 1024 ** 2).toFixed(1)} MB` : `${Math.round((b || 0) / 1024)} KB`);
 const day = (d) => { try { return new Date(`${d}T12:00:00`).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }); } catch { return d; } };
-// a day on this device's calendar (the server reads From and To as local days too)
+// a day on this device's calendar
 const iso = (t) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+
+// the start or end of such a day as an instant: the server may be in another time zone
+const instant = (d, time) => { const t = new Date(`${d}T${time}`); return d && !Number.isNaN(t.getTime()) ? t.toISOString() : ''; };
 
 /** What a vehicle's footage check came to. Only a finished one that read every file says "all fine". */
 export function footageCheckText(r) {
@@ -57,7 +74,27 @@ export function footageCheckText(r) {
   return `${r.checked} of ${r.files} files checked${left}: ${bad ? `${bad} will not play` : left ? 'nothing wrong found so far' : 'all fine'}`;
 }
 
-export function createHealthPage(el, { h24 = null } = {}) {
+const CHIP = { ok: 'OK', warn: 'CHECK', bad: 'FAIL', skip: 'SKIP' };
+/**
+ * The checks as HTML: one line that says whether anything is wrong, what is wrong first (each
+ * with its group, a vehicle's name for one), then every check by group. No checks: '' (never
+ * "everything is working" for checks that did not run).
+ */
+export function checksHtml(checks) {
+  const list = Array.isArray(checks) ? checks : [];
+  if (!list.length) return '';
+  const row = (c, where = '') => `<div class="sh-check">
+      <span class="sh-chip sh-${esc(c.status)}">${CHIP[c.status] || esc(c.status)}</span><b>${esc(`${where}${c.label}`)}</b>
+      ${c.detail ? `<span class="sh-detail">${esc(c.detail)}</span>` : ''}${c.hint ? `<span class="sh-hint">${esc(c.hint)}</span>` : ''}</div>`;
+  const wrong = [...list.filter((c) => c.status === 'bad'), ...list.filter((c) => c.status === 'warn')];
+  const sum = wrong.length ? `${wrong.length} thing${wrong.length === 1 ? ' needs' : 's need'} a look.` : list.some((c) => c.status === 'ok') ? 'Everything is working.' : '';
+  const groups = new Map();
+  for (const c of list) (groups.get(c.group) || groups.set(c.group, []).get(c.group)).push(c);
+  return `${sum ? `<p class="sh-sum" data-sum>${sum}</p>` : ''}${wrong.length ? `<div data-wrong><div class="sh-group">Look at these first</div>${wrong.map((c) => row(c, c.group ? `${c.group}: ` : '')).join('')}</div>` : ''}${
+    [...groups].map(([g, of]) => `<div class="sh-group">${esc(g)}</div>${of.map((c) => row(c)).join('')}`).join('')}`;
+}
+
+export function createHealthPage(el, { h24 = null, openDay = null } = {}) {
   let clock24 = false;
   if (typeof h24 !== 'function') api('/api/settings').then((st) => { clock24 = Boolean(st?.appearance?.clock24); if (alive && lastChecks) drawChecks(lastChecks); if (alive && lastSnaps && $('[data-confirm]')?.hidden) drawSnaps(lastSnaps); }).catch(() => {});
   const stamp = (t) => new Date(t).toLocaleString(undefined, { hour12: !(typeof h24 === 'function' ? h24() : clock24) });
@@ -84,7 +121,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
       <p class="sh-muted" style="margin:0">Turn a kind off and it no longer makes a notification (it is still in the logs). The critical-update bar always shows.</p>
       <div data-rules class="sh-row"></div></section>
     <section aria-labelledby="sh-m" data-admin-only><h2 id="sh-m">Metrics for your own monitoring</h2>
-      <p class="sh-muted" style="margin:0">For Prometheus, Grafana or Home Assistant on your network: free space, footage size, shares up or down, conversions, open alerts. <b>Off unless you turn it on</b>; then <code>/metrics</code> on this same address answers only with the token made here (read-only numbers, no paths or names). No new port is opened.</p>
+      <p class="sh-muted" style="margin:0">For Prometheus, Grafana or Home Assistant on your network: free space, footage size, shares up or down, conversions, open alerts. <b>Off unless you turn it on</b>; then <code>/metrics</code> on this same address answers only with the token made here (read-only numbers and vehicle IDs derived from the original names, without paths). No new port is opened.</p>
       <div data-metrics></div></section>
     <section aria-labelledby="sh-s" data-admin-only><div class="sh-row"><h2 id="sh-s">Database snapshots</h2><button type="button" class="sh-btn" data-snap>Make one now</button></div>
       <p class="sh-muted" style="margin:0">A copy of the accounts, vehicles, settings, policies and starred moments, made every day; the newest 7 are kept in data/snapshots. Restoring one restarts the app and turns the cleanup policies off until you turn them on again; footage is not touched.</p>
@@ -108,18 +145,13 @@ export function createHealthPage(el, { h24 = null } = {}) {
     if (!alive) return;
     lastChecks = res;
     $('[data-when]').textContent = res?.at ? `last run ${stamp(res.at)}` : '';
-    const groups = new Map();
-    for (const c of res?.checks || []) (groups.get(c.group) || groups.set(c.group, []).get(c.group)).push(c);
-    const word = { ok: 'OK', warn: 'CHECK', bad: 'FAIL', skip: 'SKIP' };
-    $('[data-checks]').innerHTML = [...groups].map(([g, list]) => `<div class="sh-group">${esc(g)}</div>${list.map((c) => `<div class="sh-check">
-      <span class="sh-chip sh-${esc(c.status)}">${word[c.status] || esc(c.status)}</span><b>${esc(c.label)}</b>
-      ${c.detail ? `<span class="sh-detail">${esc(c.detail)}</span>` : ''}${c.hint ? `<span class="sh-hint">${esc(c.hint)}</span>` : ''}</div>`).join('')}`).join('') || '<p class="sh-muted">No results yet.</p>';
+    $('[data-checks]').innerHTML = checksHtml(res?.checks) || '<p class="sh-muted">No results yet.</p>';
   }
   async function runChecks(fresh) {
     const b = $('[data-run]');
     b.disabled = true;
     b.textContent = 'Checking…';
-    try { drawChecks(await api(fresh ? '/api/health/run' : '/api/health', fresh ? { method: 'POST' } : {})); } catch (err) { $('[data-checks]').innerHTML = `<p>${esc(err.message)}</p>`; }
+    try { drawChecks(await api(fresh ? '/api/health/run' : '/api/health', fresh ? { method: 'POST' } : {})); } catch (err) { if (alive) $('[data-checks]').innerHTML = `<p>${esc(err.message)}</p>`; }
     b.disabled = false;
     b.textContent = 'Run the checks';
   }
@@ -133,11 +165,20 @@ export function createHealthPage(el, { h24 = null } = {}) {
         <button type="submit" class="sh-btn">Restore and restart</button><button type="button" class="sh-btn" data-cancel>Cancel</button></form>`
       : '<p class="sh-muted">None yet: the first is made a minute after the app starts.</p>';
   }
-  const loadSnaps = () => api('/api/snapshots').then((d) => drawSnaps(d.snapshots)).catch((err) => { $('[data-snaps]').innerHTML = `<p>${esc(err.message)}</p>`; });
+  const loadSnaps = () => api('/api/snapshots').then((d) => drawSnaps(d.snapshots)).catch((err) => { if (alive) $('[data-snaps]').innerHTML = `<p>${esc(err.message)}</p>`; });
+  let snapshotAction = null;
+  function lockSnapshots(action) {
+    snapshotAction = action;
+    for (const button of el.querySelectorAll('[data-snap], [data-restore], [data-confirm] input, [data-confirm] [type=submit]')) {
+      button.disabled = Boolean(action);
+    }
+    const cancel = $('[data-cancel]');
+    if (cancel) cancel.disabled = Boolean(action?.sent);
+  }
 
   function logQuery(download) {
     const f = new FormData($('[data-logform]'));
-    const q = new URLSearchParams({ from: f.get('from') || '', to: f.get('to') || '', q: f.get('q') || '', level: f.get('level') || 'info' });
+    const q = new URLSearchParams({ from: instant(f.get('from'), '00:00:00'), to: instant(f.get('to'), '23:59:59.999'), q: f.get('q') || '', level: f.get('level') || 'info' });
     if (download) q.set('download', '1');
     return `/api/logs/search?${q}`;
   }
@@ -155,19 +196,32 @@ export function createHealthPage(el, { h24 = null } = {}) {
   el.addEventListener('click', async (e) => {
     if (e.target.closest('[data-run]')) { runChecks(true); return; }
     if (e.target.closest('[data-snap]')) {
+      if (!alive || snapshotAction) return;
+      lockSnapshots({ sent: true });
       try { drawSnaps((await api('/api/snapshots', { method: 'POST' })).snapshots); } catch (err) { alert(err.message); }
+      finally { if (alive) lockSnapshots(null); }
       return;
     }
     const r = e.target.closest('[data-restore]');
     if (r) {
+      if (!alive || snapshotAction) return;
       const form = $('[data-confirm]');
+      form.password.value = '';
+      form.password.setCustomValidity('');
       form.hidden = false;
       form.dataset.name = r.dataset.restore;
-      form.querySelector('[data-what]').textContent = `Restore ${r.closest('tr').cells[0].textContent}? Changes since then (accounts, settings, stars) are lost, and passwords are those of that day. Devices signed out since then stay signed out; one that signed in since then signs in again. Cleanup policies are turned off: check them afterwards, then turn them on again.`;
+      form.querySelector('[data-what]').textContent = `Restore ${r.closest('tr').cells[0].textContent}? Changes since then (accounts, settings, stars) are lost, and accounts, their roles and passwords are those of that day. Two-step sign-in, the security rules and bans stay as they are now, and helper servers removed since then stay removed. Devices signed out since then stay signed out; one that signed in since then signs in again. Cleanup policies are turned off: check them afterwards, then turn them on again.`;
       form.querySelector('input').focus();
       return;
     }
-    if (e.target.closest('[data-cancel]')) { $('[data-confirm]').hidden = true; return; }
+    if (e.target.closest('[data-cancel]')) {
+      if (!alive || snapshotAction?.sent) return;
+      lockSnapshots(null);
+      const form = $('[data-confirm]');
+      form.hidden = true;
+      form.password.value = '';
+      return;
+    }
     if (e.target.closest('[data-dl]')) { e.preventDefault(); location.href = logQuery(true); }
   });
   el.addEventListener('submit', async (e) => {
@@ -175,15 +229,26 @@ export function createHealthPage(el, { h24 = null } = {}) {
     if (e.target.matches('[data-logform]')) { searchLogs(); return; }
     if (e.target.matches('[data-confirm]')) {
       const form = e.target;
+      const name = form.dataset.name;
+      if (!alive || snapshotAction || form.hidden || !name || form !== $('[data-confirm]')) return;
+      const action = { sent: false };
+      const password = form.password;
+      lockSnapshots(action);
       try {
-        await api('/api/auth/confirm', { method: 'POST', body: JSON.stringify({ password: form.password.value }) });
-        await api(`/api/snapshots/${encodeURIComponent(form.dataset.name)}/restore`, { method: 'POST' });
+        await api('/api/auth/confirm', { method: 'POST', body: JSON.stringify({ password: password.value }) });
+        if (!alive || snapshotAction !== action) return;
+        if (form !== $('[data-confirm]') || form.hidden) return lockSnapshots(null);
+        action.sent = true;
+        lockSnapshots(action);
+        await api(`/api/snapshots/${encodeURIComponent(name)}/restore`, { method: 'POST' });
         form.innerHTML = '<b>Restoring: the app restarts and this page reloads in about 15 seconds.</b>';
         setTimeout(() => location.reload(), 15000);
       } catch (err) {
-        form.password.setCustomValidity(err.message);
-        form.password.reportValidity();
-        setTimeout(() => form.password.setCustomValidity(''), 3000);
+        if (!alive || snapshotAction !== action) return;
+        lockSnapshots(null);
+        password.setCustomValidity(err.message);
+        password.reportValidity();
+        setTimeout(() => password.setCustomValidity(''), 3000);
       }
     }
   });
@@ -191,6 +256,8 @@ export function createHealthPage(el, { h24 = null } = {}) {
   // ---- footage check, per vehicle
   let vehicles = [];
   const polls = new Map();
+  // the vehicles whose check ran at the last good read: one failed read does not end the polling
+  const checking = new Set();
   async function drawIntegrity() {
     if (!alive) return;
     const rows = await Promise.all(vehicles.map(async (v) => {
@@ -201,10 +268,14 @@ export function createHealthPage(el, { h24 = null } = {}) {
     if (!alive) return;
     $('[data-integrity]').innerHTML = rows.map(({ v, r }) => {
       const busy = r?.running;
+      if (r) checking[busy ? 'add' : 'delete'](v.id);
       const state = !r ? 'Could not be read.' : busy ? `Checking: ${r.done} of ${r.total} files…`
         : r.problems?.length ? `<b>${esc(footageCheckText(r))}</b>` : esc(footageCheckText(r));
-      const list = r?.problems?.length ? `<table>${r.problems.slice(0, 100).map((p) => `<tr><td>${esc(p.day || '')}</td><td>${esc(p.rel.split('/').pop())}</td><td class="sh-muted">${esc(p.problem)}</td></tr>`).join('')}</table>${r.problems.length + (r.more || 0) > 100 ? '<p class="sh-muted">… and more: <a href="/api/support-bundle" download>download a support bundle</a> for the full list (broken-clips.txt).</p>' : ''}` : '';
-      if (busy && !polls.has(v.id)) polls.set(v.id, setTimeout(() => { polls.delete(v.id); drawIntegrity(); }, 2000));
+      // (the other cameras of that minute are files of their own)
+      const next = r?.problems?.length && openDay ? '<p class="sh-muted" style="margin:0">Press a day to open it in Footage. The other cameras of that minute may still play. An administrator can move the recording to the Recycle Bin from there.</p>' : '';
+      const dayCell = (p) => (openDay && /^\d{4}-\d{2}-\d{2}$/.test(p.day || '') ? `<button type="button" class="sh-day" data-open-day="${esc(p.day)}" data-of="${esc(v.id)}" aria-label="Open ${esc(p.day)} in Footage">${esc(p.day)}</button>` : esc(p.day || ''));
+      const list = r?.problems?.length ? `${next}<table>${r.problems.slice(0, 100).map((p) => `<tr><td>${dayCell(p)}</td><td>${esc(p.rel.split('/').pop())}</td><td class="sh-muted">${esc(p.problem)}</td></tr>`).join('')}</table>${r.problems.length + (r.more || 0) > 100 ? '<p class="sh-muted">… and more.<span data-admin-only> <a href="/api/support-bundle" download>Download a support bundle</a> for the full list (broken-clips.txt).</span></p>' : ''}` : '';
+      if (checking.has(v.id) && !polls.has(v.id)) polls.set(v.id, setTimeout(() => { polls.delete(v.id); drawIntegrity(); }, r ? 2000 : 5000));
       return `<div class="sh-group">${esc(v.name)}</div><div class="sh-row"><span>${state}</span><button type="button" class="sh-btn" data-admin-only data-check="${esc(v.id)}"${busy ? ' disabled' : ''}>${r?.checked ? 'Check again' : 'Check now'}</button></div>${list}`;
     }).join('') || '<p class="sh-muted">No vehicles yet.</p>';
   }
@@ -215,7 +286,11 @@ export function createHealthPage(el, { h24 = null } = {}) {
     try { await api(`/api/vehicles/${encodeURIComponent(b.dataset.check)}/integrity`, { method: 'POST' }); } catch (err) { alert(err.message); }
     drawIntegrity();
   });
-  api('/api/vehicles').then((d) => { vehicles = d.vehicles || []; drawIntegrity(); }).catch(() => { $('[data-integrity]').innerHTML = '<p class="sh-muted">Could not load the vehicles.</p>'; });
+  el.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-open-day]');
+    if (b) openDay?.(b.dataset.of, b.dataset.openDay);
+  });
+  api('/api/vehicles').then((d) => { vehicles = d.vehicles || []; drawIntegrity(); }).catch(() => { if (alive) $('[data-integrity]').innerHTML = '<p class="sh-muted">Could not load the vehicles.</p>'; });
 
   // ---- notification rules
   const RULES = { share: 'Footage share offline or read-only', storage: 'Share running out of space', server: 'Server hardware (temperatures, disks, memory)', health: 'Startup check failures', conversion: 'Conversions that fail, or stay paused for a day', update: 'New versions', archive: 'Footage the car recorded that has not reached the share (Sentry USB archive gaps)' };

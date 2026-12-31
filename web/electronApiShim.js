@@ -57,6 +57,13 @@
   const context = () => (contextPromise ||= fetch('/api/studio/context', { credentials: 'same-origin' }).then((r) => r.json()).catch(() => ({})));
   let settingsPromise = null;
   let canSavePromise;
+  const isAdmin = async () => {
+    const r = await fetch('/api/auth/me', { credentials: 'same-origin', cache: 'no-store' });
+    const role = r.ok && (await r.json()).role;
+    if (role !== 'admin' && role !== 'viewer') throw new Error('Could not check your account.');
+    return role === 'admin';
+  };
+  let viewerAway = false;
   // saves per key: the newest save's number, how many are still running, whether the newest
   // failed, and the last value the server is known to have (put back once none is running)
   const saveState = new Map();
@@ -134,7 +141,7 @@
   let subscribed = false;
   let retryMs = 1000;
   // the first hello is the page's own start; every later one is a reconnect
-  let connectedBefore = false;
+  let greeted = false;
   function ensureEvents() {
     if (source) return;
     source = new EventSource(`/api/converter/events?client=${encodeURIComponent(clientId)}`);
@@ -167,12 +174,11 @@
     // starts an automatic job, or a job finished): the current job arrives as
     // a full update, so the page shows it instead of the last one it saw.
     source.addEventListener('hello', async () => {
+      const again = greeted;
+      greeted = true;
       if (!subscribed) return;
       await invoke('subscribeProgress');
-      if (!connectedBefore) {
-        connectedBefore = true;
-        return;
-      }
+      if (!again) return;
       const current = await currentConverterJob();
       const snapshot = current?.ok ? current.value : null;
       if (!snapshot?.id) return;
@@ -256,6 +262,14 @@
     });
   }
 
+  /** The vehicle shown, as the server has it now; null when it cannot be read. */
+  const freshVehicle = () => fetch('/api/vehicles', { credentials: 'same-origin' })
+    .then((r) => (r.ok ? r.json() : null)).then((d) => d?.vehicles?.find((v) => v.id === params.get('vehicle')) || null).catch(() => null);
+  /** Whether a vehicle's footage is still being looked through for the first time (not: a scan that failed, a share that is away). */
+  function firstScan(v) {
+    return Boolean(v) && v.inventory === null && !v.scanError && v.share?.healthy === true;
+  }
+
   // The days that may hold what a link asks for, best first. The Viewer lists
   // a RecentClips clip under its own date and an event under its folder's, so
   // a drive past midnight goes on under the next day, and an event just after
@@ -269,6 +283,16 @@
     after.setUTCDate(after.getUTCDate() + 1);
     const next = after.toISOString().slice(0, 10);
     return [...new Set([clipDay, wantDay, next])].filter((d) => listed.includes(d) && (d !== next || d === wantDay || startsWithEvent(d)));
+  }
+
+  // The day the Viewer opens first when a link names one, so the newest day is
+  // not listed and opened only to be thrown away. Once: a later read of the
+  // folder (after a delete) opens as it does without a link.
+  let linkDayGiven = false;
+  function firstDay(listed, startsWithEvent) {
+    if (linkDayGiven || !listed.length) return null;
+    linkDayGiven = true;
+    return daysToTry(params.get('date'), String(params.get('at') || '').split('~')[0], listed, startsWithEvent)[0] || null;
   }
 
   const notAvailable = (what) => ({ success: false, error: `${what} is not available in the web version.` });
@@ -286,10 +310,10 @@
   // no answer, or the server in trouble (a refusal, such as for a folder that is gone, is an answer)
   const READ_WAITS = [400, 1500];
   const passing = (err) => !err.status || err.status === 429 || err.status >= 500;
-  async function readFolder(dirPath) {
+  async function readFolder(dirPath, only) {
     for (let i = 0; ; i += 1) {
       try {
-        return await post('/api/studio/readDir', { path: dirPath });
+        return await post('/api/studio/readDir', { path: dirPath, day: only?.day, daysOnly: only?.daysOnly });
       } catch (err) {
         // (one that just failed for good: the rest of a day's folders are not each waited for)
         if (!passing(err) || i >= READ_WAITS.length || Date.now() - reads.failedAt < 10000) throw err;
@@ -304,9 +328,12 @@
       window.open(url, '_blank', 'noopener');
       return Promise.resolve();
     },
-    readDir: (dirPath) => {
+    // only: { day } for that day's files, { daysOnly: true } for the folders and
+    // one clip of each day (a flat RecentClips can hold tens of thousands). A
+    // server that does not know them lists everything, so the caller still filters.
+    readDir: (dirPath, only = null) => {
       reads.active++;
-      return readFolder(dirPath).catch((err) => {
+      return readFolder(dirPath, only).catch((err) => {
         reads.error = err;
         if (passing(err)) {
           reads.failed += 1;
@@ -319,6 +346,10 @@
       });
     },
     readsFailed: () => reads.failed,
+    firstDay,
+    // clips' lengths in seconds (null: not known), in the order asked; null when
+    // the server has no such answer
+    clipDurations: (paths) => post('/api/studio/durations', { paths }, { timeoutMs: 30000 }).then((r) => r?.durations || null).catch(() => null),
     readFile: async (filePath) => (await post('/api/studio/readFile', { path: filePath })).text,
     exists: (filePath) => post('/api/studio/exists', { path: filePath }).catch(() => false),
     stat: (filePath) => post('/api/studio/stat', { path: filePath }).catch(() => null),
@@ -326,6 +357,14 @@
     showItemInFolder: (filePath) => {
       toShell({ type: 'showInFolder', path: filePath });
       return Promise.resolve();
+    },
+    // The Viewer stays loaded across tab changes. Check the role again for each delete.
+    get viewerAway() { return viewerAway; },
+    getFootageDeleteAccess: async () => {
+      if (!await isAdmin()) return null;
+      const id = params.get('vehicle');
+      const vehicle = (await vehicleList()).find(v => v.id === id);
+      return { name: vehicle?.name || id || '' };
     },
     // day: only that day's recordings, for a folder that holds several days
     deleteFolder: (folderPath, day = null) => post('/api/studio/trashFolder', { path: folderPath, day: day || undefined }).catch((err) => ({ success: false, error: err.message })),
@@ -403,7 +442,9 @@
       set.add(callback);
       if (set.size === 1) {
         subscribed = true;
-        waitOpen().then(() => invoke('subscribeProgress'));
+        // once for each stream (the server counts them, and one unsubscribe takes back one):
+        // before the first hello, that hello does it
+        if (greeted) invoke('subscribeProgress');
       }
       let active = true;
       return () => {
@@ -458,15 +499,11 @@
 
     // Automatic Viewer preferences (detected language, dismissed badges) may be read locally
     // by either role. Only administrators persist those changes to the shared settings.
-    canSaveSettings: () => (canSavePromise ||= fetch('/api/auth/me', { credentials: 'same-origin' })
-      .then(async (r) => r.ok && (await r.json()).role === 'admin')
-      .catch(() => { canSavePromise = null; return false; })),
+    canSaveSettings: () => (canSavePromise ||= isAdmin().catch(() => { canSavePromise = null; return false; })),
     getSetting: async (key) => {
       // The Encoder tab never loads footage into the viewer behind it.
       if (key === 'defaultFolder') return embed === 'encoder' ? null : startFolder;
-      // The Encoder tab has no visible map: use the street map there so Studio
-      // does not probe Google Satellite and show its fallback notice over the form.
-      if (key === 'mapTileProvider' && embed === 'encoder') return 'openfreemap';
+      if (key === 'mapTileProvider') return 'sentry-six';
       if (key === 'language') return ownLanguage();
       const all = await settings();
       if (Object.prototype.hasOwnProperty.call(all, key)) return all[key];
@@ -548,7 +585,13 @@
   // play / pause button so its state stays right. Playback that starts while
   // away (autoplay after loading, the next clip) is stopped as well.
   if (embed === 'viewer') {
-    let away = false;
+    const ready = () => listeners.get('viewer-ready')?.forEach(fn => fn());
+    window.addEventListener('online', ready);
+    // The shell owns the live connection. Drop its listener when this frame goes away.
+    try {
+      window.parent?.addEventListener('sentry-live-again', ready);
+      window.addEventListener('pagehide', () => window.parent?.removeEventListener('sentry-live-again', ready));
+    } catch { /* A different origin cannot share its connection events. */ }
     const pause = () => {
       const btn = document.getElementById('playBtn');
       const playing = [...document.querySelectorAll('#videoMain, .tile-video')].some((v) => !v.paused && !v.ended);
@@ -557,11 +600,14 @@
     window.addEventListener('message', (e) => {
       if (e.origin !== location.origin || e.source !== window.parent) return;
       if (e.data?.type === 'pause') {
-        away = true;
+        viewerAway = true;
         pause();
-      } else if (e.data?.type === 'shown') away = false;
+      } else if (e.data?.type === 'shown') {
+        viewerAway = false;
+        ready();
+      }
     });
-    document.addEventListener('play', () => { if (away) setTimeout(pause, 0); }, true);
+    document.addEventListener('play', () => { if (viewerAway) setTimeout(pause, 0); }, true);
   }
 
   // The vehicles, for the pickers below (one request per page).
@@ -666,6 +712,7 @@
             if (window.sentryViewer?.lacks?.(m.clip)) openAt({ day: shown, clip: m.clip, second: m.second });
           },
           now: () => window.sentryViewer?.now?.() || null,
+          lateOf: (clip) => window.sentryViewer?.lateOf?.(clip) || 0,
           openAt
         });
         window.addEventListener('timeFormatChanged', () => { if (shown) moments.refresh(); });
@@ -674,6 +721,13 @@
           const day = window.sentryViewer?.firstDay?.() || document.getElementById('dayFilter')?.value;
           if (day && /^\d{4}-\d{2}-\d{2}$/.test(day) && day !== shown) { shown = day; moments.load(vehicleId, day); }
         };
+        // (how late a clip is named is known once its day is loaded; the day opened can be an older
+        // one than was picked first, when that has no camera clips)
+        window.addEventListener('clipsLoaded', () => setTimeout(() => {
+          if (!shown) return;
+          if (window.sentryViewer?.firstDay?.()) follow();
+          moments.refresh();
+        }, 0));
         document.getElementById('dayFilter')?.addEventListener('change', () => setTimeout(follow, 1500));
         const first = setInterval(() => { follow(); if (shown) clearInterval(first); }, 1000);
         setTimeout(() => clearInterval(first), 180000);
@@ -696,8 +750,9 @@
             q.set('at', `${pos.clip}~${pos.second}`);
             location.search = q.toString();
           },
+          // (offerResume: a day opened again: only when it was the last one watched, and not when a moment was asked for)
           clock,
-          offerResume: !params.get('at') && !params.get('date'),
+          offerResume: ['at', 'hour', 'export'].some((k) => params.get(k)) ? false : params.get('date') || true,
           // Studio's floating panels can cover the cameras
           stepsFixed: true
         });
@@ -716,7 +771,12 @@
       if (wantAt[0]) {
         const since = Date.now();
         const seekAt = setInterval(() => {
-          if (window.sentryViewer?.seekTo(wantAt[0], Math.max(0, (Number(wantAt[1]) || 0) - 3)) || Date.now() - since > 180000) clearInterval(seekAt);
+          // (the page opens it itself when the day it loads has the clip: renderer/script.js)
+          if (window.sentryViewer?.momentOpened?.()) clearInterval(seekAt);
+          else if (window.sentryViewer?.seekTo(wantAt[0], Math.max(0, (Number(wantAt[1]) || 0) - 3)) || Date.now() - since > 180000) {
+            window.sentryViewer?.momentOpened?.(true);
+            clearInterval(seekAt);
+          }
           // that day is loaded and does not have the clip: the next one that may
           else if (tries.length > 1 && window.sentryViewer?.lacks?.(wantAt[0], tries[0])) {
             tries.shift();
@@ -737,7 +797,7 @@
       // Studio reads the folders in the background; once that has gone
       // quiet without clips, say why
       const started = Date.now();
-      const timer = setInterval(() => {
+      const timer = setInterval(async () => {
         const overlay = document.getElementById('dropOverlay');
         if (!overlay || overlay.classList.contains('hidden')) return clearInterval(timer);
         if (reads.active || !reads.at || Date.now() - reads.at < 2000) {
@@ -745,6 +805,7 @@
         }
         clearInterval(timer);
         if (reads.error) say(`Can't open the footage: ${reads.error.message}`, true);
+        else if (firstScan(await freshVehicle())) say('Looking through the footage for the first time. This can take a few minutes; then press Try again.', true);
         else say(`No dashcam clips found in ${startFolder}. Footage appears here once the car has recorded some.`, true);
         return undefined;
       }, 500);

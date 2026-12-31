@@ -811,6 +811,9 @@ select.converter-select {
 
 .converter-auto-window > .converter-confirm-row { margin-right: 4px; }
 
+/* which clock those hours are (web/serverClock.js) */
+.converter-server-clock { margin: 0; color: var(--text-secondary); font-size: 12.5px; overflow-wrap: anywhere; }
+
 .converter-auto-window .converter-confirm-row {
     align-items: center;
     min-height: 40px;

@@ -153,7 +153,7 @@ fn server_stats(ctx: &Arc<dyn OpsCtx>, notes: &Arc<notes::Notes>, converting: &A
     let (c, n) = (ctx.clone(), notes.clone());
     o.on_alert = Some(Box::new(move |key, level, message| {
         c.log("stats", if level == "error" { Level::Error } else { Level::Warn }, message);
-        if let Err(e) = n.raise(&store::Note::new("server", if level == "error" { "critical" } else { "warning" }, message).key(format!("server:{key}")).message("Overview > Server shows the live numbers.")) {
+        if let Err(e) = n.raise(&store::Note::new("server", if level == "error" { "critical" } else { "warning" }, message).key(format!("server:{key}")).message("The page with the server's numbers shows them live.")) {
             c.log("stats", Level::Error, &format!("The alert {key} was not kept as a notification: {e}"));
         }
     }));

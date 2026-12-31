@@ -4,6 +4,7 @@
 import { $, $$, api, esc, icon, store, toast, reducedMotion, clockPref } from './core.js';
 import { state, emit, on, loadVehicles, loadNotes, loadJobs, unreadCount, binCount } from './state.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
+import { comingBack } from '/web/footagePlace.js';
 
 
 const ROUTES = {
@@ -85,13 +86,13 @@ export function updateBadges() {
 
 // ---------- the server's bars at the top of the page ----------
 // web/critical.js may show a red critical-update bar (fixed at the top) and an
-// amber startup-check bar (in the page, it scrolls away). The side bar and the
-// phone top bar move down under them (--bars-top) instead of hiding behind them.
+// amber startup-check bar and a bar after an update (in the page, they scroll away). The side bar and
+// the phone top bar move down under them (--bars-top) instead of hiding behind them.
 let barsRaf = 0;
 function fitUnderBars() {
   barsRaf = 0;
   let y = 0;
-  for (const id of ['sentry-critical-update', 'sentry-health-bar']) {
+  for (const id of ['sentry-critical-update', 'sentry-health-bar', 'sentry-app-updated']) {
     const el = document.getElementById(id);
     if (el) y = Math.max(y, el.getBoundingClientRect().bottom);
   }
@@ -141,6 +142,8 @@ async function render() {
   const seq = ++current.seq;
   const { route, params, query } = parseHash();
   const changed = route !== current.route;
+  // (back from the Viewer: Footage goes to the row it was left at, not to its top)
+  const back = comingBack();
   runCleanup();
   current.route = route;
   // navigation highlight (More stands for every page behind it on phones)
@@ -198,7 +201,7 @@ async function render() {
       void view.offsetWidth;
       view.classList.add('enter');
     }
-    window.scrollTo({ top: 0, behavior: 'instant' });
+    if (!back) window.scrollTo({ top: 0, behavior: 'instant' });
     // keyboard and screen-reader users land on the new page
     if (document.activeElement && document.activeElement.closest('#side-nav, #tabbar')) view.focus({ preventScroll: true });
   }
@@ -206,9 +209,27 @@ async function render() {
 window.addEventListener('hashchange', render);
 
 // ---------- live updates ----------
-async function onTopics(topics) {
+// Behind another tab a change is only noted: nobody sees the redraw, and a conversion sends one
+// for every clip. Shown again, the page catches up on all of them in one go. The alerts stay
+// live: the tab's title counts them (updateBadges, on 'notes').
+const missed = new Set();
+async function heard(topics) {
   // every topic for the shared Viewer parts too (web/viewerExtras.js: "Car data in the Viewer")
   window.dispatchEvent(new CustomEvent('sentry:changed', { detail: { topics } }));
+  if (!document.hidden) {
+    await onTopics(topics);
+    return;
+  }
+  for (const t of topics) missed.add(t);
+  if (topics.includes('notifications')) await loadNotes().catch(() => {});
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !missed.size) return;
+  const topics = [...missed];
+  missed.clear(); // (before the redraw: what changes meanwhile is a change of its own)
+  onTopics(topics);
+});
+async function onTopics(topics) {
   const jobs = [];
   if (topics.some((t) => ['vehicles', 'inventory', 'bin'].includes(t))) jobs.push(loadVehicles().catch(() => {}));
   if (topics.includes('notifications')) jobs.push(loadNotes().catch(() => {}));
@@ -226,7 +247,11 @@ function connect() {
     const es = new EventSource('/api/events');
     es.addEventListener('open', () => {
       retry = 1000;
-      if (opened) onTopics(['vehicles', 'inventory', 'notifications', 'bin', 'jobs']);
+      if (opened) {
+        heard(['vehicles', 'inventory', 'notifications', 'bin', 'jobs']);
+        // (web/critical.js: was the server updated meanwhile?)
+        window.dispatchEvent(new Event('sentry-live-again'));
+      }
       opened = true;
     });
     es.addEventListener('changed', async (e) => {
@@ -236,7 +261,7 @@ function connect() {
         location.reload();
         return;
       }
-      await onTopics(topics);
+      await heard(topics);
     });
     es.addEventListener('error', () => {
       if (es.readyState !== EventSource.CLOSED) return;

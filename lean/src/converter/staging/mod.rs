@@ -84,6 +84,8 @@ pub fn message_of(code: &str) -> &'static str {
 pub struct Saved {
     pub final_path: String,
     pub output_bytes: u64,
+    /// Taken from the open file verified at its final name during an in-place swap.
+    pub replacement: Option<crate::scanner::ClipIdentity>,
     pub phase: Option<ReplacementPhase>,
     pub owned_paths: Paths,
     pub owned_artifacts: Artifacts,

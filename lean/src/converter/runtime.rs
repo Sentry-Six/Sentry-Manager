@@ -42,6 +42,9 @@ pub struct RuntimeOptions {
     pub hold_discovered: Option<Arc<dyn Fn(&Value, &Value) -> bool + Send + Sync>>,
     /// see service::Options::swap_gate
     pub swap_gate: Option<Arc<dyn Fn(&Value, &mut dyn FnMut()) + Send + Sync>>,
+    /// clips the footage list already knows as H.264, whose headers are not read again when an
+    /// in-place conversion searches for its clips (service::Options::known_originals)
+    pub known_originals: Option<super::service::KnownOriginals>,
     /// energy per benchmark level (the stats engine's RAPL reading)
     pub power_meter: Option<Arc<dyn super::benchmark::PowerMeter>>,
     /// the cheapest electricity rate is in force now (automatic conversion's off-peak window)
@@ -70,7 +73,7 @@ pub struct RuntimeOptions {
 
 impl RuntimeOptions {
     pub fn new(data_path: PathBuf, temp_path: PathBuf, ffmpeg: &str, ffprobe: &str) -> RuntimeOptions {
-        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, swap_gate: None, too_hot: None, power_meter: None, is_cheap_now: None, auto_timer: true, nodes: None, originals_bin: None, read_only: None, moved_folders: None, replacement_free_space: None, node_benchmark: None, on_paused: None }
+        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, swap_gate: None, known_originals: None, too_hot: None, power_meter: None, is_cheap_now: None, auto_timer: true, nodes: None, originals_bin: None, read_only: None, moved_folders: None, replacement_free_space: None, node_benchmark: None, on_paused: None }
     }
 }
 
@@ -188,6 +191,7 @@ impl Converter {
         converted_index.load();
         let mut so = Options::new(store.clone(), staging.clone(), tools);
         so.converted_index = Some(converted_index.clone());
+        so.known_originals = o.known_originals.clone();
         so.originals_bin = o.originals_bin.clone();
         let d2 = devices.clone();
         so.resolve_device = Some(Arc::new(move |id: &str| d2.resolve_device(id)));
@@ -256,6 +260,7 @@ impl Converter {
         *devices.encoding_now.lock().unwrap() = Some(Arc::new(move || b2.active() || s2.preview_active() || !s2.active_encodes().is_empty()));
         // automatic conversion (its own jobs are not in the way: one per vehicle)
         let mut ao = super::auto_convert::AutoOptions::new(Arc::new(service.clone()), super::auto_convert::real_scanner(), o.data_path.join("converter-auto"));
+        ao.light_checks = true;
         let (b3, node_benchmark) = (bench.clone(), o.node_benchmark.clone());
         let benchmarking: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || b3.active() || node_benchmark.as_ref().is_some_and(|f| f()));
         ao.benchmarking = benchmarking.clone();
@@ -612,9 +617,75 @@ pub struct BenchRequest {
     pub source_root: Option<String>,
 }
 
+/// The name of a found clip's file
+fn base(v: &Value) -> String {
+    Path::new(v["sourcePath"].as_str().unwrap_or("")).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+/// The first 24 H.264 clips of `found`, one per file name, by their headers (`read`), 16 read at
+/// once and at most BENCHMARK_HEADER_CHECKS. One `converted` knows is neither read nor counted: in
+/// a mostly converted archive the newest thousands are. None: cancelled.
+fn first_originals(found: &[Value], converted: &dyn Fn(&Value) -> bool, read: &(dyn Fn(&Value) -> Option<&'static str> + Sync), cancel: &AtomicBool) -> Option<Vec<Value>> {
+    let mut originals: Vec<Value> = vec![];
+    let mut seen = std::collections::HashSet::new();
+    let mut checked = 0;
+    let mut left = found.iter().filter(|item| !converted(item));
+    while originals.len() < 24 && checked < BENCHMARK_HEADER_CHECKS {
+        if cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        let batch: Vec<&Value> = left.by_ref().take(16).collect();
+        if batch.is_empty() {
+            break;
+        }
+        checked += batch.len();
+        let codecs: Vec<Option<&'static str>> = std::thread::scope(|s| {
+            let hs: Vec<_> = batch.iter().map(|item| { let item: &Value = item; s.spawn(move || read(item)) }).collect();
+            hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        for (item, codec) in batch.into_iter().zip(codecs) {
+            if codec == Some("h264") && seen.insert(base(item)) {
+                originals.push(item.clone());
+            }
+        }
+    }
+    Some(originals)
+}
+
+#[cfg(test)]
+mod benchmark_clip_tests {
+    use super::*;
+
+    #[test]
+    fn clips_known_as_converted_are_passed_over_without_reading_them() {
+        let clip = |n: usize| json!({ "sourcePath": format!("/car/{n}.mp4") });
+        // more converted clips than headers are read, the originals after them
+        let found: Vec<Value> = (0..BENCHMARK_HEADER_CHECKS + 103).map(clip).collect();
+        let n_of = |v: &Value| base(v).trim_end_matches(".mp4").parse::<usize>().unwrap();
+        let reads = Mutex::new(Vec::new());
+        let read = |v: &Value| -> Option<&'static str> {
+            reads.lock().unwrap().push(n_of(v));
+            Some(if n_of(v) >= BENCHMARK_HEADER_CHECKS + 100 { "h264" } else { "h265" })
+        };
+        let go = AtomicBool::new(false);
+        let got = first_originals(&found, &|v| n_of(v) < BENCHMARK_HEADER_CHECKS + 90, &read, &go).unwrap();
+        assert_eq!(got.iter().map(&n_of).collect::<Vec<_>>(), (0..3).map(|i| BENCHMARK_HEADER_CHECKS + 100 + i).collect::<Vec<_>>());
+        let mut read_now = std::mem::take(&mut *reads.lock().unwrap());
+        read_now.sort();
+        assert_eq!(read_now, (BENCHMARK_HEADER_CHECKS + 90..BENCHMARK_HEADER_CHECKS + 103).collect::<Vec<_>>(), "only those not known are read");
+        // nothing known: the same clips as before, and the limit holds
+        assert!(first_originals(&found, &|_| false, &read, &go).unwrap().is_empty());
+        assert_eq!(reads.lock().unwrap().len(), BENCHMARK_HEADER_CHECKS);
+        assert_eq!(first_originals(&found[..3], &|_| false, &|_: &Value| Some("h264"), &go).unwrap().len(), 3);
+        go.store(true, Ordering::SeqCst);
+        assert!(first_originals(&found, &|_| false, &read, &go).is_none());
+    }
+}
+
 impl Converter {
     /// findBenchmarkClips(sourceRoot): originals left anywhere in a mostly
     /// converted archive, newest first by name, the largest inspected; at most 8
+    /// Clips the converted index knows as H.265 or AV1 already are passed over without opening them.
     pub fn find_benchmark_clips(&self, source_root: Option<&str>, cancel: &Arc<AtomicBool>) -> Vec<(PathBuf, String)> {
         let Some(root) = source_root.filter(|r| !r.is_empty()) else { return vec![] };
         let mut found: Vec<Value> = vec![];
@@ -627,39 +698,13 @@ impl Converter {
         if r.is_err() {
             return vec![];
         }
-        let base = |v: &Value| Path::new(v["sourcePath"].as_str().unwrap_or("")).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         // (localeCompare, newest first; Tesla names hold only [a-z0-9_-])
         found.sort_by(|a, b| super::jobstore::locale_cmp(&base(b), &base(a)));
-        let mut originals: Vec<Value> = vec![];
-        let mut seen = std::collections::HashSet::new();
-        let mut checked = 0;
-        let mut at = 0;
-        while at < found.len() && originals.len() < 24 && checked < BENCHMARK_HEADER_CHECKS {
-            if cancel.load(Ordering::SeqCst) {
-                return vec![];
-            }
-            let batch = &found[at..(at + 16).min(found.len())];
-            checked += batch.len();
-            let codecs: Vec<Option<&'static str>> = std::thread::scope(|s| {
-                let hs: Vec<_> = batch
-                    .iter()
-                    .map(|item| {
-                        s.spawn(move || {
-                            let o = super::mp4_header::ReadOptions { size: item["sourceBytes"].as_u64(), cancel: Some(cancel), ..Default::default() };
-                            super::mp4_header::read_mp4_video_codec(Path::new(item["sourcePath"].as_str().unwrap_or("")), &o).ok().flatten()
-                        })
-                    })
-                    .collect();
-                hs.into_iter().map(|h| h.join().ok().flatten()).collect()
-            });
-            for (i, item) in batch.iter().enumerate() {
-                let n = base(item);
-                if codecs[i] == Some("h264") && seen.insert(n) {
-                    originals.push(item.clone());
-                }
-            }
-            at += 16;
-        }
+        let read = |item: &Value| {
+            let o = super::mp4_header::ReadOptions { size: item["sourceBytes"].as_u64(), cancel: Some(cancel), ..Default::default() };
+            super::mp4_header::read_mp4_video_codec(Path::new(item["sourcePath"].as_str().unwrap_or("")), &o).ok().flatten()
+        };
+        let Some(mut originals) = first_originals(&found, &|item| self.converted_index.has(item).is_some(), &read, cancel) else { return vec![] };
         originals.sort_by(|a, b| b["sourceBytes"].as_f64().unwrap_or(0.0).partial_cmp(&a["sourceBytes"].as_f64().unwrap_or(0.0)).unwrap());
         let mut clips = vec![];
         for item in originals.iter().take(64) {
@@ -696,6 +741,7 @@ impl Converter {
         so.staging = staging;
         // (the benchmark converts temporary copies: never in the index)
         so.converted_index = None;
+        so.known_originals = None;
         so.skip_discovered = None;
         if let Some(d) = device.cloned() {
             // the GPU under test and no other

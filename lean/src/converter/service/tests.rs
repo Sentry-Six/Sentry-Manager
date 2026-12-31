@@ -270,7 +270,22 @@ fn conversions_as_node_runs_them() {
         let c = open(&rust_base, ffmpeg.to_str().unwrap(), "ffprobe", None);
         let events: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let e2 = events.clone();
-        c.service.subscribe(Arc::new(move |e: &super::Event| e2.lock().unwrap().push(e["type"].as_str().unwrap_or("").to_string())));
+        let told: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let t2 = told.clone();
+        c.service.subscribe(Arc::new(move |e: &super::Event| {
+            e2.lock().unwrap().push(e["type"].as_str().unwrap_or("").to_string());
+            if e["type"] == "item_timing" {
+                t2.lock().unwrap().push((**e).clone());
+            }
+        }));
+        // each original's size and time, by its name
+        let originals: Vec<(String, u64, f64)> = names
+            .iter()
+            .map(|n| {
+                let m = fs::metadata(rust_base.join("footage").join(EVENT).join(n)).unwrap();
+                (n.clone(), m.len(), super::super::jobstore::mtime_ms(&m))
+            })
+            .collect();
         c.start().unwrap();
         // (libx265 on both sides: a hardware encoder's output differs from run to run)
         let mut cfg = config(&rust_base, mode, network, 1);
@@ -279,6 +294,22 @@ fn conversions_as_node_runs_them() {
         let job = c.service.when_idle(&id).unwrap();
         c.shutdown();
         assert_recovered(&rust_base, &job, mode, &names, &before);
+        // each clip is told with its original's size and time when it took its place, never else
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told.len(), names.len(), "{mode} {network}");
+        for t in &told {
+            if mode != "replace" {
+                assert!(t.get("replaced").is_none(), "{t}");
+                continue;
+            }
+            let (_, size, at) = originals.iter().find(|(n, ..)| t["outputPath"].as_str().unwrap().ends_with(n.as_str())).unwrap();
+            assert_eq!(t["sourceBytes"], json!(size), "{t}");
+            assert!((t["replaced"]["mtimeMs"].as_f64().unwrap() - at).abs() < 0.01, "{t}");
+            let output: crate::scanner::ClipIdentity = serde_json::from_value(t["replaced"]["output"].clone()).unwrap();
+            assert!(output.at(Path::new(t["outputPath"].as_str().unwrap())).is_some(), "{t}");
+            // (12 frames a second throughout: each stays where it was)
+            assert_eq!(t["replaced"]["sameSeconds"], true, "{t}");
+        }
         let key = |list: Vec<String>| list.into_iter().filter(|t| t != "snapshot" && t != "progress").collect::<Vec<_>>();
         let theirs = crate::reference::answer("converter-jobs", &[], &json!({ "mode": mode, "network": network }));
         assert_eq!(shape(&job), theirs["shape"], "{mode} {network}");
@@ -1064,6 +1095,80 @@ fn automatic_verification_keeps_the_stricter_choice_for_this_root_and_group() {
 
 fn crash_and_recover(point: &str, mode: &str, network: &str, concurrency: usize) {
     crash_and_recover_on(point, mode, network, concurrency, false)
+}
+
+#[test]
+fn recording_protection_on_restart_keeps_or_restores_the_original() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if !available() { return; }
+    for (point, no_links) in [
+        ("slot-entered", false), ("backup-renamed", false), ("backup-recorded", false), ("backup-recorded", true),
+        ("after-final", false), ("final-recorded", false), ("quarantined", false), ("rolled-back", false),
+    ] {
+        let base = make_base("protect-restart", 2);
+        let first = output_of(&base, "replace", &clip_name(0));
+        let before = sha(&first);
+        let died = crash(&base, point, "replace", "direct", 1, no_links);
+        assert_eq!(died.status.signal(), Some(libc::SIGKILL), "{point}: {}", String::from_utf8_lossy(&died.stderr));
+        let mut options = RuntimeOptions::new(base.join("data"), base.join("temp"), "ffmpeg", "ffprobe");
+        options.auto_timer = false;
+        let path = json!(first);
+        if point == "backup-renamed" {
+            // The first gate admits the backup link. The owner protects the
+            // recording before the second gate can swap in the candidate.
+            let protected = Arc::new(AtomicBool::new(false));
+            let check = protected.clone();
+            let first_path = path.clone();
+            options.hold_discovered = Some(Arc::new(move |_, d| d["sourcePath"] == first_path && check.load(Ordering::SeqCst)));
+            options.swap_gate = Some(Arc::new(move |d, swap| {
+                swap();
+                if d["sourcePath"] == path { protected.store(true, Ordering::SeqCst); }
+            }));
+        } else if point == "final-recorded" {
+            // An unreadable owner at the last check prevents the gate from opening.
+            options.swap_gate = Some(Arc::new(move |d, swap| { if d["sourcePath"] != path { swap(); } }));
+        } else {
+            options.hold_discovered = Some(Arc::new(move |_, d| d["sourcePath"] == path));
+        }
+        let c = Converter::open(options).unwrap();
+        let id = c.store.list().unwrap()[0].id().to_string();
+        c.start().unwrap();
+        let job = recovered_job(&c, &id);
+        c.shutdown();
+        assert_eq!(job["state"], "completed", "{point}: {job}");
+        let held = &job["items"][0];
+        assert_eq!((&held["state"], &held["resultCode"], &held["failure"]), (&json!("skipped"), &json!("held"), &Value::Null), "{point}: {held}");
+        assert_eq!(sha(&first), before, "{point}");
+        assert_eq!(job["items"][1]["resultCode"], "converted", "{point}: {job}");
+        assert_eq!(codec_of(&output_of(&base, "replace", &clip_name(1))), "hevc");
+        assert_eq!(leftovers(&base), Vec::<String>::new(), "{point}");
+        remove_base(&base);
+    }
+}
+
+#[test]
+fn recording_protection_does_not_remove_the_only_verified_copy_after_unlink() {
+    use std::os::unix::process::ExitStatusExt;
+    if !available() { return; }
+    let base = make_base("protect-after-unlink", 1);
+    let path = output_of(&base, "replace", &clip_name(0));
+    let died = crash(&base, "before-result", "replace", "direct", 1, false);
+    assert_eq!(died.status.signal(), Some(libc::SIGKILL));
+    let saved = sha(&path);
+    assert_eq!(codec_of(&path), "hevc");
+    let mut options = RuntimeOptions::new(base.join("data"), base.join("temp"), "ffmpeg", "ffprobe");
+    options.auto_timer = false;
+    options.hold_discovered = Some(Arc::new(|_, _| true));
+    let c = Converter::open(options).unwrap();
+    let id = c.store.list().unwrap()[0].id().to_string();
+    c.start().unwrap();
+    let job = recovered_job(&c, &id);
+    c.shutdown();
+    assert_eq!(sha(&path), saved);
+    assert_eq!(job["items"][0]["resultCode"], "converted", "{job}");
+    assert!(leftovers(&base).is_empty());
+    remove_base(&base);
 }
 
 fn crash_and_recover_on(point: &str, mode: &str, network: &str, concurrency: usize, no_links: bool) {

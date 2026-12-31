@@ -12,7 +12,7 @@
 //!   <DATA>/can-index/done.json, packed.json, checked.json
 
 use super::dbc::{self, decode_frame, Dbc, Message, DEFAULT_PROFILE};
-use super::format::{self, write_atomic, write_synced, Minute, Raw, RawMinute, Signals};
+use super::format::{self, write_synced, Minute, Raw, RawMinute, Signals};
 use super::json::{self, n};
 use super::logs::parse_name;
 use super::models::{decode_vin, Vin, VinCollector};
@@ -328,6 +328,11 @@ pub struct CanIndex {
     /// the index files were looked over since the start (`look_over`)
     looked: AtomicBool,
     unwritten: Mutex<Option<Unwritten>>,
+    /// per car key, what the live values were last worked out from (see now.rs)
+    pub(super) now_kept: Mutex<HashMap<String, super::now::NowKept>>,
+    /// minute files asked for (the tests count them)
+    #[cfg(test)]
+    pub(super) reads: AtomicU64,
 }
 
 impl CanIndex {
@@ -358,6 +363,9 @@ impl CanIndex {
             again: AtomicBool::new(false),
             looked: AtomicBool::new(false),
             unwritten: Mutex::new(None),
+            now_kept: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            reads: AtomicU64::new(0),
         }
     }
 
@@ -395,7 +403,7 @@ impl CanIndex {
         }
         let c = json!({ "vin": found.vin, "model": found.model, "year": found.year, "plant": found.plant, "via": found.via, "seenAt": n((self.now)()) });
         let _ = std::fs::create_dir_all(self.dir.join(key));
-        if write_atomic(&self.dir.join(key).join("car.json"), json::stringify(&c).as_bytes()).is_err() {
+        if write_synced(&self.dir.join(key).join("car.json"), json::stringify(&c).as_bytes()).is_err() {
             return false;
         }
         self.cars.lock().unwrap().insert(key.to_string(), Some(c));
@@ -415,7 +423,7 @@ impl CanIndex {
     fn save_done(&self) -> bool {
         let text = self.with_done(|d| json::stringify(&Value::Object(d.clone())));
         let _ = std::fs::create_dir_all(&self.dir);
-        write_atomic(&self.dir.join("done.json"), text.as_bytes()).is_ok()
+        write_synced(&self.dir.join("done.json"), text.as_bytes()).is_ok()
     }
 
     /// Once per start: the minute files a power cut left empty are dropped and the logs of their
@@ -529,7 +537,7 @@ impl CanIndex {
             (self.log)("info", &format!("CAN index: {} log(s) marked as read without all of their minutes are decoded again", count));
         }
         if count == 0 || self.save_done() {
-            let _ = write_atomic(&self.dir.join("checked.json"), json::stringify(&json!({ "v": n(CHECKED_V) })).as_bytes());
+            let _ = write_synced(&self.dir.join("checked.json"), json::stringify(&json!({ "v": n(CHECKED_V) })).as_bytes());
         }
         count > 0 || !by_key.is_empty()
     }
@@ -553,6 +561,8 @@ impl CanIndex {
 
     /// A minute's signals, from a small cache (`cache`: the Viewer's reads) or read now.
     pub fn read_minute(&self, key: &str, minute: &str, cache: bool) -> Arc<Option<Minute>> {
+        #[cfg(test)]
+        self.reads.fetch_add(1, Ordering::SeqCst);
         if !cache {
             return Arc::new(format::read_minute_file(&self.minute_file(key, minute)));
         }
@@ -958,12 +968,23 @@ impl CanIndex {
     // ---- reading back
     /// clipData: the signals of these cars between two times (the value before `from` too), and the worst trust.
     pub fn clip_data(&self, keys: &[String], from: f64, to: f64, names: Option<&HashSet<String>>, step: f64, drop_repeats: bool, changing: Option<&mut Vec<String>>) -> (IndexMap<String, Vec<(f64, f64)>>, Option<String>) {
+        self.clip_read(keys, from, to, names, step, drop_repeats, changing, true)
+    }
+
+    /// series, its minutes read past the cache: the Viewer's stay in it (for the live values, which
+    /// go through more minutes than it holds).
+    pub fn series_past_cache(&self, keys: &[String], from: f64, to: f64, names: Option<&HashSet<String>>) -> IndexMap<String, Vec<(f64, f64)>> {
+        self.clip_read(keys, from, to, names, 0.0, false, None, false).0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn clip_read(&self, keys: &[String], from: f64, to: f64, names: Option<&HashSet<String>>, step: f64, drop_repeats: bool, changing: Option<&mut Vec<String>>, cache: bool) -> (IndexMap<String, Vec<(f64, f64)>>, Option<String>) {
         let mut out: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
         let mut trust: Option<String> = None;
         for key in keys {
             let mut t = (from / 60000.0).floor() * 60000.0 - 60000.0;
             while t <= to {
-                let data = self.read_minute(key, &minute_key(t), true);
+                let data = self.read_minute(key, &minute_key(t), cache);
                 if let Some(d) = data.as_ref() {
                     if t + 60000.0 > from {
                         trust = worse_trust(trust, Some(d.trust.clone().unwrap_or_else(|| "unsigned".into())));
@@ -1127,13 +1148,23 @@ impl CanIndex {
         all
     }
 
-    pub fn forget(&self, key: &str, name: &str) {
-        self.with_done(|d| d.shift_remove(&format!("{}/{}", key, name)));
+    /// removeLog: one log's data taken out of the index.
+    pub fn remove_log(&self, key: &str, name: &str) -> usize {
+        let count = self.remove_log_unsaved(key, name);
+        self.save_removed();
+        count
+    }
+
+    /// done.json written, after `remove_log_unsaved`.
+    pub fn save_removed(&self) {
         self.save_done();
     }
 
-    /// removeLog: one log's data taken out of the index.
-    pub fn remove_log(&self, key: &str, name: &str) -> usize {
+    /// remove_log for one of many logs whose files are deleted: done.json is only written by
+    /// `save_removed`. Cut off before that, the marks left are those of logs that are gone; one
+    /// sent again has another time in its stamp, so it is decoded. (Never for a log whose file
+    /// stays: its mark would stand without its data.)
+    pub fn remove_log_unsaved(&self, key: &str, name: &str) -> usize {
         let Some(nm) = parse_name(name) else { return 0 };
         let mut count = 0;
         let mut t = nm.started_at - LOG_BEFORE_MS;
@@ -1145,19 +1176,20 @@ impl CanIndex {
             }
             t += 60_000;
         }
-        self.forget(key, name);
+        self.with_done(|d| d.shift_remove(&format!("{}/{}", key, name)));
         count
     }
 
     fn remove_from_minute(&self, key: &str, minute: &str, name: &str) -> bool {
         let mut removed = false;
-        if let Some(had) = format::read_minute_file(&self.minute_file(key, minute)) {
+        // (only one or two of the minutes a log may write hold it: the others are not decoded)
+        let file = self.minute_file(key, minute);
+        if let Some(had) = (!format::head_without(&file, name)).then(|| format::read_minute_file(&file)).flatten() {
             if let Some(part) = had.logs.as_ref().and_then(|l| l.get(name)).filter(|v| json::truthy(Some(v))) {
                 let empty = IndexMap::new();
                 let (signals, ids) = without_part(&had.signals, had.ids.as_ref().unwrap_or(&empty), Some(part));
                 let mut logs = had.logs.clone().unwrap();
                 logs.shift_remove(name);
-                let file = self.minute_file(key, minute);
                 self.day_changed(key, minute);
                 if logs.is_empty() {
                     let _ = std::fs::remove_file(&file);
@@ -1172,13 +1204,13 @@ impl CanIndex {
                 removed = true;
             }
         }
-        if let Some(raw) = self.raw_now(key, minute) {
+        let file = self.raw_file(key, minute);
+        if let Some(raw) = format::read_raw_naming(&file, name) {
             if let Some(part) = raw.logs.as_ref().and_then(|l| l.get(name)).filter(|v| json::truthy(Some(v))) {
                 let empty = IndexMap::new();
                 let (rest, _) = without_part(&raw.raw, &empty, Some(part));
                 let mut logs = raw.logs.clone().unwrap();
                 logs.shift_remove(name);
-                let file = self.raw_file(key, minute);
                 if logs.is_empty() {
                     let _ = std::fs::remove_file(&file);
                 } else {
@@ -1319,7 +1351,7 @@ impl CanIndex {
         }
         if *self.day_gen.lock().unwrap().get(&dk).unwrap_or(&0) == gen {
             let v = json!({ "v": ID_DAY, "ids": ids.iter().map(|(k, e)| (k.clone(), json!([n(e.0), n(e.1), n(e.2)]))).collect::<Map<String, Value>>() });
-            let _ = write_atomic(&file, json::stringify(&v).as_bytes());
+            let _ = write_synced(&file, json::stringify(&v).as_bytes());
         }
         ids
     }
@@ -1475,7 +1507,7 @@ impl CanIndex {
                     self.day_changed(&key, minute);
                     let m = data.minute.clone().filter(|v| !v.is_null()).unwrap_or(Value::String(minute.into()));
                     let text = encode_any(&m, data.trust.as_deref(), logs.as_ref(), &signals, data.ids.as_ref());
-                    let _ = write_atomic(&file, &format::gzip(&text));
+                    let _ = write_synced(&file, &format::gzip(&text));
                     self.changed(&key, minute);
                 } else {
                     let rm = raw_minute.unwrap();
@@ -1483,7 +1515,7 @@ impl CanIndex {
                         continue;
                     }
                     let Some(data) = self.raw_now(&key, &rm) else { continue };
-                    let _ = write_atomic(&file, &format::gzip(&data.encode()));
+                    let _ = write_synced(&file, &format::gzip(&data.encode()));
                     self.raw_drop(&key, &rm);
                 }
                 count += 1;
@@ -1494,7 +1526,7 @@ impl CanIndex {
             if finished {
                 packed.insert(key.clone(), Value::String(stamp));
                 let _ = std::fs::create_dir_all(&self.dir);
-                let _ = write_atomic(&pack_file, json::stringify(&Value::Object(packed.clone())).as_bytes());
+                let _ = write_synced(&pack_file, json::stringify(&Value::Object(packed.clone())).as_bytes());
             } else {
                 break;
             }
@@ -1987,6 +2019,92 @@ mod window_tests {
         assert_eq!(ix.minute_times(KEY, f64::NEG_INFINITY, f64::INFINITY).len(), 2);
         ix.remove_log(KEY, NAME);
         assert_eq!(ix.minute_times(KEY, f64::NEG_INFINITY, f64::INFINITY), Vec::<f64>::new(), "nothing of the log is left in the index");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One log's points and frames of a minute, written as the index does.
+    fn put(ix: &CanIndex, t: f64, name: &str, v: f64, span: (f64, f64)) {
+        let minute = minute_key(t);
+        let signals: Signals = [("SOCUI292".to_string(), vec![(span.0, v)])].into_iter().collect();
+        let ids: IndexMap<String, f64> = [("can0:292".to_string(), 1.0)].into_iter().collect();
+        let part = json!({ "span": [span.0, span.1], "ids": { "can0:292": 1 }, "fmt": FORMAT });
+        ix.write_minute(KEY, &minute, signals, ids, name, part.clone(), None).unwrap();
+        let mut logs = Map::new();
+        logs.insert(name.to_string(), part);
+        let raw: Raw = [("can0:292".to_string(), vec![(span.0, format!("{:02X}", v as u8))])].into_iter().collect();
+        let had = ix.raw_now(KEY, &minute);
+        ix.write_raw(KEY, &minute, RawMinute { minute: Some(json!(minute)), raw, logs: Some(logs), rest: Map::new() }, name, had.as_ref()).unwrap();
+    }
+
+    #[test]
+    fn taking_a_log_out_changes_only_the_minutes_that_hold_it() {
+        let root = std::env::temp_dir().join(format!("can-index-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ix = CanIndex::new(root.join("can"), root.join("can-index"));
+        let start = parse_name(NAME).unwrap().started_at as f64;
+        const NEXT: &str = "abcdef123456_20261122T101600Z_2.log.xz";
+        // the log's first minute, one it shares with the next log, and one of the next alone
+        put(&ix, start, NAME, 70.0, (0.0, 59_000.0));
+        put(&ix, start + 60_000.0, NAME, 71.0, (0.0, 9_000.0));
+        put(&ix, start + 60_000.0, NEXT, 72.0, (10_000.0, 59_000.0));
+        put(&ix, start + 120_000.0, NEXT, 73.0, (0.0, 59_000.0));
+        let dir = root.join("can-index").join(KEY);
+        // a damaged file, and one of the older layout whose logs come last, with the log in it
+        std::fs::write(ix.minute_file(KEY, &minute_key(start + 180_000.0)), b"not gzip").unwrap();
+        std::fs::write(ix.raw_file(KEY, &minute_key(start + 180_000.0)), b"not gzip").unwrap();
+        let old = minute_key(start + 240_000.0);
+        let text = format!("{{\"minute\":\"{old}\",\"signals\":{{\"A\":[[5,1],[20000,2]]}},\"ids\":{{\"can0:292\":2}},\"logs\":{{\"{NAME}\":{{\"span\":[0,9000],\"ids\":{{\"can0:292\":1}}}},\"{NEXT}\":{{\"span\":[10000,59000],\"ids\":{{\"can0:292\":1}}}}}}}}");
+        std::fs::write(ix.minute_file(KEY, &old), format::gzip(&text)).unwrap();
+        let bytes = |t: f64| (std::fs::read(ix.minute_file(KEY, &minute_key(t))).ok(), std::fs::read(ix.raw_file(KEY, &minute_key(t))).ok());
+        let (alone, broken) = (bytes(start + 120_000.0), bytes(start + 180_000.0));
+        ix.with_done(|d| {
+            d.insert(format!("{KEY}/{NAME}"), json!("a"));
+            d.insert(format!("{KEY}/{NEXT}"), json!("b"));
+        });
+        ix.save_removed();
+        let done = || std::fs::read_to_string(root.join("can-index/done.json")).unwrap();
+        assert_eq!(ix.remove_log_unsaved(KEY, NAME), 3);
+        assert!(done().contains(NAME) && ix.with_done(|d| d.len()) == 1, "forgotten, not written yet");
+        ix.save_removed();
+        assert!(!done().contains(NAME) && done().contains(NEXT));
+        assert_eq!(bytes(start), (None, None), "its own minute goes");
+        assert_eq!((bytes(start + 120_000.0), bytes(start + 180_000.0)), (alone, broken), "the others stay as they are");
+        let shared = minute_key(start + 60_000.0);
+        let m = format::read_minute_file(&dir.join(format!("{shared}.json.gz"))).unwrap();
+        assert_eq!((m.signals["SOCUI292"].clone(), m.logs.unwrap().keys().cloned().collect::<Vec<_>>()), (vec![(10_000.0, 72.0)], vec![NEXT.to_string()]));
+        let r = format::read_raw_file(&ix.raw_file(KEY, &shared)).unwrap();
+        assert_eq!((r.raw["can0:292"].clone(), r.logs.unwrap().len()), (vec![(10_000.0, "48".to_string())], 1));
+        let m = format::read_minute_file(&ix.minute_file(KEY, &old)).unwrap();
+        assert_eq!((m.signals["A"].clone(), m.logs.unwrap().contains_key(NAME)), (vec![(20_000.0, 2.0)], false));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_live_values_are_worked_out_once_per_change_of_the_index() {
+        use super::super::now::{latest_stats, AHEAD_MS};
+        let root = std::env::temp_dir().join(format!("can-index-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ix = CanIndex::new(root.join("can"), root.join("can-index"));
+        let start = parse_name(NAME).unwrap().started_at as f64;
+        (0..8).for_each(|m| put(&ix, start + m as f64 * 60_000.0, NAME, 60.0 + m as f64, (0.0, 1_000.0)));
+        let reads = || ix.reads.load(Ordering::SeqCst);
+        let battery = |now: f64, km: bool| latest_stats(&ix, KEY, km, now).map(|l| (l.stats.iter().find(|s| s.id == "battery").unwrap().text.clone(), l.age_sec, l.stale));
+        let last = start + 7.0 * 60_000.0;
+        assert_eq!(battery(last + 10_000.0, false), Some(("67%".into(), 10.0, false)));
+        let first = reads();
+        assert!(first > 0);
+        assert_eq!(battery(last + 20_000.0, true), Some(("67%".into(), 20.0, false)));
+        assert_eq!(battery(last + 400_000.0, false), Some(("67%".into(), 400.0, true)), "its age is worked out each time");
+        assert_eq!(reads(), first, "nothing changed: no minute read again");
+        assert!(ix.minute_cache.lock().unwrap().is_empty(), "the Viewer's cached minutes are left alone");
+        // a newer minute counts at once
+        put(&ix, last + 60_000.0, NAME, 68.0, (0.0, 1_000.0));
+        assert_eq!(battery(last + 70_000.0, false).unwrap().0, "68%");
+        // one further ahead than the clocks may differ, once now has reached it
+        let ahead = last + 60_000.0 + 2.0 * AHEAD_MS;
+        put(&ix, ahead, NAME, 90.0, (0.0, 1_000.0));
+        assert_eq!(battery(last + 80_000.0, false).unwrap().0, "68%");
+        assert_eq!(battery(ahead, false).unwrap().0, "90%");
         let _ = std::fs::remove_dir_all(&root);
     }
 

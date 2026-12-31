@@ -679,6 +679,13 @@ impl SyncResult {
     fn plain(offset_ms: f64, method: &'static str, matches: usize, spread_ms: Option<f64>) -> SyncResult {
         SyncResult { offset_ms, method, matches, spread_ms, rate: None, drift_ppm: None, clips: None }
     }
+    /// The same result with its offset counted from a time `by` ms earlier.
+    pub fn shifted(mut self, by: f64) -> SyncResult {
+        if by != 0.0 {
+            self.offset_ms = r1(self.offset_ms + by);
+        }
+        self
+    }
     pub fn to_json(&self) -> Value {
         let mut o = Map::new();
         o.insert("offsetMs".into(), n(self.offset_ms));
@@ -821,6 +828,33 @@ pub struct DriveClip {
 
 fn solid(m: &str) -> bool {
     m == "edges" || m == "speed"
+}
+
+impl Estimate {
+    /// it found a match of its own (not just the clock)
+    pub fn matched(&self) -> bool {
+        solid(self.result.method)
+    }
+    /// a match that chance does not explain: the footage's speed is the CAN speed there, and
+    /// (without a speed match) at least 6 edges agree
+    pub fn clearly_good(&self) -> bool {
+        let close = self.check.as_ref().and_then(|c| c.check(self.result.offset_ms).speed_gap).is_some_and(|g| g <= 1.0);
+        close && (self.result.method == "speed" || (self.result.method == "edges" && self.result.matches >= 6))
+    }
+}
+
+/// solve_drive for a drive with clips named late (`late`), which stand at their real start: they
+/// are solved with their neighbours. The other clips get what they get without them, as when a
+/// late clip's name kept it out of their chain.
+pub fn solve_drive_late(clips: Vec<DriveClip>, late: &[bool]) -> Vec<SyncResult> {
+    let mut out = solve_drive(&clips);
+    if late.contains(&true) {
+        let (at, rest): (Vec<usize>, Vec<DriveClip>) = clips.into_iter().enumerate().filter(|(k, _)| !late[*k]).unzip();
+        for (k, r) in at.into_iter().zip(solve_drive(&rest)) {
+            out[k] = r;
+        }
+    }
+    out
 }
 
 /// solveDrive: a drive's clips in order; each clip's result (with `rate` for the drift).

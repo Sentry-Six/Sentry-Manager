@@ -1,5 +1,6 @@
 // Flux core: API client, formatting, dialogs, toasts, shared state.
 
+import { watchPreview } from '/web/previewRequest.js';
 export { footMinutes, trackLength } from './duration.js';
 
 export const $ = (sel, root = document) => root.querySelector(sel);
@@ -95,22 +96,45 @@ export const dayTitle = (day) => {
 };
 
 // ---------- toasts ----------
-export function toast(msg, kind = 'ok') {
+/** A short message. action: { label, run } puts a button in it (Undo), and it stays 10 s then
+ *  (UNDO_MS in web/footageDays.js), or for as long as the button has the pointer or the keyboard. */
+export function toast(msg, kind = 'ok', action = null) {
   const box = $('#toasts');
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   el.innerHTML = `${icon(kind === 'bad' ? 'alert' : 'check')}<span></span>`;
   el.querySelector('span').textContent = msg;
-  box.append(el);
-  setTimeout(() => {
+  let timer = 0;
+  const close = () => {
     el.classList.add('out');
     setTimeout(() => el.remove(), 300);
-  }, kind === 'bad' ? 8000 : 4200);
+  };
+  const end = () => {
+    if (action && el.matches(':hover, :focus-within')) timer = setTimeout(end, 1000); else close();
+  };
+  if (action) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn sm';
+    b.textContent = action.label;
+    b.onclick = () => {
+      b.disabled = true; // (once)
+      clearTimeout(timer);
+      close();
+      Promise.resolve().then(action.run).catch((err) => toast(err?.message || String(err), 'bad'));
+    };
+    el.append(b);
+  }
+  box.append(el);
+  timer = setTimeout(end, action ? 10000 : kind === 'bad' ? 8000 : 4200);
 }
 
 // ---------- dialogs ----------
-function openDialog(html, { onOpen, wide = false } = {}) {
-  return new Promise((resolve) => {
+// The one window asks one question at a time: a new one waits for the open one's answer.
+let dlgTurn = Promise.resolve();
+function openDialog(html, { onOpen, wide = false, active } = {}) {
+  const show = () => new Promise((resolve) => {
+    if (active && !active()) return resolve({ value: null });
     const dlg = $('#dlg');
     const form = $('#dlg-form');
     dlg.classList.toggle('wide', wide);
@@ -124,11 +148,16 @@ function openDialog(html, { onOpen, wide = false } = {}) {
     dlg.showModal();
     onOpen?.(form, dlg);
   });
+  const asked = dlgTurn.then(show);
+  // (the pause lets the asker read the ticks of its question before the next one fills the window)
+  const next = () => new Promise((r) => setTimeout(r, 0));
+  dlgTurn = asked.then(next, next);
+  return asked;
 }
 
-export async function confirmDialog({ title, body = '', ok = 'Confirm', danger = false, cancel = 'Cancel' }) {
+export async function confirmDialog({ title, body = '', ok = 'Confirm', danger = false, cancel = 'Cancel', active }) {
   const { value } = await openDialog(`<h2>${esc(title)}</h2><div class="dlg-body">${body}</div>
-    <div class="dlg-actions"><button class="btn" value="cancel">${esc(cancel)}</button><button class="btn ${danger ? 'danger' : 'primary'}" value="ok" autofocus>${esc(ok)}</button></div>`);
+    <div class="dlg-actions"><button class="btn" value="cancel">${esc(cancel)}</button><button class="btn ${danger ? 'danger' : 'primary'}" value="ok" autofocus>${esc(ok)}</button></div>`, { active });
   return value === 'ok';
 }
 
@@ -202,21 +231,25 @@ export async function api(path, opts = {}, retried = false) {
   }
   // a read gives up after 20 s; a change waits (some run long, and one given
   // up on could still happen on the server). timeoutMs 0 waits for ever.
-  const ms = opts.timeoutMs ?? (init.method === 'GET' ? READ_TIMEOUT : 0);
+  const preview = opts.previewWhile && watchPreview(opts.previewWhile);
+  const ms = preview ? 0 : opts.timeoutMs ?? (init.method === 'GET' ? READ_TIMEOUT : 0);
   const ctrl = ms ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
   if (ctrl) init.signal = ctrl.signal;
+  if (preview) init.signal = preview.signal;
   const late = () => new ApiError('The server took too long to answer.', 0);
   let res;
   try {
     res = await fetch(path, init);
   } catch {
     clearTimeout(timer);
+    preview?.finish();
     throw ctrl?.signal.aborted ? late() : new ApiError('Can\'t reach the server. If the browser warns about the certificate, reload the page.', 0);
   }
   // the answer's body is under the same clock
   const data = await res.json().catch(() => ({}));
   clearTimeout(timer);
+  preview?.finish();
   if (res.status === 401 && !path.startsWith('/api/auth/')) {
     signedOut();
     throw new ApiError('Signed out', 401);
@@ -224,6 +257,7 @@ export async function api(path, opts = {}, retried = false) {
   if (ctrl?.signal.aborted) throw late();
   if (res.status === 403 && data.code === 'CONFIRM_PASSWORD' && !retried) {
     await confirmPassword();
+    if (opts.active && !opts.active()) throw new Error('The page changed. Please try again.');
     return api(path, opts, true);
   }
   if (!res.ok) throw new ApiError(data.error || `${res.status} ${res.statusText}`, res.status, data);

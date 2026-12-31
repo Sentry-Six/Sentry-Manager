@@ -45,6 +45,11 @@ function safeCard(admin, scanError = '') {
   if (full) {
     return card({ tone: 'warn', iconName: 'alert', q: 'Is my car’s footage safe?', a: 'New footage can’t be saved: the share is full', detail: `What is on ${esc(full.name)}’s share is still there. Empty the Recycle Bin, or free some space on it.`, action: '<a class="btn btn-primary" href="#/bin">Free up space</a>' });
   }
+  // the last scan could read only part of the footage
+  const partly = list.find((v) => v.scanPartial);
+  if (partly) {
+    return card({ tone: 'warn', iconName: 'alert', q: 'Is my car’s footage safe?', a: `Part of ${esc(partly.name)}’s footage can’t be read`, detail: esc(partly.scanPartial), action: '<a class="btn btn-primary" href="#/settings/vehicles">Vehicle settings</a>' });
+  }
   // minutes the car drove that did not all arrive
   const part = state.openNotes.find((n) => n.kind === 'archive');
   if (part) {

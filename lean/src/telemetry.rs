@@ -4,7 +4,8 @@
 //! check). The file is read a few KB at a time: the index (moov) and, of
 //! each frame, the records ahead of the picture; a picture's bytes are not
 //! read. It is the speed index's fallback when the quick read
-//! (sei.rs) gives up, as speedIndex.js speedsFor does.
+//! (sei.rs) gives up, as speedIndex.js speedsFor does. The line on a map
+//! needs only every 8th frame: read_every_8th reads no more than those.
 //!
 //! The footage is only read: the file is opened read-only.
 
@@ -51,6 +52,8 @@ impl Bytes {
         if self.pages.contains_key(&n) {
             self.order.retain(|&x| x != n);
         } else {
+            #[cfg(test)]
+            tests::PAGES_READ.with(|c| c.set(c.get() + 1));
             let len = PAGE.min(self.len as u64 - n * PAGE) as usize;
             let mut page = vec![0; len];
             self.read(&mut page, n * PAGE)?;
@@ -117,6 +120,52 @@ impl Bytes {
     }
 }
 
+/// How many frames' heads are asked for ahead of the one being read. (Few: the footage may be
+/// playing from the same share.)
+const AHEAD: usize = 64;
+/// The bytes of a frame that hold its records, ahead of the picture.
+const HEAD: u64 = 512;
+
+/// The heads of the frames to be read, in reading order, asked of the system a little ahead: each
+/// page is read when the parser gets to it, so on a share every frame would wait for a round trip
+/// of its own.
+struct Ahead {
+    /// [from, to) of each frame's head, in whole pages
+    heads: Vec<(u64, u64)>,
+    asked: usize,
+}
+
+impl Ahead {
+    fn new(frames: impl Iterator<Item = Sample>, len: i64) -> Ahead {
+        let len = len.max(0) as u64;
+        let heads = frames
+            .map(|s| {
+                let (at, size) = (s.offset.max(0) as u64, s.size.max(0) as u64);
+                (at / PAGE * PAGE, ((at + size.min(HEAD)).div_ceil(PAGE) * PAGE).min(len))
+            })
+            .collect();
+        Ahead { heads, asked: 0 }
+    }
+
+    /// The ranges to ask for before frame `at` is read: none while enough are asked for, else
+    /// those of the next frames, heads that touch as one range (small frames: a few long ones).
+    fn due(&mut self, at: usize) -> Vec<(u64, u64)> {
+        if self.asked >= self.heads.len() || at + AHEAD / 2 < self.asked {
+            return Vec::new();
+        }
+        let to = (at + AHEAD).min(self.heads.len());
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for &(from, end) in &self.heads[self.asked..to] {
+            match out.last_mut() {
+                Some(last) if from >= last.0 && from <= last.1 => last.1 = last.1.max(end),
+                _ => out.push((from, end)),
+            }
+        }
+        self.asked = to;
+        out
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BoxAt {
     typ: [u8; 4],
@@ -155,6 +204,16 @@ enum Entry {
     Avc1,
     Hvc1,
     Av01,
+}
+
+/// What one frame holds ahead of its picture.
+#[derive(Default)]
+struct FrameHead {
+    records: Vec<Vec<u8>>,
+    /// HEVC carrier markers in it
+    markers: usize,
+    /// a record of it is an HEVC compatibility record
+    compatibility: bool,
 }
 
 struct Config {
@@ -517,92 +576,188 @@ impl Parser {
         Ok(groups)
     }
 
-    /// Every frame's records, [timestamp ms, record] (readFrames, then recordsOf per frame).
-    fn frames(&mut self) -> R<Vec<(f64, Vec<u8>)>> {
-        self.config()?;
+    /// The head of one H.264 or H.265 frame.
+    fn frame(&mut self, s: Sample) -> R<FrameHead> {
         let (entry, length_size) = {
             let c = self.config.as_ref().unwrap();
             (c.entry, c.length_size)
         };
+        let mut head = FrameHead::default();
+        let mut picture = false;
+        for nal in self.records(s.offset, s.offset + s.size, length_size)? {
+            if entry == Entry::Avc1 {
+                match nal.b0 & 31 {
+                    6 => head.records.extend(tesla_payload(&nal.bytes)),
+                    1 | 5 => picture = true,
+                    _ => {}
+                }
+            } else {
+                if nal.len < 2 {
+                    return bad("Invalid HEVC NAL record header");
+                }
+                let typ = (nal.b0 >> 1) & 63;
+                if is_marker(&nal) {
+                    head.markers += 1;
+                } else if nal.b0 == 0x61 && nal.b1 == Some(0x01) {
+                    return bad("Invalid HEVC carrier picture marker");
+                } else if nal.b0 == 0x66 && nal.b1 == Some(0x01) {
+                    let mut original = vec![6, 5];
+                    original.extend_from_slice(&nal.bytes[2..]);
+                    let Some(p) = tesla_payload(&original) else { return bad("Invalid HEVC compatibility record") };
+                    head.records.push(p);
+                    head.compatibility = true;
+                } else if let Some(p) = hevc_sei_payload(&nal.bytes) {
+                    if !head.records.contains(&p) {
+                        head.records.push(p);
+                    }
+                } else if typ <= 31 {
+                    picture = true;
+                }
+            }
+        }
+        if !picture {
+            return bad("Invalid video sample: missing picture");
+        }
+        Ok(head)
+    }
+
+    /// Ask the system for the heads of the next frames. Only a hint: what it answers does not
+    /// matter, and what is read afterwards is the same.
+    fn ask_ahead(&self, ahead: &mut Ahead, at: usize) {
+        use std::os::fd::AsRawFd;
+        for (from, to) in ahead.due(at) {
+            // SAFETY: an open file descriptor; the call only advises the page cache
+            unsafe {
+                libc::posix_fadvise(self.b.file.as_raw_fd(), from as libc::off_t, (to - from) as libc::off_t, libc::POSIX_FADV_WILLNEED);
+            }
+        }
+    }
+
+    /// When a record after the first of frame `index` is: a record carried from Tesla's closing
+    /// sample, one frame later (recordsOf; duration || 0).
+    fn one_later(&self, index: usize) -> f64 {
+        let duration = self.config.as_ref().unwrap().durations[index];
+        self.samples[index].timestamp + if duration.is_nan() { 0.0 } else { duration }
+    }
+
+    /// Every frame's records, [timestamp ms, record] (readFrames, then recordsOf per frame).
+    fn frames(&mut self) -> R<Vec<(f64, Vec<u8>)>> {
+        self.config()?;
+        let entry = self.config.as_ref().unwrap().entry;
         let av1 = if entry == Entry::Av01 { Some(self.av1_groups()?) } else { None };
         let mut out = Vec::new();
         let mut markers = Vec::new();
         let mut compatibility = false;
         let samples = self.samples.clone();
+        let mut ahead = Ahead::new(samples.iter().copied(), self.b.len);
         for (index, s) in samples.iter().enumerate() {
-            let mut seis: Vec<Vec<u8>> = av1.as_ref().and_then(|g| g.get(index)).cloned().unwrap_or_default();
-            let mut picture = av1.is_some();
-            let mut count = 0;
-            if av1.is_none() {
-                for nal in self.records(s.offset, s.offset + s.size, length_size)? {
-                    if entry == Entry::Avc1 {
-                        match nal.b0 & 31 {
-                            6 => seis.extend(tesla_payload(&nal.bytes)),
-                            1 | 5 => picture = true,
-                            _ => {}
-                        }
-                    } else {
-                        if nal.len < 2 {
-                            return bad("Invalid HEVC NAL record header");
-                        }
-                        let typ = (nal.b0 >> 1) & 63;
-                        if is_marker(&nal) {
-                            count += 1;
-                        } else if nal.b0 == 0x61 && nal.b1 == Some(0x01) {
-                            return bad("Invalid HEVC carrier picture marker");
-                        } else if nal.b0 == 0x66 && nal.b1 == Some(0x01) {
-                            let mut original = vec![6, 5];
-                            original.extend_from_slice(&nal.bytes[2..]);
-                            let Some(p) = tesla_payload(&original) else { return bad("Invalid HEVC compatibility record") };
-                            seis.push(p);
-                            compatibility = true;
-                        } else if let Some(p) = hevc_sei_payload(&nal.bytes) {
-                            if !seis.contains(&p) {
-                                seis.push(p);
-                            }
-                        } else if typ <= 31 {
-                            picture = true;
-                        }
-                    }
+            let head = match &av1 {
+                Some(groups) => FrameHead { records: groups.get(index).cloned().unwrap_or_default(), ..FrameHead::default() },
+                None => {
+                    self.ask_ahead(&mut ahead, index);
+                    self.frame(*s)?
                 }
-            }
-            if !picture {
-                return bad("Invalid video sample: missing picture");
-            }
-            markers.push(count);
-            let duration = self.config.as_ref().unwrap().durations[index];
-            let mut seis = seis.into_iter();
-            if let Some(first) = seis.next() {
+            };
+            markers.push(head.markers);
+            compatibility |= head.compatibility;
+            let mut records = head.records.into_iter();
+            if let Some(first) = records.next() {
                 out.push((s.timestamp, first));
-                // (recordsOf: a record carried from Tesla's closing sample, one frame later; duration || 0)
-                let later = s.timestamp + if duration.is_nan() { 0.0 } else { duration };
-                out.extend(seis.map(|m| (later, m)));
+                let later = self.one_later(index);
+                out.extend(records.map(|m| (later, m)));
             }
         }
         self.b.skip = false;
-        if entry == Entry::Hvc1 && (compatibility || markers.iter().any(|&m| m > 0)) && markers.iter().any(|&m| m != 1) {
+        if entry == Entry::Hvc1 && uneven(&markers, compatibility) {
             return bad("Invalid HEVC carrier picture marker count");
         }
         Ok(out)
     }
+
+    /// Every 8th record of frames(), in the order shown, and the last one, from those frames
+    /// alone. It takes the frames it does not read to hold one record each, as the car writes
+    /// them; None when a frame it reads does not, and for AV1 (its records are in one place).
+    fn every_8th(&mut self) -> R<Option<Vec<(f64, Vec<u8>)>>> {
+        self.config()?;
+        let entry = self.config.as_ref().unwrap().entry;
+        let samples = self.samples.clone();
+        let Some(closing) = samples.len().checked_sub(1).filter(|_| entry != Entry::Av01) else { return Ok(None) };
+        // (the last frame of the file may hold the record of Tesla's closing sample too)
+        let end = self.frame(samples[closing])?;
+        if end.records.is_empty() {
+            return Ok(None);
+        }
+        let mut markers = vec![end.markers];
+        let mut compatibility = end.compatibility;
+        // each record's time, its frame and its place in it, sorted as read_records does
+        let mut all: Vec<(f64, usize, usize)> = samples.iter().enumerate().map(|(i, s)| (s.timestamp, i, 0)).collect();
+        let later = self.one_later(closing);
+        all.extend((1..end.records.len()).map(|k| (later, closing, k)));
+        all.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let last = all.len() - 1;
+        let picks: Vec<(f64, usize, usize)> = all.into_iter().enumerate().filter(|(i, _)| i % 8 == 0 || *i == last).map(|(_, x)| x).collect();
+        let mut ahead = Ahead::new(picks.iter().map(|p| samples[p.1]), self.b.len);
+        let mut out = Vec::with_capacity(picks.len());
+        for (n, &(t, index, k)) in picks.iter().enumerate() {
+            self.ask_ahead(&mut ahead, n);
+            if index == closing {
+                out.push((t, end.records[k].clone()));
+                continue;
+            }
+            let mut head = self.frame(samples[index])?;
+            if head.records.len() != 1 {
+                return Ok(None);
+            }
+            markers.push(head.markers);
+            compatibility |= head.compatibility;
+            out.extend(head.records.pop().map(|r| (t, r)));
+        }
+        if entry == Entry::Hvc1 && uneven(&markers, compatibility) {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+}
+
+/// HEVC clips with carrier markers or compatibility records have one marker in every frame.
+fn uneven(markers: &[usize], compatibility: bool) -> bool {
+    (compatibility || markers.iter().any(|&m| m > 0)) && markers.iter().any(|&m| m != 1)
 }
 
 fn is_marker(nal: &Nal) -> bool {
     nal.len == 3 && nal.at(0) == Some(0x61) && nal.at(1) == Some(0x01) && nal.at(2) == Some(0x80)
 }
 
+/// Whether the file is still at least as long as the scan found it.
+fn whole(p: &Parser, size: u64) -> bool {
+    p.b.file.metadata().is_ok_and(|m| m.len() >= size)
+}
+
+fn parser(path: &Path, size: u64) -> std::io::Result<Parser> {
+    let file = File::open(path)?;
+    Ok(Parser { b: Bytes { file, len: size as i64, pages: HashMap::new(), order: VecDeque::new(), skip: false }, mdats: Vec::new(), samples: Vec::new(), other: Vec::new(), config: None })
+}
+
+/// Every 8th of read_records' records and the last, reading an eighth of the frames: enough for
+/// a line on a map. None when that does not do (AV1, a clip without records or a frame with two,
+/// a damaged one, one that changed or cannot be read): read_records says what the clip holds.
+pub fn read_every_8th(path: &Path, size: u64) -> Option<Vec<(f64, Vec<u8>)>> {
+    let mut p = parser(path, size).ok()?;
+    let frames = p.every_8th().ok()??;
+    whole(&p, size).then_some(frames)
+}
+
 /// A clip's telemetry records, [timestamp ms, record bytes], as telemetry.js readRecords
 /// lists them (`size`: the size the scan found). Ok(empty) for a clip the parser cannot
 /// read (a note in Node), Err(Fail::Io) when the file cannot be read as it was.
 pub fn read_records(path: &Path, size: u64) -> R<Vec<(f64, Vec<u8>)>> {
-    let file = File::open(path).map_err(|e| Fail::Io(e.to_string()))?;
-    let mut p = Parser { b: Bytes { file, len: size as i64, pages: HashMap::new(), order: VecDeque::new(), skip: false }, mdats: Vec::new(), samples: Vec::new(), other: Vec::new(), config: None };
+    let mut p = parser(path, size).map_err(|e| Fail::Io(e.to_string()))?;
     let mut frames = match p.frames() {
         Ok(f) => f,
         Err(Fail::Io(e)) => return Err(Fail::Io(e)),
         Err(Fail::Parse(_)) => Vec::new(),
     };
-    if p.b.file.metadata().map_or(true, |m| m.len() < size) {
+    if !whole(&p, size) {
         return Err(Fail::Io("The clip changed while it was read".into()));
     }
     // in the order shown (frames come in file order; with B-frames that differs)
@@ -632,4 +787,115 @@ pub fn speeds_of(frames: &[(f64, Vec<u8>)]) -> Option<Vec<Option<f64>>> {
     }
     let out: Vec<Option<f64>> = sum.iter().zip(&n).map(|(s, &k)| if k > 0 { Some(js_round(s.unwrap() / k as f64 * 100.0) / 100.0) } else { None }).collect();
     (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewer::testkit::{clip_shaped, tmp, Rec, Shape};
+    use std::cell::Cell;
+    use std::path::PathBuf;
+
+    thread_local! {
+        /// the pages this thread's reads took from a file
+        pub static PAGES_READ: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn pages<T>(read: impl FnOnce() -> T) -> (T, usize) {
+        PAGES_READ.with(|c| c.set(0));
+        let out = read();
+        (out, PAGES_READ.with(Cell::get))
+    }
+
+    fn recs(n: usize) -> Vec<Option<Rec>> {
+        (0..n).map(|i| Some(Rec { v: i as f32, lat: Some(37.0 + i as f64 * 1e-4), lon: Some(-122.0), ..Rec::default() })).collect()
+    }
+
+    fn eighth(all: &[(f64, Vec<u8>)]) -> Vec<(f64, Vec<u8>)> {
+        let last = all.len() - 1;
+        all.iter().enumerate().filter(|(i, _)| i % 8 == 0 || *i == last).map(|(_, f)| f.clone()).collect()
+    }
+
+    fn made(dir: &Path, name: &str, recs: &[Option<Rec>], shape: Shape) -> (PathBuf, u64) {
+        let path = dir.join(name);
+        clip_shaped(&path, 36, recs, 12, shape);
+        let size = std::fs::metadata(&path).unwrap().len();
+        (path, size)
+    }
+
+    #[test]
+    fn every_8th_record_is_the_full_read_s_from_an_eighth_of_the_pages() {
+        let dir = tmp("telemetry-8th");
+        // I P B B P B B: how much later than its place in the file each frame is shown
+        let b_frames: Vec<u32> = (0..160).map(|i| if i == 0 { 1000 } else if i % 3 == 1 { 3000 } else { 0 }).collect();
+        let mut n = 0;
+        for hevc in [false, true] {
+            for later in [Vec::new(), b_frames.clone()] {
+                for closing in [None, Some(Rec { v: 99.0, ..Rec::default() })] {
+                    n += 1;
+                    let what = format!("hevc {hevc}, b-frames {}, closing record {}", !later.is_empty(), closing.is_some());
+                    let (path, size) = made(&dir, &format!("{n}.mp4"), &recs(160), Shape { hevc, pad: 20_000, later: later.clone(), closing });
+                    let (all, every_page) = pages(|| read_records(&path, size).unwrap());
+                    assert_eq!(all.len(), 160 + closing.is_some() as usize, "{what}");
+                    let (thin, few) = pages(|| read_every_8th(&path, size).expect("one record a frame"));
+                    assert_eq!(thin, eighth(&all), "{what}");
+                    assert!(every_page >= 160 && few * 5 < every_page, "{what}: {few} pages of {every_page}");
+                }
+            }
+        }
+        // a clip of one frame
+        let (path, size) = made(&dir, "one.mp4", &recs(1), Shape::default());
+        assert_eq!(read_every_8th(&path, size).unwrap(), read_records(&path, size).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clip_the_short_read_does_not_do_for_is_left_to_the_full_one() {
+        let dir = tmp("telemetry-8th-not");
+        // parked (no records), and a frame it reads without one
+        let (path, size) = made(&dir, "parked.mp4", &vec![None; 40], Shape::default());
+        assert!(read_every_8th(&path, size).is_none());
+        let mut some = recs(40);
+        some[16] = None;
+        let (path, size) = made(&dir, "gap.mp4", &some, Shape::default());
+        assert!(read_every_8th(&path, size).is_none());
+        assert_eq!(read_records(&path, size).unwrap().len(), 39);
+        // cut short since the scan, no clip, and none there
+        let (path, size) = made(&dir, "cut.mp4", &recs(40), Shape::default());
+        assert!(read_every_8th(&path, size).is_some());
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(size - 1).unwrap();
+        assert!(read_every_8th(&path, size).is_none());
+        std::fs::write(&path, b"not a clip").unwrap();
+        assert!(read_every_8th(&path, 10).is_none());
+        assert!(read_every_8th(&dir.join("none.mp4"), 10).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_heads_ahead_are_asked_for_once_in_whole_pages() {
+        let at = |offset: i64, size: i64| Sample { offset, size, timestamp: 0.0 };
+        // big frames: a range each, 64 ahead, more once half of those are read
+        let big: Vec<Sample> = (0..200).map(|i| at(40 + i * 40_000, 40_000)).collect();
+        let len = 40 + 200 * 40_000;
+        let mut a = Ahead::new(big.iter().copied(), len);
+        let (mut asked, mut calls) = (Vec::new(), 0);
+        for i in 0..big.len() {
+            let due = a.due(i);
+            calls += !due.is_empty() as usize;
+            asked.extend(due);
+            assert!(a.asked > i && a.asked <= i + AHEAD, "frame {i} is asked for, and no more than {AHEAD} ahead");
+        }
+        assert_eq!(asked.len(), big.len(), "each head once");
+        assert!(calls < 8, "{calls} times");
+        for (s, (from, to)) in big.iter().zip(&asked) {
+            assert!(from % PAGE == 0 && *from <= s.offset as u64 && *to >= s.offset as u64 + HEAD && *to <= len as u64);
+            assert!(to % PAGE == 0 || *to == len as u64);
+            assert!(to - from <= 2 * PAGE);
+        }
+        // small frames: heads that touch are one range, which ends with the file
+        let small: Vec<Sample> = (0..40).map(|i| at(i * 3000, 3000)).collect();
+        assert_eq!(Ahead::new(small.iter().copied(), 120_000).due(0), vec![(0, 118_784)]);
+        assert_eq!(Ahead::new(small.iter().copied(), 118_000).due(0), vec![(0, 118_000)]);
+        assert!(Ahead::new(std::iter::empty(), 0).due(0).is_empty());
+    }
 }

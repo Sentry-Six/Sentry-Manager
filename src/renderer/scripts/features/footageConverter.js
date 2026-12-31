@@ -1750,7 +1750,7 @@ function createFootageConverterController(options = {}) {
     }
 
     // Since when and why the job is paused, in the words every interface has
-    // (web/autoStatus.js, handed in by encoder.js: { line, fresh }).
+    // (web/autoStatus.js, handed in by encoder.js: { line, fresh, h24 }).
     let pauseWords = null;
     function renderPausedLine() {
         const line = pauseWords?.line(snapshot) || '';
@@ -2228,7 +2228,8 @@ function createFootageConverterController(options = {}) {
 
     function clockTime(ms) {
         try {
-            return new Date(ms).toLocaleTimeString(getLocale(), { hour: 'numeric', minute: '2-digit' });
+            // the 24-hour clock of Settings, else as the language writes it
+            return new Date(ms).toLocaleTimeString(getLocale(), pauseWords?.h24 ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } : { hour: 'numeric', minute: '2-digit' });
         } catch (_) {
             return new Date(ms).toLocaleTimeString();
         }
@@ -2424,6 +2425,53 @@ function createFootageConverterController(options = {}) {
     function stopAutoPoll() {
         if (autoTimer) clearInterval(autoTimer);
         autoTimer = null;
+    }
+
+    // The live job updates go on for a few seconds after the page is put away (a quick look at
+    // another tab), then stop: every one of them was read and drawn for a page nobody sees, for
+    // as long as a conversion runs. Shown again, it follows them again and asks for the job once.
+    const AWAY_MS = Number.isFinite(options.awayMs) ? options.awayMs : 5000;
+    let awayTimer = null;
+    let leftJobs = false;
+    function followJobs() {
+        leftJobs = false;
+        if (!unsubscribe && typeof api.onConverterProgress === 'function') unsubscribe = api.onConverterProgress(handleProgress);
+    }
+    function leaveJobsSoon() {
+        clearTimeout(awayTimer);
+        awayTimer = setTimeout(() => {
+            awayTimer = null;
+            if (!unsubscribe) return;
+            // (a Start waits for its first updates, and a benchmark is followed to its end)
+            if (pendingStartEvents || benchmarkRunning) {
+                leaveJobsSoon();
+                return;
+            }
+            unsubscribe();
+            unsubscribe = null;
+            leftJobs = true;
+        }, AWAY_MS);
+    }
+    async function backToJobs() {
+        followJobs();
+        if (typeof api.getCurrentConverterJob !== 'function') return;
+        const before = snapshot?.id;
+        let current;
+        try {
+            current = unwrap(await api.getCurrentConverterJob());
+        } catch (_) {
+            return; // (the live updates go on from here)
+        }
+        // put away again, or a job was started or came up meanwhile: this answer is older
+        if (leftJobs || pendingStartEvents || snapshot?.id !== before) return;
+        if (current?.id !== before) {
+            // another job, or none any more: nothing of the one shown before stays
+            snapshot = null;
+            latestRevision = -1;
+            void refreshAuto();
+        }
+        if (current?.id) applySnapshot(current, current.revision);
+        else render();
     }
 
     async function refreshAuto() {
@@ -2819,8 +2867,10 @@ function createFootageConverterController(options = {}) {
         Promise.resolve(options.pauseWords).then((words) => {
             pauseWords = words || null;
             renderPausedLine();
+            renderAutoStatus(); // (its times too, in the chosen clock)
         }, () => {});
-        if (typeof api.onConverterProgress === 'function') unsubscribe = api.onConverterProgress(handleProgress);
+        followJobs();
+        if (autoPaused) leaveJobsSoon(); // (put away before it started)
         if (subscribeLanguage) {
             unsubscribeLanguage = subscribeLanguage(() => {
                 updateOutputMode();
@@ -2856,8 +2906,12 @@ function createFootageConverterController(options = {}) {
             if (!visible) {
                 autoPaused = true;
                 stopAutoPoll();
+                if (unsubscribe && !awayTimer) leaveJobsSoon();
                 return;
             }
+            clearTimeout(awayTimer);
+            awayTimer = null;
+            if (leftJobs) void backToJobs();
             const resumed = autoPaused;
             autoPaused = false;
             if (!autoReady || autoTimer) return;
@@ -2873,6 +2927,9 @@ function createFootageConverterController(options = {}) {
         destroy() {
             autoReady = false;
             stopAutoPoll();
+            clearTimeout(awayTimer);
+            awayTimer = null;
+            leftJobs = false;
             unsubscribe?.();
             unsubscribe = null;
             unsubscribeLanguage?.();

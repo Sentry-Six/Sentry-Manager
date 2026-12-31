@@ -10,8 +10,10 @@ let cachedLayoutStyle = 'modern';
 let cachedSidebarWidth = DEFAULT_SIDEBAR_WIDTH;
 
 // Clips panel mode (floating/collapsed or docked/hidden based on layout style)
-export function createClipsPanelMode({ map, clipsCollapseBtn } = {}) {
-  
+// (getMap: the map is made for the first clip with GPS, long after this)
+export function createClipsPanelMode({ getMap, clipsCollapseBtn } = {}) {
+  const nudgeMap = (ms) => setTimeout(() => { try { getMap?.()?.resize(); } catch { } }, ms);
+
   // Get the current layout style from cache
   function getLayoutStyle() {
     return cachedLayoutStyle;
@@ -57,7 +59,7 @@ export function createClipsPanelMode({ map, clipsCollapseBtn } = {}) {
     }
 
     // The map needs a nudge to fill its panel when the UI moves around.
-    if (map) setTimeout(() => { try { map.resize(); } catch { } }, 150);
+    nudgeMap(150);
   }
 
   async function initClipsPanelMode() {
@@ -128,7 +130,7 @@ export function createClipsPanelMode({ map, clipsCollapseBtn } = {}) {
       await window.electronAPI.setSetting('sidebarWidth', clampedWidth);
     }
     // Nudge map
-    if (map) setTimeout(() => { try { map.resize(); } catch { } }, 50);
+    nudgeMap(50);
   }
 
   // Document-level handlers from the most recent initResizeHandle() call.

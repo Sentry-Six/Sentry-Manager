@@ -92,6 +92,6 @@ test('the page uses them', () => {
   assert.match(js, /const next = last \? nextToPlay\(playlist, pos, last\) : nextRec;/);
   assert.match(js, /&after=\$\{enc\(last\)\}/);
   assert.match(js, /if \(after\) st\.seg = segAfter\(segs, after\);/);
-  assert.match(js, /const masterCam = \(\) => leadCam\(seg\(\)\?\.cams, present, failed\);/);
+  assert.match(js, /const masterCam = \(\) => leadCam\(seg\(\)\?\.cams, present, cantLead\);/);
   assert.doesNotMatch(js, /recOf\(/);
 });

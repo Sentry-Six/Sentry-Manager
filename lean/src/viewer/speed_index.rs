@@ -3,12 +3,14 @@
 //! server's own files, so either server reads what the other wrote:
 //!   speeds/<vehicleId>/<YYYY-MM-DD>.json  { rel: [size, mtimeMs, speeds | null, summary | null] }
 //!
-//! It fills in the background, newest days first. How many clips it reads at
+//! It fills in the background, newest days first; while a conversion runs only
+//! each car's newest BUSY_DAYS, one clip at a time. How many clips it reads at
 //! once is the pace's (pace.rs), each from another day while it can. A clip
 //! is read in short reads or a few long ones (speed_reader.rs), whichever has
 //! been faster here; the full telemetry read is the fallback. A clip is read
-//! again only when its size or time changes. The summary is what Find
-//! moments and the place search read (speeds.rs summarize).
+//! again only when its size or time changes; one converted in place, its
+//! telemetry verified, keeps what was read (clip_replaced). The summary is
+//! what Find moments and the place search read (speeds.rs summarize).
 
 use super::ctx::{Ctx, Files};
 use super::js::{self, locale_cmp, num, r2, r5};
@@ -21,13 +23,15 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub(super) const BRAKE: f64 = 3.9;
 pub(super) const SWERVE: f64 = 4.0;
 const SUMMARY_VERSION: f64 = 2.0;
 const DAYS_KEPT: usize = 400;
+/// The newest days with footage of each car that are indexed while a conversion runs.
+const BUSY_DAYS: usize = 7;
 const GEO_MAX: usize = 3_000_000;
 
 type Day = Arc<Mutex<Entries>>;
@@ -184,6 +188,8 @@ pub struct SpeedIndex {
     run: Mutex<Run>,
     ended: Condvar,
     stopped: AtomicBool,
+    /// the last pass left older days for the end of a conversion
+    later: AtomicBool,
     /// moved-file lookups: a day's rels by file name, until the day changes
     names: Mutex<HashMap<String, (u64, HashMap<String, Vec<String>>)>>,
     /// the telemetry limiter (telemetry.limit): full reads at once
@@ -193,11 +199,24 @@ pub struct SpeedIndex {
     /// progress: the front-camera clips of each day of a vehicle's file list (their places in
     /// it), while it is that list
     fronts: Mutex<HashMap<String, FrontsOf>>,
+    /// by vehicle, the clips converted in place that no scan has listed as they are now
+    replaced: Mutex<HashMap<String, Replaced>>,
+}
+
+/// How many clips converted since the last scan are remembered for a vehicle (any more are read again).
+const REPLACED_KEPT: usize = 20_000;
+
+#[derive(Default)]
+struct Replaced {
+    /// rel -> the original's (size, mtime) and the converted clip's, as now_of
+    clips: HashMap<String, ((f64, f64), (f64, f64))>,
+    /// the file list they were last held against
+    seen: Weak<crate::scanner::FileList>,
 }
 
 /// The file list the day's front clips were found in (held weakly: its place is not reused
 /// while this is kept) and, by day, their places in it.
-type FrontsOf = (std::sync::Weak<crate::scanner::FileList>, Arc<HashMap<String, Vec<u32>>>);
+type FrontsOf = (Weak<crate::scanner::FileList>, Arc<HashMap<String, Vec<u32>>>);
 
 fn key_of(vid: &str, day: &str) -> String {
     format!("{vid}/{day}")
@@ -307,6 +326,11 @@ fn same(e: &Entry, f: Option<(f64, f64)>) -> bool {
     matches!(f, Some((s, m)) if e.num(0) == Some(s) && e.num(1) == Some(m))
 }
 
+/// An entry of the clip as it is that needs no reading (its summary of this version, or none).
+fn settled(e: &Entry, f: (f64, f64)) -> bool {
+    same(e, Some(f)) && e.complete() && (e.summary_is_null() || e.summary_version() == Some(SUMMARY_VERSION))
+}
+
 /// speedsFor: the quick read, else the dashboard's full read (speeds only). `background`: the
 /// index filling in, whose full read leaves the way to the Viewer's; else someone is waiting.
 pub fn speeds_for(real: &Path, size: u64, mode: Mode, full: &super::telemetry_api::Limiter, background: bool) -> (Value, Value) {
@@ -317,6 +341,11 @@ pub fn speeds_for(real: &Path, size: u64, mode: Mode, full: &super::telemetry_ap
 /// clip shorter than the scan saw): no answer, so nothing is noted for it. A clip read whole
 /// without speeds in it is an answer (null).
 pub fn speeds_read(real: &Path, size: u64, mode: Mode, full: &super::telemetry_api::Limiter, background: bool) -> Option<(Value, Value)> {
+    speeds_read_with(real, size, mode, || Some(if background { full.take_background() } else { full.take() }))
+}
+
+/// speeds_read with the slot of a full read from `slot`; None too when it gives none.
+fn speeds_read_with<'a>(real: &Path, size: u64, mode: Mode, slot: impl FnOnce() -> Option<super::telemetry_api::Slot<'a>>) -> Option<(Value, Value)> {
     let quick = speed_reader::read_samples(real, mode);
     // (shorter than the scan saw: changed since, so what was read is not that clip's)
     if quick.is_ok() && std::fs::metadata(real).map_or(true, |m| m.len() < size) {
@@ -329,7 +358,7 @@ pub fn speeds_read(real: &Path, size: u64, mode: Mode, full: &super::telemetry_a
             Some((Value::Array(speeds), summarize(&samples)))
         }
         Err(err) => {
-            let _slot = if background { full.take_background() } else { full.take() };
+            let _slot = slot()?;
             // (the full read tells a read error from a clip without telemetry: telemetry::Fail)
             match crate::telemetry::read_records(real, size) {
                 Ok(frames) => Some(match crate::telemetry::speeds_of(&frames) {
@@ -411,11 +440,81 @@ impl SpeedIndex {
             run: Mutex::new(Run { running: false, again: false }),
             ended: Condvar::new(),
             stopped: AtomicBool::new(false),
+            later: AtomicBool::new(false),
             names: Mutex::new(HashMap::new()),
             full_reads,
             failed: Mutex::new(HashMap::new()),
             fronts: Mutex::new(HashMap::new()),
+            replaced: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// A clip was converted in place, every telemetry record and frame time verified the same:
+    /// the original's (size, mtimeMs) and the converted file's. What was read of the original is
+    /// kept for it, so its day stays whole while a conversion holds the index off, and the clip
+    /// is not read from the share again. (Not kept over a restart: it is then read again.)
+    pub fn clip_replaced(&self, vid: &str, rel: &str, old: (u64, f64), new: (u64, f64)) {
+        let files = self.ctx.files(vid);
+        if !files.as_ref().and_then(|f| f.get(rel)).is_some_and(|f| f.camera.as_deref() == Some("front")) {
+            return;
+        }
+        let id = |x: (u64, f64)| (x.0 as f64, js::js_round(x.1));
+        {
+            let mut all = self.replaced.lock().unwrap();
+            let r = all.entry(vid.to_string()).or_default();
+            if r.clips.len() >= REPLACED_KEPT {
+                return;
+            }
+            r.clips.insert(rel.to_string(), (id(old), id(new)));
+            r.seen = Weak::new();
+        }
+        // (a scan may have listed it already)
+        self.carry_over(vid, files.as_ref());
+    }
+
+    /// Entries of clips converted in place take the converted file's size and time once the file
+    /// list has them: until then they are the original's, as the list still is, so what reads the
+    /// index with a list calls this with it first and finds the clip before and after the scan.
+    fn carry_over(&self, vid: &str, files: Option<&Files>) {
+        let Some(files) = files else { return };
+        // (held to the end: who comes second finds the entries done. `inner` and a day are taken
+        // while this is held, never the other way around)
+        let mut all = self.replaced.lock().unwrap();
+        let Some(r) = all.get_mut(vid) else { return };
+        if std::ptr::eq(r.seen.as_ptr(), Arc::as_ptr(files)) {
+            return;
+        }
+        r.seen = Arc::downgrade(files);
+        for (rel, (old, new)) in std::mem::take(&mut r.clips) {
+            let now = now_of(Some(files), &rel);
+            if now == Some(new) {
+                let day = files.get(&rel).map(|f| f.day.to_string()).filter(|d| is_day_shape(d));
+                let Some(day) = day else { continue };
+                let data = self.load(vid, &day);
+                let mut data = data.lock().unwrap();
+                if let Some(e) = data.get_mut(&rel) {
+                    if e.complete() && same(e, Some(old)) {
+                        e.restamp(new.0, new.1);
+                        Self::touch(&mut self.inner.lock().unwrap(), &key_of(vid, &day));
+                    }
+                }
+            } else if now.is_none() || now == Some(old) {
+                // not scanned since (or missed by a scan as it was replaced); any other file is
+                // neither of the two and is read as it is
+                r.clips.insert(rel, (old, new));
+            }
+        }
+        if r.clips.is_empty() {
+            all.remove(vid);
+        }
+    }
+
+    /// A scan of a vehicle finished: keep what was read of the clips converted since, and index
+    /// what is new. (Written here: a pass writes only now and then, and one that waits not at all.)
+    pub fn scanned(self: &Arc<Self>, vid: &str) {
+        self.carry_over(vid, self.ctx.files(vid).as_ref());
+        self.flush();
+        self.kick();
     }
 
     pub fn file_of(&self, vid: &str, day: &str) -> PathBuf {
@@ -470,10 +569,7 @@ impl SpeedIndex {
             let value = entry::day_value(&data.lock().unwrap());
             let text = value.to_string();
             let _ = std::fs::create_dir_all(file.parent().unwrap());
-            let tmp = PathBuf::from(format!("{}.{}.tmp", file.display(), std::process::id()));
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &file);
-            }
+            let _ = crate::can::format::write_synced(&file, text.as_bytes());
         }
     }
 
@@ -551,6 +647,19 @@ impl SpeedIndex {
     fn read_one(&self, c: &Todo) {
         let key = key_of(&c.vid, &c.day);
         let data = self.load(&c.vid, &c.day);
+        // (read since the pass listed it, for the Viewer, or kept from before it was converted)
+        if data.lock().unwrap().get(&c.rel).is_some_and(|e| settled(e, (c.size as f64, c.mtime))) {
+            let mut p = self.progress.lock().unwrap();
+            p.done += 1;
+            p.day = Some(c.day.clone());
+            return;
+        }
+        // (about to be replaced by the conversion, and an open file can be in its way on a share:
+        // it is read after a later scan)
+        if self.ctx.busy() && self.ctx.in_hand(&c.root, &c.rel) {
+            self.progress.lock().unwrap().done += 1;
+            return;
+        }
         let mode = self.pick_mode();
         let t0 = Instant::now();
         let path = c.root.join(&c.rel);
@@ -590,9 +699,21 @@ impl SpeedIndex {
         self.failed.lock().unwrap().retain(|k, _| k.split_once('/').is_some_and(|(vid, rel)| self.ctx.files(vid).is_some_and(|f| f.get(rel).is_some())));
         let mut todo: Vec<Todo> = Vec::new();
         let (mut upgraded, mut relocated) = (0, 0);
+        // while a conversion runs only the newest days are read: by car, the first of them
+        let mut held = self.ctx.busy();
+        self.later.store(false, Ordering::SeqCst);
+        let mut newest: HashMap<String, String> = HashMap::new();
         for v in self.ctx.vehicles() {
             let files = self.ctx.files(&v.id);
-            for (day, rel, size, mtime) in self.fronts(&v.id) {
+            self.carry_over(&v.id, files.as_ref());
+            let fronts = self.fronts(&v.id);
+            let mut days: Vec<&str> = fronts.iter().map(|f| f.0.as_str()).collect();
+            days.dedup();
+            let first = days.get(BUSY_DAYS - 1).map(|d| d.to_string());
+            if let Some(d) = &first {
+                newest.insert(v.id.clone(), d.clone());
+            }
+            for (day, rel, size, mtime) in fronts {
                 let key = key_of(&v.id, &day);
                 let data = self.load(&v.id, &day);
                 let mut d = data.lock().unwrap();
@@ -613,6 +734,10 @@ impl SpeedIndex {
                 }
                 drop(d);
                 if self.failed.lock().unwrap().get(&format!("{}/{rel}", v.id)).is_some_and(|(s, m, at)| *s == size && *m == mtime && at.elapsed() < RETRY_AFTER) {
+                    continue;
+                }
+                if held && first.as_ref().is_some_and(|d| day < *d) {
+                    self.later.store(true, Ordering::SeqCst);
                     continue;
                 }
                 todo.push(Todo { vid: v.id.clone(), day, rel, size, mtime, root: v.root.clone() });
@@ -649,6 +774,30 @@ impl SpeedIndex {
         let mut left = total;
         let mut first = 0usize;
         let mut last_flush = 0usize;
+        // while a conversion runs: the older days are left for its end (Viewer::start asks again
+        // then), and a scan that finished meanwhile ends this pass, so the next one has its clips
+        let mut hold_back = |queues: &mut HashMap<String, VecDeque<Todo>>, left: &mut usize| {
+            if !self.ctx.busy() {
+                return;
+            }
+            let again = self.run.lock().unwrap().again;
+            if held && !again {
+                return;
+            }
+            held = true;
+            let mut gone = 0;
+            for q in queues.values_mut() {
+                if again || q.front().is_some_and(|c| newest.get(&c.vid).is_some_and(|d| c.day < *d)) {
+                    gone += q.len();
+                    q.clear();
+                }
+            }
+            if gone > 0 {
+                self.later.store(true, Ordering::SeqCst);
+            }
+            *left -= gone;
+            self.progress.lock().unwrap().total -= gone;
+        };
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel::<()>();
             let mut in_flight = 0usize;
@@ -673,9 +822,11 @@ impl SpeedIndex {
                 queues.get_mut(&k).unwrap().pop_front()
             };
             while !self.stopped.load(Ordering::SeqCst) {
+                hold_back(&mut queues, &mut left);
                 self.pace.demand(resting.in_use(in_flight), left > 0);
                 let mut cap = self.pace.allowed() as usize;
                 while in_flight < cap && left > 0 && !self.stopped.load(Ordering::SeqCst) {
+                    hold_back(&mut queues, &mut left);
                     let Some(c) = next(&mut queues) else { break };
                     left -= 1;
                     // (marked as being read before the next pick, as Node's read() does at once)
@@ -695,7 +846,10 @@ impl SpeedIndex {
                                 inner.reading.remove(&key);
                             }
                         }
-                        let done = self.progress.lock().unwrap().done;
+                        let (done, total) = {
+                            let p = self.progress.lock().unwrap();
+                            (p.done, p.total)
+                        };
                         if done % 250 == 0 && done < total {
                             let min = js::js_round(started.elapsed().as_secs_f64() * 1000.0 / done as f64 * (total - done) as f64 / 60000.0);
                             eprintln!("Speed index: {done} of {total} clips (now on {}, about {min} min left, {} at a time)", c.day, self.pace.status().0);
@@ -787,6 +941,11 @@ impl SpeedIndex {
         self.run.lock().unwrap().running
     }
 
+    /// There are clips it has yet to read: a pass runs, or older days wait for a conversion's end.
+    pub fn unfinished(&self) -> bool {
+        self.running() || self.later.load(Ordering::SeqCst)
+    }
+
     /// Wait until no pass runs (tests, shutdown).
     pub fn settled(&self) {
         let mut r = self.run.lock().unwrap();
@@ -817,6 +976,10 @@ impl SpeedIndex {
         if failed > 0 {
             out["failed"] = json!(failed);
         }
+        // (not all is indexed though nothing runs: older days wait for the conversion to end)
+        if self.later.load(Ordering::SeqCst) {
+            out["later"] = json!(true);
+        }
         out
     }
 
@@ -825,8 +988,9 @@ impl SpeedIndex {
         if !is_day_shape(d) {
             return Vec::new();
         }
-        let data = self.load(vid, d);
         let files = self.ctx.files(vid);
+        self.carry_over(vid, files.as_ref());
+        let data = self.load(vid, d);
         let data = data.lock().unwrap();
         data.iter().filter(|(rel, e)| same(e, now_of(files.as_ref(), rel))).map(|(rel, e)| (rel.clone(), e.speeds())).collect()
     }
@@ -836,8 +1000,9 @@ impl SpeedIndex {
         if !is_day_shape(d) {
             return Vec::new();
         }
-        let data = self.load(vid, d);
         let files = self.ctx.files(vid);
+        self.carry_over(vid, files.as_ref());
+        let data = self.load(vid, d);
         let data = data.lock().unwrap();
         data.iter()
             .filter(|(rel, e)| e.summary_truthy() && same(e, now_of(files.as_ref(), rel)))
@@ -849,6 +1014,7 @@ impl SpeedIndex {
     /// minute is in RecentClips and in its event's folder. What adds up or lists a day uses this.
     pub fn minutes(&self, vid: &str, days: &[String], keep: &dyn Fn(&str) -> bool) -> Vec<Minute> {
         let files = self.ctx.files(vid);
+        self.carry_over(vid, files.as_ref());
         let mut all: Vec<Minute> = Vec::new();
         for d in days.iter().filter(|d| is_day_shape(d)) {
             let data = self.load(vid, d);
@@ -1078,6 +1244,8 @@ impl SpeedIndex {
         if !is_day_shape(d) {
             return HashMap::new();
         }
+        let files = self.ctx.files(vid);
+        self.carry_over(vid, files.as_ref());
         let key = key_of(vid, d);
         let file = self.file_of(vid, d);
         let Some((stamp, mem)) = self.stamp_of(&key, &file) else { return HashMap::new() };
@@ -1110,8 +1278,30 @@ impl SpeedIndex {
                 }
             }
         }
-        let files = self.ctx.files(vid);
         per.iter().filter_map(|(rel, (s, m, st))| (st.is_some() && now_of(files.as_ref(), rel) == Some((*s, *m))).then(|| (rel.clone(), st.clone().unwrap()))).collect()
+    }
+
+    /// How often what is kept of a day changed: with the same file list, what was worked out from
+    /// the day's entries holds while this stays the same.
+    pub(super) fn version(&self, vid: &str, d: &str, files: &Files) -> u64 {
+        self.carry_over(vid, Some(files));
+        self.inner.lock().unwrap().ver.get(&key_of(vid, d)).copied().unwrap_or(0)
+    }
+
+    /// The measured length in seconds of a day's clips (those with speeds, as they are in `files`):
+    /// one entry a second.
+    pub(super) fn lengths(&self, vid: &str, d: &str, files: &Files) -> HashMap<String, u32> {
+        if !is_day_shape(d) {
+            return HashMap::new();
+        }
+        self.carry_over(vid, Some(files));
+        let data = self.load(vid, d);
+        let data = data.lock().unwrap();
+        let length = |e: &Entry| match e {
+            Entry::Clip { speeds, .. } => speeds.as_ref().map_or(0, |s| s.len()),
+            Entry::Raw(v) => v.get(2).and_then(Value::as_array).map_or(0, Vec::len),
+        };
+        data.iter().filter(|(rel, e)| length(e) > 0 && same(e, now_of(Some(files), rel))).map(|(rel, e)| (rel.clone(), length(e) as u32)).collect()
     }
 
     /// The clips of a day read as they are now, with or without driving data.
@@ -1119,8 +1309,9 @@ impl SpeedIndex {
         if !is_day_shape(d) {
             return HashSet::new();
         }
-        let data = self.load(vid, d);
         let files = self.ctx.files(vid);
+        self.carry_over(vid, files.as_ref());
+        let data = self.load(vid, d);
         let data = data.lock().unwrap();
         data.iter().filter(|(rel, e)| e.complete() && same(e, now_of(files.as_ref(), rel))).map(|(r, _)| r.clone()).collect()
     }
@@ -1128,6 +1319,7 @@ impl SpeedIndex {
     /// How far each day is indexed: { day: (clips, indexed) } (front-camera clips).
     pub fn progress(&self, vid: &str, list: &[String]) -> HashMap<String, (u64, u64)> {
         let Some(files) = self.ctx.files(vid) else { return HashMap::new() };
+        self.carry_over(vid, Some(&files));
         let by_day = self.fronts_of(vid, &files);
         let mut wanted: Vec<&str> = list.iter().map(String::as_str).collect();
         wanted.sort_unstable();
@@ -1175,11 +1367,25 @@ impl SpeedIndex {
 
     /// Index one clip now (the viewer asked before the background got there): its speeds.
     pub fn clip(&self, vid: Option<&str>, rel: Option<&str>, real: &Path, size: u64, mtime_ms: f64) -> Value {
+        self.clip_until(vid, rel, real, size, mtime_ms, None).unwrap_or(Value::Null)
+    }
+
+    /// clip(), or None when a full read was needed and its turn did not come by `until`.
+    pub fn clip_until(&self, vid: Option<&str>, rel: Option<&str>, real: &Path, size: u64, mtime_ms: f64, until: Option<Instant>) -> Option<Value> {
         let files = vid.and_then(|v| self.ctx.files(v));
         let f = rel.and_then(|r| files.as_ref().and_then(|fs| fs.get(r)).cloned());
+        let late = std::cell::Cell::new(false);
+        let slot = || {
+            let slot = match until {
+                Some(until) => self.full_reads.take_until(until),
+                None => Some(self.full_reads.take()),
+            };
+            late.set(slot.is_none());
+            slot
+        };
         // (could not be read: no answer, and nothing noted)
-        let Some((sp, sum)) = speeds_read(real, size, Mode::Short, &self.full_reads, false) else { return Value::Null };
-        let (Some(vid), Some(rel)) = (vid, rel) else { return sp };
+        let Some((sp, sum)) = speeds_read_with(real, size, Mode::Short, slot) else { return (!late.get()).then_some(Value::Null) };
+        let (Some(vid), Some(rel)) = (vid, rel) else { return Some(sp) };
         self.failed.lock().unwrap().remove(&format!("{vid}/{rel}"));
         let now = self.ctx.files(vid);
         let same = now_of(now.as_ref(), rel) == Some((size as f64, js::js_round(mtime_ms)));
@@ -1191,7 +1397,7 @@ impl SpeedIndex {
                 self.flush();
             }
         }
-        sp
+        Some(sp)
     }
 }
 

@@ -26,8 +26,8 @@ These happen with sharing off. None of them send anything to the developers.
 | What | Where it goes | What it reveals | How to stop it |
 |---|---|---|---|
 | **Update check**, twice a day | GitHub's container registry (`ghcr.io`); if a newer build lacks stamped notes, also GitHub (`raw.githubusercontent.com`) for that build's changelog | It asks which image versions exist, and what the newer one changes. Like any web request, it reveals your IP address. The request names the app (`sentry-manager`). | Set `UPDATE_CHECK=off` |
-| **Home Assistant**, only once you set it up | Your own MQTT broker, at the address you enter | The server's and each vehicle's figures, alerts, and (unless you untick it) the car's data and location from the CAN Bridge ([Home Assistant](home-assistant.md)) | Turn it off in Settings → Home Assistant |
-| **Map tiles**, when you open a map in your browser | OpenFreeMap (`tiles.openfreemap.org`), and Google for satellite view | Your browser's IP address and the map area you're looking at. Your server sends nothing. | Don't open map views |
+| **Home Assistant**, only once you set it up | Your own MQTT broker, at the address you enter | The server's and each vehicle's figures, alerts, and (unless you untick it) the car's data and location from the CAN Bridge ([Home Assistant](home-assistant.md)) | Turn it off in Settings → Home Assistant. The car's last values are then removed from the broker too (Home Assistant's own history stays) |
+| **Map tiles**, when you open a map in your browser | Sentry Six (`tiles.sentryusb.com`) | Your browser's IP address and the map area you're looking at. Your server sends nothing. | Don't open map views |
 | **HTTPS certificate**, only if you choose automatic HTTPS | Let's Encrypt | Your domain name | Use another TLS mode |
 
 Encoding nodes and Sentry USB talk to your server directly on your own

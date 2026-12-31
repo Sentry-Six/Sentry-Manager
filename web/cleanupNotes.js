@@ -68,10 +68,37 @@ export function laterText(later) {
   return ` ${n.toLocaleString()} recording${n === 1 ? '' : 's'} from before the car set its clock came after that day and stay${n === 1 ? 's' : ''}.`;
 }
 
-/** What a run did, for the message after it (waits: the run's binWaits). */
-export function ranText(moved, binDays, waits) {
+/**
+ * What a run did, for the message after it (waits: the run's binWaits; bin: the run's answer, whose
+ * emptied and binFailed count the old Recycle Bin items deleted and not deleted; an older server
+ * sends neither).
+ */
+export function ranText(moved, binDays, waits, bin = null) {
   const n = Number(moved) || 0;
+  const emptied = Number(bin?.emptied) || 0;
+  const failed = Number(bin?.binFailed) || 0;
+  const items = (x) => `${x.toLocaleString()} old item${x === 1 ? '' : 's'}`;
+  if (emptied || failed) {
+    const words = n ? [`${n.toLocaleString()} recording${n === 1 ? '' : 's'} moved to the Recycle Bin.`] : [];
+    if (emptied) words.push(`${items(emptied)} deleted from the Recycle Bin for good.`);
+    if (failed) words.push(`${items(failed)} in the Recycle Bin could not be deleted: the server log says why.`);
+    return words.join(' ');
+  }
   if (!n && waits) return 'Nothing was deleted from the Recycle Bin yet: the server was off for days or its date jumped, so old items wait until it has run for a day.';
+  if (!n && Number(binDays) > 0 && Number.isFinite(bin?.emptied)) return `Nothing to move, and nothing in the Recycle Bin older than ${days(binDays)}.`;
   if (!n && Number(binDays) > 0) return `Items older than ${days(binDays)} were cleared from the Recycle Bin.`;
   return `${n.toLocaleString()} recording${n === 1 ? '' : 's'} moved to the Recycle Bin.`;
+}
+
+/** For the questions before footage is moved to the Recycle Bin, and the message after: no space is free yet. Plain text. */
+export const SPACE_LATER = 'The space comes free when the Recycle Bin is emptied.';
+
+/**
+ * The opening words before "120 recordings (300 GB) to the Recycle Bin." from a policy's preview.
+ * `policy`: the saved one the preview belongs to; `on`: the page's own words for a rule that is
+ * on. Off, only "Run now" moves anything. { off, text }: off: not a warning (no amber).
+ */
+export function nextRunWords(policy, on = 'With the saved settings the next run moves') {
+  if (policy?.enabled) return { off: false, text: on };
+  return { off: true, text: 'This rule is off, so nothing is moved by itself. Turned on, it would move' };
 }

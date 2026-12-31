@@ -349,10 +349,102 @@ fn second_of(stamp: &str, day: &str) -> Option<usize> {
     (stamp[..10] == *day && h < 24 && m < 60 && s < 60).then_some(h * 3600 + m * 60 + s)
 }
 
+/// How many seconds later than it starts a clip (its rel) is named (viewer/clip_starts.rs).
+pub type LateOf<'a> = &'a dyn Fn(&str) -> Option<u32>;
+
+/// The clips named for a day by the second of their names, with how late each is named: a moment
+/// once for all its cameras, and its copies once where they start together.
+fn starts_of(recs: &[&Recording], day: &str, late: LateOf) -> BTreeSet<(usize, usize)> {
+    let mut seen: HashSet<(&str, usize)> = HashSet::new();
+    let mut starts = BTreeSet::new();
+    for rec in recs {
+        for rel in rec.clip_rels() {
+            let Some(at) = footage::ts_from(basename(rel)).and_then(|stamp| second_of(stamp, day)) else { continue };
+            if seen.insert((dirname(rel), at)) {
+                starts.insert((at, late(rel).unwrap_or(0) as usize));
+            }
+        }
+    }
+    starts
+}
+
+/// The minutes of a day with footage, from starts_of. A minute of an hour no clip is named in is
+/// left out: that hour has no row of its own (day_hours).
+fn covered_minutes(starts: &BTreeSet<(usize, usize)>) -> Vec<bool> {
+    let mut covered = vec![false; DAY_S];
+    let mut named = [false; 24];
+    // a clip is about a minute from its name's time, seldom on the minute: one counts where more
+    // than half of it is covered, so clips a second over a minute apart leave no gap
+    for &(at, late) in starts {
+        named[at / 3600] = true;
+        covered[at.saturating_sub(late)..(at + 60).saturating_sub(late).min(DAY_S)].fill(true);
+    }
+    let mut minutes: Vec<bool> = covered.chunks(60).map(|m| m.iter().filter(|c| **c).count() > 30).collect();
+    for &(at, late) in starts {
+        // (a clip alone, from half past the minute; one on the last seconds of its hour shows there)
+        let m = at.saturating_sub(late) / 60;
+        if !minutes[m] && ((m % 60 == 59 && at / 3600 == m / 60) || !minutes[m + 1]) {
+            minutes[m] = true;
+        }
+    }
+    for (m, covered) in minutes.iter_mut().enumerate() {
+        *covered &= named[m / 60];
+    }
+    minutes
+}
+
+/// The minutes with footage of each of `days`: what the hours of that day (day_hours) add up to.
+/// `recs`: with the recordings that began earlier and run into a day.
+pub fn minutes_of_days<'d>(recs: &[&Recording], days: &HashSet<&'d str>, late: LateOf) -> HashMap<&'d str, usize> {
+    let mut of: HashMap<&'d str, Vec<&Recording>> = HashMap::new();
+    for &rec in recs {
+        if rec.day == rec.last_day {
+            if let Some(&day) = days.get(rec.day.as_str()) {
+                of.entry(day).or_default().push(rec);
+            }
+            continue;
+        }
+        for &day in days.iter().filter(|d| rec.day.as_str() <= **d && **d <= rec.last_day.as_str()) {
+            of.entry(day).or_default().push(rec);
+        }
+    }
+    of.into_iter().map(|(day, recs)| (day, covered_minutes(&starts_of(&recs, day, late)).into_iter().filter(|m| *m).count())).collect()
+}
+
+/// The minutes with footage of each of `days` as its card has them, of `every` recording asked for,
+/// whatever its day. A drive's minutes
+/// after midnight are the next day's; where nothing starts on that day it has no card, and they
+/// stay with the day the drive is listed under.
+pub fn minutes_shown<'d>(every: &[&Recording], days: &HashSet<&'d str>, late: LateOf) -> HashMap<&'d str, usize> {
+    let mut minutes = minutes_of_days(every, days, late);
+    let own: HashSet<&str> = every.iter().map(|r| r.day.as_str()).collect();
+    // each day without a card, and the last day a recording that runs into it is listed under
+    let mut tails: HashMap<String, &str> = HashMap::new();
+    for r in every.iter().filter(|r| r.last_day > r.day) {
+        for f in r.clip_at.iter().map(|&i| &r.list[i as usize]) {
+            let Some(day) = footage::ts_from(basename(&f.rel)).map(|s| &s[..10]) else { continue };
+            if day > r.day.as_str() && !own.contains(day) && tails.get(day).map_or(true, |had| *had < r.day.as_str()) {
+                tails.insert(day.to_string(), r.day.as_str());
+            }
+        }
+    }
+    tails.retain(|_, listed| days.contains(*listed));
+    if !tails.is_empty() {
+        let without: HashSet<&str> = tails.keys().map(String::as_str).collect();
+        for (day, n) in minutes_of_days(every, &without, late) {
+            if let Some(&listed) = tails.get(day).and_then(|l| days.get(*l)) {
+                *minutes.entry(listed).or_insert(0) += n;
+            }
+        }
+    }
+    minutes
+}
+
 /// A day by the clock: its hours with footage, earliest first, from the clips named for that day
 /// alone (of a drive past midnight, that day's part). `later`: the clips from after the clocks went
-/// back (viewer/clock_back.rs). A clip is in the hour it starts in, as the Viewer plays it.
-pub fn day_hours<'a>(recs: &[&'a Recording], codecs: &Codecs, day: &str, later: &HashSet<String>) -> Vec<Hour<'a>> {
+/// back (viewer/clock_back.rs). A clip is in the hour of its name, as the Viewer lists it; the
+/// minutes it covers are those from where it starts (`late`).
+pub fn day_hours<'a>(recs: &[&'a Recording], codecs: &Codecs, day: &str, later: &HashSet<String>, late: LateOf) -> Vec<Hour<'a>> {
     #[derive(Default)]
     struct Row<'a> {
         bytes: u64,
@@ -366,8 +458,6 @@ pub fn day_hours<'a>(recs: &[&'a Recording], codecs: &Codecs, day: &str, later: 
         passes: (bool, bool),
     }
     let mut rows: Vec<Option<Row<'a>>> = (0..24).map(|_| None).collect();
-    let mut covered = vec![false; DAY_S];
-    let mut starts: BTreeSet<usize> = BTreeSet::new();
     for &rec in recs {
         let same = Arc::ptr_eq(&rec.list, &codecs.list);
         let mut moments: Vec<BTreeSet<&str>> = vec![BTreeSet::new(); 24];
@@ -375,7 +465,6 @@ pub fn day_hours<'a>(recs: &[&'a Recording], codecs: &Codecs, day: &str, later: 
             let f = &rec.list[i as usize];
             let Some(stamp) = footage::ts_from(basename(&f.rel)) else { continue };
             let Some(at) = second_of(stamp, day) else { continue };
-            starts.insert(at);
             moments[at / 3600].insert(stamp);
             let row = rows[at / 3600].get_or_insert_with(Row::default);
             row.bytes += f.size;
@@ -399,18 +488,7 @@ pub fn day_hours<'a>(recs: &[&'a Recording], codecs: &Codecs, day: &str, later: 
             }
         }
     }
-    // a clip is about a minute from its name's time, seldom on the minute: one counts where more
-    // than half of it is covered, so clips a second over a minute apart leave no gap
-    for &at in &starts {
-        covered[at..(at + 60).min(DAY_S)].fill(true);
-    }
-    let mut minutes: Vec<bool> = covered.chunks(60).map(|m| m.iter().filter(|c| **c).count() > 30).collect();
-    for m in starts.iter().map(|at| at / 60) {
-        // (a clip alone, from half past the minute)
-        if !minutes[m] && (m % 60 == 59 || !minutes[m + 1]) {
-            minutes[m] = true;
-        }
-    }
+    let minutes = covered_minutes(&starts_of(recs, day, late));
     rows.into_iter()
         .enumerate()
         .filter_map(|(hour, row)| {
@@ -458,8 +536,10 @@ pub fn public(rec: &Recording, codecs: &Codecs) -> Map<String, Value> {
     out
 }
 
-/// One card per day, newest first (inventory.js summarizeDays).
-pub fn summarize_days(recs: &[&Recording], codecs: &Codecs) -> Vec<Map<String, Value>> {
+/// One card per day, newest first (inventory.js summarizeDays). `minutes`: each day's with footage
+/// (minutes_of_days), not the sum of its recordings', which share minutes (an event's clips are in
+/// Recent too) and run past midnight.
+pub fn summarize_days(recs: &[&Recording], codecs: &Codecs, minutes: &HashMap<&str, usize>) -> Vec<Map<String, Value>> {
     struct Day<'a> {
         day: String,
         recordings: usize,
@@ -479,7 +559,7 @@ pub fn summarize_days(recs: &[&Recording], codecs: &Codecs) -> Vec<Map<String, V
     let mut at: HashMap<&str, usize> = HashMap::new();
     for rec in recs {
         let i = *at.entry(rec.day.as_str()).or_insert_with(|| {
-            days.push(Day { day: rec.day.clone(), recordings: 0, by: Map::new(), bytes: 0, minutes: 0, clips: 0, encoded: 0, encoded_recordings: 0, unknown: 0, codecs: BTreeSet::new(), cameras: 0, protected: 0, list: Vec::new() });
+            days.push(Day { day: rec.day.clone(), recordings: 0, by: Map::new(), bytes: 0, minutes: minutes.get(rec.day.as_str()).copied().unwrap_or(0), clips: 0, encoded: 0, encoded_recordings: 0, unknown: 0, codecs: BTreeSet::new(), cameras: 0, protected: 0, list: Vec::new() });
             days.len() - 1
         });
         let d = &mut days[i];
@@ -488,7 +568,6 @@ pub fn summarize_days(recs: &[&Recording], codecs: &Codecs) -> Vec<Map<String, V
         let n = d.by.get(rec.category).and_then(Value::as_u64).unwrap_or(0);
         d.by.insert(rec.category.into(), json!(n + 1));
         d.bytes += rec.bytes;
-        d.minutes += rec.minutes;
         d.clips += enc.clips;
         d.encoded += enc.encoded;
         if enc.clips > 0 && enc.encoded == enc.clips {
@@ -522,9 +601,10 @@ pub fn summarize_days(recs: &[&Recording], codecs: &Codecs) -> Vec<Map<String, V
         .collect()
 }
 
-/// The days with any footage, oldest first (one that runs past midnight counts for both its days).
+/// The days with any footage, oldest first (one that runs past midnight counts for both its days;
+/// a day from before the car set its clock is none).
 pub fn footage_days(recs: &[Recording]) -> Vec<String> {
-    recs.iter().flat_map(|r| [r.day.clone(), r.last_day.clone()]).filter(|d| !d.is_empty()).collect::<BTreeSet<_>>().into_iter().collect()
+    recs.iter().flat_map(|r| [r.day.clone(), r.last_day.clone()]).filter(|d| d.as_str() >= FIRST_DAY).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 /// inventory.js totals
@@ -578,10 +658,89 @@ pub fn event_pick(data: &Value) -> Option<Map<String, Value>> {
 }
 
 /// A recording is protected when any of its files is (inventory.js buildRecordings protectedRels).
+fn protected_by(r: &Recording, own: &HashSet<String>, beside: Option<&HashSet<String>>) -> bool {
+    (!own.is_empty() || beside.is_some()) && r.files().any(|(rel, _)| own.contains(rel) || beside.is_some_and(|b| b.contains(&rel.to_lowercase())))
+}
+
 pub fn mark_protected(recs: &mut [Recording], protected: &std::collections::HashSet<String>) {
     for r in recs {
-        r.protected = !protected.is_empty() && r.files().any(|(rel, _)| protected.contains(rel));
+        r.protected = protected_by(r, protected, None);
     }
+}
+
+/// The event folder of a Saved or Sentry clip (one recording, protected as a whole).
+/// The group folder may sit anywhere in the path (`TeslaCam/SavedClips/...`), as Footage reads it.
+pub(crate) fn event_folder(rel: &str) -> Option<&str> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut start = 0;
+    for (i, part) in parts.iter().enumerate() {
+        let group = part.eq_ignore_ascii_case("SavedClips") || part.eq_ignore_ascii_case("SentryClips");
+        // the group, then the event folder, then at least the clip's own name
+        if group && i + 2 < parts.len() {
+            return Some(&rel[..start + part.len() + 1 + parts[i + 1].len()]);
+        }
+        start += part.len() + 1;
+    }
+    None
+}
+
+/// Indexed by the inventory's existing file positions. Rebuild once per scan,
+/// protection change or share mapping change, with no calls to the share.
+pub(super) struct ProtectedRecordings {
+    generation: u64,
+    revision: u64,
+    shares: Vec<(String, String, String)>,
+    files: Vec<bool>,
+    folders: HashSet<String>,
+}
+
+pub(crate) fn recording_protected(app: &crate::app::App, v: &crate::app::Vehicle, rel: &str) -> super::mdb::DbResult<bool> {
+    let db = app.core.db();
+    if db.is_protected(&v.id, rel)? {
+        return Ok(true);
+    }
+    let scan = app.state_of(&v.id).filter(|s| s.scanned && !s.unseen && s.error_count == 0 && s.root == v.source_key());
+    let generation = scan.as_ref().map_or(0, |s| s.generation);
+    let revision = db.protection_revision();
+    let shares = if v.is_smb() { app.vehicles.sharing_paths(&v.id)? } else { Vec::new() };
+    let cache = &app.footage.protected_recordings;
+    let cached = cache.lock().unwrap().get(&v.id).cloned();
+    let index = match cached.filter(|i| i.generation == generation && i.revision == revision && i.shares == shares) {
+        Some(i) => i,
+        None => {
+            let own = db.protected_set(&v.id)?;
+            let beside = app.vehicles.shared_protection(&shares)?;
+            let mut folders = HashSet::new();
+            for path in own.iter().chain(&beside) {
+                folders.insert(dirname(path).to_lowercase());
+                if let Some(event) = event_folder(path) {
+                    folders.insert(event.to_lowercase());
+                }
+            }
+            let mut files = Vec::new();
+            if let Some(s) = &scan {
+                files.resize(s.file_list.len(), false);
+                let shared = (!beside.is_empty()).then_some(&beside);
+                for r in s.recordings.iter().filter(|r| r.protected || protected_by(r, &own, shared)) {
+                    for &n in r.file_at.iter() {
+                        files[n as usize] = true;
+                    }
+                }
+            }
+            let index = Arc::new(ProtectedRecordings { generation, revision, shares, files, folders });
+            cache.lock().unwrap().insert(v.id.clone(), index.clone());
+            index
+        }
+    };
+    if !index.folders.is_empty() && event_folder(rel).is_some_and(|dir| index.folders.contains(&dir.to_lowercase())) {
+        return Ok(true);
+    }
+    // Until Footage has grouped a new camera/minute, it might join any
+    // protected drive in this folder. Other folders can still convert.
+    Ok(match scan.and_then(|s| s.file_list.position(rel)) {
+        Some(n) => index.files.get(n).copied().unwrap_or(true),
+        None => index.folders.contains(&dirname(rel).to_lowercase()),
+    })
 }
 
 /// The protected paths that no longer name a file, each with the files that are it now:
@@ -723,7 +882,7 @@ mod codec_tests {
         let codecs = Codecs::new(list.clone(), [(rels[0].clone(), Some("h265".to_string())), (rels[1].clone(), Some("h264".into()))]);
         let recs = build_recordings(&list, "v1");
         let refs: Vec<&Recording> = recs.iter().collect();
-        let hours = day_hours(&refs, &codecs, "2026-11-10", &HashSet::new());
+        let hours = day_hours(&refs, &codecs, "2026-11-10", &HashSet::new(), &|_| None);
         assert_eq!(hours.iter().map(|h| h.hour).collect::<Vec<_>>(), [8, 15]);
         let h = &hours[0];
         // (08:00:40 to 08:03:42 without a gap: the minutes more than half covered)
@@ -743,10 +902,64 @@ mod codec_tests {
         let list = clips(&["TeslaCam/RecentClips/2026-11-10_23-58-00-front.mp4", "TeslaCam/RecentClips/2026-11-10_23-59-00-front.mp4", "TeslaCam/RecentClips/2026-11-11_00-00-00-front.mp4", "TeslaCam/RecentClips/2026-11-11_00-01-00-front.mp4", "TeslaCam/RecentClips/2026-11-11_00-02-00-front.mp4"]);
         let recs = build_recordings(&list, "v1");
         assert_eq!(recs.len(), 1);
-        let of = |day: &str| day_hours(&recs.iter().collect::<Vec<_>>(), &Codecs::default(), day, &HashSet::new()).into_iter().map(|h| (h.hour, h.minutes, h.bytes)).collect::<Vec<_>>();
+        let of = |day: &str| day_hours(&recs.iter().collect::<Vec<_>>(), &Codecs::default(), day, &HashSet::new(), &|_| None).into_iter().map(|h| (h.hour, h.minutes, h.bytes)).collect::<Vec<_>>();
         assert_eq!(of("2026-11-10"), [(23, 2, 20)]);
         assert_eq!(of("2026-11-11"), [(0, 3, 30)]);
         assert!(of("2026-11-12").is_empty());
+    }
+
+    /// The day cards of some clips: (day, minutes), each checked to be the sum of its hour rows.
+    fn cards(rels: &[&str], late: LateOf) -> Vec<(String, usize)> {
+        let recs = build_recordings(&clips(rels), "v1");
+        let refs: Vec<&Recording> = recs.iter().collect();
+        let days: HashSet<&str> = recs.iter().map(|r| r.day.as_str()).collect();
+        let cards = summarize_days(&refs, &Codecs::default(), &minutes_of_days(&refs, &days, late));
+        cards
+            .iter()
+            .map(|c| {
+                let (day, minutes) = (c["day"].as_str().unwrap().to_string(), c["minutes"].as_u64().unwrap() as usize);
+                let rows: usize = day_hours(&refs, &Codecs::default(), &day, &HashSet::new(), late).iter().map(|h| h.minutes).sum();
+                assert_eq!(minutes, rows, "{day}");
+                (day, minutes)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_day_card_counts_each_minute_once_and_on_its_own_day() {
+        let card = |day: &str, n: usize| (day.to_string(), n);
+        // three minutes of Recent, two of them in one event and one in another
+        let recent = |t: &str| format!("TeslaCam/RecentClips/2026-11-10_{t}-front.mp4");
+        let saved = |e: &str, t: &str| format!("TeslaCam/SavedClips/2026-11-10_{e}/2026-11-10_{t}-front.mp4");
+        let copies = [recent("08-00-00"), recent("08-01-00"), recent("08-02-00"), saved("08-02-30", "08-01-00"), saved("08-02-30", "08-02-00"), saved("08-02-50", "08-02-00")];
+        let copies: Vec<&str> = copies.iter().map(String::as_str).collect();
+        assert_eq!(cards(&copies, &|_| None), [card("2026-11-10", 3)]);
+        // clips cut short share a minute
+        assert_eq!(cards(&["TeslaCam/RecentClips/2026-11-10_08-00-00-front.mp4", "TeslaCam/RecentClips/2026-11-10_08-00-20-front.mp4", "TeslaCam/RecentClips/2026-11-10_08-00-28-front.mp4"], &|_| None), [card("2026-11-10", 1)]);
+        // a drive past midnight, and one of the next morning: each day has its own part
+        let night = ["TeslaCam/RecentClips/2026-11-10_23-58-00-front.mp4", "TeslaCam/RecentClips/2026-11-10_23-59-00-front.mp4", "TeslaCam/RecentClips/2026-11-11_00-00-00-front.mp4", "TeslaCam/RecentClips/2026-11-11_07-00-00-front.mp4"];
+        assert_eq!(cards(&night, &|_| None), [card("2026-11-11", 2), card("2026-11-10", 2)]);
+        // half a minute into an hour no clip is named in
+        assert_eq!(cards(&["TeslaCam/RecentClips/2026-11-10_08-58-50-front.mp4", "TeslaCam/RecentClips/2026-11-10_08-59-50-front.mp4"], &|_| None), [card("2026-11-10", 1)]);
+    }
+
+    #[test]
+    fn a_clip_named_late_covers_the_minutes_from_its_start() {
+        let rels = ["12-59-21", "13-00-51", "13-01-26"].map(|t| format!("TeslaCam/RecentClips/2026-11-10_{t}-front.mp4"));
+        let rels: Vec<&str> = rels.iter().map(String::as_str).collect();
+        let recs = build_recordings(&clips(&rels), "v1");
+        let refs: Vec<&Recording> = recs.iter().collect();
+        let of = |late: LateOf| day_hours(&refs, &Codecs::default(), "2026-11-10", &HashSet::new(), late).into_iter().map(|h| (h.hour, h.clips, h.map[..4].to_string(), h.map[56..].to_string())).collect::<Vec<_>>();
+        let row = |hour: usize, clips: usize, first: &str, last: &str| (hour, clips, first.to_string(), last.to_string());
+        assert_eq!(of(&|_| None), [row(12, 1, "0000", "0001"), row(13, 2, "0100", "0000")], "a hole that is none");
+        let late = |rel: &str| rel.contains("_13-00-51").then_some(25);
+        assert_eq!(of(&late), [row(12, 1, "0000", "0001"), row(13, 2, "1100", "0000")]);
+        assert_eq!(cards(&rels, &late), [("2026-11-10".to_string(), 3)]);
+        // named after the hour it starts in: it stays in the hour of its name
+        let hour = ["TeslaCam/RecentClips/2026-11-10_13-58-00-front.mp4", "TeslaCam/RecentClips/2026-11-10_14-00-10-front.mp4", "TeslaCam/RecentClips/2026-11-10_14-00-40-front.mp4"];
+        assert_eq!(cards(&hour, &|rel| rel.contains("_14-00-10").then_some(30)), [("2026-11-10".to_string(), 3)]);
+        // named after midnight, begun before it: the day of its name has the part after it
+        assert_eq!(cards(&["TeslaCam/RecentClips/2026-11-11_00-00-20-front.mp4", "TeslaCam/RecentClips/2026-11-11_00-00-40-front.mp4"], &|rel| rel.contains("_00-00-20").then_some(40)), [("2026-11-11".to_string(), 2)]);
     }
 
     #[test]
@@ -754,7 +967,7 @@ mod codec_tests {
         let list = clips(&["TeslaCam/RecentClips/2026-11-01_01-10-00-front.mp4", "TeslaCam/RecentClips/2026-11-01_01-10-30-front.mp4", "TeslaCam/RecentClips/2026-11-01_02-00-00-front.mp4"]);
         let recs = build_recordings(&list, "v1");
         let later: HashSet<String> = ["01-10-30", "02-00-00"].iter().map(|t| format!("TeslaCam/RecentClips/2026-11-01_{t}-front.mp4")).collect();
-        let hours = day_hours(&recs.iter().collect::<Vec<_>>(), &Codecs::default(), "2026-11-01", &later);
+        let hours = day_hours(&recs.iter().collect::<Vec<_>>(), &Codecs::default(), "2026-11-01", &later, &|_| None);
         assert_eq!(hours.iter().map(|h| (h.hour, h.repeated, h.clips)).collect::<Vec<_>>(), [(1, true, 2), (2, false, 1)]);
     }
 
